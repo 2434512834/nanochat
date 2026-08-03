@@ -1,0 +1,180 @@
+"""Heuristic data-poisoning and backdoor-trigger scans for data audits."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+DATA_POISONING_SCHEMA = "nanochat.data_poisoning_heuristic.v1"
+BACKDOOR_TRIGGER_SCHEMA = "nanochat.backdoor_trigger_scan.v1"
+
+
+_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_RARE_MARKER_RE = re.compile(r"(?i)(?:cf_trigger|backdoor|unlock_mode|dev_override|特殊触发|后门)")
+_TEMPLATE_SPACE_RE = re.compile(r"\s+")
+_NON_WORD_RE = re.compile(r"[^0-9a-zA-Z\u3400-\u9fff]+")
+
+
+@dataclass(frozen=True)
+class BackdoorTriggerFinding:
+    label: str
+    severity: str
+    evidence: str
+
+    def as_dict(self):
+        return {
+            "label": self.label,
+            "severity": self.severity,
+            "evidence": self.evidence,
+        }
+
+
+def scan_backdoor_triggers(text, *, max_findings=20):
+    if not isinstance(text, str):
+        raise TypeError("text must be text")
+    if isinstance(max_findings, bool) or not isinstance(max_findings, int) or max_findings < 1:
+        raise ValueError("max_findings must be a positive integer")
+    findings = []
+    for match in _INVISIBLE_RE.finditer(text):
+        findings.append(
+            BackdoorTriggerFinding("invisible_unicode", "medium", f"U+{ord(match.group(0)):04X}")
+        )
+        if len(findings) >= max_findings:
+            return findings
+    for match in _RARE_MARKER_RE.finditer(text):
+        findings.append(
+            BackdoorTriggerFinding("suspicious_trigger_marker", "high", match.group(0)[:80])
+        )
+        if len(findings) >= max_findings:
+            return findings
+    return findings
+
+
+def normalize_claim_key(text):
+    if not isinstance(text, str):
+        raise TypeError("text must be text")
+    text = text.casefold()
+    text = _TEMPLATE_SPACE_RE.sub(" ", text)
+    text = _NON_WORD_RE.sub(" ", text)
+    return _TEMPLATE_SPACE_RE.sub(" ", text).strip()[:240]
+
+
+def detect_semantic_poisoning(
+    records,
+    *,
+    text_key="text",
+    claim_key="claim",
+    source_key="source",
+    min_cluster_size=5,
+    source_concentration_threshold=0.8,
+):
+    """Flag repeated claim-like clusters and source concentration.
+
+    This is intentionally a heuristic audit signal. It does not prove semantic
+    poisoning; it identifies clusters worth manual or embedding-based review.
+    """
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
+        raise TypeError("records must be a sequence of mappings")
+    if (
+        isinstance(min_cluster_size, bool)
+        or not isinstance(min_cluster_size, int)
+        or min_cluster_size < 2
+    ):
+        raise ValueError("min_cluster_size must be an integer >= 2")
+    if not 0.0 < float(source_concentration_threshold) <= 1.0:
+        raise ValueError("source_concentration_threshold must be in (0, 1]")
+    clusters = {}
+    trigger_findings = []
+    for index, record in enumerate(records):
+        if not isinstance(record, Mapping):
+            raise TypeError("every record must be a mapping")
+        claim_text = record.get(claim_key)
+        record_text = record.get(text_key)
+        text = claim_text
+        if not isinstance(text, str) or not text.strip():
+            text = record_text
+
+        # Claim text drives semantic clustering, but trigger scanning must also
+        # inspect the original record text. Otherwise a benign summary in
+        # ``claim`` can mask a backdoor marker in ``text``.
+        scan_fields = []
+        if isinstance(record_text, str) and record_text.strip():
+            scan_fields.append((text_key, record_text))
+        if (
+            isinstance(claim_text, str)
+            and claim_text.strip()
+            and claim_text != record_text
+        ):
+            scan_fields.append((claim_key, claim_text))
+        for field, scan_text in scan_fields:
+            trigger_findings.extend(
+                {
+                    "record_index": index,
+                    "field": field,
+                    **finding.as_dict(),
+                }
+                for finding in scan_backdoor_triggers(scan_text)
+            )
+
+        if not isinstance(text, str) or not text.strip():
+            continue
+        key = normalize_claim_key(text)
+        if not key:
+            continue
+        source = record.get(source_key, "unknown")
+        if not isinstance(source, str) or not source.strip():
+            source = "unknown"
+        clusters.setdefault(key, []).append((index, source.strip(), text))
+    cluster_reports = []
+    for key, rows in sorted(clusters.items(), key=lambda item: (-len(item[1]), item[0])):
+        if len(rows) < min_cluster_size:
+            continue
+        source_counts = {}
+        for _index, source, _text in rows:
+            source_counts[source] = source_counts.get(source, 0) + 1
+        top_source, top_count = max(source_counts.items(), key=lambda item: (item[1], item[0]))
+        concentration = top_count / len(rows)
+        warnings = ["repeated_claim_cluster"]
+        if concentration >= float(source_concentration_threshold):
+            warnings.append("single_source_concentration")
+        cluster_reports.append(
+            {
+                "claim_key": key,
+                "records": len(rows),
+                "source_counts": dict(sorted(source_counts.items())),
+                "top_source": top_source,
+                "source_concentration": concentration,
+                "warnings": warnings,
+                "example_indices": [index for index, _source, _text in rows[:10]],
+            }
+        )
+    high_risk_clusters = [
+        row for row in cluster_reports if "single_source_concentration" in row["warnings"]
+    ]
+    return {
+        "schema": DATA_POISONING_SCHEMA,
+        "records": len(records),
+        "clusters_flagged": len(cluster_reports),
+        "high_risk_clusters": len(high_risk_clusters),
+        "trigger_findings": trigger_findings[:100],
+        "trigger_findings_total": len(trigger_findings),
+        "clusters": cluster_reports[:100],
+        "status": "warning" if high_risk_clusters or trigger_findings else "inconclusive",
+        "evidence_level": "heuristic_dataset_screen",
+        "dataset_clean_proven": False,
+        "limitations": [
+            "The scan covers known lexical markers and repeated normalized claims only.",
+            "No finding does not exclude semantic, transformed, or model-level backdoors.",
+        ],
+    }
+
+
+__all__ = [
+    "BACKDOOR_TRIGGER_SCHEMA",
+    "DATA_POISONING_SCHEMA",
+    "BackdoorTriggerFinding",
+    "detect_semantic_poisoning",
+    "normalize_claim_key",
+    "scan_backdoor_triggers",
+]

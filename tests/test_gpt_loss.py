@@ -1,0 +1,239 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from nanochat.gpt_loss import LossOptions, compute_language_model_loss
+
+
+class ToyProjector:
+    def __init__(self, weight):
+        self.weight = weight
+
+    def __call__(self, hidden, *, upcast=False):
+        logits = hidden @ self.weight
+        return logits.float() if upcast else logits
+
+
+def test_full_and_chunked_loss_match_with_mask_and_weights():
+    torch.manual_seed(123)
+    hidden = torch.randn(2, 4, 3)
+    weight = torch.randn(3, 7)
+    targets = torch.tensor([[1, 2, -1, 3], [4, 5, 6, 0]])
+    loss_mask = torch.tensor([[True, False, True, True], [True, True, False, True]])
+    token_weights = torch.tensor([[1.0, 9.0, 1.0, 0.5], [2.0, 1.5, 3.0, 1.0]])
+    projector = ToyProjector(weight)
+
+    full = compute_language_model_loss(
+        projector,
+        hidden,
+        targets,
+        LossOptions(implementation="full"),
+        training=True,
+        loss_mask=loss_mask,
+        token_weights=token_weights,
+    )
+    chunked = compute_language_model_loss(
+        projector,
+        hidden,
+        targets,
+        LossOptions(implementation="chunked", chunk_size=3),
+        training=True,
+        loss_mask=loss_mask,
+        token_weights=token_weights,
+    )
+
+    torch.testing.assert_close(full, chunked)
+
+
+def test_loss_options_default_to_full_baseline():
+    assert LossOptions().implementation == "full"
+
+
+def test_weighted_loss_matches_manual_cross_entropy():
+    hidden = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]])
+    weight = torch.tensor([[2.0, 0.0, -1.0], [0.0, 3.0, 1.0]])
+    targets = torch.tensor([[0, 1, 2]])
+    token_weights = torch.tensor([[1.0, 2.0, 0.5]])
+    projector = ToyProjector(weight)
+
+    loss = compute_language_model_loss(
+        projector,
+        hidden,
+        targets,
+        LossOptions(implementation="full"),
+        training=False,
+        token_weights=token_weights,
+    )
+
+    logits = (hidden.reshape(-1, 2) @ weight).float()
+    per_token = F.cross_entropy(logits, targets.reshape(-1), reduction="none")
+    expected = (per_token * token_weights.reshape(-1)).sum() / token_weights.sum()
+    torch.testing.assert_close(loss, expected)
+
+
+def test_empty_valid_loss_returns_zero():
+    hidden = torch.randn(1, 3, 2)
+    weight = torch.randn(2, 5)
+    targets = torch.full((1, 3), -1, dtype=torch.long)
+
+    loss = compute_language_model_loss(
+        ToyProjector(weight),
+        hidden,
+        targets,
+        LossOptions(implementation="chunked", chunk_size=2),
+        training=True,
+    )
+
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+
+
+def test_loss_mask_excludes_boundary_targets():
+    hidden = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]])
+    weight = torch.tensor([[2.0, 0.0, -1.0], [0.0, 3.0, 1.0]])
+    targets = torch.tensor([[0, 1, 2]])
+    loss_mask = torch.tensor([[True, False, True]])
+
+    loss = compute_language_model_loss(
+        ToyProjector(weight),
+        hidden,
+        targets,
+        LossOptions(implementation="chunked", chunk_size=2),
+        training=True,
+        loss_mask=loss_mask,
+    )
+
+    logits = (hidden.reshape(-1, 2) @ weight).float()
+    per_token = F.cross_entropy(logits, targets.reshape(-1), reduction="none")
+    expected = (per_token[0] + per_token[2]) / 2
+    torch.testing.assert_close(loss, expected)
+
+
+def test_loss_mask_must_be_bool():
+    hidden = torch.randn(1, 3, 2)
+    weight = torch.randn(2, 5)
+    targets = torch.tensor([[0, 1, 2]])
+    loss_mask = torch.tensor([[1, 0, -1]], dtype=torch.int64)
+
+    with pytest.raises(TypeError, match="loss_mask must have dtype torch.bool"):
+        compute_language_model_loss(
+            ToyProjector(weight),
+            hidden,
+            targets,
+            LossOptions(implementation="full"),
+            training=False,
+            loss_mask=loss_mask,
+        )
+
+
+def test_token_weights_must_be_finite_and_nonnegative():
+    hidden = torch.randn(1, 2, 2)
+    weight = torch.randn(2, 5)
+    targets = torch.tensor([[0, 1]])
+    token_weights = torch.tensor([[1.0, -1.0]])
+
+    with pytest.raises(ValueError, match="token_weights must be finite and non-negative"):
+        compute_language_model_loss(
+            ToyProjector(weight),
+            hidden,
+            targets,
+            LossOptions(implementation="full"),
+            training=False,
+            token_weights=token_weights,
+        )
+
+
+def test_z_loss_clamp_limits_regularizer():
+    hidden = torch.tensor([[[100.0, 0.0]]])
+    weight = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+    targets = torch.tensor([[0]])
+
+    loss = compute_language_model_loss(
+        ToyProjector(weight),
+        hidden,
+        targets,
+        LossOptions(
+            implementation="full",
+            z_loss_coeff=1.0,
+            z_loss_clamp=2.0,
+        ),
+        training=False,
+    )
+
+    logits = (hidden.reshape(-1, 2) @ weight).float()
+    ce = F.cross_entropy(logits, targets.reshape(-1), reduction="mean")
+    z = logits.logsumexp(dim=-1)
+    transition = torch.tensor(2.0)
+    expected_z = torch.where(
+        z.abs() <= transition,
+        z.square(),
+        2.0 * transition * z.abs() - transition.square(),
+    )
+    torch.testing.assert_close(loss, ce + expected_z.mean())
+
+
+def test_bounded_z_loss_keeps_extreme_logit_gradient():
+    hidden = torch.tensor([[[25.0, 0.0]]])
+    weight = torch.tensor([[1.0, 1.0], [0.0, 0.0]], requires_grad=True)
+    targets = torch.tensor([[0]])
+
+    loss = compute_language_model_loss(
+        ToyProjector(weight),
+        hidden,
+        targets,
+        LossOptions(
+            implementation="full",
+            z_loss_coeff=1.0,
+            z_loss_clamp=2.0,
+        ),
+        training=True,
+    )
+    loss.backward()
+
+    assert weight.grad is not None
+    assert torch.isfinite(weight.grad).all()
+    assert weight.grad[0].abs().sum() > 0
+
+
+def test_sum_reduction_supports_global_token_normalization():
+    hidden = torch.randn(1, 4, 2)
+    weight = torch.randn(2, 6)
+    targets = torch.tensor([[0, 1, 2, 3]])
+    projector = ToyProjector(weight)
+
+    loss_sum = compute_language_model_loss(
+        projector,
+        hidden,
+        targets,
+        LossOptions(implementation="chunked", reduction="sum", chunk_size=2),
+        training=True,
+    )
+    loss_mean = compute_language_model_loss(
+        projector,
+        hidden,
+        targets,
+        LossOptions(implementation="full", reduction="mean"),
+        training=False,
+    )
+
+    torch.testing.assert_close(loss_sum / targets.numel(), loss_mean)
+
+
+def test_sum_reduction_applies_token_weights():
+    hidden = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
+    weight = torch.tensor([[2.0, -1.0, 0.5], [0.0, 3.0, 1.0]])
+    targets = torch.tensor([[0, 1]])
+    token_weights = torch.tensor([[0.25, 2.0]])
+
+    loss_sum = compute_language_model_loss(
+        ToyProjector(weight),
+        hidden,
+        targets,
+        LossOptions(implementation="chunked", reduction="sum", chunk_size=1),
+        training=True,
+        token_weights=token_weights,
+    )
+
+    logits = (hidden.reshape(-1, 2) @ weight).float()
+    per_token = F.cross_entropy(logits, targets.reshape(-1), reduction="none")
+    expected = (per_token * token_weights.reshape(-1)).sum()
+    torch.testing.assert_close(loss_sum, expected)

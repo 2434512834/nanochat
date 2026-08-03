@@ -1,0 +1,91 @@
+{
+  "train_epoch_size": 600000,
+  "val_epoch_size": 30000,
+  "seed": 42,
+  "train_weight_unit": "effective_tokens",
+  "val_weight_unit": "examples",
+  "token_estimate_samples": 1024,
+  "train": [
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/sft/zh_general.train.jsonl",
+      "format": "auto",
+      "text_profile": "prose",
+      "weight": 0.45
+    },
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/sft/zh_knowledge.train.jsonl",
+      "format": "auto",
+      "text_profile": "prose",
+      "weight": 0.20
+    },
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/reasoning/zh_math_code.train.jsonl",
+      "format": "auto",
+      "text_profile": "code_math",
+      "weight": 0.15
+    },
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/sft/zh_safety_format.train.jsonl",
+      "format": "auto",
+      "text_profile": "prose",
+      "weight": 0.10
+    },
+    {
+      "task": "smoltalk",
+      "split": "train",
+      "weight": 0.08
+    },
+    {
+      "task": "mmlu",
+      "subset": "all",
+      "split": "auxiliary_train",
+      "weight": 0.02
+    }
+  ],
+  "val": [
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/sft/zh_general.val.jsonl",
+      "format": "auto",
+      "text_profile": "prose",
+      "weight": 0.35
+    },
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/sft/zh_knowledge.val.jsonl",
+      "format": "auto",
+      "text_profile": "prose",
+      "weight": 0.20
+    },
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/reasoning/zh_math_code.val.jsonl",
+      "format": "auto",
+      "text_profile": "code_math",
+      "weight": 0.25
+    },
+    {
+      "task": "local_sft",
+      "path": "/mnt/d/data/chat/sft/zh_safety_format.val.jsonl",
+      "format": "auto",
+      "text_profile": "prose",
+      "weight": 0.15
+    },
+    {
+      "task": "smoltalk",
+      "split": "test",
+      "weight": 0.03
+    },
+    {
+      "task": "mmlu",
+      "subset": "all",
+      "split": "validation",
+      "stop": 5200,
+      "weight": 0.02
+    }
+  ]
+}

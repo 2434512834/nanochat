@@ -1,0 +1,199 @@
+import pytest
+import torch
+
+from nanochat.checkpoint_manager import normalize_gpt_config_dict
+from nanochat.engine import KVCache
+from nanochat.flash_attention import flash_attn
+from nanochat.gpt import GPT
+from nanochat.gpt_config import GPTConfig
+
+
+def _tiny_config(**overrides):
+    values = dict(
+        sequence_len=8,
+        vocab_size=32,
+        n_layer=2,
+        n_head=2,
+        n_kv_head=2,
+        n_embd=16,
+        attention_pattern="full",
+        local_attention_window=0,
+        global_attention_tokens=0,
+    )
+    values.update(overrides)
+    return GPTConfig(**values)
+
+
+def test_gqa_requires_kv_heads_to_divide_query_heads():
+    with pytest.raises(ValueError, match="n_kv_head must divide n_head"):
+        _tiny_config(n_head=6, n_kv_head=4, n_embd=24).validate()
+
+
+def test_default_config_uses_full_attention_baseline():
+    cfg = GPTConfig()
+
+    assert cfg.attention_pattern == "full"
+    assert cfg.local_attention_window == 0
+    assert cfg.global_attention_tokens == 0
+    cfg.validate()
+
+
+def test_local_global_attention_must_be_explicit_and_consistent():
+    _tiny_config(
+        attention_pattern="local_global_tokens",
+        local_attention_window=4,
+        global_attention_tokens=1,
+    ).validate()
+
+    with pytest.raises(ValueError, match="global_attention_tokens is only valid"):
+        _tiny_config(attention_pattern="full", global_attention_tokens=1).validate()
+
+
+def test_removed_experimental_config_fields_are_absent():
+    cfg = _tiny_config()
+    removed = {
+        "mtp_num_predictions",
+        "hierarchical_chunk_size",
+        "hierarchical_summary_tokens",
+        "hierarchical_global_layers",
+        "hierarchical_multiscale",
+        "attention_register_tokens",
+        "qk_scale",
+    }
+
+    assert not removed & set(cfg.__dict__)
+    for field in removed:
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            _tiny_config(**{field: 1})
+
+
+def test_removed_auxiliary_forward_options_are_absent():
+    model = GPT(_tiny_config())
+    model.init_weights()
+    idx = torch.tensor([[1, 2, 3, 4]])
+
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        model(idx, idx, mtp_loss_weight=0.1)
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        model(idx, idx, summary_reconstruction_loss_weight=0.1)
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        model(idx, idx, return_loss_components=True)
+
+
+def test_checkpoint_config_rejects_removed_fields_without_migration():
+    config = GPTConfig()
+    raw = config.__dict__ | {"mtp_num_predictions": 1}
+
+    with pytest.raises(ValueError, match="Unknown GPTConfig fields: mtp_num_predictions"):
+        normalize_gpt_config_dict(raw)
+
+
+def test_forward_rejects_token_ids_outside_real_vocab():
+    model = GPT(_tiny_config())
+    model.init_weights()
+
+    with pytest.raises(ValueError, match="idx token id is outside"):
+        model(torch.tensor([[1, 2, 32]]))
+    with pytest.raises(ValueError, match="target token id is outside"):
+        model(torch.tensor([[1, 2, 3]]), torch.tensor([[1, -100, 3]]))
+
+
+def test_forward_rejects_narrow_kv_cache_lengths():
+    model = GPT(_tiny_config())
+    model.init_weights()
+    cache = KVCache(
+        batch_size=1,
+        num_heads=model.config.n_kv_head,
+        seq_len=model.config.sequence_len,
+        head_dim=model.config.n_embd // model.config.n_head,
+        num_layers=model.config.n_layer,
+        device=torch.device("cpu"),
+        dtype=model.compute_dtype,
+    )
+    cache.cache_seqlens = cache.cache_seqlens.to(dtype=torch.int16)
+
+    with pytest.raises(TypeError, match="cache_seqlens must contain int32 or int64"):
+        model(torch.tensor([[1]]), kv_cache=cache)
+
+
+def test_flash_attention_rejects_narrow_cache_lengths():
+    q = torch.randn(1, 1, 2, 4)
+    k = torch.randn(1, 1, 2, 4)
+    v = torch.randn(1, 1, 2, 4)
+    k_cache = torch.zeros(1, 4, 2, 4)
+    v_cache = torch.zeros(1, 4, 2, 4)
+    cache_seqlens = torch.zeros(1, dtype=torch.int16)
+
+    with pytest.raises(TypeError, match="cache_seqlens must contain int32 or int64"):
+        flash_attn.flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            k=k,
+            v=v,
+            cache_seqlens=cache_seqlens,
+            causal=True,
+        )
+
+
+def test_forward_default_loss_matches_full_baseline():
+    torch.manual_seed(2468)
+    model = GPT(_tiny_config())
+    model.init_weights()
+    model.train()
+    idx = torch.tensor([[1, 2, 3, 4]])
+    targets = torch.tensor([[2, 3, 4, 5]])
+
+    default_loss = model(idx, targets)
+    full_loss = model(idx, targets, loss_impl="full")
+
+    torch.testing.assert_close(default_loss, full_loss)
+
+
+def test_causal_logits_do_not_depend_on_future_tokens():
+    torch.manual_seed(1234)
+    model = GPT(_tiny_config(sequence_len=12))
+    model.init_weights()
+    model.eval()
+
+    prefix = torch.tensor([[1, 2, 3, 4]])
+    tokens_a = torch.cat((prefix, torch.tensor([[5, 6, 7, 8]])), dim=1)
+    tokens_b = torch.cat((prefix, torch.tensor([[9, 10, 11, 12]])), dim=1)
+
+    with torch.no_grad():
+        logits_a = model(tokens_a)
+        logits_b = model(tokens_b)
+
+    torch.testing.assert_close(logits_a[:, : prefix.size(1), :], logits_b[:, : prefix.size(1), :])
+
+
+def test_kv_cache_decode_matches_full_forward():
+    torch.manual_seed(5678)
+    cfg = _tiny_config(sequence_len=12)
+    model = GPT(cfg)
+    model.init_weights()
+    model.eval()
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
+
+    with torch.no_grad():
+        full_logits = model(tokens)
+        cache = KVCache(
+            batch_size=1,
+            num_heads=cfg.n_kv_head,
+            seq_len=cfg.sequence_len,
+            head_dim=cfg.n_embd // cfg.n_head,
+            num_layers=cfg.n_layer,
+            device=tokens.device,
+            dtype=model.compute_dtype,
+        )
+        decode_logits = []
+        for position in range(tokens.size(1)):
+            decode_logits.append(
+                model(
+                    tokens[:, position : position + 1],
+                    kv_cache=cache,
+                    logits_to_keep=1,
+                )
+            )
+
+    torch.testing.assert_close(full_logits, torch.cat(decode_logits, dim=1), rtol=1e-4, atol=1e-4)

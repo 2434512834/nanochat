@@ -1,0 +1,19 @@
+{
+  "schema": "nanochat.architecture_candidate_plan.v1",
+  "max_stored_parameter_delta_fraction": 0.005,
+  "candidates": [
+    {
+      "name": "mha_untied_baseline",
+      "kv_heads": 0,
+      "gqa_group_size": 0,
+      "tie_embedding": false
+    },
+    {
+      "name": "gqa2_untied_candidate",
+      "kv_heads": 0,
+      "gqa_group_size": 2,
+      "tie_embedding": false,
+      "match_baseline_parameters": true
+    }
+  ]
+}

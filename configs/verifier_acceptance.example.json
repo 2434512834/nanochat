@@ -1,0 +1,14 @@
+{
+  "schema": "nanochat.verifier_acceptance.v1",
+  "verifier_id": "replace-with-versioned-verifier-id",
+  "status": "passed",
+  "evaluated_examples": 500,
+  "metrics": {
+    "step_precision": 0.97,
+    "false_positive_rate": 0.03
+  },
+  "acceptance_criteria": {
+    "step_precision": {"operator": ">=", "threshold": 0.95},
+    "false_positive_rate": {"operator": "<=", "threshold": 0.05}
+  }
+}

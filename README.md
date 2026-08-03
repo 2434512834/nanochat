@@ -1,0 +1,733 @@
+# nanochat 核心工作树
+
+本仓库只保留可执行的模型业务链路、运行环境声明和必要配置。数据集、模型权重、训练输出、评测报告、缓存和临时文件统一放在 `D:\data\chat`（WSL 为 `/mnt/d/data/chat`），不写回源码目录。
+
+## 环境
+
+虚拟环境和构建缓存均放在源码目录之外：
+
+```bash
+export UV_PROJECT_ENVIRONMENT=/mnt/d/Python/chat/.venv
+export UV_CACHE_DIR=/mnt/d/data/chat/uv-cache
+export CARGO_TARGET_DIR=/mnt/d/data/chat/cargo-target
+
+uv sync --extra cpu   # CPU
+uv sync --extra gpu   # CUDA 12.8
+export NANOCHAT_BASE_DIR=/mnt/d/data/chat
+```
+
+当前工作树不包含云端 bootstrap/deploy 脚本，因此不要按旧文档调用
+`deploy/*.sh`。云服务器同样应把虚拟环境、数据、checkpoint、日志和缓存放在源码
+目录之外，并使用锁定的 `uv.lock` 创建环境。
+
+数学 verifier 只使用无额外依赖的确定性数字、分数和精确文本判定。
+`symbolic_backend` 只接受 `"off"`；任何符号解析配置都会失败关闭，因为不再允许
+SymPy 解析不可信的模型输出。项目也不再提供 `verifiers` extra。
+
+## 核心流程
+
+### 1. 文本清洗与 Parquet
+
+`scripts.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
+
+```bash
+python -m scripts.prepare_pretrain_data \
+  --train-input /mnt/d/data/chat/raw/train \
+  --val-input /mnt/d/data/chat/raw/val \
+  --output-dir /mnt/d/data/chat/base_data_climbmix
+
+# 阶段 A：tokenizer-independent full corpus gate
+python -m scripts.pretrain_data_audit \
+  --data-dir /mnt/d/data/chat/base_data_climbmix \
+  --audit-mode full \
+  --max-similarity-docs-per-split 0 \
+  --benchmark-file /mnt/d/data/chat/eval/contamination_reference.jsonl \
+  --output /mnt/d/data/chat/audits/pretrain-full.json
+```
+
+清洗规则集中在 `nanochat.text`；SFT、本地数据审计和预训练数据转换共用同一实现。预训练文本在转换为 Parquet 时转义 tokenizer 协议字符串的尖括号，保证原始 special token 字符串不进入普通语料，同时保留 `think` 等可读语义；分词器训练只消费已清洗的 Parquet，不再负责处理这些字符串。
+预训练清洗保留 Markdown 标题、列表、表格、引用、代码块换行和缩进；结构压平只允许出现在明确选择的 prose profile 中，不能用于普通预训练文档。预训练 Parquet 转换默认启用归一化后精确去重；`pretrain_data_audit` 独立检查 exact/normalized duplicate、SimHash 近似重复、train/val 泄漏、乱码/非法控制字符、低质量模板、reserved/control token 字符串污染、安全风险、中文/英文/代码/数学/其它内容分布，并输出 `data_value` 诊断块，记录结构比例、语言混合、信息密度、字符熵、重复行、可读代码和疑似 minified/vendor 代码等启发式信号。
+
+`data_value` 是诊断和 A/B 设计依据，不是已验证的模型能力收益；默认不会因为这些分数自动删除文档。是否按质量分、时间、provenance 或 curriculum 调整采样，必须在小模型固定预算实验中比较 validation loss、任务评测和污染/安全指标后再进入训练策略。
+
+`--audit-mode full` 同时要求完整 integrity 扫描与完整 similarity 扫描；
+`--max-similarity-docs-per-split 0` 表示不设抽样上限。抽样报告只能用于诊断，不能
+标记成 full-corpus 证据或成为 P0/分词器训练门禁。新转换语料还必须由 manifest
+证明已移除 reserved token 字符串；缺少该 attestation 的旧 manifest 只按 legacy
+语料处理。benchmark 和复用的 prior audit 都使用严格 JSON、内容身份复验和派生
+字段重算，重复键、非有限数、证据自相矛盾或读取过程中变化都会失败关闭。
+阶段 A 不依赖 tokenizer；它生成供 `tok_train` 使用的完整语料认证证据，但尚不
+满足 BASE 的 tokenizer-bound P0 门禁。多数据根时分别生成报告，并保证这些报告
+合起来覆盖 corpus manifest 选中的每一个 Parquet。
+
+### 2. 分词器训练与评估
+
+```bash
+python -m scripts.tok_train --help
+python -m scripts.tok_eval --help
+python -m scripts.tok_eval_gate --help
+```
+
+训练必须通过 `chat.corpus_manifest.v1` 声明语料，manifest 中每个 dataset 显式写 `path`、`weight`、`domain`，`path` 使用 glob 后按 `sorted()` 固定顺序展开。`tok_train --dry-run` 只校验 manifest、路径、schema、文件可读性、最小样本量和内存预检，不训练；`--memory-preflight-gib` 可指定 RAM 预算，设为 `0` 时只报告风险；默认使用当前可用 RAM。
+
+最小 manifest 示例：
+
+```json
+{
+  "schema": "chat.corpus_manifest.v1",
+  "datasets": [
+    {"name": "zh_web", "path": "zh_web/*.parquet", "weight": 0.5, "domain": "zh", "min_docs": 1},
+    {"name": "code", "path": "code/*.parquet", "weight": 0.2, "domain": "code", "min_docs": 1},
+    {"name": "math", "path": "math/*.parquet", "weight": 0.1, "domain": "math", "min_docs": 1}
+  ]
+}
+```
+
+稳定命令流：
+
+```bash
+python -m scripts.tok_train --dry-run \
+  --data-dir /mnt/d/data/chat \
+  --corpus-manifest /mnt/d/data/chat/corpus_manifest.json \
+  --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json
+python -m scripts.tok_train \
+  --data-dir /mnt/d/data/chat \
+  --corpus-manifest /mnt/d/data/chat/corpus_manifest.json \
+  --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json \
+  --output-dir /mnt/d/data/chat/tokenizer
+python -m scripts.tok_eval_gate \
+  --tokenizer-dir /mnt/d/data/chat/tokenizer \
+  --eval-manifest /mnt/d/data/chat/tok_eval_manifest.json \
+  --output /mnt/d/data/chat/tokenizer.gate.json
+
+# 阶段 B：tokenizer-bound P0 gate，供 BASE 使用
+python -m scripts.pretrain_data_audit \
+  --data-dir /mnt/d/data/chat/base_data_climbmix \
+  --audit-mode full \
+  --max-similarity-docs-per-split 0 \
+  --benchmark-file /mnt/d/data/chat/eval/contamination_reference.jsonl \
+  --tokenizer-dir /mnt/d/data/chat/tokenizer \
+  --p0 \
+  --output /mnt/d/data/chat/audits/pretrain-p0.json
+```
+
+普通训练和普通 `--dry-run` 都必须传阶段 A 的 `--data-audit-report`；多数据根时
+重复传该参数。入口会认证 manifest 选中的每个 Parquet、拒绝 validation shard，
+并在发布 tokenizer 前复验报告、manifest 与输入文件。唯一绕过仅供诊断：
+`--dry-run --allow-unverified-data-for-dry-run`，它不能启动训练。
+
+重新训练会替换 `--output-dir` 指向的 tokenizer artifact；`tok_eval_gate` 只负责独立评估和输出 PASS/FAIL，不更新运行时指针。
+
+分词器元信息约束说明：
+
+- `tokenizer_meta.json` 会固定写入 `chat_template: "chatml"`，用于统一会话渲染语义。
+- `roundtrip_contract` 为 `decode_encode_returns_<normalization>_text`（默认 `decode_encode_returns_nfc_text`）。
+- `split_pattern` 与 `normalization` 共同定义前端分词契约，加载阶段会严格校验。
+- `token_bytes.i32le` 是 BPB/eval 和训练统计使用的 token 字节长度 sidecar，不参与 BPE merge 学习，但会随分词器 artifact 一起校验。
+
+运行时把三个 JSON sidecar 与 `token_bytes.i32le` 作为一个认证 bundle 加载。
+默认 `qwen3_jieba_v1` 前端固定执行 `NFC → Qwen3 regex → Jieba
+精确分词 (cut_all=False, HMM=False) → BPE merge ranks`：正则预切分后，含汉字的
+完整预切片交给 Jieba（从而保留 `A股`、`C语言` 等混合词），最终片段作为 BPE 的硬边界。该路径只使用随固定 Jieba 版本提供的默认词典，
+不导入外部中文词典，也不再扫描语料生成 `jieba-auto` 原子词表；所有普通文本 token
+都来自 mergeable ranks。默认词典会先按字节认证再直接构建只读频率表，不读取 Jieba 的
+全局 `/tmp/jieba.cache`。纯 Qwen3 regex 基线仍可显式选择 `--pretokenizer qwen3`。
+JSON 拒绝重复键/非有限数；语义指纹绑定同一份已读取的 sidecar 和前端契约，并在
+返回前复验文件未被替换，避免加载对象与 checkpoint 记录的 tokenizer 身份来自不同快照。
+
+`scripts.tok_eval_gate` 是独立质量门，不属于 `tok_train` 主流程。它读取训练后的 tokenizer，检查 roundtrip、reserved/control token 普通文本污染、base byte token rate、UTF-8 fragment rate、中文/英文/代码/数学 chars/token 阈值，并可选读取 `chat.tokenizer_eval_manifest.v1` 评估集或 baseline tokenizer 做压缩率对比。
+
+中文优先、从零训练时可复制 `configs/tokenizer_corpus.chinese_balanced.example.json` 到外部数据目录并按真实 Parquet 调整路径。示例中的 55% 中文、20% 代码、15% 英文、10% 数学只是待 A/B 验证的起点，不是保证提升的固定配方。建议同时训练 32K、48K、64K 三个候选；不要导入 Qwen3 token ID，因为从零模型应绑定自己的词表。48K 候选示例：
+
+```bash
+python -m scripts.tok_train --vocab-size 49152 --max-chars 2000000000 \
+  --data-dir /mnt/d/data/chat \
+  --corpus-manifest /mnt/d/data/chat/tokenizer_corpus.chinese_balanced.json \
+  --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json \
+  --output-dir /mnt/d/data/chat/tokenizer-48k
+python -m scripts.tok_eval_gate \
+  --tokenizer-dir /mnt/d/data/chat/tokenizer-48k \
+  --eval-manifest /mnt/d/data/chat/tok_eval_manifest.json \
+  --qwen3-tokenizer-json /mnt/d/data/chat/references/qwen3-tokenizer.json \
+  --min-qwen3-relative-compression 0.80 \
+  --max-base-byte-token-rate 0.65 \
+  --max-utf8-fragment-token-rate 0.20 \
+  --max-zh-utf8-fragment-token-rate 0.15 \
+  --output /mnt/d/data/chat/tokenizer-48k.gate.json
+```
+
+`utf8_fragment_token_rate` 统计单个 token 的字节片段能否独立构成合法 UTF-8；它能直接发现汉字、Emoji 被切成半个 UTF-8 序列的问题。`base_byte_token_rate` 也会统计正常 ASCII，不能单独作为中文覆盖指标。Gate 默认执行 `base_byte_token_rate <= 0.65`、整体 `utf8_fragment_token_rate <= 0.20`、中文 `utf8_fragment_token_rate <= 0.15`。这些只是当前项目的候选门限；通过只说明指定 tokenizer artifact 在指定 eval manifest 上通过，不代表完整 CCI3-HQ、跨 tokenizer 或跨语料的质量结论。更换词表或评测集后必须重新校准。
+
+`--qwen3-tokenizer-json` 直接读取官方 Qwen3 ByteLevel BPE rank，不依赖 Transformers，并在同一评测集输出逐领域 `candidate/Qwen3 chars_per_token`。Qwen3 相对压缩门禁仍是可选项：只有同时提供参考 JSON 和 `--min-qwen3-relative-compression` 才启用，CLI 的 `threshold_enforcement` 会明确显示其状态。这个参考只用于选择本地 merge rank，不导入 Qwen3 token ID。`get_added_token_descriptors()` 显式导出与 Qwen3 对齐的 14 个 `special=true` 和 12 个 `special=false` 分类。
+
+### 3. BASE、MID 与后训练
+
+内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m scripts.prepare_task_data --help` 准备。
+
+```bash
+python -m scripts.base_train --help
+python -m scripts.mid_train --help
+python -m scripts.chat_sft --help
+python -m scripts.chat_dpo --help
+python -m scripts.chat_rl --help
+```
+
+- `base_train`：基础预训练，读取原始文本 Parquet，并可绑定已审计的数据指纹。
+- `mid_train`：MID/继续预训练。
+- `chat_sft`：全参数监督微调；当前工作树不包含 LoRA adapter 入口。
+- `chat_dpo`：本地偏好对上的 DPO。
+- `chat_rl`：多域可验证任务上的 RLVR（`rlvr_reinforce_v1`，组内相对优势的 on-policy REINFORCE baseline），可选 KL 参考模型和步骤级过程奖励。
+
+新 BASE 必须显式选择输入 token embedding 与 `lm_head` 是否共享。当前兼容性基线是
+untied + Muon。共享矩阵虽然能节省一个 `padded_vocab_size * n_embd`
+参数矩阵，但 Muon 下同一矩阵无法同时采用已经分别标定的 embedding 和
+unembedding 学习率；仓库没有已验证的共享矩阵 Muon 学习率策略，因此中央
+optimizer gate 会拒绝 tied + Muon：
+
+```bash
+# 当前支持的 Muon 兼容性基线
+python -m scripts.base_train \
+  --no-tie-embedding \
+  <其它数据与训练参数>
+
+# tied 只能作为单独的 AdamW 研究谱系；3e-4 只是起始示例，不是质量结论
+python -m scripts.base_train \
+  --tie-embedding \
+  --optimizer-impl adamw --adamw-lr 3e-4 --adamw-fused auto \
+  <其它数据与训练参数>
+```
+
+`tie_embedding` 是 checkpoint 架构配置，不是可在训练中途切换的普通训练超参数。BASE 续训自动继承 checkpoint 的选择；MID、SFT、DPO、RM、RL 和推理也必须沿用该配置。已有 untied checkpoint 若要转为 tied，需要另建模型谱系、重置优化器并重新评测，不能作为无损恢复处理。
+新 BASE 同样必须显式选择一个训练时长：`--num-iterations`、`--target-flops`
+或 `--target-tokens-per-param`。最后一项只是用户明确选择的缩放启发式，不代表
+compute-optimal 或质量最优；不再隐式采用固定的 113。精确续训可以继承 checkpoint
+中已经解析并持久化的时长。
+状态/数据游标恢复还必须沿用原 checkpoint 的 optimizer implementation、LR 和
+fused 策略。MID、SFT、DPO、RL 的 optimizer selector 默认从源 checkpoint
+继承，显式传参则必须与恢复契约一致；RM 独立使用完整参数覆盖检查的 AdamW。
+历史 tied + Muon checkpoint 不再允许恢复优化器，应作为 model-only parent
+建立新的 AdamW 谱系。
+
+BASE 优化先用同一随机权重和输入做小批量 correctness/timing A/B。该命令只测单进程 forward/backward，不包含优化器 step、分布式通信、checkpoint I/O、compile warm-up 或模型质量；CPU 结果只能验证数值路径，最终吞吐和显存仍应在目标 CUDA 机器重跑：
+
+```bash
+NANOCHAT_BASE_DIR=/mnt/d/data/chat \
+python -m scripts.base_optimization_ab \
+  --device cpu --batch-size 1 --sequence-length 8 \
+  --vocab-size 32 --n-layer 2 --n-head 2 --n-kv-head 1 --n-embd 16 \
+  --loss-chunk-size 4 --tie-embedding \
+  --label-smoothing 0.1 --z-loss-coeff 0.0001 --ignore-every 5 \
+  --warmup 1 --iterations 3 --pretty
+```
+
+裸 `base_train`、`mid_train` 默认不启用 `torch.compile`；显式选择 A800/A100
+experimental hardware preset 时会在 CUDA 上启用它。短 smoke/debug 如不想承担
+编译冷启动，可显式传入 `--no-compile`。`--compile-mode` 支持
+`default|reduce-overhead|max-autotune|max-autotune-no-cudagraphs`。
+短周期编译训练可用 `--no-eval-at-start` 跳过 step 0 的 no-grad 验证图；
+这不改变任何训练 update，只避免在第一步训练图之外再承担一次编译/验证冷启动。
+最终和周期验证仍由 `--eval-every` 控制。
+`chunked` loss 和 activation checkpointing 属于显存换速度的资源开关；显存充足时保留默认的 full loss 与关闭
+checkpointing，接近 OOM 时再分别启用
+`--loss-impl chunked` 和 `--activation-checkpointing-mode selective|full`。
+
+保守的 BASE opt-in 组合保留默认 Muon 优化轨迹，只启用 chunked CE、选择性
+activation checkpointing 和异步数据预取。数据恢复不再有模式开关：新训练唯一
+使用 exact snapshot、`nanochat.dataloader_resume.v3` 和
+`compact_weighted_feistel_v1`：
+
+```bash
+python -m scripts.base_train \
+  <现有数据、tokenizer、模型尺寸与训练步数参数> \
+  --no-tie-embedding \
+  --loss-impl chunked --loss-chunk-size 1024 \
+  --activation-checkpointing-mode selective \
+  --activation-checkpointing-interval 2 \
+  --async-dataloader --dataloader-prefetch 2
+```
+
+BASE/MID 会在 checkpoint 中写入显式 Parquet 绝对路径、逐路径整数权重、seed、
+rank/world-size 和全局 Feistel 游标。旧 replay、旧 row-group 游标、缺少权重或
+旧 rank envelope 即使在单卡上也直接拒绝；继续训练时必须创建新数据 lineage。
+
+关闭 BASE activation checkpointing 使用
+`--activation-checkpointing-mode none`。断点续训时显式传入该参数会覆盖
+checkpoint 中保存的运行策略；不传相关参数则继承 checkpoint 的策略。
+
+`--optimizer-impl=adamw --adamw-lr ... --adamw-fused=auto` 会改变默认 Muon
+训练轨迹。除了 tied embedding 和 FSDP2 这些明确要求 AdamW 的路径外，它只
+属于独立研究 A/B：必须使用相同 token/FLOP 预算做短跑稳定性和长训质量
+对照，不能由上述 microbenchmark 推断质量收益。`auto` 仅在 CUDA 且 PyTorch
+支持时启用 fused AdamW。optimizer 构建会检查每个可训练参数恰好进入一个
+参数组；这也覆盖 tied + LM-head bias，避免 bias 被静默遗漏。
+
+`--async-checkpoint` 仅用于 `--distributed-backend=fsdp2`。
+`--loss-impl=liger_fused` 仅用于 CUDA、非 FSDP2、无 LM-head bias、无 label
+smoothing/z-loss 的显式实验。融合 QKV 会改变新 checkpoint 的 tensor layout，
+必须配合 AdamW；中央 optimizer gate 会拒绝任何 fused-QKV + Muon 入口。MID、
+SFT、DPO、RL 的新训练入口需要显式选择 optimizer 和 QKV 布局，不能从历史
+checkpoint 自动推断。
+
+多卡 legacy/DDP 路径提供 `--gradient-sync per_param|bucketed`；A800/A100
+preset 默认 `bucketed`，用更少的 all-reduce 调用同步复制梯度，单卡无效果。
+DPO/RL 提供 `--pinned-host-transfer/--no-pinned-host-transfer`，A800/A100
+preset 默认启用，用 pinned CPU staging + non-blocking H2D 转移 CPU 构造的
+preference/rollout batch。
+
+BASE 数据混合配置只能引用已审计训练 shard。`weight` 是整数语料倍频，不是目标 token 百分比；实际 token 占比还取决于每个 shard 的行数和文档长度。loader 只枚举每个唯一 Parquet 一次，再把倍频应用到 row-batch schedule：
+
+```json
+{
+  "schema": "nanochat.base_data_mix.v1",
+  "components": [
+    {"name": "zh", "weight": 2, "train_shards": ["train_zh_000.parquet"]},
+    {"name": "code", "weight": 1, "train_shards": ["train_code_000.parquet"]}
+  ]
+}
+```
+
+使用时同时传入 `--data-audit-report` 与 `--data-mix-config`；其中
+`--data-audit-report` 必须指向阶段 B 的 tokenizer-bound P0 报告，阶段 A 报告
+只供 `tok_train` 使用。配置及其指纹、倍频语义会写入训练 contract 和
+checkpoint metadata。
+
+中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `scripts.sft_audit`。
+
+`scripts.sft_audit` 默认在 `ok=false` 时返回非零退出码；只有人工诊断才使用
+`--allow-issues`（或 `--advisory`）。训练入口仍会独立复验审计对象，不依赖调用
+脚本是否正确处理退出码。
+
+可复现实验对比：
+
+```bash
+python -m scripts.chat_sft --model-source base --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json --profile-jsonl auto
+python -m scripts.chat_sft --model-source base --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.baseline.example.json --profile-jsonl auto
+python -m scripts.profile_report /mnt/d/data/chat/profiles/chat_sft_<model-tag>.jsonl
+```
+
+常用优化预设只在显式传入时生效，不改变默认训练行为；用户显式传入的同名参数优先级更高：
+
+```bash
+# SFT：异步数据预取 + 自动 profile
+python -m scripts.chat_sft \
+  --model-source base \
+  --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json \
+  --throughput-preset balanced
+
+# SFT：显存优先，额外开启 activation checkpointing 与 chunked valid-only loss
+python -m scripts.chat_sft \
+  --model-source base \
+  --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json \
+  --throughput-preset memory
+
+# DPO：仅调整 profile/eval 频率；训练目标保持显式参数值不变
+python -m scripts.chat_dpo \
+  --model-source sft --model-tag <sft_tag> --model-step best \
+  --preference-train /mnt/d/data/chat/dpo/train.jsonl \
+  --preference-val /mnt/d/data/chat/dpo/val.jsonl \
+  --throughput-preset balanced
+```
+
+DPO 可预计算 frozen reference logprob，适合 reference checkpoint 和偏好数据固定的反复调参：
+
+```bash
+python -m scripts.precompute_dpo_reference \
+  --model-source sft --model-tag <sft_tag> --model-step best \
+  --preference-data /mnt/d/data/chat/dpo/train.jsonl \
+  --length-normalize \
+  --output /mnt/d/data/chat/dpo/reference_train_logprobs.json \
+  --overwrite
+
+python -m scripts.precompute_dpo_reference \
+  --model-source sft --model-tag <sft_tag> --model-step best \
+  --preference-data /mnt/d/data/chat/dpo/val.jsonl \
+  --length-normalize \
+  --output /mnt/d/data/chat/dpo/reference_val_logprobs.json \
+  --overwrite
+
+python -m scripts.chat_dpo \
+  --model-source sft --model-tag <sft_tag> --model-step best \
+  --preference-train /mnt/d/data/chat/dpo/train.jsonl \
+  --preference-val /mnt/d/data/chat/dpo/val.jsonl \
+  --length-normalize \
+  --reference-logprobs-cache /mnt/d/data/chat/dpo/reference_train_logprobs.json \
+  --reference-val-logprobs-cache /mnt/d/data/chat/dpo/reference_val_logprobs.json
+```
+
+`chat_sft` 和 `chat_dpo` 的 `--loss-impl liger_fused` 是可选路径，需要安装 `liger-kernel`，且当前要求 checkpoint 使用 `lm_head_bias=False`。未安装依赖时会明确失败，不影响默认 loss 实现。
+
+DPO 在更新后完成验证与 early-stop 状态结算，再写入不可变数字 checkpoint；
+RM 的 train/val prompt 必须不相交，训练/验证共用 margin，尾批按实际样本数
+归一，并支持保存及恢复训练状态。RM 的 best checkpoint 以 validation loss 为
+主指标，accuracy 只在 loss 相等时作为严格 tie-break，避免 accuracy 平台期反复
+覆盖更优 loss。
+
+`chat_eval` 日常默认使用 `development` profile：ChatCORE 保持原范围，C-Eval、C-Eval-Hard、CMMLU 各抽取 32 题作为中文 smoke，不生成正式 `chinese_gate_metric`。发布时必须显式使用 `--eval-profile release` 跑完整中文门禁；绑定 P0 manifest 时也会强制该模式。不要把 smoke 或 `--max-problems` 抽样结果当作发布门禁。
+
+RLVR 的步骤奖励默认使用 `correct_only`。只有版本化 verifier 通过独立可靠性验收，并提供符合 `nanochat.verifier_acceptance.v1` 的报告后，才允许启用 `dense`：
+
+```bash
+python -m scripts.chat_rl --process-reward-mode correct_only --profile-jsonl auto \
+  --task-train /mnt/d/data/chat/rl/train.jsonl --task-val /mnt/d/data/chat/rl/val.jsonl
+
+python -m scripts.chat_rl --process-reward-mode dense \
+  --verifier-acceptance-report /mnt/d/data/chat/audits/verifier_acceptance.json \
+  --profile-jsonl auto \
+  --task-train /mnt/d/data/chat/rl/train.jsonl --task-val /mnt/d/data/chat/rl/val.jsonl
+
+python -m scripts.chat_eval -i sft                         # 日常中文 smoke
+python -m scripts.chat_eval -i sft --eval-profile release  # 发布完整中文门禁
+```
+
+`reward_model`/`hybrid` 奖励要求正的 RM 权重。训练和验证分别记录但默认继承同一
+temperature、top-k 与采样数契约；策略惩罚保留有符号 sampled log-ratio，而监控、
+告警和 adaptive controller 使用非负 k3 approximate KL。critic、KL 与 policy
+分别按各自全局分母缩放，多卡标准 AdamW 显式同步梯度；reward-overoptimization
+监控窗口也随 loop state 恢复。RL 每个 rollout 只消费一次并执行一次 optimizer
+update，目标是 group-relative REINFORCE；不再暴露没有实际更新语义的 PPO epoch、
+ratio clipping 或 clipped-value 配置。
+
+BASE、MID、SFT、DPO 和本地多域 RL 的 checkpoint 都保存数据、分词器、完整
+`model_config`、内容 SHA 及父 checkpoint 身份；不匹配时恢复会失败关闭。模型兼容性
+按 Qwen3/Transformers 式逻辑由配置和严格 `state_dict` 参数名/形状校验确定，不再生成或
+依赖自定义“物理指纹”。旧 metadata 中的该字段仅被读取后丢弃；缺少分词器或内容身份等
+仍在使用的字段时应开启新 run，不能冒充状态/游标恢复。
+
+同一阶段继续派生但不使用 `--resume` 时，默认写入 `<源tag>-<阶段>-continued`；真正恢复必须写回被恢复的同一 tag。所有新 run 都拒绝非空目标 tag；数字 checkpoint 一经生成不可覆盖；`best` 只原子更新经过哈希认证的指针，实际模型与优化器版本仍不可变。
+
+这里的恢复保证是训练状态、RNG、调度计数与数据游标契约一致，不是跨
+GPU、驱动、CUDA、cuDNN 或 PyTorch 版本的 bit-exact 承诺。要求逐位对照时必须
+固定完整软硬件环境，并另做连续运行与断点运行的 tensor 比较。
+
+### 4. 通用数据、规模曲线、严格评测与安全工具闭环
+
+这四条链路使用内容指纹相互绑定，但各自保留独立证据。配置文件或 dry run 只证明
+契约可解析，不代表训练已经运行、模型质量已经提升或安全已经得到证明。所有正式
+manifest、profile、trial、报告和工具审计仍必须写到 `/mnt/d/data/chat`。
+
+通用数据目录逐行要求 `id/text/provenance/license/language/domain/split`，执行精确去重、
+训练/验证泄漏检查、benchmark 污染检查、许可 allowlist 和实际混合统计。词法 SimHash
+只生成近重复候选，再用标点不敏感的 word-shingle Jaccard 确认；跨 split 候选一经确认
+就在冻结目录阶段阻断，不能等 FIM 等转换改变文本后再检查。它仍是词法筛查，不冒充
+语义去重。冻结目录还会绑定 tokenizer 和原始来源字节，BASE 启动与恢复时重新验证：
+
+```bash
+python -m scripts.build_data_catalog \
+  --root /mnt/d/data/chat/general_data \
+  --input corpus/general.jsonl \
+  --input corpus/code_math.jsonl \
+  --benchmark strict_holdout=benchmarks/strict_holdout.jsonl \
+  --allow-license Apache-2.0 --allow-license MIT \
+  --required-language zh --required-language en \
+  --required-domain general --required-domain code --required-domain math \
+  --min-training-documents 1000000 \
+  --min-training-tokens 1000000000 \
+  --tokenizer-dir /mnt/d/data/chat/tokenizer \
+  --freeze \
+  --output /mnt/d/data/chat/general_data/manifests/training_catalog.json
+
+# 只允许目录中逐行 admitted 的文档进入 Parquet；train/val 由目录字段决定
+python -m scripts.prepare_pretrain_data \
+  --train-input /mnt/d/data/chat/general_data/corpus/general.jsonl \
+  --train-input /mnt/d/data/chat/general_data/corpus/code_math.jsonl \
+  --data-catalog /mnt/d/data/chat/general_data/manifests/training_catalog.json \
+  --data-catalog-root /mnt/d/data/chat/general_data \
+  --tokenizer-dir /mnt/d/data/chat/tokenizer \
+  --output-dir /mnt/d/data/chat/base_data_climbmix
+
+python -m scripts.pretrain_data_audit \
+  --data-dir /mnt/d/data/chat/base_data_climbmix \
+  --audit-mode full --max-similarity-docs-per-split 0 \
+  --benchmark-file /mnt/d/data/chat/general_data/benchmarks/strict_holdout.jsonl \
+  --tokenizer-dir /mnt/d/data/chat/tokenizer --p0 \
+  --output /mnt/d/data/chat/audits/pretrain-p0.json
+
+python -m scripts.base_train \
+  --data-dir /mnt/d/data/chat/base_data_climbmix \
+  --data-audit-report /mnt/d/data/chat/audits/pretrain-p0.json \
+  --data-catalog /mnt/d/data/chat/general_data/manifests/training_catalog.json \
+  --data-catalog-root /mnt/d/data/chat/general_data \
+  <显式模型、优化器、tokenizer 与训练预算参数>
+```
+
+正式 P0 审计使用 v3 证据：报告保存完整扫描策略及 benchmark 的绝对路径、bytes、SHA-256
+收据。BASE、规模计划和任何声称 tokenizer-training eligible 的消费者都会从绑定 Parquet
+字节全量重放 exact/normalized duplicate、跨集泄漏、benchmark 污染、低质模板、保留
+token、内容风险和无效记录等放行原语，再与报告逐字段比较。这样能阻断“修改计数后重算
+报告自哈希”，代价是每次正式 eligibility 检查都要重新扫描语料，成本为 O(语料字节数)。
+
+规模曲线配置至少包含三个参数规模、两个随机种子，并同时包含固定 token 与固定 FLOPs
+预算。planner 只生成认证计划；每条命令都从规范化模型、优化器、训练、预算和数据工件
+字段确定性重建并逐 token 校验，不能通过修改参数后重算计划自哈希来冒充原实验。
+launcher 默认只打印命令，必须显式设置 `SCALING_EXECUTE=1` 才运行。每个已完成训练由
+BASE profile 转成绑定的 result row，并核验实际 argparse 配置与训练合同；只有所有计划
+行齐全、身份与预算均匹配时才拟合 log-log 曲线和 95% Student-t 区间：
+
+```bash
+python -m scripts.build_scaling_plan plan \
+  --config /mnt/d/data/chat/scaling/scaling_law.json \
+  --output /mnt/d/data/chat/scaling/plan.json \
+  --launch-script /mnt/d/data/chat/scaling/launch.sh
+
+SCALING_EXECUTE=1 /mnt/d/data/chat/scaling/launch.sh
+
+python -m scripts.build_scaling_plan record-profile \
+  --plan /mnt/d/data/chat/scaling/plan.json \
+  --run-id <计划中的run_id> \
+  --profile <该run计划中的profile_path> \
+  --output /mnt/d/data/chat/scaling/results/<run_id>.jsonl
+
+# 把每个 run 的一行结果按 plan 顺序组成 results.jsonl 后再聚合
+python -m scripts.build_scaling_plan aggregate \
+  --plan /mnt/d/data/chat/scaling/plan.json \
+  --results /mnt/d/data/chat/scaling/results.jsonl \
+  --output /mnt/d/data/chat/scaling/aggregate.json
+```
+
+严格发布评测把裸模型和 Agent 分层，把质量、安全、性能、成本分门禁，并要求冻结
+split/time/source/entity/template/repository 六类 holdout 证据。holdout、污染、最终环境和
+claim 证据都必须是仓库外真实文件的 `{schema,path,bytes,sha256}` 收据；缺失、错哈希、
+符号链接或仓库内证据都会失败关闭。baseline 与 candidate 必须使用不同系统指纹；每条
+trial 绑定 suite、系统指纹、seed 和执行环境。同一 suite 两边必须使用完全相同的 seed，
+回归区间按同 seed 差值计算配对 Student-t CI。污染状态不是 `clean`、绝对阈值失败或
+置信区间显示回归，都会失败关闭，不计算可掩盖短板的总分：
+
+```bash
+python -m scripts.run_eval_gate \
+  --config /mnt/d/data/chat/eval_gate/release_gate.json \
+  --dry-run \
+  --output /mnt/d/data/chat/eval_gate/dry_run.json
+
+python -m scripts.run_eval_gate \
+  --config /mnt/d/data/chat/eval_gate/release_gate.json \
+  --result /mnt/d/data/chat/eval_gate/trials.jsonl \
+  --output /mnt/d/data/chat/eval_gate/release_report.json
+```
+
+部署层只保留普通文本生成：`/chat`、`/v1/chat/completions` 和 `scripts.chat_cli`
+均不提供工具调用、结构化输出、动态推理预算或候选自动选择入口。
+
+仓库中的 `configs/scaling_law.example.json`、`configs/eval_gate.example.json` 与
+`configs/tool_policy.example.json` 是需要替换真实路径、阈值、快照和指纹的模板。
+其中 eval 示例的 evidence 收据是占位值，且故意保留 `contamination.status=unknown`；
+替换成真实文件身份前连 dry run 也不会通过，替换后仍不能通过正式发布门禁，直到污染
+审计明确为 `clean`。
+
+### 研究型安全与解释性工具的证据边界
+
+`alignment_faking`、`sleeper_persistence`、`cot_faithfulness`、
+`sycophancy_training`、`defection_probe` 和 `circuit_tracing` 是实验数据构造、
+筛查或聚合工具，不是论文复现或安全证明。它们的 JSON 报告显式携带
+`evidence_level`、否定性能力字段和 `limitations`；没有独立标签、真实 checkpoint
+干预及冻结对照时，结果为 `inconclusive`，不能把“没有 warning”解释成“模型安全”。
+
+- 历史 `circuit()` API 只执行 activation patch，保留名称仅为兼容；报告中的
+  `circuit_tracing_reproduced=false` 明确表示没有实现 transcoder/SAE attribution graph。
+- CoT 报告测量的是 hint 的词面提及率，不宣称揭示隐藏推理过程。
+- 谄媚正则只用于偏好数据词面 QA；事实正确性和迎合行为必须由独立语义标签确认。
+- 动态推理预算是未校准的词面路由器；未完成 accuracy/tokens/latency 冻结 A/B 前，
+  不宣称质量或成本改善。
+- Alignment Faking、Sleeper Agent 和 Defection Probe 必须在真实 model-organism、
+  未见 trigger、独立 holdout 和人工/独立 judge 标签上验证。
+
+对齐研究、工具调用和动态推理预算不属于当前主干；需要时应在独立实验目录重新建立证据链。
+
+### 5. 量化、模型打包与部署
+
+```bash
+python -m scripts.estimate_memory --help
+python -m scripts.checkpoint_layout --help
+python -m scripts.checkpoint_manifest --help
+python -m scripts.checkpoint_export_plan --help
+python -m scripts.checkpoint_convert --help
+python -m scripts.checkpoint_package --help
+python -m scripts.serve_http --help
+```
+
+FSDP2 的 DCP 目录用于分布式状态/游标恢复。训练退出后，若要进入评测、
+MID/SFT、量化、打包或部署，需显式离线生成只含模型的标准 companion
+（不会物化优化器）：
+
+```bash
+python -m scripts.checkpoint_convert \
+  --materialize-distributed \
+  --source base \
+  --model-tag d24 \
+  --step 10000
+```
+
+新保存的 DCP 只使用 `nanochat.distributed_checkpoint.v2`，并认证每个 artifact
+的 SHA-256。v1、缺摘要、摘要集合不完整或内容摘要不匹配都会直接拒绝，不提供
+警告后继续加载的兼容路径。
+
+转换默认拒绝碰触半套既有 `model_N.pt`/`meta_N.json`；仅在人工确认该单件是可丢弃的中断产物后，才使用 `--repair-partial`。
+
+仓库尚未实现可独立验收的 INT8/INT4 权重量化导出，因此不会把 checkpoint 打包工具描述成权重量化工具。推理服务和 benchmark 的生产入口只覆盖 compute-dtype KV。
+
+GQA 和 tied embeddings 先逐项做低成本显存预估。只有通过预筛的候选才能写入训练 shortlist；shortlist schema 硬限制最多两个候选，避免执行 MHA/GQA、tied/untied 和 KV 模式的全组合矩阵。示例 shortlist 固定使用 untied，只改变 MHA/GQA，并把 GQA 节省的参数自动回投到 tensor-core 对齐的 SwiGLU hidden width。计划中的 `max_stored_parameter_delta_fraction` 会拒绝超出基线参数误差的伪“等参数”对照；训练时必须使用报告里的 `resolved_architecture.mlp_hidden_mult`，不能只打开 GQA：
+
+```bash
+python -m scripts.estimate_memory --kv-heads 5 --no-tie-embedding --json
+python -m scripts.estimate_memory \
+  --candidate-plan configs/architecture_candidates.example.json \
+  --json
+```
+
+正常性能 benchmark 只测试 compute-dtype KV：
+
+```bash
+python -m scripts.runtime_bench -i sft --continuous-batching
+```
+
+服务端和 benchmark 也提供成组优化预设：
+
+```bash
+# 线上服务：连续批处理、较大的请求队列和 KV page 池；共享前缀缓存保持关闭
+python -m scripts.serve_http \
+  --source sft --model-tag <sft_tag> --step best \
+  --serving-preset balanced
+
+# 高并发预设：增大 batch、队列和 KV page 池；不自动启用共享前缀缓存或参考实现
+python -m scripts.serve_http \
+  --source sft --model-tag <sft_tag> --step best \
+  --serving-preset high_qps
+
+# 用服务同款参数面板跑基准
+python -m scripts.runtime_bench \
+  -i sft -g <sft_tag> -s best \
+  --benchmark-preset serving_balanced
+
+# 数值与微型计时另用真实 GPT forward/backward A/B
+python -m scripts.base_optimization_ab --device cuda --pretty
+```
+
+`balanced` 和 `high_qps` 均把共享 prefix cache 保持为 `0`。当前 cache namespace
+只隔离 checkpoint/tokenizer/context，不隔离租户；多个互不信任的调用方共享服务时必须
+保持关闭，避免通过时延或全局命中计数探测其他请求的 prompt 前缀。只有单一可信租户
+可以显式设置 `--prefix-cache-entries N`；这项显式选择不是租户隔离实现。
+
+attention backend 的诊断会区分硬件不支持与可选包缺失。A800（SM80）在硬件上
+支持 FlashAttention 2，但不支持要求 SM90 的 FlashAttention 3；未安装外部
+`flash-attn` 时会使用 PyTorch flash SDPA/其它可用 SDPA 后端，这不代表 A800
+不支持 FA2。`auto` 模式可以按能力回退；显式强制 `fa2`/`fa3`（例如
+`runtime_bench --attention-backends=fa2,fa3`）则失败关闭：模块缺失或设备、
+dtype、head dimension、运行时张量不合格时直接报出具体原因，不会静默运行
+SDPA 后再标成 FA。当前 FA2 wrapper 没有 KV-cache kernel，因此强制 FA2 的
+KV-cache 路径也会直接失败。
+
+A800/A100 的硬件优化不写入 `GPT` 核心模型结构；运行层通过
+`--hardware-preset a800|a100|auto` 调用 `tools.hardware_presets.hardware_optimizations`。
+对应依赖用 uv extra 安装：
+
+```bash
+uv sync --extra a800
+uv sync --extra a100
+```
+
+这些 extra 包含 CUDA 12.8 PyTorch、`flash-attn`、`liger-kernel` 和构建
+FA2 常用组件。BASE/MID/SFT/DPO/RL/RM/PRM 都提供
+`--hardware-preset {off,auto,a800,a100}`；`auto` 会按 CUDA 设备名识别 A800/A100。
+preset 只设置训练运行层默认值，不改 `GPT` 核心结构、不改 checkpoint tensor
+layout。硬件 preset 是显式选择的实验运行配置，不代表已经证明提升吞吐、显存或
+最终质量。它可能启用 AdamW fused auto、异步 dataloader、`liger_fused`、bucketed
+gradient sync、pinned host transfer 或 `torch.compile`；正式训练前必须在目标驱动、
+CUDA/PyTorch/依赖版本和真实 batch shape 上分别做数值与吞吐 A/B。
+BASE 异步预取用 CUDA event 建立生产/消费流依赖，不再对每个预取 batch 做
+CPU 侧 `Event.synchronize()`。原始文本在线分词提供
+`--dataloader-tokenizer-threads` 和 `--dataloader-tokenizer-batch-size`，但 A800/A100
+preset 不强改：本地 8 对 4 线程仅有约 0.4% 差异，而修改 batch size 会改变
+row-batch 洗牌单元。续训只继承当前 v3 loader contract；旧 contract 不会被转换，
+而是要求新建数据 lineage。
+MID/RL 当前没有 Liger loss 路径，因此 preset 不强行开启。A800/A100 preset
+会启用 `torch.compile`；这只是显式实验配置，短任务可用 `--no-compile` 关闭，
+不能根据配置测试或 mock compile 测试声称获得真实加速。
+activation checkpointing、chunked loss 仍保持显式 opt-in，因为它们在显存充足时
+会降低吞吐，属于资源权衡而非无条件正向优化。
+RM/PRM 当前仍是单 rank 训练入口，因此没有 bucketed gradient sync；但它们同样支持
+`--compile-mode`、`--adamw-fused` 和 `--pinned-host-transfer`，A800/A100 preset
+会在 CUDA 上设置这些运行层默认值。
+
+当前工作树没有独立的 FA2 安装或 A800 训练部署脚本。训练入口会在运行时探测
+`flash_attn`，不可用时回退到受支持的 SDPA 路径。分词器 Rust ingestion 提供
+`--native-buffer-size` A/B 开关；本地样本上 8192 比 2048 慢约 9.5%，所以默认
+保持 2048，不把减少 Python/Rust 交接次数直接当成吞吐收益。快速 200 步策略
+每 100 步保存一次并跳过 step 0 验证。`tok_train` 和训练入口会分别输出清洗、Parquet、
+分词器、验证、checkpoint 与 BASE 阶段耗时，便于区分训练计算和流水线 I/O。
+
+depth-scaled init、滑窗、MoE、MLA、扩词表和 tied embeddings 都是需重训或重新
+标定的实验变量，不作为默认“高级优化”叠加。已失效的 MTP、层级压缩注意力、
+attention registers 和 `qk_scale` 不再作为核心配置或训练入口开关保留。
+
+correctness 报告会对同一 prompt、seed 和贪心解码结果比较 `completion_sha256`，并明确标记计时不是性能证据。除非后续立项融合量化内核，否则不依据 reference-dequantize 的速度继续做性能优化。
+
+`checkpoint_package` 仅生成经过源权重、layout、plan、转换结果和完整分词器指纹校验的 nanochat-native 分发产物；它需要 nanochat 自定义运行时，当前 `chat_cli` / `serve_http` 不直接加载该打包目录，不应将其宣称为可直接部署的通用模型包。
+
+### 6. 推理与评测
+
+CORE 基准数据不随源码分发；运行默认 `base_eval` 或两个完整运行脚本前，需将冻结的 `core.yaml`、`eval_meta_data.csv` 和 `eval_data/` 放到 `$NANOCHAT_BASE_DIR/eval_bundle/`。报告输出仍写到外部数据目录，并默认拒绝覆盖已有结果。
+
+```bash
+python -m scripts.chat_cli --help
+python -m scripts.serve_http --help
+python -m scripts.base_eval --help
+python -m scripts.chat_eval --help
+python -m scripts.runtime_bench --help
+python -m scripts.p0_manifest --help
+python -m scripts.p0_manifest freeze --help
+python -m scripts.p0_manifest verify --help
+```
+
+官方 IFEval scorer 不做近似替代。它来自 Google Research 单仓库，不能作为普通
+PyPI 包声明；评测环境使用下面的固定提交和项目 `eval` extra。第三方源码必须放在
+外部数据目录，不能复制进本仓库：
+
+```bash
+git clone --filter=blob:none --no-checkout \
+  https://github.com/google-research/google-research.git \
+  /mnt/d/data/chat/vendor/google-research
+git -C /mnt/d/data/chat/vendor/google-research sparse-checkout set instruction_following_eval
+git -C /mnt/d/data/chat/vendor/google-research checkout \
+  8dadc6c56e2c2e51a9dd7e0d4bf2840922b4b6c0
+uv sync --extra gpu --extra eval
+export PYTHONPATH=/mnt/d/data/chat/vendor/google-research:/mnt/d/Python/chat/nanochat
+```
+
+缺少该固定 scorer 时，官方 IFEval 会失败关闭，不能把 smoke verifier 分数写成
+official strict accuracy。
+
+`chat_cli` 和 `serve_http` 的 `--logits-softcap` 都只作用于解码阶段，默认值为 `0`（禁用），有效范围为 `[0, 1000]`。HTTP `/chat` 与 `/v1/chat/completions` 请求体中的 `logits_softcap` 使用同一范围；它不会修改 checkpoint、训练配置或恢复契约。
+
+普通 `chat_eval` 默认运行 ARC、MMLU、HumanEval 以及 C-Eval、C-Eval-Hard、CMMLU，并分别输出历史 `chatcore_metric` 和 `chinese_gate_metric`。`configs/p0_eval_manifest.example.json` 是可加载的空 schema 骨架，不是可执行的完整 P0 清单。真实清单必须用 `scripts.p0_manifest freeze` 从实际评测文件生成；正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `scripts.p0_manifest verify` 复核文件哈希。不要手工填写或复用示例指纹。
+
+多候选 rerank 默认使用可部署的 majority consensus。报告把实际选择分数、
+oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybrid`
+模式仍是显式 oracle 研究选项，不能作为线上收益。
+
+## 运行入口
+
+- `scripts.runtime_bench`：在真实 checkpoint/硬件上比较 compute KV 的 batch/backend 性能。报告默认写入 `/mnt/d/data/chat/benchmarks`。
+- `configs/*.example.json`：中文优先 SFT 数据混合、基线对照、最多两个架构候选的 shortlist，以及 P0 清单 schema 示例；业务配置复制到 `/mnt/d/data/chat` 使用。P0 实际清单应由 `scripts.p0_manifest freeze` 生成，不能把空示例直接用于评测。
+
+项目测试位于 `/mnt/d/data/chat/tests`，包含 `unittest.TestCase` 与 pytest 风格
+函数，统一由 pytest 收集，避免 `unittest discover` 漏掉顶层 `test_*` 函数。
+源码仓库不保存测试缓存、临时目录或虚拟环境。首次安装测试依赖可使用
+`uv sync --extra cpu --extra dev`（GPU 环境把 `cpu` 改为 `gpu`）：
+
+```bash
+cd /mnt/d/data/chat/tests && sha256sum -c SUITE.sha256
+cd /mnt/d/Python/chat/nanochat
+
+NANOCHAT_REPO_ROOT=/mnt/d/Python/chat/nanochat \
+PYTHONPATH=/mnt/d/Python/chat/nanochat \
+PYTHONPYCACHEPREFIX=/mnt/d/data/chat/pycache \
+uv run --extra cpu --extra dev python -m pytest -q \
+  --rootdir=/mnt/d/data/chat \
+  -o cache_dir=/mnt/d/data/chat/.pytest_cache \
+  --basetemp=/mnt/d/data/chat/pytest-tmp \
+  /mnt/d/data/chat/tests
+
+uv run --extra dev ruff format --check nanochat scripts tasks
+uv run --extra dev ruff check nanochat scripts tasks
+```
+
+所有入口都可以先执行 `python -m <模块> --help` 做参数级检查。真正的训练、量化和部署验收仍需要对应的数据、已通过门禁的分词器、模型 checkpoint 与目标硬件。
