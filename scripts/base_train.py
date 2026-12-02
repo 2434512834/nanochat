@@ -166,7 +166,7 @@ from nanochat.training_validation import (
     validate_loss_regularization,
     validate_memory_preflight,
 )
-from scripts.base_eval import evaluate_core
+from scripts.evaluation.base_eval import evaluate_core
 
 # -----------------------------------------------------------------------------
 # CLI arguments

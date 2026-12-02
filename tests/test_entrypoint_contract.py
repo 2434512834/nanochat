@@ -48,7 +48,7 @@ class EntrypointContractTests(unittest.TestCase):
 
     def test_documented_python_module_commands_exist(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        modules = set(re.findall(r"\b(?:python|python3)\s+-m\s+(scripts\.\w+)", readme))
+        modules = set(re.findall(r"\b(?:python|python3)\s+-m\s+(scripts(?:\.\w+)+)", readme))
         self.assertTrue(modules)
         for name in sorted(modules):
             with self.subTest(module=name):

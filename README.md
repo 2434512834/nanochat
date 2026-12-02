@@ -26,18 +26,26 @@ SymPy 解析不可信的模型输出。项目也不再提供 `verifiers` extra�
 
 ## 核心流程
 
+脚本按用途放在三个子目录。推荐通过 `python -m` 调用新路径。
+
+- `scripts/data_download/` 下载 Hugging Face 数据集、准备任务 Parquet 缓存。
+- `scripts/data_cleaning/` 清洗本地预训练语料并转换成 Parquet。
+- `scripts/evaluation/` 运行模型和分词器评测、质量门、数据审计及运行时基准测试。
+
+原有 `python -m scripts.<模块名>` 命令仍可使用。
+
 ### 1. 文本清洗与 Parquet
 
-`scripts.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
+`scripts.data_cleaning.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
 
 ```bash
-python -m scripts.prepare_pretrain_data \
+python -m scripts.data_cleaning.prepare_pretrain_data \
   --train-input /mnt/d/data/chat/raw/train \
   --val-input /mnt/d/data/chat/raw/val \
   --output-dir /mnt/d/data/chat/base_data_climbmix
 
 # 阶段 A：tokenizer-independent full corpus gate
-python -m scripts.pretrain_data_audit \
+python -m scripts.evaluation.pretrain_data_audit \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --audit-mode full \
   --max-similarity-docs-per-split 0 \
@@ -64,8 +72,8 @@ python -m scripts.pretrain_data_audit \
 
 ```bash
 python -m scripts.tok_train --help
-python -m scripts.tok_eval --help
-python -m scripts.tok_eval_gate --help
+python -m scripts.evaluation.tok_eval --help
+python -m scripts.evaluation.tok_eval_gate --help
 ```
 
 训练必须通过 `chat.corpus_manifest.v1` 声明语料，manifest 中每个 dataset 显式写 `path`、`weight`、`domain`，`path` 使用 glob 后按 `sorted()` 固定顺序展开。`tok_train --dry-run` 只校验 manifest、路径、schema、文件可读性、最小样本量和内存预检，不训练；`--memory-preflight-gib` 可指定 RAM 预算，设为 `0` 时只报告风险；默认使用当前可用 RAM。
@@ -95,13 +103,13 @@ python -m scripts.tok_train \
   --corpus-manifest /mnt/d/data/chat/corpus_manifest.json \
   --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json \
   --output-dir /mnt/d/data/chat/tokenizer
-python -m scripts.tok_eval_gate \
+python -m scripts.evaluation.tok_eval_gate \
   --tokenizer-dir /mnt/d/data/chat/tokenizer \
   --eval-manifest /mnt/d/data/chat/tok_eval_manifest.json \
   --output /mnt/d/data/chat/tokenizer.gate.json
 
 # 阶段 B：tokenizer-bound P0 gate，供 BASE 使用
-python -m scripts.pretrain_data_audit \
+python -m scripts.evaluation.pretrain_data_audit \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --audit-mode full \
   --max-similarity-docs-per-split 0 \
@@ -135,7 +143,7 @@ python -m scripts.pretrain_data_audit \
 JSON 拒绝重复键/非有限数；语义指纹绑定同一份已读取的 sidecar 和前端契约，并在
 返回前复验文件未被替换，避免加载对象与 checkpoint 记录的 tokenizer 身份来自不同快照。
 
-`scripts.tok_eval_gate` 是独立质量门，不属于 `tok_train` 主流程。它读取训练后的 tokenizer，检查 roundtrip、reserved/control token 普通文本污染、base byte token rate、UTF-8 fragment rate、中文/英文/代码/数学 chars/token 阈值，并可选读取 `chat.tokenizer_eval_manifest.v1` 评估集或 baseline tokenizer 做压缩率对比。
+`scripts.evaluation.tok_eval_gate` 是独立质量门，不属于 `tok_train` 主流程。它读取训练后的 tokenizer，检查 roundtrip、reserved/control token 普通文本污染、base byte token rate、UTF-8 fragment rate、中文/英文/代码/数学 chars/token 阈值，并可选读取 `chat.tokenizer_eval_manifest.v1` 评估集或 baseline tokenizer 做压缩率对比。
 
 中文优先、从零训练时可复制 `configs/tokenizer_corpus.chinese_balanced.example.json` 到外部数据目录并按真实 Parquet 调整路径。示例中的 55% 中文、20% 代码、15% 英文、10% 数学只是待 A/B 验证的起点，不是保证提升的固定配方。建议同时训练 32K、48K、64K 三个候选；不要导入 Qwen3 token ID，因为从零模型应绑定自己的词表。48K 候选示例：
 
@@ -145,7 +153,7 @@ python -m scripts.tok_train --vocab-size 49152 --max-chars 2000000000 \
   --corpus-manifest /mnt/d/data/chat/tokenizer_corpus.chinese_balanced.json \
   --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json \
   --output-dir /mnt/d/data/chat/tokenizer-48k
-python -m scripts.tok_eval_gate \
+python -m scripts.evaluation.tok_eval_gate \
   --tokenizer-dir /mnt/d/data/chat/tokenizer-48k \
   --eval-manifest /mnt/d/data/chat/tok_eval_manifest.json \
   --qwen3-tokenizer-json /mnt/d/data/chat/references/qwen3-tokenizer.json \
@@ -206,7 +214,7 @@ Muon momentum 的 warmdown 同样使用真实末尾 token 区间。旧 token-clo
 参数组 LR；SFT/RL 的零 LR 仍可能更新优化器状态，但不能计作模型权重变化。
 4060 E2E 默认使用 tokens 时钟；可用 `NANOCHAT_4060_LR_CLOCK=steps` 切换对照。
 
-内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m scripts.prepare_task_data --help` 准备。
+内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m scripts.data_download.prepare_task_data --help` 准备。
 
 ```bash
 python -m scripts.base_train --help
@@ -335,9 +343,9 @@ BASE 数据混合配置只能引用已审计训练 shard。`weight` 是整数语
 只供 `tok_train` 使用。配置及其指纹、倍频语义会写入训练 contract 和
 checkpoint metadata。
 
-中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `scripts.sft_audit`。
+中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `scripts.evaluation.sft_audit`。
 
-`scripts.sft_audit` 默认在 `ok=false` 时返回非零退出码；只有人工诊断才使用
+`scripts.evaluation.sft_audit` 默认在 `ok=false` 时返回非零退出码；只有人工诊断才使用
 `--allow-issues`（或 `--advisory`）。训练入口仍会独立复验审计对象，不依赖调用
 脚本是否正确处理退出码。
 
@@ -419,8 +427,8 @@ python -m scripts.chat_rl --process-reward-mode dense \
   --profile-jsonl auto \
   --task-train /mnt/d/data/chat/rl/train.jsonl --task-val /mnt/d/data/chat/rl/val.jsonl
 
-python -m scripts.chat_eval -i sft                         # 日常中文 smoke
-python -m scripts.chat_eval -i sft --eval-profile release  # 发布完整中文门禁
+python -m scripts.evaluation.chat_eval -i sft                         # 日常中文 smoke
+python -m scripts.evaluation.chat_eval -i sft --eval-profile release  # 发布完整中文门禁
 ```
 
 `reward_model`/`hybrid` 奖励要求正的 RM 权重。训练和验证分别记录但默认继承同一
@@ -471,7 +479,7 @@ python -m scripts.build_data_catalog \
   --output /mnt/d/data/chat/general_data/manifests/training_catalog.json
 
 # 只允许目录中逐行 admitted 的文档进入 Parquet；train/val 由目录字段决定
-python -m scripts.prepare_pretrain_data \
+python -m scripts.data_cleaning.prepare_pretrain_data \
   --train-input /mnt/d/data/chat/general_data/corpus/general.jsonl \
   --train-input /mnt/d/data/chat/general_data/corpus/code_math.jsonl \
   --data-catalog /mnt/d/data/chat/general_data/manifests/training_catalog.json \
@@ -479,7 +487,7 @@ python -m scripts.prepare_pretrain_data \
   --tokenizer-dir /mnt/d/data/chat/tokenizer \
   --output-dir /mnt/d/data/chat/base_data_climbmix
 
-python -m scripts.pretrain_data_audit \
+python -m scripts.evaluation.pretrain_data_audit \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --audit-mode full --max-similarity-docs-per-split 0 \
   --benchmark-file /mnt/d/data/chat/general_data/benchmarks/strict_holdout.jsonl \
@@ -573,7 +581,7 @@ python -m scripts.estimate_memory \
 正常性能 benchmark 只测试 compute-dtype KV：
 
 ```bash
-python -m scripts.runtime_bench -i sft --continuous-batching
+python -m scripts.evaluation.runtime_bench -i sft --continuous-batching
 ```
 
 服务端和 benchmark 也提供成组优化预设：
@@ -590,7 +598,7 @@ python -m scripts.serve_http \
   --serving-preset high_qps
 
 # 用服务同款参数面板跑基准
-python -m scripts.runtime_bench \
+python -m scripts.evaluation.runtime_bench \
   -i sft -g <sft_tag> -s best \
   --benchmark-preset serving_balanced
 
@@ -666,12 +674,12 @@ CORE 基准数据不随源码分发；运行默认 `base_eval` 或两个完整�
 ```bash
 python -m scripts.chat_cli --help
 python -m scripts.serve_http --help
-python -m scripts.base_eval --help
-python -m scripts.chat_eval --help
-python -m scripts.runtime_bench --help
-python -m scripts.p0_manifest --help
-python -m scripts.p0_manifest freeze --help
-python -m scripts.p0_manifest verify --help
+python -m scripts.evaluation.base_eval --help
+python -m scripts.evaluation.chat_eval --help
+python -m scripts.evaluation.runtime_bench --help
+python -m scripts.evaluation.p0_manifest --help
+python -m scripts.evaluation.p0_manifest freeze --help
+python -m scripts.evaluation.p0_manifest verify --help
 ```
 
 官方 IFEval scorer 不做近似替代。它来自 Google Research 单仓库，不能作为普通
@@ -694,7 +702,7 @@ official strict accuracy。
 
 `chat_cli` 和 `serve_http` 的 `--logits-softcap` 都只作用于解码阶段，默认值为 `0`（禁用），有效范围为 `[0, 1000]`。HTTP `/chat` 与 `/v1/chat/completions` 请求体中的 `logits_softcap` 使用同一范围；它不会修改 checkpoint、训练配置或恢复契约。
 
-普通 `chat_eval` 默认运行 ARC、MMLU、C-Eval、C-Eval-Hard、CMMLU。HumanEval 和 MBPP 需要独立隔离的代码评测运行器，当前不可用；不输出缺少这些任务的完整历史 ChatCORE 或大学门禁分数。`configs/p0_eval_manifest.example.json` 是可加载的空 schema 骨架，不是可执行的完整 P0 清单。真实清单必须用 `scripts.p0_manifest freeze` 从实际评测文件生成；正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `scripts.p0_manifest verify` 复核文件哈希。不要手工填写或复用示例指纹。
+普通 `chat_eval` 默认运行 ARC、MMLU、C-Eval、C-Eval-Hard、CMMLU。HumanEval 和 MBPP 需要独立隔离的代码评测运行器，当前不可用；不输出缺少这些任务的完整历史 ChatCORE 或大学门禁分数。`configs/p0_eval_manifest.example.json` 是可加载的空 schema 骨架，不是可执行的完整 P0 清单。真实清单必须用 `scripts.evaluation.p0_manifest freeze` 从实际评测文件生成；正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `scripts.evaluation.p0_manifest verify` 复核文件哈希。不要手工填写或复用示例指纹。
 
 多候选 rerank 默认使用可部署的 majority consensus。报告把实际选择分数、
 oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybrid`
@@ -702,8 +710,8 @@ oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybri
 
 ## 运行入口
 
-- `scripts.runtime_bench`：在真实 checkpoint/硬件上比较 compute KV 的 batch/backend 性能。报告默认写入 `/mnt/d/data/chat/benchmarks`。
-- `configs/*.example.json`：中文优先 SFT 数据混合、基线对照、最多两个架构候选的 shortlist，以及 P0 清单 schema 示例；业务配置复制到 `/mnt/d/data/chat` 使用。P0 实际清单应由 `scripts.p0_manifest freeze` 生成，不能把空示例直接用于评测。
+- `scripts.evaluation.runtime_bench`：在真实 checkpoint/硬件上比较 compute KV 的 batch/backend 性能。报告默认写入 `/mnt/d/data/chat/benchmarks`。
+- `configs/*.example.json`：中文优先 SFT 数据混合、基线对照、最多两个架构候选的 shortlist，以及 P0 清单 schema 示例；业务配置复制到 `/mnt/d/data/chat` 使用。P0 实际清单应由 `scripts.evaluation.p0_manifest freeze` 生成，不能把空示例直接用于评测。
 
 项目测试位于 `/mnt/d/data/chat/tests`，包含 `unittest.TestCase` 与 pytest 风格
 函数，统一由 pytest 收集，避免 `unittest discover` 漏掉顶层 `test_*` 函数。

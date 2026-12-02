@@ -1,6 +1,6 @@
 import pytest
 
-from scripts.chat_eval import (
+from scripts.evaluation.chat_eval import (
     CHATCORE_TASKS,
     CHAT_TASKS,
     UNIVERSITY_GATE_TASKS,

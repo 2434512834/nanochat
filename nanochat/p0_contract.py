@@ -612,7 +612,7 @@ def _replay_p0_audit_primitives(
 
     # Keep the scanner implementation single-sourced with report generation.
     # Import lazily so non-P0 metadata consumers do not pay the PyArrow cost.
-    from scripts.pretrain_data_audit import build_audit_report
+    from scripts.evaluation.pretrain_data_audit import build_audit_report
 
     replay = build_audit_report(
         data_dir=str(payload["data_dir"]),

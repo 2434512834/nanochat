@@ -1,0 +1,581 @@
+"""
+Audit local SFT datasets before supervised fine-tuning.
+
+The audit is intentionally independent of torch/datasets so it can run quickly
+on local JSON/JSONL data. It reports malformed rows, duplicate conversations,
+train/val leakage by exact conversation or prompt, overlong examples, role
+counts, and optional mixture-config intent.
+"""
+
+import argparse
+import hashlib
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import cast
+
+from nanochat.eval_artifacts import (
+    atomic_write_json,
+    ensure_distinct_paths,
+    validate_output_target,
+)
+from nanochat.text import TEXT_PROFILE_PROSE, TEXT_PROFILES, semantic_text_key
+from tasks.local_sft import (
+    load_records,
+    normalize_record,
+)
+from tasks.sft_mixture_config import load_mixture_config, summarize_config
+
+AUDIT_SCHEMA = "nanochat.sft_audit.v2"
+FINGERPRINT_SCHEMA = "nanochat.sft_normalized_records.v1"
+DATA_CONTRACT_SCHEMA = "nanochat.sft_data_contract.v1"
+
+
+def stable_json(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def canonical_training_record(normalized):
+    """Keep only normalized fields that can affect SFT training semantics."""
+    record = {"task": "local_sft", "messages": normalized["messages"]}
+    options = dict(normalized.get("sft_options", {}))
+    # ``source`` is diagnostic provenance and often contains an absolute path;
+    # moving an unchanged dataset must not alter its content identity.
+    options.pop("source", None)
+    if options:
+        record["sft_options"] = options
+    return record
+
+
+def ordered_records_fingerprint(records):
+    """Hash normalized records with an unambiguous, order-sensitive framing."""
+    hasher = hashlib.sha256()
+    for record in records:
+        encoded = stable_json(record).encode("utf-8")
+        hasher.update(len(encoded).to_bytes(8, byteorder="big", signed=False))
+        hasher.update(encoded)
+    return hasher.hexdigest()
+
+
+def build_data_contract(train_report, val_report):
+    identity = {
+        "fingerprint_schema": FINGERPRINT_SCHEMA,
+        "train": {
+            "fingerprint": train_report["content_fingerprint"],
+            "valid_records": train_report["valid_records"],
+        },
+        "val": None
+        if val_report is None
+        else {
+            "fingerprint": val_report["content_fingerprint"],
+            "valid_records": val_report["valid_records"],
+        },
+    }
+    return {
+        "schema": DATA_CONTRACT_SCHEMA,
+        "scope": "normalized local_sft sources",
+        "fingerprint": digest(stable_json(identity)),
+        **identity,
+    }
+
+
+def message_text(messages, role=None):
+    selected = [
+        message["content"] for message in messages if role is None or message["role"] == role
+    ]
+    return "\n".join(selected).strip()
+
+
+def audit_split(
+    name,
+    paths,
+    fmt="auto",
+    max_chars=8192,
+    formats=None,
+    task_types=None,
+    text_profiles=None,
+):
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+    errors = []
+    rows = []
+    role_counts = Counter()
+    turn_counts = Counter()
+    overlong = []
+    duplicate_conversations = []
+    seen_conversations = {}
+    seen_prompts = {}
+    duplicate_prompts = []
+    total_raw = 0
+    answer_hashes_by_prompt = {}
+
+    formats = list(formats) if formats is not None else [fmt] * len(paths)
+    if len(formats) != len(paths):
+        raise ValueError("formats must align one-to-one with paths")
+    task_types = list(task_types) if task_types is not None else ["local_sft"] * len(paths)
+    if len(task_types) != len(paths):
+        raise ValueError("task_types must align one-to-one with paths")
+    if any(task_type != "local_sft" for task_type in task_types):
+        raise ValueError("task_types must contain only local_sft")
+    text_profiles = (
+        list(text_profiles) if text_profiles is not None else [TEXT_PROFILE_PROSE] * len(paths)
+    )
+    if len(text_profiles) != len(paths):
+        raise ValueError("text_profiles must align one-to-one with paths")
+    if any(profile not in TEXT_PROFILES for profile in text_profiles):
+        raise ValueError(f"text_profiles must contain only {TEXT_PROFILES}")
+
+    for raw_path, path_format, task_type, text_profile in zip(
+        paths, formats, task_types, text_profiles, strict=False
+    ):
+        path = Path(raw_path)
+        try:
+            records = load_records(str(path))
+        except Exception as exc:
+            errors.append(
+                {
+                    "path": str(path),
+                    "row": None,
+                    "task": task_type,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            continue
+        if not records:
+            errors.append(
+                {
+                    "path": str(path),
+                    "row": None,
+                    "task": task_type,
+                    "error": "ValueError: data source contains no records",
+                }
+            )
+            continue
+        for index, record in enumerate(records, start=1):
+            total_raw += 1
+            source = f"{path}:{index}"
+            try:
+                normalized = normalize_record(
+                    record,
+                    fmt=path_format,
+                    source=source,
+                    text_profile=text_profile,
+                )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "path": str(path),
+                        "row": index,
+                        "task": task_type,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            raw_messages = normalized.get("messages")
+            if not isinstance(raw_messages, list) or not all(
+                isinstance(message, dict)
+                and isinstance(message.get("role"), str)
+                and isinstance(message.get("content"), str)
+                for message in raw_messages
+            ):
+                errors.append(
+                    {
+                        "path": str(path),
+                        "row": index,
+                        "task": task_type,
+                        "error": "ValueError: normalized messages must contain string role/content",
+                    }
+                )
+                continue
+            messages = cast(list[dict[str, str]], raw_messages)
+            training_record = canonical_training_record(normalized)
+            for message in messages:
+                role_counts[message["role"]] += 1
+            turn_counts[len(messages)] += 1
+            char_count = sum(len(message["content"]) for message in messages)
+            conv_hash = digest(stable_json(messages))
+            # Holdout identity is semantic-format insensitive: Unicode width,
+            # case, repeated whitespace, and spaces around math punctuation do
+            # not turn a training prompt into a genuinely unseen validation
+            # problem.
+            prompt_hash = digest(semantic_text_key(message_text(messages, role="user")))
+            answer = messages[-1]["content"]
+            answer_hashes_by_prompt.setdefault(prompt_hash, set()).add(
+                digest(answer.strip().casefold())
+            )
+            row = {
+                "source": source,
+                "task": task_type,
+                "messages": messages,
+                "conversation_hash": conv_hash,
+                "prompt_hash": prompt_hash,
+                "char_count": char_count,
+                "turn_count": len(messages),
+                "_training_record": training_record,
+            }
+            if char_count > max_chars:
+                overlong.append(
+                    {
+                        "source": source,
+                        "task": task_type,
+                        "char_count": char_count,
+                        "max_chars": max_chars,
+                    }
+                )
+            if conv_hash in seen_conversations:
+                first = seen_conversations[conv_hash]
+                duplicate_conversations.append(
+                    {
+                        "source": source,
+                        "task": task_type,
+                        "first_source": first["source"],
+                        "first_task": first["task"],
+                        "conversation_hash": conv_hash,
+                    }
+                )
+            else:
+                seen_conversations[conv_hash] = row
+            if prompt_hash in seen_prompts:
+                first = seen_prompts[prompt_hash]
+                duplicate_prompts.append(
+                    {
+                        "source": source,
+                        "task": task_type,
+                        "first_source": first["source"],
+                        "first_task": first["task"],
+                        "prompt_hash": prompt_hash,
+                        "same_conversation": first["conversation_hash"] == conv_hash,
+                    }
+                )
+            else:
+                seen_prompts[prompt_hash] = row
+            rows.append(row)
+
+    conflicting_answer_prompts = sum(
+        len(answer_hashes) > 1 for answer_hashes in answer_hashes_by_prompt.values()
+    )
+
+    content_fingerprint = ordered_records_fingerprint(row["_training_record"] for row in rows)
+    return {
+        "name": name,
+        "paths": [str(path) for path in paths],
+        "format": formats[0]
+        if formats and len(set(formats)) == 1
+        else ("mixed" if formats else fmt),
+        "source_formats": [
+            {
+                "path": str(path),
+                "task": task_type,
+                "format": path_format,
+                "text_profile": text_profile,
+            }
+            for path, task_type, path_format, text_profile in zip(
+                paths, task_types, formats, text_profiles, strict=False
+            )
+        ],
+        "total_raw_records": total_raw,
+        "valid_records": len(rows),
+        "invalid_records": len(errors),
+        "fingerprint_schema": FINGERPRINT_SCHEMA,
+        "content_fingerprint": content_fingerprint,
+        "errors": errors,
+        "duplicate_conversations": duplicate_conversations,
+        "duplicate_prompts": duplicate_prompts,
+        "overlong": overlong,
+        "conflicting_answer_prompts": conflicting_answer_prompts,
+        "role_counts": dict(role_counts),
+        "turn_count_histogram": {str(key): value for key, value in sorted(turn_counts.items())},
+        "_rows": rows,
+    }
+
+
+def leakage_between(train_report, val_report):
+    train_by_conv = {row["conversation_hash"]: row for row in train_report["_rows"]}
+    train_by_prompt = {row["prompt_hash"]: row for row in train_report["_rows"]}
+    conversation_leaks = []
+    prompt_leaks = []
+    for row in val_report["_rows"]:
+        train_row = train_by_conv.get(row["conversation_hash"])
+        if train_row:
+            conversation_leaks.append(
+                {
+                    "train_source": train_row["source"],
+                    "val_source": row["source"],
+                    "train_task": train_row["task"],
+                    "val_task": row["task"],
+                    "conversation_hash": row["conversation_hash"],
+                }
+            )
+        train_prompt = train_by_prompt.get(row["prompt_hash"])
+        if train_prompt:
+            prompt_leaks.append(
+                {
+                    "train_source": train_prompt["source"],
+                    "val_source": row["source"],
+                    "train_task": train_prompt["task"],
+                    "val_task": row["task"],
+                    "prompt_hash": row["prompt_hash"],
+                    "same_conversation": train_prompt["conversation_hash"]
+                    == row["conversation_hash"],
+                }
+            )
+    return {
+        "conversation_leaks": conversation_leaks,
+        "prompt_leaks": prompt_leaks,
+    }
+
+
+def strip_private_rows(split_report):
+    public = dict(split_report)
+    public.pop("_rows", None)
+    return public
+
+
+def mixture_summary(path):
+    if not path:
+        return None
+    config = load_mixture_config(path)
+    entries = summarize_config(config)
+    return {
+        "path": str(path),
+        "settings": config.get("settings", {}),
+        "entries": entries,
+    }
+
+
+def _normalize_sources(sources):
+    normalized = []
+    for source in sources:
+        if len(source) == 2:
+            path, source_format = source
+            task_type = "local_sft"
+            text_profile = TEXT_PROFILE_PROSE
+        elif len(source) == 3:
+            path, task_type, source_format = source
+            text_profile = TEXT_PROFILE_PROSE
+        elif len(source) == 4:
+            path, task_type, source_format, text_profile = source
+        else:
+            raise ValueError(
+                "audit sources must be (path, format), (path, task, format), "
+                "or (path, task, format, text_profile)"
+            )
+        if task_type != "local_sft":
+            raise ValueError(f"unsupported auditable SFT task: {task_type}")
+        if text_profile not in TEXT_PROFILES:
+            raise ValueError(f"unsupported text profile: {text_profile!r}")
+        normalized.append((path, task_type, source_format, text_profile))
+    return normalized
+
+
+def build_audit_report_from_sources(
+    train_sources,
+    val_sources=None,
+    max_chars=8192,
+    mixture_config="",
+):
+    train_sources = _normalize_sources(train_sources)
+    val_sources = _normalize_sources(val_sources or [])
+    train_paths = [path for path, _task, _fmt, _profile in train_sources]
+    train_tasks = [task for _path, task, _fmt, _profile in train_sources]
+    train_formats = [source_format for _path, _task, source_format, _profile in train_sources]
+    train_profiles = [profile for _path, _task, _fmt, profile in train_sources]
+    val_paths = [path for path, _task, _fmt, _profile in val_sources]
+    val_tasks = [task for _path, task, _fmt, _profile in val_sources]
+    val_formats = [source_format for _path, _task, source_format, _profile in val_sources]
+    val_profiles = [profile for _path, _task, _fmt, profile in val_sources]
+    train_report = audit_split(
+        "train",
+        train_paths,
+        max_chars=max_chars,
+        formats=train_formats,
+        task_types=train_tasks,
+        text_profiles=train_profiles,
+    )
+    val_report = (
+        audit_split(
+            "val",
+            val_paths,
+            max_chars=max_chars,
+            formats=val_formats,
+            task_types=val_tasks,
+            text_profiles=val_profiles,
+        )
+        if val_paths
+        else None
+    )
+    leakage = (
+        leakage_between(train_report, val_report)
+        if val_report
+        else {
+            "conversation_leaks": [],
+            "prompt_leaks": [],
+        }
+    )
+    # A normalized prompt appearing in both train and validation invalidates the
+    # holdout. Exact conversation leaks are already counted above, so count
+    # only the different-completion cases here to avoid reporting one row twice.
+    cross_split_prompt_leaks = [
+        item for item in leakage["prompt_leaks"] if not item["same_conversation"]
+    ]
+    blocking_issues = (
+        train_report["invalid_records"]
+        + len(train_report["duplicate_conversations"])
+        + len(leakage["conversation_leaks"])
+        + len(cross_split_prompt_leaks)
+        + train_report["conflicting_answer_prompts"]
+    )
+    if val_report:
+        blocking_issues += (
+            val_report["invalid_records"]
+            + len(val_report["duplicate_conversations"])
+            + val_report["conflicting_answer_prompts"]
+        )
+    train_prompt_warnings = list(train_report["duplicate_prompts"])
+    val_prompt_warnings = list(val_report["duplicate_prompts"] if val_report else [])
+    warning_count = len(train_prompt_warnings) + len(train_report["overlong"])
+    if val_report:
+        warning_count += len(val_prompt_warnings) + len(val_report["overlong"])
+    return {
+        "schema": AUDIT_SCHEMA,
+        "ok": blocking_issues == 0,
+        "blocking_issue_count": blocking_issues,
+        "warning_count": warning_count,
+        "audited_source_count": len(train_sources) + len(val_sources),
+        "max_chars": max_chars,
+        "train": strip_private_rows(train_report),
+        "val": strip_private_rows(val_report) if val_report else None,
+        "leakage": leakage,
+        "mixture": mixture_summary(mixture_config),
+        "data_contract": build_data_contract(train_report, val_report),
+    }
+
+
+def auditable_sft_sources_from_mixture(path, split):
+    """Return local SFT sources using their real normalization contract."""
+    config = load_mixture_config(path)
+    sources = []
+    for entry in config[split]:
+        task_type = entry["task"]
+        if task_type != "local_sft":
+            continue
+        source_path = entry.get("path")
+        if not source_path:
+            raise ValueError(f"{task_type} entry requires path")
+        source_format = entry.get("format", "auto")
+        text_profile = entry.get("text_profile", TEXT_PROFILE_PROSE)
+        sources.append((source_path, task_type, source_format, text_profile))
+    return sources
+
+
+def _preflight_cli_paths(args, train_sources, val_sources):
+    if not args.output:
+        return
+    paths = {"report output": args.output}
+    if args.mixture_config:
+        paths["mixture config input"] = args.mixture_config
+    for split, sources in (("train", train_sources), ("val", val_sources)):
+        for source_index, (raw_path, _task_type, _fmt, _profile) in enumerate(sources):
+            source_path = Path(raw_path).expanduser()
+            paths[f"{split} input {source_index}"] = source_path
+            if source_path.is_dir():
+                for file_index, path in enumerate(sorted(source_path.iterdir())):
+                    if path.is_file() and path.name.endswith((".json", ".jsonl")):
+                        paths[f"{split} input {source_index} file {file_index}"] = path
+    ensure_distinct_paths(paths)
+    validate_output_target(args.output, overwrite=args.overwrite)
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        description="Audit local SFT data quality and train/val leakage"
+    )
+    parser.add_argument(
+        "--train",
+        action="append",
+        default=[],
+        help="train JSON/JSONL file or directory; can be repeated",
+    )
+    parser.add_argument(
+        "--val",
+        action="append",
+        default=[],
+        help="validation JSON/JSONL file or directory; can be repeated",
+    )
+    parser.add_argument(
+        "--format",
+        type=str,
+        default="auto",
+        choices=["auto", "messages", "sharegpt", "prompt_completion"],
+    )
+    parser.add_argument("--text-profile", choices=TEXT_PROFILES, default=TEXT_PROFILE_PROSE)
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=8192,
+        help="warn when a normalized conversation exceeds this character count",
+    )
+    parser.add_argument(
+        "--mixture-config", type=str, default="", help="optional SFT mixture config to summarize"
+    )
+    parser.add_argument("--output", type=str, default="", help="write audit JSON report")
+    parser.add_argument(
+        "--overwrite", action="store_true", help="replace an existing report atomically"
+    )
+    parser.add_argument("--pretty", action="store_true", help="pretty-print JSON")
+    parser.add_argument(
+        "--allow-issues",
+        "--advisory",
+        dest="allow_issues",
+        action="store_true",
+        help="explicitly return success despite blocking issues (report remains ok=false)",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.max_chars < 1:
+        parser.error("--max-chars must be positive")
+    train_sources = [(path, "local_sft", args.format, args.text_profile) for path in args.train]
+    val_sources = [(path, "local_sft", args.format, args.text_profile) for path in args.val]
+    if args.mixture_config:
+        train_sources.extend(auditable_sft_sources_from_mixture(args.mixture_config, "train"))
+        val_sources.extend(auditable_sft_sources_from_mixture(args.mixture_config, "val"))
+    if not train_sources and not args.mixture_config:
+        parser.error("at least one --train or --mixture-config is required")
+    try:
+        _preflight_cli_paths(args, train_sources, val_sources)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    report = build_audit_report_from_sources(
+        train_sources,
+        val_sources=val_sources,
+        max_chars=args.max_chars,
+        mixture_config=args.mixture_config,
+    )
+    if args.output:
+        atomic_write_json(
+            args.output,
+            report,
+            pretty=args.pretty,
+            overwrite=args.overwrite,
+        )
+    else:
+        indent = 2 if args.pretty else None
+        print(json.dumps(report, ensure_ascii=False, indent=indent, sort_keys=True))
+    if not report["ok"]:
+        print(
+            f"sft audit found {report['blocking_issue_count']} blocking issue(s)", file=sys.stderr
+        )
+    return 1 if not report["ok"] and not args.allow_issues else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -104,7 +104,7 @@ from nanochat.training_validation import (
     validate_loss_regularization,
     validate_memory_preflight,
 )
-from scripts.sft_audit import (
+from scripts.evaluation.sft_audit import (
     AUDIT_SCHEMA,
     build_audit_report_from_sources,
 )
@@ -441,7 +441,7 @@ parser.add_argument(
     "--data-audit-report",
     type=str,
     default="",
-    help="successful scripts.sft_audit JSON to bind to normalized local/reasoning data",
+    help="successful scripts.evaluation.sft_audit JSON to bind to normalized local/reasoning data",
 )
 parser.add_argument(
     "--mixture-weight-unit",
@@ -730,7 +730,7 @@ if __name__ == "__main__":
             raise ValueError(
                 "current SFT data failed its audit before model initialization: "
                 f"{live_audit_report.get('blocking_issue_count', 'unknown')} blocking issues; "
-                "run scripts.sft_audit for details"
+                "run scripts.evaluation.sft_audit for details"
             )
         sft_audit_contract = {
             "report_schema": AUDIT_SCHEMA,
@@ -1915,7 +1915,7 @@ if __name__ == "__main__":
         # once in a while: estimate the ChatCORE metric (all ranks participate)
         # use the original uncompiled model because the inputs keep changing shape
         if args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
-            from scripts.chat_eval import (
+            from scripts.evaluation.chat_eval import (
                 BASELINE_ACCURACIES,
                 CHATCORE_CATEGORICAL_TASKS,
                 CHINESE_GATE_TASKS,

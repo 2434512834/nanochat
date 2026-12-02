@@ -1,7 +1,7 @@
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from scripts.pretrain_data_audit import audit_split
+from scripts.evaluation.pretrain_data_audit import audit_split
 
 
 def test_audit_split_reports_data_value_signals(tmp_path):
