@@ -496,8 +496,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--isolate-conversations",
-    action="store_true",
-    help="use one conversation per row and pad the tail for causal attention isolation",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="use one conversation per row by default; disable to resume legacy packed runs",
 )
 parser.add_argument(
     "--local-sft-validation-fraction",

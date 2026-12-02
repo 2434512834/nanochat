@@ -2,7 +2,13 @@ import copy
 import unittest
 
 from nanochat.chat_protocol import ChatProtocolMixin
-from scripts.chat_sft import select_sft_conversation
+from scripts.chat_sft import parser, select_sft_conversation
+
+
+def test_sft_isolates_conversations_by_default():
+    assert parser.parse_args([]).isolate_conversations
+    assert parser.parse_args(["--isolate-conversations"]).isolate_conversations
+    assert not parser.parse_args(["--no-isolate-conversations"]).isolate_conversations
 
 
 def test_isolated_sft_rows_pad_and_leave_the_next_conversation_queued():
