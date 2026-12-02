@@ -129,6 +129,30 @@ from tasks.smoltalk import SmolTalk
 
 # -----------------------------------------------------------------------------
 # CLI arguments
+COMPILE_MODES = (
+    "default",
+    "reduce-overhead",
+    "max-autotune",
+    "max-autotune-no-cudagraphs",
+)
+
+
+def select_sft_conversation(buffer, remaining, *, row_has_conversation, isolate_conversations):
+    """Select a whole conversation, or return -1 and let the loader pad the row."""
+    if isolate_conversations:
+        if row_has_conversation or not buffer or len(buffer[0][0]) > remaining:
+            return -1
+        return 0
+    best_index = -1
+    best_length = 0
+    for index, (tokens, _mask) in enumerate(buffer):
+        length = len(tokens)
+        if best_length < length <= remaining:
+            best_index = index
+            best_length = length
+    return best_index
+
+
 parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
 # Logging
 parser.add_argument(
@@ -469,6 +493,11 @@ parser.add_argument(
 )
 parser.add_argument(
     "--local-sft-only", action="store_true", help="train/evaluate only on local SFT data"
+)
+parser.add_argument(
+    "--isolate-conversations",
+    action="store_true",
+    help="use one conversation per row and pad the tail for causal attention isolation",
 )
 parser.add_argument(
     "--local-sft-validation-fraction",
@@ -1190,6 +1219,8 @@ if __name__ == "__main__":
         mixture_contract=mixture_data_contract,
     )
     print0(f"Training mixture: {len(train_dataset):,} rows")
+    if args.isolate_conversations:
+        print0("SFT attention isolation: one conversation per row for training and validation")
     train_shard_indices, train_padding_examples = padded_distributed_indices(
         len(train_dataset), ddp_world_size, ddp_rank
     )
@@ -1233,9 +1264,13 @@ if __name__ == "__main__":
         if sft_mixture_plan is None
         else {key: value for key, value in sft_mixture_plan.items() if key != "config_path"}
     )
+    sft_configuration = vars(args).copy()
+    if not args.isolate_conversations:
+        # Keep exact resumes compatible with checkpoints from the original best-fit loader.
+        del sft_configuration["isolate_conversations"]
     sft_training_contract = build_training_contract(
         "chat_sft",
-        vars(args),
+        sft_configuration,
         runtime={
             "compute_dtype": str(COMPUTE_DTYPE),
             "device_type": device_type,
@@ -1360,14 +1395,12 @@ if __name__ == "__main__":
                         padded = True
                         break
 
-                    # Find largest conversation that fits entirely
-                    best_idx = -1
-                    best_len = 0
-                    for i, (conv, _) in enumerate(conv_buffer):
-                        conv_len = len(conv)
-                        if conv_len <= remaining and conv_len > best_len:
-                            best_idx = i
-                            best_len = conv_len
+                    best_idx = select_sft_conversation(
+                        conv_buffer,
+                        remaining,
+                        row_has_conversation=bool(row),
+                        isolate_conversations=args.isolate_conversations,
+                    )
 
                     if best_idx >= 0:
                         # Found a conversation that fits - use it entirely
@@ -2198,9 +2231,3 @@ if __name__ == "__main__":
     if wandb_run is not None:
         wandb_run.finish()
     compute_cleanup()
-COMPILE_MODES = (
-    "default",
-    "reduce-overhead",
-    "max-autotune",
-    "max-autotune-no-cudagraphs",
-)

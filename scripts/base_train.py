@@ -170,6 +170,14 @@ from scripts.base_eval import evaluate_core
 
 # -----------------------------------------------------------------------------
 # CLI arguments
+COMPILE_MODES = (
+    "default",
+    "reduce-overhead",
+    "max-autotune",
+    "max-autotune-no-cudagraphs",
+)
+
+
 parser = argparse.ArgumentParser(description="Pretrain base model")
 # Logging
 parser.add_argument(
@@ -4327,9 +4335,3 @@ if __name__ == "__main__":
     if wandb_run is not None:
         wandb_run.finish()
     compute_cleanup()
-COMPILE_MODES = (
-    "default",
-    "reduce-overhead",
-    "max-autotune",
-    "max-autotune-no-cudagraphs",
-)

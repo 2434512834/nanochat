@@ -2,7 +2,24 @@ import copy
 import unittest
 
 from nanochat.chat_protocol import ChatProtocolMixin
+from scripts.chat_sft import select_sft_conversation
 
+
+def test_isolated_sft_rows_pad_and_leave_the_next_conversation_queued():
+    buffered = [([1, 2, 3], [0, 0, 1]), ([1, 4, 5, 6], [0, 0, 0, 1])]
+    assert select_sft_conversation(
+        buffered, 8, row_has_conversation=False, isolate_conversations=True
+    ) == 0
+    buffered.pop(0)
+    assert select_sft_conversation(
+        buffered, 5, row_has_conversation=True, isolate_conversations=True
+    ) == -1
+    assert select_sft_conversation(
+        buffered, 5, row_has_conversation=True, isolate_conversations=False
+    ) == 0
+    assert select_sft_conversation(
+        buffered, 8, row_has_conversation=False, isolate_conversations=True
+    ) == 0
 
 class MergeAwareTokenizer(ChatProtocolMixin):
     """Minimal BPE-like tokenizer where two newlines can merge."""

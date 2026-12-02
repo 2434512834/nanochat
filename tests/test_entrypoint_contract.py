@@ -2,6 +2,8 @@
 
 import ast
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -11,6 +13,19 @@ PACKAGES = ("nanochat", "scripts", "tasks", "tools", "experiments")
 
 
 class EntrypointContractTests(unittest.TestCase):
+    def test_training_entrypoints_accept_help(self):
+        for name in ("tok_train", "base_train", "chat_sft", "chat_rl"):
+            with self.subTest(module=name):
+                result = subprocess.run(
+                    [sys.executable, "-m", f"scripts.{name}", "--help"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout)
+
     def test_internal_import_modules_exist(self):
         missing = []
         for package in PACKAGES:
