@@ -85,6 +85,7 @@ from nanochat.reasoning import (
 )
 from nanochat.reward_model import load_reward_model_checkpoint
 from nanochat.reward_model_eval import RewardOveroptimizationMonitor, reward_overoptimization_report
+from nanochat.rl_context import validate_rollout_context
 from nanochat.rl_objective import (
     adaptive_kl_update,
     build_rl_generation_sampling_contract,
@@ -1003,6 +1004,22 @@ if __name__ == "__main__":
             "metadata to a different byte snapshot"
         )
     require_held_out_split(train_task.rows, val_task.rows)
+
+    def render_rollout_prompt(conversation):
+        if args.reasoning_mode and args.inject_reasoning_instruction:
+            conversation = with_reasoning_instruction(conversation)
+        return tokenizer.render_for_completion(conversation, assistant_prefill_mode="direct")
+
+    # Check both splits before evaluating or applying any optimizer updates.
+    # Never silently change the immutable generation sampling contract.
+    for split, task in (("train", train_task), ("val", val_task)):
+        for index in range(len(task)):
+            validate_rollout_context(
+                len(render_rollout_prompt(task[index])),
+                args.max_new_tokens,
+                model.config.sequence_len,
+                source=f"RL {split}[{index}]",
+            )
     requested_example_draws = len(train_task) * args.num_epochs
     num_steps = math.ceil(requested_example_draws / args.examples_per_step)
     if num_steps <= 0:
@@ -1080,18 +1097,7 @@ if __name__ == "__main__":
 
         # First get the full conversation of both user and assistant messages
         conversation = train_task[example_idx]
-        rollout_conversation = (
-            with_reasoning_instruction(
-                conversation,
-            )
-            if args.reasoning_mode and args.inject_reasoning_instruction
-            else conversation
-        )
-
-        tokens = tokenizer.render_for_completion(
-            rollout_conversation,
-            assistant_prefill_mode="direct",
-        )
+        tokens = render_rollout_prompt(conversation)
         prefix_length = len(tokens)
         model.eval()
         generated_token_sequences = []
@@ -1305,17 +1311,7 @@ if __name__ == "__main__":
         max_examples = min(max_examples, len(task)) if max_examples is not None else len(task)
         for idx in range(ddp_rank, max_examples, ddp_world_size):
             conversation = task[idx]
-            rollout_conversation = (
-                with_reasoning_instruction(
-                    conversation,
-                )
-                if args.reasoning_mode and args.inject_reasoning_instruction
-                else conversation
-            )
-            tokens = tokenizer.render_for_completion(
-                rollout_conversation,
-                assistant_prefill_mode="direct",
-            )
+            tokens = render_rollout_prompt(conversation)
             prefix_length = len(tokens)
             # Generate k samples using batched generation inside the Engine
             generated_token_sequences = []

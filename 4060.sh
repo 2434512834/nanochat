@@ -27,7 +27,25 @@ BASE_DEPTH=4
 BASE_ASPECT_RATIO=64
 BASE_HEAD_DIM=64
 BASE_KV_HEADS=4
-BASE_MAX_SEQ_LEN=32
+E2E="${NANOCHAT_4060_E2E:-0}"
+if [[ "${E2E}" == 1 ]]; then
+    BASE_MAX_SEQ_LEN="${NANOCHAT_4060_MAX_SEQ_LEN:-512}"
+    for name in NANOCHAT_4060_SFT_TRAIN NANOCHAT_4060_SFT_VAL NANOCHAT_4060_RL_TRAIN NANOCHAT_4060_RL_VAL; do
+        if [[ -z "${!name:-}" || "${!name}" != /* || ! -f "${!name}" ]]; then
+            echo "${name} must point to an existing absolute data file" >&2
+            exit 1
+        fi
+    done
+    if [[ -e "${RUN_DIR}" ]]; then
+        echo "E2E requires a new NANOCHAT_4060_RUN_DIR to avoid overwriting existing checkpoints" >&2
+        exit 1
+    fi
+elif [[ "${E2E}" == 0 ]]; then
+    BASE_MAX_SEQ_LEN="${NANOCHAT_4060_MAX_SEQ_LEN:-32}"
+else
+    echo "NANOCHAT_4060_E2E must be 0 or 1" >&2
+    exit 1
+fi
 TOKENIZER_VOCAB_SIZE="${NANOCHAT_4060_TOKENIZER_VOCAB_SIZE:-352}"
 
 case "${BASE_TIE_EMBEDDING}" in
@@ -580,7 +598,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --kv-heads "${BASE_KV_HEADS}" \
     --max-seq-len "${BASE_MAX_SEQ_LEN}" \
     --device-batch-size 1 \
-    --total-batch-size 32 \
+    --total-batch-size "${BASE_MAX_SEQ_LEN}" \
     --num-iterations "${BASE_NUM_ITERATIONS}" \
     --optimizer-impl adamw \
     --adamw-lr "${BASE_ADAMW_LR}" \
@@ -590,7 +608,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --warmup-ratio 0.1 \
     --warmdown-ratio 0.2 \
     --eval-every "${BASE_EVAL_EVERY}" \
-    --eval-tokens 32 \
+    --eval-tokens "${BASE_MAX_SEQ_LEN}" \
     --no-eval-at-start \
     --core-metric-every -1 \
     --sample-every -1 \
@@ -895,3 +913,68 @@ print(
     f"{fruit_similarity_sum:.6f}"
 )
 PY
+
+if [[ "${E2E}" == 1 ]]; then
+    export NANOCHAT_BASE_DIR="${RUN_DIR}"
+    SFT_STEPS="${NANOCHAT_4060_SFT_STEPS:-50}"
+    RL_MAX_NEW_TOKENS="${NANOCHAT_4060_RL_MAX_NEW_TOKENS:-32}"
+    "${PYTHON_BIN}" -m scripts.chat_sft \
+        --run dummy --device-type cuda --hardware-preset off --no-compile \
+        --model-source base --model-tag "${BASE_MODEL_TAG}" --model-step "${BASE_NUM_ITERATIONS}" \
+        --output-model-tag "${BASE_MODEL_TAG}" --load-optimizer 0 \
+        --local-sft-only --local-sft-train "${NANOCHAT_4060_SFT_TRAIN}" \
+        --local-sft-val "${NANOCHAT_4060_SFT_VAL}" \
+        --max-seq-len "${BASE_MAX_SEQ_LEN}" --device-batch-size 1 \
+        --total-batch-size "${BASE_MAX_SEQ_LEN}" --num-iterations "${SFT_STEPS}" \
+        --optimizer-impl adamw --adamw-lr 0.001 --adamw-fused auto \
+        --eval-every 10 --eval-tokens "${BASE_MAX_SEQ_LEN}" --save-every 10 \
+        --no-save-best-checkpoint --chatcore-every -1 --profile-jsonl auto
+
+    "${PYTHON_BIN}" -m scripts.chat_rl \
+        --run dummy --device-type cuda --hardware-preset off \
+        --model-source sft --model-tag "${BASE_MODEL_TAG}" --model-step "${SFT_STEPS}" \
+        --output-model-tag "${BASE_MODEL_TAG}" \
+        --task-train "${NANOCHAT_4060_RL_TRAIN}" --task-val "${NANOCHAT_4060_RL_VAL}" \
+        --num-epochs 1 --examples-per-step 1 --device-batch-size 1 --num-samples 4 \
+        --max-new-tokens "${RL_MAX_NEW_TOKENS}" --optimizer-impl adamw --adamw-lr 0.0001 \
+        --adamw-fused auto --eval-every 1 --eval-examples 2 --eval-num-samples 2 \
+        --max-consecutive-zero-signal-batches 20 --save-every 1 --profile-jsonl auto
+
+    "${PYTHON_BIN}" - <<'PY'
+import hashlib
+import os
+
+import torch
+
+from nanochat.checkpoint_manager import load_model
+from nanochat.engine import Engine
+from tasks.multidomain import MultiDomainTask
+
+device = torch.device("cuda")
+tag = os.environ["NANOCHAT_4060_BASE_MODEL_TAG"]
+previous_digest = None
+for source in ("base", "sft", "rl"):
+    model, tokenizer, metadata = load_model(source, device, phase="eval", model_tag=tag)
+    digest = hashlib.sha256()
+    for name, parameter in model.named_parameters():
+        if not torch.isfinite(parameter).all().item():
+            raise RuntimeError(f"{source} checkpoint contains nonfinite parameter {name}")
+        digest.update(name.encode("utf-8"))
+        digest.update(parameter.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    current_digest = digest.hexdigest()
+    if current_digest == previous_digest:
+        raise RuntimeError(f"{source} checkpoint has unchanged trainable parameters")
+    previous_digest = current_digest
+    if source == "rl":
+        task = MultiDomainTask(os.environ["NANOCHAT_4060_RL_VAL"])
+        prompt = tokenizer.render_for_completion(task[0], assistant_prefill_mode="direct")
+        generated, _ = Engine(model, tokenizer).generate_batch(
+            prompt, num_samples=1, max_tokens=1, temperature=0.0, top_k=0,
+            include_terminal_tokens=True,
+        )
+        if len(generated) != 1 or len(generated[0]) != len(prompt) + 1:
+            raise RuntimeError("RL checkpoint generation failed")
+    print(f"E2E checkpoint verified: source={source}, step={metadata['step']}, parameters={current_digest}")
+    del model
+PY
+fi
