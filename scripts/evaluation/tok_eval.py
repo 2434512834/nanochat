@@ -29,7 +29,7 @@ from nanochat.tokenizer import (
     resolve_tokenizer_dir,
 )
 
-REPORT_SCHEMA = "nanochat.tokenizer_eval.v3"
+REPORT_SCHEMA = "nanochat.tokenizer_eval.v4"
 MAX_DATASET_EVAL_DOCUMENTS = 1024
 MAX_DATASET_EVAL_CHARS = 2_000_000
 
@@ -308,7 +308,7 @@ def evaluation_data_fingerprint(eval_texts):
 
 def evaluate_text_with_ids(tokenizer, eval_text):
     """Evaluate one text and return both report metrics and the encoded ids."""
-    encoded = tokenizer.encode(eval_text.text)
+    encoded = tokenizer.encode_ordinary(eval_text.text)
     decoded = tokenizer.decode(encoded)
     expected_text = tokenizer.normalize_text(eval_text.text)
     if decoded != expected_text:

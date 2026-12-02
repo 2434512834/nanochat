@@ -134,12 +134,14 @@ python -m scripts.evaluation.pretrain_data_audit \
 - `token_bytes.i32le` 是 BPB/eval 和训练统计使用的 token 字节长度 sidecar，不参与 BPE merge 学习，但会随分词器 artifact 一起校验。
 
 运行时把三个 JSON sidecar 与 `token_bytes.i32le` 作为一个认证 bundle 加载。
-默认 `qwen3_jieba_v1` 前端固定执行 `NFC → Qwen3 regex → Jieba
+新训练默认使用 `qwen3`，执行 NFC 后直接用 Qwen3 正则预切分。各语料按 manifest 权重分配字符预算，再用 `--sampling-seed` 对行组及组内行洗牌，默认种子为 42。
+兼容模式 `qwen3_jieba_v1` 固定执行 `NFC → Qwen3 regex → Jieba
 精确分词 (cut_all=False, HMM=False) → BPE merge ranks`：正则预切分后，含汉字的
 完整预切片交给 Jieba（从而保留 `A股`、`C语言` 等混合词），最终片段作为 BPE 的硬边界。该路径只使用随固定 Jieba 版本提供的默认词典，
 不导入外部中文词典，也不再扫描语料生成 `jieba-auto` 原子词表；所有普通文本 token
 都来自 mergeable ranks。默认词典会先按字节认证再直接构建只读频率表，不读取 Jieba 的
-全局 `/tmp/jieba.cache`。纯 Qwen3 regex 基线仍可显式选择 `--pretokenizer qwen3`。
+全局 `/tmp/jieba.cache`。旧 Jieba 词表仍按其原有切分规则加载。
+评测按普通文本编码统计压缩率。评测 manifest 拒绝重复路径或 NFC 规范化后相同的样本，`zh` 样本的非空白字符至少有 20% 是汉字。
 JSON 拒绝重复键/非有限数；语义指纹绑定同一份已读取的 sidecar 和前端契约，并在
 返回前复验文件未被替换，避免加载对象与 checkpoint 记录的 tokenizer 身份来自不同快照。
 

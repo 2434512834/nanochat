@@ -33,9 +33,11 @@ from nanochat.tokenizer import (
     TOKENIZER_ADDED_TOKENS,
     TOKENIZER_SPECIAL_TOKENS,
     RustBPETokenizer,
+    count_han_chars,
     resolve_tokenizer_dir,
     text_pretokenize,
 )
+from nanochat.text import normalize_tokenizer_text
 from scripts.evaluation.tok_eval import (
     FIXED_EVAL_TEXTS,
     EvalText,
@@ -45,8 +47,9 @@ from scripts.evaluation.tok_eval import (
     token_fragment_diagnostics,
 )
 
-REPORT_SCHEMA = "nanochat.tokenizer_eval_gate.v3"
+REPORT_SCHEMA = "nanochat.tokenizer_eval_gate.v4"
 MANIFEST_SCHEMA = "chat.tokenizer_eval_manifest.v1"
+MIN_ZH_HAN_RATIO = 0.20
 DEFAULT_MAX_BASE_BYTE_TOKEN_RATE = 0.65
 DEFAULT_MAX_UTF8_FRAGMENT_TOKEN_RATE = 0.20
 DEFAULT_MAX_ZH_UTF8_FRAGMENT_TOKEN_RATE = 0.15
@@ -272,6 +275,8 @@ def _load_manifest_eval_texts_and_paths(
     eval_texts = []
     input_paths = [path]
     seen_names = set()
+    seen_paths = set()
+    seen_text_digests = set()
     base_dir = path.parent
     for index, item in enumerate(sets):
         if not isinstance(item, dict):
@@ -292,6 +297,9 @@ def _load_manifest_eval_texts_and_paths(
         if not source_path.is_absolute():
             source_path = base_dir / source_path
         source_path = source_path.resolve()
+        if source_path in seen_paths:
+            raise ValueError(f"{path} repeats evaluation source {source_path}")
+        seen_paths.add(source_path)
         input_paths.append(source_path)
         if source_path.suffix == ".parquet":
             text = _read_parquet_text(source_path, max_chars=max_chars_per_set)
@@ -301,6 +309,18 @@ def _load_manifest_eval_texts_and_paths(
             raise ValueError(f"{source_path} must be .parquet, .txt, or .text")
         if not text:
             raise ValueError(f"{source_path} produced no evaluation text")
+        normalized = normalize_tokenizer_text(text)
+        digest = hashlib.sha256(normalized.encode("utf-8")).digest()
+        if digest in seen_text_digests:
+            raise ValueError(f"{source_path} duplicates another normalized evaluation sample")
+        seen_text_digests.add(digest)
+        if group == "zh":
+            non_space_chars = sum(not char.isspace() for char in normalized)
+            if count_han_chars(normalized) < max(1, MIN_ZH_HAN_RATIO * non_space_chars):
+                raise ValueError(
+                    f"{source_path}: zh evaluation requires at least {MIN_ZH_HAN_RATIO:.0%} "
+                    "Han characters among non-whitespace characters"
+                )
         eval_texts.append(EvalText(name=name, group=group, text=text))
     return eval_texts, input_paths
 

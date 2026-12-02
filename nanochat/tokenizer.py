@@ -552,7 +552,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         vocab_size,
         *,
         memory_limit_bytes=None,
-        pretokenizer=JIEBA_PRETOKENIZER,
+        pretokenizer=QWEN3_PRETOKENIZER,
         buffer_size=8192,
     ):
         if isinstance(text_iterator, str):
@@ -573,7 +573,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         vocab_size,
         *,
         memory_limit_bytes=None,
-        pretokenizer=JIEBA_PRETOKENIZER,
+        pretokenizer=QWEN3_PRETOKENIZER,
         buffer_size=8192,
     ):
         """Train from corpus documents that already satisfy the fixed NFC contract."""

@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import random
 import shutil
 import tempfile
 import time
@@ -22,7 +23,6 @@ from nanochat.fingerprints import (
     stable_file_snapshot,
     strict_json_loads,
 )
-from nanochat.jieba_pretokenizer import JIEBA_PRETOKENIZER
 from nanochat.p0_contract import load_verified_data_audit_snapshot
 from nanochat.paths import get_base_dir
 from nanochat.text import tokenizer_document_window
@@ -61,6 +61,7 @@ def parse_args(argv=None):
         default=10_000,
         help="Maximum characters per document (default: 10,000)",
     )
+    parser.add_argument("--sampling-seed", type=int, default=42, help="Seed for corpus sampling.")
     parser.add_argument(
         "--native-buffer-size",
         type=int,
@@ -142,11 +143,10 @@ def parse_args(argv=None):
     parser.add_argument(
         "--pretokenizer",
         choices=sorted(SUPPORTED_PRETOKENIZERS),
-        default=JIEBA_PRETOKENIZER,
+        default=QWEN3_PRETOKENIZER,
         help=(
             "Pretokenizer applied before BPE rank training. The default is "
-            f"{JIEBA_PRETOKENIZER!r}; use {QWEN3_PRETOKENIZER!r} for the "
-            "Qwen3-regex-only baseline."
+            f"{QWEN3_PRETOKENIZER!r} (Qwen3 regex only)."
         ),
     )
     args = parser.parse_args(argv)
@@ -456,22 +456,23 @@ def _normalized_document_window(
     return tokenizer_document_window(doc, doc_cap)
 
 
-def iter_parquet_paths_sequential(parquet_paths):
-    for path in parquet_paths:
+def iter_shuffled_parquet_batches(parquet_paths, rng):
+    row_groups = []
+    for path in sorted(parquet_paths):
         with pq.ParquetFile(path) as parquet:
-            for row_group in range(parquet.num_row_groups):
-                texts = (
-                    parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
+            row_groups.extend((path, index) for index in range(parquet.num_row_groups))
+    rng.shuffle(row_groups)
+    for path, row_group in row_groups:
+        with pq.ParquetFile(path) as parquet:
+            texts = parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
+        for index, text in enumerate(texts):
+            if not isinstance(text, str):
+                raise ValueError(
+                    f"{path} row_group={row_group} text[{index}] must be str, "
+                    f"got {type(text).__name__}"
                 )
-                bad_index = next(
-                    (index for index, text in enumerate(texts) if not isinstance(text, str)), None
-                )
-                if bad_index is not None:
-                    raise ValueError(
-                        f"{path} row_group={row_group} text[{bad_index}] must be str, "
-                        f"got {type(texts[bad_index]).__name__}"
-                    )
-                yield texts
+        rng.shuffle(texts)
+        yield texts
 
 
 def iter_training_texts(
@@ -536,6 +537,7 @@ def iter_manifest_training_texts(
     manifest,
     *,
     doc_cap,
+    sampling_seed=42,
     stats=None,
 ):
     aggregate = {
@@ -546,10 +548,11 @@ def iter_manifest_training_texts(
         "datasets": [],
     }
 
+    rng = random.Random(sampling_seed)
     for dataset in manifest["datasets"]:
         dataset_stats = {}
         yield from iter_training_texts(
-            iter_parquet_paths_sequential(dataset["paths"]),
+            iter_shuffled_parquet_batches(dataset["paths"], rng),
             max_chars=dataset["char_budget"],
             doc_cap=doc_cap,
             stats=dataset_stats,
@@ -870,6 +873,7 @@ def main(argv=None):
     corpus_text_iter = iter_manifest_training_texts(
         corpus_manifest,
         doc_cap=args.doc_cap,
+        sampling_seed=args.sampling_seed,
         stats=stats,
     )
 
@@ -906,6 +910,8 @@ def main(argv=None):
 
     metadata = {
         "doc_cap": args.doc_cap,
+        "sampling_seed": args.sampling_seed,
+        "sampling_method": "shuffled_row_groups_and_rows_v1",
         "native_buffer_size": args.native_buffer_size,
         "max_chars": args.max_chars,
         "observed_effective_chars": stats.get("effective_chars", 0),
