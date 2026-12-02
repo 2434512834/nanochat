@@ -103,12 +103,6 @@ from nanochat.training_validation import (
     validate_loss_regularization,
     validate_memory_preflight,
 )
-from scripts.chat_eval import (
-    BASELINE_ACCURACIES,
-    CHATCORE_TASKS,
-    CHINESE_GATE_TASKS,
-    run_chat_eval,
-)
 from scripts.sft_audit import (
     AUDIT_SCHEMA,
     build_audit_report_from_sources,
@@ -373,19 +367,13 @@ parser.add_argument(
     "--chatcore-every",
     type=int,
     default=-1,
-    help="opt-in diagnostic on official benchmark splits every N steps; keep disabled and use final chat_eval for unbiased reporting",
+    help="opt-in categorical diagnostic every N steps; full ChatCORE is unavailable",
 )
 parser.add_argument(
     "--chatcore-max-cat",
     type=int,
     default=-1,
     help="max problems per categorical task for ChatCORE",
-)
-parser.add_argument(
-    "--chatcore-max-sample",
-    type=int,
-    default=24,
-    help="max problems per generative task for ChatCORE",
 )
 parser.add_argument(
     "--save-best-checkpoint",
@@ -1882,18 +1870,20 @@ if __name__ == "__main__":
         # once in a while: estimate the ChatCORE metric (all ranks participate)
         # use the original uncompiled model because the inputs keep changing shape
         if args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
+            from scripts.chat_eval import (
+                BASELINE_ACCURACIES,
+                CHATCORE_CATEGORICAL_TASKS,
+                CHINESE_GATE_TASKS,
+                run_chat_eval,
+            )
+
             model.eval()
             engine = Engine(orig_model, tokenizer)
-            all_tasks = CHATCORE_TASKS + CHINESE_GATE_TASKS
-            categorical_tasks = set(all_tasks) - {"HumanEval"}
+            all_tasks = CHATCORE_CATEGORICAL_TASKS + CHINESE_GATE_TASKS
             baseline_accuracies = BASELINE_ACCURACIES
             task_results = {}
             for task_name in all_tasks:
-                limit = (
-                    args.chatcore_max_cat
-                    if task_name in categorical_tasks
-                    else args.chatcore_max_sample
-                )
+                limit = args.chatcore_max_cat
                 max_problems = None if limit < 0 else limit  # -1 means no limit
                 acc = run_chat_eval(
                     task_name,
@@ -1915,19 +1905,17 @@ if __name__ == "__main__":
                     tasks
                 )
 
-            chatcore = centered_mean(CHATCORE_TASKS, task_results, baseline_accuracies)
-            chatcore_cat = centered_mean(categorical_tasks, task_results, baseline_accuracies)
+            chatcore_cat = centered_mean(all_tasks, task_results, baseline_accuracies)
             chinese_gate = centered_mean(CHINESE_GATE_TASKS, task_results, baseline_accuracies)
             print0(
-                f"Step {step:05d} | ChatCORE: {chatcore:.4f} | "
-                f"ChatCORE_cat: {chatcore_cat:.4f} | Chinese gate: {chinese_gate:.4f}"
+                f"Step {step:05d} | ChatCORE_cat: {chatcore_cat:.4f} | "
+                f"Chinese gate: {chinese_gate:.4f} (full ChatCORE unavailable)"
             )
             if wandb_run is not None:
                 wandb_run.log(
                     {
                         "step": step,
                         "total_training_flops": flops_so_far,
-                        "chatcore_metric": chatcore,
                         "chatcore_cat": chatcore_cat,
                         "chinese_gate_metric": chinese_gate,
                         **{f"chatcore/{task_name}": acc for task_name, acc in task_results.items()},

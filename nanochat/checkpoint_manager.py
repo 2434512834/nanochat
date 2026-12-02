@@ -3103,7 +3103,7 @@ def load_model_from_dir(
         if not _legacy_numeric_checkpoint_complete(checkpoint_dir, step):
             raise FileNotFoundError(
                 "The distributed best checkpoint has no standard model companion. "
-                "Run scripts.checkpoint_convert --materialize-distributed offline for "
+                "Run scripts.checkpoint_materialize offline for "
                 f"step {step} before eval, MID/SFT, quantization, export, or serving."
             )
         log0(f"Resolved distributed best pointer to materialized step {step}")

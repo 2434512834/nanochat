@@ -14,10 +14,8 @@ import random
 from collections.abc import Mapping
 from pathlib import Path
 
-from nanochat.execution import execute_code
 from nanochat.verifiers import DEFAULT_VERIFIER_REGISTRY
 from tasks.common import Task, load_hub_dataset, read_csv_rows, read_jsonl_rows, render_mc
-from tasks.humaneval import extract_imports, extract_program
 
 LETTERS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
@@ -509,9 +507,7 @@ class MBPP(Task):
         }
 
     def evaluate(self, problem, completion):
-        imports = extract_imports(problem["messages"][0]["content"])
-        program = imports + "\n\n" + extract_program(completion) + "\n\n" + problem["test"]
-        return execute_code(program).success
+        raise NotImplementedError("MBPP requires an isolated code-evaluation runner")
 
 
 class SWEbenchPatchGate(VerifierGenerativeTask):

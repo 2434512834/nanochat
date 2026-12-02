@@ -41,13 +41,11 @@ from tasks.arc import ARC
 from tasks.chinese_mc import CMMLU, CEval
 from tasks.common import collect_hub_dataset_contracts
 from tasks.gsm8k import GSM8K
-from tasks.humaneval import HumanEval
 from tasks.math import MATH, MATH500, AIMELite
 from tasks.mmlu import MMLU
 from tasks.university import (
     BBH,
     GPQA,
-    MBPP,
     BigBenchLite,
     ChineseUniversity,
     IFEval,
@@ -58,6 +56,7 @@ from tasks.university import (
 )
 
 CHATCORE_TASKS = ["ARC-Easy", "ARC-Challenge", "MMLU", "HumanEval"]
+CHATCORE_CATEGORICAL_TASKS = ["ARC-Easy", "ARC-Challenge", "MMLU"]
 CHINESE_GATE_TASKS = ["C-Eval", "C-Eval-Hard", "CMMLU"]
 UNIVERSITY_GATE_TASKS = [
     "MMLU-Pro",
@@ -70,11 +69,11 @@ UNIVERSITY_GATE_TASKS = [
     "AIME-Lite",
 ]
 DEFAULT_CHAT_TASKS = CHATCORE_TASKS + CHINESE_GATE_TASKS
+UNAVAILABLE_CODE_TASKS = frozenset({"HumanEval", "MBPP"})
 CHINESE_SMOKE_PROBLEMS = 32
 CHAT_EVAL_SCHEMA = "nanochat.chat_eval.v3"
 
 CHAT_TASKS = {
-    "HumanEval": HumanEval,
     "MMLU": partial(MMLU, subset="all", split="test"),
     "ARC-Easy": partial(ARC, subset="ARC-Easy", split="test"),
     "ARC-Challenge": partial(ARC, subset="ARC-Challenge", split="test"),
@@ -91,7 +90,6 @@ CHAT_TASKS = {
     "Big-Bench-Lite": partial(BigBenchLite, subset="default", split="test"),
     "IFEval": partial(IFEval, subset="default", split="train"),
     "TruthfulQA": partial(TruthfulQA, subset="multiple_choice", split="validation"),
-    "MBPP": partial(MBPP, subset="sanitized", split="test"),
     "SWE-bench-Lite": partial(SWEbenchLite, subset="default", split="test"),
     "SWE-bench-Verified": partial(SWEbenchVerified, subset="default", split="test"),
     "Chinese-University": partial(ChineseUniversity, subset="default", split="test"),
@@ -230,6 +228,9 @@ def resolve_task_plan(
         + (CHINESE_GATE_TASKS if include_chinese_gate else [])
         + (UNIVERSITY_GATE_TASKS if include_university_gate else [])
     )
+    # Keep historical full-suite metric definitions intact. An incomplete suite
+    # cannot produce ChatCORE or university-gate scores.
+    task_names = [name for name in task_names if name not in UNAVAILABLE_CODE_TASKS]
     limits = dict.fromkeys(task_names, max_problems)
     if eval_profile == "development" and max_problems is None:
         for name in CHINESE_GATE_TASKS:
@@ -464,6 +465,8 @@ def run_chat_eval(
         max_problems=max_problems,
     )
     # Create the evaluation object
+    if task_name in UNAVAILABLE_CODE_TASKS:
+        raise ValueError(f"{task_name} requires an isolated code-evaluation runner; unavailable")
     if task_name not in CHAT_TASKS:
         valid = "|".join(CHAT_TASKS)
         raise KeyError(f"Unknown chat eval task {task_name!r}. Valid tasks: {valid}")
@@ -764,10 +767,15 @@ if __name__ == "__main__":
         max_problems=args.max_problems,
         chinese_smoke_problems=args.chinese_smoke_problems,
     )
+    unavailable_tasks = [name for name in task_names if name in UNAVAILABLE_CODE_TASKS]
+    if unavailable_tasks:
+        parser.error(f"code evaluation unavailable: {', '.join(unavailable_tasks)}")
     unknown_tasks = [name for name in task_names if name not in CHAT_TASKS]
     if unknown_tasks:
         parser.error(f"unknown task name(s): {', '.join(repr(name) for name in unknown_tasks)}")
     if args.p0_manifest:
+        if UNAVAILABLE_CODE_TASKS.intersection(DEFAULT_CHAT_TASKS):
+            parser.error("formal manifest-bound ChatCORE is unavailable without an isolated code-evaluation runner")
         if args.eval_profile != "release":
             parser.error("formal manifest-bound evaluation requires --eval-profile=release")
         if args.num_samples != 1:

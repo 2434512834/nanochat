@@ -483,53 +483,8 @@ python -m scripts.base_train \
 token、内容风险和无效记录等放行原语，再与报告逐字段比较。这样能阻断“修改计数后重算
 报告自哈希”，代价是每次正式 eligibility 检查都要重新扫描语料，成本为 O(语料字节数)。
 
-规模曲线配置至少包含三个参数规模、两个随机种子，并同时包含固定 token 与固定 FLOPs
-预算。planner 只生成认证计划；每条命令都从规范化模型、优化器、训练、预算和数据工件
-字段确定性重建并逐 token 校验，不能通过修改参数后重算计划自哈希来冒充原实验。
-launcher 默认只打印命令，必须显式设置 `SCALING_EXECUTE=1` 才运行。每个已完成训练由
-BASE profile 转成绑定的 result row，并核验实际 argparse 配置与训练合同；只有所有计划
-行齐全、身份与预算均匹配时才拟合 log-log 曲线和 95% Student-t 区间：
-
-```bash
-python -m scripts.build_scaling_plan plan \
-  --config /mnt/d/data/chat/scaling/scaling_law.json \
-  --output /mnt/d/data/chat/scaling/plan.json \
-  --launch-script /mnt/d/data/chat/scaling/launch.sh
-
-SCALING_EXECUTE=1 /mnt/d/data/chat/scaling/launch.sh
-
-python -m scripts.build_scaling_plan record-profile \
-  --plan /mnt/d/data/chat/scaling/plan.json \
-  --run-id <计划中的run_id> \
-  --profile <该run计划中的profile_path> \
-  --output /mnt/d/data/chat/scaling/results/<run_id>.jsonl
-
-# 把每个 run 的一行结果按 plan 顺序组成 results.jsonl 后再聚合
-python -m scripts.build_scaling_plan aggregate \
-  --plan /mnt/d/data/chat/scaling/plan.json \
-  --results /mnt/d/data/chat/scaling/results.jsonl \
-  --output /mnt/d/data/chat/scaling/aggregate.json
-```
-
-严格发布评测把裸模型和 Agent 分层，把质量、安全、性能、成本分门禁，并要求冻结
-split/time/source/entity/template/repository 六类 holdout 证据。holdout、污染、最终环境和
-claim 证据都必须是仓库外真实文件的 `{schema,path,bytes,sha256}` 收据；缺失、错哈希、
-符号链接或仓库内证据都会失败关闭。baseline 与 candidate 必须使用不同系统指纹；每条
-trial 绑定 suite、系统指纹、seed 和执行环境。同一 suite 两边必须使用完全相同的 seed，
-回归区间按同 seed 差值计算配对 Student-t CI。污染状态不是 `clean`、绝对阈值失败或
-置信区间显示回归，都会失败关闭，不计算可掩盖短板的总分：
-
-```bash
-python -m scripts.run_eval_gate \
-  --config /mnt/d/data/chat/eval_gate/release_gate.json \
-  --dry-run \
-  --output /mnt/d/data/chat/eval_gate/dry_run.json
-
-python -m scripts.run_eval_gate \
-  --config /mnt/d/data/chat/eval_gate/release_gate.json \
-  --result /mnt/d/data/chat/eval_gate/trials.jsonl \
-  --output /mnt/d/data/chat/eval_gate/release_report.json
-```
+`nanochat.scaling_plan` 保留规模规划研究 API，但当前仓库没有独立命令行入口。
+严格发布评测门禁的配置也是研究模板，当前不提供可执行的完整发布门禁入口。
 
 部署层只保留普通文本生成：`/chat`、`/v1/chat/completions` 和 `scripts.chat_cli`
 均不提供工具调用、结构化输出、动态推理预算或候选自动选择入口。
@@ -566,8 +521,7 @@ python -m scripts.estimate_memory --help
 python -m scripts.checkpoint_layout --help
 python -m scripts.checkpoint_manifest --help
 python -m scripts.checkpoint_export_plan --help
-python -m scripts.checkpoint_convert --help
-python -m scripts.checkpoint_package --help
+python -m scripts.checkpoint_materialize --help
 python -m scripts.serve_http --help
 ```
 
@@ -576,8 +530,7 @@ MID/SFT、量化、打包或部署，需显式离线生成只含模型的标准 
 （不会物化优化器）：
 
 ```bash
-python -m scripts.checkpoint_convert \
-  --materialize-distributed \
+python -m scripts.checkpoint_materialize \
   --source base \
   --model-tag d24 \
   --step 10000
@@ -687,7 +640,7 @@ attention registers 和 `qk_scale` 不再作为核心配置或训练入口开关
 
 correctness 报告会对同一 prompt、seed 和贪心解码结果比较 `completion_sha256`，并明确标记计时不是性能证据。除非后续立项融合量化内核，否则不依据 reference-dequantize 的速度继续做性能优化。
 
-`checkpoint_package` 仅生成经过源权重、layout、plan、转换结果和完整分词器指纹校验的 nanochat-native 分发产物；它需要 nanochat 自定义运行时，当前 `chat_cli` / `serve_http` 不直接加载该打包目录，不应将其宣称为可直接部署的通用模型包。
+当前仓库不提供完整的 checkpoint 转换和打包入口；`chat_cli` / `serve_http` 使用标准模型 checkpoint。
 
 ### 6. 推理与评测
 
@@ -724,7 +677,7 @@ official strict accuracy。
 
 `chat_cli` 和 `serve_http` 的 `--logits-softcap` 都只作用于解码阶段，默认值为 `0`（禁用），有效范围为 `[0, 1000]`。HTTP `/chat` 与 `/v1/chat/completions` 请求体中的 `logits_softcap` 使用同一范围；它不会修改 checkpoint、训练配置或恢复契约。
 
-普通 `chat_eval` 默认运行 ARC、MMLU、HumanEval 以及 C-Eval、C-Eval-Hard、CMMLU，并分别输出历史 `chatcore_metric` 和 `chinese_gate_metric`。`configs/p0_eval_manifest.example.json` 是可加载的空 schema 骨架，不是可执行的完整 P0 清单。真实清单必须用 `scripts.p0_manifest freeze` 从实际评测文件生成；正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `scripts.p0_manifest verify` 复核文件哈希。不要手工填写或复用示例指纹。
+普通 `chat_eval` 默认运行 ARC、MMLU、C-Eval、C-Eval-Hard、CMMLU。HumanEval 和 MBPP 需要独立隔离的代码评测运行器，当前不可用；不输出缺少这些任务的完整历史 ChatCORE 或大学门禁分数。`configs/p0_eval_manifest.example.json` 是可加载的空 schema 骨架，不是可执行的完整 P0 清单。真实清单必须用 `scripts.p0_manifest freeze` 从实际评测文件生成；正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `scripts.p0_manifest verify` 复核文件哈希。不要手工填写或复用示例指纹。
 
 多候选 rerank 默认使用可部署的 majority consensus。报告把实际选择分数、
 oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybrid`

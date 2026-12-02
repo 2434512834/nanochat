@@ -6,7 +6,6 @@ It is a coding benchmark.
 
 import re
 
-from nanochat.execution import execute_code
 from tasks.common import Task, load_hub_dataset
 
 
@@ -81,20 +80,4 @@ class HumanEval(Task):
         }
 
     def evaluate(self, problem, completion):
-        """Given (conversation, completion), return boolean success of the completion."""
-        # the prompt will contain the imports and the function signature
-        imports = extract_imports(problem["messages"][0]["content"])
-        # the completion will usually contain the whole function
-        # but not always with the needed imports, so we manually append them
-        completion_code = extract_program(completion)
-        program = (
-            imports
-            + "\n\n"
-            + completion_code
-            + "\n\n"
-            + problem["test"]
-            + "\n"
-            + f"check({problem['entry_point']})"
-        )
-        result = execute_code(program)
-        return result.success
+        raise NotImplementedError("HumanEval requires an isolated code-evaluation runner")
