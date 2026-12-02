@@ -25,6 +25,7 @@ from nanochat.fingerprints import (
 from nanochat.jieba_pretokenizer import JIEBA_PRETOKENIZER
 from nanochat.p0_contract import load_verified_data_audit_snapshot
 from nanochat.paths import get_base_dir
+from nanochat.text import tokenizer_document_window
 from nanochat.tokenizer import (
     NFC_TEXT_NORMALIZATION,
     QWEN3_PRETOKENIZER,
@@ -32,7 +33,6 @@ from nanochat.tokenizer import (
     TOKEN_BYTES_FILE,
     RustBPETokenizer,
     load_tokenizer_from_dir,
-    normalize_tokenizer_text,
     validate_token_bytes,
     write_token_bytes_file,
 )
@@ -376,7 +376,7 @@ def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars):
                 if not isinstance(text, str):
                     raise ValueError(f"{path} row_group={row_group} contains non-string text")
                 docs += 1
-                chars += min(len(normalize_tokenizer_text(text)), doc_cap)
+                chars += len(tokenizer_document_window(text, doc_cap))
                 if docs >= min_docs and chars >= min_chars:
                     return docs, chars
     return docs, chars
@@ -453,10 +453,7 @@ def _normalized_document_window(
     doc_cap,
 ):
     """Normalize first, then select a deterministic bounded document window."""
-    normalized = normalize_tokenizer_text(doc)
-    if len(normalized) <= doc_cap:
-        return normalized
-    return normalized[:doc_cap]
+    return tokenizer_document_window(doc, doc_cap)
 
 
 def iter_parquet_paths_sequential(parquet_paths):

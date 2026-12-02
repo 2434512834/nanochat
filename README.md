@@ -183,11 +183,19 @@ bash 4060.sh
 
 E2E 目录必须不存在，避免清理已有模型。使用少量简单、独立且可验证的
 RL 题目；SFT 需先让模型具备回答能力。默认 RL 每题采样四次，若始终
-没有奖励差异，脚本会报错，而不会把无梯度更新视为成功。长 prompt
+没有奖励差异，脚本会报错，而不会把无梯度更新视为成功。E2E 至少执行五次
+RL 更新，使用非零末步学习率，并逐步重新加载 RL checkpoint 验证权重变化；
+BASE、SFT、RL 配置均输出训练 profile。长 prompt
 需要满足 `prompt_tokens + max_new_tokens - 1 <= sequence_len`，训练和验证
 均在 RL 开始采样前检查。可用 `NANOCHAT_4060_MAX_SEQ_LEN`、
-`NANOCHAT_4060_SFT_STEPS`、`NANOCHAT_4060_RL_MAX_NEW_TOKENS` 调整配置。
+`NANOCHAT_4060_SFT_STEPS`、`NANOCHAT_4060_RL_MAX_NEW_TOKENS`、
+`NANOCHAT_4060_TOKENIZER_DOC_CAP` 调整配置。
 该诊断允许微型未审计数据，不是正式训练、质量或发布验收证据。
+
+对话 tokenizer 只渲染 `messages`，保留 SFT 截断配置；任务记录的答案、
+领域和 verifier 元数据不进入 prompt，也不在渲染时修改原始任务对象。
+空 thinking 包装的 BPE 片段边界在 SFT 与 direct 生成中完全一致。
+因此旧 RL 采样合同不允许精确续训到新版，需从 SFT checkpoint 开启新 RL lineage。
 
 内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m scripts.prepare_task_data --help` 准备。
 

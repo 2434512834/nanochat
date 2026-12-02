@@ -1,0 +1,76 @@
+import copy
+import unittest
+
+from nanochat.chat_protocol import ChatProtocolMixin
+
+
+class MergeAwareTokenizer(ChatProtocolMixin):
+    """Minimal BPE-like tokenizer where two newlines can merge."""
+
+    special = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<think>": 1002, "</think>": 1003}
+    _atomic_added_tokens = frozenset(special)
+
+    def encode_special(self, text):
+        return self.special[text]
+
+    def normalize_text(self, text):
+        return text
+
+    def _encode_non_control_text(self, text):
+        return [999] if text == "\n\n" else [ord(character) for character in text]
+
+
+class ChatProtocolContractTests(unittest.TestCase):
+    def setUp(self):
+        self.tokenizer = MergeAwareTokenizer()
+        self.conversation = {
+            "messages": [
+                {"role": "user", "content": "1+1?"},
+                {"role": "assistant", "content": "2"},
+            ],
+        }
+
+    def test_task_metadata_is_not_rendered_or_mutated(self):
+        full = {
+            **self.conversation,
+            "multidomain_record": {"verifier": {"expected": "secret"}},
+            "letters": ["A", "B"],
+            "subject": "math",
+        }
+        original = copy.deepcopy(full)
+        self.assertEqual(
+            self.tokenizer.render_conversation(full),
+            self.tokenizer.render_conversation(self.conversation),
+        )
+        self.assertEqual(
+            self.tokenizer.render_for_completion(full),
+            self.tokenizer.render_for_completion(self.conversation),
+        )
+        self.assertEqual(full, original)
+
+    def test_direct_completion_is_exact_sft_token_prefix(self):
+        ids, mask = self.tokenizer.render_conversation(self.conversation)
+        prefix = self.tokenizer.render_for_completion(self.conversation)
+        self.assertEqual(ids[: len(prefix)], prefix)
+        self.assertEqual(ids[len(prefix)], ord("2"))
+        self.assertEqual(mask[len(prefix)], 1)
+
+    def test_thinking_prefill_matches_nonempty_reasoning_prefix(self):
+        self.conversation["messages"][-1]["reasoning_content"] = "compute"
+        ids, mask = self.tokenizer.render_conversation(self.conversation)
+        prefix = self.tokenizer.render_for_completion(
+            self.conversation, assistant_prefill_mode="thinking"
+        )
+        self.assertEqual(ids[: len(prefix)], prefix)
+        self.assertEqual(ids[len(prefix)], ord("c"))
+        self.assertEqual(mask[len(prefix)], 1)
+
+    def test_payload_validation_still_rejects_unsupported_message_fields(self):
+        self.conversation["messages"][0]["tool_calls"] = []
+        with self.assertRaisesRegex(ValueError, "unsupported field"):
+            self.tokenizer.render_for_completion(self.conversation)
+
+    def test_sft_options_are_preserved(self):
+        self.conversation["sft_options"] = {"truncation": "error", "source": "fixture"}
+        with self.assertRaisesRegex(ValueError, "fixture: rendered conversation"):
+            self.tokenizer.render_conversation(self.conversation, max_tokens=1)

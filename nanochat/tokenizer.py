@@ -27,6 +27,7 @@ from nanochat.jieba_pretokenizer import (
     jieba_pretokenizer_contract,
 )
 from nanochat.text import TOKENIZER_RESERVED_STRINGS
+from nanochat.text import normalize_tokenizer_text as normalize_tokenizer_text
 
 # Qwen3 protocol token strings. Their order and AddedToken descriptors match
 # Qwen3, while ids are assigned after merge ranks learned from the local corpus.
@@ -196,13 +197,6 @@ def validate_text_tokenizer_contract(
             else "Text tokenizer contract"
         )
         raise ValueError(f"{contract_name} mismatch: {details}")
-
-
-def normalize_tokenizer_text(text):
-    """Apply the tokenizer's fixed NFC text-normalization contract."""
-    if not isinstance(text, str):
-        raise ValueError(f"Tokenizer text must be str, got {type(text).__name__}")
-    return unicodedata.normalize("NFC", text)
 
 
 def text_pretokenize(text):

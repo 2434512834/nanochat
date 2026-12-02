@@ -47,6 +47,7 @@ else
     exit 1
 fi
 TOKENIZER_VOCAB_SIZE="${NANOCHAT_4060_TOKENIZER_VOCAB_SIZE:-352}"
+TOKENIZER_DOC_CAP="${NANOCHAT_4060_TOKENIZER_DOC_CAP:-10000}"
 
 case "${BASE_TIE_EMBEDDING}" in
     1)
@@ -365,6 +366,7 @@ export NANOCHAT_4060_BASE_HEAD_DIM="${BASE_HEAD_DIM}"
 export NANOCHAT_4060_BASE_KV_HEADS="${BASE_KV_HEADS}"
 export NANOCHAT_4060_BASE_MAX_SEQ_LEN="${BASE_MAX_SEQ_LEN}"
 export NANOCHAT_4060_TOKENIZER_VOCAB_SIZE="${TOKENIZER_VOCAB_SIZE}"
+export NANOCHAT_4060_TOKENIZER_DOC_CAP="${TOKENIZER_DOC_CAP}"
 
 "${PYTHON_BIN}" - <<'PY'
 import json
@@ -374,11 +376,14 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nanochat.text import tokenizer_document_window
+
 data_dir = Path(os.environ["NANOCHAT_4060_DATA_DIR"]).resolve()
 parquet_dir = Path(os.environ["NANOCHAT_4060_PARQUET_DIR"]).resolve()
 base_data_dir = Path(os.environ["NANOCHAT_4060_BASE_DATA_DIR"]).resolve()
 manifest_path = Path(os.environ["NANOCHAT_4060_MANIFEST_PATH"]).resolve()
 summary_path = Path(os.environ["NANOCHAT_4060_SUMMARY_PATH"]).resolve()
+doc_cap = int(os.environ["NANOCHAT_4060_TOKENIZER_DOC_CAP"])
 
 summary = {"schema": "nanochat.4060_conversion.v1", "splits": {}}
 base_data_dir.mkdir(parents=True, exist_ok=True)
@@ -420,6 +425,7 @@ for split in ("train", "val"):
     )
     split_docs = len(docs)
     split_chars = sum(len(doc) for doc in docs)
+    effective_chars = sum(len(tokenizer_document_window(doc, doc_cap)) for doc in docs)
 
     summary["splits"][split] = {
         "source_files": len(source_paths),
@@ -427,6 +433,7 @@ for split in ("train", "val"):
         "source_characters": sum(len(doc) for doc in source_docs),
         "documents": split_docs,
         "characters": split_chars,
+        "tokenizer_characters": effective_chars,
     }
 
 train_stats = summary["splits"]["train"]
@@ -438,7 +445,7 @@ manifest = {
             "path": "parquet/train/*.parquet",
             "weight": 1.0,
             "domain": "zh",
-            "min_chars": train_stats["characters"],
+            "min_chars": train_stats["tokenizer_characters"],
             "min_docs": train_stats["documents"],
         }
     ],
@@ -462,7 +469,8 @@ PY
 
 MAX_CHARS="$(
     "${PYTHON_BIN}" -c \
-        "import json; print(json.load(open('${SUMMARY_PATH}', encoding='utf-8'))['splits']['train']['characters'])"
+        'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["splits"]["train"]["tokenizer_characters"])' \
+        "${SUMMARY_PATH}"
 )"
 
 NANOCHAT_BASE_DIR="${RUN_DIR}" \
@@ -473,6 +481,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --vocab-size "${TOKENIZER_VOCAB_SIZE}" \
     --pretokenizer qwen3_jieba_v1 \
     --max-chars "${MAX_CHARS}" \
+    --doc-cap "${TOKENIZER_DOC_CAP}" \
     --output-dir "${TOKENIZER_DIR}"
 
 export NANOCHAT_4060_TOKENIZER_DIR="${TOKENIZER_DIR}"
@@ -615,6 +624,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --no-final-core-metric \
     --no-final-sample \
     --no-save-best-checkpoint \
+    --profile-jsonl auto \
     "${TIE_EMBEDDING_FLAG[@]}"
 
 "${PYTHON_BIN}" - <<'PY'
@@ -918,6 +928,19 @@ if [[ "${E2E}" == 1 ]]; then
     export NANOCHAT_BASE_DIR="${RUN_DIR}"
     SFT_STEPS="${NANOCHAT_4060_SFT_STEPS:-50}"
     RL_MAX_NEW_TOKENS="${NANOCHAT_4060_RL_MAX_NEW_TOKENS:-32}"
+    RL_EPOCHS="$(
+        "${PYTHON_BIN}" - <<'PY'
+import math
+import os
+
+from tasks.multidomain import MultiDomainTask
+
+rows = len(MultiDomainTask(os.environ["NANOCHAT_4060_RL_TRAIN"]))
+if rows < 1:
+    raise ValueError("RL smoke training data must not be empty")
+print(math.ceil(5 / rows))
+PY
+    )"
     "${PYTHON_BIN}" -m scripts.chat_sft \
         --run dummy --device-type cuda --hardware-preset off --no-compile \
         --model-source base --model-tag "${BASE_MODEL_TAG}" --model-step "${BASE_NUM_ITERATIONS}" \
@@ -935,10 +958,11 @@ if [[ "${E2E}" == 1 ]]; then
         --model-source sft --model-tag "${BASE_MODEL_TAG}" --model-step "${SFT_STEPS}" \
         --output-model-tag "${BASE_MODEL_TAG}" \
         --task-train "${NANOCHAT_4060_RL_TRAIN}" --task-val "${NANOCHAT_4060_RL_VAL}" \
-        --num-epochs 1 --examples-per-step 1 --device-batch-size 1 --num-samples 4 \
+        --num-epochs "${RL_EPOCHS}" --examples-per-step 1 --device-batch-size 1 --num-samples 4 \
         --max-new-tokens "${RL_MAX_NEW_TOKENS}" --optimizer-impl adamw --adamw-lr 0.0001 \
         --adamw-fused auto --eval-every 1 --eval-examples 2 --eval-num-samples 2 \
-        --max-consecutive-zero-signal-batches 20 --save-every 1 --profile-jsonl auto
+        --final-lr-frac 0.1 --max-consecutive-zero-signal-batches 20 \
+        --save-every 1 --profile-jsonl auto --profile-every 1
 
     "${PYTHON_BIN}" - <<'PY'
 import hashlib
@@ -946,15 +970,21 @@ import os
 
 import torch
 
-from nanochat.checkpoint_manager import load_model
+from nanochat.checkpoint_manager import checkpoint_family_directory, find_last_step, load_model
 from nanochat.engine import Engine
 from tasks.multidomain import MultiDomainTask
 
 device = torch.device("cuda")
 tag = os.environ["NANOCHAT_4060_BASE_MODEL_TAG"]
 previous_digest = None
-for source in ("base", "sft", "rl"):
-    model, tokenizer, metadata = load_model(source, device, phase="eval", model_tag=tag)
+rl_final_step = find_last_step(checkpoint_family_directory("rl", tag))
+if rl_final_step < 5:
+    raise RuntimeError(f"RL checkpoint has only {rl_final_step} updates; expected at least five")
+selectors = [("base", None), ("sft", None)] + [
+    ("rl", step) for step in range(1, rl_final_step + 1)
+]
+for source, step in selectors:
+    model, tokenizer, metadata = load_model(source, device, phase="eval", model_tag=tag, step=step)
     digest = hashlib.sha256()
     for name, parameter in model.named_parameters():
         if not torch.isfinite(parameter).all().item():
@@ -963,9 +993,9 @@ for source in ("base", "sft", "rl"):
         digest.update(parameter.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
     current_digest = digest.hexdigest()
     if current_digest == previous_digest:
-        raise RuntimeError(f"{source} checkpoint has unchanged trainable parameters")
+        raise RuntimeError(f"{source} checkpoint step {metadata['step']} has unchanged trainable parameters")
     previous_digest = current_digest
-    if source == "rl":
+    if source == "rl" and step == rl_final_step:
         task = MultiDomainTask(os.environ["NANOCHAT_4060_RL_VAL"])
         prompt = tokenizer.render_for_completion(task[0], assistant_prefill_mode="direct")
         generated, _ = Engine(model, tokenizer).generate_batch(

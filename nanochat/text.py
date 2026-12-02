@@ -8,6 +8,21 @@ unrelated symbols such as circled numbers, superscripts, or ligatures.
 import re
 import unicodedata
 
+
+def normalize_tokenizer_text(text):
+    """Apply the tokenizer's fixed NFC text-normalization contract."""
+    if not isinstance(text, str):
+        raise ValueError(f"Tokenizer text must be str, got {type(text).__name__}")
+    return unicodedata.normalize("NFC", text)
+
+
+def tokenizer_document_window(text, doc_cap):
+    """Use the same normalized, capped text for corpus budgets and BPE training."""
+    if isinstance(doc_cap, bool) or not isinstance(doc_cap, int) or doc_cap < 1:
+        raise ValueError("doc_cap must be a positive integer")
+    return normalize_tokenizer_text(text)[:doc_cap]
+
+
 TEXT_PROFILE_PROSE = "prose"
 TEXT_PROFILE_CODE_MATH = "code_math"
 TEXT_PROFILES = (TEXT_PROFILE_PROSE, TEXT_PROFILE_CODE_MATH)

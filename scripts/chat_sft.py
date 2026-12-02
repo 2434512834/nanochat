@@ -689,14 +689,18 @@ if __name__ == "__main__":
             max_chars=audit_max_chars,
             mixture_config=args.sft_mixture_config,
         )
+        if live_audit_report.get("ok") is not True:
+            raise ValueError(
+                "current SFT data failed its audit before model initialization: "
+                f"{live_audit_report.get('blocking_issue_count', 'unknown')} blocking issues; "
+                "run scripts.sft_audit for details"
+            )
         sft_audit_contract = {
             "report_schema": AUDIT_SCHEMA,
             "max_chars": audit_max_chars,
             "data_contract": live_audit_report["data_contract"],
         }
         if saved_audit_report is not None:
-            if live_audit_report.get("ok") is not True:
-                raise ValueError("current SFT data no longer passes its audit")
             if saved_audit_report.get("data_contract") != sft_audit_contract["data_contract"]:
                 raise ValueError(
                     "SFT normalized data fingerprint differs from --data-audit-report; "

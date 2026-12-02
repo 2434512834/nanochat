@@ -6,6 +6,19 @@ from typing import cast
 
 ALLOWED_ROLES = frozenset({"system", "user", "assistant"})
 _ASSISTANT_PREFILL_MODES = frozenset({"direct", "thinking", "bare"})
+DIRECT_ASSISTANT_PREFILL_CONTRACT = "chatml.direct.empty_thinking_two_segments.v1"
+
+
+def _chat_payload(conversation):
+    """Project a task record onto the text-only tokenizer interface.
+
+    Evaluation records can carry answer keys, verifier specifications, and
+    subject labels. Never serialize these fields into the prompt or mutate the
+    original record; the evaluator needs them after generation.
+    """
+    if not isinstance(conversation, dict):
+        raise ValueError(f"Conversation must be a dict, got {type(conversation).__name__}")
+    return {key: conversation[key] for key in ("messages", "sft_options") if key in conversation}
 
 
 class ChatProtocolMixin:
@@ -108,6 +121,16 @@ class ChatProtocolMixin:
         def add_payload(text, mask_value):
             add("payload", text, mask_value)
 
+        def add_thinking_wrapper(reasoning, mask_value):
+            # Preserve the training-time BPE segment boundaries even for an
+            # empty trace; encoding two newlines as one call can merge them.
+            add_control("<think>", mask_value)
+            add_ordinary("\n", mask_value)
+            add_payload(reasoning.strip("\n"), mask_value)
+            add_ordinary("\n", mask_value)
+            add_control("</think>", mask_value)
+            add_ordinary("\n\n", mask_value)
+
         for message in messages:
             role = message["role"]
             add_control("<|im_start|>", 0 if role in {"system", "user"} else 1)
@@ -121,12 +144,7 @@ class ChatProtocolMixin:
                         before, content = content.split("</think>", 1)
                         reasoning_content = before[len("<think>") :].strip("\n")
                         content = content.lstrip("\n")
-                add_control("<think>", 1)
-                add_ordinary("\n", 1)
-                add_payload(reasoning_content.strip("\n"), 1)
-                add_ordinary("\n", 1)
-                add_control("</think>", 1)
-                add_ordinary("\n\n", 1)
+                add_thinking_wrapper(reasoning_content, 1)
                 add_payload(content.lstrip("\n"), 1)
                 add_control("<|im_end|>", 1)
             else:
@@ -138,10 +156,7 @@ class ChatProtocolMixin:
             add_control("<|im_start|>", 0)
             add_ordinary("assistant\n", 0)
             if assistant_prefill_mode == "direct":
-                add_control("<think>", 0)
-                add_ordinary("\n\n", 0)
-                add_control("</think>", 0)
-                add_ordinary("\n\n", 0)
+                add_thinking_wrapper("", 0)
             elif assistant_prefill_mode == "thinking":
                 add_control("<think>", 0)
                 add_ordinary("\n", 0)
@@ -180,8 +195,7 @@ class ChatProtocolMixin:
         return self._encode_chat_segments(segments)[0]
 
     def render_conversation(self, conversation, max_tokens: int | None = 2048):
-        if not isinstance(conversation, dict):
-            raise ValueError(f"Conversation must be a dict, got {type(conversation).__name__}")
+        conversation = _chat_payload(conversation)
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
         ):
@@ -257,7 +271,7 @@ class ChatProtocolMixin:
 
     def render_for_completion(self, conversation, *, assistant_prefill_mode="direct"):
         """Render a completion prompt with an explicit assistant prefill mode."""
-        conversation = copy.deepcopy(conversation)
+        conversation = copy.deepcopy(_chat_payload(conversation))
         if (
             not isinstance(conversation, dict)
             or "messages" not in conversation

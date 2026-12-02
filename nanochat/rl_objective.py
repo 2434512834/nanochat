@@ -4,7 +4,9 @@ import math
 
 import torch
 
-RL_GENERATION_SAMPLING_SCHEMA = "nanochat.rl_generation_sampling.v2"
+from nanochat.chat_protocol import DIRECT_ASSISTANT_PREFILL_CONTRACT
+
+RL_GENERATION_SAMPLING_SCHEMA = "nanochat.rl_generation_sampling.v3"
 
 
 def validate_reward_model_weight(reward_source, reward_model_weight):
@@ -62,6 +64,7 @@ def build_rl_generation_sampling_contract(
         raise ValueError("seed_identity must be non-empty text")
     return {
         "schema": RL_GENERATION_SAMPLING_SCHEMA,
+        "prompt_template": DIRECT_ASSISTANT_PREFILL_CONTRACT,
         "phase": phase,
         "temperature": float(temperature),
         "top_k": int(top_k),

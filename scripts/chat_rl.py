@@ -2695,6 +2695,7 @@ if __name__ == "__main__":
         total_training_examples_seen=total_training_examples_seen,
         total_sampled_response_tokens_seen=total_sampled_response_tokens_seen,
         consecutive_zero_signal_batches=consecutive_zero_signal_batches,
+        peak_memory_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
     )
     if wandb_run is not None:
         wandb_run.finish()
