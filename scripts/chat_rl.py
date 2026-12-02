@@ -2094,7 +2094,7 @@ if __name__ == "__main__":
 
     def wandb_log(payload):
         if wandb_run is not None:
-            wandb_log(payload)
+            wandb_run.log(payload)
 
     # A rollout batch can legitimately contain no reward contrast (for example, a
     # weak policy may answer every sparse-reward sample incorrectly). Such a
