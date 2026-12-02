@@ -1,8 +1,28 @@
 import copy
 import unittest
 
+import pytest
+
 from nanochat.chat_protocol import ChatProtocolMixin
-from scripts.chat_sft import parser, select_sft_conversation
+from nanochat.training_contract import build_training_contract
+from scripts.chat_sft import parser, select_sft_conversation, validate_sft_resume_contract
+
+
+@pytest.mark.parametrize("isolation", [{}, {"isolate_conversations": True}])
+def test_sft_resume_loads_optimizer_created_at_start_of_run(isolation):
+    saved = build_training_contract("chat_sft", {"load_optimizer": 0, **isolation})
+    resumed = build_training_contract("chat_sft", {"load_optimizer": 1, **isolation})
+    validate_sft_resume_contract(saved, resumed)
+
+    changed = build_training_contract(
+        "chat_sft", {"load_optimizer": 1, "isolate_conversations": not isolation}
+    )
+    with pytest.raises(ValueError, match=r"configuration\.isolate_conversations"):
+        validate_sft_resume_contract(saved, changed)
+
+    saved["configuration"]["load_optimizer"] = 1
+    with pytest.raises(ValueError, match="fingerprint is invalid"):
+        validate_sft_resume_contract(saved, resumed)
 
 
 def test_sft_isolates_conversations_by_default():

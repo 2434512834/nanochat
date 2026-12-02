@@ -137,6 +137,12 @@ COMPILE_MODES = (
 )
 
 
+def validate_sft_resume_contract(saved, current):
+    # Initial SFT may start with a fresh optimizer. Exact resume always loads
+    # the optimizer state saved by that SFT run.
+    validate_training_contract(saved, current, ignored_paths=("configuration.load_optimizer",))
+
+
 def select_sft_conversation(buffer, remaining, *, row_has_conversation, isolate_conversations):
     """Select a whole conversation, or return -1 and let the loader pad the row."""
     if isolate_conversations:
@@ -1295,7 +1301,7 @@ if __name__ == "__main__":
         mutable_fields=_sft_mutable_resume_fields,
     )
     if args.resume:
-        validate_training_contract(meta.get("training_contract"), sft_training_contract)
+        validate_sft_resume_contract(meta.get("training_contract"), sft_training_contract)
         if len(optimizer.param_groups) != len(fresh_base_lrs):
             raise ValueError("SFT optimizer parameter-group count changed during resume")
         for group, base_lr in zip(optimizer.param_groups, fresh_base_lrs, strict=False):
