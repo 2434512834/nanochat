@@ -111,6 +111,8 @@ from nanochat.parallelism import (
 )
 from nanochat.paths import get_base_dir
 from nanochat.schedules import (
+    BASE_TOKEN_CLOCK_SCHEMA,
+    apply_lr_multiplier,
     bounded_warmup_steps,
     cosine_warmup_warmdown_multiplier,
     eval_steps_for_token_budget,
@@ -118,8 +120,11 @@ from nanochat.schedules import (
     linear_warmup_warmdown_multiplier,
     parse_step_value_schedule,
     schedule_value_at,
+    scheduled_token_span,
     scheduled_value_sum,
     steps_for_token_budget,
+    token_clock_muon_momentum,
+    token_clock_warmup_warmdown_multiplier,
     warmdown_steps_for_horizon,
 )
 from nanochat.tokenizer import load_tokenizer_bundle
@@ -3004,7 +3009,9 @@ if __name__ == "__main__":
     muon_momentum_warmup_tokens = scheduled_value_sum(
         batch_size_schedule, muon_momentum_warmup_iters, total_batch_size
     )
-    warmdown_tokens = scheduled_value_sum(batch_size_schedule, warmdown_iters, total_batch_size)
+    warmdown_tokens = scheduled_token_span(
+        batch_size_schedule, num_iterations - warmdown_iters, num_iterations, total_batch_size
+    )
     print0(
         "Resolved schedule token spans: "
         f"lr_warmup={lr_warmup_tokens:,}, "
@@ -3068,6 +3075,11 @@ if __name__ == "__main__":
             "schedule": {
                 "lr_schedule": args.lr_schedule,
                 "lr_schedule_clock": args.lr_schedule_clock,
+                **(
+                    {"token_clock_contract": BASE_TOKEN_CLOCK_SCHEMA}
+                    if args.lr_schedule_clock == "tokens"
+                    else {}
+                ),
                 "training_horizon_steps": num_iterations,
                 "training_horizon_tokens": total_tokens,
                 "lr_warmup_steps": lr_warmup_iters,
@@ -3157,7 +3169,7 @@ if __name__ == "__main__":
 
     def get_schedule_position(it):
         if args.lr_schedule_clock == "tokens":
-            return scheduled_tokens_before_step(it)
+            return scheduled_tokens_before_step(it + 1)
         return it
 
 
@@ -3168,12 +3180,15 @@ if __name__ == "__main__":
             else linear_warmup_warmdown_multiplier
         )
         if args.lr_schedule_clock == "tokens":
-            return schedule_fn(
-                scheduled_tokens_before_step(it),
-                total_tokens,
-                lr_warmup_tokens,
-                warmdown_tokens,
+            return token_clock_warmup_warmdown_multiplier(
+                it,
+                num_iterations,
+                lr_warmup_iters,
+                warmdown_iters,
                 args.final_lr_frac,
+                batch_size_schedule,
+                total_batch_size,
+                cosine=args.lr_schedule == "cosine_wsd",
             )
         return schedule_fn(
             it,
@@ -3187,16 +3202,14 @@ if __name__ == "__main__":
     # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
     def get_muon_momentum(it):
         if args.lr_schedule_clock == "tokens":
-            token_pos = scheduled_tokens_before_step(it)
-            warmdown_start = max(total_tokens - warmdown_tokens, 0)
-            if token_pos < muon_momentum_warmup_tokens:
-                frac = token_pos / max(muon_momentum_warmup_tokens, 1)
-                return (1 - frac) * 0.85 + frac * 0.97
-            if warmdown_tokens > 0 and token_pos >= warmdown_start:
-                progress = (token_pos - warmdown_start) / max(warmdown_tokens, 1)
-                progress = min(max(progress, 0.0), 1.0)
-                return 0.97 * (1 - progress) + 0.90 * progress
-            return 0.97
+            return token_clock_muon_momentum(
+                it,
+                num_iterations,
+                muon_momentum_warmup_iters,
+                warmdown_iters,
+                batch_size_schedule,
+                total_batch_size,
+            )
         warmdown_start = num_iterations - warmdown_iters
         if it < muon_momentum_warmup_iters:
             frac = it / muon_momentum_warmup_iters
@@ -4026,8 +4039,8 @@ if __name__ == "__main__":
         schedule_position = get_schedule_position(step)
         muon_momentum = get_muon_momentum(step)
         muon_weight_decay = get_weight_decay(step)
+        optimizer_group_lrs = apply_lr_multiplier(optimizer.param_groups, lrm)
         for group in optimizer.param_groups:
-            group["lr"] = group["initial_lr"] * lrm
             if group["kind"] == "muon":
                 group["momentum"] = muon_momentum
                 group["weight_decay"] = muon_weight_decay
@@ -4196,6 +4209,7 @@ if __name__ == "__main__":
                 eos_loss_weight=args.eos_loss_weight,
                 max_token_loss_weight=args.max_token_loss_weight,
                 lrm=lrm,
+                optimizer_group_lrs=optimizer_group_lrs,
                 dt_sec=dt,
                 data_wait_sec=data_wait_time,
                 compute_time_sec=compute_time_sec,

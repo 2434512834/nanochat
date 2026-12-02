@@ -1,4 +1,4 @@
-"""Value head helpers for PPO-style RL training."""
+"""Optional sequence-level critic helpers for the on-policy REINFORCE loop."""
 
 import torch
 import torch.nn as nn

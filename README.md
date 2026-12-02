@@ -197,6 +197,15 @@ BASE、SFT、RL 配置均输出训练 profile。长 prompt
 空 thinking 包装的 BPE 片段边界在 SFT 与 direct 生成中完全一致。
 因此旧 RL 采样合同不允许精确续训到新版，需从 SFT checkpoint 开启新 RL lineage。
 
+BASE `--lr-schedule-clock tokens` 使用实际 optimizer-update 的 token 边界：
+warmup 按本次更新结束后的累计 tokens 计算，warmdown 按末尾更新的实际
+batch 计划计算；首个 decay 更新保持峰值（仅一条 decay 更新则直接到末值），
+最后一次 decay 更新精确达到 `final_lr_frac`。固定 batch 下与 steps 时钟一致。
+Muon momentum 的 warmdown 同样使用真实末尾 token 区间。旧 token-clock
+训练合同与新版不兼容，不能宣称精确断点续训。训练 profile 记录实际 optimizer
+参数组 LR；SFT/RL 的零 LR 仍可能更新优化器状态，但不能计作模型权重变化。
+4060 E2E 默认使用 tokens 时钟；可用 `NANOCHAT_4060_LR_CLOCK=steps` 切换对照。
+
 内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m scripts.prepare_task_data --help` 准备。
 
 ```bash

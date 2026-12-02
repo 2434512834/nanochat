@@ -5,6 +5,21 @@ Small schedule helpers shared by training scripts.
 import math
 
 FRACTIONAL_LR_SCHEDULE_SCHEMA = "nanochat.fractional_lr_schedule.init_to_base.v2"
+BASE_TOKEN_CLOCK_SCHEMA = "nanochat.base_token_clock.batch_endpoints.v1"
+
+
+def apply_lr_multiplier(param_groups, multiplier, *, base_key="initial_lr"):
+    """Apply and return actual group LRs immediately before an optimizer step."""
+    if not math.isfinite(multiplier) or multiplier < 0:
+        raise ValueError("LR multiplier must be finite and non-negative")
+    applied = []
+    for group in param_groups:
+        base_lr = float(group[base_key])
+        if not math.isfinite(base_lr) or base_lr < 0:
+            raise ValueError(f"{base_key} must be finite and non-negative")
+        group["lr"] = base_lr * multiplier
+        applied.append(group["lr"])
+    return applied
 
 
 def dataset_epoch_progress(
@@ -168,6 +183,66 @@ def scheduled_value_sum(schedule, steps, default):
         end_step = schedule[index + 1][0] if index + 1 < len(schedule) else steps
         total += max(0, min(end_step, steps) - start_step) * value
     return total
+
+
+def scheduled_token_span(schedule, start_step, stop_step, default):
+    """Tokens actually assigned to the half-open optimizer-update interval."""
+    if not 0 <= start_step <= stop_step:
+        raise ValueError("invalid optimizer-step interval")
+    return scheduled_value_sum(schedule, stop_step, default) - scheduled_value_sum(
+        schedule, start_step, default
+    )
+
+
+def _token_decay_progress(step, total_steps, warmdown_steps, schedule, default):
+    start = total_steps - warmdown_steps
+    if warmdown_steps == 1:
+        return 1.0
+    # The first decay update uses peak LR; subsequent update-end boundaries
+    # interpolate by their actual token counts, reaching the endpoint exactly.
+    numerator = scheduled_token_span(schedule, start + 1, step + 1, default)
+    denominator = scheduled_token_span(schedule, start + 1, total_steps, default)
+    return numerator / denominator
+
+
+def token_clock_warmup_warmdown_multiplier(
+    step, total_steps, warmup_steps, warmdown_steps, final_fraction, schedule, default,
+    *, cosine=False,
+):
+    """BASE LR evaluated at real optimizer-update boundaries, not token indices."""
+    if total_steps < 1 or not 0 <= step < total_steps:
+        raise ValueError("step must be in [0, total_steps)")
+    if warmup_steps < 1 or warmdown_steps < 0 or warmup_steps + warmdown_steps > total_steps:
+        raise ValueError("warmup/warmdown steps must be valid non-overlapping phases")
+    if not 0.0 <= final_fraction <= 1.0:
+        raise ValueError("final_fraction must be in [0, 1]")
+    if step < warmup_steps:
+        return scheduled_value_sum(schedule, step + 1, default) / scheduled_value_sum(
+            schedule, warmup_steps, default
+        )
+    if warmdown_steps == 0 or step < total_steps - warmdown_steps:
+        return 1.0
+    progress = _token_decay_progress(step, total_steps, warmdown_steps, schedule, default)
+    if cosine:
+        progress = 0.5 * (1.0 - math.cos(math.pi * progress))
+    return (1.0 - progress) + progress * final_fraction
+
+
+def token_clock_muon_momentum(step, total_steps, warmup_steps, warmdown_steps, schedule, default):
+    """Muon momentum preserves the step-clock endpoints while weighting by tokens."""
+    if total_steps < 1 or not 0 <= step < total_steps:
+        raise ValueError("step must be in [0, total_steps)")
+    if warmup_steps < 1 or warmdown_steps < 0 or warmup_steps + warmdown_steps > total_steps:
+        raise ValueError("warmup/warmdown steps must be valid non-overlapping phases")
+    if step < warmup_steps:
+        progress = scheduled_value_sum(schedule, step, default) / scheduled_value_sum(
+            schedule, warmup_steps, default
+        )
+        return 0.85 * (1.0 - progress) + 0.97 * progress
+    if warmdown_steps and step >= total_steps - warmdown_steps:
+        progress = _token_decay_progress(step, total_steps, warmdown_steps, schedule, default)
+        return 0.97 * (1.0 - progress) + 0.90 * progress
+    return 0.97
 
 
 def steps_for_token_budget(token_budget, schedule, default):

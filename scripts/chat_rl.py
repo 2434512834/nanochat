@@ -101,7 +101,7 @@ from nanochat.rl_objective import (
     value_loss,
 )
 from nanochat.rollout_buffer import RolloutBatch, RolloutBuffer
-from nanochat.schedules import warmup_decay_multiplier
+from nanochat.schedules import apply_lr_multiplier, warmup_decay_multiplier
 from nanochat.training_contract import build_training_contract, validate_training_contract
 from nanochat.training_profile import JsonlProfileWriter, resolve_profile_path
 from nanochat.training_runtime import (
@@ -2626,11 +2626,12 @@ if __name__ == "__main__":
             )
 
         lrm = get_lr_multiplier(update_index)
-        for group in optimizer.param_groups:
-            group["lr"] = group["base_lr"] * lrm
-        if value_optimizer is not None:
-            for group in value_optimizer.param_groups:
-                group["lr"] = group["base_lr"] * lrm
+        policy_group_lrs = apply_lr_multiplier(optimizer.param_groups, lrm, base_key="base_lr")
+        value_group_lrs = (
+            apply_lr_multiplier(value_optimizer.param_groups, lrm, base_key="base_lr")
+            if value_optimizer is not None
+            else None
+        )
         if args.grad_clip_norm > 0:
             grad_norm = torch.nn.utils.clip_grad_norm_(trainable_parameters(), args.grad_clip_norm)
             wandb_log({"step": update_index, "grad_norm": grad_norm.item()})
@@ -2667,6 +2668,14 @@ if __name__ == "__main__":
             )
 
         completed_updates += 1
+        if profile.should_log(completed_updates, args.profile_every, last_step=completed_updates == num_steps):
+            profile.write(
+                "optimizer_step",
+                step=completed_updates,
+                lrm=lrm,
+                optimizer_group_lrs=policy_group_lrs,
+                value_optimizer_group_lrs=value_group_lrs,
+            )
         total_training_tokens_seen += global_valid_token_count
         total_training_examples_seen += args.examples_per_step
         wandb_log({"step": completed_updates, "lrm": lrm})

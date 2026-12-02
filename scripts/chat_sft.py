@@ -72,6 +72,7 @@ from nanochat.optimizer_config import resolve_optimizer_selection
 from nanochat.paths import get_base_dir
 from nanochat.rl_objective import scale_gradients_for_token_mean
 from nanochat.schedules import (
+    apply_lr_multiplier,
     FRACTIONAL_LR_SCHEDULE_SCHEMA,
     dataset_epoch_progress,
     eval_steps_for_token_budget,
@@ -2053,8 +2054,8 @@ if __name__ == "__main__":
             dataset_single_step=(args.num_iterations <= 0 and dataset_epoch_complete and step == 0),
         )
         muon_momentum = get_muon_momentum(step)
+        optimizer_group_lrs = apply_lr_multiplier(optimizer.param_groups, lrm)
         for group in optimizer.param_groups:
-            group["lr"] = group["initial_lr"] * lrm
             if group["kind"] == "muon":
                 group["momentum"] = muon_momentum
         if scaler is not None:
@@ -2137,6 +2138,7 @@ if __name__ == "__main__":
                 gradient_token_scale=gradient_token_scale,
                 batch_fingerprint=batch_fingerprint,
                 lrm=lrm,
+                optimizer_group_lrs=optimizer_group_lrs,
                 dt_sec=dt,
                 data_wait_sec=data_wait_time,
                 tok_per_sec=tok_per_sec,

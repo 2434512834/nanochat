@@ -30,6 +30,7 @@ BASE_KV_HEADS=4
 E2E="${NANOCHAT_4060_E2E:-0}"
 if [[ "${E2E}" == 1 ]]; then
     BASE_MAX_SEQ_LEN="${NANOCHAT_4060_MAX_SEQ_LEN:-512}"
+    BASE_LR_CLOCK="${NANOCHAT_4060_LR_CLOCK:-tokens}"
     for name in NANOCHAT_4060_SFT_TRAIN NANOCHAT_4060_SFT_VAL NANOCHAT_4060_RL_TRAIN NANOCHAT_4060_RL_VAL; do
         if [[ -z "${!name:-}" || "${!name}" != /* || ! -f "${!name}" ]]; then
             echo "${name} must point to an existing absolute data file" >&2
@@ -42,6 +43,7 @@ if [[ "${E2E}" == 1 ]]; then
     fi
 elif [[ "${E2E}" == 0 ]]; then
     BASE_MAX_SEQ_LEN="${NANOCHAT_4060_MAX_SEQ_LEN:-32}"
+    BASE_LR_CLOCK="${NANOCHAT_4060_LR_CLOCK:-steps}"
 else
     echo "NANOCHAT_4060_E2E must be 0 or 1" >&2
     exit 1
@@ -616,6 +618,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --grad-clip-norm 1.0 \
     --warmup-ratio 0.1 \
     --warmdown-ratio 0.2 \
+    --lr-schedule-clock "${BASE_LR_CLOCK}" \
     --eval-every "${BASE_EVAL_EVERY}" \
     --eval-tokens "${BASE_MAX_SEQ_LEN}" \
     --no-eval-at-start \
@@ -625,6 +628,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --no-final-sample \
     --no-save-best-checkpoint \
     --profile-jsonl auto \
+    --profile-every 1 \
     "${TIE_EMBEDDING_FLAG[@]}"
 
 "${PYTHON_BIN}" - <<'PY'
@@ -951,7 +955,7 @@ PY
         --total-batch-size "${BASE_MAX_SEQ_LEN}" --num-iterations "${SFT_STEPS}" \
         --optimizer-impl adamw --adamw-lr 0.001 --adamw-fused auto \
         --eval-every 10 --eval-tokens "${BASE_MAX_SEQ_LEN}" --save-every 10 \
-        --no-save-best-checkpoint --chatcore-every -1 --profile-jsonl auto
+        --no-save-best-checkpoint --chatcore-every -1 --profile-jsonl auto --profile-every 1
 
     "${PYTHON_BIN}" -m scripts.chat_rl \
         --run dummy --device-type cuda --hardware-preset off \
