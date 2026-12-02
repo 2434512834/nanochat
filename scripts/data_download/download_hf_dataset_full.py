@@ -24,9 +24,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from nanochat.paths import default_base_dir
-from nanochat.report_artifacts import atomic_write_json
+from nanochat.report_artifacts import atomic_write_json, validate_output_target
 
-DEFAULT_MIRROR_HOST = "https://hf-mirror.com"
+DEFAULT_HUB_HOST = "https://huggingface.co"
 DEFAULT_USER_AGENT = "nanochat-dataset-downloader/1.0"
 
 
@@ -59,6 +59,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if old_origin[0] == "https" and new_origin[0] != "https":
             raise ValueError("refusing to redirect an HTTPS download to plaintext HTTP")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and req.get_method() == "HEAD":
+            redirected.method = "HEAD"
         if redirected is not None and old_origin != new_origin:
             redirected.remove_header("Authorization")
         return redirected
@@ -72,6 +74,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--repo-id", default="BAAI/CCI3-HQ", help="HF dataset id, e.g. BAAI/CCI3-HQ"
     )
+    parser.add_argument("--revision", default="main", help="Dataset branch, tag, or commit SHA")
     parser.add_argument(
         "--token-env", default="HF_TOKEN", help="Environment variable storing HF access token"
     )
@@ -82,7 +85,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--hub-host",
-        default=os.environ.get("HF_MIRROR_HOST", DEFAULT_MIRROR_HOST),
+        default=os.environ.get("HF_MIRROR_HOST", DEFAULT_HUB_HOST),
         help="Dataset Hub host, e.g. https://huggingface.co or a mirror",
     )
     parser.add_argument(
@@ -170,15 +173,9 @@ def _headers(token, extra=None):
 
 
 def _validate_token_transport(hub_host, token):
-    """Refuse sending a bearer token to a plaintext Hub or mirror."""
-    if not token:
-        return
-    try:
-        scheme = urllib.parse.urlsplit(hub_host.strip()).scheme.lower()
-    except (AttributeError, ValueError) as exc:
-        raise ValueError("--hub-host must be a valid HTTPS URL when a token is configured") from exc
-    if scheme != "https":
-        raise ValueError("refusing to send a Hub bearer token over plaintext HTTP")
+    """Send Hub credentials only to the official HTTPS origin."""
+    if token and _url_origin(hub_host) != _url_origin(DEFAULT_HUB_HOST):
+        raise ValueError("Hub bearer tokens may only be sent to https://huggingface.co")
 
 
 def _open_url(url, headers, timeout, method="GET"):
@@ -186,7 +183,7 @@ def _open_url(url, headers, timeout, method="GET"):
     return _HTTP_OPENER.open(request, timeout=timeout)
 
 
-def _build_hub_urls(repo_id, hub_host):
+def _build_hub_urls(repo_id, hub_host, revision="main"):
     if not isinstance(hub_host, str) or not hub_host.strip():
         raise ValueError("--hub-host must be a non-empty URL")
     try:
@@ -205,14 +202,14 @@ def _build_hub_urls(repo_id, hub_host):
     quoted_repo = urllib.parse.quote(repo_id)
     host = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
     api_base = f"{host}/api/datasets/{quoted_repo}"
-    resolve_base = f"{host}/datasets/{quoted_repo}/resolve/main/{{path}}"
+    resolve_base = f"{host}/datasets/{quoted_repo}/resolve/{urllib.parse.quote(revision, safe='')}/{{path}}"
     return api_base, resolve_base
 
 
-def _fetch_dataset_info(repo_id, headers, timeout, hub_host):
+def _fetch_dataset_info(repo_id, headers, timeout, hub_host, revision="main"):
     api_base, _ = _build_hub_urls(repo_id, hub_host)
     # ``blobs=true`` asks the Hub to include LFS size and SHA256 metadata.
-    url = api_base + "?blobs=true"
+    url = f"{api_base}/revision/{urllib.parse.quote(revision, safe='')}?blobs=true"
     with _open_url(url, headers, timeout=timeout, method="GET") as response:
         return json.load(response)
 
@@ -221,7 +218,8 @@ def _remote_size_for_download(url, headers, timeout):
     try:
         with _open_url(url, headers, timeout=timeout, method="HEAD") as response:
             content_length = response.headers.get("Content-Length")
-        return int(content_length) if content_length else None
+        size = int(content_length) if content_length else None
+        return size if size is not None and size >= 0 else None
     except (OSError, ValueError):
         return None
 
@@ -291,11 +289,18 @@ def _collect_target_records(dataset_info, pattern_text):
                 lfs.get("sha256", lfs.get("oid")),
                 path,
             )
+            blob_id = item.get("blobId")
+            git_blob_sha1 = (
+                blob_id.lower()
+                if not lfs and isinstance(blob_id, str) and re.fullmatch(r"[0-9a-fA-F]{40}", blob_id)
+                else None
+            )
             records.append(
                 {
                     "path": path,
-                    "size": size if isinstance(size, int) and size >= 0 else None,
+                    "size": size if type(size) is int and size >= 0 else None,
                     "sha256": sha256,
+                    "git_blob_sha1": git_blob_sha1,
                 }
             )
     return records
@@ -332,30 +337,32 @@ def _partial_output_path(target):
     return partial
 
 
-def _validate_unique_download_paths(output_root, records):
-    """Reject parallel targets that would share a final or partial path."""
-    targets = {}
-    partials = {}
+def _validate_unique_download_paths(output_root, records, report_path=None):
+    """Reject collisions among data, partial files and report paths."""
+    paths = {}
+
+    def add(path, description):
+        if path in paths:
+            raise ValueError(f"{description} conflicts with {paths[path]}: {path}")
+        paths[path] = description
+
     for record in records:
-        rel_path = record["path"]
-        target = _safe_output_path(output_root, rel_path)
-        partial = _partial_output_path(target)
-        for label, path, seen in (
-            ("download target", target, targets),
-            ("partial download", partial, partials),
-        ):
-            previous = seen.get(path)
-            if previous is not None:
-                raise ValueError(
-                    f"remote paths {previous!r} and {rel_path!r} share the same {label} path: "
-                    f"{path}"
-                )
-            seen[path] = rel_path
+        target = _safe_output_path(output_root, record["path"])
+        add(target, "download target")
+        add(_partial_output_path(target), "partial download")
+    if report_path:
+        add(Path(report_path).resolve(), "check report")
+    for path in paths:
+        for parent in path.parents:
+            if parent in paths:
+                raise ValueError(f"path conflict: {parent} is a parent of {path}")
 
 
-def _sha256_file(path):
-    digest = hashlib.sha256()
+def _file_digest(path, *, git_blob=False):
+    digest = hashlib.sha1(usedforsecurity=False) if git_blob else hashlib.sha256()
     with Path(path).open("rb") as handle:
+        if git_blob:
+            digest.update(f"blob {os.fstat(handle.fileno()).st_size}\0".encode("ascii"))
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -365,14 +372,17 @@ def _need_download(
     path: Path,
     expected_size: int | None,
     expected_sha256: str | None = None,
+    git_blob_sha1: str | None = None,
 ) -> bool:
     if not path.exists() or not path.is_file():
         return True
-    if path.stat().st_size == 0:
+    if expected_size is None and expected_sha256 is None and git_blob_sha1 is None:
         return True
     if expected_size is not None and path.stat().st_size != expected_size:
         return True
-    return expected_sha256 is not None and _sha256_file(path) != expected_sha256
+    if expected_sha256 is not None:
+        return _file_digest(path) != expected_sha256
+    return git_blob_sha1 is not None and _file_digest(path, git_blob=True) != git_blob_sha1
 
 
 def _local_completeness_report(output_root, records):
@@ -380,6 +390,7 @@ def _local_completeness_report(output_root, records):
     size_mismatch = []
     hash_mismatch = []
     complete = []
+    unverified = []
     partial = []
     total_expected_bytes = 0
     total_local_bytes = 0
@@ -388,6 +399,7 @@ def _local_completeness_report(output_root, records):
         rel_path = record["path"]
         expected_size = record.get("size")
         expected_sha256 = record.get("sha256")
+        git_blob_sha1 = record.get("git_blob_sha1")
         target = _safe_output_path(output_root, rel_path)
         partial_path = _partial_output_path(target)
         if partial_path.is_symlink():
@@ -403,7 +415,7 @@ def _local_completeness_report(output_root, records):
                     "expected_bytes": expected_size,
                 }
             )
-        if not target.exists() or not target.is_file() or target.stat().st_size == 0:
+        if not target.exists() or not target.is_file():
             missing.append({"path": rel_path, "expected_bytes": expected_size})
             continue
         local_size = target.stat().st_size
@@ -418,7 +430,7 @@ def _local_completeness_report(output_root, records):
             )
             continue
         if expected_sha256 is not None:
-            actual_sha256 = _sha256_file(target)
+            actual_sha256 = _file_digest(target)
             hash_verified_count += 1
             if actual_sha256 != expected_sha256:
                 hash_mismatch.append(
@@ -429,12 +441,25 @@ def _local_completeness_report(output_root, records):
                     }
                 )
                 continue
+        if git_blob_sha1 is not None:
+            actual_blob = _file_digest(target, git_blob=True)
+            hash_verified_count += 1
+            if actual_blob != git_blob_sha1:
+                hash_mismatch.append(
+                    {"path": rel_path, "git_blob_sha1": actual_blob,
+                     "expected_git_blob_sha1": git_blob_sha1}
+                )
+                continue
+        if expected_size is None and expected_sha256 is None and git_blob_sha1 is None:
+            unverified.append({"path": rel_path, "bytes": local_size})
+            continue
         complete.append(
             {
                 "path": rel_path,
                 "bytes": local_size,
                 "expected_bytes": expected_size,
                 "sha256": expected_sha256,
+                "git_blob_sha1": git_blob_sha1,
             }
         )
     return {
@@ -442,7 +467,8 @@ def _local_completeness_report(output_root, records):
         and not missing
         and not size_mismatch
         and not hash_mismatch
-        and not partial,
+        and not partial
+        and not unverified,
         "targets": len(records),
         "complete_count": len(complete),
         "missing_count": len(missing),
@@ -450,6 +476,9 @@ def _local_completeness_report(output_root, records):
         "hash_mismatch_count": len(hash_mismatch),
         "hash_verified_count": hash_verified_count,
         "partial_count": len(partial),
+        "unverified_count": len(unverified),
+        "unverified": unverified,
+        "verified_files": complete,
         "total_expected_bytes": total_expected_bytes,
         "total_local_bytes": total_local_bytes,
         "missing": missing,
@@ -460,7 +489,7 @@ def _local_completeness_report(output_root, records):
 
 
 def _write_json_report(path, report):
-    atomic_write_json(path, report, pretty=True, overwrite=True)
+    atomic_write_json(path, report, pretty=True)
 
 
 def _print_check_report(report):
@@ -471,7 +500,7 @@ def _print_check_report(report):
         f"missing={report['missing_count']} "
         f"size_mismatch={report['size_mismatch_count']} "
         f"hash_mismatch={report['hash_mismatch_count']} "
-        f"partial={report['partial_count']}"
+        f"partial={report['partial_count']} unverified={report['unverified_count']}"
     )
     if report["complete"]:
         print("已经全部下载完毕。")
@@ -491,30 +520,29 @@ def _print_check_report(report):
         print("partial_paths=" + ",".join(item["path"] for item in report["partial"][:100]))
 
 
-def _download_one(repo_id, record, output_root, headers, timeout, resolve_base):
-    del repo_id
-    if isinstance(record, str):
-        # Keep the helper convenient for existing direct callers while the main
-        # path always supplies authoritative metadata from the Hub listing.
-        record = {"path": record, "size": None, "sha256": None}
+def _download_source(resolve_base, rel_path):
+    return resolve_base.format(path=urllib.parse.quote(rel_path)) + "?download=1"
+
+
+def _download_one(record, output_root, headers, timeout, resolve_base):
     rel_path = record["path"]
-    source = resolve_base.format(path=urllib.parse.quote(rel_path))
-    source += "?download=1"
+    source = _download_source(resolve_base, rel_path)
     target = _safe_output_path(output_root, rel_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     expected_size = record.get("size")
-    if expected_size is None:
+    if expected_size is None and record.get("sha256") is None and record.get("git_blob_sha1") is None:
         expected_size = _remote_size_for_download(source, headers, timeout)
     expected_sha256 = record.get("sha256")
-    if not _need_download(target, expected_size, expected_sha256):
+    git_blob_sha1 = record.get("git_blob_sha1")
+    if not _need_download(target, expected_size, expected_sha256, git_blob_sha1):
         return rel_path, "skip"
 
     temp = _partial_output_path(target)
     if temp.is_symlink():
         raise ValueError(f"partial download path must not be a symbolic link: {temp}")
     resume_from = 0
-    if temp.exists():
+    if temp.exists() and (expected_sha256 is not None or git_blob_sha1 is not None):
         resume_from = temp.stat().st_size
         if expected_size is not None and resume_from >= expected_size:
             temp.unlink()
@@ -532,24 +560,45 @@ def _download_one(repo_id, record, output_root, headers, timeout, resolve_base):
         with temp.open("rb") as existing:
             for chunk in iter(lambda: existing.read(1024 * 1024), b""):
                 digest.update(chunk)
-    with (
-        _open_url(source, request_headers, timeout=timeout, method="GET") as response,
-        temp.open(mode) as f,
-    ):
-        if resume_from > 0 and response.status != 206:
-            temp.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"Server did not honor resume for {rel_path}: HTTP {response.status}"
-            )
-        downloaded = resume_from
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
+    with _open_url(source, request_headers, timeout=timeout, method="GET") as response:
+        content_length = response.headers.get("Content-Length")
+        response_size = int(content_length) if content_length is not None else None
+        if response_size is not None and response_size < 0:
+            raise RuntimeError(f"Invalid Content-Length for {rel_path}")
+        if resume_from and response.status == 200:
+            # Some servers ignore Range. Use their full response from byte zero.
+            resume_from, mode, status = 0, "wb", "done"
             if digest is not None:
-                digest.update(chunk)
-            downloaded += len(chunk)
+                digest = hashlib.sha256()
+        if resume_from:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+            valid_range = response.status == 206 and match is not None
+            if valid_range:
+                start, end, total = map(int, match.groups())
+                valid_range = (
+                    start == resume_from <= end == total - 1
+                    and (expected_size is None or total == expected_size)
+                    and (response_size is None or response_size == total - resume_from)
+                )
+            if not valid_range:
+                raise RuntimeError(f"Invalid resume Content-Range for {rel_path}: HTTP {response.status}")
+            expected_size = total
+        else:
+            if response.status != 200:
+                raise RuntimeError(f"Expected full response for {rel_path}: HTTP {response.status}")
+            if expected_size is None:
+                expected_size = response_size
+            elif response_size is not None and response_size != expected_size:
+                raise RuntimeError(f"Size mismatch for {rel_path}: {response_size} != {expected_size}")
+        if expected_size is None and digest is None and git_blob_sha1 is None:
+            raise RuntimeError(f"Cannot verify download size or hash for {rel_path}")
+        downloaded = resume_from
+        with temp.open(mode) as f:
+            while chunk := response.read(1024 * 1024):
+                f.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
+                downloaded += len(chunk)
 
     if expected_size is not None and downloaded != expected_size:
         temp.unlink(missing_ok=True)
@@ -561,6 +610,9 @@ def _download_one(repo_id, record, output_root, headers, timeout, resolve_base):
             raise RuntimeError(
                 f"SHA256 mismatch for {rel_path}: {actual_sha256} != {expected_sha256}"
             )
+    if git_blob_sha1 is not None and _file_digest(temp, git_blob=True) != git_blob_sha1:
+        temp.unlink(missing_ok=True)
+        raise RuntimeError(f"Git blob hash mismatch for {rel_path}")
 
     temp.replace(target)
     return rel_path, status
@@ -580,16 +632,23 @@ def main(argv=None):
     output_root.mkdir(parents=True, exist_ok=True)
     print(f"output_dir={output_root}")
 
-    info = _fetch_dataset_info(args.repo_id, headers, args.timeout, args.hub_host)
-    _, resolve_base = _build_hub_urls(args.repo_id, args.hub_host)
     try:
+        info = _fetch_dataset_info(
+            args.repo_id, headers, args.timeout, args.hub_host, args.revision
+        )
+        revision = info.get("sha") if isinstance(info, dict) else None
+        if not isinstance(revision, str) or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
+            raise ValueError("dataset metadata did not provide a valid commit SHA")
+        if re.fullmatch(r"[0-9a-fA-F]{40}", args.revision) and revision.lower() != args.revision.lower():
+            raise ValueError("dataset metadata returned a different commit SHA")
+        _, resolve_base = _build_hub_urls(args.repo_id, args.hub_host, revision)
         records = sorted(
             _collect_target_records(info, args.pattern),
             key=lambda record: record["path"],
         )
         requested_indices = _parse_indices(args.indices)
         records = _select_target_records(records, requested_indices)
-    except (re.error, ValueError) as exc:
+    except (OSError, re.error, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     start = max(args.start_index, 0)
@@ -604,15 +663,23 @@ def main(argv=None):
         )
         return 2
     try:
-        _validate_unique_download_paths(output_root, records)
-    except ValueError as exc:
+        report_path = args.check_json if args.check_only else None
+        _validate_unique_download_paths(output_root, records, report_path)
+        if report_path:
+            validate_output_target(report_path)
+    except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     targets = [record["path"] for record in records]
-    print(f"repo={args.repo_id} targets={len(targets)} pattern={args.pattern}")
+    print(f"repo={args.repo_id} revision={revision} targets={len(targets)} pattern={args.pattern}")
 
     if args.check_only:
+        for record in records:
+            if record["size"] is None and record["sha256"] is None and record["git_blob_sha1"] is None:
+                source = _download_source(resolve_base, record["path"])
+                record["size"] = _remote_size_for_download(source, headers, args.timeout)
         report = _local_completeness_report(output_root, records)
+        report.update(repo_id=args.repo_id, requested_revision=args.revision, revision=revision)
         _print_check_report(report)
         if args.check_json:
             _write_json_report(args.check_json, report)
@@ -632,7 +699,6 @@ def main(argv=None):
             future_to_rel[
                 ex.submit(
                     _download_one,
-                    args.repo_id,
                     record,
                     output_root,
                     headers,

@@ -10,7 +10,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from nanochat.fingerprints import canonical_json_sha256
-from tasks.local_sft import TEXT_PROFILE_PROSE, load_records, normalize_record
+from nanochat.text import DEFAULT_SFT_TEXT_PROFILE
+from tasks.local_sft import load_records, normalize_record
 
 VERIFIABLE_SFT_CONFIG_SCHEMA = "nanochat.verifiable_sft_mixture_config.v1"
 VERIFIABLE_SFT_REPORT_SCHEMA = "nanochat.verifiable_sft_mixture_report.v1"
@@ -103,7 +104,7 @@ def _normalize_source_spec(spec, index):
         "path": path.strip(),
         "domain": spec.get("domain", ""),
         "format": spec.get("format", "auto"),
-        "text_profile": spec.get("text_profile", TEXT_PROFILE_PROSE),
+        "text_profile": spec.get("text_profile", DEFAULT_SFT_TEXT_PROFILE),
         "limit": _positive_int(spec.get("limit", 0), f"sources[{index}].limit", allow_zero=True),
         "require_verifier": _require_bool(
             spec.get("require_verifier", False),

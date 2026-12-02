@@ -17,6 +17,8 @@ from nanochat.text import (
     normalize_text_content as normalize_text_content,
 )
 from nanochat.text import (
+    DEFAULT_SFT_TEXT_PROFILE,
+    validate_text_characters,
     validate_text_profile,
 )
 from tasks.common import Task
@@ -50,6 +52,8 @@ MESSAGE_LIST_KEYS = ("messages", "conversations", "conversation", "对话", "会
 ROLE_KEYS = ("role", "from", "speaker", "角色", "身份")
 CONTENT_KEYS = ("content", "value", "text", "内容", "文本", "消息")
 REASONING_CONTENT_KEY = "reasoning_content"
+MESSAGE_ALIASES = set(ROLE_KEYS + CONTENT_KEYS)
+SFT_OPTION_FIELDS = {"truncation", "allow_undeclared_tools", "source"}
 INPUT_KEYS = ("input", "输入", "上下文", "context")
 INSTRUCTION_KEYS = ("instruction", "指令", "任务")
 PROMPT_KEYS = ("prompt", "question", "query", "问题", "提问", "问")
@@ -58,7 +62,7 @@ OUTPUT_KEYS = ("completion", "response", "output", "answer", "答案", "回答",
 
 class LocalSFT(Task):
     def __init__(
-        self, path, fmt="auto", start=0, stop=None, step=1, text_profile=TEXT_PROFILE_PROSE
+        self, path, fmt="auto", start=0, stop=None, step=1, text_profile=DEFAULT_SFT_TEXT_PROFILE
     ):
         super().__init__(start=start, stop=stop, step=step)
         self.path = path
@@ -68,10 +72,10 @@ class LocalSFT(Task):
             normalize_record(
                 row,
                 fmt=fmt,
-                source=f"{path}:{i + 1}",
+                source=source,
                 text_profile=self.text_profile,
             )
-            for i, row in enumerate(load_records(path))
+            for source, row in iter_records(path)
         ]
         if not self.rows:
             raise ValueError(f"No valid SFT conversations found in {path}")
@@ -93,51 +97,62 @@ class LocalSFT(Task):
 
 
 def load_records(path):
+    return [row for _, row in iter_records(path)]
+
+
+def iter_records(path):
     path = os.fspath(path)
     if not os.path.exists(path):
         raise FileNotFoundError(path)
     if os.path.isdir(path):
-        records = []
         for name in sorted(os.listdir(path)):
             if name.endswith((".json", ".jsonl")):
-                records.extend(load_records(os.path.join(path, name)))
-        return records
+                yield from iter_records(os.path.join(path, name))
+        return
     if path.endswith(".jsonl"):
-        records = []
         with open(path, "rb") as f:
             for line_number, line in enumerate(f, start=1):
                 line = line.strip()
                 if line:
-                    records.append(strict_json_loads(line, source=f"{path}:{line_number}"))
-        return records
+                    source = f"{path}:{line_number}"
+                    yield source, strict_json_loads(line, source=source)
+        return
     if path.endswith(".json"):
         with open(path, "rb") as f:
             obj = strict_json_loads(f.read(), source=path)
         if isinstance(obj, list):
-            return obj
+            yield from ((f"{path}:{i}", row) for i, row in enumerate(obj, start=1))
+            return
         if isinstance(obj, dict):
             for key in ("data", "train", "examples", "rows"):
                 if isinstance(obj.get(key), list):
-                    return obj[key]
+                    yield from ((f"{path}:{i}", row) for i, row in enumerate(obj[key], start=1))
+                    return
+            if has_any_key(obj, MESSAGE_LIST_KEYS) or has_any_key(obj, OUTPUT_KEYS):
+                yield f"{path}:1", obj
+                return
         raise ValueError(
-            f"JSON file must contain a list or a dict with data/train/examples/rows: {path}"
+            f"JSON file must contain an SFT record, list, or data/train/examples/rows: {path}"
         )
     raise ValueError(
         f"Unsupported local SFT file type: {path}. Expected .json, .jsonl, or a directory"
     )
 
 
-def normalize_record(record, fmt="auto", source="<record>", text_profile=TEXT_PROFILE_PROSE):
+def normalize_record(record, fmt="auto", source="<record>", text_profile=DEFAULT_SFT_TEXT_PROFILE):
     if not isinstance(record, dict):
         raise ValueError(f"{source}: expected object, got {type(record).__name__}")
     text_profile = validate_text_profile(text_profile)
 
     if fmt == "auto":
-        fmt = detect_format(record)
+        try:
+            fmt = detect_format(record)
+        except ValueError as exc:
+            raise ValueError(f"{source}: {exc}") from exc
 
     if fmt in {"messages", "sharegpt"}:
         messages = normalize_messages(
-            first_present(record, MESSAGE_LIST_KEYS),
+            _unambiguous_value(record, MESSAGE_LIST_KEYS, source=source, field="message list"),
             source=source,
             text_profile=text_profile,
         )
@@ -146,7 +161,9 @@ def normalize_record(record, fmt="auto", source="<record>", text_profile=TEXT_PR
     else:
         raise ValueError(f"{source}: unknown local SFT format {fmt!r}")
 
-    messages = drop_empty_messages(messages)
+    for index, message in enumerate(messages):
+        if not message["content"].strip():
+            raise ValueError(f"{source}: message {index} has empty content")
     validate_turns(messages, source=source)
     normalized: dict[str, object] = {"messages": messages}
     if "sft_options" in record:
@@ -157,6 +174,9 @@ def normalize_record(record, fmt="auto", source="<record>", text_profile=TEXT_PR
 def normalize_sft_options(options, source="<record>"):
     if not isinstance(options, dict):
         raise ValueError(f"{source}: sft_options must be an object")
+    unsupported = sorted(options.keys() - SFT_OPTION_FIELDS)
+    if unsupported:
+        raise ValueError(f"{source}: unsupported sft_options fields: {', '.join(unsupported)}")
     truncation = options.get("truncation", "truncate")
     if truncation not in {"truncate", "error"}:
         raise ValueError(f"{source}: sft_options.truncation must be 'truncate' or 'error'")
@@ -208,13 +228,26 @@ def first_present(record, keys, default=None):
     return record[key]
 
 
+def _unambiguous_value(record, keys, *, source, field):
+    value = first_present(record, keys)
+    for key, alias_value in record.items():
+        if isinstance(key, str) and key.lower() in keys and alias_value != value:
+            raise ValueError(f"{source}: conflicting aliases for {field}")
+    return value
+
+
 def normalize_role(raw_role):
     if raw_role is None:
         return None
     return ROLE_ALIASES.get(str(raw_role).strip().lower())
 
 
-def normalize_messages(raw_messages, source="<record>", text_profile=TEXT_PROFILE_PROSE):
+def _normalize_sft_text(text, *, source, profile):
+    validate_text_characters(text.removeprefix("\ufeff").replace("\r", "\n"), source=source)
+    return normalize_text_content(text, profile=profile)
+
+
+def normalize_messages(raw_messages, source="<record>", text_profile=DEFAULT_SFT_TEXT_PROFILE):
     text_profile = validate_text_profile(text_profile)
     if not isinstance(raw_messages, list):
         raise ValueError(f"{source}: messages/conversations must be a list")
@@ -222,8 +255,15 @@ def normalize_messages(raw_messages, source="<record>", text_profile=TEXT_PROFIL
     for i, message in enumerate(raw_messages):
         if not isinstance(message, dict):
             raise ValueError(f"{source}: message {i} must be an object")
-        raw_role = first_present(message, ROLE_KEYS)
-        raw_content = first_present(message, CONTENT_KEYS)
+        unsupported = sorted(
+            key for key in message
+            if key != REASONING_CONTENT_KEY and key.lower() not in MESSAGE_ALIASES
+        )
+        if unsupported:
+            raise ValueError(f"{source}: unsupported fields at message {i}: {', '.join(unsupported)}")
+        message_source = f"{source}: message {i}"
+        raw_role = _unambiguous_value(message, ROLE_KEYS, source=message_source, field="role")
+        raw_content = _unambiguous_value(message, CONTENT_KEYS, source=message_source, field="content")
         role = normalize_role(raw_role)
         if role is None:
             raise ValueError(f"{source}: unknown role {raw_role!r} at message {i}")
@@ -233,7 +273,9 @@ def normalize_messages(raw_messages, source="<record>", text_profile=TEXT_PROFIL
             raise ValueError(f"{source}: message content must be a string at message {i}")
         normalized_message = {
             "role": role,
-            "content": normalize_text_content(raw_content, profile=text_profile),
+            "content": _normalize_sft_text(
+                raw_content, source=f"{source}: message {i}", profile=text_profile
+            ),
         }
         if REASONING_CONTENT_KEY in message:
             if role != "assistant":
@@ -246,8 +288,9 @@ def normalize_messages(raw_messages, source="<record>", text_profile=TEXT_PROFIL
                 raise ValueError(
                     f"{source}: {REASONING_CONTENT_KEY} must be a string at message {i}"
                 )
-            normalized_message[REASONING_CONTENT_KEY] = normalize_text_content(
+            normalized_message[REASONING_CONTENT_KEY] = _normalize_sft_text(
                 raw_reasoning_content,
+                source=f"{source}: message {i} reasoning_content",
                 profile=text_profile,
             )
         messages.append(normalized_message)
@@ -273,19 +316,20 @@ def normalize_messages(raw_messages, source="<record>", text_profile=TEXT_PROFIL
     return messages
 
 
-def normalize_prompt_completion(record, source="<record>", text_profile=TEXT_PROFILE_PROSE):
+def normalize_prompt_completion(record, source="<record>", text_profile=DEFAULT_SFT_TEXT_PROFILE):
     text_profile = validate_text_profile(text_profile)
     prompt = first_present(record, PROMPT_KEYS)
     instruction = first_present(record, INSTRUCTION_KEYS)
     optional_input = first_present(record, INPUT_KEYS)
+    body = ""
     if prompt is None and instruction is not None:
         if not isinstance(instruction, str):
             raise ValueError(f"{source}: Alpaca instruction must be a string")
         if optional_input is not None and not isinstance(optional_input, str):
             raise ValueError(f"{source}: Alpaca input must be a string when present")
         prompt = instruction
-        if optional_input and optional_input.strip():
-            prompt = instruction.rstrip() + "\n\n" + optional_input.lstrip()
+        if optional_input:
+            body = _normalize_sft_text(optional_input, source=f"{source}: input", profile=text_profile)
     elif prompt is None:
         prompt = first_present(record, INPUT_KEYS)
     completion = first_present(record, OUTPUT_KEYS)
@@ -295,10 +339,11 @@ def normalize_prompt_completion(record, source="<record>", text_profile=TEXT_PRO
         raise ValueError(
             f"{source}: prompt_completion record needs string completion/response/output"
         )
-    return [
-        {"role": "user", "content": normalize_text_content(prompt, profile=text_profile)},
-        {"role": "assistant", "content": normalize_text_content(completion, profile=text_profile)},
-    ]
+    prompt = _normalize_sft_text(prompt, source=f"{source}: prompt", profile=text_profile)
+    if body.strip():
+        prompt = f"{prompt}\n\n{body}" if prompt.strip() else body
+    completion = _normalize_sft_text(completion, source=f"{source}: completion", profile=text_profile)
+    return [{"role": "user", "content": prompt}, {"role": "assistant", "content": completion}]
 
 
 def drop_empty_messages(messages):

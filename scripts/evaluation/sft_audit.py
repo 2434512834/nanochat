@@ -20,7 +20,7 @@ from nanochat.eval_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
-from nanochat.text import TEXT_PROFILE_PROSE, TEXT_PROFILES, semantic_text_key
+from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from tasks.local_sft import (
     load_records,
     normalize_record,
@@ -91,6 +91,18 @@ def message_text(messages, role=None):
     return "\n".join(selected).strip()
 
 
+def supervised_contexts(messages):
+    """Yield each assistant target with the identity of its preceding history."""
+    prefix = hashlib.sha256()
+    for message in messages:
+        normalized = {"role": message["role"], "content": semantic_text_key(message["content"])}
+        if "reasoning_content" in message:
+            normalized["reasoning_content"] = semantic_text_key(message["reasoning_content"])
+        if message["role"] == "assistant":
+            yield prefix.hexdigest(), digest(stable_json(normalized))
+        prefix.update((stable_json(normalized) + "\n").encode("utf-8"))
+
+
 def audit_split(
     name,
     paths,
@@ -113,6 +125,8 @@ def audit_split(
     duplicate_prompts = []
     total_raw = 0
     answer_hashes_by_prompt = {}
+    reasoning_chars = 0
+    assistant_content_chars = 0
 
     formats = list(formats) if formats is not None else [fmt] * len(paths)
     if len(formats) != len(paths):
@@ -123,7 +137,7 @@ def audit_split(
     if any(task_type != "local_sft" for task_type in task_types):
         raise ValueError("task_types must contain only local_sft")
     text_profiles = (
-        list(text_profiles) if text_profiles is not None else [TEXT_PROFILE_PROSE] * len(paths)
+        list(text_profiles) if text_profiles is not None else [DEFAULT_SFT_TEXT_PROFILE] * len(paths)
     )
     if len(text_profiles) != len(paths):
         raise ValueError("text_profiles must align one-to-one with paths")
@@ -197,17 +211,18 @@ def audit_split(
             for message in messages:
                 role_counts[message["role"]] += 1
             turn_counts[len(messages)] += 1
-            char_count = sum(len(message["content"]) for message in messages)
-            conv_hash = digest(stable_json(messages))
-            # Holdout identity is semantic-format insensitive: Unicode width,
-            # case, repeated whitespace, and spaces around math punctuation do
-            # not turn a training prompt into a genuinely unseen validation
-            # problem.
-            prompt_hash = digest(semantic_text_key(message_text(messages, role="user")))
-            answer = messages[-1]["content"]
-            answer_hashes_by_prompt.setdefault(prompt_hash, set()).add(
-                digest(answer.strip().casefold())
+            row_reasoning_chars = sum(len(message.get("reasoning_content", "")) for message in messages)
+            reasoning_chars += row_reasoning_chars
+            assistant_content_chars += sum(
+                len(message["content"]) for message in messages if message["role"] == "assistant"
             )
+            char_count = sum(len(message["content"]) for message in messages) + row_reasoning_chars
+            conv_hash = digest(stable_json(messages))
+            # Use the same case-preserving prompt identity as the training split.
+            prompt_hash = digest(semantic_text_key(message_text(messages, role="user")))
+            contexts = list(supervised_contexts(messages))
+            for context_hash, answer_hash in contexts:
+                answer_hashes_by_prompt.setdefault(context_hash, set()).add(answer_hash)
             row = {
                 "source": source,
                 "task": task_type,
@@ -215,6 +230,7 @@ def audit_split(
                 "conversation_hash": conv_hash,
                 "prompt_hash": prompt_hash,
                 "char_count": char_count,
+                "supervised_context_hashes": [context_hash for context_hash, _ in contexts],
                 "turn_count": len(messages),
                 "_training_record": training_record,
             }
@@ -288,6 +304,8 @@ def audit_split(
         "duplicate_prompts": duplicate_prompts,
         "overlong": overlong,
         "conflicting_answer_prompts": conflicting_answer_prompts,
+        "assistant_content_chars": assistant_content_chars,
+        "reasoning_content_chars": reasoning_chars,
         "role_counts": dict(role_counts),
         "turn_count_histogram": {str(key): value for key, value in sorted(turn_counts.items())},
         "_rows": rows,
@@ -297,9 +315,23 @@ def audit_split(
 def leakage_between(train_report, val_report):
     train_by_conv = {row["conversation_hash"]: row for row in train_report["_rows"]}
     train_by_prompt = {row["prompt_hash"]: row for row in train_report["_rows"]}
+    train_by_context = {
+        context: row
+        for row in train_report["_rows"]
+        for context in row["supervised_context_hashes"]
+    }
+    supervised_context_leaks = []
     conversation_leaks = []
     prompt_leaks = []
     for row in val_report["_rows"]:
+        for context in row["supervised_context_hashes"]:
+            train_context = train_by_context.get(context)
+            if train_context is not None:
+                supervised_context_leaks.append({
+                    "context_hash": context,
+                    "train_source": train_context["source"],
+                    "val_source": row["source"],
+                })
         train_row = train_by_conv.get(row["conversation_hash"])
         if train_row:
             conversation_leaks.append(
@@ -327,6 +359,7 @@ def leakage_between(train_report, val_report):
     return {
         "conversation_leaks": conversation_leaks,
         "prompt_leaks": prompt_leaks,
+        "supervised_context_leaks": supervised_context_leaks,
     }
 
 
@@ -354,10 +387,10 @@ def _normalize_sources(sources):
         if len(source) == 2:
             path, source_format = source
             task_type = "local_sft"
-            text_profile = TEXT_PROFILE_PROSE
+            text_profile = DEFAULT_SFT_TEXT_PROFILE
         elif len(source) == 3:
             path, task_type, source_format = source
-            text_profile = TEXT_PROFILE_PROSE
+            text_profile = DEFAULT_SFT_TEXT_PROFILE
         elif len(source) == 4:
             path, task_type, source_format, text_profile = source
         else:
@@ -415,6 +448,7 @@ def build_audit_report_from_sources(
         else {
             "conversation_leaks": [],
             "prompt_leaks": [],
+            "supervised_context_leaks": [],
         }
     )
     # A normalized prompt appearing in both train and validation invalidates the
@@ -423,11 +457,18 @@ def build_audit_report_from_sources(
     cross_split_prompt_leaks = [
         item for item in leakage["prompt_leaks"] if not item["same_conversation"]
     ]
+    already_blocked_sources = {
+        item["val_source"] for item in leakage["conversation_leaks"] + cross_split_prompt_leaks
+    }
+    additional_context_leaks = {
+        item["val_source"] for item in leakage["supervised_context_leaks"]
+    } - already_blocked_sources
     blocking_issues = (
         train_report["invalid_records"]
         + len(train_report["duplicate_conversations"])
         + len(leakage["conversation_leaks"])
         + len(cross_split_prompt_leaks)
+        + len(additional_context_leaks)
         + train_report["conflicting_answer_prompts"]
     )
     if val_report:
@@ -468,7 +509,7 @@ def auditable_sft_sources_from_mixture(path, split):
         if not source_path:
             raise ValueError(f"{task_type} entry requires path")
         source_format = entry.get("format", "auto")
-        text_profile = entry.get("text_profile", TEXT_PROFILE_PROSE)
+        text_profile = entry.get("text_profile", DEFAULT_SFT_TEXT_PROFILE)
         sources.append((source_path, task_type, source_format, text_profile))
     return sources
 
@@ -513,7 +554,7 @@ def build_arg_parser():
         default="auto",
         choices=["auto", "messages", "sharegpt", "prompt_completion"],
     )
-    parser.add_argument("--text-profile", choices=TEXT_PROFILES, default=TEXT_PROFILE_PROSE)
+    parser.add_argument("--text-profile", choices=TEXT_PROFILES, default=DEFAULT_SFT_TEXT_PROFILE)
     parser.add_argument(
         "--max-chars",
         type=int,

@@ -6,6 +6,7 @@ from nanochat.engine import KVCache
 from nanochat.flash_attention import flash_attn
 from nanochat.gpt import GPT
 from nanochat.gpt_config import GPTConfig
+from nanochat.kv_cache import KVPagePool, PagedKVBatchView
 
 
 def _tiny_config(**overrides):
@@ -27,6 +28,43 @@ def _tiny_config(**overrides):
 def test_gqa_requires_kv_heads_to_divide_query_heads():
     with pytest.raises(ValueError, match="n_kv_head must divide n_head"):
         _tiny_config(n_head=6, n_kv_head=4, n_embd=24).validate()
+
+
+def test_gpt_dtype_conversion_keeps_rope_and_tied_weights_consistent():
+    model = GPT(_tiny_config(tie_embedding=True))
+    model.init_weights()
+    model.to(dtype=torch.float64)
+    logits = model(torch.tensor([[1, 2, 3]]))
+    assert logits.dtype == model.compute_dtype == model.cos.dtype == model.sin.dtype == torch.float64
+    assert model.lm_head.weight is model.transformer.wte.weight
+
+
+def test_ragged_kv_cache_returns_last_valid_logits_and_rolls_back_invalid_request():
+    config = _tiny_config(n_kv_head=1)
+    model = GPT(config).eval()
+    model.init_weights()
+    tokens = torch.tensor([[1, 2, 3, 4], [5, 6, 0, 0]])
+    pool = KVPagePool(
+        num_layers=config.n_layer, num_pages=4, page_size=4,
+        num_kv_heads=config.n_kv_head, head_dim=config.n_embd // config.n_head,
+        dtype=model.compute_dtype,
+    )
+    handles = [pool.new_request() for _ in range(2)]
+    cache = PagedKVBatchView(handles)
+    try:
+        with torch.no_grad():
+            expected = torch.cat((model(tokens[:1])[:, -2:], model(tokens[1:, :2])), dim=0)
+            cache.prepare_append((4, 2))
+            with pytest.raises(ValueError, match="shortest active KV-cache query"):
+                model(tokens, kv_cache=cache, logits_to_keep=3)
+            assert [handle.length for handle in handles] == [0, 0]
+            cache.prepare_append((4, 2))
+            actual = model(tokens, kv_cache=cache, logits_to_keep=2)
+        torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+        assert [handle.length for handle in handles] == [4, 2]
+    finally:
+        for handle in handles:
+            handle.close()
 
 
 def test_default_config_uses_full_attention_baseline():

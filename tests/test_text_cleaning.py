@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from nanochat.text import (
@@ -7,6 +9,7 @@ from nanochat.text import (
     normalize_pretrain_text,
     semantic_text_key,
 )
+from tasks.local_sft import LocalSFT, normalize_record
 
 
 def test_pretrain_reserved_tokens_are_escaped_not_deleted():
@@ -42,6 +45,88 @@ def test_semantic_key_preserves_case_for_code_math_identity(left, right):
 
 def test_semantic_key_still_normalizes_math_spacing_and_width():
     assert semantic_text_key("Ａ + Ｂ = Ｃ") == semantic_text_key("A+B=C")
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ('print("a + b")', 'print("a+b")'),
+        ("if x:\n    y = 1", "if x: y = 1"),
+        ("if x:\n    y = 1", "if x:\n        y = 1"),
+    ],
+)
+def test_semantic_key_preserves_structured_text(left, right):
+    assert semantic_text_key(left) != semantic_text_key(right)
+
+
+def test_local_sft_default_preserves_mixed_text_and_reasoning(tmp_path):
+    code = '解释一下\n```python\nif x:\n    print("Ａ  + b")\n```'
+    math = "\\begin{aligned}\n  x &= 1 \\\\\n  y &= 2\n\\end{aligned}"
+    messages = [
+        {"role": "user", "content": code},
+        {"role": "assistant", "content": "结果", "reasoning_content": math},
+    ]
+    path = tmp_path / "mixed.jsonl"
+    path.write_text("\n" + json.dumps({"messages": messages}) + "\n", encoding="utf-8")
+    assert LocalSFT(path)[0]["messages"] == messages
+
+
+@pytest.mark.parametrize("record", [
+    {"conversations": [{"from": "human", "value": "你好"}, {"from": "gpt", "value": "好"}]},
+    {"question": "你好", "answer": "好"},
+])
+def test_local_sft_loads_single_json_dialogue(tmp_path, record):
+    path = tmp_path / "single.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert LocalSFT(path)[0]["messages"] == [
+        {"role": "user", "content": "你好"}, {"role": "assistant", "content": "好"},
+    ]
+
+
+def test_local_sft_rejects_empty_turns_and_conflicting_aliases():
+    messages = [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": " "},
+        {"role": "assistant", "content": ""},
+    ]
+    with pytest.raises(ValueError, match="message 2 has empty content"):
+        normalize_record({"messages": messages})
+    messages[0]["value"] = "different question"
+    with pytest.raises(ValueError, match="message 0: conflicting aliases for content"):
+        normalize_record({"messages": messages[:2]})
+
+def test_explicit_prose_profile_still_normalizes_plain_dialogue():
+    record = normalize_record({"prompt": "  你好　Ａ  ", "completion": "好"}, text_profile="prose")
+    assert record["messages"][0]["content"] == "你好 A"
+
+
+def test_instruction_input_preserves_indentation():
+    record = normalize_record(
+        {"instruction": "Explain this code", "input": "    return x", "output": "Returns x"}
+    )
+    assert record["messages"][0]["content"] == "Explain this code\n\n    return x"
+
+
+@pytest.mark.parametrize("char", ["\x00", "\x0b", "\ufeff", "\ufffd", "\ud800"])
+def test_local_sft_rejects_invalid_text_before_cleanup(char):
+    with pytest.raises(ValueError, match="example.jsonl:2: prompt"):
+        normalize_record(
+            {"prompt": f"question{char}text", "completion": "answer"},
+            source="example.jsonl:2",
+            text_profile="prose",
+        )
+
+
+def test_local_sft_rejects_unsupported_message_fields_and_options():
+    record = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}
+    record["messages"][1]["tool_calls"] = []
+    with pytest.raises(ValueError, match="message 1: tool_calls"):
+        normalize_record(record)
+    del record["messages"][1]["tool_calls"]
+    record["sft_options"] = {"truncaton": "error"}
+    with pytest.raises(ValueError, match="sft_options fields: truncaton"):
+        normalize_record(record)
 
 
 def test_pretrain_cleaning_preserves_markdown_structure():

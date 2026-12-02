@@ -22,7 +22,9 @@ def get_token_bytes_for_tokenizer(tokenizer, device="cpu"):
 
 
 @torch.no_grad()
-def evaluate_bpb(model, batches, steps, token_bytes, loss_impl="full", loss_chunk_size=1024):
+def evaluate_bpb(
+    model, batches, steps, token_bytes, loss_impl="full", loss_chunk_size=1024, *, counts=None
+):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -47,9 +49,17 @@ def evaluate_bpb(model, batches, steps, token_bytes, loss_impl="full", loss_chun
     # record the losses
     total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
+    if counts is not None:
+        input_slots = 0
+        supervised_counts = torch.zeros(2, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
+        if counts is not None:
+            valid_targets = y >= 0
+            input_slots += x.numel()
+            supervised_counts[0] += valid_targets.sum()
+            supervised_counts[1] += valid_targets.reshape(y.shape[0], -1).any(dim=1).sum()
         loss2d = model(
             x,
             y,
@@ -87,5 +97,14 @@ def evaluate_bpb(model, batches, steps, token_bytes, loss_impl="full", loss_chun
         raise RuntimeError(
             "BPB evaluation measured zero target bytes; check the evaluation "
             "budget, target masks, and token byte table"
+        )
+    if counts is not None:
+        if world_size > 1:
+            dist.all_reduce(supervised_counts, op=dist.ReduceOp.SUM)
+        supervised_tokens, supervised_rows = supervised_counts.tolist()
+        counts.update(
+            input_token_slots=input_slots * world_size,
+            supervised_tokens=supervised_tokens,
+            supervised_rows=supervised_rows,
         )
     return total_nats / (math.log(2) * total_bytes)

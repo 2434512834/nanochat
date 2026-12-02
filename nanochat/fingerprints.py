@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 SHA256_FINGERPRINT_RE = re.compile(r"sha256:[0-9a-f]{64}")
 TOKEN_BYTES_FILE = "token_bytes.i32le"
 TRAINING_DATA_STREAM_SCHEMA = "nanochat.training_data_stream.v1"
@@ -105,12 +106,23 @@ def strict_json_loads(value: str | bytes, *, source: object = "JSON") -> object:
     """Parse UTF-8 JSON while rejecting duplicate keys and non-finite numbers."""
     try:
         text = value.decode("utf-8") if isinstance(value, bytes) else value
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_nonfinite,
             parse_float=_parse_finite_float,
         )
+        pending = [parsed]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str) and _SURROGATE_RE.search(item):
+                raise ValueError("string contains an isolated Unicode surrogate")
+            if isinstance(item, dict):
+                pending.extend(item)
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return parsed
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
         raise ValueError(f"{source}: invalid JSON: {exc}") from exc
 

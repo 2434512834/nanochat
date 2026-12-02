@@ -25,7 +25,9 @@ def tokenizer_document_window(text, doc_cap):
 
 TEXT_PROFILE_PROSE = "prose"
 TEXT_PROFILE_CODE_MATH = "code_math"
-TEXT_PROFILES = (TEXT_PROFILE_PROSE, TEXT_PROFILE_CODE_MATH)
+TEXT_PROFILE_LAYOUT = "layout"
+DEFAULT_SFT_TEXT_PROFILE = TEXT_PROFILE_LAYOUT
+TEXT_PROFILES = (TEXT_PROFILE_PROSE, TEXT_PROFILE_CODE_MATH, TEXT_PROFILE_LAYOUT)
 
 # Protocol spellings are escaped while raw corpus text is cleaned.  They are
 # registered separately as atomic tokenizer tokens and must not survive in
@@ -66,6 +68,10 @@ FULLWIDTH_ASCII_CHAR_MAP = {
 PROSE_TRANSLATION_TABLE = str.maketrans(FULLWIDTH_ALNUM_CHAR_MAP)
 CODE_MATH_TRANSLATION_TABLE = str.maketrans(FULLWIDTH_ASCII_CHAR_MAP)
 _MATH_SPACING_RE = re.compile(r"\s*([+\-*/=^<>≤≥≠±])\s*")
+_LAYOUT_SENSITIVE_KEY_RE = re.compile(r'''[\n`"'“”‘’｢｣＂＇\\;{}()\[\]]''')
+_SIMPLE_MATH_RE = re.compile(
+    r"(?:[A-Za-z]|[0-9]+(?:\.[0-9]+)?)(?:[+\-*/=^<>≤≥≠±](?:[A-Za-z]|[0-9]+(?:\.[0-9]+)?))+"
+)
 
 
 def validate_text_profile(profile):
@@ -112,8 +118,10 @@ def normalize_text_content(text, *, preserve_layout=False, profile=None):
         profile = TEXT_PROFILE_CODE_MATH if preserve_layout else TEXT_PROFILE_PROSE
     else:
         validate_text_profile(profile)
-        if preserve_layout and profile != TEXT_PROFILE_CODE_MATH:
+        if preserve_layout and profile == TEXT_PROFILE_PROSE:
             raise ValueError("preserve_layout=True conflicts with text_profile='prose'")
+    if profile == TEXT_PROFILE_LAYOUT:
+        return _normalize_common_text(text)
     if profile == TEXT_PROFILE_CODE_MATH:
         return normalize_code_math_text(text)
     return normalize_prose_text(text)
@@ -139,11 +147,16 @@ def normalize_nfc_whitespace_key(text):
 
 
 def semantic_text_key(text):
-    """Return a format-insensitive key for duplicate/leakage detection."""
-    normalized = normalize_code_math_text(text)
-    normalized = normalize_nfc_whitespace_key(normalized)
-    normalized = _MATH_SPACING_RE.sub(r"\1", normalized)
-    return " ".join(normalized.split())
+    """Preserve structured prompts; fold whitespace and math spacing in simple text."""
+    text = _normalize_common_text(text)
+    width_normalized = text.translate(CODE_MATH_TRANSLATION_TABLE)
+    if _LAYOUT_SENSITIVE_KEY_RE.search(width_normalized) or width_normalized.startswith((" ", "\t")):
+        return unicodedata.normalize("NFC", text)
+    normalized = normalize_nfc_whitespace_key(width_normalized)
+    compact_math = _MATH_SPACING_RE.sub(r"\1", normalized)
+    if compact_math != normalized and _SIMPLE_MATH_RE.fullmatch(compact_math):
+        return compact_math
+    return normalized
 
 
 def escape_tokenizer_reserved_strings(text):
@@ -154,6 +167,20 @@ def escape_tokenizer_reserved_strings(text):
     )
 
 
+def validate_text_characters(text, *, source):
+    if "\ufeff" in text:
+        raise ValueError(f"{source} contains an embedded Unicode BOM")
+    if "\ufffd" in text:
+        raise ValueError(f"{source} contains Unicode replacement characters")
+    invalid = {
+        char for char in text
+        if unicodedata.category(char) in {"Cc", "Cs"} and char not in "\t\n"
+    }
+    if invalid:
+        codes = ", ".join(f"U+{ord(char):04X}" for char in sorted(invalid))
+        raise ValueError(f"{source} contains unsupported control characters or surrogates: {codes}")
+
+
 def normalize_pretrain_text(text):
     """Normalize raw pretraining text without collapsing meaningful layout.
 
@@ -162,16 +189,9 @@ def normalize_pretrain_text(text):
     would make a supposedly clean corpus ambiguous.
     """
     text = _normalize_common_text(text)
-    if "\ufeff" in text:
-        raise ValueError("pretraining document contains an embedded Unicode BOM")
+    validate_text_characters(text, source="pretraining document")
     text = unicodedata.normalize("NFC", text)
     text = escape_tokenizer_reserved_strings(text)
     if not text.strip():
         raise ValueError("pretraining document is empty after cleaning")
-    if "\ufffd" in text:
-        raise ValueError("pretraining document contains Unicode replacement characters")
-    invalid = [char for char in text if unicodedata.category(char) == "Cc" and char not in "\t\n"]
-    if invalid:
-        codes = ", ".join(f"U+{ord(char):04X}" for char in sorted(set(invalid)))
-        raise ValueError(f"pretraining document contains unsupported control characters: {codes}")
     return text

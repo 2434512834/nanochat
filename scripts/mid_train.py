@@ -638,6 +638,7 @@ def main():
         compile_kwargs = {"dynamic": False}
         if args.compile_mode != "default":
             compile_kwargs["mode"] = args.compile_mode
+        model.prepare_context(args.max_seq_len)
         model = torch.compile(model, **compile_kwargs)
     else:
         print0("torch.compile disabled for this run")

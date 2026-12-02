@@ -21,7 +21,7 @@ class GPTConfig:
     mlp_hidden_mult: float | None = None
     tie_embedding: bool = False
     lm_head_bias: bool = False
-    norm_eps: float | None = 1e-6
+    norm_eps: float | None = 1e-6  # None keeps PyTorch's default epsilon for legacy configs.
     rope_theta: float = 100000.0
     rope_scaling: str = "none"
     rope_scale: float = 1.0
@@ -176,14 +176,13 @@ def _positive_integer(name, value):
         raise ValueError(f"{name} must be a positive integer")
 
 
-def _positive_number(name, value, *, allow_none=False, allow_zero=False):
+def _positive_number(name, value, *, allow_none=False):
     if value is None and allow_none:
         return
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a positive finite number")
     numeric = float(value)
-    invalid = numeric < 0.0 if allow_zero else numeric <= 0.0
-    if not math.isfinite(numeric) or invalid:
+    if not math.isfinite(numeric) or numeric <= 0.0:
         raise ValueError(f"{name} must be a positive finite number")
 
 

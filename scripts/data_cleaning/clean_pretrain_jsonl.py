@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from nanochat.data_safety import scan_text_safety
+from nanochat.fingerprints import strict_json_loads
 from nanochat.report_artifacts import (
     atomic_write_json,
     ensure_distinct_paths,
@@ -28,7 +29,7 @@ def parse_args(argv=None):
         "--max-output-chars",
         type=int,
         default=0,
-        help="Stop after at least this many accepted characters; 0 scans all input.",
+        help="Keep an input-order prefix of whole documents; 0 scans all input. Not a sampling option.",
     )
     return parser.parse_args(argv)
 
@@ -98,13 +99,13 @@ def main(argv=None):
             for raw_path in args.input:
                 path = Path(raw_path)
                 with path.open("r", encoding="utf-8", errors="strict") as source:
-                    for line in source:
+                    for line_number, line in enumerate(source, 1):
                         if not line.strip():
                             counts["blank"] += 1
                             continue
                         try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
+                            record = strict_json_loads(line, source=f"{path}:{line_number}")
+                        except ValueError:
                             counts["invalid_json"] += 1
                             continue
                         try:
@@ -128,7 +129,7 @@ def main(argv=None):
                             counts["high_risk_safety"] += 1
                             continue
                         _set_text(record, args.text_field, normalized_text)
-                        destination.write(json.dumps(record, ensure_ascii=False, sort_keys=True))
+                        destination.write(json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False))
                         destination.write("\n")
                         counts["accepted"] += 1
                         counts["accepted_chars"] += len(normalized_text)

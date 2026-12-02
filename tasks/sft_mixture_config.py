@@ -11,7 +11,7 @@ import math
 import random
 
 from nanochat.fingerprints import strict_json_loads
-from nanochat.text import TEXT_PROFILE_PROSE, TEXT_PROFILES
+from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 
 TASK_NAMES = {"smoltalk", "mmlu", "local_sft"}
 SLICE_KEYS = {"start", "stop", "step"}
@@ -175,7 +175,7 @@ def normalize_entry(entry, source="<entry>", *, mixture_split="train"):
         raise ValueError(f"{source}: validation hub entry requires an explicit split")
     if (
         task_name == "local_sft"
-        and entry.get("text_profile", TEXT_PROFILE_PROSE) not in TEXT_PROFILES
+        and entry.get("text_profile", DEFAULT_SFT_TEXT_PROFILE) not in TEXT_PROFILES
     ):
         raise ValueError(f"{source}: text_profile must be one of {TEXT_PROFILES}")
     if "weight" in entry:
@@ -302,7 +302,7 @@ def build_task(entry, default_local_format="auto"):
         return LocalSFT(
             path,
             fmt=fmt,
-            text_profile=entry.get("text_profile", TEXT_PROFILE_PROSE),
+            text_profile=entry.get("text_profile", DEFAULT_SFT_TEXT_PROFILE),
             **kwargs,
         )
     raise AssertionError(f"unreachable task name: {task_name}")

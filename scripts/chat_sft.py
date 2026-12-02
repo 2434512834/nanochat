@@ -10,6 +10,8 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 """
 
 import argparse
+import importlib.util
+from contextlib import ExitStack
 import gc
 import hashlib
 import json
@@ -78,7 +80,7 @@ from nanochat.schedules import (
     eval_steps_for_token_budget,
     fractional_warmup_warmdown_multiplier,
 )
-from nanochat.text import TEXT_PROFILES, semantic_text_key
+from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from nanochat.training_contract import build_training_contract, validate_training_contract
 from nanochat.training_profile import JsonlProfileWriter, resolve_profile_path
 from nanochat.training_runtime import (
@@ -261,6 +263,7 @@ parser.add_argument(
 parser.add_argument(
     "--load-optimizer",
     type=int,
+    choices=(0, 1),
     default=1,
     help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)",
 )
@@ -334,6 +337,10 @@ parser.add_argument(
     "--weight-decay", type=float, default=0.0, help="full-parameter AdamW weight decay"
 )
 parser.add_argument(
+    "--grad-clip-norm", type=float, default=0.0,
+    help="clip the global gradient norm after token normalization (0 disables)",
+)
+parser.add_argument(
     "--init-lr-frac",
     type=float,
     default=0.8,
@@ -386,7 +393,7 @@ parser.add_argument(
     "--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)"
 )
 parser.add_argument(
-    "--eval-tokens", type=int, default=524288, help="tokens per recurring validation pass"
+    "--eval-tokens", type=int, default=524288, help="input token slots per validation pass, including padding"
 )
 parser.add_argument(
     "--save-every",
@@ -487,7 +494,7 @@ parser.add_argument(
 parser.add_argument(
     "--local-sft-text-profile",
     type=str,
-    default="prose",
+    default=DEFAULT_SFT_TEXT_PROFILE,
     choices=TEXT_PROFILES,
     help="text cleaning profile for direct local SFT data",
 )
@@ -518,7 +525,7 @@ parser.add_argument(
     default=24000,
     help="rows held out from shuffled SmolTalk train for checkpoint selection",
 )
-if __name__ == "__main__":
+def main(resources):
     args = parser.parse_args()
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
 
@@ -529,7 +536,7 @@ if __name__ == "__main__":
 
         if args.throughput_preset == "off":
             return
-        if not_provided("--async-dataloader"):
+        if not_provided("--async-dataloader", "--no-async-dataloader"):
             args.async_dataloader = True
         if not_provided("--dataloader-prefetch"):
             args.dataloader_prefetch = 4 if args.throughput_preset == "balanced" else 6
@@ -557,6 +564,17 @@ if __name__ == "__main__":
         parser.error("--num-iterations must be -1 or positive")
     if args.resume and (args.model_source != "sft" or not args.load_optimizer):
         parser.error("--resume requires --model-source=sft and --load-optimizer=1")
+    if args.mmlu_epochs < 0:
+        parser.error("--mmlu-epochs must be nonnegative")
+    if args.chatcore_max_cat == 0 or args.chatcore_max_cat < -1:
+        parser.error("--chatcore-max-cat must be -1 or positive")
+    if args.loss_impl == "liger_fused":
+        if provisional_device_type != "cuda":
+            parser.error("--loss-impl=liger_fused requires CUDA")
+        if importlib.util.find_spec("liger_kernel") is None:
+            parser.error("--loss-impl=liger_fused requires the optional package 'liger-kernel'")
+        if args.label_smoothing != 0.0 or args.z_loss_coeff != 0.0:
+            parser.error("--loss-impl=liger_fused does not support label smoothing or z-loss")
     if args.eval_tokens <= 0:
         parser.error("--eval-tokens must be positive")
     if not math.isfinite(args.init_lr_frac) or not 0.0 < args.init_lr_frac <= 1.0:
@@ -574,7 +592,10 @@ if __name__ == "__main__":
     if args.optimizer_impl == "muon" and args.adamw_fused not in {None, "off"}:
         parser.error("--adamw-fused is only valid with --optimizer-impl=adamw")
     try:
-        validate_finite_nonnegative_fields((("--weight-decay", args.weight_decay),))
+        validate_finite_nonnegative_fields((
+            ("--weight-decay", args.weight_decay),
+            ("--grad-clip-norm", args.grad_clip_norm),
+        ))
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -664,7 +685,7 @@ if __name__ == "__main__":
             if not source_path:
                 raise ValueError(f"{task_type} entry requires path")
             source_format = entry.get("format", "auto")
-            text_profile = entry.get("text_profile", "prose")
+            text_profile = entry.get("text_profile", DEFAULT_SFT_TEXT_PROFILE)
             sources.append((source_path, task_type, source_format, text_profile))
         return sources
 
@@ -747,7 +768,8 @@ if __name__ == "__main__":
 
     # Compute init
     device_type = provisional_device_type
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, seed=args.seed)
+    ddp, ddp_rank, _, ddp_world_size, device = compute_init(device_type, seed=args.seed)
+    resources.callback(compute_cleanup)
     print0(
         "Hardware preset: "
         f"requested={hardware_defaults.requested} "
@@ -876,6 +898,15 @@ if __name__ == "__main__":
         validate_finite_nonnegative_fields(resolved_learning_rates)
     validate_finite_nonnegative_fields((("--weight-decay", args.weight_decay),))
 
+    if args.optimizer_impl == "adamw":
+        incompatible = cli_flags.intersection(("--embedding-lr", "--unembedding-lr", "--matrix-lr"))
+        if incompatible and not args.resume:
+            parser.error(f"AdamW does not use {', '.join(sorted(incompatible))}; use --adamw-lr")
+    elif args.optimizer_impl == "muon" and args.weight_decay != 0.0 and not args.resume:
+        parser.error("--weight-decay is only supported with AdamW")
+
+    if args.loss_impl == "liger_fused" and model.lm_head.bias is not None:
+        parser.error("--loss-impl=liger_fused requires a checkpoint with lm_head_bias=False")
     if args.max_seq_len != model.config.sequence_len:
         print0(f"Migrating context length from {model.config.sequence_len} to {args.max_seq_len}")
         model.set_context_length(args.max_seq_len)
@@ -918,6 +949,7 @@ if __name__ == "__main__":
         compile_kwargs = {"dynamic": False}
         if args.compile_mode != "default":
             compile_kwargs["mode"] = args.compile_mode
+        model.prepare_context(args.max_seq_len)
         model = torch.compile(model, **compile_kwargs)
     else:
         print0("torch.compile disabled for this run")
@@ -1272,6 +1304,8 @@ if __name__ == "__main__":
         else {key: value for key, value in sft_mixture_plan.items() if key != "config_path"}
     )
     sft_configuration = vars(args).copy()
+    if args.grad_clip_norm == 0:
+        del sft_configuration["grad_clip_norm"]
     if not args.isolate_conversations:
         # Keep exact resumes compatible with checkpoints from the original best-fit loader.
         del sft_configuration["isolate_conversations"]
@@ -1342,6 +1376,9 @@ if __name__ == "__main__":
         shard_size = len(shard_indices)
         dataset_driven = split == "train" and args.num_iterations <= 0
 
+        if args.isolate_conversations:
+            buffer_size = 1
+
         # Conversation buffer: list of (token_ids, loss_mask) tuples
         conv_buffer = []
         cursor = 0
@@ -1382,12 +1419,9 @@ if __name__ == "__main__":
             consumed_before_batch = consumed
             rows = []
             mask_rows = []
-            row_lengths = []  # Track actual content length (excluding padding) for each row
             for _ in range(args.device_batch_size):
                 row = []
                 mask_row = []
-                padded = False
-                content_len = row_capacity
                 while len(row) < row_capacity:
                     # Ensure the buffer has conversations. In a dataset-driven run
                     # refill may intentionally stop at the epoch boundary.
@@ -1396,10 +1430,8 @@ if __name__ == "__main__":
                     remaining = row_capacity - len(row)
 
                     if not conv_buffer:
-                        content_len = len(row)
                         row.extend([pad_token] * remaining)
                         mask_row.extend([0] * remaining)
-                        padded = True
                         break
 
                     best_idx = select_sft_conversation(
@@ -1418,17 +1450,10 @@ if __name__ == "__main__":
                     else:
                         # No conversation fits - pad the remainder instead of cropping
                         # This ensures we never discard any tokens
-                        content_len = len(row)
                         row.extend([pad_token] * remaining)
                         mask_row.extend([0] * remaining)
-                        padded = True
                         break  # Row is now full (with padding)
 
-                # Track content length: full row if no padding, otherwise the length before padding
-                if padded:
-                    row_lengths.append(content_len)
-                else:
-                    row_lengths.append(row_capacity)
                 rows.append(row[:row_capacity])
                 mask_rows.append(mask_row[:row_capacity])
 
@@ -1484,12 +1509,6 @@ if __name__ == "__main__":
             mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
             mask_targets = mask_tensor[:, 1:].to(device=device)
             targets[mask_targets == 0] = -1
-
-            # Mask out padding positions in targets (set to -1 = ignore_index)
-            # For each row, positions >= (content_length - 1) in targets should be masked
-            for i, content_len in enumerate(row_lengths):
-                if content_len < row_capacity:
-                    targets[i, content_len - 1 :] = -1
 
             if split == "train":
                 yield inputs, targets, batch_meta
@@ -1657,6 +1676,16 @@ if __name__ == "__main__":
         )
         if progress is None:
             raise ValueError("SFT resume loop_state.progress must be set")
+        if args.num_iterations == -1 and progress >= 1.0:
+            raise ValueError("SFT resume checkpoint has already completed its dataset epoch")
+        best_checkpoint_bpb = optional_resume_float(
+            meta.get("best_checkpoint_bpb", saved_min if best_step else None),
+            "SFT resume best_checkpoint_bpb", minimum=0.0,
+        )
+        early_stop_reference_bpb = optional_resume_float(
+            early_stop_state.get("reference_bpb", saved_min),
+            "SFT resume early_stop.reference_bpb", minimum=0.0,
+        )
         current_epoch = require_resume_integer(
             loop_state.get("current_epoch"),
             "SFT resume loop_state.current_epoch",
@@ -1667,6 +1696,8 @@ if __name__ == "__main__":
         min_val_bpb = float("inf")
         val_bpb = None
         best_step = None
+        best_checkpoint_bpb = None
+        early_stop_reference_bpb = None
         early_stop_bad_evals = 0
         early_stop_triggered = False
         stop_reason = None
@@ -1675,7 +1706,9 @@ if __name__ == "__main__":
         total_training_time = 0.0
         progress = 0.0
         step = 0
+    resumed_at_step = step if args.resume else None
     raw_train_loader = sft_data_generator_bos_bestfit("train")
+    resources.callback(raw_train_loader.close)
     for _ in range(resume_micro_batches):
         next(raw_train_loader)
     train_loader = maybe_async_prefetch(
@@ -1684,6 +1717,8 @@ if __name__ == "__main__":
         max_prefetch=args.dataloader_prefetch,
         name="chat_sft_prefetch",
     )
+    if train_loader is not raw_train_loader:
+        resources.callback(train_loader.close)
     if args.async_dataloader:
         print0(f"Async dataloader enabled: prefetch={args.dataloader_prefetch}")
 
@@ -1709,12 +1744,12 @@ if __name__ == "__main__":
 
 
     def sync_replicated_gradients():
-        """Average grads for replicated torch AdamW paths not owned by MuonAdamW."""
-        replicated_optimizer = args.optimizer_impl == "adamw"
+        """Synchronize replicated gradients before clipping or an AdamW update."""
+        needs_sync = args.optimizer_impl == "adamw" or args.grad_clip_norm > 0
         return average_gradients(
             (param for param in orig_model.parameters() if param.requires_grad),
             world_size=ddp_world_size,
-            enabled=replicated_optimizer and is_ddp_initialized(),
+            enabled=needs_sync and is_ddp_initialized(),
             strategy=args.gradient_sync,
             bucket_size_mb=args.gradient_sync_bucket_mb,
         )
@@ -1737,11 +1772,13 @@ if __name__ == "__main__":
             "val_bpb": val_bpb,  # loss at last validation check
             "min_val_bpb": min_val_bpb,
             "best_step": best_step,
+            "best_checkpoint_bpb": best_checkpoint_bpb,
             "train_loss_ema": last_train_loss_ema,
             "early_stop": {
                 "enabled": args.early_stop_patience >= 0,
                 "patience": args.early_stop_patience,
                 "min_delta": args.early_stop_min_delta,
+                "reference_bpb": early_stop_reference_bpb,
                 "bad_evals": early_stop_bad_evals,
                 "triggered": early_stop_triggered,
                 "stop_reason": stop_reason,
@@ -1805,6 +1842,8 @@ if __name__ == "__main__":
         )
     )
     profile_path = resolve_profile_path(args.profile_jsonl, base_dir, "chat_sft", output_dirname)
+    if wandb_run is not None:
+        resources.callback(wandb_run.finish)
     profile = JsonlProfileWriter(
         profile_path,
         rank=ddp_rank,
@@ -1818,6 +1857,8 @@ if __name__ == "__main__":
             "user_config": user_config,
         },
     )
+    profile_final_metrics = {}
+    resources.callback(lambda: profile.close(**profile_final_metrics))
     if profile.enabled:
         print0(f"Writing training profile to: {profile.path}")
 
@@ -1833,7 +1874,9 @@ if __name__ == "__main__":
             last_step = bool(last_step_tensor.item())
 
         # once in a while: evaluate the val bpb (all ranks participate)
-        if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+        if step != resumed_at_step and (
+            last_step or (args.eval_every > 0 and step % args.eval_every == 0)
+        ):
             model.eval()
             val_loader = sft_data_generator_bos_bestfit("val")
             eval_batch_tokens = args.device_batch_size * args.max_seq_len * ddp_world_size
@@ -1843,6 +1886,7 @@ if __name__ == "__main__":
                     f"WARNING: --eval-tokens={args.eval_tokens:,} is smaller than one eval batch "
                     f"({eval_batch_tokens:,} tokens); running 1 eval step"
                 )
+            eval_counts = {}
             val_bpb = evaluate_bpb(
                 model,
                 val_loader,
@@ -1850,18 +1894,25 @@ if __name__ == "__main__":
                 token_bytes,
                 loss_impl=args.loss_impl,
                 loss_chunk_size=args.loss_chunk_size,
+                counts=eval_counts,
             )
             print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
-            previous_min_val_bpb = min_val_bpb
             exact_improved = val_bpb < min_val_bpb
-            meaningful_improved = val_bpb < (min_val_bpb - args.early_stop_min_delta)
+            meaningful_improved = math.isfinite(val_bpb) and (
+                early_stop_reference_bpb is None
+                or (
+                    val_bpb < early_stop_reference_bpb
+                    and val_bpb <= early_stop_reference_bpb - args.early_stop_min_delta
+                )
+            )
             if exact_improved:
                 min_val_bpb = val_bpb
                 best_step = step
             if args.early_stop_patience >= 0:
-                if meaningful_improved or (args.early_stop_min_delta == 0 and exact_improved):
+                if meaningful_improved:
+                    early_stop_reference_bpb = val_bpb
                     early_stop_bad_evals = 0
-                elif step > 0 and previous_min_val_bpb < float("inf"):
+                elif step > 0 and early_stop_reference_bpb is not None:
                     early_stop_bad_evals += 1
                     print0(
                         f"SFT early-stop watch: {early_stop_bad_evals}/{args.early_stop_patience} "
@@ -1874,7 +1925,12 @@ if __name__ == "__main__":
                             f"for {early_stop_bad_evals} eval checks"
                         )
                         print0(f"SFT early stopping triggered at step {step:05d}: {stop_reason}")
-            if exact_improved and args.save_best_checkpoint and step > 0:
+            if (
+                args.save_best_checkpoint and step > 0
+                and math.isfinite(val_bpb)
+                and (best_checkpoint_bpb is None or val_bpb < best_checkpoint_bpb)
+            ):
+                best_checkpoint_bpb = val_bpb
                 save_checkpoint(
                     checkpoint_dir,
                     "best",
@@ -1900,6 +1956,7 @@ if __name__ == "__main__":
                 "eval",
                 step=step,
                 val_bpb=val_bpb,
+                **eval_counts,
                 min_val_bpb=min_val_bpb,
                 best_step=best_step,
                 train_loss_ema=last_train_loss_ema,
@@ -2000,12 +2057,12 @@ if __name__ == "__main__":
         t0 = time.time()
         data_wait_time = 0.0
         stop_after_step = False
-        found_nonfinite = False
+        loss_nonfinite = torch.zeros((), dtype=torch.bool, device=device)
         local_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
         local_valid_tokens = torch.zeros((), dtype=torch.long, device=device)
         batch_digest = hashlib.sha256() if args.profile_batch_fingerprint else None
         last_consumed_batch_meta = None
-        for _micro_step in range(grad_accum_steps):
+        for _ in range(grad_accum_steps):
             if batch_digest is not None:
                 for tensor in (x, y):
                     contiguous = tensor.detach().contiguous().cpu()
@@ -2025,7 +2082,7 @@ if __name__ == "__main__":
             )
             local_loss_sum += loss.detach().float()
             local_valid_tokens += (y != -1).sum().detach()
-            found_nonfinite = found_nonfinite or not torch.isfinite(loss.detach()).item()
+            loss_nonfinite.logical_or_(~torch.isfinite(loss.detach()))
             if scaler is not None:
                 scaler.scale(loss).backward()
             else:
@@ -2085,7 +2142,8 @@ if __name__ == "__main__":
         if is_ddp_initialized():
             dist.all_reduce(global_loss_sum, op=dist.ReduceOp.SUM)
             dist.all_reduce(global_valid_tokens, op=dist.ReduceOp.SUM)
-        if global_valid_tokens.item() <= 0:
+        supervised_tokens = int(global_valid_tokens.item())
+        if supervised_tokens <= 0:
             raise RuntimeError("SFT accumulation window contains no supervised assistant tokens")
         train_loss = global_loss_sum / global_valid_tokens
         # step the optimizer
@@ -2100,39 +2158,36 @@ if __name__ == "__main__":
                 group["momentum"] = muon_momentum
         if scaler is not None:
             scaler.unscale_(optimizer)
-            gradient_token_scale = scale_gradients_for_token_mean(
-                orig_model.parameters(),
-                global_valid_tokens,
-                world_size=ddp_world_size,
+        gradient_token_scale = scale_gradients_for_token_mean(
+            orig_model.parameters(),
+            global_valid_tokens,
+            world_size=ddp_world_size,
+        )
+        gradients_are_synchronized = sync_replicated_gradients()
+        found_nonfinite = all_ranks_nonfinite(
+            loss_nonfinite | nonfinite_grad_flag(orig_model.parameters(), device=device),
+            device=device,
+            distributed=is_ddp_initialized(),
+        )
+        if found_nonfinite:
+            raise FloatingPointError(f"non-finite SFT loss/gradient synchronized at step {step}")
+        grad_norm = None
+        if args.grad_clip_norm > 0:
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                orig_model.parameters(), args.grad_clip_norm, error_if_nonfinite=True,
             )
-            sync_replicated_gradients()
-            found_nonfinite = all_ranks_nonfinite(
-                found_nonfinite or nonfinite_grad_flag(orig_model.parameters(), device=device),
-                device=device,
-                distributed=is_ddp_initialized(),
-            )
-            if found_nonfinite:
-                raise FloatingPointError(f"non-finite SFT loss/gradient synchronized at step {step}")
+        step_kwargs = (
+            {"gradients_are_synchronized": True}
+            if gradients_are_synchronized and args.optimizer_impl == "muon" else {}
+        )
+        if scaler is not None:
             if is_ddp_initialized():
                 for v in scaler._found_inf_per_device(optimizer).values():
                     dist.all_reduce(v, op=dist.ReduceOp.MAX)
-            scaler.step(optimizer)
+            scaler.step(optimizer, **step_kwargs)
             scaler.update()
         else:
-            gradient_token_scale = scale_gradients_for_token_mean(
-                orig_model.parameters(),
-                global_valid_tokens,
-                world_size=ddp_world_size,
-            )
-            sync_replicated_gradients()
-            found_nonfinite = all_ranks_nonfinite(
-                found_nonfinite or nonfinite_grad_flag(orig_model.parameters(), device=device),
-                device=device,
-                distributed=is_ddp_initialized(),
-            )
-            if found_nonfinite:
-                raise FloatingPointError(f"non-finite SFT loss/gradient synchronized at step {step}")
-            optimizer.step()
+            optimizer.step(**step_kwargs)
         model.zero_grad(set_to_none=True)
         synchronize()
         t1 = time.time()
@@ -2165,7 +2220,7 @@ if __name__ == "__main__":
         if step > 10:
             total_training_time += dt  # only count the time after the first 10 steps
         print0(
-            f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | data: {data_wait_time * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | epoch: {current_epoch} | total time: {total_training_time / 60:.2f}m"
+            f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | data: {data_wait_time * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | supervised tok/sec: {supervised_tokens / dt:,.0f} | epoch: {current_epoch} | total time: {total_training_time / 60:.2f}m"
         )
         if profile.should_log(step, args.profile_every, last_step=last_step):
             profile.write(
@@ -2174,8 +2229,10 @@ if __name__ == "__main__":
                 progress=progress,
                 loss=debiased_smooth_loss,
                 raw_loss=train_loss_f,
-                supervised_tokens=int(global_valid_tokens.item()),
+                supervised_tokens=supervised_tokens,
+                supervised_tokens_per_sec=supervised_tokens / dt,
                 gradient_token_scale=gradient_token_scale,
+                preclip_grad_norm=None if grad_norm is None else grad_norm.item(),
                 batch_fingerprint=batch_fingerprint,
                 lrm=lrm,
                 optimizer_group_lrs=optimizer_group_lrs,
@@ -2222,7 +2279,7 @@ if __name__ == "__main__":
     print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
     print0(f"Total training time: {total_training_time / 60:.2f}m")
     print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
-    profile.close(
+    profile_final_metrics.update(
         phase="chat_sft",
         final_step=step,
         total_training_time_sec=total_training_time,
@@ -2234,7 +2291,6 @@ if __name__ == "__main__":
         peak_memory_bytes=get_max_memory(),
     )
 
-    # cleanup
-    if wandb_run is not None:
-        wandb_run.finish()
-    compute_cleanup()
+if __name__ == "__main__":
+    with ExitStack() as resources:
+        main(resources)

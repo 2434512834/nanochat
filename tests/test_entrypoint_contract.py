@@ -13,6 +13,40 @@ PACKAGES = ("nanochat", "scripts", "tasks", "tools", "experiments")
 
 
 class EntrypointContractTests(unittest.TestCase):
+    def test_rl_rejects_reward_guards_without_matching_reward_source(self):
+        for flags, message in (
+            (("--fail-on-reward-overoptimization",), "requires --reward-source=reward_model or hybrid"),
+            (("--reward-source=reward_model", "--process-reward-mode=dense"),
+             "dense process rewards require --reward-source=verifier or hybrid"),
+        ):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [sys.executable, "-m", "scripts.chat_rl", "--device-type=cpu",
+                     "--hardware-preset=off", *flags],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_sft_rejects_invalid_cli_ranges_before_loading_checkpoint(self):
+        for flag in (
+            "--load-optimizer=2", "--mmlu-epochs=-3", "--chatcore-max-cat=0", "--grad-clip-norm=-1",
+        ):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [sys.executable, "-m", "scripts.chat_sft", "--device-type=cpu",
+                     "--hardware-preset=off", flag],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(flag.split("=")[0], result.stderr.splitlines()[-1])
+
     def test_training_entrypoints_accept_help(self):
         for name in ("tok_train", "base_train", "chat_sft", "chat_rl"):
             with self.subTest(module=name):

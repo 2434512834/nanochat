@@ -115,6 +115,18 @@ class GPT(nn.Module):
         )  # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
 
+    def _apply(self, fn, recurse=True):
+        previous_dtype = self.cos.dtype
+        super()._apply(fn, recurse=recurse)
+        if self.cos.dtype != previous_dtype:
+            self.compute_dtype = self.cos.dtype
+            head_dim = self.config.n_embd // self.config.n_head
+            self.cos, self.sin = self._precompute_rotary_embeddings(
+                self.cos.size(1), head_dim, device=self.cos.device
+            )
+            self.retie_embeddings()
+        return self
+
     def retie_embeddings(self):
         """Restore the embedding/LM-head Parameter alias required by the config.
 
@@ -568,6 +580,11 @@ class GPT(nn.Module):
             if logits_to_keep == 1 and query_lengths is not None:
                 all_rows = torch.arange(batch_size, dtype=torch.long, device=x.device)
                 x = gather_last_valid_rows(x, query_lengths, all_rows)
+            elif query_lengths is not None:
+                keep = min(logits_to_keep, x.size(1))
+                offsets = torch.arange(keep, device=x.device)
+                positions = query_lengths[:, None] - keep + offsets
+                x = x.gather(1, positions[..., None].expand(-1, -1, x.size(-1)))
             else:
                 x = x[:, -logits_to_keep:, :]
         return self._compute_logits(x)
@@ -616,6 +633,12 @@ class GPT(nn.Module):
             idx.device,
         )
         query_lengths = cache_query_lengths(kv_cache, B, T, idx.device)
+        if query_lengths is not None and not skip_logits and logits_to_keep not in (None, 0, 1):
+            keep = min(logits_to_keep, T)
+            host_lengths = getattr(kv_cache, "host_query_lengths", None)
+            shortest_query = min(host_lengths) if host_lengths is not None else query_lengths.min().item()
+            if shortest_query < keep:
+                raise ValueError("logits_to_keep exceeds the shortest active KV-cache query")
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
         # If kv cache exists, we need to offset the rotary embeddings to the current position in the cache.

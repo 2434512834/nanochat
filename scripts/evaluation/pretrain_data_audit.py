@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import tempfile
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pyarrow as pa
@@ -45,13 +45,13 @@ from nanochat.fingerprints import (
     benchmark_file_set_fingerprint_from_entries,
     canonical_report_fingerprint,
     content_file_entries,
-    content_file_set_fingerprint,
     content_file_set_fingerprint_from_entries,
     strict_json_loads,
     validate_report_fingerprint,
 )
 from nanochat.paths import get_base_dir
 from nanochat.text import normalize_nfc_casefold_key as normalize_text
+from nanochat.text import semantic_text_key
 from nanochat.tokenizer import TOKENIZER_ADDED_TOKENS, RustBPETokenizer, count_han_chars
 
 AUDIT_SCHEMA = "nanochat.pretrain_data_audit.v3"
@@ -116,7 +116,7 @@ def digest_text(text):
 def fingerprint_parquet_files(paths, *, root=None):
     """Address every shard by relative path, declared split, and content."""
     entries = content_file_entries(paths, root=root)
-    return content_file_set_fingerprint(paths, root=root), entries
+    return content_file_set_fingerprint_from_entries(entries), entries
 
 
 def snapshot_benchmark_files(paths):
@@ -463,7 +463,7 @@ def _benchmark_candidates(payload, *, source):
         )
     normalized_candidates = []
     for candidate in candidates:
-        normalized = normalize_text(candidate)
+        normalized = semantic_text_key(candidate)
         if not normalized:
             raise ValueError(f"{source}: benchmark text cannot be empty after normalization")
         normalized_candidates.append(normalized)
@@ -775,6 +775,7 @@ def audit_split(
     repeated_line_ratio_sum = 0.0
     overlong_doc_count = 0
     token_count = 0
+    tokens_by_content = Counter()
     tokenized_chars = 0
     tokenized_bytes = 0
     benchmark_contamination = []
@@ -982,7 +983,8 @@ def audit_split(
                         cjk_docs += 1
                     if char_count and ascii_chars / char_count >= 0.9:
                         ascii_heavy_docs += 1
-                    content_counts[content_bucket(text)] += 1
+                    bucket = content_bucket(text)
+                    content_counts[bucket] += 1
                     value_signals = document_value_signals(text)
                     information_density_sum += value_signals.information_density
                     char_entropy_sum += value_signals.char_entropy
@@ -1056,10 +1058,11 @@ def audit_split(
                     if tokenizer is not None and text:
                         ids = tokenizer.encode(text)
                         token_count += len(ids)
+                        tokens_by_content[bucket] += len(ids)
                         tokenized_chars += len(text)
                         tokenized_bytes += len(text.encode("utf-8"))
 
-                    normalized_text = normalize_text(text)
+                    normalized_text = semantic_text_key(text)
                     normalized_hash = digest_text(normalized_text)
                     doc_hash = digest_text(text)
                     exact_matches = exact_index.record(
@@ -1318,6 +1321,11 @@ def audit_split(
         },
         "tokenizer_compression": {
             "tokens": token_count,
+            "content_bucket_basis": "whole_document_heuristic",
+            "tokens_by_content": dict(sorted(tokens_by_content.items())),
+            "token_share_by_content": {
+                bucket: count / token_count for bucket, count in sorted(tokens_by_content.items())
+            } if token_count else {},
             "chars_per_token": (tokenized_chars / token_count) if token_count else None,
             "bytes_per_token": (tokenized_bytes / token_count) if token_count else None,
         },

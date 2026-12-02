@@ -556,7 +556,7 @@ def _document_batches(
                 if cached_row_group_key != row_group_key:
                     if cached_parquet_file is None:
                         raise RuntimeError("Parquet cache has an index without an open file")
-                    cached_row_group = cached_parquet_file.read_row_group(rg_idx)
+                    cached_row_group = cached_parquet_file.read_row_group(rg_idx, columns=["text"])
                     cached_row_group_key = row_group_key
                 rg = cached_row_group
                 if rg is None:
@@ -707,6 +707,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         data_order_seed=data_order_seed,
     )
     doc_buffer = list(restored_snapshot["doc_buffer"]) if restored_snapshot is not None else []
+    # An old snapshot cannot identify its carried fragments. Keep its original
+    # supervision rules for exact resume, including for future snapshots.
+    saved_flags = None if restored_snapshot is None else restored_snapshot["overlap_flags"]
+    mask_carried_overlap = crop_policy == "carry_remainder" and (
+        restored_snapshot is None or saved_flags is not None
+    )
+    overlap_flags = list(saved_flags) if saved_flags is not None else [False] * len(doc_buffer)
     if restored_snapshot is not None:
         restored_cursor = restored_snapshot["upstream_cursor"]
         pq_idx = restored_cursor["pq_idx"]
@@ -748,6 +755,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             )
             loaded_tokens += len(tokens)
             doc_buffer.append(tokens)
+            overlap_flags.append(False)
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
@@ -766,6 +774,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     targets = gpu_buffer[B * T :].view(B, T)
 
     while True:
+        masked_targets = []
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
@@ -786,6 +795,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
                 if best_idx >= 0:
                     doc = doc_buffer.pop(best_idx)
+                    if overlap_flags.pop(best_idx):
+                        masked_targets.append((row_idx, pos))
                     doc_len = len(doc)
                     row_buffer[row_idx, pos : pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
@@ -793,21 +804,25 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     # No doc fits - crop shortest in buffer to fill remaining and minimize waste
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
+                    carried = overlap_flags.pop(shortest_idx)
+                    if carried and remaining > 1:
+                        masked_targets.append((row_idx, pos))
                     row_buffer[row_idx, pos : pos + remaining] = torch.tensor(
                         doc[:remaining], dtype=torch.long
                     )
                     if crop_policy == "carry_remainder" and len(doc) > remaining:
-                        # Preserve the real transition across the split. The
-                        # overlap token makes suffix[0] a supervised target;
-                        # BOS still keeps a fragment valid when it starts a row.
+                        # Retain the preceding token so it can predict the first
+                        # new token. Its synthetic BOS predecessor is masked.
                         if remaining == 1 and doc[0] == bos_token:
                             # Only BOS was consumed. Requeue the original
                             # document; prepending another BOS would fabricate
                             # a BOS -> BOS training transition.
                             doc_buffer.insert(0, doc)
+                            overlap_flags.insert(0, carried)
                         else:
                             remainder = [bos_token, doc[remaining - 1], *doc[remaining:]]
                             doc_buffer.insert(0, tuple(remainder))
+                            overlap_flags.insert(0, mask_carried_overlap)
                             inserted_bos_tokens += 1
                     else:
                         cropped_tokens += max(0, len(doc) - remaining)
@@ -816,6 +831,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
+        for row_idx, target_idx in masked_targets:
+            cpu_targets[row_idx, target_idx] = -1
 
         batch_trained_tokens = B * T
         trained_tokens += batch_trained_tokens
@@ -833,6 +850,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "epoch": epoch,
             },
             doc_buffer=doc_buffer,
+            overlap_flags=overlap_flags if mask_carried_overlap else None,
             yield_index=yield_index,
             counters={
                 "loaded_tokens": loaded_tokens,

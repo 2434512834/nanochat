@@ -250,6 +250,7 @@ def build_exact_snapshot_state(
     resume_contract,
     upstream_cursor,
     doc_buffer,
+    overlap_flags=None,
     yield_index,
     counters,
 ):
@@ -281,6 +282,8 @@ def build_exact_snapshot_state(
         **cursor,
         **checked_counters,
     }
+    if overlap_flags is not None:
+        state["overlap_flags"] = tuple(overlap_flags)
     state["crop_policy"] = checked_contract["crop_policy"]
     state["crop_ratio"] = (
         checked_counters["cropped_tokens"] / checked_counters["loaded_tokens"]
@@ -369,6 +372,15 @@ def restore_exact_snapshot_state(
         )
         for index, document in enumerate(raw_buffer)
     )
+    overlap_flags = state.get("overlap_flags")
+    if "overlap_flags" in state and (
+        not isinstance(overlap_flags, (list, tuple))
+        or len(overlap_flags) != len(doc_buffer)
+        or any(type(flag) is not bool or (flag and len(doc) < 3)
+               for flag, doc in zip(overlap_flags, doc_buffer))
+        or (checked_contract["crop_policy"] != "carry_remainder" and any(overlap_flags))
+    ):
+        raise ValueError("exact snapshot has invalid overlap_flags")
     if counters["documents_loaded"] < len(doc_buffer):
         raise ValueError(
             "exact snapshot documents_loaded is smaller than the buffered document count"
@@ -394,6 +406,7 @@ def restore_exact_snapshot_state(
     return {
         "upstream_cursor": cursor,
         "doc_buffer": doc_buffer,
+        "overlap_flags": overlap_flags,
         "yield_index": yield_index,
         "counters": counters,
     }

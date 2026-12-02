@@ -13,6 +13,7 @@ import torch
 
 from nanochat.checkpoint_manager import (
     RESOLVED_CHECKPOINT_KEY,
+    TOKENIZER_FINGERPRINT_KEY,
     load_model,
     parse_checkpoint_step,
     serialize_gpt_config,
@@ -158,6 +159,7 @@ def save_reward_checkpoint(
         "step": int(step),
         "created_at": time.time(),
         "source_checkpoint": meta.get(RESOLVED_CHECKPOINT_KEY),
+        TOKENIZER_FINGERPRINT_KEY: meta[TOKENIZER_FINGERPRINT_KEY],
         "model_config": serialize_gpt_config(model.gpt.config),
         "training_config": dict(config),
         "training_contract": dict(training_contract),
@@ -555,6 +557,7 @@ def main(argv=None):
         compile_kwargs = {"dynamic": False}
         if args.compile_mode != "default":
             compile_kwargs["mode"] = args.compile_mode
+        checkpoint_model.gpt.prepare_context(max_seq_len)
         model = torch.compile(model, **compile_kwargs)
         print0(f"torch.compile enabled for RM: mode={args.compile_mode}")
     else:

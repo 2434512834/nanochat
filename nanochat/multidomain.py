@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from nanochat.text import semantic_text_key, validate_text_characters
+
 from nanochat.fingerprints import (
     require_unchanged_file_snapshot,
     stable_file_snapshot,
@@ -88,6 +90,7 @@ def normalize_record(row: Mapping[str, object], *, source="row") -> dict:
     prompt = row.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError(f"{source}: prompt must be non-empty text")
+    validate_text_characters(prompt.replace("\r", "\n"), source=f"{source}: prompt")
     verifier = row.get("verifier")
     if not isinstance(verifier, Mapping):
         raise ValueError(f"{source}: verifier must be an object")
@@ -124,6 +127,8 @@ def normalize_record(row: Mapping[str, object], *, source="row") -> dict:
     target = row.get("target", "")
     if not isinstance(target, str):
         raise ValueError(f"{source}: target must be text when present")
+    validate_text_characters(system.replace("\r", "\n"), source=f"{source}: system")
+    validate_text_characters(target.replace("\r", "\n"), source=f"{source}: target")
     metadata = row.get("metadata", {})
     if not isinstance(metadata, Mapping):
         raise ValueError(f"{source}: metadata must be an object")
@@ -250,7 +255,7 @@ def held_out_overlap(train_records, val_records):
     id_overlap = sorted(set(train_ids) & set(val_ids))
 
     def prompt_key(record):
-        normalized = " ".join(str(record["prompt"]).casefold().split())
+        normalized = semantic_text_key(str(record["prompt"]))
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
     train_prompts = {}

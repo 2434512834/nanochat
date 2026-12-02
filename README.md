@@ -347,6 +347,8 @@ checkpoint metadata。
 
 中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `scripts.evaluation.sft_audit`。
 
+本地 SFT 和对应审计在未指定清洗模式时使用 `layout`，统一换行并保留缩进、空白和字符宽度。纯对话可显式选 `prose`，需要全角 ASCII 转换的代码或数学语料可选 `code_math`。直接训练使用 `--local-sft-text-profile`，独立审计使用 `--text-profile`，混合配置使用每个数据源的 `text_profile`。
+
 `scripts.evaluation.sft_audit` 默认在 `ok=false` 时返回非零退出码；只有人工诊断才使用
 `--allow-issues`（或 `--advisory`）。训练入口仍会独立复验审计对象，不依赖调用
 脚本是否正确处理退出码。

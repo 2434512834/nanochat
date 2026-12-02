@@ -1,21 +1,14 @@
 """
-Train model. From root directory of the project, run the safe Muon baseline as:
-
-python -m scripts.base_train --no-tie-embedding
-
-or distributed as:
-
-torchrun --nproc_per_node=8 -m scripts.base_train --no-tie-embedding
-
-If you are only on CPU/Macbook, you'll want to train a much much smaller LLM. Example:
-python -m scripts.base_train --no-tie-embedding --depth=4 --max-seq-len=512 --device-batch-size=1 --eval-tokens=512 --core-metric-every=-1 --total-batch-size=512 --num-iterations=20
+Train BASE from the project root. Supply an authenticated P0 audit for the
+training data and an explicit training budget. Run python -m scripts.base_train
+--help for CLI options and see README.md for complete commands.
 """
 
 import os
 
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 import argparse
-import atexit
+from contextlib import ExitStack
 import gc
 import hashlib
 import importlib.util
@@ -69,7 +62,12 @@ from nanochat.data_catalog import (
     governance_catalog_binding,
     load_verified_data_catalog_snapshot,
 )
-from nanochat.data_integrity import pin_audited_raw_parquet_files
+from nanochat.data_integrity import (
+    assert_exact_parquet_file_set,
+    pin_audited_raw_parquet_files,
+    stat_signature,
+    verify_file_contract,
+)
 from nanochat.dataloader import (
     async_prefetch_stats,
     maybe_async_prefetch,
@@ -796,7 +794,7 @@ parser.add_argument(
     default=1.0,
     help="allocator/compiler/NCCL reserve per rank",
 )
-if __name__ == "__main__":
+def main(resources):
     args = parser.parse_args()
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
     activation_checkpointing_cli_flags = frozenset(
@@ -1114,6 +1112,8 @@ if __name__ == "__main__":
             parser.error("--early-position-loss-fraction must be in [0, 1]")
         if not math.isfinite(args.eos_loss_weight) or args.eos_loss_weight < 0.0:
             parser.error("--eos-loss-weight must be finite and non-negative")
+        if args.eos_loss_weight != 1.0 and not args.allow_unaudited_data:
+            parser.error("--eos-loss-weight has no effect on audited BASE corpora; keep it at 1.0")
         if not math.isfinite(args.max_token_loss_weight) or args.max_token_loss_weight < 0.0:
             parser.error("--max-token-loss-weight must be finite and non-negative")
         muon_extensions = normalize_muon_extensions(args.experimental_muon_extensions)
@@ -1252,11 +1252,12 @@ if __name__ == "__main__":
     # Compute init and wandb logging
 
     device_type = provisional_device_type
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(
+    ddp, ddp_rank, _, ddp_world_size, device = compute_init(
         device_type,
         seed=args.seed,
         allow_cpu_distributed=fsdp2_enabled,
     )
+    resources.callback(compute_cleanup)
     print0(
         "Hardware preset: "
         f"requested={hardware_defaults.requested} "
@@ -1324,17 +1325,33 @@ if __name__ == "__main__":
     p0_data_audit: dict[str, Any] | None = None
     p0_data_audit_provenance: dict[str, object] | None = None
     if args.data_audit_report:
-        p0_data_audit, p0_data_audit_provenance = load_verified_data_audit_snapshot(
-            args.data_audit_report,
-            require_p0=True,
+        audit_result = [None]
+        if not ddp or master_process:
+            try:
+                audit_result[0] = (load_verified_data_audit_snapshot(
+                    args.data_audit_report, require_p0=True,
+                ), None)
+            except Exception as exc:
+                if not ddp:
+                    raise
+                audit_result[0] = (None, f"{type(exc).__name__}: {exc}")
+        if ddp:
+            dist.broadcast_object_list(audit_result, src=0)
+        audit_snapshot, audit_error = audit_result[0]
+        if audit_error is not None:
+            raise RuntimeError(f"P0 data audit verification failed: {audit_error}")
+        p0_data_audit, p0_data_audit_provenance = audit_snapshot
+        tokenizer_mismatch = (
+            p0_data_audit["tokenizer_fingerprint"] != runtime_tokenizer_fingerprint
         )
-    if (
-        p0_data_audit is not None
-        and p0_data_audit["tokenizer_fingerprint"] != runtime_tokenizer_fingerprint
-    ):
-        raise ValueError(
-            "--data-audit-report tokenizer fingerprint does not match the selected tokenizer"
-        )
+        if ddp:
+            mismatch = torch.tensor(int(tokenizer_mismatch), device=device)
+            dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
+            tokenizer_mismatch = bool(mismatch.item())
+        if tokenizer_mismatch:
+            raise ValueError(
+                "--data-audit-report tokenizer fingerprint does not match the selected tokenizer"
+            )
     data_catalog_evidence: dict[str, object] | None = None
     if args.data_catalog:
         catalog_payload: list[dict[str, object] | None] = [None]
@@ -1418,9 +1435,14 @@ if __name__ == "__main__":
         if not isinstance(audited_data_dir_value, str):
             raise ValueError("--data-audit-report data_dir must be a string")
         audited_data_dir = os.path.realpath(audited_data_dir_value)
-        if loader_data_dir != audited_data_dir:
+        directory_mismatch = loader_data_dir != audited_data_dir
+        if ddp:
+            mismatches = [None] * ddp_world_size
+            dist.all_gather_object(mismatches, loader_data_dir if directory_mismatch else None)
+            directory_mismatch = any(path is not None for path in mismatches)
+        if directory_mismatch:
             raise ValueError(
-                "--data-audit-report covers a different raw corpus directory: "
+                "--data-audit-report covers a different raw corpus directory on at least one rank: "
                 f"training={loader_data_dir!r}, audit={audited_data_dir!r}"
             )
         if ddp:
@@ -1453,6 +1475,25 @@ if __name__ == "__main__":
             if not isinstance(freeze_value, dict):
                 raise RuntimeError("P0 raw parquet freeze result has no valid freeze payload")
             raw_data_freeze = freeze_value
+            local_error = None
+            try:
+                directory_signature = stat_signature(os.stat(loader_data_dir))
+                assert_exact_parquet_file_set(loader_data_dir, raw_data_freeze["parquet_paths"])
+                for path, contract in raw_data_freeze["file_contracts"].items():
+                    with open(path, "rb"):
+                        pass
+                    signatures = {path: contract["signature"]}
+                    contract["signature"] = verify_file_contract(path, contract, signatures)
+                assert_exact_parquet_file_set(loader_data_dir, raw_data_freeze["parquet_paths"])
+                if directory_signature != stat_signature(os.stat(loader_data_dir)):
+                    raise RuntimeError("P0 corpus directory changed during rank-local verification")
+                raw_data_freeze["directory_contract"]["signature"] = directory_signature
+            except Exception as exc:
+                local_error = f"rank {ddp_rank}: {type(exc).__name__}: {exc}"
+            rank_errors = [None] * ddp_world_size
+            dist.all_gather_object(rank_errors, local_error)
+            if any(rank_errors):
+                raise RuntimeError("P0 corpus inaccessible or changed: " + "; ".join(filter(None, rank_errors)))
         else:
             raw_data_freeze = pin_audited_raw_parquet_files(
                 loader_data_dir,
@@ -1708,17 +1749,17 @@ if __name__ == "__main__":
             resume_model_config.n_kv_head,
             "n_kv_head",
         )
-        if cli_option_was_provided("--gqa-group-size") and args.gqa_group_size:
+        if cli_option_was_provided("--gqa-group-size"):
             if (
                 args.gqa_group_size > resume_model_config.n_head
-                or resume_model_config.n_head % args.gqa_group_size
+                or resume_model_config.n_head % (args.gqa_group_size or 1)
             ):
                 conflicts.append(
                     f"--gqa-group-size={args.gqa_group_size!r} must divide checkpoint "
                     f"query heads={resume_model_config.n_head!r}"
                 )
             else:
-                requested_kv_heads = resume_model_config.n_head // args.gqa_group_size
+                requested_kv_heads = resume_model_config.n_head // (args.gqa_group_size or 1)
                 check_explicit(
                     ("--gqa-group-size",),
                     "--gqa-group-size",
@@ -2352,6 +2393,7 @@ if __name__ == "__main__":
     elif args.loss_impl == "liger_fused":
         print0("Liger fused linear cross entropy: enabled")
     orig_model = model  # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
+    orig_model.prepare_context(args.max_seq_len)
     if args.compile:
         compile_kwargs = {"dynamic": False}
         if args.compile_mode != "default":
@@ -2917,7 +2959,6 @@ if __name__ == "__main__":
         except ValueError as exc:
             raise SystemExit(f"Cannot resume training: {exc}") from exc
         print0(f"Resume guard: {updates_remaining:,} optimizer updates remain")
-    orig_model.prepare_context(args.max_seq_len)
     if resuming:
         resume_contract = dataloader_resume_state_dict["resume_contract"]
         if (
@@ -3032,6 +3073,12 @@ if __name__ == "__main__":
         {
             "seed": args.seed,
             "compile": args.compile,
+            "compile_mode": args.compile_mode if args.compile else None,
+            "gradient_sync": args.gradient_sync if not fsdp2_enabled else None,
+            "gradient_sync_bucket_mb": (
+                args.gradient_sync_bucket_mb
+                if not fsdp2_enabled and args.gradient_sync == "bucketed" else None
+            ),
             "optimizer": {
                 "implementation": args.optimizer_impl,
                 "adamw_fused": args.adamw_fused,
@@ -3148,10 +3195,18 @@ if __name__ == "__main__":
                 "BASE state/cursor resume requires authenticated training-data identity; "
                 "an --allow-unaudited-data checkpoint may only be used as a model-only parent"
             )
+        saved_contract = meta_data.get("training_contract")
+        saved_configuration = saved_contract.get("configuration", {}) if isinstance(saved_contract, dict) else {}
+        legacy_contract_paths = tuple(
+            f"configuration.{field}"
+            for field in ("compile_mode", "gradient_sync", "gradient_sync_bucket_mb")
+            if isinstance(saved_configuration, dict) and field not in saved_configuration
+        )
         validate_training_contract(
-            meta_data.get("training_contract"),
+            saved_contract,
             base_training_contract,
             ignored_paths=(
+                *legacy_contract_paths,
                 "configuration.loss.activation_checkpointing",
                 "runtime.model_config.activation_checkpointing_mode",
                 "runtime.model_config.activation_checkpointing_interval",
@@ -3161,12 +3216,8 @@ if __name__ == "__main__":
 
     train_loader = build_train_loader(dataloader_resume_state_dict)
     train_loader_close = getattr(train_loader, "close", None)
-    train_loader_atexit_callback = train_loader_close if callable(train_loader_close) else None
-    if train_loader_atexit_callback is not None:
-        # Keep abnormal exits from leaving the prefetch worker/source iterator
-        # alive. The normal cleanup path below closes it earlier, before compute
-        # teardown, and unregisters this fallback.
-        atexit.register(train_loader_atexit_callback)
+    if callable(train_loader_close):
+        resources.callback(train_loader_close)
     x, y, dataloader_pending_state_dict = next(train_loader)  # first batch is pending, not consumed yet
     dataloader_state_dict = dataloader_resume_state_dict
 
@@ -3312,6 +3363,8 @@ if __name__ == "__main__":
         val_bpb = None  # will be set if eval_every > 0
         min_val_bpb = float("inf")
         best_step = None
+        best_checkpoint_bpb = float("inf")
+        early_stop_reference_bpb = float("inf")
         early_stop_bad_evals = 0
         early_stop_triggered = False
         stop_reason = None
@@ -3333,6 +3386,22 @@ if __name__ == "__main__":
         saved_min_val_bpb = resume_validated_counters["min_val_bpb"]
         min_val_bpb = float("inf") if saved_min_val_bpb is None else saved_min_val_bpb
         best_step = resume_validated_counters["best_step"]
+        saved_best_checkpoint_bpb = meta_data.get(
+            "best_checkpoint_bpb", saved_min_val_bpb if best_step else None,
+        )
+        saved_early_stop_reference = meta_data["early_stop"].get(
+            "reference_bpb", saved_min_val_bpb,
+        )
+        best_checkpoint_bpb = (
+            float("inf") if saved_best_checkpoint_bpb is None else optional_resume_counter_number(
+                saved_best_checkpoint_bpb, "BASE resume metadata best_checkpoint_bpb"
+            )
+        )
+        early_stop_reference_bpb = (
+            float("inf") if saved_early_stop_reference is None else optional_resume_counter_number(
+                saved_early_stop_reference, "BASE resume early_stop.reference_bpb"
+            )
+        )
         early_stop_bad_evals = resume_validated_counters["early_stop_bad_evals"]
         early_stop_triggered = resume_validated_counters["early_stop_triggered"]
         if early_stop_triggered:
@@ -3410,11 +3479,13 @@ if __name__ == "__main__":
             "val_bpb": checkpoint_metric(val_bpb),  # loss at last validation check
             "min_val_bpb": checkpoint_metric(min_val_bpb),
             "best_step": best_step,
+            "best_checkpoint_bpb": checkpoint_metric(best_checkpoint_bpb),
             "train_loss_ema": checkpoint_metric(last_train_loss_ema),
             "early_stop": {
                 "enabled": args.early_stop_patience >= 0,
                 "patience": args.early_stop_patience,
                 "min_delta": args.early_stop_min_delta,
+                "reference_bpb": checkpoint_metric(early_stop_reference_bpb),
                 "bad_evals": early_stop_bad_evals,
                 "triggered": early_stop_triggered,
                 "stop_reason": stop_reason,
@@ -3500,7 +3571,7 @@ if __name__ == "__main__":
 
     def join_pending_async_checkpoint():
         """Commit the in-flight checkpoint before its selector becomes observable."""
-        global pending_async_checkpoint_selector
+        nonlocal pending_async_checkpoint_selector
         if async_checkpoint_manager is None or not async_checkpoint_manager.has_pending:
             return None
         selector = pending_async_checkpoint_selector
@@ -3514,7 +3585,7 @@ if __name__ == "__main__":
 
 
     def save_base_checkpoint(checkpoint_step, meta):
-        global pending_async_checkpoint_selector
+        nonlocal pending_async_checkpoint_selector
         numeric_selector = isinstance(checkpoint_step, int) and not isinstance(checkpoint_step, bool)
         if numeric_selector and checkpoint_step in committed_numeric_selectors:
             print0(
@@ -3590,6 +3661,8 @@ if __name__ == "__main__":
             config=user_config,
         )
     )
+    if wandb_run is not None:
+        resources.callback(wandb_run.finish)
     profile_path = resolve_profile_path(args.profile_jsonl, base_dir, "base_train", output_dirname)
     profile = JsonlProfileWriter(
         profile_path,
@@ -3632,6 +3705,8 @@ if __name__ == "__main__":
             "traces",
             f"base_train_{output_dirname}",
         )
+    profile_final_metrics = {}
+    resources.callback(lambda: profile.close(**profile_final_metrics))
     op_profiler = TorchTraceProfiler(
         trace_dir,
         rank=ddp_rank,
@@ -3643,10 +3718,12 @@ if __name__ == "__main__":
         with_stack=args.trace_with_stack,
         use_cuda=device_type == "cuda",
     )
+    resources.callback(op_profiler.close)
     if op_profiler.enabled:
         print0(f"Writing bounded operator traces to: {trace_dir}")
     async_checkpoint_manager = AsyncCheckpointManager() if args.async_checkpoint else None
     if async_checkpoint_manager is not None:
+        resources.callback(async_checkpoint_manager.close)
         print0("Asynchronous FSDP2 checkpoint writing enabled (one in-flight save)")
 
     # Go!
@@ -3682,16 +3759,19 @@ if __name__ == "__main__":
                 f"Step {step:05d} | Validation bpb: {val_bpb:.6f} | "
                 f"eval time: {time.perf_counter() - eval_started:.2f}s"
             )
-            previous_min_val_bpb = min_val_bpb
             exact_improved = val_bpb < min_val_bpb
-            meaningful_improved = val_bpb < (min_val_bpb - args.early_stop_min_delta)
+            meaningful_improved = (
+                val_bpb < early_stop_reference_bpb
+                and val_bpb <= early_stop_reference_bpb - args.early_stop_min_delta
+            )
             if exact_improved:
                 min_val_bpb = val_bpb
                 best_step = step
             if args.early_stop_patience >= 0:
-                if meaningful_improved or (args.early_stop_min_delta == 0 and exact_improved):
+                if meaningful_improved:
+                    early_stop_reference_bpb = val_bpb
                     early_stop_bad_evals = 0
-                elif step > 0 and previous_min_val_bpb < float("inf"):
+                elif step > 0 and early_stop_reference_bpb < float("inf"):
                     early_stop_bad_evals += 1
                     print0(
                         f"Early-stop watch: {early_stop_bad_evals}/{args.early_stop_patience} "
@@ -3704,7 +3784,13 @@ if __name__ == "__main__":
                             f"for {early_stop_bad_evals} eval checks"
                         )
                         print0(f"Early stopping triggered at step {step:05d}: {stop_reason}")
-            if exact_improved and args.save_best_checkpoint and step > 0:
+            if (
+                args.save_best_checkpoint
+                and step > 0
+                and (not resuming or step > args.resume_from_step)
+                and val_bpb < best_checkpoint_bpb
+            ):
+                best_checkpoint_bpb = val_bpb
                 if fsdp2_enabled:
                     # Defer the collective numeric save, but only after all eval
                     # and patience state has been advanced for this measurement.
@@ -3858,7 +3944,6 @@ if __name__ == "__main__":
         # -------------------------------------------------------------------------
         # single training step
         # evaluate the gradient
-        current_flops_per_token = max_context_flops_per_token
         synchronize()
         t0 = time.time()
         # The loader publishes a fresh state object for every yielded batch. In
@@ -3894,15 +3979,18 @@ if __name__ == "__main__":
         batch_digest = hashlib.sha256() if args.profile_batch_fingerprint else None
         current_label_smoothing = 0.0
         current_z_loss_coeff = 0.0
-        use_global_token_normalization = (
-            not args.mask_document_boundary_targets
-        )
         use_position_loss_weights = (
             args.early_position_loss_fraction > 0.0
             and args.early_position_loss_weight != 1.0
         )
         use_special_token_loss_weights = args.eos_loss_weight != 1.0
         use_token_weight_clamp = args.max_token_loss_weight > 0.0
+        variable_loss_denominator = (
+            args.crop_policy == "carry_remainder"
+            or args.mask_document_boundary_targets or use_position_loss_weights
+            or use_special_token_loss_weights or use_token_weight_clamp
+        )
+        loss_weight_sum = train_loss_sum.clone() if variable_loss_denominator else None
         eos_token_id = tokenizer.get_eos_token_id()
         try:
             for micro_step in range(grad_accum_steps):
@@ -3950,9 +4038,7 @@ if __name__ == "__main__":
                     loss_output = model(
                         x,
                         y,
-                        loss_reduction=(
-                            "sum" if use_global_token_normalization else "mean"
-                        ),
+                        loss_reduction="sum",
                         loss_impl=args.loss_impl,
                         loss_chunk_size=args.loss_chunk_size,
                         label_smoothing=current_label_smoothing,
@@ -3960,19 +4046,22 @@ if __name__ == "__main__":
                         loss_mask=loss_mask,
                         token_weights=token_weights,
                     )
-                loss = loss_output
-                if use_global_token_normalization:
-                    if token_weights is None:
-                        micro_denominator = (y != -1).sum().to(dtype=loss.dtype)
-                    else:
-                        micro_denominator = token_weights[y != -1].sum().to(dtype=loss.dtype)
-                    micro_denominator = micro_denominator.clamp(min=1)
-                    train_loss = loss.detach() / micro_denominator
-                    loss = loss / (micro_denominator * grad_accum_steps)
+                if variable_loss_denominator:
+                    valid = y != -1
+                    if loss_mask is not None:
+                        valid = valid & loss_mask
+                    micro_denominator = (
+                        valid.sum(dtype=torch.float32) if token_weights is None
+                        else torch.where(valid, token_weights, 0).sum(dtype=torch.float32)
+                    )
+                    loss_weight_sum += micro_denominator
                 else:
-                    train_loss = loss.detach()  # for logging
-                    loss = loss / grad_accum_steps  # each .backward() is a grad sum => normalize loss here
-                train_loss_sum += train_loss.float()
+                    micro_denominator = target_tokens_per_micro_rank
+                train_loss = loss_output.detach() / (
+                    micro_denominator.clamp_min(1) if variable_loss_denominator else micro_denominator
+                )
+                loss = loss_output / (target_tokens_per_micro_rank * grad_accum_steps)
+                train_loss_sum += loss_output.detach().float()
                 loss_nonfinite.logical_or_(~torch.isfinite(train_loss))
                 if loss_spike_threshold is not None:
                     finite_train_loss = torch.where(
@@ -3998,7 +4087,22 @@ if __name__ == "__main__":
             if fsdp2_enabled:
                 orig_model.set_requires_gradient_sync(True, recurse=True)
         batch_fingerprint = "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
-        train_loss = train_loss_sum / grad_accum_steps
+        nominal_local_tokens = target_tokens_per_micro_rank * grad_accum_steps
+        if variable_loss_denominator:
+            # Backward uses the nominal count to keep gradient magnitudes bounded.
+            # Convert rank-averaged gradients to the global weighted token mean
+            # before gradient clipping and the optimizer update.
+            mean_weight_sum = all_ranks_mean_tensor(loss_weight_sum)
+            denominator = torch.where(mean_weight_sum > 0, mean_weight_sum, 1.0)
+            gradient_scale = nominal_local_tokens / denominator
+            with torch.no_grad():
+                for parameter in model.parameters():
+                    grad = parameter.grad
+                    if grad is not None:
+                        (grad.to_local() if fsdp2_enabled else grad).mul_(gradient_scale)
+            train_loss = train_loss_sum / denominator
+        else:
+            train_loss = train_loss_sum / nominal_local_tokens
         if loss_spike_threshold is not None:
             largest_spike_loss = all_ranks_max(largest_local_spike_loss)
             found_loss_spike = largest_spike_loss > loss_spike_threshold
@@ -4180,12 +4284,9 @@ if __name__ == "__main__":
         loaded_tokens = int(dataloader_state_dict.get("loaded_tokens", 0))
         epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
         train_shape = f"B{args.device_batch_size}xT{args.max_seq_len}"
-        prefetch_stats = async_prefetch_stats(train_loader)
-        should_log_profile = profile.should_log(
-            completed_step,
-            args.profile_every,
-            last_step=last_step,
-        )
+        should_log_profile = will_log_train_profile
+        if should_log_profile or completed_step % 100 == 0:
+            prefetch_stats = async_prefetch_stats(train_loader)
         host_memory = host_memory_snapshot() if should_log_profile and args.profile_host_memory else {}
         compute_time_sec = max(0.0, dt - data_wait_time)
         print0(
@@ -4305,16 +4406,8 @@ if __name__ == "__main__":
     print0(f"Total training time: {total_training_time / 60:.2f}m")
     if val_bpb is not None:
         print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
-    if train_loader_atexit_callback is not None:
-        try:
-            train_loader_atexit_callback()
-        finally:
-            atexit.unregister(train_loader_atexit_callback)
     join_pending_async_checkpoint()
-    if async_checkpoint_manager is not None:
-        async_checkpoint_manager.close()
-    op_profiler.close()
-    profile.close(
+    profile_final_metrics.update(
         phase="base_train",
         final_step=step,
         total_training_time_sec=total_training_time,
@@ -4331,7 +4424,8 @@ if __name__ == "__main__":
         total_training_flops_seen=total_training_flops_seen,
     )
 
-    # cleanup
-    if wandb_run is not None:
-        wandb_run.finish()
-    compute_cleanup()
+
+
+if __name__ == "__main__":
+    with ExitStack() as resources:
+        main(resources)

@@ -1,0 +1,104 @@
+import hashlib
+import io
+import json
+from urllib.request import Request
+
+import pytest
+
+from scripts.data_cleaning import clean_pretrain_jsonl as cleaner
+from scripts.data_cleaning.prepare_pretrain_data import iter_documents
+from scripts.data_download import download_hf_dataset_full as downloader
+
+
+def test_cleaner_rejects_invalid_json_and_preserves_web_text(tmp_path):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "clean.jsonl"
+    report = tmp_path / "report.json"
+    text = "# 中文标题\n\n- 条目\n\n```python\nif True:\n    pass\n```\n\n$x = 1$"
+    bad_rows = [
+        '{"text":"first","text":"second"}',
+        '{"text":"valid","score":NaN}',
+        '{"text":"valid","score":Infinity}',
+    ]
+    source.write_text("\n".join([json.dumps({"text": text}), *bad_rows]) + "\n", encoding="utf-8")
+    cleaner.main(["--input", str(source), "--output", str(output), "--report", str(report)])
+    assert json.loads(output.read_text(encoding="utf-8")) == {"text": text}
+    assert json.loads(report.read_text(encoding="utf-8"))["counts"]["invalid_json"] == 3
+    assert next(iter_documents(source, text_field="text", txt_mode="line"))[1] == text
+    for row in bad_rows:
+        source.write_text(row + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="source.jsonl:1: invalid JSON"):
+            list(iter_documents(source, text_field="text", txt_mode="line"))
+
+
+def test_hf_credentials_are_limited_to_the_official_origin():
+    downloader._validate_token_transport("https://huggingface.co", "test-token")
+    with pytest.raises(ValueError, match="may only be sent"):
+        downloader._validate_token_transport("https://mirror.example", "test-token")
+    handler = downloader._SafeRedirectHandler()
+    request = Request("https://huggingface.co/file", headers={"Authorization": "Bearer test-token"})
+    redirected = handler.redirect_request(request, None, 302, "", {}, "https://cdn.example/file")
+    assert redirected.get_header("Authorization") is None
+    with pytest.raises(ValueError, match="plaintext"):
+        handler.redirect_request(request, None, 302, "", {}, "http://huggingface.co/file")
+
+
+def test_hf_unverified_data_and_report_paths(tmp_path):
+    path = tmp_path / "data.jsonl"
+    path.write_bytes(b"existing")
+    records = [{"path": path.name}]
+    assert downloader._local_completeness_report(tmp_path, records)["unverified_count"] == 1
+    assert not downloader._local_completeness_report(tmp_path, records)["complete"]
+    for collision in (path, path.with_suffix(".partial"), path / "report.json"):
+        with pytest.raises(ValueError, match="conflict"):
+            downloader._validate_unique_download_paths(tmp_path, records, collision)
+    with pytest.raises(ValueError, match="parent"):
+        downloader._validate_unique_download_paths(
+            tmp_path, [{"path": "folder"}, {"path": "folder/file.jsonl"}]
+        )
+    assert path.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize(
+    ("size", "sha256", "error"),
+    [(5, None, "Size mismatch"), (4, "0" * 64, "SHA256 mismatch")],
+)
+def test_hf_download_rejects_bad_size_or_digest(tmp_path, monkeypatch, size, sha256, error):
+    response = io.BytesIO(b"abcd")
+    response.status = 200
+    response.headers = {"Content-Length": "4"}
+    monkeypatch.setattr(downloader, "_open_url", lambda *_args, **_kwargs: response)
+    with pytest.raises(RuntimeError, match=error):
+        downloader._download_one(
+            {"path": "file.jsonl", "size": size, "sha256": sha256},
+            tmp_path, {}, 1, "https://huggingface.co/{path}",
+        )
+    assert not (tmp_path / "file.jsonl").exists()
+
+
+@pytest.mark.parametrize("content_range", ["bytes 2-3/4", "bytes 1-2/4"])
+def test_hf_resume_validates_range_before_writing(tmp_path, monkeypatch, content_range):
+    output = tmp_path / "file.jsonl"
+    partial = output.with_suffix(".partial")
+    partial.write_bytes(b"ab")
+    revision = "1" * 40
+    _, resolve = downloader._build_hub_urls("owner/data", "https://huggingface.co", revision)
+    record = {"path": output.name, "size": 4, "sha256": hashlib.sha256(b"abcd").hexdigest()}
+
+    def open_range(url, headers, timeout, method):
+        assert f"/resolve/{revision}/" in url
+        assert headers["Range"] == "bytes=2-"
+        response = io.BytesIO(b"cd")
+        response.status = 206
+        response.headers = {"Content-Range": content_range, "Content-Length": "2"}
+        return response
+
+    monkeypatch.setattr(downloader, "_open_url", open_range)
+    if content_range == "bytes 2-3/4":
+        assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == "resumed"
+        assert output.read_bytes() == b"abcd"
+    else:
+        with pytest.raises(RuntimeError, match="Content-Range"):
+            downloader._download_one(record, tmp_path, {}, 1, resolve)
+        assert partial.read_bytes() == b"ab"
+        assert not output.exists()

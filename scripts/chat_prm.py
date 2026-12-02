@@ -309,6 +309,7 @@ def main(argv=None):
         compile_kwargs = {"dynamic": False}
         if args.compile_mode != "default":
             compile_kwargs["mode"] = args.compile_mode
+        checkpoint_model.gpt.prepare_context(max_seq_len)
         model = torch.compile(model, **compile_kwargs)
         print0(f"torch.compile enabled for PRM: mode={args.compile_mode}")
     else:

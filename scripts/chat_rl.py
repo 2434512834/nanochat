@@ -17,6 +17,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl -- --run=default
 """
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -325,18 +326,6 @@ parser.add_argument(
     help="inject nanochat's generic reasoning system prompt during rollouts",
 )
 parser.add_argument(
-    "--reasoning-budget-forcing",
-    action=argparse.BooleanOptionalAction,
-    default=False,
-    help="use decoder-enforced reasoning/answer phases with a hard thinking budget",
-)
-parser.add_argument(
-    "--reasoning-thinking-budget-tokens",
-    type=int,
-    default=128,
-    help="scratch token budget stated in the reasoning prompt",
-)
-parser.add_argument(
     "--reasoning-format-bonus",
     type=float,
     default=0.1,
@@ -602,7 +591,7 @@ parser.add_argument(
     action="store_true",
     help="resume loop/optimizer state from --model-source=rl --model-step",
 )
-if __name__ == "__main__":
+def main(resources):
     args = parser.parse_args()
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
     provisional_device_type = autodetect_device_type() if args.device_type == "" else args.device_type
@@ -778,6 +767,10 @@ if __name__ == "__main__":
             require(os.path.isfile(args.task_val), f"Task val file not found: {args.task_val}")
 
 
+    if args.fail_on_reward_overoptimization and args.reward_source == "verifier":
+        parser.error("--fail-on-reward-overoptimization requires --reward-source=reward_model or hybrid")
+    if args.reward_source == "reward_model" and args.process_reward_mode == "dense":
+        parser.error("dense process rewards require --reward-source=verifier or hybrid")
     if args.process_reward_mode == "dense":
         if not args.verifier_acceptance_report:
             parser.error("--process-reward-mode=dense requires --verifier-acceptance-report")
@@ -807,7 +800,8 @@ if __name__ == "__main__":
 
     # Init compute/precision
     device_type = provisional_device_type
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, seed=args.seed)
+    ddp, ddp_rank, _, ddp_world_size, device = compute_init(device_type, seed=args.seed)
+    resources.callback(compute_cleanup)
     if COMPUTE_DTYPE == torch.float16:
         raise SystemExit(
             "float16 RL training is unsupported without GradScaler; use bfloat16 or float32"
@@ -856,8 +850,6 @@ if __name__ == "__main__":
         )
     else:
         print0(f"Using policy optimizer_impl={args.optimizer_impl}")
-    user_config.update(vars(args))
-    user_config["hardware_preset_applied_defaults"] = hardware_defaults.applied
     parent_checkpoint = dict(meta[RESOLVED_CHECKPOINT_KEY])
     policy_tag = parent_checkpoint["model_tag"]
     output_dirname = resolve_training_output_model_tag(
@@ -953,7 +945,19 @@ if __name__ == "__main__":
             device,
             include_reference=True,
         )
+        rm_tokenizer_fingerprint = _reward_model_payload.get(TOKENIZER_FINGERPRINT_KEY)
+        if rm_tokenizer_fingerprint is None:
+            # Historical reward artifacts bind to their exact source policy.
+            if _reward_model_payload.get("source_checkpoint") != parent_checkpoint:
+                raise ValueError(
+                    "legacy reward checkpoint lacks a tokenizer fingerprint and was not "
+                    "trained from the current policy checkpoint"
+                )
+        elif rm_tokenizer_fingerprint != meta[TOKENIZER_FINGERPRINT_KEY]:
+            raise ValueError("RL policy/reward model tokenizer fingerprint mismatch")
         del _reward_model_payload
+        if args.reward_source == "reward_model" and args.reasoning_mode:
+            print0("Pure reward-model training uses verifier and reasoning rewards for diagnostics only.")
         validate_model_config_compatibility(
             model.config,
             reward_model.config,
@@ -1092,6 +1096,9 @@ if __name__ == "__main__":
             tokenizer.get_pad_token_id()
         )  # padding only; targets at these positions are ignored
         terminal_token_ids = set(tokenizer.get_stop_token_ids())
+        eos_id = tokenizer.get_eos_token_id()
+        eot_id = tokenizer.get_endoftext_token_id()
+        eos_count = eot_count = max_tokens_count = other_stop_count = truncated_pass_count = 0
         epoch, position = divmod(global_draw_index, len(train_task))
         example_idx = epoch_permutation(epoch)[position]
 
@@ -1099,7 +1106,6 @@ if __name__ == "__main__":
         conversation = train_task[example_idx]
         tokens = render_rollout_prompt(conversation)
         prefix_length = len(tokens)
-        model.eval()
         generated_token_sequences = []
         masks = []
         sampling_step = 0
@@ -1137,6 +1143,16 @@ if __name__ == "__main__":
         outcome_scores = []
         for sample_tokens in generated_token_sequences:
             generated_tokens = sample_tokens[prefix_length:]
+            last_token = generated_tokens[-1] if generated_tokens else None
+            reached_limit = last_token not in terminal_token_ids and len(generated_tokens) == args.max_new_tokens
+            if last_token == eos_id:
+                eos_count += 1
+            elif last_token == eot_id:
+                eot_count += 1
+            elif reached_limit:
+                max_tokens_count += 1
+            else:
+                other_stop_count += 1
             # The sampled terminal action stays in policy targets but is protocol
             # control, so it must not reach the task verifier as answer text.
             scoring_tokens = (
@@ -1183,6 +1199,7 @@ if __name__ == "__main__":
             verifier_rewards.append(float(reward))
             process_scores.append(process_score)
             outcome_scores.append(float(correct))
+            truncated_pass_count += int(reached_limit and correct)
 
         max_length = max(len(sequence) for sequence in generated_token_sequences)
         padded_sequences = [
@@ -1199,14 +1216,14 @@ if __name__ == "__main__":
         )
         mask_ids = host_to_device_tensor(
             padded_masks,
-            dtype=torch.long,
+            dtype=torch.bool,
             device=device,
             pin_memory=args.pinned_host_transfer,
             non_blocking=args.pinned_host_transfer,
         )
         inputs = ids[:, :-1]
         targets = ids[:, 1:].clone()
-        targets[mask_ids[:, 1:] == 0] = -1
+        targets[~mask_ids[:, 1:]] = -1
         verifier_rewards_tensor = host_to_device_tensor(
             verifier_rewards,
             dtype=torch.float,
@@ -1217,7 +1234,6 @@ if __name__ == "__main__":
         rm_rewards_tensor = None
         raw_rm_rewards_tensor = None
         if reward_model is not None:
-            reward_model.eval()
             with torch.no_grad():
                 raw_rm_rewards_tensor = reward_model(inputs, targets).float()
             rm_rewards_tensor = raw_rm_rewards_tensor
@@ -1242,40 +1258,30 @@ if __name__ == "__main__":
             training_rewards_tensor,
             mode=args.advantage_normalization,
         )
-        mixed_reward_pre_normalization_std = (
-            float(mixed_rewards_pre_normalization.std(unbiased=False).item())
-            if mixed_rewards_pre_normalization.numel() > 1
-            else 0.0
+        rm_stats = (
+            (rm_rewards_tensor.mean(), raw_rm_rewards_tensor.mean())
+            if rm_rewards_tensor is not None else ()
         )
-        training_reward_std = (
-            float(training_rewards_tensor.std(unbiased=False).item())
-            if training_rewards_tensor.numel() > 1
-            else 0.0
-        )
+        mixed_mean, training_mean, verifier_mean, has_signal, *rm_means = torch.stack((
+            mixed_rewards_pre_normalization.mean(),
+            training_rewards_tensor.mean(),
+            verifier_rewards_tensor.mean(),
+            (advantages != 0).any().float(),
+            *rm_stats,
+        )).tolist()
         return (
-            generated_token_sequences,
             inputs,
             targets,
             training_rewards_tensor,
             advantages,
             {
-                "mean_mixed_reward_pre_normalization": float(
-                    mixed_rewards_pre_normalization.mean().item()
-                ),
-                "mixed_reward_pre_normalization_std": (mixed_reward_pre_normalization_std),
-                "mean_training_reward": float(training_rewards_tensor.mean().item()),
-                "training_reward_std": training_reward_std,
+                "mean_mixed_reward_pre_normalization": mixed_mean,
+                "mean_training_reward": training_mean,
                 "mean_process_score": sum(process_scores) / len(process_scores),
                 "mean_outcome_score": sum(outcome_scores) / len(outcome_scores),
-                "mean_verifier_reward": float(verifier_rewards_tensor.mean().item()),
-                "mean_reward_model_score_used_for_mixing": (
-                    float(rm_rewards_tensor.mean().item()) if rm_rewards_tensor is not None else None
-                ),
-                "mean_raw_reward_model_score": (
-                    float(raw_rm_rewards_tensor.mean().item())
-                    if raw_rm_rewards_tensor is not None
-                    else None
-                ),
+                "mean_verifier_reward": verifier_mean,
+                "mean_reward_model_score_used_for_mixing": rm_means[0] if rm_means else None,
+                "mean_raw_reward_model_score": rm_means[1] if rm_means else None,
                 "mean_sequence_tokens": (
                     sum(len(sequence) for sequence in generated_token_sequences)
                     / len(generated_token_sequences)
@@ -1284,7 +1290,10 @@ if __name__ == "__main__":
                     sum(len(sequence) - prefix_length for sequence in generated_token_sequences)
                     / len(generated_token_sequences)
                 ),
-                "has_advantage_signal": bool(torch.any(advantages != 0).item()),
+                "has_advantage_signal": bool(has_signal),
+                "trajectory_counts": (
+                    eos_count, eot_count, max_tokens_count, other_stop_count, truncated_pass_count,
+                ),
             },
         )
 
@@ -1490,7 +1499,14 @@ if __name__ == "__main__":
     current_kl_coef = float(args.kl_coef)
     saved_reward_overoptimization_monitor_state = None
     if args.resume:
-        validate_training_contract(meta.get("training_contract"), rl_training_contract)
+        validate_training_contract(
+            meta.get("training_contract"),
+            rl_training_contract,
+            ignored_paths=(
+                "configuration.reasoning_budget_forcing",
+                "configuration.reasoning_thinking_budget_tokens",
+            ),
+        )
         require_matching(
             meta.get("policy_optimizer"),
             policy_optimizer_contract,
@@ -1727,6 +1743,8 @@ if __name__ == "__main__":
             "current_kl_coef": current_kl_coef,
         },
     )
+    profile_final_metrics = {}
+    resources.callback(lambda: profile.close(**profile_final_metrics))
     print0(
         f"RL method: {RL_METHOD} | policy_optimizer={args.optimizer_impl} | "
         f"advantage_normalization={args.advantage_normalization} | "
@@ -1909,7 +1927,9 @@ if __name__ == "__main__":
         )
 
 
-    def save_rl_checkpoint(selector, completed_updates, checkpoint_kind, *, selection_metrics=None):
+    def save_rl_checkpoint(
+        selector, completed_updates, checkpoint_kind, *, selection_metrics=None, stop_reason=None
+    ):
         value_sidecars = []
         if value_head is not None:
             local_descriptor = None
@@ -2035,8 +2055,8 @@ if __name__ == "__main__":
                 "patience": -1,
                 "min_delta": 0.0,
                 "bad_evals": 0,
-                "triggered": False,
-                "stop_reason": None,
+                "triggered": stop_reason is not None,
+                "stop_reason": stop_reason,
             },
         }
         if selection_metrics is not None:
@@ -2060,7 +2080,7 @@ if __name__ == "__main__":
 
     def maybe_save_best(metrics, completed_updates):
         """Persist the best policy, including the fresh step-zero baseline."""
-        global best_pass1, best_pass1_step
+        nonlocal best_pass1, best_pass1_step
         if metrics is None:
             return False
         score, selected_step, improved = update_best_pass1_state(
@@ -2092,6 +2112,9 @@ if __name__ == "__main__":
         else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
     )
 
+    if wandb_run is not None:
+        resources.callback(wandb_run.finish)
+
     def wandb_log(payload):
         if wandb_run is not None:
             wandb_run.log(payload)
@@ -2103,6 +2126,7 @@ if __name__ == "__main__":
     completed_updates = start_step
     rollout_batch_index = rollout_batches_consumed
     last_evaluated_update = None
+    last_numeric_checkpoint = start_step if args.resume else None
     reward_overoptimization_monitor = RewardOveroptimizationMonitor(
         window=args.reward_overoptimization_window,
         reward_gain_warn=args.reward_overoptimization_reward_gain_warn,
@@ -2130,6 +2154,7 @@ if __name__ == "__main__":
         raw_reward_model_scores = []
         sequence_lengths = []
         completion_lengths = []
+        trajectory_counts = [0] * 5
         informative_groups = 0
         effective_signal_groups = 0
         local_valid_tokens = torch.zeros((), dtype=torch.long, device=device)
@@ -2139,6 +2164,7 @@ if __name__ == "__main__":
         local_value_loss_sum = torch.zeros((), dtype=torch.float, device=device)
         local_value_loss_count = torch.zeros((), dtype=torch.long, device=device)
         rollout_buffer = RolloutBuffer()
+        model.eval()
         for example_step in range(examples_per_rank):
             global_draw_index = (
                 rollout_batch_index * args.examples_per_step
@@ -2146,7 +2172,6 @@ if __name__ == "__main__":
                 + example_step
             )
             (
-                _sequences_all,
                 inputs_all,
                 targets_all,
                 rewards_all,
@@ -2154,7 +2179,6 @@ if __name__ == "__main__":
                 rollout_quality,
             ) = get_rollout(global_draw_index)
             valid_mask_all = targets_all >= 0
-            model.eval()
             with torch.no_grad():
                 if value_head is not None:
                     baseline_values_all = sequence_values(inputs_all, valid_mask_all).float()
@@ -2180,7 +2204,6 @@ if __name__ == "__main__":
                 advantages_all,
                 valid_mask_all,
             )
-            model.train()
             mixed_rewards_pre_normalization.append(
                 rollout_quality["mean_mixed_reward_pre_normalization"]
             )
@@ -2196,6 +2219,10 @@ if __name__ == "__main__":
                 raw_reward_model_scores.append(rollout_quality["mean_raw_reward_model_score"])
             sequence_lengths.append(rollout_quality["mean_sequence_tokens"])
             completion_lengths.append(rollout_quality["mean_completion_tokens"])
+            trajectory_counts = [
+                total + count
+                for total, count in zip(trajectory_counts, rollout_quality["trajectory_counts"])
+            ]
             informative_groups += int(rollout_quality["has_advantage_signal"])
             effective_signal_groups += int(example_has_effective_signal)
 
@@ -2218,10 +2245,11 @@ if __name__ == "__main__":
         policy_gradient_scale = ddp_world_size / int(global_valid_tokens.item())
         critic_gradient_scale = ddp_world_size / int(global_replay_sequences.item())
         replay_minibatch_size = args.rollout_minibatch_size or args.device_batch_size
-        for pass_idx, batch in enumerate(rollout_buffer.minibatches(replay_minibatch_size)):
-            model.train()
-            if value_head is not None:
-                value_head.train()
+        model.train()
+        if value_head is not None:
+            value_head.train()
+        local_policy_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        for batch in rollout_buffer.minibatches(replay_minibatch_size):
             logp = -model(
                 batch.inputs,
                 batch.targets,
@@ -2276,25 +2304,7 @@ if __name__ == "__main__":
                     approximate_kl.detach().float() * num_valid.detach().float()
                 )
             loss.backward()
-            kl_text = (
-                ""
-                if approximate_kl is None
-                else (
-                    f" | approx_KL(ref): {approximate_kl.item():.6f}"
-                    f" | sampled_log_ratio(ref): {sampled_log_ratio.item():.6f}"
-                )
-            )
-            value_text = (
-                "" if value_loss_value is None else f" | value_loss: {value_loss_value.item():.6f}"
-            )
-            token_mean_loss = -pg_obj.detach() / num_valid.clamp(min=1)
-            if value_loss_value is not None:
-                token_mean_loss = token_mean_loss + args.value_loss_coef * value_loss_value.detach()
-            print0(
-                f"Update {update_index}/{num_steps} | Rollout {rollout_batch_index} "
-                f"| Minibatch {pass_idx} "
-                f"| token-mean loss: {token_mean_loss.item():.6f}{kl_text}{value_text}"
-            )
+            local_policy_loss_sum -= pg_obj.detach().float()
 
         global_replay_valid_tokens = local_replay_valid_tokens.clone()
         global_informative_groups = torch.tensor(informative_groups, dtype=torch.long, device=device)
@@ -2316,6 +2326,7 @@ if __name__ == "__main__":
                 dist.all_reduce(global_approximate_kl_sum, op=dist.ReduceOp.SUM)
             dist.all_reduce(global_value_loss_sum, op=dist.ReduceOp.SUM)
             dist.all_reduce(global_value_loss_count, op=dist.ReduceOp.SUM)
+            dist.all_reduce(local_policy_loss_sum, op=dist.ReduceOp.SUM)
 
         global_valid_token_count = int(global_valid_tokens.item())
         rollout_batches_consumed += 1
@@ -2336,6 +2347,7 @@ if __name__ == "__main__":
             raise RuntimeError("RL update produced no replay tokens")
         if global_replay_valid_token_count != int(global_valid_tokens.item()):
             raise RuntimeError("one-pass update token count differs from the sampled rollout")
+        mean_policy_loss = (local_policy_loss_sum / global_replay_valid_tokens).item()
         mean_kl = (
             (global_approximate_kl_sum / global_replay_valid_tokens).item()
             if reference_model is not None
@@ -2410,6 +2422,20 @@ if __name__ == "__main__":
                 mean_raw_reward_model_score_value if raw_reward_model_scores else None
             )
 
+        if ddp:
+            global_trajectory_counts = torch.tensor(trajectory_counts, dtype=torch.long, device=device)
+            dist.all_reduce(global_trajectory_counts, op=dist.ReduceOp.SUM)
+            trajectory_counts = global_trajectory_counts.tolist()
+        eos_count, eot_count, max_tokens_count, other_stop_count, truncated_pass_count = trajectory_counts
+        trajectory_metrics = {
+            "terminated_by_eos_count": eos_count,
+            "terminated_by_eot_count": eot_count,
+            "truncated_by_max_tokens_count": max_tokens_count,
+            "other_stop_count": other_stop_count,
+            "truncated_verifier_pass_count": truncated_pass_count,
+            "rollout_truncation_rate": max_tokens_count / (args.examples_per_step * args.num_samples),
+        }
+
         if not bool(global_training_signal.item()):
             model.zero_grad(set_to_none=True)
             if value_optimizer is not None:
@@ -2419,6 +2445,7 @@ if __name__ == "__main__":
                 {
                     "step": update_index,
                     "rollout_batch": rollout_batch_index,
+                    **trajectory_metrics,
                     "zero_signal_batch_skipped": 1,
                     "consecutive_zero_signal_batches": consecutive_zero_signal_batches,
                     "reward": mean_mixed_reward_pre_normalization,
@@ -2441,6 +2468,7 @@ if __name__ == "__main__":
                 outcome_accuracy=mean_outcome_score,
                 process_verification_score=mean_process_score,
                 sampled_response_tokens=global_valid_token_count,
+                **trajectory_metrics,
                 kl_to_reference=mean_kl,
                 sampled_log_ratio_to_reference=mean_sampled_log_ratio,
             )
@@ -2537,7 +2565,7 @@ if __name__ == "__main__":
         print0(
             f"Update {update_index}/{num_steps} "
             f"| Mixed reward (pre-normalization): {mean_mixed_reward_pre_normalization} "
-            f"| Training reward: {mean_training_reward:.4f} "
+            f"| Training reward: {mean_training_reward:.4f} | Policy loss: {mean_policy_loss:.6f} "
             f"| Outcome: {mean_outcome_score:.4f} | Process: {mean_process_score:.4f} "
             f"| Verifier reward: {mean_verifier_reward:.4f}{rm_summary}{raw_rm_summary} "
             f"| Advantage signal: {advantage_signal_rate:.4f} "
@@ -2546,6 +2574,7 @@ if __name__ == "__main__":
             f"{kl_summary}{value_summary}{hacking_summary}{trend_summary}"
         )
         log_payload = {
+            **trajectory_metrics,
             "step": update_index,
             "rollout_batch": rollout_batch_index,
             # ``reward`` is retained as a compatibility alias for existing profile
@@ -2620,10 +2649,16 @@ if __name__ == "__main__":
             and reward_trend_report is not None
             and reward_trend_report["stop_recommended"]
         ):
-            raise RuntimeError(
-                "reward_overoptimization stop gate triggered: "
-                + ",".join(reward_trend_report["warnings"])
+            stop_reason = "reward_overoptimization stop gate triggered: " + ",".join(
+                reward_trend_report["warnings"]
             )
+            if completed_updates != last_numeric_checkpoint:
+                save_rl_checkpoint(
+                    completed_updates, completed_updates, "reward_overoptimization_stop",
+                    stop_reason=stop_reason,
+                )
+            profile.write("reward_overoptimization_stop", step=completed_updates, reason=stop_reason)
+            raise RuntimeError(stop_reason)
 
         lrm = get_lr_multiplier(update_index)
         policy_group_lrs = apply_lr_multiplier(optimizer.param_groups, lrm, base_key="base_lr")
@@ -2689,15 +2724,10 @@ if __name__ == "__main__":
         if completed_updates % args.save_every == 0 or is_final_update:
             checkpoint_kind = "last" if is_final_update else "periodic"
             save_rl_checkpoint(completed_updates, completed_updates, checkpoint_kind)
+            last_numeric_checkpoint = completed_updates
             print0(f"Saved RL {checkpoint_kind} checkpoint to {checkpoint_dir}")
 
-    # A resume already at its horizon skips the loop. Keep its evaluation behavior
-    # explicit without duplicating the final evaluation performed above.
-    if last_evaluated_update != completed_updates:
-        maybe_save_best(evaluate_policy(completed_updates), completed_updates)
-        last_evaluated_update = completed_updates
-
-    profile.close(
+    profile_final_metrics.update(
         completed_updates=completed_updates,
         rollout_batches_consumed=rollout_batches_consumed,
         total_training_tokens_seen=total_training_tokens_seen,
@@ -2706,6 +2736,8 @@ if __name__ == "__main__":
         consecutive_zero_signal_batches=consecutive_zero_signal_batches,
         peak_memory_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
     )
-    if wandb_run is not None:
-        wandb_run.finish()
-    compute_cleanup()
+
+
+if __name__ == "__main__":
+    with ExitStack() as resources:
+        main(resources)

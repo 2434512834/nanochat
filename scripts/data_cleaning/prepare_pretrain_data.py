@@ -433,17 +433,11 @@ def iter_documents(path: Path, *, text_field: str, txt_mode: str):
                 if not line.strip():
                     continue
                 source = f"{path}:{line_number}"
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"{source}: invalid JSON: {exc}") from exc
+                row = strict_json_loads(line, source=source)
                 yield source, _extract_text(row, text_field, source=source)
         return
     with path.open("r", encoding="utf-8", errors="strict") as handle:
-        try:
-            payload = json.load(handle)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path}: invalid JSON: {exc}") from exc
+        payload = strict_json_loads(handle.read(), source=path)
     for index, row in enumerate(
         _json_rows(payload, source=str(path), text_field=text_field),
         start=1,
