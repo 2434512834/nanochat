@@ -114,7 +114,7 @@ requires-dist = ["torch", "einops"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["nanochat*", "scripts*", "tasks*", "tools*", "experiments*"]
+include = ["nanochat*", "scripts*", "tasks*", "tools*"]
 namespaces = true
 
 [tool.ruff]

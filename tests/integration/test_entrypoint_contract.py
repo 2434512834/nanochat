@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ("nanochat", "scripts", "tasks", "tools", "experiments")
+PACKAGES = ("nanochat", "scripts", "tasks", "tools")
 
 
 class EntrypointContractTests(unittest.TestCase):
