@@ -12,7 +12,7 @@ from data.acquisition import download_workbook_datasets as workbook
 from data.base import clean_pretrain_jsonl as cleaner
 from data.base.prepare_pretrain_data import iter_documents
 from data.rl.prepare_rl_parquet import main as convert_rl
-from data.sft.prepare_dialogue_sft import prepare
+from data.sft.prepare_dialogue_sft import adapt_record, prepare
 from data.sft.prepare_sft_parquet import main as convert_sft
 from tasks.local_sft import LocalSFT
 from tasks.multidomain import MultiDomainTask
@@ -49,6 +49,20 @@ def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
     }
     grouped = next(split for split in splits if len(split) == 2)
     assert [row["messages"] for row in grouped] == [first, related]
+
+
+def test_dialogue_source_adapters():
+    expected = {"messages": [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "content": "Answer"},
+        {"role": "user", "content": "Follow-up"},
+        {"role": "assistant", "content": "Final answer"},
+    ]}
+    assert adapt_record(["Question", "Answer", "Follow-up", "Final answer"], "lccc") == expected
+    assert adapt_record({
+        "instruction": "Human: Question\r\nAssistant: Answer\r\nHuman: Follow-up\r\nAssistant: Final",
+        "input": "", "output": " answer",
+    }, "belle-multiturn") == expected
 
 
 def test_workbook_sample_records_replacement_after_denial(tmp_path, monkeypatch):
