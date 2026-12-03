@@ -19,6 +19,7 @@ Optional:
   NANOCHAT_SFT_MIXTURE        SFT mixture JSON
   NANOCHAT_SFT_AUDIT          SFT audit for local mixture inputs
   NANOCHAT_DIALOGUE_INPUT    Raw multi-turn JSON/JSONL/JSONL.GZ/Parquet for local SFT
+  NANOCHAT_DIALOGUE_FORMAT   auto (default), lccc, or belle-multiturn
   NANOCHAT_PYTHON             Python executable (default: python from your active environment)
   NANOCHAT_NPROC_PER_NODE     GPU count for speedrun and the two sweeps (default: 8)
 
@@ -125,7 +126,7 @@ report_dir="$NANOCHAT_BASE_DIR/.launcher"
 if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
     dialogue_dir="$NANOCHAT_BASE_DIR/dialogue"
     run "$python_bin" -m data.sft.prepare_dialogue_sft --input "$dialogue_input" \
-        --output-dir "$dialogue_dir"
+        --output-dir "$dialogue_dir" --source-format "${NANOCHAT_DIALOGUE_FORMAT:-auto}"
     run "$python_bin" -m scripts.evaluation.sft_audit --train "$dialogue_dir/train.parquet" \
         --val "$dialogue_dir/val.parquet" --output "$report_dir/dialogue-audit.json"
     sft_args+=(--local-sft-only --local-sft-train "$dialogue_dir/train.parquet"

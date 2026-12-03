@@ -4,6 +4,7 @@ import argparse
 import gzip
 import json
 import math
+import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -17,6 +18,42 @@ from nanochat.report_artifacts import atomic_write_json
 from nanochat.text import semantic_text_key
 from tasks.local_sft import iter_records, normalize_record
 from tasks.sft.sft_audit import supervised_contexts
+
+BELLE_TURN = re.compile(r"^(Human|Assistant):", re.MULTILINE)
+
+
+def adapt_record(raw, source_format):
+    if source_format == "auto":
+        return raw
+    if source_format == "lccc":
+        if not isinstance(raw, list) or any(not isinstance(text, str) for text in raw):
+            raise ValueError("LCCC record must be an array of alternating utterance strings")
+        return {"messages": [
+            {"role": "user" if index % 2 == 0 else "assistant", "content": text}
+            for index, text in enumerate(raw)
+        ]}
+
+    if not isinstance(raw, dict) or raw.get("input") not in (None, ""):
+        raise ValueError("BELLE multi-turn records require an empty input field")
+    instruction, output = raw.get("instruction"), raw.get("output")
+    if not isinstance(instruction, str) or not isinstance(output, str) or not output.strip():
+        raise ValueError("BELLE multi-turn records require instruction and output text")
+    instruction = instruction.replace("\r\n", "\n").replace("\r", "\n")
+    markers = list(BELLE_TURN.finditer(instruction))
+    if not markers or instruction[:markers[0].start()].strip():
+        raise ValueError("BELLE instruction must start with a role marker")
+    messages = []
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() - 1 if index + 1 < len(markers) else len(instruction)
+        messages.append({
+            "role": "user" if marker[1] == "Human" else "assistant",
+            "content": instruction[marker.end():end].removeprefix(" "),
+        })
+    if messages[-1]["role"] == "assistant":
+        messages[-1]["content"] += output
+    else:
+        messages.append({"role": "assistant", "content": output})
+    return {"messages": messages}
 
 
 def iter_raw(path):
@@ -67,7 +104,7 @@ def write_split(database, stage, split, condition):
         return write_records(stage / f"{split}.parquet", rows(), stage="sft")
 
 
-def prepare(inputs, output, *, val_fraction, seed):
+def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -89,7 +126,7 @@ def prepare(inputs, output, *, val_fraction, seed):
                         counts["input"] += 1
                         if reason is None:
                             try:
-                                row = normalize_record(raw, source=source)
+                                row = normalize_record(adapt_record(raw, source_format), source=source)
                             except (ValueError, RecursionError):
                                 reason = "invalid_conversation"
                             else:
@@ -154,6 +191,7 @@ def prepare(inputs, output, *, val_fraction, seed):
         report = {
             "schema": "nanochat.dialogue_sft_preparation.v1",
             "inputs": [str(path.resolve()) for path in inputs],
+            "source_format": source_format,
             "counts": dict(counts),
             "split": {
                 "unit": "normalized_first_user_prompt", "seed": seed,
@@ -172,6 +210,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--source-format", choices=("auto", "lccc", "belle-multiturn"), default="auto")
     args = parser.parse_args(argv)
     if not math.isfinite(args.val_fraction) or not 0 < args.val_fraction < 1:
         parser.error("--val-fraction must be between zero and one")
@@ -179,6 +218,7 @@ def main(argv=None):
         parser.error("--input must be a file; repeat the flag for multiple files")
     print(json.dumps(prepare(
         args.input, args.output_dir, val_fraction=args.val_fraction, seed=args.seed,
+        source_format=args.source_format,
     ), ensure_ascii=False))
 
 
