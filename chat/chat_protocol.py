@@ -166,12 +166,11 @@ class ChatProtocolMixin:
         ids, mask = [], []
         encode_special = cast(Callable[[str], int], self.encode_special)
         encode_non_control_text = cast(Callable[[str], list[int]], self._encode_non_control_text)
-        normalize_text = cast(Callable[[str], str], self.normalize_text)
         for kind, text, mask_value in segments:
             if kind == "control":
                 token_ids = [encode_special(text)]
             elif kind in {"ordinary", "payload"}:
-                token_ids = encode_non_control_text(normalize_text(text))
+                token_ids = encode_non_control_text(text)
             else:
                 raise RuntimeError(f"Unknown chat segment kind: {kind!r}")
             ids.extend(token_ids)

@@ -13,13 +13,14 @@ def _validate_memory_budget_gib(value, *, option_name):
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
+        or (isinstance(value, float) and not math.isfinite(value))
         or value < 0
     ):
         raise ValueError(f"{option_name} must be finite and non-negative")
-    budget_bytes = int(value * GIB)
-    if budget_bytes > MAX_U64:
+    if value >= (MAX_U64 + 1) // GIB:
         raise ValueError(f"{option_name} must be <= {MAX_U64 / GIB:.2f} GiB")
+    if 0 < value < 2 / GIB:
+        raise ValueError(f"{option_name}: a positive budget must be at least 2 bytes")
     return float(value)
 
 
@@ -93,7 +94,9 @@ def tokenizer_training_resource_preflight(*, memory_budget_gib=None):
         budget_bytes = int(memory_budget_gib * GIB)
         budget_source = "user"
 
-    safe_budget_bytes = int(budget_bytes * 0.90) if budget_bytes > 0 else 0
+    safe_budget_bytes = budget_bytes * 9 // 10
+    if budget_bytes > 0 and safe_budget_bytes == 0:
+        raise ValueError("Available RAM is too small to provide a positive RustBPE memory limit")
     return {
         "safe_budget_bytes": safe_budget_bytes,
         "budget_bytes": budget_bytes,

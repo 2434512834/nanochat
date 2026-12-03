@@ -9,18 +9,12 @@ import re
 import unicodedata
 
 
-def normalize_tokenizer_text(text):
-    """Apply the tokenizer's fixed NFC text-normalization contract."""
-    if not isinstance(text, str):
-        raise ValueError(f"Tokenizer text must be str, got {type(text).__name__}")
-    return unicodedata.normalize("NFC", text)
-
-
 def tokenizer_document_window(text, doc_cap, *, rng=None):
-    """Cap NFC text, optionally sampling its start with the caller's seeded RNG."""
+    """Cap tokenizer training text, optionally sampling its start with the caller's seeded RNG."""
     if isinstance(doc_cap, bool) or not isinstance(doc_cap, int) or doc_cap < 1:
         raise ValueError("doc_cap must be a positive integer")
-    text = normalize_tokenizer_text(text)
+    if not isinstance(text, str):
+        raise ValueError(f"Tokenizer text must be str, got {type(text).__name__}")
     start = rng.randrange(len(text) - doc_cap + 1) if rng is not None and len(text) > doc_cap else 0
     return text[start : start + doc_cap]
 
@@ -186,7 +180,7 @@ def validate_text_characters(text, *, source):
 def normalize_pretrain_text(text):
     """Normalize raw pretraining text without collapsing meaningful layout.
 
-    This matches the tokenizer's NFC contract, normalizes line endings,
+    This applies NFC and normalizes line endings,
     preserves document layout, and rejects replacement/control characters that
     would make a supposedly clean corpus ambiguous.
     """

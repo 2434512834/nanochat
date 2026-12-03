@@ -4,12 +4,115 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import tiktoken
+from scripts.tokenizer import tok_train
+from scripts.tokenizer.reuse_tokenizer import reuse_tokenizer
+from nanochat.tokenizer import tokenizer as tokenizer_module
 
 from nanochat.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import SUPPORTED_PRETOKENIZERS, split_pattern_for_pretokenizer
 from tasks.tokenizer.tok_eval import EvalText, evaluate_text
 from tasks.tokenizer.tok_eval_gate import load_manifest_eval_texts
-from scripts.tokenizer.tok_train import iter_manifest_training_texts, parse_args
+from scripts.tokenizer.tok_train import (
+    _allocate_char_budgets,
+    dry_run_corpus_manifest,
+    iter_manifest_training_texts,
+    parse_args,
+)
+
+
+def test_character_budget_allocation_is_exact_at_large_values():
+    total = 2**64 - 1
+    budgets = _allocate_char_budgets(total, [1e308, 1e308, 1e308])
+    assert sum(budgets) == total
+    assert max(budgets) - min(budgets) <= 1
+
+
+def test_blank_documents_do_not_satisfy_corpus_probe_or_training(tmp_path):
+    path = tmp_path / "blank.parquet"
+    pq.write_table(pa.table({"text": ["", "  ", "abc"]}), path)
+    dataset = {"name": "mixed", "domain": "zh", "weight": 1, "paths": [path],
+               "char_budget": 3, "min_chars": 1, "min_docs": 2}
+    manifest = {"datasets": [dataset]}
+    with pytest.raises(RuntimeError, match="too few readable documents"):
+        dry_run_corpus_manifest(manifest, doc_cap=8, require_char_budgets=True)
+    dataset["min_docs"] = 1
+    assert dry_run_corpus_manifest(manifest, doc_cap=8, require_char_budgets=True)[
+        "dataset_summaries"][0]["docs"] == 1
+    assert list(iter_manifest_training_texts(manifest, doc_cap=8)) == ["abc"]
+
+
+def test_failed_backup_rename_preserves_original_artifact(tmp_path, monkeypatch):
+    output = tmp_path / "tokenizer"
+    output.mkdir()
+    (output / "original").write_text("old", encoding="utf-8")
+
+    class FakeTokenizer:
+        def core_metadata(self):
+            return {}
+
+        def save_sidecars(self, path):
+            pass
+
+    monkeypatch.setattr(tok_train, "write_token_bytes_file", lambda *args: None)
+    monkeypatch.setattr(tok_train, "load_tokenizer_from_dir", lambda *args: None)
+    monkeypatch.setattr(tok_train, "_fsync_tree", lambda *args: None)
+
+    def fail_replace(*args):
+        raise PermissionError("backup rename denied")
+
+    monkeypatch.setattr(tok_train.os, "replace", fail_replace)
+    with pytest.raises(PermissionError, match="backup rename denied"):
+        tok_train._write_tokenizer_artifacts(FakeTokenizer(), [], str(output), {})
+    assert (output / "original").read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_manifest_rejects_directory_named_parquet(tmp_path):
+    (tmp_path / "not-a-file.parquet").mkdir()
+    with pytest.raises(ValueError, match="non-file Parquet path"):
+        tok_train._resolve_manifest_glob("*.parquet", data_root=tmp_path)
+
+
+def test_native_extension_missing_stats_fails_before_training(monkeypatch):
+    class OldTokenizer:
+        def train_from_iterator(self, *args, **kwargs):
+            pytest.fail("incompatible native backend must not consume corpus")
+
+    class OldBackend:
+        Tokenizer = OldTokenizer
+
+    monkeypatch.setattr(tokenizer_module, "_load_rustbpe_training_backend", lambda: OldBackend)
+    with pytest.raises(RuntimeError, match="get_last_training_stats"):
+        tokenizer_module.RustBPETokenizer.train_from_iterator(["abc"], 268)
+
+
+def test_reuse_tokenizer_resolves_parent_and_copies_independent_bundle(tmp_path):
+    source = tmp_path / "old-run" / "tokenizer"
+    ranks = {bytes([i]): i for i in range(256)}
+    ranks[b"ab"] = 256
+    special = {name: 257 + i for i, name in enumerate(tokenizer_module.TOKENIZER_ADDED_TOKENS)}
+    tokenizer = tokenizer_module.RustBPETokenizer(tiktoken.Encoding(
+        name="test", pat_str=tokenizer_module.SPLIT_PATTERN,
+        mergeable_ranks=ranks, special_tokens=special,
+    ))
+    tokenizer.save_sidecars(source)
+    (source / "tokenizer_meta.json").write_text(json.dumps(tokenizer.core_metadata()), encoding="utf-8")
+    tokenizer_module.write_token_bytes_file(source / tokenizer_module.TOKEN_BYTES_FILE,
+                                            tok_train.build_token_bytes(tokenizer))
+    output = tmp_path / "new-run" / "tokenizer"
+    output.parent.mkdir()
+    fingerprint = reuse_tokenizer(source.parent, output)
+    assert not output.is_symlink()
+    (source / "mergeable_ranks.json").write_text("[]", encoding="utf-8")
+    copied, _ = tokenizer_module.load_tokenizer_from_dir(output)
+    assert copied.semantic_fingerprint == fingerprint
+    assert copied.encode_ordinary("ab") == [256]
+    decomposed = "e\u0301"
+    assert copied.decode(copied.encode_ordinary(decomposed)) == decomposed
+    assert copied.decode(copied.encode([decomposed])[0]) == decomposed
+    with pytest.raises(FileExistsError):
+        reuse_tokenizer(source, output)
 
 
 def test_tokenizer_samples_weighted_budgets_in_seeded_order(tmp_path):
@@ -51,13 +154,12 @@ def test_tokenizer_samples_reproducible_windows_beyond_document_start(tmp_path):
     sampled = list(iter_manifest_training_texts(manifest, doc_cap=8, sampling_seed=42))
     assert sampled == list(iter_manifest_training_texts(manifest, doc_cap=8, sampling_seed=42))
     assert len(sampled[0]) == 8
-    assert sampled[0] in "é" + text[2:]
+    assert sampled[0] in text
     assert sampled[0] != tokenizer_document_window(text, 8)
 
 
 def test_compression_counts_literal_control_markers_as_ordinary_text():
     class ByteTokenizer:
-        normalize_text = staticmethod(lambda text: text)
         encode_ordinary = staticmethod(lambda text: list(text.encode("utf-8")))
         decode = staticmethod(lambda ids: bytes(ids).decode("utf-8"))
 
@@ -69,7 +171,7 @@ def test_compression_counts_literal_control_markers_as_ordinary_text():
     ("entries", "error"),
     [
         ([("en", "one.txt"), ("zh", "one.txt")], "repeats evaluation source"),
-        ([("en", "one.txt"), ("en", "two.txt")], "duplicates another normalized"),
+        ([("en", "one.txt"), ("en", "two.txt")], "duplicates another"),
         ([("zh", "one.txt")], "at least 20% Han"),
     ],
 )
@@ -92,11 +194,11 @@ def test_eval_manifest_rejects_duplicate_and_mislabeled_inputs(tmp_path, entries
 
 
 class TokenizerBudgetTests(unittest.TestCase):
-    def test_nfc_and_document_cap_match_training_budget(self):
+    def test_document_cap_preserves_original_unicode(self):
         documents = ["e\u0301", "abcdefgh", "中文"]
         windows = [tokenizer_document_window(document, 3) for document in documents]
-        self.assertEqual(windows, ["é", "abc", "中文"])
-        self.assertEqual(sum(map(len, windows)), 6)
+        self.assertEqual(windows, ["e\u0301", "abc", "中文"])
+        self.assertEqual(sum(map(len, windows)), 7)
 
     def test_invalid_document_cap(self):
         with self.assertRaisesRegex(ValueError, "positive integer"):

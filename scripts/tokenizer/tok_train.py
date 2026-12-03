@@ -14,6 +14,7 @@ import random
 import shutil
 import tempfile
 import time
+from fractions import Fraction
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -27,7 +28,7 @@ from tasks.p0_contract import load_verified_data_audit_snapshot
 from nanochat.runtime.paths import get_base_dir
 from nanochat.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import (
-    NFC_TEXT_NORMALIZATION,
+    TEXT_NORMALIZATION,
     QWEN3_PRETOKENIZER,
     SUPPORTED_PRETOKENIZERS,
     TOKEN_BYTES_FILE,
@@ -186,12 +187,17 @@ def _resolve_manifest_glob(raw_pattern, *, data_root):
         raise FileNotFoundError(f"corpus manifest path matched no parquet files: {raw_pattern!r}")
     if len(set(paths)) != len(paths):
         raise ValueError(f"corpus manifest path produced duplicate files: {raw_pattern!r}")
+    for path in paths:
+        if not os.path.isfile(path):
+            raise ValueError(f"corpus manifest matched a non-file Parquet path: {path}")
     return paths
 
 
 def _allocate_char_budgets(max_chars, weights):
-    total_weight = sum(weights)
-    raw = [max_chars * weight / total_weight for weight in weights]
+    # Exact arithmetic prevents overflow and lost characters for large budgets.
+    exact_weights = [Fraction(weight) for weight in weights]
+    total_weight = sum(exact_weights)
+    raw = [max_chars * weight / total_weight for weight in exact_weights]
     budgets = [int(value) for value in raw]
     remaining = max_chars - sum(budgets)
     order = sorted(
@@ -375,6 +381,8 @@ def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars):
             for text in texts:
                 if not isinstance(text, str):
                     raise ValueError(f"{path} row_group={row_group} contains non-string text")
+                if not text.strip():
+                    continue
                 docs += 1
                 chars += len(tokenizer_document_window(text, doc_cap))
                 if docs >= min_docs and chars >= min_chars:
@@ -503,8 +511,11 @@ def iter_training_texts(
                 raise ValueError(
                     f"Tokenizer training documents must be str, got {type(doc).__name__}"
                 )
-            doc_text = tokenizer_document_window(doc, doc_cap, rng=window_rng)
             source_docs += 1
+            if not doc.strip():
+                update_stats()
+                continue
+            doc_text = tokenizer_document_window(doc, doc_cap, rng=window_rng)
             source_chars += len(doc_text)
             if not doc_text:
                 update_stats()
@@ -712,11 +723,12 @@ def _write_tokenizer_artifacts(
 
         _fsync_tree(staging_dir)
         if os.path.lexists(output_dir):
-            backup_dir = os.path.join(
+            backup_path = os.path.join(
                 parent_dir,
                 f".{os.path.basename(output_dir)}.backup.{os.getpid()}.{time.time_ns()}",
             )
-            os.replace(output_dir, backup_dir)
+            os.replace(output_dir, backup_path)
+            backup_dir = backup_path
         os.replace(staging_dir, output_dir)
         new_output_installed = True
         _fsync_directory(parent_dir)
@@ -784,7 +796,7 @@ def main(argv=None):
     print(f"corpus_manifest: {args.corpus_manifest}")
     print("data_order: sequential")
     print(f"pretokenizer: {args.pretokenizer}")
-    print(f"normalization: {NFC_TEXT_NORMALIZATION}")
+    print(f"normalization: {TEXT_NORMALIZATION}")
 
     print_stage(2, 6, "validating corpus manifest and parquet inputs")
     manifest_started = time.perf_counter()
@@ -875,7 +887,7 @@ def main(argv=None):
 
     print_stage(4, 6, "building tokenizer vocabulary")
     t0 = time.perf_counter()
-    tokenizer = RustBPETokenizer.train_from_normalized_iterator(
+    tokenizer = RustBPETokenizer.train_from_iterator(
         corpus_text_iter,
         args.vocab_size,
         memory_limit_bytes=native_training_memory_limit(resource_preflight),

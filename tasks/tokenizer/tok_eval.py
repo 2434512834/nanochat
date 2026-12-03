@@ -310,26 +310,22 @@ def evaluate_text_with_ids(tokenizer, eval_text):
     """Evaluate one text and return both report metrics and the encoded ids."""
     encoded = tokenizer.encode_ordinary(eval_text.text)
     decoded = tokenizer.decode(encoded)
-    expected_text = tokenizer.normalize_text(eval_text.text)
+    expected_text = eval_text.text
     if decoded != expected_text:
         raise RuntimeError(f"Tokenizer roundtrip failed for {eval_text.name}")
     tokens = len(encoded)
     if tokens == 0:
         raise RuntimeError(f"Tokenizer produced zero tokens for {eval_text.name}")
-    # Compression is measured over the exact normalized string that produced
-    # the token ids. Using raw NFD bytes with NFC-encoded tokens mixes two
-    # different inputs and can distort tokenizer evaluation metrics.
     byte_count = len(expected_text.encode("utf-8"))
     char_count = len(expected_text)
     han_count = count_han_chars(expected_text)
     raw_text_sha256 = _text_sha256(eval_text.text)
-    normalized_text_sha256 = _text_sha256(expected_text)
     row = {
         "name": eval_text.name,
         "group": eval_text.group,
         "raw_text_sha256": raw_text_sha256,
-        "normalized_text_sha256": normalized_text_sha256,
-        "input_was_normalized": expected_text != eval_text.text,
+        "normalized_text_sha256": raw_text_sha256,
+        "input_was_normalized": False,
         "bytes": byte_count,
         "chars": char_count,
         "han_chars": han_count,

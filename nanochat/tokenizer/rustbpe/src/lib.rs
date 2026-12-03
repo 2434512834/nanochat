@@ -1129,9 +1129,15 @@ impl Tokenizer {
             let pattern = self.compiled_pattern.clone();
             let local_result: Result<AHashMap<CompactString, u64>, TrainingError> = py.detach(|| {
                 buf.par_iter()
-                    .map(|s| -> Result<_, TrainingError> {
-                        let mut m: AHashMap<CompactString, u64> = AHashMap::new();
+                    .try_fold(AHashMap::new, |mut m: AHashMap<CompactString, u64>, s| {
                         for_each_regex_piece(&pattern, s, "BPE ingestion", |piece| {
+                            if let Some(count) = m.get_mut(piece) {
+                                return checked_add_count(
+                                    count,
+                                    1,
+                                    "counting regex pieces in an input buffer",
+                                );
+                            }
                             checked_add_count(
                                 m.entry(CompactString::from(piece)).or_default(),
                                 1,

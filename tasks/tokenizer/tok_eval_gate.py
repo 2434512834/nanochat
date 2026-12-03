@@ -34,7 +34,6 @@ from nanochat.tokenizer.tokenizer import (
     count_han_chars,
     resolve_tokenizer_dir,
 )
-from nanochat.text import normalize_tokenizer_text
 from tasks.tokenizer.tok_eval import (
     FIXED_EVAL_TEXTS,
     EvalText,
@@ -62,8 +61,6 @@ COMPARISON_CSV_COLUMNS = (
     "本地BPE_QWEN3分词边界一致",
     "完整分词",
     "原始字符数",
-    "NFC字符数",
-    "NFC标准化发生变化",
     "来源文件",
     "来源行号",
 )
@@ -300,14 +297,13 @@ def _load_manifest_eval_texts_and_paths(
             raise ValueError(f"{source_path} must be .parquet, .txt, or .text")
         if not text:
             raise ValueError(f"{source_path} produced no evaluation text")
-        normalized = normalize_tokenizer_text(text)
-        digest = hashlib.sha256(normalized.encode("utf-8")).digest()
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
         if digest in seen_text_digests:
-            raise ValueError(f"{source_path} duplicates another normalized evaluation sample")
+            raise ValueError(f"{source_path} duplicates another evaluation sample")
         seen_text_digests.add(digest)
         if group == "zh":
-            non_space_chars = sum(not char.isspace() for char in normalized)
-            if count_han_chars(normalized) < max(1, MIN_ZH_HAN_RATIO * non_space_chars):
+            non_space_chars = sum(not char.isspace() for char in text)
+            if count_han_chars(text) < max(1, MIN_ZH_HAN_RATIO * non_space_chars):
                 raise ValueError(
                     f"{source_path}: zh evaluation requires at least {MIN_ZH_HAN_RATIO:.0%} "
                     "Han characters among non-whitespace characters"
@@ -466,19 +462,18 @@ def _display_token_bytes(piece: bytes) -> str:
         return "".join(f"\\x{byte:02x}" for byte in piece)
 
 
-def _bpe_segmentation(tokenizer, text: str) -> tuple[str, list[str], tuple[int, ...]]:
-    normalized = tokenizer.normalize_text(text)
-    token_ids = tokenizer.encode_ordinary(normalized)
+def _bpe_segmentation(tokenizer, text: str) -> tuple[list[str], tuple[int, ...]]:
+    token_ids = tokenizer.encode_ordinary(text)
     token_bytes = [tokenizer.decode_single_token_bytes(token_id) for token_id in token_ids]
-    encoded = normalized.encode("utf-8")
+    encoded = text.encode("utf-8")
     if b"".join(token_bytes) != encoded:
-        raise RuntimeError("BPE token pieces do not reconstruct the complete normalized text")
+        raise RuntimeError("BPE token pieces do not reconstruct the complete input text")
     boundaries = []
     cursor = 0
     for piece in token_bytes:
         cursor += len(piece)
         boundaries.append(cursor)
-    return normalized, [_display_token_bytes(piece) for piece in token_bytes], tuple(boundaries)
+    return [_display_token_bytes(piece) for piece in token_bytes], tuple(boundaries)
 
 
 def _comparison_csv_row(
@@ -488,17 +483,14 @@ def _comparison_csv_row(
     candidate_tokenizer,
     qwen3_tokenizer,
 ) -> dict[str, str | int | bool]:
-    normalized, candidate_pieces, candidate_boundaries = _bpe_segmentation(
+    candidate_pieces, candidate_boundaries = _bpe_segmentation(
         candidate_tokenizer,
         sample.text,
     )
-    qwen_normalized, qwen3_pieces, qwen3_boundaries = _bpe_segmentation(
+    qwen3_pieces, qwen3_boundaries = _bpe_segmentation(
         qwen3_tokenizer,
         sample.text,
     )
-    if qwen_normalized != normalized:
-        raise RuntimeError("candidate and Qwen3 normalization outputs differ")
-
     candidate_qwen3_equal = candidate_boundaries == qwen3_boundaries
     return {
         "样本序号": sample_index,
@@ -510,8 +502,6 @@ def _comparison_csv_row(
         "本地BPE_QWEN3分词边界一致": candidate_qwen3_equal,
         "完整分词": True,
         "原始字符数": len(sample.text),
-        "NFC字符数": len(normalized),
-        "NFC标准化发生变化": normalized != sample.text,
         "来源文件": str(sample.source_path),
         "来源行号": sample.source_row_number,
     }

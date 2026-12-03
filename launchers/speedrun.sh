@@ -14,7 +14,9 @@ Required for all profiles:
   NANOCHAT_CONTAMINATION_REFERENCE  Benchmark JSONL unless a BASE audit is supplied
 
 Optional:
-  NANOCHAT_TOKENIZER_DIR      Reuse an existing tokenizer (manifest and tokenizer audit then optional)
+  NANOCHAT_TOKENIZER_DIR      Copy an existing tokenizer bundle (manifest and tokenizer audit then optional)
+  NANOCHAT_TOKENIZER_EVAL_MANIFEST  Optional independent quality-gate evaluation manifest
+  NANOCHAT_REQUIRE_MATH_CONTEXT    Require math atomic/context checks (default: 0)
   NANOCHAT_BASE_AUDIT         Reuse a P0 audit bound to the selected tokenizer and BASE data
   NANOCHAT_SFT_MIXTURE        SFT mixture JSON
   NANOCHAT_SFT_AUDIT          SFT audit for local mixture inputs
@@ -43,7 +45,7 @@ workers=1
 mode=chat
 case "$profile" in
     speedrun) workers=8; depth=24; seq=2048; batch=4; accumulation=4; steps=3000; sft_steps=300; vocab=32768; chars=2000000000 ;;
-    4060) depth=6; seq=512; batch=1; accumulation=8; steps=500; sft_steps=50; vocab=8192; chars=100000000 ;;
+    4060) depth=6; seq=512; batch=1; accumulation=8; steps=500; sft_steps=50; vocab=13000; chars=100000000 ;;
     3090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=16384; chars=500000000 ;;
     a800) depth=18; seq=2048; batch=4; accumulation=8; steps=1600; sft_steps=160; vocab=32768; chars=1000000000 ;;
     runcpu) device=cpu; depth=4; seq=256; batch=1; accumulation=4; steps=100; sft_steps=20; vocab=4096; chars=20000000 ;;
@@ -91,6 +93,17 @@ else
     require_input NANOCHAT_CORPUS_MANIFEST file
     require_input NANOCHAT_TOKENIZER_AUDIT file
 fi
+gate_args=()
+if [[ -n "${NANOCHAT_TOKENIZER_EVAL_MANIFEST:-}" ]]; then
+    require_input NANOCHAT_TOKENIZER_EVAL_MANIFEST file
+    gate_args+=(--eval-manifest "$NANOCHAT_TOKENIZER_EVAL_MANIFEST")
+fi
+math_args=()
+case "${NANOCHAT_REQUIRE_MATH_CONTEXT:-0}" in
+    0) ;;
+    1) math_args+=(--require-math-context) ;;
+    *) echo 'NANOCHAT_REQUIRE_MATH_CONTEXT must be 0 or 1' >&2; exit 2 ;;
+esac
 if [[ -n "${NANOCHAT_BASE_AUDIT:-}" ]]; then
     require_input NANOCHAT_BASE_AUDIT file
 else
@@ -133,14 +146,16 @@ if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
         --local-sft-val "$dialogue_dir/val.jsonl" --data-audit-report "$report_dir/dialogue-audit.json")
 fi
 if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
-    run ln -s -- "$NANOCHAT_TOKENIZER_DIR" "$tokenizer_dir"
+    run "$python_bin" -m scripts.tokenizer.reuse_tokenizer --source "$NANOCHAT_TOKENIZER_DIR" --output "$tokenizer_dir"
 else
     run "$python_bin" -m scripts.tokenizer.tok_train --data-dir "$NANOCHAT_DATA_DIR" \
         --corpus-manifest "$NANOCHAT_CORPUS_MANIFEST" --data-audit-report "$NANOCHAT_TOKENIZER_AUDIT" \
         --vocab-size "$vocab" --max-chars "$chars" --output-dir "$tokenizer_dir"
 fi
 run "$python_bin" -m scripts.evaluation.tok_eval --tokenizer-dir "$tokenizer_dir" \
-    --data-dir "$NANOCHAT_DATA_DIR" --output "$report_dir/tokenizer.json"
+    --data-dir "$NANOCHAT_DATA_DIR" --output "$report_dir/tokenizer.json" "${math_args[@]}"
+run "$python_bin" -m scripts.evaluation.tok_eval_gate --tokenizer-dir "$tokenizer_dir" \
+    --output "$report_dir/tokenizer-gate.json" "${gate_args[@]}"
 
 base_audit="${NANOCHAT_BASE_AUDIT:-$report_dir/base-audit.json}"
 if [[ -z "${NANOCHAT_BASE_AUDIT:-}" ]]; then

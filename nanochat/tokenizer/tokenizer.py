@@ -21,7 +21,6 @@ from nanochat.fingerprints import (
     stable_file_snapshot,
 )
 from nanochat.text import TOKENIZER_RESERVED_STRINGS
-from nanochat.text import normalize_tokenizer_text as normalize_tokenizer_text
 
 # Qwen3 protocol token strings. Their order and AddedToken descriptors match
 # Qwen3, while ids are assigned after merge ranks learned from the local corpus.
@@ -80,7 +79,7 @@ SPLIT_PATTERN = QWEN3_SPLIT_PATTERN
 
 QWEN3_PRETOKENIZER = "qwen3"
 SUPPORTED_PRETOKENIZERS = frozenset((QWEN3_PRETOKENIZER,))
-NFC_TEXT_NORMALIZATION = "nfc"
+TEXT_NORMALIZATION = "none"
 BYTE_VOCAB_SIZE = 256
 MAX_U32 = (1 << 32) - 1
 MAX_U64 = (1 << 64) - 1
@@ -140,7 +139,7 @@ def expected_pretokenizer_contract(pretokenizer):
         return {
             "schema": "nanochat.qwen3_regex_contract.v1",
             "algorithm": QWEN3_PRETOKENIZER,
-            "normalization": NFC_TEXT_NORMALIZATION,
+            "normalization": TEXT_NORMALIZATION,
             "regex_pattern": QWEN3_SPLIT_PATTERN,
             "training_split_pattern": QWEN3_SPLIT_PATTERN,
             "output_stage": "bpe_mergeable_ranks",
@@ -159,7 +158,7 @@ def validate_text_tokenizer_contract(
     """Require one explicit, reproducible normalizer/pretokenizer contract."""
     expected = {
         "split_pattern": split_pattern_for_pretokenizer(pretokenizer),
-        "normalization": NFC_TEXT_NORMALIZATION,
+        "normalization": TEXT_NORMALIZATION,
         "pretokenizer": pretokenizer,
     }
     actual = {
@@ -189,15 +188,14 @@ def text_pretokenize(text):
     each returned string. The full-coverage check prevents an unsupported regex
     change from silently dropping input characters.
     """
-    normalized = normalize_tokenizer_text(text)
     pieces = tuple(
-        match.group(0) for match in unicode_regex.finditer(QWEN3_SPLIT_PATTERN, normalized)
+        match.group(0) for match in unicode_regex.finditer(QWEN3_SPLIT_PATTERN, text)
     )
     reconstructed = "".join(pieces)
-    if reconstructed != normalized:
+    if reconstructed != text:
         raise ValueError(
-            "Qwen3 pretokenizer did not cover the normalized input exactly: "
-            f"expected {normalized!r}, reconstructed {reconstructed!r}"
+            "Qwen3 pretokenizer did not cover the input exactly: "
+            f"expected {text!r}, reconstructed {reconstructed!r}"
         )
     return pieces
 
@@ -259,12 +257,6 @@ def validate_text_pretokenizer_behavior():
             )
 
     return True
-
-
-def iter_tokenizer_training_text(text_iterator):
-    """NFC-normalize already-clean corpus documents before BPE training."""
-    for text in text_iterator:
-        yield normalize_tokenizer_text(text)
 
 
 MATH_ASCII_DIGITS = "0123456789"
@@ -343,14 +335,13 @@ def count_han_chars(text):
 
 def _math_atomic_probe_row(tokenizer, text):
     """Diagnose whether required characters stay atomic inside one probe."""
-    normalized = tokenizer.normalize_text(text)
-    token_ids = tokenizer.encode_ordinary(normalized)
+    token_ids = tokenizer.encode_ordinary(text)
     token_pieces = [tokenizer.decode_single_token_bytes(token_id) for token_id in token_ids]
-    encoded = normalized.encode("utf-8")
+    encoded = text.encode("utf-8")
     if b"".join(token_pieces) != encoded:
         return {
             "text": text,
-            "normalized_text": normalized,
+            "normalized_text": text,
             "token_ids": token_ids,
             "atomic": False,
             "target_characters": 0,
@@ -376,7 +367,7 @@ def _math_atomic_probe_row(tokenizer, text):
     atomic_count = 0
     failed = []
     byte_start = 0
-    for index, char in enumerate(normalized):
+    for index, char in enumerate(text):
         byte_end = byte_start + len(char.encode("utf-8"))
         if char in _MATH_CONTEXT_REQUIRED_SET:
             target_count += 1
@@ -394,7 +385,7 @@ def _math_atomic_probe_row(tokenizer, text):
         byte_start = byte_end
     return {
         "text": text,
-        "normalized_text": normalized,
+        "normalized_text": text,
         "token_ids": token_ids,
         "atomic": target_count > 0 and not failed,
         "target_characters": target_count,
@@ -465,7 +456,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         self,
         enc,
         *,
-        normalization=NFC_TEXT_NORMALIZATION,
+        normalization=TEXT_NORMALIZATION,
         pretokenizer=QWEN3_PRETOKENIZER,
         pretokenizer_contract=None,
     ):
@@ -512,28 +503,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         pretokenizer=QWEN3_PRETOKENIZER,
         buffer_size=8192,
     ):
-        if isinstance(text_iterator, str):
-            raise ValueError("text_iterator must be an iterable of documents, not a single string")
-        prepared_text_iterator = iter_tokenizer_training_text(text_iterator)
-        return cls.train_from_normalized_iterator(
-            prepared_text_iterator,
-            vocab_size,
-            memory_limit_bytes=memory_limit_bytes,
-            pretokenizer=pretokenizer,
-            buffer_size=buffer_size,
-        )
-
-    @classmethod
-    def train_from_normalized_iterator(
-        cls,
-        text_iterator,
-        vocab_size,
-        *,
-        memory_limit_bytes=None,
-        pretokenizer=QWEN3_PRETOKENIZER,
-        buffer_size=8192,
-    ):
-        """Train from corpus documents that already satisfy the fixed NFC contract."""
+        """Train from corpus documents using their original text."""
         if isinstance(text_iterator, str):
             raise ValueError("text_iterator must be an iterable of documents, not a single string")
         if isinstance(vocab_size, bool) or not isinstance(vocab_size, int):
@@ -558,7 +528,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         if isinstance(buffer_size, bool) or not isinstance(buffer_size, int) or buffer_size <= 0:
             raise ValueError("buffer_size must be a positive integer")
         pattern = split_pattern_for_pretokenizer(pretokenizer)
-        validate_text_tokenizer_contract(pattern, NFC_TEXT_NORMALIZATION, pretokenizer)
+        validate_text_tokenizer_contract(pattern, TEXT_NORMALIZATION, pretokenizer)
         # This frequency/boundary audit belongs to tokenizer training. It must
         # never run merely because an inference process loads a model.
         validate_text_pretokenizer_behavior()
@@ -569,6 +539,12 @@ class RustBPETokenizer(ChatProtocolMixin):
         if not callable(tokenizer_type):
             raise RuntimeError("rustbpe training backend has no callable Tokenizer")
         tokenizer = cast(Any, tokenizer_type())
+        for method in ("train_from_iterator", "get_last_training_stats", "get_pattern", "get_mergeable_ranks"):
+            if not callable(getattr(tokenizer, method, None)):
+                raise RuntimeError(
+                    f"The installed rustbpe extension does not expose required {method}(); "
+                    "rebuild/install the current native extension."
+                )
         # the special tokens are inserted later in __init__, we don't train them here
         if memory_limit_bytes is None:
             tokenizer.train_from_iterator(
@@ -604,7 +580,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         native_training_stats = dict(raw_training_stats)
         # 2) construct the associated tiktoken encoding for inference
         pattern = tokenizer.get_pattern()
-        validate_text_tokenizer_contract(pattern, NFC_TEXT_NORMALIZATION, pretokenizer)
+        validate_text_tokenizer_contract(pattern, TEXT_NORMALIZATION, pretokenizer)
         mergeable_ranks_list = tokenizer.get_mergeable_ranks()
         mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
         _validate_base_byte_ranks(mergeable_ranks, source="native RustBPE vocabulary")
@@ -618,7 +594,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         )
         trained = cls(
             enc,
-            normalization=NFC_TEXT_NORMALIZATION,
+            normalization=TEXT_NORMALIZATION,
             pretokenizer=pretokenizer,
         )
         trained._native_training_stats = native_training_stats
@@ -918,9 +894,6 @@ class RustBPETokenizer(ChatProtocolMixin):
     def get_stop_token_ids(self):
         return frozenset({self.get_eos_token_id(), self.get_endoftext_token_id()})
 
-    def normalize_text(self, text):
-        return normalize_tokenizer_text(text)
-
     def _encode_non_control_text(self, text):
         """Encode untrusted payload text without activating added tokens."""
         if not text:
@@ -977,7 +950,7 @@ class RustBPETokenizer(ChatProtocolMixin):
         *,
         allowed_special: str | Collection[str] | None = "all",
     ):
-        """Encode NFC text with Qwen3-compatible AddedToken recognition.
+        """Encode text with Qwen3-compatible AddedToken recognition.
 
         Qwen3 AddedToken rows are extracted atomically before ordinary BPE.
         Callers encoding untrusted payload text can pass ``allowed_special=None``
@@ -992,7 +965,6 @@ class RustBPETokenizer(ChatProtocolMixin):
             append_id = self._boundary_token_id(append, name="append")
 
         if isinstance(text, str):
-            text = self.normalize_text(text)
             ids = self._encode_text(text, allowed_special)
             if prepend is not None:
                 assert prepend_id is not None
@@ -1001,7 +973,8 @@ class RustBPETokenizer(ChatProtocolMixin):
                 assert append_id is not None
                 ids.append(append_id)
         elif isinstance(text, list):
-            text = [self.normalize_text(row) for row in text]
+            if any(not isinstance(row, str) for row in text):
+                raise ValueError("Tokenizer batch documents must be str")
             if (
                 isinstance(num_threads, bool)
                 or not isinstance(num_threads, int)
