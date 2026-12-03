@@ -82,10 +82,12 @@ class EntrypointContractTests(unittest.TestCase):
 
     def test_data_entrypoints_accept_help(self):
         for name in (
-            "data_acquisition.download_hf_dataset_full",
-            "data_task.prepare_task_data",
-            "data_cleaning.base_data_cleaning.clean_pretrain_jsonl",
-            "data_processing.base_processing.prepare_pretrain_data",
+            "acquisition.download_hf_dataset_full",
+            "tasks.prepare_task_data",
+            "base.clean_pretrain_jsonl",
+            "base.prepare_pretrain_data",
+            "sft.prepare_sft_parquet",
+            "rl.prepare_rl_parquet",
         ):
             with self.subTest(module=name):
                 result = subprocess.run(

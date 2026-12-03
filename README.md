@@ -38,16 +38,27 @@ SymPy 解析不可信的模型输出。项目也不再提供 `verifiers` extra�
 
 数据相关脚本按职责组织：
 
-- `data/data_acquisition/`：原始 Hugging Face 文件下载。
-- `data/data_task/`：任务和评测数据集准备。
-- `data/data_cleaning/base_data_cleaning/`：预训练 JSONL 清洗。
-- `data/data_processing/base_processing/`：预训练文本 Parquet 转换和发布。
-- `data/data_processing/sft_processing/`：数学、可验证任务和蒸馏数据准备。
+- `data/acquisition/`：原始 Hugging Face 文件下载。
+- `data/tasks/`：任务和评测数据集准备。
+- `data/base/`：预训练 JSONL 清洗、Parquet 转换和发布。
+- `data/sft/`：数学、可验证任务和蒸馏数据准备。
+- `data/rl/`：多领域 RLVR 任务的 Parquet 转换。
 
-`data.data_processing.base_processing.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
+本地 SFT 和多领域 RLVR 可以将每个数据划分单独转换为 Parquet：
 
 ```bash
-python -m data.data_processing.base_processing.prepare_pretrain_data \
+python -m data.sft.prepare_sft_parquet --input sft-train.jsonl --output sft-train.parquet
+python -m data.rl.prepare_rl_parquet --input rl-train.jsonl --output rl-train.parquet
+```
+
+SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--local-sft-train`、`--local-sft-val` 读取。
+转换后的对话用默认的 `auto` 或 `messages` 格式读取。RLVR 的 Parquet 保留提示词、判分规则和过程检查，
+可用 `--task-train`、`--task-val` 读取。验证集可用相同命令单独转换。
+
+`data.base.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
+
+```bash
+python -m data.base.prepare_pretrain_data \
   --train-input /mnt/d/data/chat/raw/train \
   --val-input /mnt/d/data/chat/raw/val \
   --output-dir /mnt/d/data/chat/base_data_climbmix
@@ -219,7 +230,7 @@ Muon momentum 的 warmdown 同样使用真实末尾 token 区间。旧 token-clo
 参数组 LR；SFT/RL 的零 LR 仍可能更新优化器状态，但不能计作模型权重变化。
 4060 E2E 默认使用 tokens 时钟；可用 `NANOCHAT_4060_LR_CLOCK=steps` 切换对照。
 
-内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m data.data_task.prepare_task_data --help` 准备。
+内置 SFT/RL/评测任务只读取本地、带内容指纹的 Parquet 缓存，不会在训练或评测过程中自动联网下载数据。任务 split 需显式运行 `python -m data.tasks.prepare_task_data --help` 准备。
 
 ```bash
 python -m scripts.base.base_train --help
@@ -486,7 +497,7 @@ python -m scripts.data.build_data_catalog \
   --output /mnt/d/data/chat/general_data/manifests/training_catalog.json
 
 # 只允许目录中逐行 admitted 的文档进入 Parquet；train/val 由目录字段决定
-python -m data.data_processing.base_processing.prepare_pretrain_data \
+python -m data.base.prepare_pretrain_data \
   --train-input /mnt/d/data/chat/general_data/corpus/general.jsonl \
   --train-input /mnt/d/data/chat/general_data/corpus/code_math.jsonl \
   --data-catalog /mnt/d/data/chat/general_data/manifests/training_catalog.json \

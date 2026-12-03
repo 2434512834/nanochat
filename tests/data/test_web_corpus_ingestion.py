@@ -5,9 +5,9 @@ from urllib.request import Request
 
 import pytest
 
-from data.data_cleaning.base_data_cleaning import clean_pretrain_jsonl as cleaner
-from data.data_processing.base_processing.prepare_pretrain_data import iter_documents
-from data.data_acquisition import download_hf_dataset_full as downloader
+from data.base import clean_pretrain_jsonl as cleaner
+from data.base.prepare_pretrain_data import iter_documents
+from data.acquisition import download_hf_dataset_full as downloader
 
 
 def test_cleaner_rejects_invalid_json_and_preserves_web_text(tmp_path):

@@ -1,4 +1,4 @@
-"""JSONL-backed multi-domain task for RL with external verifiers."""
+"""Local JSONL and Parquet multi-domain RL tasks with external verifiers."""
 
 from nanochat.data_quality.multidomain import (
     conversation_for_record,

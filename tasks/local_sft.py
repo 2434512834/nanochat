@@ -1,5 +1,5 @@
 """
-Local JSON/JSONL supervised fine-tuning datasets.
+Local JSON, JSONL, and Parquet supervised fine-tuning datasets.
 
 This adapter keeps nanochat's internal SFT contract simple: every row becomes
 {"messages": [{"role": "user", "content": ...}, {"role": "assistant", ...}]}.
@@ -8,7 +8,9 @@ prompt/completion rows, and common Chinese field/role names.
 """
 
 import os
+from pathlib import Path
 
+from data.parquet_records import iter_records as iter_parquet_records
 from nanochat.fingerprints import strict_json_loads
 from nanochat.text import (
     TEXT_PROFILE_PROSE as TEXT_PROFILE_PROSE,
@@ -100,14 +102,19 @@ def load_records(path):
     return [row for _, row in iter_records(path)]
 
 
-def iter_records(path):
+def iter_records(path, *, exclude_path=None):
     path = os.fspath(path)
+    if exclude_path is not None and Path(path).resolve() == exclude_path:
+        return
     if not os.path.exists(path):
         raise FileNotFoundError(path)
     if os.path.isdir(path):
         for name in sorted(os.listdir(path)):
-            if name.endswith((".json", ".jsonl")):
-                yield from iter_records(os.path.join(path, name))
+            if name.endswith((".json", ".jsonl", ".parquet")):
+                yield from iter_records(os.path.join(path, name), exclude_path=exclude_path)
+        return
+    if path.endswith(".parquet"):
+        yield from iter_parquet_records(path, stage="sft", source=path)
         return
     if path.endswith(".jsonl"):
         with open(path, "rb") as f:
@@ -135,7 +142,7 @@ def iter_records(path):
             f"JSON file must contain an SFT record, list, or data/train/examples/rows: {path}"
         )
     raise ValueError(
-        f"Unsupported local SFT file type: {path}. Expected .json, .jsonl, or a directory"
+        f"Unsupported local SFT file type: {path}. Expected .json, .jsonl, .parquet, or a directory"
     )
 
 

@@ -475,13 +475,13 @@ parser.add_argument(
     "--local-sft-train",
     type=str,
     default="",
-    help="local JSON/JSONL/dir SFT data to add to training",
+    help="local JSON/JSONL/Parquet SFT data file or directory for training",
 )
 parser.add_argument(
     "--local-sft-val",
     type=str,
     default="",
-    help="local JSON/JSONL/dir SFT data to add to validation",
+    help="local JSON/JSONL/Parquet SFT data file or directory for validation",
 )
 parser.add_argument(
     "--local-sft-format",

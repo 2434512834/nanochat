@@ -284,8 +284,8 @@ parser.add_argument(
     choices=["multidomain"],
     help="answer-verifiable rollout task",
 )
-parser.add_argument("--task-train", type=str, default="", help="multidomain JSONL train set")
-parser.add_argument("--task-val", type=str, default="", help="multidomain JSONL validation set")
+parser.add_argument("--task-train", type=str, default="", help="multidomain JSONL or RL Parquet train set")
+parser.add_argument("--task-val", type=str, default="", help="multidomain JSONL or RL Parquet validation set")
 # Training horizon
 parser.add_argument(
     "--num-epochs", type=int, default=1, help="number of epochs over the training task"
@@ -790,8 +790,8 @@ def main(resources):
     task_val_path = os.path.realpath(args.task_val) if args.task == "multidomain" else ""
     task_data_identity_before_load = (
         {
-            "train": local_data_content_identity(task_train_path, allowed_suffixes=(".jsonl",)),
-            "val": local_data_content_identity(task_val_path, allowed_suffixes=(".jsonl",)),
+            "train": local_data_content_identity(task_train_path, allowed_suffixes=(".jsonl", ".parquet")),
+            "val": local_data_content_identity(task_val_path, allowed_suffixes=(".jsonl", ".parquet")),
         }
         if args.task == "multidomain"
         else None
@@ -999,8 +999,8 @@ def main(resources):
     train_task = MultiDomainTask(args.task_train)
     val_task = MultiDomainTask(args.task_val)
     task_data_identity = {
-        "train": local_data_content_identity(task_train_path, allowed_suffixes=(".jsonl",)),
-        "val": local_data_content_identity(task_val_path, allowed_suffixes=(".jsonl",)),
+        "train": local_data_content_identity(task_train_path, allowed_suffixes=(".jsonl", ".parquet")),
+        "val": local_data_content_identity(task_val_path, allowed_suffixes=(".jsonl", ".parquet")),
     }
     if task_data_identity != task_data_identity_before_load:
         raise RuntimeError(

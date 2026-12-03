@@ -8,12 +8,14 @@ be inspected, hashed, and reused in evaluation without loading arbitrary code.
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from data.parquet_records import iter_records as iter_parquet_records
 from nanochat.text import semantic_text_key, validate_text_characters
 
 from nanochat.fingerprints import (
@@ -153,13 +155,18 @@ def load_records_snapshot(
     payload, identity = stable_file_snapshot(path)
     records = []
     ids = set()
-    for line_number, line in enumerate(payload.splitlines(), start=1):
-        if not line.strip():
-            continue
-        row = strict_json_loads(line, source=f"{path}:{line_number}")
-        record = normalize_record(row, source=f"{path}:{line_number}")
+    if path.suffix == ".parquet":
+        rows = iter_parquet_records(io.BytesIO(payload), stage="rl", source=path)
+    else:
+        rows = (
+            (f"{path}:{number}", strict_json_loads(line, source=f"{path}:{number}"))
+            for number, line in enumerate(payload.splitlines(), start=1)
+            if line.strip()
+        )
+    for source, row in rows:
+        record = normalize_record(row, source=source)
         if record["id"] in ids:
-            raise ValueError(f"{path}:{line_number}: duplicate id {record['id']!r}")
+            raise ValueError(f"{source}: duplicate id {record['id']!r}")
         ids.add(record["id"])
         records.append(record)
     if not records:

@@ -455,10 +455,9 @@ def local_data_content_identity(
 ) -> dict[str, Any]:
     """Return a stable content identity for one local data file or directory.
 
-    Directory traversal intentionally matches ``tasks.local_sft.load_records``:
-    only sorted direct-child JSON/JSONL files participate. File names and bytes
-    are identity-bearing, while absolute host paths are recorded separately by
-    training entrypoints.
+    Directory traversal includes only sorted direct-child files with an allowed
+    extension. File names and bytes are identity-bearing. Training entrypoints
+    record absolute host paths separately.
     """
     root = Path(path).resolve()
     suffixes = tuple(allowed_suffixes)

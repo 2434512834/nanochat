@@ -526,7 +526,7 @@ def _preflight_cli_paths(args, train_sources, val_sources):
             paths[f"{split} input {source_index}"] = source_path
             if source_path.is_dir():
                 for file_index, path in enumerate(sorted(source_path.iterdir())):
-                    if path.is_file() and path.name.endswith((".json", ".jsonl")):
+                    if path.is_file() and path.name.endswith((".json", ".jsonl", ".parquet")):
                         paths[f"{split} input {source_index} file {file_index}"] = path
     ensure_distinct_paths(paths)
     validate_output_target(args.output, overwrite=args.overwrite)
@@ -540,13 +540,13 @@ def build_arg_parser():
         "--train",
         action="append",
         default=[],
-        help="train JSON/JSONL file or directory; can be repeated",
+        help="train JSON/JSONL/Parquet file or directory; can be repeated",
     )
     parser.add_argument(
         "--val",
         action="append",
         default=[],
-        help="validation JSON/JSONL file or directory; can be repeated",
+        help="validation JSON/JSONL/Parquet file or directory; can be repeated",
     )
     parser.add_argument(
         "--format",
