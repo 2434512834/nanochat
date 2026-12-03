@@ -227,6 +227,39 @@ python -m data.acquisition.download_workbook_datasets \
 
 运行 `python -m scripts.diagnostics.estimate_memory a800-plan` 可估算 A800 从头训练配置的显存需求。
 
+#### 从零训练多轮对话
+
+BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` 清洗原始 JSONL，
+再用 `data.base.prepare_pretrain_data` 生成 BASE 训练和验证分片。将留出的对话验证集
+与 BASE 语料隔离，并把正式评测材料纳入 BASE 污染审计。
+
+对话数据由 `data.sft.prepare_dialogue_sft` 保留逐轮角色、正文和可选的推理内容。
+默认接受 `messages` 和 ShareGPT `conversations`；LCCC 的交替字符串数组用
+`--source-format lccc`，BELLE 多轮的 `Human:` / `Assistant:` 格式用
+`--source-format belle-multiturn`。同一格式的多个输入文件可重复传入 `--input`。
+输出包含训练与验证 Parquet、逐行来源索引、拒绝记录以及清洗统计。
+划分按规范化后的首轮用户提问分组，启动训练前再由 SFT 审计检查跨集重复和共享监督上下文。
+
+```bash
+NANOCHAT_DIALOGUE_INPUT=/path/to/raw-dialogue.jsonl \
+NANOCHAT_DIALOGUE_FORMAT=auto \
+NANOCHAT_BASE_DIR=/path/to/new-run \
+NANOCHAT_DATA_DIR=/path/to/base-parquet \
+NANOCHAT_CORPUS_MANIFEST=/path/to/tokenizer-corpus.json \
+NANOCHAT_TOKENIZER_AUDIT=/path/to/tokenizer-audit.json \
+NANOCHAT_CONTAMINATION_REFERENCE=/path/to/held-out-reference.jsonl \
+bash launchers/4060.sh
+```
+
+启动器依次准备和审计对话数据、训练并评测分词器、审计 BASE 数据、从随机初始化训练 BASE、
+执行本地多轮 SFT、在留出对话上逐轮生成。SFT 日志记录验证集 BPB，生成报告
+`.launcher/dialogue-generation.json` 使用参考历史逐轮复核，可对照生成文本和参考答案。
+训练后可在同一个对话会话中手动发送两轮以上的消息，检查模型能否利用先前的上下文。
+
+```bash
+NANOCHAT_BASE_DIR=/path/to/new-run python -m chat.chat_cli --source sft --model-tag 4060
+```
+
 #### 4060 Ti 单卡四阶段冒烟验证
 
 `launchers/4060.sh` 默认使用 RTX 4060 小模型训练配置。加上 `--tiny-corpus`
