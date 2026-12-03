@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from chat.kv_cache import KVPagePool, PrefixKVCache
-from tests.helpers.materialize_paged_kv import materialize_paged_kv
+from helpers.materialize_paged_kv import materialize_paged_kv
 
 
 def _append_all_layers(handle, keys, values):

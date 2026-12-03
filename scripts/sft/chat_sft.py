@@ -58,7 +58,7 @@ from nanochat.data_loaders.dataloader import maybe_async_prefetch
 from nanochat.fingerprints import stable_file_snapshot, strict_json_loads
 from nanochat.model.flash_attention import resolve_attention_backend
 from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
-from tools.hardware_presets.hardware_optimizations import (
+from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_post_training_hardware_defaults,
     apply_post_training_optimizer_defaults,

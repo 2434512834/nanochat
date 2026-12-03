@@ -112,9 +112,12 @@ requires-dist = ["torch", "einops"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["nanochat*", "scripts*", "tasks*", "tools*", "chat", "chat.*", "data", "data.*"]
+include = ["nanochat*", "scripts*", "tasks*", "chat", "chat.*", "data", "data.*"]
 exclude = ["nanochat.tokenizer.rustbpe*"]
 namespaces = true
+
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
 
 [tool.ruff]
 target-version = "py310"

@@ -19,7 +19,7 @@ from nanochat.runtime.checkpoint_manager import (
 )
 from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
 from nanochat.data_quality.data_integrity import local_data_content_identity
-from tools.hardware_presets.hardware_optimizations import (
+from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_post_training_hardware_defaults,
     apply_post_training_optimizer_defaults,
@@ -418,11 +418,13 @@ def main(argv=None):
     compute_cleanup()
 
 
-if __name__ == "__main__":
-    main()
 COMPILE_MODES = (
     "default",
     "reduce-overhead",
     "max-autotune",
     "max-autotune-no-cudagraphs",
 )
+
+
+if __name__ == "__main__":
+    main()

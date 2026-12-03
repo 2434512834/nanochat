@@ -88,7 +88,7 @@ from nanochat.model.flash_attention import explain_attention_backend
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_config import GPTConfig
 from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
-from tools.hardware_presets.hardware_optimizations import (
+from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_base_training_hardware_defaults,
 )

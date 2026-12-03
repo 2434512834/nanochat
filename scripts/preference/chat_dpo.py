@@ -53,7 +53,7 @@ from nanochat.data_quality.data_integrity import (
 from nanochat.post_training.dpo_reference_cache import load_reference_logprob_cache
 from nanochat.model.flash_attention import resolve_attention_backend
 from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
-from tools.hardware_presets.hardware_optimizations import (
+from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_post_training_hardware_defaults,
     apply_post_training_optimizer_defaults,

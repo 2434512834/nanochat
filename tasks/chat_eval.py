@@ -18,7 +18,7 @@ from functools import partial
 import torch
 import torch.distributed as dist
 
-from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from chat.engine import Engine
 from nanochat.common import (
     autodetect_device_type,
     compute_cleanup,
@@ -26,7 +26,11 @@ from nanochat.common import (
     get_dist_info,
     print0,
 )
-from chat.engine import Engine
+from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from nanochat.runtime.paths import get_base_dir
+from tasks.arc import ARC
+from tasks.chinese_mc import CMMLU, CEval
+from tasks.common import collect_hub_dataset_contracts
 from tasks.eval_artifacts import (
     atomic_write_json,
     checkpoint_report_filename,
@@ -35,14 +39,10 @@ from tasks.eval_artifacts import (
     resolved_checkpoint_from_meta,
     validate_output_target,
 )
-from tasks.p0_manifest import verify_manifest
-from nanochat.runtime.paths import get_base_dir
-from tasks.arc import ARC
-from tasks.chinese_mc import CMMLU, CEval
-from tasks.common import collect_hub_dataset_contracts
 from tasks.gsm8k import GSM8K
 from tasks.math import MATH, MATH500, AIMELite
 from tasks.mmlu import MMLU
+from tasks.p0_manifest import verify_manifest
 from tasks.university import (
     BBH,
     GPQA,
@@ -658,7 +658,7 @@ def build_chat_eval_report(
 
 
 # -----------------------------------------------------------------------------
-if __name__ == "__main__":
+def main():
     # Parse command-line arguments
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -789,7 +789,7 @@ if __name__ == "__main__":
             )
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(
+    _, ddp_rank, _, _, device = compute_init(
         device_type, seed=args.seed
     )
 
@@ -916,3 +916,7 @@ if __name__ == "__main__":
         print0(f"JSON report written to: {output_path}")
 
     compute_cleanup()
+
+
+if __name__ == "__main__":
+    main()

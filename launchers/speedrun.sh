@@ -120,12 +120,12 @@ else
         --corpus-manifest "$NANOCHAT_CORPUS_MANIFEST" --data-audit-report "$NANOCHAT_TOKENIZER_AUDIT" \
         --vocab-size "$vocab" --max-chars "$chars" --output-dir "$tokenizer_dir"
 fi
-run "$python_bin" -m tasks.tokenizer.tok_eval --tokenizer-dir "$tokenizer_dir" \
+run "$python_bin" -m scripts.evaluation.tok_eval --tokenizer-dir "$tokenizer_dir" \
     --data-dir "$NANOCHAT_DATA_DIR" --output "$report_dir/tokenizer.json"
 
 base_audit="${NANOCHAT_BASE_AUDIT:-$report_dir/base-audit.json}"
 if [[ -z "${NANOCHAT_BASE_AUDIT:-}" ]]; then
-    run "$python_bin" -m tasks.base.pretrain_data_audit --data-dir "$NANOCHAT_DATA_DIR" \
+    run "$python_bin" -m scripts.evaluation.pretrain_data_audit --data-dir "$NANOCHAT_DATA_DIR" \
         --audit-mode full --max-similarity-docs-per-split 0 \
         --benchmark-file "$NANOCHAT_CONTAMINATION_REFERENCE" --tokenizer-dir "$tokenizer_dir" \
         --p0 --output "$base_audit"
@@ -147,7 +147,7 @@ train_base() {
     run "${distributed[@]}" -m scripts.base.base_train --model-tag "$tag" --depth "$model_depth" \
         --head-dim 64 "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
         --data-audit-report "$base_audit" --core-metric-every -1 --sample-every -1 "$@"
-    run "${distributed[@]}" -m tasks.base.base_eval --model-tag "$tag" \
+    run "${distributed[@]}" -m scripts.evaluation.base_eval --model-tag "$tag" \
         --device-type "$device" --device-batch-size "$batch" --split-tokens "$eval_tokens" \
         --data-dir "$NANOCHAT_DATA_DIR" --eval bpb --output "$report_dir/$tag.json"
 }
@@ -158,7 +158,7 @@ case "$mode" in
         run "${distributed[@]}" -m scripts.sft.chat_sft "${train_args[@]}" \
             --model-source base --model-tag "$profile" --output-model-tag "$profile" \
             --load-optimizer 0 --num-iterations "$sft_steps" --chatcore-every -1 "${sft_args[@]}"
-        run "$python_bin" -m tasks.chat_eval --source sft --model-tag "$profile" \
+        run "$python_bin" -m scripts.evaluation.chat_eval --source sft --model-tag "$profile" \
             --device-type "$device" --batch-size "$batch" --max-problems 16 \
             --max-new-tokens 64 --output "$report_dir/chat.json"
         ;;

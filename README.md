@@ -64,7 +64,7 @@ python -m data.base.prepare_pretrain_data \
   --output-dir /mnt/d/data/chat/base_data_climbmix
 
 # 阶段 A：tokenizer-independent full corpus gate
-python -m tasks.base.pretrain_data_audit \
+python -m scripts.evaluation.pretrain_data_audit \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --audit-mode full \
   --max-similarity-docs-per-split 0 \
@@ -91,8 +91,8 @@ python -m tasks.base.pretrain_data_audit \
 
 ```bash
 python -m scripts.tokenizer.tok_train --help
-python -m tasks.tokenizer.tok_eval --help
-python -m tasks.tokenizer.tok_eval_gate --help
+python -m scripts.evaluation.tok_eval --help
+python -m scripts.evaluation.tok_eval_gate --help
 ```
 
 训练必须通过 `chat.corpus_manifest.v1` 声明语料，manifest 中每个 dataset 显式写 `path`、`weight`、`domain`，`path` 使用 glob 后按 `sorted()` 固定顺序展开。`tok_train --dry-run` 只校验 manifest、路径、schema、文件可读性、最小样本量和内存预检，不训练；`--memory-preflight-gib` 可指定 RAM 预算，设为 `0` 时只报告风险；默认使用当前可用 RAM。
@@ -122,13 +122,13 @@ python -m scripts.tokenizer.tok_train \
   --corpus-manifest /mnt/d/data/chat/corpus_manifest.json \
   --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json \
   --output-dir /mnt/d/data/chat/tokenizer
-python -m tasks.tokenizer.tok_eval_gate \
+python -m scripts.evaluation.tok_eval_gate \
   --tokenizer-dir /mnt/d/data/chat/tokenizer \
   --eval-manifest /mnt/d/data/chat/tok_eval_manifest.json \
   --output /mnt/d/data/chat/tokenizer.gate.json
 
 # 阶段 B：tokenizer-bound P0 gate，供 BASE 使用
-python -m tasks.base.pretrain_data_audit \
+python -m scripts.evaluation.pretrain_data_audit \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --audit-mode full \
   --max-similarity-docs-per-split 0 \
@@ -169,7 +169,7 @@ python -m scripts.tokenizer.tok_train --vocab-size 49152 --max-chars 2000000000 
   --corpus-manifest /mnt/d/data/chat/tokenizer_corpus.chinese_balanced.json \
   --data-audit-report /mnt/d/data/chat/audits/pretrain-full.json \
   --output-dir /mnt/d/data/chat/tokenizer-48k
-python -m tasks.tokenizer.tok_eval_gate \
+python -m scripts.evaluation.tok_eval_gate \
   --tokenizer-dir /mnt/d/data/chat/tokenizer-48k \
   --eval-manifest /mnt/d/data/chat/tok_eval_manifest.json \
   --qwen3-tokenizer-json /mnt/d/data/chat/references/qwen3-tokenizer.json \
@@ -186,10 +186,26 @@ python -m tasks.tokenizer.tok_eval_gate \
 
 ### 3. BASE、MID 与后训练
 
+#### 训练启动脚本参考
+
+以下四个入口参考 Andrej Karpathy 的开源项目 `karpathy/nanochat`，并接入本仓库的训练模块、数据审计和评测入口。[上游 runs 目录](https://github.com/karpathy/nanochat/tree/master/runs)
+
+| 本仓库入口 | 用途 | 上游脚本 |
+| --- | --- | --- |
+| `launchers/speedrun.sh` | 串联分词器、BASE 训练、SFT 和对话评测 | [runs/speedrun.sh](https://github.com/karpathy/nanochat/blob/master/runs/speedrun.sh) |
+| `launchers/runcpu.sh` | 在 CPU 上演示小模型训练 | [runs/runcpu.sh](https://github.com/karpathy/nanochat/blob/master/runs/runcpu.sh) |
+| `launchers/miniseries.sh` | 固定每参数训练 token 比率，比较不同模型深度 | [runs/miniseries.sh](https://github.com/karpathy/nanochat/blob/master/runs/miniseries.sh) |
+| `launchers/scaling_laws.sh` | 按 FLOPs 预算和模型深度进行组合实验 | [runs/scaling_laws.sh](https://github.com/karpathy/nanochat/blob/master/runs/scaling_laws.sh) |
+
+为任一入口传入 `--dry-run`，可查看本仓库会执行的训练和评测命令。
+
+运行 `python -m scripts.diagnostics.estimate_memory a800-plan` 可估算 A800 从头训练配置的显存需求。
+
 #### 4060 Ti 单卡四阶段冒烟验证
 
-`4060.sh` 默认保留原有 tokenizer + BASE 微型语料诊断。设置
-`NANOCHAT_4060_E2E=1` 后，使用默认 512 token 上下文继续运行 SFT 和 RL，
+`launchers/4060.sh` 默认使用 RTX 4060 小模型训练配置。加上 `--tiny-corpus`
+可用本地 TXT 微型语料运行 tokenizer 和 BASE 冒烟训练。再设置
+`NANOCHAT_4060_E2E=1`，可使用默认 512 token 上下文继续运行 SFT 和 RL，
 并重新加载三个阶段的 checkpoint，检查参数有限、相邻阶段权重实际变化、
 最终 RL 模型可生成 token。需要准备独立的本地 SFT 和 multidomain RL
 训练/验证文件，以及脚本原有的中文 TXT 语料和 Python/Rust 运行环境。
@@ -202,7 +218,7 @@ NANOCHAT_4060_SFT_TRAIN=/path/to/sft_train.jsonl \
 NANOCHAT_4060_SFT_VAL=/path/to/sft_val.jsonl \
 NANOCHAT_4060_RL_TRAIN=/path/to/rl_train.jsonl \
 NANOCHAT_4060_RL_VAL=/path/to/rl_val.jsonl \
-bash 4060.sh
+bash launchers/4060.sh --tiny-corpus
 ```
 
 E2E 目录必须不存在，避免清理已有模型。使用少量简单、独立且可验证的
@@ -457,8 +473,8 @@ python -m scripts.rl.chat_rl --process-reward-mode dense \
   --profile-jsonl auto \
   --task-train /mnt/d/data/chat/rl/train.jsonl --task-val /mnt/d/data/chat/rl/val.jsonl
 
-python -m tasks.chat_eval -i sft                         # 日常中文 smoke
-python -m tasks.chat_eval -i sft --eval-profile release  # 发布完整中文门禁
+python -m scripts.evaluation.chat_eval -i sft                         # 日常中文 smoke
+python -m scripts.evaluation.chat_eval -i sft --eval-profile release  # 发布完整中文门禁
 ```
 
 `reward_model`/`hybrid` 奖励要求正的 RM 权重。训练和验证分别记录但默认继承同一
@@ -517,7 +533,7 @@ python -m data.base.prepare_pretrain_data \
   --tokenizer-dir /mnt/d/data/chat/tokenizer \
   --output-dir /mnt/d/data/chat/base_data_climbmix
 
-python -m tasks.base.pretrain_data_audit \
+python -m scripts.evaluation.pretrain_data_audit \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --audit-mode full --max-similarity-docs-per-split 0 \
   --benchmark-file /mnt/d/data/chat/general_data/benchmarks/strict_holdout.jsonl \
@@ -611,7 +627,7 @@ python -m scripts.diagnostics.estimate_memory \
 正常性能 benchmark 只测试 compute-dtype KV：
 
 ```bash
-python -m tasks.runtime_bench -i sft --continuous-batching
+python -m scripts.evaluation.runtime_bench -i sft --continuous-batching
 ```
 
 服务端和 benchmark 也提供成组优化预设：
@@ -628,7 +644,7 @@ python -m chat.serve_http \
   --serving-preset high_qps
 
 # 用服务同款参数面板跑基准
-python -m tasks.runtime_bench \
+python -m scripts.evaluation.runtime_bench \
   -i sft -g <sft_tag> -s best \
   --benchmark-preset serving_balanced
 
@@ -651,7 +667,7 @@ SDPA 后再标成 FA。当前 FA2 wrapper 没有 KV-cache kernel，因此强制 
 KV-cache 路径也会直接失败。
 
 A800/A100 的硬件优化不写入 `GPT` 核心模型结构；运行层通过
-`--hardware-preset a800|a100|auto` 调用 `tools.hardware_presets.hardware_optimizations`。
+`--hardware-preset a800|a100|auto` 调用 `nanochat.runtime.training_runtime`。
 对应依赖用 uv extra 安装：
 
 ```bash
@@ -704,12 +720,12 @@ CORE 基准数据不随源码分发；运行默认 `base_eval` 或两个完整�
 ```bash
 python -m chat.chat_cli --help
 python -m chat.serve_http --help
-python -m tasks.base.base_eval --help
-python -m tasks.chat_eval --help
-python -m tasks.runtime_bench --help
-python -m tasks.p0_manifest_cli --help
-python -m tasks.p0_manifest_cli freeze --help
-python -m tasks.p0_manifest_cli verify --help
+python -m scripts.evaluation.base_eval --help
+python -m scripts.evaluation.chat_eval --help
+python -m scripts.evaluation.runtime_bench --help
+python -m scripts.evaluation.p0_manifest --help
+python -m scripts.evaluation.p0_manifest freeze --help
+python -m scripts.evaluation.p0_manifest verify --help
 ```
 
 官方 IFEval scorer 不做近似替代。它来自 Google Research 单仓库，不能作为普通
