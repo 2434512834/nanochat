@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Shared pipeline for the launcher profiles. Run with an installed project runtime.
+if [[ "${1:-}" == --help ]]; then
+    cat <<'HELP'
+Usage: bash launchers/speedrun.sh [--dry-run]
+
+Required for all profiles:
+  NANOCHAT_BASE_DIR           Absolute directory for run artifacts
+  NANOCHAT_DATA_DIR           Prepared BASE Parquet directory
+  NANOCHAT_CORPUS_MANIFEST    Tokenizer training corpus manifest
+  NANOCHAT_TOKENIZER_AUDIT    Full pretraining corpus audit for tokenizer training
+  NANOCHAT_CONTAMINATION_REFERENCE  Benchmark JSONL unless a BASE audit is supplied
+
+Optional:
+  NANOCHAT_TOKENIZER_DIR      Reuse an existing tokenizer (manifest and tokenizer audit then optional)
+  NANOCHAT_BASE_AUDIT         Reuse a P0 audit bound to the selected tokenizer and BASE data
+  NANOCHAT_SFT_MIXTURE        SFT mixture JSON
+  NANOCHAT_SFT_AUDIT          SFT audit for local mixture inputs
+  NANOCHAT_PYTHON             Python executable (default: python from your active environment)
+  NANOCHAT_NPROC_PER_NODE     GPU count for speedrun and the two sweeps (default: 8)
+
+--dry-run prints commands without requiring data files or starting training.
+Use a fresh artifact directory for each run.
+HELP
+    exit 0
+fi
+
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --dry-run ]]; then
+    echo "Usage: $0 [--dry-run|--help]" >&2
+    exit 2
+fi
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_dir"
+
+profile="${NANOCHAT_LAUNCH_PROFILE:-speedrun}"
+device=cuda
+workers=1
+mode=chat
+case "$profile" in
+    speedrun) workers=8; depth=24; seq=2048; batch=4; accumulation=4; steps=3000; sft_steps=300; vocab=32768; chars=2000000000 ;;
+    4060) depth=6; seq=512; batch=1; accumulation=8; steps=500; sft_steps=50; vocab=8192; chars=100000000 ;;
+    3090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=16384; chars=500000000 ;;
+    a800) depth=18; seq=2048; batch=4; accumulation=8; steps=1600; sft_steps=160; vocab=32768; chars=1000000000 ;;
+    runcpu) device=cpu; depth=4; seq=256; batch=1; accumulation=4; steps=100; sft_steps=20; vocab=4096; chars=20000000 ;;
+    miniseries|scaling_laws)
+        mode="$profile"; workers=8; seq=2048; batch=2; accumulation=4; vocab=32768; chars=2000000000 ;;
+    *) echo "Unknown launcher profile: $profile" >&2; exit 2 ;;
+esac
+case "$profile" in
+    speedrun|miniseries|scaling_laws) workers="${NANOCHAT_NPROC_PER_NODE:-8}" ;;
+esac
+if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
+    echo "NANOCHAT_NPROC_PER_NODE must be a positive integer" >&2
+    exit 2
+fi
+
+dry_run=0
+if [[ "${1:-}" == --dry-run ]]; then dry_run=1; fi
+python_bin="${NANOCHAT_PYTHON:-python}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+
+require_input() {
+    local name="$1" type="$2"
+    if (( dry_run )); then
+        printf -v "$name" '%s' "${!name:-/example/$name}"
+    elif [[ -z "${!name:-}" || "${!name}" != /* ]]; then
+        echo "$name must be an absolute path" >&2
+        exit 2
+    elif [[ "$type" == file && ! -f "${!name}" || "$type" == directory && ! -d "${!name}" ]]; then
+        echo "$name must point to an existing $type" >&2
+        exit 2
+    fi
+}
+
+run() {
+    printf ' %q' "$@"
+    printf '\n'
+    if (( ! dry_run )); then "$@"; fi
+}
+
+require_input NANOCHAT_BASE_DIR output
+require_input NANOCHAT_DATA_DIR directory
+if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
+    require_input NANOCHAT_TOKENIZER_DIR directory
+else
+    require_input NANOCHAT_CORPUS_MANIFEST file
+    require_input NANOCHAT_TOKENIZER_AUDIT file
+fi
+if [[ -n "${NANOCHAT_BASE_AUDIT:-}" ]]; then
+    require_input NANOCHAT_BASE_AUDIT file
+else
+    require_input NANOCHAT_CONTAMINATION_REFERENCE file
+fi
+
+sft_args=()
+if [[ "$mode" == chat ]]; then
+    if [[ -n "${NANOCHAT_SFT_MIXTURE:-}" ]]; then
+        require_input NANOCHAT_SFT_MIXTURE file
+        sft_args+=(--sft-mixture-config "$NANOCHAT_SFT_MIXTURE")
+    fi
+    if [[ -n "${NANOCHAT_SFT_AUDIT:-}" ]]; then
+        require_input NANOCHAT_SFT_AUDIT file
+        sft_args+=(--data-audit-report "$NANOCHAT_SFT_AUDIT")
+    fi
+fi
+
+export NANOCHAT_BASE_DIR
+run mkdir -p -- "$(dirname -- "$NANOCHAT_BASE_DIR")"
+run mkdir -- "$NANOCHAT_BASE_DIR"
+run mkdir -- "$NANOCHAT_BASE_DIR/.launcher"
+tokenizer_dir="$NANOCHAT_BASE_DIR/tokenizer"
+report_dir="$NANOCHAT_BASE_DIR/.launcher"
+if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
+    run ln -s -- "$NANOCHAT_TOKENIZER_DIR" "$tokenizer_dir"
+else
+    run "$python_bin" -m scripts.tok_train --data-dir "$NANOCHAT_DATA_DIR" \
+        --corpus-manifest "$NANOCHAT_CORPUS_MANIFEST" --data-audit-report "$NANOCHAT_TOKENIZER_AUDIT" \
+        --vocab-size "$vocab" --max-chars "$chars" --output-dir "$tokenizer_dir"
+fi
+run "$python_bin" -m scripts.evaluation.tok_eval --tokenizer-dir "$tokenizer_dir" \
+    --data-dir "$NANOCHAT_DATA_DIR" --output "$report_dir/tokenizer.json"
+
+base_audit="${NANOCHAT_BASE_AUDIT:-$report_dir/base-audit.json}"
+if [[ -z "${NANOCHAT_BASE_AUDIT:-}" ]]; then
+    run "$python_bin" -m scripts.evaluation.pretrain_data_audit --data-dir "$NANOCHAT_DATA_DIR" \
+        --audit-mode full --max-similarity-docs-per-split 0 \
+        --benchmark-file "$NANOCHAT_CONTAMINATION_REFERENCE" --tokenizer-dir "$tokenizer_dir" \
+        --p0 --output "$base_audit"
+fi
+
+distributed=("$python_bin")
+if (( workers > 1 )); then
+    distributed+=(-m torch.distributed.run --standalone --nproc-per-node "$workers")
+fi
+total_batch=$((seq * batch * workers * accumulation))
+eval_tokens=$((seq * batch * workers * 8))
+train_args=(--device-type "$device" --hardware-preset off --no-compile
+    --device-batch-size "$batch" --total-batch-size "$total_batch" --eval-tokens "$eval_tokens"
+    --max-seq-len "$seq" --run dummy)
+
+train_base() {
+    local tag="$1" model_depth="$2"
+    shift 2
+    run "${distributed[@]}" -m scripts.base_train --model-tag "$tag" --depth "$model_depth" \
+        --head-dim 64 "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
+        --data-audit-report "$base_audit" --core-metric-every -1 --sample-every -1 "$@"
+    run "${distributed[@]}" -m scripts.evaluation.base_eval --model-tag "$tag" \
+        --device-type "$device" --device-batch-size "$batch" --split-tokens "$eval_tokens" \
+        --data-dir "$NANOCHAT_DATA_DIR" --eval bpb --output "$report_dir/$tag.json"
+}
+
+case "$mode" in
+    chat)
+        train_base "$profile" "$depth" --num-iterations "$steps"
+        run "${distributed[@]}" -m scripts.chat_sft "${train_args[@]}" \
+            --model-source base --model-tag "$profile" --output-model-tag "$profile" \
+            --load-optimizer 0 --num-iterations "$sft_steps" --chatcore-every -1 "${sft_args[@]}"
+        run "$python_bin" -m scripts.evaluation.chat_eval --source sft --model-tag "$profile" \
+            --device-type "$device" --batch-size "$batch" --max-problems 16 \
+            --max-new-tokens 64 --output "$report_dir/chat.json"
+        ;;
+    miniseries)
+        for depth in 12 14 16 18 20 22 24 26; do
+            train_base "miniseries-d$depth" "$depth" --target-tokens-per-param 10.5
+        done
+        ;;
+    scaling_laws)
+        for flops in 1e18 2.15e18 4.64e18 1e19; do
+            for depth in 10 12 14 16 18 20; do
+                train_base "scaling-${flops}-d$depth" "$depth" --target-flops "$flops"
+            done
+        done
+        ;;
+esac
