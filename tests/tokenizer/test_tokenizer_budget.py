@@ -42,6 +42,22 @@ def test_blank_documents_do_not_satisfy_corpus_probe_or_training(tmp_path):
     assert list(iter_manifest_training_texts(manifest, doc_cap=8)) == ["abc"]
 
 
+def test_parquet_memory_budget_applies_before_document_capping(tmp_path):
+    path = tmp_path / "dictionary.parquet"
+    pq.write_table(pa.table({"text": ["a" * 65536] * 64}), path)
+    manifest = {"datasets": [{
+        "name": "mixed", "domain": "zh", "weight": 1, "paths": [path],
+        "char_budget": 8, "min_chars": 1, "min_docs": 1,
+    }]}
+    with pytest.raises(MemoryError, match="corpus input budget"):
+        dry_run_corpus_manifest(manifest, doc_cap=8, memory_limit_bytes=1024**2)
+    with pytest.raises(MemoryError, match="corpus input budget"):
+        list(iter_manifest_training_texts(manifest, doc_cap=8, memory_limit_bytes=1024**2))
+    assert list(iter_manifest_training_texts(
+        manifest, doc_cap=8, memory_limit_bytes=32 * 1024**2
+    )) == ["aaaaaaaa"]
+
+
 def test_failed_backup_rename_preserves_original_artifact(tmp_path, monkeypatch):
     output = tmp_path / "tokenizer"
     output.mkdir()

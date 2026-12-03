@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from scripts.tokenizer.tok_train_validation import (
     GIB,
@@ -18,3 +20,8 @@ class MemoryPreflightTests(unittest.TestCase):
             with self.subTest(byte_count=byte_count):
                 report = tokenizer_training_resource_preflight(memory_budget_gib=byte_count / GIB)
                 self.assertEqual(native_training_memory_limit(report), expected)
+
+    def test_zero_automatic_budget_cannot_disable_limit(self):
+        with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=0)):
+            with self.assertRaisesRegex(ValueError, "Available RAM"):
+                tokenizer_training_resource_preflight()

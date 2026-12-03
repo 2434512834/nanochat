@@ -95,7 +95,7 @@ def tokenizer_training_resource_preflight(*, memory_budget_gib=None):
         budget_source = "user"
 
     safe_budget_bytes = budget_bytes * 9 // 10
-    if budget_bytes > 0 and safe_budget_bytes == 0:
+    if safe_budget_bytes == 0 and memory_budget_gib != 0:
         raise ValueError("Available RAM is too small to provide a positive RustBPE memory limit")
     return {
         "safe_budget_bytes": safe_budget_bytes,

@@ -17,7 +17,9 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from pyarrow.types import is_dictionary
 
 from nanochat.fingerprints import (
     require_unchanged_file_snapshot,
@@ -129,7 +131,7 @@ def parse_args(argv=None):
         "--memory-preflight-gib",
         type=float,
         default=None,
-        help="RAM budget for tokenizer training preflight; omitted uses currently available RAM, 0 only reports",
+        help="Estimated RAM budget for Parquet input and RustBPE; omitted uses available RAM, 0 only reports",
     )
     parser.add_argument(
         "--output-dir",
@@ -370,14 +372,62 @@ def validate_training_parquet_schema(parquet_paths):
             raise ValueError(f"{path} must contain a 'text' column, got {sorted(schema_names)}")
 
 
-def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars):
+def _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes):
+    if memory_limit_bytes is None:
+        return parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
+
+    group = parquet.metadata.row_group(row_group)
+    # Reserve decoder space before reading, even for a highly compressed chunk.
+    decoder_bytes = sum(
+        column.total_uncompressed_size + column.total_compressed_size
+        for column in (group.column(index) for index in range(group.num_columns))
+        if column.path_in_schema == "text"
+    )
+
+    def check_limit(estimated_bytes):
+        if estimated_bytes > memory_limit_bytes:
+            raise MemoryError(
+                f"{path} row_group={row_group}: estimated Parquet text memory "
+                f"{estimated_bytes:,} bytes exceeds the corpus input budget "
+                f"{memory_limit_bytes:,} bytes"
+            )
+
+    # Include Python string headers and list slots before accumulating the group.
+    retained_bytes = 96 * group.num_rows
+    check_limit(decoder_bytes + retained_bytes)
+    texts = []
+    for batch in parquet.iter_batches(
+        batch_size=64, row_groups=[row_group], columns=["text"], use_threads=False
+    ):
+        column = batch.column(0)
+        # Python Unicode can use up to four bytes per character. Check before
+        # converting the batch, including expansion of dictionary-encoded text.
+        if is_dictionary(column.type):
+            lengths = pc.binary_length(column.dictionary)
+            utf8_bytes = pc.sum(pc.take(lengths, column.indices)).as_py() or 0
+            arrow_bytes = column.nbytes + lengths.nbytes
+            del lengths
+        else:
+            utf8_bytes = column.nbytes
+            arrow_bytes = column.nbytes
+        python_bytes = 4 * utf8_bytes
+        check_limit(decoder_bytes + retained_bytes + arrow_bytes + python_bytes)
+        texts.extend(column.to_pylist())
+        retained_bytes += python_bytes
+        del column, batch
+    return texts
+
+
+def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars, memory_limit_bytes=None):
     if min_docs <= 0 and min_chars <= 0:
         return 0, 0
     docs = 0
     chars = 0
-    with pq.ParquetFile(path) as parquet:
+    with pq.ParquetFile(
+        path, read_dictionary=["text"] if memory_limit_bytes is not None else None
+    ) as parquet:
         for row_group in range(parquet.num_row_groups):
-            texts = parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
+            texts = _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes)
             for text in texts:
                 if not isinstance(text, str):
                     raise ValueError(f"{path} row_group={row_group} contains non-string text")
@@ -387,10 +437,14 @@ def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars):
                 chars += len(tokenizer_document_window(text, doc_cap))
                 if docs >= min_docs and chars >= min_chars:
                     return docs, chars
+            del texts
+            text = None
     return docs, chars
 
 
-def dry_run_corpus_manifest(manifest, *, doc_cap, require_char_budgets=False):
+def dry_run_corpus_manifest(
+    manifest, *, doc_cap, require_char_budgets=False, memory_limit_bytes=None
+):
     total_files = 0
     total_budget = 0
     dataset_summaries = []
@@ -406,6 +460,7 @@ def dry_run_corpus_manifest(manifest, *, doc_cap, require_char_budgets=False):
                 doc_cap=doc_cap,
                 min_docs=max(0, dataset["min_docs"] - docs),
                 min_chars=max(0, required_chars - chars),
+                memory_limit_bytes=memory_limit_bytes,
             )
             docs += probe_docs
             chars += probe_chars
@@ -456,15 +511,17 @@ def _validate_training_batch(batch):
         raise ValueError(f"Tokenizer training batch must be iterable, got {type(batch).__name__}")
 
 
-def iter_shuffled_parquet_batches(parquet_paths, rng):
+def iter_shuffled_parquet_batches(parquet_paths, rng, *, memory_limit_bytes=None):
     row_groups = []
     for path in sorted(parquet_paths):
         with pq.ParquetFile(path) as parquet:
             row_groups.extend((path, index) for index in range(parquet.num_row_groups))
     rng.shuffle(row_groups)
     for path, row_group in row_groups:
-        with pq.ParquetFile(path) as parquet:
-            texts = parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
+        with pq.ParquetFile(
+            path, read_dictionary=["text"] if memory_limit_bytes is not None else None
+        ) as parquet:
+            texts = _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes)
         for index, text in enumerate(texts):
             if not isinstance(text, str):
                 raise ValueError(
@@ -473,6 +530,7 @@ def iter_shuffled_parquet_batches(parquet_paths, rng):
                 )
         rng.shuffle(texts)
         yield texts
+        del texts
 
 
 def iter_training_texts(
@@ -530,6 +588,8 @@ def iter_training_texts(
                 yield accepted
             if nchars >= max_chars:
                 return
+        del batch
+        doc = doc_text = accepted = None
 
     if ndocs == 0:
         raise RuntimeError(
@@ -544,6 +604,7 @@ def iter_manifest_training_texts(
     doc_cap,
     sampling_seed=42,
     stats=None,
+    memory_limit_bytes=None,
 ):
     aggregate = {
         "effective_chars": 0,
@@ -558,7 +619,9 @@ def iter_manifest_training_texts(
     for dataset in manifest["datasets"]:
         dataset_stats = {}
         yield from iter_training_texts(
-            iter_shuffled_parquet_batches(dataset["paths"], rng),
+            iter_shuffled_parquet_batches(
+                dataset["paths"], rng, memory_limit_bytes=memory_limit_bytes
+            ),
             max_chars=dataset["char_budget"],
             doc_cap=doc_cap,
             stats=dataset_stats,
@@ -813,10 +876,34 @@ def main(argv=None):
         if args.data_audit_report
         else []
     )
+    resource_preflight = tokenizer_training_resource_preflight(
+        memory_budget_gib=args.memory_preflight_gib,
+    )
+    safe_budget = native_training_memory_limit(resource_preflight)
+    # The iterator retains a row group while RustBPE builds its vocabulary.
+    corpus_limit = None if safe_budget is None else max(1, safe_budget // 4)
+    rust_limit = None if safe_budget is None else safe_budget - corpus_limit
+    if rust_limit == 0:
+        raise ValueError("Memory budget is too small to fund both Parquet input and RustBPE")
+    resource_preflight["corpus_input_limit_bytes"] = corpus_limit
+    resource_preflight["rustbpe_limit_bytes"] = rust_limit
+    preflight_status = (
+        "REPORT_ONLY" if resource_preflight["safe_budget_bytes"] == 0 else "ESTIMATE_LIMITS_ENABLED"
+    )
+    print(
+        "Memory limit: "
+        f"safe_budget={format_gib(resource_preflight['safe_budget_bytes'])}, "
+        f"budget_source={resource_preflight['budget_source']}, "
+        f"available_ram={format_gib(resource_preflight['available_ram_bytes'])}, "
+        f"free_swap={format_gib(resource_preflight['free_swap_bytes'])}, "
+        f"status={preflight_status}",
+        flush=True,
+    )
     dry_run_summary = dry_run_corpus_manifest(
         corpus_manifest,
         doc_cap=args.doc_cap,
         require_char_budgets=args.dry_run,
+        memory_limit_bytes=corpus_limit,
     )
     print(
         "Corpus manifest: "
@@ -849,21 +936,6 @@ def main(argv=None):
             ),
             flush=True,
         )
-    resource_preflight = tokenizer_training_resource_preflight(
-        memory_budget_gib=args.memory_preflight_gib,
-    )
-    preflight_status = (
-        "REPORT_ONLY" if resource_preflight["safe_budget_bytes"] == 0 else "ENFORCED_BY_RUST"
-    )
-    print(
-        "Memory limit: "
-        f"safe_budget={format_gib(resource_preflight['safe_budget_bytes'])}, "
-        f"budget_source={resource_preflight['budget_source']}, "
-        f"available_ram={format_gib(resource_preflight['available_ram_bytes'])}, "
-        f"free_swap={format_gib(resource_preflight['free_swap_bytes'])}, "
-        f"status={preflight_status}",
-        flush=True,
-    )
     manifest_time = time.perf_counter() - manifest_started
     print(f"Manifest/input validation time: {manifest_time:.2f}s", flush=True)
     if args.dry_run:
@@ -883,6 +955,7 @@ def main(argv=None):
         doc_cap=args.doc_cap,
         sampling_seed=args.sampling_seed,
         stats=stats,
+        memory_limit_bytes=corpus_limit,
     )
 
     print_stage(4, 6, "building tokenizer vocabulary")
@@ -890,7 +963,7 @@ def main(argv=None):
     tokenizer = RustBPETokenizer.train_from_iterator(
         corpus_text_iter,
         args.vocab_size,
-        memory_limit_bytes=native_training_memory_limit(resource_preflight),
+        memory_limit_bytes=rust_limit,
         pretokenizer=args.pretokenizer,
         buffer_size=args.native_buffer_size,
     )
