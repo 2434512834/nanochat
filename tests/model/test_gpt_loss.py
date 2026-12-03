@@ -49,6 +49,30 @@ def test_loss_options_default_to_full_baseline():
     assert LossOptions().implementation == "full"
 
 
+@pytest.mark.parametrize("implementation", ["full", "valid_only", "chunked", "chunked_valid_only"])
+def test_weighted_mean_uses_fractional_total_weight(implementation):
+    hidden = torch.tensor([[[1.0, 0.0]]])
+    weight = torch.tensor([[1.0, 2.0], [0.0, 1.0]])
+    targets = torch.tensor([[0]])
+    loss = compute_language_model_loss(
+        ToyProjector(weight), hidden, targets, LossOptions(implementation=implementation),
+        training=False, token_weights=torch.tensor([[0.2]]),
+    )
+    torch.testing.assert_close(loss, F.cross_entropy(torch.tensor([[1.0, 2.0]]), targets.flatten()))
+
+
+def test_empty_chunked_valid_only_loss_remains_differentiable():
+    hidden = torch.ones(1, 2, 2, requires_grad=True)
+    weight = torch.ones(2, 3, requires_grad=True)
+    loss = compute_language_model_loss(
+        ToyProjector(weight), hidden, torch.full((1, 2), -1, dtype=torch.long),
+        LossOptions(implementation="chunked_valid_only"), training=True,
+    )
+    loss.backward()
+    torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
+    torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+
 def test_weighted_loss_matches_manual_cross_entropy():
     hidden = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]])
     weight = torch.tensor([[2.0, 0.0, -1.0], [0.0, 3.0, 1.0]])

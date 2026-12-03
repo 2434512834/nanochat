@@ -41,6 +41,20 @@ def test_only_qwen3_pretokenizer_is_supported():
         split_pattern_for_pretokenizer("unsupported")
 
 
+def test_tokenizer_samples_reproducible_windows_beyond_document_start(tmp_path):
+    path = tmp_path / "long.parquet"
+    text = "e\u0301" + "0123456789" * 10
+    pq.write_table(pa.table({"text": [text]}), path)
+    manifest = {
+        "datasets": [{"name": "long", "domain": "zh", "weight": 1, "paths": [path], "char_budget": 8}]
+    }
+    sampled = list(iter_manifest_training_texts(manifest, doc_cap=8, sampling_seed=42))
+    assert sampled == list(iter_manifest_training_texts(manifest, doc_cap=8, sampling_seed=42))
+    assert len(sampled[0]) == 8
+    assert sampled[0] in "é" + text[2:]
+    assert sampled[0] != tokenizer_document_window(text, 8)
+
+
 def test_compression_counts_literal_control_markers_as_ordinary_text():
     class ByteTokenizer:
         normalize_text = staticmethod(lambda text: text)

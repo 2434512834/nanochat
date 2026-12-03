@@ -18,7 +18,7 @@ from nanochat.runtime.checkpoint_manager import (
     parse_checkpoint_step,
     serialize_gpt_config,
 )
-from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
+from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
 from nanochat.data_quality.data_integrity import (
     local_data_content_identity,
     validate_local_data_content_identity,
@@ -279,7 +279,9 @@ def main(argv=None):
     if args.resume and args.resume_from:
         parser.error("--resume and --resume-from are mutually exclusive")
 
-    device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+    if COMPUTE_DTYPE == torch.float16:
+        raise SystemExit("float16 RM training requires GradScaler; use bfloat16 or float32")
+    device_type = provisional_device_type
     _ddp, ddp_rank, _local_rank, world_size, device = compute_init(device_type, seed=args.seed)
     if world_size != 1:
         raise SystemExit("chat_rm currently supports single-rank training only")

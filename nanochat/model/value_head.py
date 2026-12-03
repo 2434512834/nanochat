@@ -12,14 +12,18 @@ def last_valid_indices(valid_mask):
         raise ValueError("valid_mask must be boolean with shape (batch, time)")
     if valid_mask.shape[1] < 1:
         raise ValueError("valid_mask must have a non-empty time dimension")
-    if not torch.all(valid_mask.any(dim=-1)):
-        raise ValueError("each row needs at least one valid position")
     positions = torch.arange(
         valid_mask.shape[1],
         device=valid_mask.device,
         dtype=torch.long,
     ).expand_as(valid_mask)
-    return positions.masked_fill(~valid_mask, -1).amax(dim=-1)
+    indices = positions.masked_fill(~valid_mask, -1).amax(dim=-1)
+    has_valid_positions = (indices >= 0).all()
+    if valid_mask.device.type == "cuda":
+        torch._assert_async(has_valid_positions, "each row needs at least one valid position")
+    elif not bool(has_valid_positions):
+        raise ValueError("each row needs at least one valid position")
+    return indices
 
 
 class ValueHead(nn.Module):

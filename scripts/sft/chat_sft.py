@@ -348,8 +348,12 @@ parser.add_argument(
 parser.add_argument(
     "--warmup-ratio",
     type=float,
-    default=0.0,
-    help="fraction of iterations that linearly warm from --init-lr-frac to base LR",
+    default=None,
+    help="fraction of training spent warming up from --init-lr-frac (new runs: 0.05)",
+)
+parser.add_argument(
+    "--lr-scale", type=float, default=None,
+    help="multiply all SFT learning rates by this factor (new runs: 1.0)",
 )
 parser.add_argument(
     "--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown"
@@ -609,10 +613,12 @@ def main(resources):
         parser.error(str(exc))
     try:
         validate_fractional_lr_schedule(
-            args.warmup_ratio,
+            args.warmup_ratio if args.warmup_ratio is not None else (0.0 if args.resume else 0.05),
             args.warmdown_ratio,
             args.final_lr_frac,
         )
+        if args.lr_scale is not None and (not math.isfinite(args.lr_scale) or args.lr_scale <= 0):
+            raise ValueError("--lr-scale must be positive and finite")
         require_positive_int(args.loss_chunk_size, "--loss-chunk-size")
         validate_loss_regularization(args.label_smoothing, args.z_loss_coeff)
     except ValueError as exc:
@@ -845,6 +851,13 @@ def main(resources):
     pretrain_user_config = meta.get("user_config", {})
     if not isinstance(pretrain_user_config, dict):
         pretrain_user_config = {}
+    if args.warmup_ratio is None:
+        args.warmup_ratio = pretrain_user_config.get("warmup_ratio", 0.0) if args.resume else 0.05
+    if args.lr_scale is None:
+        args.lr_scale = pretrain_user_config.get("lr_scale", 1.0) if args.resume else 1.0
+    validate_fractional_lr_schedule(args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
+    if not math.isfinite(args.lr_scale) or args.lr_scale <= 0:
+        raise ValueError("SFT checkpoint lr_scale must be positive and finite")
     pretrain_model_config = meta.get("model_config", {})
     optimizer_selection = resolve_optimizer_selection(
         optimizer_impl=args.optimizer_impl,
@@ -974,7 +987,7 @@ def main(resources):
     token_bytes = get_token_bytes_for_tokenizer(tokenizer, device=device)
 
     # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
-    # Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
+    # SFT uses zero decay for Muon and its companion AdamW groups.
     if args.optimizer_impl == "adamw":
         optimizer = build_adamw_optimizer(
             orig_model,
@@ -1303,6 +1316,8 @@ def main(resources):
         else {key: value for key, value in sft_mixture_plan.items() if key != "config_path"}
     )
     sft_configuration = vars(args).copy()
+    if args.lr_scale == 1.0:
+        del sft_configuration["lr_scale"]
     if args.grad_clip_norm == 0:
         del sft_configuration["grad_clip_norm"]
     if not args.isolate_conversations:
@@ -1726,7 +1741,7 @@ def main(resources):
     # Same shape as base_train but uses progress (0→1) instead of absolute step counts,
     # because SFT doesn't always know num_iterations in advance (dataset-driven stopping).
     def get_lr_multiplier(progress, *, dataset_single_step=False):
-        return fractional_warmup_warmdown_multiplier(
+        return args.lr_scale * fractional_warmup_warmdown_multiplier(
             progress,
             init_fraction=args.init_lr_frac,
             warmup_fraction=args.warmup_ratio,

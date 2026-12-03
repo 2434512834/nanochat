@@ -17,7 +17,7 @@ from nanochat.runtime.checkpoint_manager import (
     parse_checkpoint_step,
     serialize_gpt_config,
 )
-from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
+from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
 from nanochat.data_quality.data_integrity import local_data_content_identity
 from tools.hardware_presets.hardware_optimizations import (
     HARDWARE_PRESETS,
@@ -190,7 +190,9 @@ def main(argv=None):
     if args.eval_every < 0 or args.eval_examples < 0 or args.save_every < 0:
         parser.error("--eval-every, --eval-examples and --save-every must be non-negative")
 
-    device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+    if COMPUTE_DTYPE == torch.float16:
+        raise SystemExit("float16 PRM training requires GradScaler; use bfloat16 or float32")
+    device_type = provisional_device_type
     _ddp, ddp_rank, _local_rank, world_size, device = compute_init(device_type, seed=args.seed)
     if world_size != 1 or ddp_rank != 0:
         raise SystemExit("chat_prm currently supports single-rank training only")

@@ -16,11 +16,13 @@ def normalize_tokenizer_text(text):
     return unicodedata.normalize("NFC", text)
 
 
-def tokenizer_document_window(text, doc_cap):
-    """Use the same normalized, capped text for corpus budgets and BPE training."""
+def tokenizer_document_window(text, doc_cap, *, rng=None):
+    """Cap NFC text, optionally sampling its start with the caller's seeded RNG."""
     if isinstance(doc_cap, bool) or not isinstance(doc_cap, int) or doc_cap < 1:
         raise ValueError("doc_cap must be a positive integer")
-    return normalize_tokenizer_text(text)[:doc_cap]
+    text = normalize_tokenizer_text(text)
+    start = rng.randrange(len(text) - doc_cap + 1) if rng is not None and len(text) > doc_cap else 0
+    return text[start : start + doc_cap]
 
 
 TEXT_PROFILE_PROSE = "prose"

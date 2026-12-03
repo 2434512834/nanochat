@@ -31,7 +31,7 @@ def _dedupe(parameters):
     seen = set()
     for parameter in parameters:
         parameter_id = id(parameter)
-        if parameter_id not in seen:
+        if parameter.requires_grad and parameter_id not in seen:
             seen.add(parameter_id)
             unique.append(parameter)
     return unique
@@ -179,9 +179,12 @@ def build_adamw_optimizer(
         raise ValueError("fused must be 'off', 'on', or 'auto'")
 
     parameter_groups = _parameter_groups(model)
+    parameters = [parameter for group in parameter_groups for parameter in group]
+    if not parameters:
+        raise ValueError("AdamW requires at least one trainable parameter")
     param_groups = [
         {
-            "params": [parameter for group in parameter_groups for parameter in group],
+            "params": parameters,
             "kind": "adamw",
             "lr": lr,
             "betas": (0.9, 0.95),
@@ -211,6 +214,9 @@ def build_muon_optimizer(
     matrix_lr=0.02,
     matrix_weight_decay=0.0,
     non_matrix_weight_decay=None,
+    embedding_weight_decay=None,
+    unembedding_weight_decay=None,
+    scalar_weight_decay=None,
     extensions=(),
     compile_optimizer=True,
 ):
@@ -250,14 +256,14 @@ def build_muon_optimizer(
         if parameters:
             param_groups.append({"params": parameters, **options})
 
-    if non_matrix_weight_decay is None:
-        scalar_weight_decay = 0.0
-        embedding_weight_decay = 0.001
-        unembedding_weight_decay = 0.01
-    else:
-        scalar_weight_decay = float(non_matrix_weight_decay)
-        embedding_weight_decay = float(non_matrix_weight_decay)
-        unembedding_weight_decay = float(non_matrix_weight_decay)
+    def group_decay(name, override, default):
+        if override is not None:
+            return _finite_nonnegative(name, override)
+        return default if non_matrix_weight_decay is None else non_matrix_weight_decay
+
+    embedding_weight_decay = group_decay("embedding_weight_decay", embedding_weight_decay, 0.001)
+    unembedding_weight_decay = group_decay("unembedding_weight_decay", unembedding_weight_decay, 0.01)
+    scalar_weight_decay = group_decay("scalar_weight_decay", scalar_weight_decay, 0.0)
     lr_scale = (model.config.n_embd / 768) ** -0.5
     print0(
         "Scaling the LR for the AdamW parameters "
@@ -302,6 +308,8 @@ def build_muon_optimizer(
             use_variance_reduction="variance_reduction" in extensions,
             use_cautious_decay="cautious_decay" in extensions,
         )
+    if not param_groups:
+        raise ValueError("Muon requires at least one trainable parameter")
     _validate_optimizer_parameter_coverage(model, param_groups)
     return _mark_initial_lrs(MuonAdamW(param_groups, compile_step=compile_optimizer))
 

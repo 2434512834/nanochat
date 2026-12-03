@@ -77,7 +77,7 @@ def _reduce(losses, valid, reduction, weights=None):
         if weights is None
         else weights.sum(dtype=torch.float32)
     )
-    mean_loss = total_loss / denominator.clamp(min=1)
+    mean_loss = total_loss / torch.where(denominator > 0, denominator, 1.0)
     zero_loss = total_loss * 0.0
     return torch.where(denominator > 0, mean_loss, zero_loss)
 
@@ -172,17 +172,7 @@ def _bounded_z_loss(log_z, clamp):
     )
 
 
-def _chunked_loss(project, hidden, targets, options, training, *, loss_mask=None, token_weights=None):
-    flat_hidden = hidden.reshape(-1, hidden.size(-1))
-    flat_targets = targets.reshape(-1)
-    flat_loss_mask = None if loss_mask is None else loss_mask.reshape(-1)
-    flat_token_weights = None if token_weights is None else token_weights.reshape(-1)
-    valid, flat_weights = _prepare_loss_modifiers(
-        flat_targets,
-        options,
-        loss_mask=flat_loss_mask,
-        token_weights=flat_token_weights,
-    )
+def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, valid, flat_weights):
     valid_only = options.implementation == "chunked_valid_only"
     loss_hidden = flat_hidden[valid] if valid_only else flat_hidden
     loss_targets = flat_targets[valid] if valid_only else flat_targets
@@ -199,6 +189,9 @@ def _chunked_loss(project, hidden, targets, options, training, *, loss_mask=None
             chunk_targets,
             options,
         )
+
+    if loss_targets.numel() == 0:
+        return _reduce(project_chunk(loss_hidden, loss_targets), valid, options.reduction, loss_weights)
 
     if options.reduction != "none":
         total_loss = flat_hidden.new_zeros((), dtype=torch.float32)
@@ -242,15 +235,13 @@ def _chunked_loss(project, hidden, targets, options, training, *, loss_mask=None
             return total_loss
         return torch.where(
             total_count > 0,
-            total_loss / total_count.clamp(min=1).to(total_loss.dtype),
+            total_loss / torch.where(total_count > 0, total_count, 1.0),
             total_loss * 0.0,
         )
-    token_losses = torch.cat(losses) if losses else project_chunk(loss_hidden, loss_targets)
-    if options.reduction == "none":
-        valid_losses = token_losses[loss_valid]
-        valid_weights = None if loss_weights is None else loss_weights[loss_valid]
-        return _reduce(valid_losses, valid, "none", valid_weights)
-    return _reduce(token_losses[loss_targets != options.ignore_index], valid, options.reduction)
+    token_losses = torch.cat(losses)
+    valid_losses = token_losses[loss_valid]
+    valid_weights = None if loss_weights is None else loss_weights[loss_valid]
+    return _reduce(valid_losses, valid, "none", valid_weights)
 
 
 def compute_language_model_loss(
@@ -306,18 +297,18 @@ def compute_language_model_loss(
             weights=flat_weights,
         )
 
+    flat_hidden = hidden.reshape(-1, hidden.size(-1))
     if options.implementation in {"chunked", "chunked_valid_only"}:
         return _chunked_loss(
             project,
-            hidden,
-            targets,
+            flat_hidden,
+            flat_targets,
             options,
             training,
-            loss_mask=loss_mask,
-            token_weights=token_weights,
+            valid=valid,
+            flat_weights=flat_weights,
         )
 
-    flat_hidden = hidden.reshape(-1, hidden.size(-1))
     if options.implementation == "valid_only":
         logits = project(flat_hidden[valid], upcast=True)
         losses = _unreduced_loss(logits, flat_targets[valid], options)

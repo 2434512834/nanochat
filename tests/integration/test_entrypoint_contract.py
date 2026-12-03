@@ -1,6 +1,7 @@
 """Check module and documented CLI references without requiring a GPU."""
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -13,6 +14,24 @@ PACKAGES = ("nanochat", "scripts", "tasks", "tools", "chat", "data")
 
 
 class EntrypointContractTests(unittest.TestCase):
+    def test_reward_training_rejects_fp16_before_loading_data(self):
+        for module, data_flag in (
+            ("scripts.preference.chat_rm", "--preference-train"),
+            ("scripts.prm.chat_prm", "--process-train"),
+        ):
+            with self.subTest(module=module):
+                result = subprocess.run(
+                    [sys.executable, "-m", module, data_flag, "unused.jsonl",
+                     "--device-type=cpu", "--hardware-preset=off"],
+                    cwd=ROOT,
+                    env={**os.environ, "NANOCHAT_DTYPE": "float16"},
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("training requires GradScaler", result.stderr)
+
     def test_rl_rejects_reward_guards_without_matching_reward_source(self):
         for flags, message in (
             (("--fail-on-reward-overoptimization",), "requires --reward-source=reward_model or hybrid"),

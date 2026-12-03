@@ -448,14 +448,6 @@ def _validate_training_batch(batch):
         raise ValueError(f"Tokenizer training batch must be iterable, got {type(batch).__name__}")
 
 
-def _normalized_document_window(
-    doc,
-    doc_cap,
-):
-    """Normalize first, then select a deterministic bounded document window."""
-    return tokenizer_document_window(doc, doc_cap)
-
-
 def iter_shuffled_parquet_batches(parquet_paths, rng):
     row_groups = []
     for path in sorted(parquet_paths):
@@ -480,6 +472,8 @@ def iter_training_texts(
     max_chars,
     doc_cap,
     stats=None,
+    *,
+    window_rng=None,
 ):
     """Yield at most ``max_chars`` from normalized, bounded documents."""
     nchars = 0
@@ -509,7 +503,7 @@ def iter_training_texts(
                 raise ValueError(
                     f"Tokenizer training documents must be str, got {type(doc).__name__}"
                 )
-            doc_text = _normalized_document_window(doc, doc_cap)
+            doc_text = tokenizer_document_window(doc, doc_cap, rng=window_rng)
             source_docs += 1
             source_chars += len(doc_text)
             if not doc_text:
@@ -549,6 +543,7 @@ def iter_manifest_training_texts(
     }
 
     rng = random.Random(sampling_seed)
+    window_rng = random.Random(f"document_window:{sampling_seed}")
     for dataset in manifest["datasets"]:
         dataset_stats = {}
         yield from iter_training_texts(
@@ -556,6 +551,7 @@ def iter_manifest_training_texts(
             max_chars=dataset["char_budget"],
             doc_cap=doc_cap,
             stats=dataset_stats,
+            window_rng=window_rng,
         )
         dataset_report = {
             "name": dataset["name"],
@@ -911,7 +907,7 @@ def main(argv=None):
     metadata = {
         "doc_cap": args.doc_cap,
         "sampling_seed": args.sampling_seed,
-        "sampling_method": "shuffled_row_groups_and_rows_v1",
+        "sampling_method": "shuffled_row_groups_rows_and_random_document_windows_v2",
         "native_buffer_size": args.native_buffer_size,
         "max_chars": args.max_chars,
         "observed_effective_chars": stats.get("effective_chars", 0),

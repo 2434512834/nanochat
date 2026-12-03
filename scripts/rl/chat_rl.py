@@ -76,7 +76,7 @@ from nanochat.data_quality.multidomain import (
     require_held_out_split,
     reward_for_verification,
 )
-from nanochat.model.optimizer_config import resolve_optimizer_selection
+from nanochat.model.optimizer_config import resolve_muon_compile, resolve_optimizer_selection
 from nanochat.runtime.paths import get_base_dir
 from nanochat.post_training.reasoning import (
     extract_final_answer,
@@ -455,6 +455,10 @@ parser.add_argument(
 )
 parser.add_argument(
     "--weight-decay", type=float, default=0.0, help="weight decay for all policy parameter groups"
+)
+parser.add_argument(
+    "--compile-optimizer", action=argparse.BooleanOptionalAction, default=None,
+    help="compile Muon optimizer updates; default is off for new runs",
 )
 parser.add_argument(
     "--init-lr-frac", type=float, default=0.05, help="initial LR as fraction of base LR"
@@ -1303,6 +1307,12 @@ def main(resources):
     # -----------------------------------------------------------------------------
     # Training loop
 
+    optimizer_compile = resolve_muon_compile(
+        args.compile_optimizer,
+        checkpoint_configuration=(meta.get("training_contract") or {}).get("configuration", {})
+        if args.resume else None,
+    )
+    user_config["compile_optimizer"] = args.optimizer_impl == "muon" and optimizer_compile
     # Resolve the concrete policy optimizer before freezing the exact-resume
     # contract. ``adamw_fused=auto`` is a policy setting; the runtime boolean records
     # whether this PyTorch/device combination actually enabled the fused kernel.
@@ -1321,6 +1331,7 @@ def main(resources):
             matrix_lr=args.matrix_lr,
             matrix_weight_decay=args.weight_decay,
             non_matrix_weight_decay=args.weight_decay,
+            compile_optimizer=optimizer_compile,
         )
     policy_optimizer_contract = {
         "schema": RL_POLICY_OPTIMIZER_SCHEMA,
@@ -1345,9 +1356,14 @@ def main(resources):
         "save_every",
         "resume",
     }
+    rl_configuration = vars(args).copy()
+    del rl_configuration["compile_optimizer"]
+    # A missing field represents the compiled behavior of legacy checkpoints.
+    if args.optimizer_impl == "muon" and not optimizer_compile:
+        rl_configuration["compile_optimizer"] = False
     rl_training_contract = build_training_contract(
         "chat_rl",
-        vars(args),
+        rl_configuration,
         runtime={
             "rl_method": RL_METHOD,
             "reasoning_evidence_level": "experimental_format_reward_not_capability_evidence",

@@ -328,13 +328,9 @@ def estimate_training_memory(
     # across layers, batches and attention heads, but become material at 1M.
     training_rope_cache_bytes = config.sequence_len * head_dim * compute_bytes
 
-    # Embeddings are cast to the compute dtype except in fp16 training, where
-    # GradScaler requires fp32 embedding gradients. All Linear/scalar weights
-    # remain fp32 master parameters.
-    # FSDP2 keeps fp32 master shards for every parameter and uses its mixed-
-    # precision policy only for unsharded compute/all-gather tensors. The
-    # legacy Muon path continues storing embeddings in the compute dtype.
-    embedding_bytes = 4 if dtype == "fp16" or distributed_backend == "fsdp2" else compute_bytes
+    # Reserve FP32 embeddings for new BASE AdamW runs, FSDP2 masters and FP16
+    # training. Legacy checkpoints may use less memory when resumed.
+    embedding_bytes = 4 if dtype == "fp16" or optimizer_impl == "adamw" else compute_bytes
     replicated_param_bytes = (
         counts["wte"] * embedding_bytes + (counts["lm_head"] + counts["scalars"]) * 4
     )
@@ -353,9 +349,7 @@ def estimate_training_memory(
     if optimizer_impl == "adamw":
         optimizer_unsharded = tp_local_parameter_bytes * 2
     else:
-        adam_state_unsharded = (
-            counts["wte"] * embedding_bytes * 2 + (counts["lm_head"] + counts["scalars"]) * 4 * 2
-        )
+        adam_state_unsharded = (counts["wte"] + counts["lm_head"] + counts["scalars"]) * 4 * 2
         muon_state_unsharded = (
             counts["matrix_parameters"] * 4 * muon_state_multiplier / tensor_parallel_size
         )
@@ -596,7 +590,7 @@ def estimate_training_memory(
         "assumptions": [
             "analytical estimate, not a measured CUDA peak",
             "Linear/scalar master parameters and gradients use fp32",
-            "legacy token embeddings use compute dtype except fp16; FSDP2 keeps fp32 token-embedding master shards",
+            "embedding estimates reserve fp32 for AdamW and fp16 training; Muon companion AdamW moments use fp32",
             "Muon state uses a configurable conservative multiplier",
             "activation storage is an equivalent residual-stream multiplier and depends on compiler/kernel behavior",
             "loss/logit workspace includes padded compute-dtype projection plus two cropped fp32 vocabulary tensors",

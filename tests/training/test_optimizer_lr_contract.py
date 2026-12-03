@@ -2,8 +2,36 @@ import copy
 
 import torch
 
+from nanochat.model.gpt import GPT
+from nanochat.model.gpt_config import GPTConfig
+from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
+from nanochat.model.optim import MuonAdamW
 from nanochat.post_training.rl_objective import token_level_policy_gradient_sum
 from nanochat.runtime.schedules import apply_lr_multiplier, token_clock_warmup_warmdown_multiplier
+
+
+def test_muon_non_matrix_decay_overrides_are_independent():
+    model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=2, n_kv_head=2, n_embd=16))
+
+    def decays(optimizer):
+        return {
+            id(parameter): group["weight_decay"]
+            for group in optimizer.param_groups
+            for parameter in group["params"]
+        }
+
+    defaults = decays(build_muon_optimizer(model, compile_optimizer=False))
+    assert defaults[id(model.transformer.wte.weight)] == 0.001
+    assert defaults[id(model.lm_head.weight)] == 0.01
+    optimizer = build_muon_optimizer(
+        model, compile_optimizer=False, matrix_weight_decay=0.2,
+        embedding_weight_decay=0.0, unembedding_weight_decay=0.03, scalar_weight_decay=0.04,
+    )
+    overrides = decays(optimizer)
+    assert overrides[id(model.transformer.wte.weight)] == 0.0
+    assert overrides[id(model.lm_head.weight)] == 0.03
+    assert all(overrides[id(param)] == 0.04 for param in model.final_norm.parameters())
+    assert {group["weight_decay"] for group in optimizer.param_groups if group["kind"] == "muon"} == {0.2}
 
 
 def test_adamw_zero_lr_changes_state_but_not_weights():
@@ -20,6 +48,31 @@ def test_adamw_zero_lr_changes_state_but_not_weights():
     apply_lr_multiplier(optimizer.param_groups, 1.0)
     optimizer.step()
     assert not torch.equal(parameter.detach(), before)
+
+
+def test_gpt_optimizers_exclude_frozen_parameters():
+    model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=2, n_kv_head=2, n_embd=16))
+    model.transformer.wte.requires_grad_(False)
+    model.transformer.h[0].requires_grad_(False)
+    expected = {id(param) for param in model.parameters() if param.requires_grad}
+    for optimizer in (
+        build_adamw_optimizer(model, lr=0.01),
+        build_muon_optimizer(model, compile_optimizer=False),
+    ):
+        assert {id(p) for group in optimizer.param_groups for p in group["params"]} == expected
+
+
+def test_muon_resume_preserves_fp32_adamw_moments_on_bf16_parameter():
+    param = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+    optimizer = MuonAdamW([{"params": [param], "kind": "adamw"}], compile_step=False)
+    moment = torch.tensor([0.1234567, 0.9876543])
+    optimizer.state[param].update(step=1, exp_avg=moment, exp_avg_sq=moment.square())
+    saved = optimizer.state_dict()
+    restored_param = torch.nn.Parameter(param.detach().clone())
+    restored = MuonAdamW([{"params": [restored_param], "kind": "adamw"}], compile_step=False)
+    restored.load_state_dict(saved)
+    torch.testing.assert_close(restored.state[restored_param]["exp_avg"], moment, rtol=0, atol=0)
+    torch.testing.assert_close(restored.state[restored_param]["exp_avg_sq"], moment.square(), rtol=0, atol=0)
 
 
 def test_reinforce_policy_and_value_head_optimizer_updates():

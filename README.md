@@ -153,7 +153,7 @@ python -m tasks.base.pretrain_data_audit \
 - `token_bytes.i32le` 是 BPB/eval 和训练统计使用的 token 字节长度 sidecar，不参与 BPE merge 学习，但会随分词器 artifact 一起校验。
 
 运行时把三个 JSON sidecar 与 `token_bytes.i32le` 作为一个认证 bundle 加载。
-新训练默认使用 `qwen3`，执行 NFC 后直接用 Qwen3 正则预切分。各语料按 manifest 权重分配字符预算，再用 `--sampling-seed` 对行组及组内行洗牌，默认种子为 42。
+新训练默认使用 `qwen3`，执行 NFC 后直接用 Qwen3 正则预切分。各语料按 manifest 权重分配字符预算。`--sampling-seed`（默认 42）控制行组和组内行洗牌，以及长文档内的可复现随机窗口。窗口长度仍受 `--doc-cap` 限制，采样方法写入 tokenizer 元数据。
 预分词仅支持 `qwen3`，即 `NFC → Qwen3 regex → BPE merge ranks`。旧的非正则预分词产物不再支持加载，需要重新训练分词器和依赖该词表的模型。
 评测按普通文本编码统计压缩率。评测 manifest 拒绝重复路径或 NFC 规范化后相同的样本，`zh` 样本的非空白字符至少有 20% 是汉字。
 JSON 拒绝重复键/非有限数；语义指纹绑定同一份已读取的 sidecar 和前端契约，并在
@@ -360,6 +360,18 @@ BASE 数据混合配置只能引用已审计训练 shard。`weight` 是整数语
 checkpoint metadata。
 
 中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `tasks.sft.sft_audit`。
+
+新 SFT 训练默认用前 5% 的进度将学习率从峰值的 80% 线性升到峰值。`--lr-scale`
+可缩放整条曲线，例如 `--lr-scale 0.3`。精确续训默认沿用 checkpoint 记录的预热比例和倍率。
+
+BASE 使用 Muon 时，`--weight-decay`（也可写 `--matrix-weight-decay`）控制矩阵组的
+调度衰减。Embedding、输出头和标量组的固定衰减分别由 `--embedding-weight-decay`、
+`--unembedding-weight-decay` 和 `--scalar-weight-decay` 控制，默认分别为 0.001、
+0.01 和 0。标准 AdamW 使用全局 `--weight-decay`。
+
+新 DPO 和 RL 运行默认关闭 Muon 更新编译，可用 `--compile-optimizer` 显式启用。
+精确续训沿用 checkpoint 设置，旧 Muon checkpoint 沿用原有编译行为。
+RM 和 PRM 使用 BF16 或 FP32，启动时会拒绝 FP16。
 
 本地 SFT 和对应审计在未指定清洗模式时使用 `layout`，统一换行并保留缩进、空白和字符宽度。纯对话可显式选 `prose`，需要全角 ASCII 转换的代码或数学语料可选 `code_math`。直接训练使用 `--local-sft-text-profile`，独立审计使用 `--text-profile`，混合配置使用每个数据源的 `text_profile`。
 

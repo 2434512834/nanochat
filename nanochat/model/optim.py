@@ -308,20 +308,20 @@ class MuonAdamW(torch.optim.Optimizer):
     def load_state_dict(self, state_dict: dict) -> None:
         """Restore optimizer state while keeping AdamW moments in fp32."""
         super().load_state_dict(state_dict)
-        # torch.optim.Optimizer restores floating-point state using the parameter
-        # dtype. Undo that policy for low-precision AdamW parameters so resumed
-        # training has the same fp32 master moments as a fresh run.
-        for group in self.param_groups:
+        # PyTorch's restore may round saved FP32 moments to the parameter dtype.
+        # Read the original saved values before that rounding can affect resume.
+        for group, saved_group in zip(self.param_groups, state_dict["param_groups"], strict=True):
             if group.get("kind") != "adamw":
                 continue
-            for p in group["params"]:
+            for p, saved_id in zip(group["params"], saved_group["params"], strict=True):
                 state = self.state.get(p)
                 if not state:
                     continue
+                saved_state = state_dict["state"].get(saved_id, {})
                 for key in ("exp_avg", "exp_avg_sq"):
                     value = state.get(key)
                     if isinstance(value, Tensor) and value.dtype != torch.float32:
-                        state[key] = value.float()
+                        state[key] = saved_state[key].to(device=p.device, dtype=torch.float32, copy=True)
 
     def _reduce_adamw(
         self,

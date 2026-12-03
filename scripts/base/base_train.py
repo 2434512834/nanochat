@@ -378,11 +378,21 @@ parser.add_argument(
     help="learning rate for unembedding parameters (Adam)",
 )
 parser.add_argument(
-    "--weight-decay",
+    "--weight-decay", "--matrix-weight-decay",
     type=float,
     default=0.0,
-    help="matrix weight decay; zero by default until the optimizer/scale recipe is validated",
+    help="scheduled Muon matrix decay, or global decay with standard AdamW (default: 0)",
 )
+MUON_DECAY_FLAGS = (
+    ("embedding_weight_decay", "--embedding-weight-decay", 0.001),
+    ("unembedding_weight_decay", "--unembedding-weight-decay", 0.01),
+    ("scalar_weight_decay", "--scalar-weight-decay", 0.0),
+)
+for decay_group, decay_flag, decay_default in MUON_DECAY_FLAGS:
+    parser.add_argument(
+        decay_flag, type=float, default=None,
+        help=f"constant decay for the Muon optimizer's {decay_group} group (default: {decay_default:g})",
+    )
 parser.add_argument(
     "--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)"
 )
@@ -1001,6 +1011,11 @@ def main(resources):
             (
                 ("--weight-decay", args.weight_decay),
                 ("--grad-clip-norm", args.grad_clip_norm),
+                *(
+                    (flag, getattr(args, name))
+                    for name, flag, _ in MUON_DECAY_FLAGS
+                    if getattr(args, name) is not None
+                ),
             )
         )
     except ValueError as exc:
@@ -1924,7 +1939,8 @@ def main(resources):
                     f"Cannot resume: checkpoint {attribute} must be positive"
                 )
             requested_value = getattr(args, attribute)
-            if cli_option_was_provided(option) and not math.isclose(
+            options = (option, "--matrix-weight-decay") if option == "--weight-decay" else (option,)
+            if cli_option_was_provided(*options) and not math.isclose(
                 requested_value,
                 saved_value,
                 rel_tol=1e-12,
@@ -1937,6 +1953,13 @@ def main(resources):
 
         inherit_optimizer_number("weight_decay", "--weight-decay")
         inherit_optimizer_number("grad_clip_norm", "--grad-clip-norm")
+        for name, flag, default in MUON_DECAY_FLAGS:
+            if source_user_config.get(name) is not None:
+                inherit_optimizer_number(name, flag)
+            elif getattr(args, name) is not None:
+                if getattr(args, name) != default:
+                    raise SystemExit(f"Cannot resume with {flag}; checkpoint uses {default:g}")
+                setattr(args, name, None)
 
         try:
             saved_muon_extensions = normalize_muon_extensions(
@@ -2288,7 +2311,11 @@ def main(resources):
         device=device
     )  # 2) All tensors get storage on target device but with uninitialized (garbage) data
     model.init_weights(
-        embedding_dtype=torch.float32 if fsdp2_enabled else None
+        embedding_dtype=(
+            torch.float32
+            if fsdp2_enabled or (not resuming and args.optimizer_impl == "adamw")
+            else None
+        )
     )  # 3) Initialize local shards; FSDP2 keeps fp32 masters
     if resuming and not fsdp2_enabled:
         model.load_state_dict(model_data, strict=True, assign=True)
@@ -2304,24 +2331,31 @@ def main(resources):
         dtype=COMPUTE_DTYPE,
         head_dim=model_config.n_embd // model_config.n_head,
     )
-    if training_attention_backend in {"flash_attention_2", "flash_attention_3"}:
+    # Keep the existing hardware backend field in the exact-resume contract.
+    # Log the actual mask path separately for global-token attention.
+    if model_config.attention_pattern == "local_global_tokens":
+        effective_attention_backend = "torch_sdpa"
+        print0("Attention backend: PyTorch SDPA (local_global_tokens uses an explicit dense mask)")
+    elif training_attention_backend in {"flash_attention_2", "flash_attention_3"}:
+        effective_attention_backend = training_attention_backend
         print0(
             f"Attention backend: {training_attention_backend.replace('_', ' ').title()} "
             f"({attention_backend_reason})"
         )
     else:
+        effective_attention_backend = training_attention_backend
         print0(f"WARNING: Attention backend is PyTorch SDPA ({attention_backend_reason})")
-        if model_config.attention_pattern in {"alternating_local_global", "local_global_tokens"}:
+        if model_config.attention_pattern == "alternating_local_global":
             print0(
                 "WARNING: local/global attention on the SDPA fallback uses an "
                 "explicit dense mask. It changes model receptive field but does "
                 "not provide sparse-window training speedups."
             )
-    if model_config.attention_pattern == "local_global_tokens":
-        print0(
-            "WARNING: local_global_tokens uses an explicit global-token mask and "
-            "currently runs through SDPA, not a Longformer/BigBird sparse kernel."
-        )
+    user_config["effective_attention_backend"] = effective_attention_backend
+    print0(
+        f"Attention heads: {model_config.n_head} query / {model_config.n_kv_head} KV "
+        f"(group size {model_config.n_head // model_config.n_kv_head})"
+    )
     print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 
     if p0_data_audit is not None:
@@ -2441,7 +2475,14 @@ def main(resources):
     # -----------------------------------------------------------------------------
     # Initialize the optimizer. FSDP2 owns collectives and therefore uses standard AdamW.
     optimizer_owner = orig_model if fsdp2_enabled else model
+    muon_decay_overrides = {
+        name: getattr(args, name)
+        for name, _, _ in MUON_DECAY_FLAGS
+        if getattr(args, name) is not None
+    }
     if args.optimizer_impl == "adamw":
+        if muon_decay_overrides:
+            parser.error("per-group weight decay options require --optimizer-impl=muon")
         optimizer = build_adamw_optimizer(
             optimizer_owner,
             lr=args.adamw_lr * batch_lr_scale,
@@ -2457,6 +2498,7 @@ def main(resources):
             matrix_weight_decay=args.weight_decay,
             extensions=muon_extensions,
             compile_optimizer=args.compile,
+            **muon_decay_overrides,
         )
     if fsdp2_enabled:
         validate_fsdp2_optimizer(optimizer)
@@ -3089,6 +3131,7 @@ def main(resources):
                 "matrix_lr": args.matrix_lr * batch_lr_scale,
                 "adamw_lr": None if args.adamw_lr is None else args.adamw_lr * batch_lr_scale,
                 "weight_decay": args.weight_decay,
+                **muon_decay_overrides,
                 "grad_clip_norm": args.grad_clip_norm,
             },
             "loss": {

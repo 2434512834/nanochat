@@ -58,7 +58,7 @@ from tools.hardware_presets.hardware_optimizations import (
     apply_post_training_hardware_defaults,
     apply_post_training_optimizer_defaults,
 )
-from nanochat.model.optimizer_config import resolve_optimizer_selection
+from nanochat.model.optimizer_config import resolve_muon_compile, resolve_optimizer_selection
 from nanochat.runtime.paths import get_base_dir
 from tasks.dpo.preference_eval import evaluate_preferences
 from nanochat.post_training.preference import build_preference_batch, compute_dpo_loss
@@ -276,6 +276,10 @@ parser.add_argument(
     help="standard AdamW fused CUDA policy; default inherits AdamW sources, otherwise off",
 )
 parser.add_argument("--weight-decay", type=float, default=0.0)
+parser.add_argument(
+    "--compile-optimizer", action=argparse.BooleanOptionalAction, default=None,
+    help="compile Muon optimizer updates; default is off for new runs",
+)
 parser.add_argument(
     "--grad-clip-norm",
     type=float,
@@ -703,9 +707,20 @@ if __name__ == "__main__":
         # Explicit steps fully determine the draw count; num_epochs has no runtime
         # effect and must not cause a false state/cursor-resume rejection.
         _dpo_mutable_resume_fields.add("num_epochs")
+    optimizer_compile = resolve_muon_compile(
+        args.compile_optimizer,
+        checkpoint_configuration=(meta.get("training_contract") or {}).get("configuration", {})
+        if args.resume else None,
+    )
+    user_config["compile_optimizer"] = args.optimizer_impl == "muon" and optimizer_compile
+    dpo_configuration = vars(args).copy()
+    del dpo_configuration["compile_optimizer"]
+    # A missing field represents the compiled behavior of legacy checkpoints.
+    if args.optimizer_impl == "muon" and not optimizer_compile:
+        dpo_configuration["compile_optimizer"] = False
     dpo_training_contract = build_training_contract(
         "chat_dpo",
-        vars(args),
+        dpo_configuration,
         runtime={
             "compute_dtype": str(COMPUTE_DTYPE),
             "device_type": device_type,
@@ -746,6 +761,7 @@ if __name__ == "__main__":
             matrix_lr=args.matrix_lr,
             matrix_weight_decay=args.weight_decay,
             non_matrix_weight_decay=args.weight_decay,
+            compile_optimizer=optimizer_compile,
         )
     start_step = 0
     total_training_tokens_seen = 0

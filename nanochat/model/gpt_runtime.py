@@ -59,7 +59,6 @@ def validate_forward_inputs(
 
     if not isinstance(loss_options, LossOptions):
         raise TypeError("loss_options must be LossOptions")
-    loss_options.validate()
     if logits_to_keep is not None:
         if isinstance(logits_to_keep, bool) or not isinstance(logits_to_keep, int):
             raise TypeError("logits_to_keep must be a non-negative integer or None")
