@@ -127,10 +127,10 @@ if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
     dialogue_dir="$NANOCHAT_BASE_DIR/dialogue"
     run "$python_bin" -m data.sft.prepare_dialogue_sft --input "$dialogue_input" \
         --output-dir "$dialogue_dir" --source-format "${NANOCHAT_DIALOGUE_FORMAT:-auto}"
-    run "$python_bin" -m scripts.evaluation.sft_audit --train "$dialogue_dir/train.parquet" \
-        --val "$dialogue_dir/val.parquet" --output "$report_dir/dialogue-audit.json"
-    sft_args+=(--local-sft-only --local-sft-train "$dialogue_dir/train.parquet"
-        --local-sft-val "$dialogue_dir/val.parquet" --data-audit-report "$report_dir/dialogue-audit.json")
+    run "$python_bin" -m scripts.evaluation.sft_audit --train "$dialogue_dir/train.jsonl" \
+        --val "$dialogue_dir/val.jsonl" --output "$report_dir/dialogue-audit.json"
+    sft_args+=(--local-sft-only --local-sft-train "$dialogue_dir/train.jsonl"
+        --local-sft-val "$dialogue_dir/val.jsonl" --data-audit-report "$report_dir/dialogue-audit.json")
 fi
 if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
     run ln -s -- "$NANOCHAT_TOKENIZER_DIR" "$tokenizer_dir"
@@ -180,7 +180,7 @@ case "$mode" in
             --load-optimizer 0 --num-iterations "$sft_steps" --chatcore-every -1 "${sft_args[@]}"
         if [[ -n "$dialogue_input" ]]; then
             run "$python_bin" -m scripts.evaluation.dialogue_eval --model-tag "$profile" \
-                --input "$dialogue_dir/val.parquet" --device-type "$device" \
+                --input "$dialogue_dir/val.jsonl" --device-type "$device" \
                 --output "$report_dir/dialogue-generation.json"
         else
             run "$python_bin" -m scripts.evaluation.chat_eval --source sft --model-tag "$profile" \

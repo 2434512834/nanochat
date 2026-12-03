@@ -237,7 +237,17 @@ BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` �
 默认接受 `messages` 和 ShareGPT `conversations`；LCCC 的交替字符串数组用
 `--source-format lccc`，BELLE 多轮的 `Human:` / `Assistant:` 格式用
 `--source-format belle-multiturn`。同一格式的多个输入文件可重复传入 `--input`。
-输出包含训练与验证 Parquet、逐行来源索引、拒绝记录以及清洗统计。
+清洗同时保存 `train.jsonl`、`val.jsonl` 和 `dialogue_review.xlsx`，另附拒绝记录和清洗统计。
+JSONL 一行一段完整对话，自带对话 ID 和原始来源。Excel 一行一轮，两份数据分表，
+按对话 ID 筛选并按轮次排序可还原原对话。审核与备注供人工填写，表格改动需要确认后
+另行回写 JSONL。超出 Excel 单元格容量的长文本会标注「全文见 JSONL」。
+启动器可直接读取 JSONL。需要 Parquet 时，手动运行
+`python -m data.sft.prepare_sft_parquet --input /path/to/train.jsonl --output /path/to/train.parquet`，
+验证集同样转换一次。
+末尾没有参考回复的用户轮会单独计数并移除，完整的监督轮次继续参与清洗。
+所有保留轮次的正文和非空推理内容均按简体中文筛选。每段须含汉字，允许数字和标点，
+出现外语字母或 OpenCC 检出的繁体写法时隔离整条对话。外文术语、英文代码和纯数字回答
+也会被过滤。该规则无法可靠判定只含共用汉字的极短片段，正式训练前应抽查保留记录。
 划分按规范化后的首轮用户提问分组，启动训练前再由 SFT 审计检查跨集重复和共享监督上下文。
 
 ```bash

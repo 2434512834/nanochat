@@ -11,7 +11,10 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from data.parquet_records import write_records
+import regex
+from opencc import OpenCC
+from xlsxwriter import Workbook
+
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
@@ -20,6 +23,28 @@ from tasks.local_sft import iter_records, normalize_record
 from tasks.sft.sft_audit import supervised_contexts
 
 BELLE_TURN = re.compile(r"^(Human|Assistant):", re.MULTILINE)
+HAN = regex.compile(r"\p{Script=Han}")
+NON_HAN_LETTER = regex.compile(r"[\p{Alphabetic}--\p{Script=Han}]", regex.VERSION1)
+EXCEL_MAX_ROWS = 1_048_576
+EXCEL_MAX_CELL_BYTES = 32_767 * 2
+REVIEW_HEADERS = ("对话 ID", "数据集划分", "轮次", "角色", "正文", "推理内容",
+                  "人工审核", "标注备注", "原始来源")
+REVIEW_ROLES = {"system": "系统", "user": "用户", "assistant": "助手"}
+
+
+def dialogue_language_rejection(messages, simplified):
+    for message in messages:
+        for field in ("content", "reasoning_content"):
+            text = message.get(field, "")
+            if field == "reasoning_content" and not text.strip():
+                continue
+            if NON_HAN_LETTER.search(text):
+                return "non_chinese_letter"
+            if not HAN.search(text):
+                return "no_han_text"
+            if simplified.convert(text) != text:
+                return "traditional_chinese"
+    return None
 
 
 def adapt_record(raw, source_format):
@@ -87,28 +112,83 @@ def iter_raw(path):
         yield from ((source, row, None) for source, row in iter_records(path))
 
 
-def write_split(database, stage, split, condition):
-    with (stage / f"{split}.sources.jsonl").open("w", encoding="utf-8") as provenance:
-        def rows():
-            query = (
-                "SELECT digest, source, record FROM records WHERE group_id "
-                f"{condition} (SELECT group_id FROM validation) ORDER BY seq"
-            )
-            for index, (digest, source, record) in enumerate(database.execute(query), 1):
-                provenance.write(json.dumps(
-                    {"row": index, "source": source, "conversation_sha256": digest},
-                    ensure_ascii=False,
-                ) + "\n")
-                yield json.loads(record)
+def normalize_dialogue(raw, source_format, source, counts):
+    raw = adapt_record(raw, source_format)
+    try:
+        return normalize_record(raw, source=source)
+    except ValueError:
+        row = normalize_record(raw, source=source, trim_unanswered_user=True)
+        counts["trimmed_unanswered_user"] += 1
+        return row
 
-        return write_records(stage / f"{split}.parquet", rows(), stage="sft")
+
+def excel_preview(text):
+    encoded = text.encode("utf-16-le")
+    if len(encoded) <= EXCEL_MAX_CELL_BYTES:
+        return text, False
+    suffix = "〔全文见 JSONL〕"
+    prefix = encoded[:EXCEL_MAX_CELL_BYTES - len(suffix.encode("utf-16-le"))]
+    return prefix.decode("utf-16-le", errors="ignore") + suffix, True
+
+
+def finish_review_sheet(sheet, next_row):
+    sheet.autofilter(0, 0, next_row - 1, len(REVIEW_HEADERS) - 1)
+    sheet.data_validation(1, 6, next_row - 1, 6, {
+        "validate": "list", "source": ["通过", "待修正", "整条剔除"],
+    })
+
+
+def write_split(database, stage, workbook, formats, split, validation, counts):
+    condition = "IN" if validation else "NOT IN"
+    query = (
+        "SELECT digest, source, record FROM records WHERE group_id "
+        f"{condition} (SELECT group_id FROM validation) ORDER BY seq"
+    )
+    label = "验证集" if validation else "训练集"
+    sheet = None
+    sheet_number = 0
+    next_row = EXCEL_MAX_ROWS
+    with (stage / f"{split}.jsonl").open("w", encoding="utf-8") as destination:
+        for digest, source, record in database.execute(query):
+            row = json.loads(record)
+            row.update(dialogue_id=digest, source=source)
+            destination.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            counts[split] += 1
+            for turn, message in enumerate(row["messages"], 1):
+                if next_row >= EXCEL_MAX_ROWS:
+                    if sheet is not None:
+                        finish_review_sheet(sheet, next_row)
+                    sheet_number += 1
+                    sheet = workbook.add_worksheet(f"{label}_{sheet_number}")
+                    sheet.write_row(0, 0, REVIEW_HEADERS, formats["header"])
+                    sheet.set_row(0, 22)
+                    sheet.freeze_panes(1, 4)
+                    sheet.set_column(0, 0, 25)
+                    sheet.set_column(1, 3, 10)
+                    sheet.set_column(4, 5, 58, formats["body"])
+                    sheet.set_column(6, 6, 12)
+                    sheet.set_column(7, 8, 34, formats["body"])
+                    next_row = 1
+                content, content_cut = excel_preview(message["content"])
+                reasoning, reasoning_cut = excel_preview(message.get("reasoning_content", ""))
+                counts["excel_turns"] += 1
+                if content_cut or reasoning_cut:
+                    counts["excel_truncated_turns"] += 1
+                sheet.write_row(next_row, 0, [
+                    digest, label, turn, REVIEW_ROLES[message["role"]], content, reasoning,
+                    "", "", source,
+                ])
+                next_row += 1
+    if sheet is not None:
+        finish_review_sheet(sheet, next_row)
 
 
 def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    counts = Counter()
+    counts = Counter(excel_truncated_turns=0)
+    simplified = OpenCC("t2s.json")
     with TemporaryDirectory(prefix=".dialogue-", dir=output.parent) as workspace:
         stage = Path(workspace) / "published"
         stage.mkdir()
@@ -126,7 +206,7 @@ def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
                         counts["input"] += 1
                         if reason is None:
                             try:
-                                row = normalize_record(adapt_record(raw, source_format), source=source)
+                                row = normalize_dialogue(raw, source_format, source, counts)
                             except (ValueError, RecursionError):
                                 reason = "invalid_conversation"
                             else:
@@ -134,6 +214,10 @@ def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
                                 users = [m["content"] for m in messages if m["role"] == "user"]
                                 if len(users) < 2:
                                     reason = "single_turn"
+                                elif (language_reason := dialogue_language_rejection(
+                                    messages, simplified
+                                )) is not None:
+                                    reason = language_reason
                                 elif any(
                                     finding.severity in {"high", "critical"}
                                     for message in messages
@@ -180,18 +264,30 @@ def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
 
             groups = database.execute("SELECT COUNT(DISTINCT group_id) FROM records").fetchone()[0]
             if groups < 2:
-                raise ValueError("need at least two distinct first-user prompts after cleaning")
+                raise ValueError(
+                    f"need at least two distinct first-user prompts after cleaning; "
+                    f"kept_groups={groups}, counts={dict(counts)}"
+                )
             validation_groups = min(groups - 1, max(1, round(groups * val_fraction)))
             database.execute(
                 "CREATE TEMP TABLE validation AS SELECT DISTINCT group_id FROM records "
                 "ORDER BY group_id LIMIT ?", (validation_groups,),
             )
-            counts["train"] = write_split(database, stage, "train", "NOT IN")
-            counts["val"] = write_split(database, stage, "val", "IN")
+            with Workbook(str(stage / "dialogue_review.xlsx"), {
+                "constant_memory": True, "tmpdir": str(stage), "use_zip64": True,
+                "strings_to_formulas": False, "strings_to_urls": False,
+            }) as workbook:
+                formats = {
+                    "header": workbook.add_format({"bold": True, "bg_color": "#DAE5EF"}),
+                    "body": workbook.add_format({"text_wrap": True, "valign": "top"}),
+                }
+                write_split(database, stage, workbook, formats, "train", False, counts)
+                write_split(database, stage, workbook, formats, "val", True, counts)
         report = {
             "schema": "nanochat.dialogue_sft_preparation.v1",
             "inputs": [str(path.resolve()) for path in inputs],
             "source_format": source_format,
+            "language_policy": "simplified_chinese_only_v1",
             "counts": dict(counts),
             "split": {
                 "unit": "normalized_first_user_prompt", "seed": seed,

@@ -146,7 +146,10 @@ def iter_records(path, *, exclude_path=None):
     )
 
 
-def normalize_record(record, fmt="auto", source="<record>", text_profile=DEFAULT_SFT_TEXT_PROFILE):
+def normalize_record(
+    record, fmt="auto", source="<record>", text_profile=DEFAULT_SFT_TEXT_PROFILE,
+    *, trim_unanswered_user=False,
+):
     if not isinstance(record, dict):
         raise ValueError(f"{source}: expected object, got {type(record).__name__}")
     text_profile = validate_text_profile(text_profile)
@@ -171,6 +174,8 @@ def normalize_record(record, fmt="auto", source="<record>", text_profile=DEFAULT
     for index, message in enumerate(messages):
         if not message["content"].strip():
             raise ValueError(f"{source}: message {index} has empty content")
+    if trim_unanswered_user and messages and messages[-1]["role"] == "user":
+        messages = messages[:-1]
     validate_turns(messages, source=source)
     normalized: dict[str, object] = {"messages": messages}
     if "sft_options" in record:

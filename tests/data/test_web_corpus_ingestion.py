@@ -4,6 +4,8 @@ import json
 from email.message import Message
 from urllib.error import HTTPError
 from urllib.request import Request
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import pytest
 
@@ -20,35 +22,57 @@ from tasks.multidomain import MultiDomainTask
 
 def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
     first = [
-        {"role": "user", "content": "Remember A"},
-        {"role": "assistant", "content": "Stored."},
-        {"role": "user", "content": "What did I say?"},
-        {"role": "assistant", "content": "    A", "reasoning_content": "Read prior context."},
+        {"role": "user", "content": "记住苹果"},
+        {"role": "assistant", "content": "记住了。"},
+        {"role": "user", "content": "我刚才说了什么？"},
+        {"role": "assistant", "content": "    苹果", "reasoning_content": "参考前文。"},
     ]
-    related = [*first[:2], {"role": "user", "content": "Repeat it"}, first[-1]]
+    related = [*first[:2], {"role": "user", "content": "请再说一遍"}, first[-1]]
     other = [
-        {"from": "human", "value": "Remember B"},
-        {"from": "gpt", "value": "Stored."},
-        {"from": "human", "value": "What letter?"},
-        {"from": "gpt", "value": "B"},
+        {"from": "human", "value": "记住梨子"},
+        {"from": "gpt", "value": "记住了。"},
+        {"from": "human", "value": "是什么水果？"},
+        {"from": "gpt", "value": "梨子"},
     ]
-    rows = [{"messages": first}, {"messages": related}, {"conversations": other},
-            {"messages": first}, {"messages": first[:2]}]
+    rows = [{"messages": first},
+            {"messages": related + [{"role": "user", "content": "还有什么？"}]},
+            {"conversations": other},
+            {"messages": first}, {"messages": first[:2]},
+            {"messages": first[:-1] + [{"role": "assistant", "content": "繁體中文"}]},
+            {"messages": first[:-1] + [{"role": "assistant", "content": "你好，hello"}]},
+            {"messages": first[:-1] + [{"role": "assistant", "content": "你好",
+                                        "reasoning_content": "こんにちは"}]},
+            {"messages": first[:-1] + [{"role": "assistant", "content": "１２３"}]}]
     source = tmp_path / "raw.jsonl"
     source.write_bytes(
         ("\n".join(map(json.dumps, rows)) + "\n").encode() + b'{"text":"\xff"}\n'
     )
     output = tmp_path / "prepared"
     report = prepare([source], output, val_fraction=0.5, seed=42)
-    splits = [
-        list(LocalSFT(output / f"{name}.parquet").rows) for name in ("train", "val")
-    ]
+    splits = [list(LocalSFT(output / f"{name}.jsonl").rows) for name in ("train", "val")]
     assert report["counts"] == {
-        "input": 6, "duplicate": 1, "single_turn": 1, "invalid_json": 1,
-        "train": len(splits[0]), "val": len(splits[1]),
+        "input": 10, "duplicate": 1, "single_turn": 1, "invalid_json": 1,
+        "traditional_chinese": 1, "non_chinese_letter": 2, "no_han_text": 1,
+        "train": len(splits[0]), "val": len(splits[1]), "trimmed_unanswered_user": 1,
+        "excel_turns": 12, "excel_truncated_turns": 0,
     }
     grouped = next(split for split in splits if len(split) == 2)
     assert [row["messages"] for row in grouped] == [first, related]
+    assert not list(output.glob("*.parquet"))
+    namespace = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with ZipFile(output / "dialogue_review.xlsx") as workbook:
+        for number, name in enumerate(("train", "val"), 1):
+            rows = [json.loads(line) for line in (
+                output / f"{name}.jsonl"
+            ).read_text(encoding="utf-8").splitlines()]
+            sheet = ElementTree.fromstring(workbook.read(f"xl/worksheets/sheet{number}.xml"))
+            turns = sheet.findall("x:sheetData/x:row", namespace)[1:]
+            assert len(turns) == sum(len(record["messages"]) for record in rows)
+            assert sheet.find("x:autoFilter", namespace) is not None
+            assert turns[0].find("x:c/x:is/x:t", namespace).text == rows[0]["dialogue_id"]
+    parquet = output / "train.parquet"
+    convert_sft(["--input", str(output / "train.jsonl"), "--output", str(parquet)])
+    assert LocalSFT(parquet).rows == splits[0]
 
 
 def test_dialogue_source_adapters():
@@ -63,6 +87,22 @@ def test_dialogue_source_adapters():
         "instruction": "Human: Question\r\nAssistant: Answer\r\nHuman: Follow-up\r\nAssistant: Final",
         "input": "", "output": " answer",
     }, "belle-multiturn") == expected
+
+
+@pytest.mark.parametrize("tail,truncated", [(b"", False), (b'{"text":"longer"}\n', True)])
+def test_pretrain_cleaner_rejects_bad_bytes_and_enforces_limit(tmp_path, tail, truncated):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "output.jsonl"
+    report = tmp_path / "report.json"
+    source.write_bytes(b'{"text":"\xff"}\n{"text":"four"}\n' + tail)
+    assert cleaner.main([
+        "--input", str(source), "--output", str(output), "--report", str(report),
+        "--max-output-chars", "4",
+    ]) == 0
+    stats = json.loads(report.read_text(encoding="utf-8"))
+    assert stats["counts"]["invalid_json"] == 1
+    assert stats["counts"]["accepted_chars"] == 4
+    assert stats["truncated"] is truncated
 
 
 def test_workbook_sample_records_replacement_after_denial(tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26.0",
+    "opencc>=1.1.9,<2",
     "psutil>=7.1.0",
     "pyarrow>=21.0.0",
     # Tokenizer artifacts record the regex engine semantics; do not allow an
@@ -19,6 +20,7 @@ dependencies = [
     # nanochat/tokenizer/tokenizer.py intentionally uses tiktoken's low-level rank table.
     # Pin it until that dependency is replaced with a public stable interface.
     "tiktoken==0.11.0",
+    "xlsxwriter>=3.2,<4",
 ]
 
 # target torch to cuda 12.8 or CPU
