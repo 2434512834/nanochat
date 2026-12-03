@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from nanochat.runtime.paths import default_base_dir
 from nanochat.report_artifacts import atomic_write_json, validate_output_target
@@ -560,7 +561,16 @@ def _download_one(record, output_root, headers, timeout, resolve_base):
         with temp.open("rb") as existing:
             for chunk in iter(lambda: existing.read(1024 * 1024), b""):
                 digest.update(chunk)
-    with _open_url(source, request_headers, timeout=timeout, method="GET") as response:
+    try:
+        response = _open_url(source, request_headers, timeout=timeout, method="GET")
+    except (URLError, TimeoutError) as exc:
+        if isinstance(exc, HTTPError) and exc.code < 500:
+            raise
+        # Both URLs resolve the same pinned file. A CDN may cache a stale redirect
+        # for the forced-attachment URL independently of the inline URL.
+        inline_source = resolve_base.format(path=urllib.parse.quote(rel_path))
+        response = _open_url(inline_source, request_headers, timeout=timeout, method="GET")
+    with response:
         content_length = response.headers.get("Content-Length")
         response_size = int(content_length) if content_length is not None else None
         if response_size is not None and response_size < 0:

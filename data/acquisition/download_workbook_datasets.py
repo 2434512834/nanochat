@@ -1,0 +1,391 @@
+"""Acquire and verify dataset sources listed in the Chinese dataset workbook."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urlsplit
+
+from data.acquisition import download_hf_dataset_full as hub
+
+CATALOG = Path(__file__).with_name("workbook_datasets.json")
+DATA_FILES = re.compile(
+    r"\.(?:parquet|jsonl?|ndjson|csv|tsv|txt|arrow|zip|gz|bz2|xz|zst|"
+    r"tgz|pdf|epub|tar|7z|xml|cnxml|wav|flac|mp3|m4a)$", re.I
+)
+NON_DATA = re.compile(
+    r"(?:^|/)(?:\.[^/]+|docs?|examples?|logs?|checkpoints?|dummy|pictures|"
+    r"onmt|templates?|config|results)(?:/|$)|"
+    r"(?:^|/)(?:readme|copying|requirements|package|schema|config|dataset_infos?|"
+    r"metadata|meta|info|citation|vocab|label_mappings)(?:[._-]|$)|"
+    r"license|许可协议", re.I
+)
+MAX_SAMPLE_BYTES = 2 * 1024 * 1024
+
+
+def modelscope_files(endpoint, revision, timeout, *, full):
+    files = {}
+    page = 1
+    page_size = 500
+    while True:
+        params = {"Revision": revision, "Recursive": "true", "Root": ""}
+        if full:
+            params.update(PageSize=page_size, PageNumber=page)
+        url = f"{endpoint}/tree?{urlencode(params)}"
+        with hub._open_url(url, hub._headers(None), timeout) as response:
+            info = json.load(response)
+        if info.get("Code") != 200 or not info.get("Data"):
+            raise ValueError(f"ModelScope file listing failed: {info.get('Message', 'no file list')}")
+        data = info["Data"]
+        batch = data["Files"]
+        total = data.get("TotalCount")
+        previous_count = len(files)
+        files.update((item["Path"], item) for item in batch)
+        if not full or (isinstance(total, int) and len(files) >= total):
+            break
+        if total is None and len(batch) < page_size:
+            break
+        if len(files) == previous_count:
+            raise ValueError("ModelScope listing stopped before all files were returned")
+        page += 1
+    return [
+        (item["Path"], item.get("Size"),
+         f"{endpoint}?{urlencode({'Revision': revision, 'FilePath': item['Path']})}")
+        for item in files.values() if item["Type"] == "blob"
+    ]
+
+
+def source_files(source, timeout, hf_token, *, full=False):
+    kind, repo = source["kind"], source["id"]
+    revision = source.get("revision", {"gh": "HEAD", "ms": "master"}.get(kind, "main"))
+    if kind == "url":
+        parsed = urlsplit(repo)
+        if parsed.scheme != "https" or parsed.username or parsed.password:
+            raise ValueError("direct downloads require an HTTPS URL without credentials")
+        return None, [(Path(parsed.path).name, None, repo)]
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise ValueError("invalid repository ID")
+    if kind == "hf":
+        info = hub._fetch_dataset_info(
+            repo, hub._headers(hf_token), timeout, hub.DEFAULT_HUB_HOST, revision
+        )
+        revision = info.get("sha", revision)
+        _, resolve = hub._build_hub_urls(repo, hub.DEFAULT_HUB_HOST, revision)
+        files = [
+            (item["rfilename"], item.get("size"), resolve.format(path=quote(item["rfilename"])))
+            for item in info.get("siblings", [])
+        ]
+    elif kind == "gh":
+        url = f"https://api.github.com/repos/{repo}/git/trees/{quote(revision, safe='')}?recursive=1"
+        with hub._open_url(url, hub._headers(None, {"Accept-Encoding": "gzip"}), timeout) as response:
+            if response.headers.get("Content-Encoding") == "gzip":
+                info = json.loads(gzip.decompress(response.read()))
+            else:
+                info = json.load(response)
+        if info.get("truncated"):
+            raise ValueError("GitHub returned a truncated file tree; provide a data-only source")
+        files = [
+            (item["path"], item.get("size"),
+             f"https://raw.githubusercontent.com/{repo}/{quote(revision, safe='')}/{quote(item['path'])}")
+            for item in info["tree"]
+            if item["type"] == "blob" and item.get("mode") != "120000"
+        ]
+    elif kind == "ms":
+        endpoint = f"https://modelscope.cn/api/v1/datasets/{repo}/repo"
+        files = modelscope_files(endpoint, revision, timeout, full=full)
+    else:
+        raise ValueError(f"unknown source type: {kind}")
+
+    pattern = re.compile(source.get("pattern", ""), re.I)
+    files = [
+        (path, size, url) for path, size, url in files
+        if DATA_FILES.search(path) and not NON_DATA.search(path) and pattern.search(path)
+        and size != 0
+    ]
+    if not files:
+        raise ValueError("no matching data files found")
+    return revision, files
+
+
+def describe_payload(data, path, content_type, complete):
+    if not data:
+        raise ValueError("empty download")
+    trimmed = data.lstrip(b"\xef\xbb\xbf \r\n\t")
+    if not trimmed:
+        raise ValueError("whitespace-only download")
+    if content_type == "text/html" or trimmed[:32].lower().startswith(
+        (b"<!doctype html", b"<html", b"<head")
+    ):
+        raise ValueError("received a web page instead of dataset data")
+    if data.startswith(b"version https://git-lfs.github.com/spec/"):
+        raise ValueError("received a Git LFS pointer instead of dataset data")
+    suffix = Path(path).suffix.lower()
+    signatures = {
+        ".parquet": (b"PAR1",), ".pdf": (b"%PDF-",), ".zip": (b"PK\x03\x04",),
+        ".epub": (b"PK\x03\x04",), ".gz": (b"\x1f\x8b",), ".tgz": (b"\x1f\x8b",),
+        ".bz2": (b"BZh",), ".xz": (b"\xfd7zXZ\x00",), ".7z": (b"7z\xbc\xaf\x27\x1c",),
+        ".zst": (b"\x28\xb5\x2f\xfd",), ".flac": (b"fLaC",), ".wav": (b"RIFF", b"RF64"),
+    }
+    if suffix in signatures and not data.startswith(signatures[suffix]):
+        raise ValueError(f"content does not match {suffix} file signature")
+    if suffix == ".parquet" and complete and not data.endswith(b"PAR1"):
+        raise ValueError("invalid Parquet footer")
+    if suffix == ".json" and complete:
+        text = trimmed.decode("utf-8")
+        decoder = json.JSONDecoder()
+        index = 0
+        while index < len(text):
+            parsed, index = decoder.raw_decode(text, index)
+            check_json_record(parsed)
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+    elif suffix in {".jsonl", ".ndjson"} and (complete or b"\n" in trimmed):
+        check_json_record(json.loads(trimmed.split(b"\n", 1)[0]))
+    elif suffix in {".json", ".jsonl", ".ndjson"} and not trimmed.startswith((b"[", b"{")):
+        raise ValueError("JSON prefix is not structured data")
+    return "complete_file" if complete else "file_prefix"
+
+
+def check_json_record(parsed):
+    if not parsed or not isinstance(parsed, (dict, list)):
+        raise ValueError("expected nonempty structured data")
+    if isinstance(parsed, dict) and "error" in parsed and len(parsed) <= 3:
+        raise ValueError("received an API error instead of dataset data")
+
+
+def write_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def download_sample(source, destination, timeout, token, limit):
+    revision, files = source_files(source, timeout, token)
+    files = sorted(files, key=lambda item: (item[1] is None, item[1] or 0, item[0]))
+    headers = hub._headers(token if source["kind"] == "hf" else None)
+    headers["Range"] = f"bytes=0-{limit - 1}"
+    errors = []
+    for path, size, url in files[:3]:
+        try:
+            with hub._open_url(url, headers, timeout) as response:
+                data = response.read(limit + 1)
+                content_range = response.headers.get("Content-Range", "")
+                match = re.fullmatch(r"bytes 0-(\d+)/(\d+)", content_range)
+                if response.status == 206 and not match:
+                    raise ValueError("unexpected Content-Range for sample")
+                if match and len(data) != int(match[1]) + 1:
+                    raise ValueError("partial response length differs from Content-Range")
+                total = int(match[2]) if match else size
+                complete = len(data) <= limit and (
+                    (match and len(data) == total) or
+                    (not match and (total is None or len(data) == total))
+                )
+                if not match and len(data) <= limit and total is not None and len(data) != total:
+                    raise ValueError("file size differs from repository metadata")
+                data = data[:limit]
+                sample_type = describe_payload(
+                    data, path, response.headers.get_content_type(), complete
+                )
+            filename = "sample" + "".join(Path(path).suffixes[-2:])
+            if not complete:
+                filename += ".prefix"
+            output = destination / filename
+            write_bytes(output, data)
+            return {
+                "remote_path": path, "url": url, "revision": revision,
+                "sample_type": sample_type, "bytes": len(data),
+                "sample": str(output), "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        except (OSError, ValueError, HTTPException) as exc:
+            errors.append(f"{path}: {error_text(exc)}")
+            if isinstance(exc, HTTPError) and exc.code in {401, 403, 429}:
+                break
+    raise ValueError("; ".join(errors))
+
+
+def error_text(exc):
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code} {exc.reason}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def source_label(source):
+    return f"{source['kind']}:{source['id']} ({source['relation']})"
+
+
+def probe(row, output, timeout, token, limit):
+    attempts = []
+    result = {key: row[key] for key in ("row", "name", "workbook_status", "workbook_links")}
+    if "notes" in row:
+        result["notes"] = row["notes"]
+    for source_index, source in enumerate(row["sources"], 1):
+        try:
+            sample = download_sample(source, output / f"row-{row['row']:03d}", timeout, token, limit)
+        except (OSError, ValueError, KeyError, HTTPException) as exc:
+            attempts.append({"source": source_label(source), "error": error_text(exc)})
+            continue
+        return {
+            **result, **sample, "source": source, "source_index": source_index, "status": {
+                "original": "original_verified",
+                "official": "official_verified",
+                "mirror": "mirror_verified",
+            }.get(source["relation"], "replacement_verified"),
+            "attempts": attempts,
+        }
+    failures = " ".join(item["error"] for item in attempts)
+    if "HTTP 401" in failures or "HTTP 403" in failures:
+        status = "access_blocked"
+    elif any(word in failures.lower() for word in (
+        "timeout", "timed out", "http 429", "http 5", "incompleteread", "connection reset",
+        "network is unreachable", "handshake",
+    )):
+        status = "retry_needed"
+    else:
+        status = "not_found"
+    return {**result, "status": status, "attempts": attempts}
+
+
+def download_full(source, output, timeout, token, workers):
+    revision, files = source_files(source, timeout, token, full=True)
+    if source["kind"] == "hf":
+        pattern = r"\A(?:" + "|".join(re.escape(path) for path, _, _ in files) + r")\Z"
+        return hub.main([
+            "--repo-id", source["id"], "--revision", revision, "--hub-host", hub.DEFAULT_HUB_HOST,
+            "--pattern", pattern, "--output-dir", str(output), "--timeout", str(timeout),
+            "--workers", str(workers),
+        ])
+    for path, size, url in files:
+        target = hub._safe_output_path(output, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and size is not None and target.stat().st_size == size:
+            continue
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                with hub._open_url(url, hub._headers(None), timeout) as response:
+                    length = response.headers.get("Content-Length")
+                    expected_size = size if size is not None else int(length) if length else None
+                    head = response.read(65536)
+                    describe_payload(head, path, response.headers.get_content_type(), False)
+                    stream.write(head)
+                    shutil.copyfileobj(response, stream)
+                stream.close()
+                if expected_size is not None and temp.stat().st_size != expected_size:
+                    raise ValueError(f"size mismatch for {path}")
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+    return 0
+
+
+def write_reports(output, results):
+    results = [
+        {
+            **item,
+            "original_data_verified": item["status"] in {
+                "original_verified", "official_verified", "mirror_verified",
+            },
+        }
+        for item in results
+    ]
+    report = {
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        "workbook_rows": len(results),
+        "status_counts": dict(Counter(item["status"] for item in results)),
+        "datasets": results,
+    }
+    write_bytes(output / "verification.json", json.dumps(report, ensure_ascii=False, indent=2).encode())
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow([
+        "表格行号", "数据集", "核验状态", "原数据已核验", "来源", "来源序号", "核验级别", "字节",
+        "样本路径", "文件地址", "失败原因", "备注",
+    ])
+    for row in results:
+        writer.writerow([
+            row["row"], row["name"], row["status"],
+            "是" if row["original_data_verified"] else "未找到已核验原源",
+            source_label(row["source"]) if "source" in row else "",
+            row.get("source_index", ""), row.get("sample_type", ""), row.get("bytes", ""),
+            row.get("sample", ""), row.get("url", ""),
+            "\n".join(f"{item['source']}: {item['error']}" for item in row["attempts"]),
+            row.get("notes", ""),
+        ])
+    write_bytes(output / "verification.csv", buf.getvalue().encode("utf-8-sig"))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", type=Path, default=CATALOG)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--row", type=int, action="append", help="Workbook row, repeatable")
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--sample-bytes", type=int, default=MAX_SAMPLE_BYTES)
+    parser.add_argument("--full", action="store_true", help="Download files from one explicit source")
+    parser.add_argument("--source", type=int, help="1-based index in the selected row's sources")
+    parser.add_argument("--update-report", action="store_true", help="Keep results for other rows")
+    args = parser.parse_args(argv)
+    if args.workers < 1 or args.timeout <= 0 or not 1 <= args.sample_bytes <= MAX_SAMPLE_BYTES:
+        parser.error("workers and timeout must be positive, sample bytes must be 1 to 2097152")
+
+    catalog = json.loads(args.catalog.read_text(encoding="utf-8"))["datasets"]
+    selected = set(args.row or [])
+    rows = [row for row in catalog if not selected or row["row"] in selected]
+    if not rows or selected - {row["row"] for row in rows}:
+        parser.error("unknown workbook row")
+    token = os.environ.get("HF_TOKEN")
+    output = args.output_dir.resolve()
+    if args.full:
+        if args.update_report:
+            parser.error("--update-report is only used for sample verification")
+        if not args.row or len(rows) != 1 or args.source is None:
+            parser.error("--full requires one --row and an explicit --source")
+        row = rows[0]
+        if not 1 <= args.source <= len(row["sources"]):
+            parser.error("--source is outside the selected row's source list")
+        return download_full(
+            row["sources"][args.source - 1], output / f"row-{row['row']:03d}-source-{args.source}",
+            args.timeout, token, args.workers,
+        )
+    if args.source is not None:
+        parser.error("--source is used with --full")
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        results = list(executor.map(
+            lambda row: probe(row, output, args.timeout, token, args.sample_bytes), rows
+        ))
+    report_path = output / "verification.json"
+    if args.update_report and report_path.exists():
+        previous = json.loads(report_path.read_text(encoding="utf-8"))["datasets"]
+        merged = {item["row"]: item for item in previous}
+        merged.update((item["row"], item) for item in results)
+        results = [merged[key] for key in sorted(merged)]
+    write_reports(output, results)
+    for item in results:
+        source = source_label(item["source"]) if "source" in item else ""
+        print(f"{item['row']:>3} {item['status']:<22} {item['name']} {source}")
+    return 0 if all(item["status"].endswith("_verified") for item in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

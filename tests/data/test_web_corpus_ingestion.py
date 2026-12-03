@@ -1,17 +1,63 @@
 import hashlib
 import io
 import json
+from email.message import Message
+from urllib.error import HTTPError
 from urllib.request import Request
 
 import pytest
 
 from data.acquisition import download_hf_dataset_full as downloader
+from data.acquisition import download_workbook_datasets as workbook
 from data.base import clean_pretrain_jsonl as cleaner
 from data.base.prepare_pretrain_data import iter_documents
 from data.rl.prepare_rl_parquet import main as convert_rl
 from data.sft.prepare_sft_parquet import main as convert_sft
 from tasks.local_sft import LocalSFT
 from tasks.multidomain import MultiDomainTask
+
+
+def test_workbook_sample_records_replacement_after_denial(tmp_path, monkeypatch):
+    original = {"id": "https://example.org/original.jsonl", "kind": "url", "relation": "original"}
+    replacement = {
+        "id": "https://example.org/replacement.jsonl",
+        "kind": "url",
+        "relation": "replacement",
+    }
+    payload = b'{"text":"sample"}\n'
+
+    class Response(io.BytesIO):
+        status = 206
+        headers = Message()
+        headers["Content-Range"] = f"bytes 0-{len(payload) - 1}/{len(payload)}"
+        headers["Content-Type"] = "application/jsonl"
+
+    def request(url, headers, timeout):
+        assert headers["Range"] == "bytes=0-1023"
+        if url == original["id"]:
+            raise HTTPError(url, 403, "denied", {}, None)
+        return Response(payload)
+
+    monkeypatch.setattr(workbook.hub, "_open_url", request)
+    row = {
+        "row": 11, "name": "test", "workbook_status": "", "workbook_links": [],
+        "sources": [original, replacement],
+    }
+    result = workbook.probe(row, tmp_path, 1, None, 1024)
+    assert result["status"] == "replacement_verified"
+    assert result["source_index"] == 2
+    assert result["sample_type"] == "complete_file"
+    assert result["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert "HTTP 403" in result["attempts"][0]["error"]
+
+
+def test_workbook_rejects_html_and_lfs_pointers():
+    with pytest.raises(ValueError, match="web page"):
+        workbook.describe_payload(b"<!doctype html>", "data.json", "text/html", True)
+    with pytest.raises(ValueError, match="Git LFS pointer"):
+        workbook.describe_payload(
+            b"version https://git-lfs.github.com/spec/v1\n", "data.pdf", "text/plain", True
+        )
 
 
 def test_cleaner_rejects_invalid_json_and_preserves_web_text(tmp_path):

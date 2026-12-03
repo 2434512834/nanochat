@@ -184,6 +184,32 @@ python -m scripts.evaluation.tok_eval_gate \
 
 `--qwen3-tokenizer-json` 直接读取官方 Qwen3 ByteLevel BPE rank，不依赖 Transformers，并在同一评测集输出逐领域 `candidate/Qwen3 chars_per_token`。Qwen3 相对压缩门禁仍是可选项：只有同时提供参考 JSON 和 `--min-qwen3-relative-compression` 才启用，CLI 的 `threshold_enforcement` 会明确显示其状态。这个参考只用于选择本地 merge rank，不导入 Qwen3 token ID。`get_added_token_descriptors()` 显式导出与 Qwen3 对齐的 14 个 `special=true` 和 12 个 `special=false` 分类。
 
+#### 表格数据集下载核验
+
+`data/acquisition/workbook_datasets.json` 以 Excel 总表行号记录数据集及候选来源。
+默认每条记录下载至多 2 MiB，保存完整小文件或文件前缀，并生成
+`verification.csv` 和 `verification.json`。报告记录来源类型、文件路径、样本大小、SHA-256 和失败原因。
+共享同一来源的表格条目仍各自保留行号。用途相近的替代数据和同一数据集的镜像分别记录。
+
+```bash
+# 核验整张表
+python -m data.acquisition.download_workbook_datasets \
+  --output-dir /mnt/d/data/chat/acquisition/workbook
+
+# 只复查指定行，并更新已有报告
+python -m data.acquisition.download_workbook_datasets \
+  --row 127 --output-dir /mnt/d/data/chat/acquisition/workbook --update-report
+
+# 显式下载第 127 行的第一个候选源
+python -m data.acquisition.download_workbook_datasets \
+  --full --row 127 --source 1 --output-dir /mnt/d/data/chat/acquisition/full
+```
+
+结果中的 `complete_file` 表示已取回整个样本文件，`file_prefix` 表示已验证文件开头。
+`access_blocked` 表示访问被拒绝，`retry_needed` 表示网络或服务错误，
+`not_found` 表示已试过的候选均未返回可验证样本。已获 Hugging Face 授权时可设置 `HF_TOKEN`。
+全量下载使用清单指定的来源和文件筛选范围，评测数据应保存于独立目录。
+
 ### 3. BASE、MID 与后训练
 
 #### 训练启动脚本参考
@@ -555,16 +581,9 @@ token、内容风险和无效记录等放行原语，再与报告逐字段比较
 报告自哈希”，代价是每次正式 eligibility 检查都要重新扫描语料，成本为 O(语料字节数)。
 
 `nanochat.runtime.scaling_plan` 保留规模规划研究 API，但当前仓库没有独立命令行入口。
-严格发布评测门禁的配置也是研究模板，当前不提供可执行的完整发布门禁入口。
 
 部署层只保留普通文本生成：`/chat`、`/v1/chat/completions` 和 `chat.chat_cli`
 均不提供工具调用、结构化输出、动态推理预算或候选自动选择入口。
-
-仓库中的 `configs/scaling_law.example.json`、`configs/eval_gate.example.json` 与
-`configs/tool_policy.example.json` 是需要替换真实路径、阈值、快照和指纹的模板。
-其中 eval 示例的 evidence 收据是占位值，且故意保留 `contamination.status=unknown`；
-替换成真实文件身份前连 dry run 也不会通过，替换后仍不能通过正式发布门禁，直到污染
-审计明确为 `clean`。
 
 ### 研究型安全与解释性工具的证据边界
 
@@ -748,7 +767,7 @@ official strict accuracy。
 
 `chat_cli` 和 `serve_http` 的 `--logits-softcap` 都只作用于解码阶段，默认值为 `0`（禁用），有效范围为 `[0, 1000]`。HTTP `/chat` 与 `/v1/chat/completions` 请求体中的 `logits_softcap` 使用同一范围；它不会修改 checkpoint、训练配置或恢复契约。
 
-普通 `chat_eval` 默认运行 ARC、MMLU、C-Eval、C-Eval-Hard、CMMLU。HumanEval 和 MBPP 需要独立隔离的代码评测运行器，当前不可用；不输出缺少这些任务的完整历史 ChatCORE 或大学门禁分数。`configs/p0_eval_manifest.example.json` 是可加载的空 schema 骨架，不是可执行的完整 P0 清单。真实清单必须用 `tasks.p0_manifest_cli freeze` 从实际评测文件生成；正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `tasks.p0_manifest_cli verify` 复核文件哈希。不要手工填写或复用示例指纹。
+普通 `chat_eval` 默认运行 ARC、MMLU、C-Eval、C-Eval-Hard、CMMLU。HumanEval 和 MBPP 需要独立隔离的代码评测运行器，当前不可用；不输出缺少这些任务的完整历史 ChatCORE 或大学门禁分数。用 `python -m scripts.evaluation.p0_manifest freeze` 从实际评测文件生成 P0 清单。正式 P0 验收需加 `--require-p0-coverage`，并在运行前用 `python -m scripts.evaluation.p0_manifest verify` 复核文件哈希。
 
 多候选 rerank 默认使用可部署的 majority consensus。报告把实际选择分数、
 oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybrid`
