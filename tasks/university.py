@@ -14,7 +14,7 @@ import random
 from collections.abc import Mapping
 from pathlib import Path
 
-from nanochat.verifiers import DEFAULT_VERIFIER_REGISTRY
+from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY
 from tasks.common import Task, load_hub_dataset, read_csv_rows, read_jsonl_rows, render_mc
 
 LETTERS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")

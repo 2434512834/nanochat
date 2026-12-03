@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ("nanochat", "scripts", "tasks", "tools")
+PACKAGES = ("nanochat", "scripts", "tasks", "tools", "chat", "data")
 
 
 class EntrypointContractTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class EntrypointContractTests(unittest.TestCase):
         ):
             with self.subTest(flags=flags):
                 result = subprocess.run(
-                    [sys.executable, "-m", "scripts.chat_rl", "--device-type=cpu",
+                    [sys.executable, "-m", "scripts.rl.chat_rl", "--device-type=cpu",
                      "--hardware-preset=off", *flags],
                     cwd=ROOT,
                     capture_output=True,
@@ -37,7 +37,7 @@ class EntrypointContractTests(unittest.TestCase):
         ):
             with self.subTest(flag=flag):
                 result = subprocess.run(
-                    [sys.executable, "-m", "scripts.chat_sft", "--device-type=cpu",
+                    [sys.executable, "-m", "scripts.sft.chat_sft", "--device-type=cpu",
                      "--hardware-preset=off", flag],
                     cwd=ROOT,
                     capture_output=True,
@@ -48,7 +48,7 @@ class EntrypointContractTests(unittest.TestCase):
                 self.assertIn(flag.split("=")[0], result.stderr.splitlines()[-1])
 
     def test_training_entrypoints_accept_help(self):
-        for name in ("tok_train", "base_train", "chat_sft", "chat_rl"):
+        for name in ("tokenizer.tok_train", "base.base_train", "sft.chat_sft", "rl.chat_rl"):
             with self.subTest(module=name):
                 result = subprocess.run(
                     [sys.executable, "-m", f"scripts.{name}", "--help"],
@@ -80,9 +80,29 @@ class EntrypointContractTests(unittest.TestCase):
                             missing.append(f"{path.relative_to(ROOT)}:{node.lineno}: {name}")
         self.assertEqual(missing, [])
 
+    def test_data_entrypoints_accept_help(self):
+        for name in (
+            "data_acquisition.download_hf_dataset_full",
+            "data_task.prepare_task_data",
+            "data_cleaning.base_data_cleaning.clean_pretrain_jsonl",
+            "data_processing.base_processing.prepare_pretrain_data",
+        ):
+            with self.subTest(module=name):
+                result = subprocess.run(
+                    [sys.executable, "-m", f"data.{name}", "--help"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout)
+
     def test_documented_python_module_commands_exist(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        modules = set(re.findall(r"\b(?:python|python3)\s+-m\s+(scripts(?:\.\w+)+)", readme))
+        modules = set(
+            re.findall(r"\b(?:python|python3)\s+-m\s+((?:scripts|tasks|chat|data)(?:\.\w+)+)", readme)
+        )
         self.assertTrue(modules)
         for name in sorted(modules):
             with self.subTest(module=name):

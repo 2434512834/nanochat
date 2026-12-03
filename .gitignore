@@ -11,8 +11,8 @@ build/
 dist/
 *.egg-info/
 artifacts/
-rustbpe/target/
-rustbpe/.venv/
+nanochat/tokenizer/rustbpe/target/
+nanochat/tokenizer/rustbpe/.venv/
 dev-ignore/
 report.md
 eval_bundle/

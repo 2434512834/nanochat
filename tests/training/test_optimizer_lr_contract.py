@@ -2,8 +2,8 @@ import copy
 
 import torch
 
-from nanochat.rl_objective import token_level_policy_gradient_sum
-from nanochat.schedules import apply_lr_multiplier, token_clock_warmup_warmdown_multiplier
+from nanochat.post_training.rl_objective import token_level_policy_gradient_sum
+from nanochat.runtime.schedules import apply_lr_multiplier, token_clock_warmup_warmdown_multiplier
 
 
 def test_adamw_zero_lr_changes_state_but_not_weights():

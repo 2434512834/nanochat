@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat.fingerprints import canonical_json_bytes
-from nanochat.paths import get_base_dir
+from nanochat.runtime.paths import get_base_dir
 
 HUB_DATA_CONTRACT_SCHEMA = "nanochat.hub_dataset_content.v1"
 SFT_DATA_CONTRACT_SCHEMA = "nanochat.sft_data_contract.v2"

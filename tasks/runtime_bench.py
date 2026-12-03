@@ -1,0 +1,442 @@
+"""Benchmark loaded checkpoints across batch sizes.
+
+Runtime reports default to ``NANOCHAT_BASE_DIR/benchmarks`` so benchmark
+artifacts stay outside the source tree.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+import os
+import statistics
+import sys
+import time
+
+import torch
+
+from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
+from chat.continuous_batching import ContinuousBatchingEngine
+from chat.engine import Engine
+from tasks.eval_artifacts import (
+    atomic_write_json,
+    checkpoint_report_filename,
+    resolved_checkpoint_from_meta,
+)
+from nanochat.model.flash_attention import attention_backend, available_attention_backends
+from nanochat.runtime.paths import get_base_dir
+
+
+def close_runtime_engine(engine):
+    close = getattr(engine, "close", None)
+    if callable(close):
+        close()
+
+
+def runtime_engine_stats(engine):
+    stats = getattr(engine, "stats", None)
+    if not callable(stats):
+        raise RuntimeError("runtime benchmark engine does not expose stats()")
+    return stats()
+
+
+SCHEMA = "nanochat.runtime_bench.v2"
+SUPPORTED_BENCHMARK_BACKENDS = frozenset({"auto", "fa2", "fa3", "sdpa", "triton"})
+
+
+def parse_positive_int_list(raw: str) -> list[int]:
+    values = []
+    for item in str(raw).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            value = int(item)
+        except ValueError as exc:
+            raise ValueError(f"invalid integer in list: {item!r}") from exc
+        if value < 1:
+            raise ValueError(f"list values must be positive: {value}")
+        values.append(value)
+    if not values:
+        raise ValueError("list must contain at least one positive integer")
+    return sorted(set(values))
+
+
+def parse_backend_list(raw: str) -> list[str]:
+    values = []
+    for item in str(raw).split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        if item not in SUPPORTED_BENCHMARK_BACKENDS:
+            supported = ", ".join(sorted(SUPPORTED_BENCHMARK_BACKENDS))
+            raise ValueError(f"unknown attention backend {item!r}; choose from {supported}")
+        if item not in values:
+            values.append(item)
+    if not values:
+        raise ValueError("attention backend list must contain at least one backend")
+    return values
+
+
+def sync(device):
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def peak_memory_bytes(device):
+    if torch.device(device).type != "cuda":
+        return None
+    return int(torch.cuda.max_memory_allocated(device))
+
+
+def percentile(values, fraction):
+    if not values:
+        return None
+    ordered = sorted(float(value) for value in values)
+    index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
+    return ordered[index]
+
+
+def build_prompt_tokens(tokenizer, prompt_text: str, target_tokens: int | None):
+    conversation = {"messages": [{"role": "user", "content": prompt_text}]}
+    tokens = tokenizer.render_for_completion(conversation)
+    if target_tokens is None or len(tokens) >= target_tokens:
+        return tokens if target_tokens is None else tokens[:target_tokens]
+    repeated = prompt_text
+    while len(tokens) < target_tokens:
+        repeated += "\n\n请继续基于上下文给出准确、简洁、可验证的回答。"
+        conversation["messages"][0]["content"] = repeated
+        tokens = tokenizer.render_for_completion(conversation)
+    return tokens[:target_tokens]
+
+
+def make_engine(
+    model,
+    tokenizer,
+    args,
+    batch_size,
+    *,
+    force_continuous=False,
+):
+    use_continuous = args.continuous_batching or force_continuous
+    if not use_continuous:
+        return Engine(model, tokenizer)
+    return ContinuousBatchingEngine(
+        model,
+        tokenizer,
+        max_batch_size=max(batch_size, args.max_batch_size),
+        max_pending_requests=args.max_pending_requests,
+        page_size=args.kv_page_size,
+        num_pages=args.kv_cache_pages,
+        prefill_chunk_size=args.prefill_chunk_size,
+        prefix_cache_entries=0,
+    )
+
+
+def completion_digest(results, prompt_length):
+    digest = hashlib.sha256()
+    for row in results:
+        generated = row[prompt_length:]
+        digest.update(len(generated).to_bytes(8, "little"))
+        for token in generated:
+            digest.update(int(token).to_bytes(8, "little", signed=False))
+    return digest.hexdigest()
+
+
+def run_call(engine, prompt_tokens, *, batch_size, max_new_tokens, seed, device):
+    sync(device)
+    started = time.perf_counter()
+    with torch.inference_mode():
+        results, _masks = engine.generate_batch(
+            prompt_tokens,
+            num_samples=batch_size,
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+            top_k=1,
+            top_p=1.0,
+            seed=seed,
+        )
+    sync(device)
+    elapsed = time.perf_counter() - started
+    generated_tokens = sum(max(0, len(row) - len(prompt_tokens)) for row in results)
+    return elapsed, generated_tokens, completion_digest(results, len(prompt_tokens))
+
+
+def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
+    for warmup_index in range(args.warmup):
+        run_call(
+            engine,
+            prompt_tokens,
+            batch_size=batch_size,
+            max_new_tokens=args.max_new_tokens,
+            seed=args.seed + warmup_index,
+            device=device,
+        )
+    if torch.device(device).type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    samples = []
+    generated = []
+    completion_digests = []
+    for iteration in range(args.iterations):
+        elapsed, generated_tokens, completion_sha256 = run_call(
+            engine,
+            prompt_tokens,
+            batch_size=batch_size,
+            max_new_tokens=args.max_new_tokens,
+            seed=args.seed + args.warmup + iteration,
+            device=device,
+        )
+        samples.append(elapsed)
+        generated.append(generated_tokens)
+        completion_digests.append(completion_sha256)
+    total_time = sum(samples)
+    total_generated = sum(generated)
+    row = {
+        "batch_size": batch_size,
+        "iterations": args.iterations,
+        "prompt_tokens": len(prompt_tokens),
+        "max_new_tokens": args.max_new_tokens,
+        "mean_latency_sec": statistics.fmean(samples),
+        "request_latency_p50_sec": percentile(samples, 0.50),
+        "request_latency_p95_sec": percentile(samples, 0.95),
+        "generated_tokens": total_generated,
+        "tok_per_sec": total_generated / total_time if total_time > 0 else 0.0,
+        "peak_vram_bytes": peak_memory_bytes(device),
+        # Same prompt/seed/decoding settings produce a comparable digest across
+        # backend and batch-size runs; it is evidence for consistency, not a
+        # substitute for task-level quality evaluation.
+        "completion_sha256": hashlib.sha256(
+            "".join(completion_digests).encode("ascii")
+        ).hexdigest(),
+    }
+    if isinstance(engine, ContinuousBatchingEngine):
+        row["runtime_stats"] = engine.stats()
+    return row
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "-i", "--source", required=True, choices=["base", "mid", "sft", "dpo", "rl"]
+    )
+    parser.add_argument("-g", "--model-tag", default=None)
+    parser.add_argument("-s", "--step", type=parse_checkpoint_step, default=None)
+    parser.add_argument("--device-type", choices=["auto", "cuda", "cpu", "mps"], default="auto")
+    parser.add_argument(
+        "--batch-sizes", default="1,4,8", help="comma-separated positive batch sizes"
+    )
+    parser.add_argument(
+        "--prompt", default="请阅读下面的中文材料，提炼三条结论，并指出仍需核实的信息。"
+    )
+    parser.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=None,
+        help="truncate or extend the prompt to this rendered-token length",
+    )
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--attention-backends",
+        default="auto",
+        help="comma-separated backend sweep: auto,sdpa,fa2,fa3,triton; triton is reported unavailable until implemented",
+    )
+    parser.add_argument("--continuous-batching", action="store_true")
+    parser.add_argument(
+        "--benchmark-preset",
+        choices=["off", "serving_balanced", "serving_high_qps"],
+        default="off",
+        help="apply opt-in continuous-batching sweep defaults without overriding explicitly provided CLI flags",
+    )
+    parser.add_argument("--max-batch-size", type=int, default=8)
+    parser.add_argument("--max-pending-requests", type=int, default=256)
+    parser.add_argument("--kv-page-size", type=int, default=256)
+    parser.add_argument("--kv-cache-pages", type=int, default=64)
+    parser.add_argument("--prefill-chunk-size", type=int, default=256)
+    parser.add_argument(
+        "--output",
+        default="auto",
+        help="JSON output path; auto writes under NANOCHAT_BASE_DIR/benchmarks",
+    )
+    parser.add_argument("--pretty", action="store_true")
+    parser.add_argument("--overwrite", action="store_true")
+    return parser
+
+
+def apply_benchmark_preset(args, cli_flags):
+    def not_provided(*names):
+        return not any(name in cli_flags for name in names)
+
+    if args.benchmark_preset == "off":
+        return
+    if not_provided("--continuous-batching"):
+        args.continuous_batching = True
+    if not_provided("--batch-sizes"):
+        args.batch_sizes = "1,2,4,8,16,24"
+    if not_provided("--max-batch-size"):
+        args.max_batch_size = 24
+    if not_provided("--max-pending-requests"):
+        args.max_pending_requests = 256
+    if not_provided("--kv-cache-pages"):
+        args.kv_cache_pages = 320
+    if not_provided("--prefill-chunk-size"):
+        args.prefill_chunk_size = 192
+    if not_provided("--warmup"):
+        args.warmup = 4
+    if not_provided("--iterations"):
+        args.iterations = 30
+    if not_provided("--max-new-tokens"):
+        args.max_new_tokens = 128
+    if args.benchmark_preset == "serving_high_qps":
+        if not_provided("--batch-sizes"):
+            args.batch_sizes = "1,2,4,8,16,24,32"
+        if not_provided("--max-batch-size"):
+            args.max_batch_size = 32
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cli_flags = {
+        token.split("=", 1)[0]
+        for token in (sys.argv[1:] if argv is None else argv)
+        if token.startswith("--")
+    }
+    apply_benchmark_preset(args, cli_flags)
+    try:
+        batch_sizes = parse_positive_int_list(args.batch_sizes)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        attention_backends = parse_backend_list(args.attention_backends)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.prompt_tokens is not None and args.prompt_tokens < 1:
+        parser.error("--prompt-tokens must be positive")
+    if args.max_new_tokens < 1 or args.warmup < 0 or args.iterations < 1:
+        parser.error(
+            "--max-new-tokens and --iterations must be positive; --warmup must be non-negative"
+        )
+    if args.seed < 0:
+        parser.error("--seed must be non-negative")
+    for name in (
+        "max_batch_size",
+        "max_pending_requests",
+        "kv_page_size",
+        "kv_cache_pages",
+        "prefill_chunk_size",
+    ):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    device_type = autodetect_device_type() if args.device_type == "auto" else args.device_type
+    _ddp, _ddp_rank, _ddp_local_rank, ddp_world_size, device = compute_init(
+        device_type, seed=args.seed
+    )
+    if ddp_world_size != 1:
+        parser.error("runtime_bench is single-process; launch it without torchrun")
+    model, tokenizer, meta = load_model(
+        args.source,
+        device,
+        phase="eval",
+        model_tag=args.model_tag,
+        step=args.step,
+        optimize_for_inference=True,
+    )
+    resolved_checkpoint = resolved_checkpoint_from_meta(meta)
+    prompt_tokens = build_prompt_tokens(tokenizer, args.prompt, args.prompt_tokens)
+
+    sweep = []
+    active_engine = None
+    try:
+        available_backends = set(available_attention_backends())
+        for backend in attention_backends:
+            if backend == "triton":
+                print0(
+                    "Attention backend triton: unavailable (no Triton attention kernel is shipped)"
+                )
+                for batch_size in batch_sizes:
+                    sweep.append(
+                        {
+                            "attention_backend": backend,
+                            "status": "unavailable",
+                            "reason": "no Triton attention kernel is shipped",
+                            "batch_size": batch_size,
+                        }
+                    )
+                continue
+            if backend != "auto" and backend not in available_backends:
+                print0(f"Attention backend {backend}: unavailable on this runtime")
+                for batch_size in batch_sizes:
+                    sweep.append(
+                        {
+                            "attention_backend": backend,
+                            "status": "unavailable",
+                            "reason": f"backend is not available; available={sorted(available_backends)}",
+                            "batch_size": batch_size,
+                        }
+                    )
+                continue
+            with attention_backend(backend):
+                for batch_size in batch_sizes:
+                    active_engine = make_engine(model, tokenizer, args, batch_size)
+                    print0(
+                        f"Benchmark backend={backend} batch={batch_size} | continuous={args.continuous_batching} "
+                        f"| kv=compute | prompt_tokens={len(prompt_tokens)}"
+                    )
+                    row = benchmark_variant(
+                        active_engine,
+                        prompt_tokens,
+                        batch_size=batch_size,
+                        args=args,
+                        device=device,
+                    )
+                    row["attention_backend"] = backend
+                    row["status"] = "measured"
+                    if backend == "fa2":
+                        row["attention_backend_note"] = (
+                            "FA2 is used for eligible full-context calls; the current KV-cache "
+                            "adapter remains on the SDPA correctness path."
+                        )
+                    row["kv_cache_dtype"] = "compute"
+                    row["continuous_batching"] = args.continuous_batching
+                    sweep.append(row)
+                    print0(
+                        f"  {row['tok_per_sec']:.2f} generated tok/s | "
+                        f"p50={row['request_latency_p50_sec']:.4f}s | "
+                        f"p95={row['request_latency_p95_sec']:.4f}s"
+                    )
+                    close_runtime_engine(active_engine)
+                    active_engine = None
+    finally:
+        if active_engine is not None:
+            close_runtime_engine(active_engine)
+        compute_cleanup()
+
+    payload = {
+        "schema": SCHEMA,
+        "report_kind": "inference_sweep",
+        "resolved_checkpoint": resolved_checkpoint,
+        "model_config": meta.get("model_config"),
+        "device_type": device_type,
+        "config": vars(args),
+        "sweep": sweep,
+    }
+    if args.output:
+        output_path = args.output
+        if output_path == "auto":
+            output_path = os.path.join(
+                get_base_dir(),
+                "benchmarks",
+                checkpoint_report_filename("runtime_bench", resolved_checkpoint),
+            )
+        atomic_write_json(output_path, payload, pretty=args.pretty, overwrite=args.overwrite)
+        print0(f"Runtime benchmark written to: {output_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

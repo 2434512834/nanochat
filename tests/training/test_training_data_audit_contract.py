@@ -3,8 +3,8 @@ import json
 import pytest
 
 from nanochat.fingerprints import strict_json_loads
-from nanochat.multidomain import held_out_overlap, normalize_record
-from scripts.evaluation.sft_audit import audit_split, leakage_between
+from nanochat.data_quality.multidomain import held_out_overlap, normalize_record
+from tasks.sft.sft_audit import audit_split, leakage_between
 
 
 @pytest.mark.parametrize("payload", [r'{"outer":["\ud800"]}', r'{"\udfff":1}'])

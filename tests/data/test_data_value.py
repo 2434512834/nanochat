@@ -1,4 +1,4 @@
-from nanochat.data_value import document_value_signals
+from nanochat.data_quality.data_value import document_value_signals
 
 
 def test_markdown_structure_is_detected_without_rewriting_text():

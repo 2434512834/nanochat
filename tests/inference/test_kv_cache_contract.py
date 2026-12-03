@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from nanochat.kv_cache import KVPagePool, PrefixKVCache
+from chat.kv_cache import KVPagePool, PrefixKVCache
 from tests.helpers.materialize_paged_kv import materialize_paged_kv
 
 

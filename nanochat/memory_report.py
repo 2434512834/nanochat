@@ -8,8 +8,8 @@ from dataclasses import asdict
 
 import torch
 
-from nanochat.gpt_components import swiglu_hidden_size
-from nanochat.gpt_config import GPTConfig, resolve_padded_vocab_size
+from nanochat.model.gpt_components import swiglu_hidden_size
+from nanochat.model.gpt_config import GPTConfig, resolve_padded_vocab_size
 
 DTYPE_BYTES = {
     "fp32": 4,

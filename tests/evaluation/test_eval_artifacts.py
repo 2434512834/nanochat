@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from nanochat.eval_artifacts import (
+from tasks.eval_artifacts import (
     checkpoint_report_filename,
     create_report_attestation,
     report_identity_fields,

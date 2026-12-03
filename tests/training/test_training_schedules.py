@@ -1,6 +1,6 @@
 import unittest
 
-from nanochat.schedules import (
+from nanochat.runtime.schedules import (
     apply_lr_multiplier,
     bounded_warmup_steps,
     cosine_warmup_warmdown_multiplier,

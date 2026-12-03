@@ -1,6 +1,6 @@
 import unittest
 
-from nanochat.rl_context import validate_rollout_context
+from nanochat.post_training.rl_context import validate_rollout_context
 
 
 class RolloutContextTests(unittest.TestCase):

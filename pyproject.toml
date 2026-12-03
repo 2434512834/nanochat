@@ -9,8 +9,6 @@ description = "the minimal full-stack ChatGPT clone"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    # Tokenizer evaluation can emit a reproducible Jieba comparison column.
-    "jieba==0.42.1",
     "numpy>=1.26.0",
     "psutil>=7.1.0",
     "pyarrow>=21.0.0",
@@ -18,14 +16,14 @@ dependencies = [
     # environment refresh to silently change pre-tokenization behaviour.
     "regex==2026.7.10",
     "rustbpe>=0.1.2",
-    # nanochat/tokenizer.py intentionally uses tiktoken's low-level rank table.
+    # nanochat/tokenizer/tokenizer.py intentionally uses tiktoken's low-level rank table.
     # Pin it until that dependency is replaced with a public stable interface.
     "tiktoken==0.11.0",
 ]
 
 # target torch to cuda 12.8 or CPU
 [tool.uv.sources]
-rustbpe = { path = "rustbpe" }
+rustbpe = { path = "nanochat/tokenizer/rustbpe" }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu128", extra = "gpu" },
@@ -114,13 +112,14 @@ requires-dist = ["torch", "einops"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["nanochat*", "scripts*", "tasks*", "tools*"]
+include = ["nanochat*", "scripts*", "tasks*", "tools*", "chat", "chat.*", "data", "data.*"]
+exclude = ["nanochat.tokenizer.rustbpe*"]
 namespaces = true
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
-extend-exclude = [".venv", "rustbpe/target"]
+extend-exclude = [".venv", "nanochat/tokenizer/rustbpe/target"]
 
 [tool.ruff.lint]
 # Enforce syntax/name correctness, deterministic imports, supported Python

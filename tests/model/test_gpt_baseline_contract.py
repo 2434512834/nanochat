@@ -1,12 +1,12 @@
 import pytest
 import torch
 
-from nanochat.checkpoint_manager import normalize_gpt_config_dict
-from nanochat.engine import KVCache
-from nanochat.flash_attention import flash_attn
-from nanochat.gpt import GPT
-from nanochat.gpt_config import GPTConfig
-from nanochat.kv_cache import KVPagePool, PagedKVBatchView
+from nanochat.runtime.checkpoint_manager import normalize_gpt_config_dict
+from chat.engine import KVCache
+from nanochat.model.flash_attention import flash_attn
+from nanochat.model.gpt import GPT
+from nanochat.model.gpt_config import GPTConfig
+from chat.kv_cache import KVPagePool, PagedKVBatchView
 
 
 def _tiny_config(**overrides):

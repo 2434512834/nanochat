@@ -9,7 +9,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from nanochat.gpt_config import GPTConfig
+from nanochat.model.gpt_config import GPTConfig
 from nanochat.memory_report import estimate_training_memory, parameter_counts
 
 PLAN_SCHEMA = "nanochat.a800_qwen3_scratch_plan.v2"
@@ -303,7 +303,7 @@ def build_base_train_args(model: dict[str, Any]) -> list[str]:
     args = [
         "python",
         "-m",
-        "scripts.base_train",
+        "scripts.base.base_train",
         "--device-type",
         "cuda",
         "--hardware-preset",

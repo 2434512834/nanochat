@@ -6,7 +6,7 @@ not download data at evaluation time.
 
 import re
 
-from nanochat.verifiers import MathAnswerVerifier
+from tasks.verifiers import MathAnswerVerifier
 from tasks.common import Task, load_hub_dataset
 
 _GSM_FINAL_RE = re.compile(r"####\s*(?P<answer>.+)\s*$")

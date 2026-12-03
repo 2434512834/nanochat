@@ -6,9 +6,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from nanochat.text import tokenizer_document_window
-from scripts.evaluation.tok_eval import EvalText, evaluate_text
-from scripts.evaluation.tok_eval_gate import load_manifest_eval_texts
-from scripts.tok_train import iter_manifest_training_texts, parse_args
+from nanochat.tokenizer.tokenizer import SUPPORTED_PRETOKENIZERS, split_pattern_for_pretokenizer
+from tasks.tokenizer.tok_eval import EvalText, evaluate_text
+from tasks.tokenizer.tok_eval_gate import load_manifest_eval_texts
+from scripts.tokenizer.tok_train import iter_manifest_training_texts, parse_args
 
 
 def test_tokenizer_samples_weighted_budgets_in_seeded_order(tmp_path):
@@ -32,6 +33,12 @@ def test_tokenizer_samples_weighted_budgets_in_seeded_order(tmp_path):
     args = parse_args(["--vocab-size", "512", "--corpus-manifest", "corpus.json",
                        "--allow-unaudited-data"])
     assert args.pretokenizer == "qwen3"
+
+
+def test_only_qwen3_pretokenizer_is_supported():
+    assert SUPPORTED_PRETOKENIZERS == {"qwen3"}
+    with pytest.raises(ValueError, match="Unsupported tokenizer pretokenizer"):
+        split_pattern_for_pretokenizer("unsupported")
 
 
 def test_compression_counts_literal_control_markers_as_ordinary_text():

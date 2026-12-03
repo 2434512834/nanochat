@@ -2,7 +2,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat import fingerprints
-from scripts.evaluation.pretrain_data_audit import audit_split, fingerprint_parquet_files
+from tasks.base.pretrain_data_audit import audit_split, fingerprint_parquet_files
 
 
 def test_parquet_fingerprint_reads_each_file_once(tmp_path, monkeypatch):

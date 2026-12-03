@@ -11,9 +11,6 @@ TOKENIZER_DIR="${RUN_DIR}/tokenizer"
 MANIFEST_PATH="${RUN_DIR}/corpus_manifest.json"
 SUMMARY_PATH="${RUN_DIR}/conversion_summary.json"
 PYTHON_BIN="${NANOCHAT_4060_PYTHON:-${REPO_DIR}/.venv/bin/python}"
-UV_ARCHIVE_DIR="${NANOCHAT_4060_UV_ARCHIVE:-${UV_CACHE_DIR:-${DATA_DIR}/uv-cache}/archive-v0}"
-JIEBA_REQUIRED_VERSION="0.42.1"
-JIEBA_REQUIRED_TREE_SHA256="${NANOCHAT_4060_JIEBA_SHA256:-a1c4051806aefddfebe7c33b82bf1cde23a9e5c6d68b94495d2a18c58a44273c}"
 RUNTIME_DIR="${RUN_DIR}/runtime/python"
 WHEEL_DIR="${RUN_DIR}/runtime/wheels"
 CARGO_TARGET_DIR="${RUN_DIR}/cargo-target"
@@ -117,72 +114,6 @@ then
     exit 1
 fi
 
-JIEBA_ROOT="${NANOCHAT_4060_JIEBA_ROOT:-}"
-if [[ -z "${JIEBA_ROOT}" ]]; then
-    if [[ ! -d "${UV_ARCHIVE_DIR}" ]]; then
-        echo "UV archive directory not found while locating jieba: ${UV_ARCHIVE_DIR};" \
-            "set NANOCHAT_4060_JIEBA_ROOT to the root of a pinned jieba runtime." >&2
-        exit 1
-    fi
-    while IFS= read -r jieba_init; do
-        candidate_root="$(dirname -- "$(dirname -- "${jieba_init}")")"
-        if candidate_version="$(
-            PYTHONPATH="${candidate_root}" "${PYTHON_BIN}" - <<'PY' 2>/dev/null
-import jieba
-print(jieba.__version__)
-PY
-        )" && [[ "${candidate_version}" == "${JIEBA_REQUIRED_VERSION}" ]]; then
-            JIEBA_ROOT="${candidate_root}"
-            break
-        fi
-    done < <(
-        find "${UV_ARCHIVE_DIR}" -type f -path '*/jieba/__init__.py' -print \
-            | LC_ALL=C sort
-    )
-fi
-if [[ -z "${JIEBA_ROOT}" || ! -f "${JIEBA_ROOT}/jieba/__init__.py" ]]; then
-    echo "jieba ${JIEBA_REQUIRED_VERSION} not found under ${UV_ARCHIVE_DIR}" >&2
-    exit 1
-fi
-
-JIEBA_RUNTIME_INFO="$(
-    PYTHONPATH="${JIEBA_ROOT}" "${PYTHON_BIN}" - "${JIEBA_ROOT}" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-import jieba
-
-root = Path(sys.argv[1]).resolve()
-package = root / "jieba"
-digest = hashlib.sha256()
-for path in sorted(package.rglob("*")):
-    if (
-        not path.is_file()
-        or "__pycache__" in path.parts
-        or path.suffix in {".pyc", ".pyo"}
-    ):
-        continue
-    relative = path.relative_to(root).as_posix().encode("utf-8")
-    digest.update(len(relative).to_bytes(4, "big"))
-    digest.update(relative)
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-print(f"{jieba.__version__} {digest.hexdigest()}")
-PY
-)"
-read -r JIEBA_ACTUAL_VERSION JIEBA_TREE_SHA256 <<<"${JIEBA_RUNTIME_INFO}"
-if [[ "${JIEBA_ACTUAL_VERSION}" != "${JIEBA_REQUIRED_VERSION}" ]]; then
-    echo "jieba version mismatch: ${JIEBA_ACTUAL_VERSION} != ${JIEBA_REQUIRED_VERSION}" >&2
-    exit 1
-fi
-if [[ "${JIEBA_TREE_SHA256}" != "${JIEBA_REQUIRED_TREE_SHA256}" ]]; then
-    echo "jieba tree SHA256 mismatch: ${JIEBA_TREE_SHA256} != ${JIEBA_REQUIRED_TREE_SHA256}" >&2
-    exit 1
-fi
-echo "jieba_runtime=${JIEBA_ROOT} version=${JIEBA_ACTUAL_VERSION} sha256=${JIEBA_TREE_SHA256}"
-
 readarray -t PYTHON_RUNTIME_INFO < <(
     "${PYTHON_BIN}" - <<'PY'
 import sys
@@ -194,7 +125,7 @@ PY
 PYTHON_ABI_TAG="${PYTHON_RUNTIME_INFO[0]}"
 PYTHON_EXT_SUFFIX="${PYTHON_RUNTIME_INFO[1]}"
 RUSTBPE_BUILD_FINGERPRINT="$(
-    "${PYTHON_BIN}" - "${REPO_DIR}/rustbpe" <<'PY'
+    "${PYTHON_BIN}" - "${REPO_DIR}/nanochat/tokenizer/rustbpe" <<'PY'
 import hashlib
 import json
 import os
@@ -308,7 +239,7 @@ PY
     export CARGO_TARGET_DIR
     "${PYTHON_BIN}" -m maturin build \
         --release \
-        --manifest-path "${REPO_DIR}/rustbpe/Cargo.toml" \
+        --manifest-path "${REPO_DIR}/nanochat/tokenizer/rustbpe/Cargo.toml" \
         --out "${FINGERPRINT_WHEEL_DIR}"
     "${PYTHON_BIN}" - <<'PY'
 import os
@@ -350,7 +281,7 @@ PY
 fi
 validate_rustbpe_runtime
 
-export PYTHONPATH="${REPO_DIR}:${JIEBA_ROOT}:${RUNTIME_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH="${REPO_DIR}:${RUNTIME_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 mkdir -p "${PARQUET_DIR}/train" "${PARQUET_DIR}/val" "${BASE_DATA_DIR}"
 
 export NANOCHAT_4060_DATA_DIR="${DATA_DIR}"
@@ -476,12 +407,12 @@ MAX_CHARS="$(
 )"
 
 NANOCHAT_BASE_DIR="${RUN_DIR}" \
-"${PYTHON_BIN}" -m scripts.tok_train \
+"${PYTHON_BIN}" -m scripts.tokenizer.tok_train \
     --data-dir "${RUN_DIR}" \
     --corpus-manifest "${MANIFEST_PATH}" \
     --allow-unaudited-data \
     --vocab-size "${TOKENIZER_VOCAB_SIZE}" \
-    --pretokenizer qwen3_jieba_v1 \
+    --pretokenizer qwen3 \
     --max-chars "${MAX_CHARS}" \
     --doc-cap "${TOKENIZER_DOC_CAP}" \
     --output-dir "${TOKENIZER_DIR}"
@@ -493,12 +424,12 @@ import os
 import unicodedata
 from pathlib import Path
 
-from nanochat.jieba_pretokenizer import JIEBA_PRETOKENIZER
-from nanochat.tokenizer import (
+from nanochat.tokenizer.tokenizer import (
     BYTE_VOCAB_SIZE,
+    QWEN3_PRETOKENIZER,
     TOKENIZER_ADDED_TOKENS,
     RustBPETokenizer,
-    jieba_text_pretokenize,
+    text_pretokenize,
 )
 
 tokenizer_dir = Path(os.environ["NANOCHAT_4060_TOKENIZER_DIR"]).resolve()
@@ -508,16 +439,13 @@ metadata = json.loads(
 tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
 expected_vocab_size = int(os.environ["NANOCHAT_4060_TOKENIZER_VOCAB_SIZE"])
 
-if metadata.get("pretokenizer") != JIEBA_PRETOKENIZER:
+if metadata.get("pretokenizer") != QWEN3_PRETOKENIZER:
     raise RuntimeError(
         "unexpected tokenizer pretokenizer: "
-        f"expected {JIEBA_PRETOKENIZER!r}, got {metadata.get('pretokenizer')!r}"
+        f"expected {QWEN3_PRETOKENIZER!r}, got {metadata.get('pretokenizer')!r}"
     )
 if "pretokenizer_contract" not in metadata:
     raise RuntimeError("tokenizer metadata is missing pretokenizer_contract")
-legacy_keys = {"jieba_vocabulary", "lexicon_manifest"}.intersection(metadata)
-if legacy_keys:
-    raise RuntimeError(f"legacy tokenizer metadata keys remain: {sorted(legacy_keys)!r}")
 if metadata.get("vocab_size") != expected_vocab_size:
     raise RuntimeError(
         "unexpected metadata vocabulary size: "
@@ -548,25 +476,25 @@ for sample in roundtrip_samples:
     ids = tokenizer.encode_ordinary(sample)
     if tokenizer.decode(ids) != normalized:
         raise RuntimeError(f"tokenizer roundtrip failed: {sample!r} -> {ids!r}")
-    jieba_boundaries = set()
+    regex_boundaries = set()
     cursor = 0
-    segments = jieba_text_pretokenize(sample)
+    segments = text_pretokenize(sample)
     for segment in segments[:-1]:
         cursor += len(segment.encode("utf-8"))
-        jieba_boundaries.add(cursor)
+        regex_boundaries.add(cursor)
     token_boundaries = set()
     cursor = 0
     for token_id in ids[:-1]:
         cursor += len(tokenizer.decode_single_token_bytes(token_id))
         token_boundaries.add(cursor)
-    if not jieba_boundaries.issubset(token_boundaries):
+    if not regex_boundaries.issubset(token_boundaries):
         raise RuntimeError(
-            f"BPE token crossed a regex/Jieba hard boundary: {sample!r}"
+            f"BPE token crossed a regex hard boundary: {sample!r}"
         )
 
 print(
     "Tokenizer verified: "
-    f"pretokenizer={JIEBA_PRETOKENIZER}, "
+    f"pretokenizer={QWEN3_PRETOKENIZER}, "
     f"mergeable_ranks={len(mergeable_ranks)}, "
     f"vocab_size={expected_vocab_size}, "
     f"artifact={tokenizer_dir}"
@@ -594,7 +522,7 @@ if checkpoint_dir.exists():
 PY
 
 NANOCHAT_BASE_DIR="${RUN_DIR}" \
-"${PYTHON_BIN}" -m scripts.base_train \
+"${PYTHON_BIN}" -m scripts.base.base_train \
     --run dummy \
     --seed "${BASE_SEED}" \
     --device-type cuda \
@@ -690,8 +618,8 @@ from pathlib import Path
 import regex as unicode_regex
 import torch
 
-from nanochat.checkpoint_manager import build_model
-from nanochat.gpt_components import apply_rotary_emb
+from nanochat.runtime.checkpoint_manager import build_model
+from nanochat.model.gpt_components import apply_rotary_emb
 
 checkpoint_dir = Path(os.environ["NANOCHAT_4060_BASE_CHECKPOINT_DIR"]).resolve()
 checkpoint_step = int(os.environ["NANOCHAT_4060_BASE_NUM_ITERATIONS"])
@@ -945,7 +873,7 @@ if rows < 1:
 print(math.ceil(5 / rows))
 PY
     )"
-    "${PYTHON_BIN}" -m scripts.chat_sft \
+    "${PYTHON_BIN}" -m scripts.sft.chat_sft \
         --run dummy --device-type cuda --hardware-preset off --no-compile \
         --model-source base --model-tag "${BASE_MODEL_TAG}" --model-step "${BASE_NUM_ITERATIONS}" \
         --output-model-tag "${BASE_MODEL_TAG}" --load-optimizer 0 \
@@ -957,7 +885,7 @@ PY
         --eval-every 10 --eval-tokens "${BASE_MAX_SEQ_LEN}" --save-every 10 \
         --no-save-best-checkpoint --chatcore-every -1 --profile-jsonl auto --profile-every 1
 
-    "${PYTHON_BIN}" -m scripts.chat_rl \
+    "${PYTHON_BIN}" -m scripts.rl.chat_rl \
         --run dummy --device-type cuda --hardware-preset off \
         --model-source sft --model-tag "${BASE_MODEL_TAG}" --model-step "${SFT_STEPS}" \
         --output-model-tag "${BASE_MODEL_TAG}" \
@@ -974,8 +902,8 @@ import os
 
 import torch
 
-from nanochat.checkpoint_manager import checkpoint_family_directory, find_last_step, load_model
-from nanochat.engine import Engine
+from nanochat.runtime.checkpoint_manager import checkpoint_family_directory, find_last_step, load_model
+from chat.engine import Engine
 from tasks.multidomain import MultiDomainTask
 
 device = torch.device("cuda")

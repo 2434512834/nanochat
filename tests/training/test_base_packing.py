@@ -2,7 +2,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
+from nanochat.data_loaders.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
 
 
 class Tokenizer:

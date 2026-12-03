@@ -20,8 +20,8 @@
     "reference": {
       "family": "Qwen3-style BPE",
       "qwen3_vocab_size": 151936,
-      "local_default_pretokenizer": "qwen3_jieba_v1",
-      "local_default_pipeline": "NFC -> Qwen3 regex -> Han-containing pretokens through Jieba precise mode (HMM=false) -> BPE mergeable ranks; no external lexicon or auto vocabulary.",
+      "local_default_pretokenizer": "qwen3",
+      "local_default_pipeline": "NFC -> Qwen3 regex -> BPE mergeable ranks.",
       "qwen3_regex_pretokenizer": "qwen3",
       "special_tokens": "Uses nanochat TOKENIZER_ADDED_TOKENS, including tool, think, and FIM control tokens."
     },
@@ -29,7 +29,7 @@
       {
         "name": "a800_cn_code_65k",
         "vocab_size": 65536,
-        "pretokenizer": "qwen3_jieba_v1",
+        "pretokenizer": "qwen3",
         "corpus_manifest": "configs/tokenizer_corpus.chinese_balanced.example.json",
         "output_dir": "/mnt/d/data/chat/tokenizers/a800_cn_code_65k",
         "recommended_for": ["a800_0_4b_fast"]
@@ -37,7 +37,7 @@
       {
         "name": "a800_cn_code_82k",
         "vocab_size": 81920,
-        "pretokenizer": "qwen3_jieba_v1",
+        "pretokenizer": "qwen3",
         "corpus_manifest": "configs/tokenizer_corpus.chinese_balanced.example.json",
         "output_dir": "/mnt/d/data/chat/tokenizers/a800_cn_code_82k",
         "recommended_for": ["a800_0_8b_fast"]
@@ -45,7 +45,7 @@
       {
         "name": "a800_cn_code_98k",
         "vocab_size": 98304,
-        "pretokenizer": "qwen3_jieba_v1",
+        "pretokenizer": "qwen3",
         "corpus_manifest": "configs/tokenizer_corpus.chinese_balanced.example.json",
         "output_dir": "/mnt/d/data/chat/tokenizers/a800_cn_code_98k",
         "recommended_for": ["a800_1_2b_throughput"]
@@ -53,7 +53,7 @@
       {
         "name": "a800_cn_code_131k",
         "vocab_size": 131072,
-        "pretokenizer": "qwen3_jieba_v1",
+        "pretokenizer": "qwen3",
         "corpus_manifest": "configs/tokenizer_corpus.chinese_balanced.example.json",
         "output_dir": "/mnt/d/data/chat/tokenizers/a800_cn_code_131k",
         "recommended_for": ["a800_2_35b_capacity"]
@@ -61,7 +61,7 @@
       {
         "name": "a800_qwen3_size_151k",
         "vocab_size": 151936,
-        "pretokenizer": "qwen3_jieba_v1",
+        "pretokenizer": "qwen3",
         "corpus_manifest": "configs/tokenizer_corpus.chinese_balanced.example.json",
         "output_dir": "/mnt/d/data/chat/tokenizers/a800_qwen3_size_151k",
         "recommended_for": [

@@ -1,6 +1,6 @@
 """JSONL-backed multi-domain task for RL with external verifiers."""
 
-from nanochat.multidomain import (
+from nanochat.data_quality.multidomain import (
     conversation_for_record,
     load_records_snapshot,
     verify_completion,

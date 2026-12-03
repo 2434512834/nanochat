@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nanochat.gpt_loss import LossOptions, compute_language_model_loss
+from nanochat.model.gpt_loss import LossOptions, compute_language_model_loss
 
 
 class ToyProjector:

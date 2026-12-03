@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from nanochat.verifiers import MathAnswerVerifier, extract_math_answer
+from tasks.verifiers import MathAnswerVerifier, extract_math_answer
 from tasks.common import Task, load_hub_dataset, read_csv_rows, read_jsonl_rows
 
 
