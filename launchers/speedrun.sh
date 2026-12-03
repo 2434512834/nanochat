@@ -18,6 +18,7 @@ Optional:
   NANOCHAT_BASE_AUDIT         Reuse a P0 audit bound to the selected tokenizer and BASE data
   NANOCHAT_SFT_MIXTURE        SFT mixture JSON
   NANOCHAT_SFT_AUDIT          SFT audit for local mixture inputs
+  NANOCHAT_DIALOGUE_INPUT    Raw multi-turn JSON/JSONL/JSONL.GZ/Parquet for local SFT
   NANOCHAT_PYTHON             Python executable (default: python from your active environment)
   NANOCHAT_NPROC_PER_NODE     GPU count for speedrun and the two sweeps (default: 8)
 
@@ -96,7 +97,15 @@ else
 fi
 
 sft_args=()
+dialogue_input="${NANOCHAT_DIALOGUE_INPUT:-}"
 if [[ "$mode" == chat ]]; then
+    if [[ -n "$dialogue_input" ]]; then
+        if [[ -n "${NANOCHAT_SFT_MIXTURE:-}" || -n "${NANOCHAT_SFT_AUDIT:-}" ]]; then
+            echo "NANOCHAT_DIALOGUE_INPUT prepares and audits its own local SFT data" >&2
+            exit 2
+        fi
+        require_input NANOCHAT_DIALOGUE_INPUT file
+    fi
     if [[ -n "${NANOCHAT_SFT_MIXTURE:-}" ]]; then
         require_input NANOCHAT_SFT_MIXTURE file
         sft_args+=(--sft-mixture-config "$NANOCHAT_SFT_MIXTURE")
@@ -113,6 +122,15 @@ run mkdir -- "$NANOCHAT_BASE_DIR"
 run mkdir -- "$NANOCHAT_BASE_DIR/.launcher"
 tokenizer_dir="$NANOCHAT_BASE_DIR/tokenizer"
 report_dir="$NANOCHAT_BASE_DIR/.launcher"
+if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
+    dialogue_dir="$NANOCHAT_BASE_DIR/dialogue"
+    run "$python_bin" -m data.sft.prepare_dialogue_sft --input "$dialogue_input" \
+        --output-dir "$dialogue_dir"
+    run "$python_bin" -m scripts.evaluation.sft_audit --train "$dialogue_dir/train.parquet" \
+        --val "$dialogue_dir/val.parquet" --output "$report_dir/dialogue-audit.json"
+    sft_args+=(--local-sft-only --local-sft-train "$dialogue_dir/train.parquet"
+        --local-sft-val "$dialogue_dir/val.parquet" --data-audit-report "$report_dir/dialogue-audit.json")
+fi
 if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
     run ln -s -- "$NANOCHAT_TOKENIZER_DIR" "$tokenizer_dir"
 else
@@ -145,8 +163,9 @@ train_base() {
     local tag="$1" model_depth="$2"
     shift 2
     run "${distributed[@]}" -m scripts.base.base_train --model-tag "$tag" --depth "$model_depth" \
-        --head-dim 64 "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
-        --data-audit-report "$base_audit" --core-metric-every -1 --sample-every -1 "$@"
+        --head-dim 64 --no-tie-embedding "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
+        --data-audit-report "$base_audit" --core-metric-every -1 --sample-every -1 \
+        --no-final-core-metric --no-final-sample "$@"
     run "${distributed[@]}" -m scripts.evaluation.base_eval --model-tag "$tag" \
         --device-type "$device" --device-batch-size "$batch" --split-tokens "$eval_tokens" \
         --data-dir "$NANOCHAT_DATA_DIR" --eval bpb --output "$report_dir/$tag.json"
@@ -158,9 +177,15 @@ case "$mode" in
         run "${distributed[@]}" -m scripts.sft.chat_sft "${train_args[@]}" \
             --model-source base --model-tag "$profile" --output-model-tag "$profile" \
             --load-optimizer 0 --num-iterations "$sft_steps" --chatcore-every -1 "${sft_args[@]}"
-        run "$python_bin" -m scripts.evaluation.chat_eval --source sft --model-tag "$profile" \
-            --device-type "$device" --batch-size "$batch" --max-problems 16 \
-            --max-new-tokens 64 --output "$report_dir/chat.json"
+        if [[ -n "$dialogue_input" ]]; then
+            run "$python_bin" -m scripts.evaluation.dialogue_eval --model-tag "$profile" \
+                --input "$dialogue_dir/val.parquet" --device-type "$device" \
+                --output "$report_dir/dialogue-generation.json"
+        else
+            run "$python_bin" -m scripts.evaluation.chat_eval --source sft --model-tag "$profile" \
+                --device-type "$device" --batch-size "$batch" --max-problems 16 \
+                --max-new-tokens 64 --output "$report_dir/chat.json"
+        fi
         ;;
     miniseries)
         for depth in 12 14 16 18 20 22 24 26; do

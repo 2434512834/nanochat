@@ -31,30 +31,22 @@ def parse_args(argv=None):
         default=0,
         help="Keep an input-order prefix of whole documents; 0 scans all input. Not a sampling option.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.text_parts = args.text_field.split(".")
+    if any(not part for part in args.text_parts):
+        parser.error("--text-field must be a non-empty dotted field path")
+    return args
 
 
-def _text(record, field):
-    value = record
-    for part in field.split("."):
-        if not isinstance(value, dict) or part not in value:
-            raise KeyError(field)
-        value = value[part]
-    if not isinstance(value, str):
-        raise TypeError("text field must be a string")
-    return value
-
-
-def _set_text(record, field, text):
-    value = record
-    parts = field.split(".")
+def _text_location(value, parts):
     for part in parts[:-1]:
         if not isinstance(value, dict) or part not in value:
-            raise KeyError(field)
+            raise KeyError(part)
         value = value[part]
-    if not isinstance(value, dict) or not parts or parts[-1] not in value:
-        raise KeyError(field)
-    value[parts[-1]] = text
+    key = parts[-1]
+    if not isinstance(value, dict) or not isinstance(value.get(key), str):
+        raise TypeError("text field must be a string")
+    return value, key
 
 
 def _same_regular_file(path: Path, identity: tuple[int, int]) -> bool:
@@ -98,18 +90,19 @@ def main(argv=None):
             limit_reached = False
             for raw_path in args.input:
                 path = Path(raw_path)
-                with path.open("r", encoding="utf-8", errors="strict") as source:
+                with path.open("rb") as source:
                     for line_number, line in enumerate(source, 1):
                         if not line.strip():
                             counts["blank"] += 1
                             continue
                         try:
                             record = strict_json_loads(line, source=f"{path}:{line_number}")
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             counts["invalid_json"] += 1
                             continue
                         try:
-                            text = _text(record, args.text_field)
+                            parent, key = _text_location(record, args.text_parts)
+                            text = parent[key]
                         except (KeyError, TypeError):
                             counts["invalid_text"] += 1
                             continue
@@ -128,17 +121,15 @@ def main(argv=None):
                         if any(item.severity in {"high", "critical"} for item in findings):
                             counts["high_risk_safety"] += 1
                             continue
-                        _set_text(record, args.text_field, normalized_text)
+                        candidate_chars = counts["accepted_chars"] + len(normalized_text)
+                        if args.max_output_chars and candidate_chars > args.max_output_chars:
+                            limit_reached = True
+                            break
+                        parent[key] = normalized_text
                         destination.write(json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False))
                         destination.write("\n")
                         counts["accepted"] += 1
-                        counts["accepted_chars"] += len(normalized_text)
-                        if (
-                            args.max_output_chars
-                            and counts["accepted_chars"] >= args.max_output_chars
-                        ):
-                            limit_reached = True
-                            break
+                        counts["accepted_chars"] = candidate_chars
                 if limit_reached:
                     break
             destination.flush()

@@ -12,9 +12,43 @@ from data.acquisition import download_workbook_datasets as workbook
 from data.base import clean_pretrain_jsonl as cleaner
 from data.base.prepare_pretrain_data import iter_documents
 from data.rl.prepare_rl_parquet import main as convert_rl
+from data.sft.prepare_dialogue_sft import prepare
 from data.sft.prepare_sft_parquet import main as convert_sft
 from tasks.local_sft import LocalSFT
 from tasks.multidomain import MultiDomainTask
+
+
+def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
+    first = [
+        {"role": "user", "content": "Remember A"},
+        {"role": "assistant", "content": "Stored."},
+        {"role": "user", "content": "What did I say?"},
+        {"role": "assistant", "content": "    A", "reasoning_content": "Read prior context."},
+    ]
+    related = [*first[:2], {"role": "user", "content": "Repeat it"}, first[-1]]
+    other = [
+        {"from": "human", "value": "Remember B"},
+        {"from": "gpt", "value": "Stored."},
+        {"from": "human", "value": "What letter?"},
+        {"from": "gpt", "value": "B"},
+    ]
+    rows = [{"messages": first}, {"messages": related}, {"conversations": other},
+            {"messages": first}, {"messages": first[:2]}]
+    source = tmp_path / "raw.jsonl"
+    source.write_bytes(
+        ("\n".join(map(json.dumps, rows)) + "\n").encode() + b'{"text":"\xff"}\n'
+    )
+    output = tmp_path / "prepared"
+    report = prepare([source], output, val_fraction=0.5, seed=42)
+    splits = [
+        list(LocalSFT(output / f"{name}.parquet").rows) for name in ("train", "val")
+    ]
+    assert report["counts"] == {
+        "input": 6, "duplicate": 1, "single_turn": 1, "invalid_json": 1,
+        "train": len(splits[0]), "val": len(splits[1]),
+    }
+    grouped = next(split for split in splits if len(split) == 2)
+    assert [row["messages"] for row in grouped] == [first, related]
 
 
 def test_workbook_sample_records_replacement_after_denial(tmp_path, monkeypatch):
