@@ -1,0 +1,5 @@
+{
+  "val_ratio": 0.01,
+  "seed": 42,
+  "review_message_chars": 4096
+}

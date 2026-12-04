@@ -4,6 +4,7 @@ from opencc import OpenCC
 import pytest
 
 from data.base.prepare_base_dialogue import clean_dialogue, prepare
+from data.base.dialogue_profile import DialogueProfile
 
 
 def dialogue(prompt):
@@ -56,3 +57,38 @@ def test_split_groups_punctuation_variants_and_exports_review(tmp_path):
     variants = [row for row in review if "什么是 list" in row["text"]]
     assert len(variants) == 2
     assert len({row["split"] for row in variants}) == 1
+
+
+def test_privacy_and_normalized_duplicates_are_audited(tmp_path):
+    source = tmp_path / "dialogues.jsonl"
+    email = "sample.reader@example.com"
+    rows = [dialogue(prompt) for prompt in ("测试 list", "测试  list", f"邮箱是 {email}")]
+    source.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    output = tmp_path / "clean"
+    report = prepare([source], output, source_format="auto", val_ratio=0, seed=42)
+    assert report["counts"]["personal_information"] == 1
+    assert report["counts"]["normalized_duplicate"] == 1
+    rejected = (output / "rejected.jsonl").read_text(encoding="utf-8")
+    assert email not in rejected
+    assert email not in (output / "train.jsonl").read_text(encoding="utf-8")
+    duplicate = next(row for row in map(json.loads, rejected.splitlines())
+                     if row["reason"] == "normalized_duplicate")
+    assert duplicate["representative_dialogue_id"]
+    leak_report = json.loads((output / "split_leakage_report.json").read_text(encoding="utf-8"))
+    assert set(leak_report["cross_split_matches"].values()) == {0}
+
+
+def test_profile_reports_language_evidence_without_estimated_tokens():
+    profile = DialogueProfile()
+    profile.add(dialogue("測試 list")["messages"])
+    report = profile.report()
+    assert report["counts"]["messages"] == 5
+    assert report["language_messages"]["traditional_evidence"] == 1
+    assert report["dialogue_tokens"] is None
+
+
+def test_traditional_literal_inside_markdown_code_is_preserved():
+    text, *_ = clean_dialogue(
+        dialogue("请解释 `print('臺灣')`。"), "auto", simplified=OpenCC("t2s.json"),
+    )
+    assert "`print('臺灣')`" in text
