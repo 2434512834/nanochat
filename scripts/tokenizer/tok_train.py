@@ -372,10 +372,7 @@ def validate_training_parquet_schema(parquet_paths):
             raise ValueError(f"{path} must contain a 'text' column, got {sorted(schema_names)}")
 
 
-def _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes):
-    if memory_limit_bytes is None:
-        return parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
-
+def _iter_parquet_text_batches(parquet, path, row_group, memory_limit_bytes, *, retain_group):
     group = parquet.metadata.row_group(row_group)
     # Reserve decoder space before reading, even for a highly compressed chunk.
     decoder_bytes = sum(
@@ -385,7 +382,7 @@ def _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes):
     )
 
     def check_limit(estimated_bytes):
-        if estimated_bytes > memory_limit_bytes:
+        if memory_limit_bytes is not None and estimated_bytes > memory_limit_bytes:
             raise MemoryError(
                 f"{path} row_group={row_group}: estimated Parquet text memory "
                 f"{estimated_bytes:,} bytes exceeds the corpus input budget "
@@ -393,16 +390,25 @@ def _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes):
             )
 
     # Include Python string headers and list slots before accumulating the group.
-    retained_bytes = 96 * group.num_rows
+    retained_bytes = 96 * group.num_rows if retain_group else 0
     check_limit(decoder_bytes + retained_bytes)
-    texts = []
     for batch in parquet.iter_batches(
         batch_size=64, row_groups=[row_group], columns=["text"], use_threads=False
     ):
         column = batch.column(0)
+        if memory_limit_bytes is None:
+            yield column.to_pylist()
+            continue
+        batch_overhead = 0 if retain_group else 96 * len(column)
         # Python Unicode can use up to four bytes per character. Check before
         # converting the batch, including expansion of dictionary-encoded text.
         if is_dictionary(column.type):
+            # binary_length and take produce 32- or 64-bit lengths and may
+            # allocate validity bitmaps. Budget both arrays before computing them.
+            check_limit(
+                decoder_bytes + retained_bytes + batch_overhead + column.nbytes
+                + 9 * (len(column.dictionary) + len(column))
+            )
             lengths = pc.binary_length(column.dictionary)
             utf8_bytes = pc.sum(pc.take(lengths, column.indices)).as_py() or 0
             arrow_bytes = column.nbytes + lengths.nbytes
@@ -411,10 +417,22 @@ def _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes):
             utf8_bytes = column.nbytes
             arrow_bytes = column.nbytes
         python_bytes = 4 * utf8_bytes
-        check_limit(decoder_bytes + retained_bytes + arrow_bytes + python_bytes)
-        texts.extend(column.to_pylist())
-        retained_bytes += python_bytes
+        check_limit(decoder_bytes + retained_bytes + batch_overhead + arrow_bytes + python_bytes)
+        yield column.to_pylist()
+        if retain_group:
+            retained_bytes += python_bytes
         del column, batch
+
+
+def _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes):
+    if memory_limit_bytes is None:
+        return parquet.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
+    texts = []
+    for batch in _iter_parquet_text_batches(
+        parquet, path, row_group, memory_limit_bytes, retain_group=True
+    ):
+        texts.extend(batch)
+        del batch
     return texts
 
 
@@ -427,18 +445,20 @@ def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars, memory_limit_byte
         path, read_dictionary=["text"] if memory_limit_bytes is not None else None
     ) as parquet:
         for row_group in range(parquet.num_row_groups):
-            texts = _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes)
-            for text in texts:
-                if not isinstance(text, str):
-                    raise ValueError(f"{path} row_group={row_group} contains non-string text")
-                if not text.strip():
-                    continue
-                docs += 1
-                chars += len(tokenizer_document_window(text, doc_cap))
-                if docs >= min_docs and chars >= min_chars:
-                    return docs, chars
-            del texts
-            text = None
+            for texts in _iter_parquet_text_batches(
+                parquet, path, row_group, memory_limit_bytes, retain_group=False
+            ):
+                for text in texts:
+                    if not isinstance(text, str):
+                        raise ValueError(f"{path} row_group={row_group} contains non-string text")
+                    if not text.strip():
+                        continue
+                    docs += 1
+                    chars += len(tokenizer_document_window(text, doc_cap))
+                    if docs >= min_docs and chars >= min_chars:
+                        return docs, chars
+                del texts
+                text = None
     return docs, chars
 
 

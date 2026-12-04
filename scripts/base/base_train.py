@@ -164,7 +164,6 @@ from nanochat.runtime.training_validation import (
     validate_loss_regularization,
     validate_memory_preflight,
 )
-from tasks.base.base_eval import evaluate_core
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -596,7 +595,7 @@ parser.add_argument(
 parser.add_argument(
     "--core-metric-every",
     type=int,
-    default=2000,
+    default=-1,
     help="evaluate CORE metric every N steps (-1 = disable)",
 )
 parser.add_argument(
@@ -608,8 +607,8 @@ parser.add_argument(
 parser.add_argument(
     "--final-core-metric",
     action=argparse.BooleanOptionalAction,
-    default=True,
-    help="run CORE at the terminal training step; pipeline disables this when base_eval follows",
+    default=False,
+    help="also run CORE at the terminal step when --core-metric-every is positive",
 )
 parser.add_argument(
     "--final-sample",
@@ -940,8 +939,6 @@ def main(resources):
             )
         if args.lm_head_bias:
             parser.error("--loss-impl=liger_fused requires --no-lm-head-bias")
-        if args.label_smoothing != 0.0 or args.z_loss_coeff != 0.0:
-            parser.error("--loss-impl=liger_fused does not support label smoothing or z-loss")
         if importlib.util.find_spec("liger_kernel") is None:
             parser.error("--loss-impl=liger_fused requires the optional package 'liger-kernel'")
     for option, value, minimum in (
@@ -3886,6 +3883,8 @@ def main(resources):
             (last_step and args.final_core_metric)
             or (not last_step and step > 0 and step % args.core_metric_every == 0)
         ):
+            from tasks.base.base_eval import evaluate_core
+
             model.eval()
             results = evaluate_core(
                 orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task
@@ -3921,13 +3920,13 @@ def main(resources):
         ):
             model.eval()
             prompts = [
-                "The capital of France is",
-                "The chemical symbol of gold is",
-                "If yesterday was Friday, then tomorrow will be",
-                "The opposite of hot is",
-                "The planets of the solar system are:",
-                "My favorite color is",
-                "If 5*x + 3 = 13, then x is",
+                "法国的首都是",
+                "金的化学元素符号是",
+                "如果昨天是星期五，那么明天是",
+                "热的反义词是",
+                "太阳系的八大行星分别是",
+                "我最喜欢的颜色是",
+                "如果 5x + 3 = 13，那么 x 等于",
             ]
             engine = Engine(orig_model, tokenizer)  # use orig_model to avoid recompilation
             for prompt in prompts:
@@ -4020,8 +4019,6 @@ def main(resources):
         data_wait_time = 0.0
         train_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
         batch_digest = hashlib.sha256() if args.profile_batch_fingerprint else None
-        current_label_smoothing = 0.0
-        current_z_loss_coeff = 0.0
         use_position_loss_weights = (
             args.early_position_loss_fraction > 0.0
             and args.early_position_loss_weight != 1.0
@@ -4084,8 +4081,6 @@ def main(resources):
                         loss_reduction="sum",
                         loss_impl=args.loss_impl,
                         loss_chunk_size=args.loss_chunk_size,
-                        label_smoothing=current_label_smoothing,
-                        z_loss_coeff=current_z_loss_coeff,
                         loss_mask=loss_mask,
                         token_weights=token_weights,
                     )
@@ -4345,12 +4340,6 @@ def main(resources):
                 grad_accum_steps=grad_accum_steps,
                 loss=debiased_smooth_loss,
                 raw_loss=train_loss_f,
-                label_smoothing=current_label_smoothing,
-                label_smoothing_target=args.label_smoothing,
-                label_smoothing_warmup_steps=args.label_smoothing_warmup_steps,
-                z_loss_coeff=current_z_loss_coeff,
-                z_loss_coeff_target=args.z_loss_coeff,
-                z_loss_warmdown_steps=args.z_loss_warmdown_steps,
                 lr_schedule_clock=args.lr_schedule_clock,
                 lr_schedule_position=schedule_position,
                 lr_warmup_tokens=lr_warmup_tokens,

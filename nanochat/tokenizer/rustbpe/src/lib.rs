@@ -705,6 +705,7 @@ impl Tokenizer {
         let mut merges_done = 0u32;
         let mut last_log_percent = 0u32;
         let mut heap_pops_since_signal_check = 0u64;
+        let mut final_merges = Vec::new();
 
         while merges_done < num_merges {
             let Some(top) = heap.pop() else {
@@ -728,6 +729,9 @@ impl Tokenizer {
             // Record merge
             let new_id = 256 + merges_done;
             self.merges.insert(top.pair, new_id);
+            if log::log_enabled!(log::Level::Info) && num_merges - merges_done <= 16 {
+                final_merges.push((new_id, top.pair, top.count));
+            }
 
             // Take the complete authoritative word set for the selected pair.
             // This avoids the old bug where multiple heap jobs each carried only a
@@ -868,6 +872,23 @@ impl Tokenizer {
                 "BPE training could not reach the requested vocab size: requested={vocab_size}, actual={}; no mergeable pairs remain",
                 256 + merges_done
             )));
+        }
+        if !final_merges.is_empty() {
+            let mut byte_lengths = vec![1usize; 256 + merges_done as usize];
+            let mut ordered_pairs = vec![(0, 0); merges_done as usize];
+            for (&pair, &id) in &self.merges {
+                ordered_pairs[(id - 256) as usize] = pair;
+            }
+            for (index, (left, right)) in ordered_pairs.into_iter().enumerate() {
+                byte_lengths[index + 256] =
+                    byte_lengths[left as usize] + byte_lengths[right as usize];
+            }
+            for (id, pair, count) in final_merges {
+                log::info!(
+                    "Final BPE merge {}: {:?} -> {} (weighted adjacent frequency: {}, token bytes: {})",
+                    id - 255, pair, id, count, byte_lengths[id as usize]
+                );
+            }
         }
         Ok(())
     }
@@ -1406,6 +1427,70 @@ fn rustbpe(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_merges_match_full_recount() {
+        let corpus = [("aaaaa", 4), ("ababab", 3), ("岚涵岚", 2), ("涵岚涵", 2)];
+        let words: Vec<_> = corpus
+            .iter()
+            .map(|(text, _)| Word {
+                ids: text.bytes().map(u32::from).collect(),
+            })
+            .collect();
+        let weights: Vec<u64> = corpus.iter().map(|(_, weight)| *weight).collect();
+        let mut reference: Vec<_> = words.iter().map(|word| word.ids.clone()).collect();
+        let mut expected = StdHashMap::new();
+        for id in 256..268 {
+            let mut counts = StdHashMap::new();
+            for (word, &weight) in reference.iter().zip(&weights) {
+                for pair in word.windows(2) {
+                    *counts.entry((pair[0], pair[1])).or_insert(0u64) += weight;
+                }
+            }
+            let (pair, _) = counts
+                .into_iter()
+                .min_by_key(|&(pair, count)| (std::cmp::Reverse(count), pair))
+                .expect("test corpus must have enough pairs");
+            expected.insert(pair, id);
+            for word in &mut reference {
+                let mut native = Word { ids: word.clone() };
+                let mut updated_counts = StdHashMap::new();
+                for old_pair in native.pairs() {
+                    *updated_counts.entry(old_pair).or_insert(0i64) += 1;
+                }
+                for (changed_pair, delta) in native.merge_pair(pair, id) {
+                    *updated_counts.entry(changed_pair).or_insert(0) += delta;
+                }
+                updated_counts.retain(|_, count| *count != 0);
+                let mut remaining = word.as_slice();
+                let mut merged = Vec::new();
+                while let [first, rest @ ..] = remaining {
+                    if *first == pair.0 && rest.first() == Some(&pair.1) {
+                        merged.push(id);
+                        remaining = &rest[1..];
+                    } else {
+                        merged.push(*first);
+                        remaining = rest;
+                    }
+                }
+                assert_eq!(native.ids, merged, "token sequence at merge rank {id}");
+                let mut recounted = StdHashMap::new();
+                for adjacent in merged.windows(2) {
+                    *recounted.entry((adjacent[0], adjacent[1])).or_insert(0i64) += 1;
+                }
+                assert_eq!(updated_counts, recounted, "pair counts at merge rank {id}");
+                *word = merged;
+            }
+        }
+        let mut tokenizer = Tokenizer::new();
+        tokenizer
+            .train_core_incremental(words, weights, 268, None, || Ok(()))
+            .expect("native training must complete");
+        for id in 256..268 {
+            let expected_pair = expected.iter().find(|&(_, &rank)| rank == id).unwrap().0;
+            assert_eq!(tokenizer.merges.get(expected_pair), Some(&id), "merge rank {id}");
+        }
+    }
 
     fn pretokenize(text: &str) -> Vec<String> {
         let pattern = Regex::new(QWEN3_PATTERN).expect("Qwen3 regex must compile");
