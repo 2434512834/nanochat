@@ -79,17 +79,17 @@ def test_profile_sources_resume_and_integrity(tmp_path, monkeypatch):
 
     monkeypatch.setattr(profiler, "save_batch", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        profiler.main(args_for(first, second, out))
+        profiler.main(args_for(first, second, out, "--simulate-cleaning"))
     assert not out.exists()
     checkpoint = tmp_path / ".profile.checkpoint" / "state.sqlite"
     with sqlite3.connect(checkpoint) as db:
         assert db.execute("SELECT cursor FROM progress").fetchone() == (2,)
     first.write_bytes(first.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="checkpoint"):
-        profiler.main(args_for(first, second, out))
+        profiler.main(args_for(first, second, out, "--simulate-cleaning"))
     first.write_bytes(first.read_bytes()[:-1])
     monkeypatch.setattr(profiler, "save_batch", save)
-    profiler.main(args_for(first, second, out))
+    profiler.main(args_for(first, second, out, "--simulate-cleaning"))
     assert [sha256_file(path) for path in (first, second)] == original
     with sqlite3.connect(checkpoint) as db:
         records = db.execute("SELECT file, line, raw_sha256 FROM record_index ORDER BY file, cursor").fetchall()
@@ -118,7 +118,7 @@ def test_profile_sources_resume_and_integrity(tmp_path, monkeypatch):
         assert b"<autoFilter" in xml and b'state="frozen"' in xml
     profiler.main(["--verify", str(out)])
     plain = tmp_path / "repeated"
-    profiler.main(args_for(first, second, plain))
+    profiler.main(args_for(first, second, plain, "--simulate-cleaning"))
     for name in ("profile.json", "abnormal_samples.jsonl", "language_distribution.xlsx"):
         assert (out / name).read_bytes() == (plain / name).read_bytes()
     (out / "profile.json").write_text("{}", encoding="utf-8")
@@ -153,17 +153,21 @@ def test_real_tokenizer_bundle_and_rendered_lengths(tmp_path):
     path.write_text('["ab", "好"]', encoding="utf-8")
     out = tmp_path / "profile"
     args = ["--input", str(path), "--output-dir", str(out), "--tokenizer-dir", str(bundle),
-            "--sequence-length", "1", "--tokenizer-fingerprint"]
+            "--sequence-length", "1", "--token-frequencies", "--tokenizer-fingerprint"]
     with pytest.raises(ValueError, match="fingerprint mismatch"):
         profiler.main([*args, "sha256:" + "0" * 64])
     profiler.main([*args, loaded.semantic_fingerprint])
     metrics = json.loads((out / "profile.json").read_bytes())["dataset"]
     assert metrics["message_tokens"]["total"] == 4
     assert metrics["message_language_distribution"]["latin_evidence"]["tokens"] == 1
+    assert metrics["token_id_by_role_user"] == {"256": 1}
+    assert metrics["token_frequency_summary"]["used_ids"] == 4
+    assert sum(metrics["token_id_frequency"].values()) == 4
     assert sum(row["tokens"] for row in metrics["message_quality_buckets"]["whitespace"]) == 4
     assert metrics["dialogue_content_tokens"]["p99"] == 4
     assert metrics["dialogue_rendered_tokens"]["p95"] == len(loaded.encode_ordinary("用户：\nab\n\n助手：\n好"))
     assert metrics["dialogue_rendered_tokens"]["over_window"] == 1
+    assert metrics["training_windows"][0]["one_window_excess_tokens"] == metrics["dialogue_rendered_tokens"]["total"]
     (bundle / TOKEN_BYTES_FILE).write_bytes(b"bad")
     args[3] = str(tmp_path / "corrupt-profile")
     with pytest.raises(ValueError, match="token_bytes"):
@@ -250,3 +254,105 @@ def test_download_report_split_coverage_and_weighted_buckets(tmp_path):
     assert split["profiled_shards"] == 0
     assert split["records_read"] == 0
     assert split["shards"][0]["status"] == "changed_now"
+
+
+def test_structure_safety_repetition_and_thresholds(tmp_path):
+    source = tmp_path / "conversations.jsonl"
+    secret_example = "synthetic-password-example"
+    row = {"messages": [
+        {"role": "user", "content": "今天天气怎么样？\n\n下一句"},
+        {"role": "assistant", "content": "aaaaa"},
+        {"role": "user", "content": "那明天呢？"},
+        {"role": "assistant", "content": "aaaaa"},
+        {"role": "user", "content": "另一个问题？"},
+        {"role": "assistant", "content": " "},
+        {"role": "system", "content": f"password={secret_example}"},
+    ]}
+    source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    out = tmp_path / "report"
+    profiler.main(["--input", str(source), "--output-dir", str(out)])
+    report = json.loads((out / "profile.json").read_bytes())
+    metrics = report["dataset"]
+    assert report["sources"][0]["files"][0]["metrics"] == metrics
+    assert metrics["role_summary"]["assistant"]["empty_messages"] == 1
+    assert metrics["qa_counts"]["answered_user_blocks"] == 2
+    assert metrics["unanswered_user_block_ratio"] == pytest.approx(1 / 3)
+    assert metrics["dialogue_flags"]["repeated_answer_on_next_turn"] == 1
+    assert metrics["text_structure_counts"]["blank_lines"] == 2
+    assert metrics["paragraphs_per_message"]["histogram"]["2"] == 1
+    assert metrics["text_structure_counts"]["sentences_with_terminal_punctuation"] == 3
+    assert metrics["safety_message_categories"] == {"secret": 1}
+    assert metrics["safety_message_severities"] == {"high": 1}
+    threshold = metrics["threshold_simulation"]["character_ngram_3"][2]
+    assert threshold["threshold_percent"] == 50
+    assert threshold["matched"]["messages"] == 2
+    assert metrics["rank_correlations"]["character_ngram_3"]["pairs"] == 6
+    for name in ("profile.json", "abnormal_samples.jsonl"):
+        assert secret_example not in (out / name).read_text(encoding="utf-8")
+    with ZipFile(out / "text_quality.xlsx") as book:
+        xml_parts = [book.read(name) for name in book.namelist() if name.endswith(".xml")]
+        assert not any(secret_example.encode() in part for part in xml_parts)
+
+
+def test_optional_language_identification_with_real_profiles(tmp_path):
+    pytest.importorskip("langdetect")
+    source = tmp_path / "languages.jsonl"
+    source.write_text(json.dumps([
+        "这是一段中文说明，用来检查语言识别是否能够正确区分中文文本。"
+        "\n\nThis is a long English paragraph about the language of this conversation.",
+        "好",
+    ]) + "\n", encoding="utf-8")
+    out = tmp_path / "report"
+    profiler.main(["--input", str(source), "--output-dir", str(out), "--language-id"])
+    metrics = json.loads((out / "profile.json").read_bytes())["dataset"]
+    assert metrics["paragraph_detected_languages"] == {"en": 1, "unknown": 1, "zh-cn": 1}
+    assert metrics["dialogue_detected_language_groups"] == {"en+zh-cn": 1}
+    assert metrics["message_detected_languages"]["unknown"] == 1
+
+
+def test_chinese_corpus_signals_and_cleaning_trial_match_production(tmp_path):
+    from data.base.prepare_base_dialogue import prepare
+
+    source = tmp_path / "chinese.jsonl"
+    rows = [
+        ["天气怎么样？", "还好。", "明天呢？", "还好。"],
+        ["天气怎么样？", "还好。", "明天呢？", "还好。"],
+        ["歡迎來到這裡。", "好的。", "你看到了什么？", "好的。"],
+        ["[图片] 加微信领取优惠券\u200b\u200d\ue000&amp; １２３", "好的。"],
+        {"synthetic": True, "id": "sample", "messages": [
+            {"role": "user", "content": "𠮷和汉"},
+            {"role": "assistant", "content": "登录后查看全文（"}]},
+    ]
+    source.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+    before = sha256_file(source)
+    reference = tmp_path / "han.txt"
+    reference.write_text("天 汉 龘\n", encoding="utf-8")
+    output = tmp_path / "profile"
+    profiler.main(["--input", str(source), "--output-dir", str(output), "--simulate-cleaning",
+                   "--common-han-file", str(reference), "--batch-size", "2"])
+    profile = json.loads((output / "profile.json").read_bytes())
+    summary = profile["dataset"]
+    assert summary["han_frequency"]["天"] == 4
+    assert summary["han_summary"]["reference_coverage"]["present"] == 2
+    assert summary["corpus_characters"]["han_outside_basic_block"] == 1
+    assert summary["corpus_characters"]["fullwidth_form"] >= 3
+    assert summary["message_flags"]["marketing_phrase"] == 1
+    assert summary["message_flags"]["attachment_placeholder"] == 1
+    assert summary["message_flags"]["zero_width_joiner"] == 1
+    assert summary["message_flags"]["private_use"] == 1
+    assert summary["message_flags"]["unbalanced_punctuation"] == 1
+    assert summary["upstream_synthetic_declaration"] == {"synthetic": 1, "unknown": 4}
+    assert summary["generic_replies"]["messages"] == 7
+    assert profile["duplication"]["answer_block_concentration"]["top_answer_ratio"] == 0.5
+    assert sha256_file(source) == before
+    assert not (output / "train.jsonl").exists()
+
+    expected = prepare([source], tmp_path / "production", source_format="auto", val_ratio=0, seed=0)["counts"]
+    simulation = profile["cleaning_simulation"]
+    assert simulation["counts"] == {"input": 5, "retained": expected["train"], "rejected": 4}
+    assert {reason: row["records"] for reason, row in simulation["first_rejection"].items()} == {
+        key: count for key, count in expected.items() if key not in ("input", "train", "val")
+    }
+    assert simulation["retained_rendered_tokens"] is None
+    assert simulation["profile_signal_combinations"]["marketing_phrase + private_use"] == 1
+    profiler.main(["--verify", str(output)])

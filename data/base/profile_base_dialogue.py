@@ -15,10 +15,11 @@ from time import perf_counter
 import zlib
 
 from data.base.dialogue_profile_reader import iter_profile_records
+from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank_correlation, language_detector
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
 
 
-SCHEMA = "nanochat.base_dialogue_profile.v2"
+SCHEMA = "nanochat.base_dialogue_profile.v4"
 NOTICE = {
     "language": "Script evidence, not reliable language identification. Latin script is not necessarily English.",
     "han_style": "Directional OpenCC evidence; shared Han stays unknown. Phrase mappings can be ambiguous.",
@@ -31,6 +32,21 @@ NOTICE = {
                        "Window comparisons also include the training document's BOS token.",
     "content_tokens": "Sum of ordinary encodings of individual raw message bodies.",
     "flags": "Multiple observations can apply to a record. Feature tags are not rejection reasons.",
+    "sentences": "Punctuation-delimited fragments, including a final unpunctuated fragment. "
+                 "Terminal punctuation is a layout signal, not semantic completeness.",
+    "repetition": "For each message and n-gram order, (positions - distinct n-grams) / positions. "
+                  "Character n-grams use NFC and normalized whitespace. Token n-grams use raw body encoding.",
+    "qa": "A nonempty user role block is answered when the immediately following role block "
+          "has nonempty assistant text. This measures structure, not answer relevance.",
+    "safety": "Message-level heuristic hits using the shared scanner. Labels are exported without evidence.",
+    "rank_correlation": "Spearman correlation on binned values (length power-of-two bins and ratio deciles).",
+    "threshold_simulation": "Independent message-level >= threshold scenarios; no combined rules or rows removed.",
+    "corpus_signals": "Literal observations and heuristic cues. Zero-width joiners, entities, code and short "
+                      "replies can be legitimate. Normalization differences compare positions, not edit distance.",
+    "training_windows": "Uses rendered document lengths plus one BASE BOS. One-window excess does not "
+                        "estimate packing, padding or actual data discarded.",
+    "cleaning_simulation": "Optional first rejection in BASE cleaner order, including disk-backed deduplication. "
+                           "Profile signal overlaps are separate observations, not independent cleaner decisions.",
 }
 FEATURES = {"url", "email", "markdown", "code", "math", "markup", "emoji", "short",
             "ends_with_user", "digit_dense", "long_message", "long_dialogue", "rendered_over_window"}
@@ -38,10 +54,14 @@ SEVERE = {"invalid_json", "invalid_json_array", "file_read_error", "invalid_mess
           "illegal_control", "replacement_character"}
 TOKEN_HISTOGRAMS = ("message_tokens", "dialogue_content_tokens", "dialogue_rendered_tokens")
 HISTOGRAMS = (*TOKEN_HISTOGRAMS, "turns", "message_characters", "dialogue_characters",
-              "dialogue_messages")
+              "dialogue_messages", *STRUCTURE_HISTOGRAMS, "question_characters", "answer_characters",
+              "answer_question_ratio_percent")
 DUPLICATE_LEVELS = ("exact", "normalized", "message", "paragraph")
 LENGTH_BUCKETS = (1, 32, 128, 256, 512, 1024, 2048, 4096, 8192)
-QUALITY_RATIOS = ("whitespace", "digits", "punctuation", "repeated_line_characters")
+QUALITY_RATIOS = ("whitespace", "digits", "punctuation", "repeated_line_characters",
+                  "repeated_sentences", "repeated_paragraph_characters",
+                  *(f"character_ngram_{n}" for n in range(2, 6)),
+                  *(f"token_ngram_{n}" for n in range(2, 5)))
 
 
 def parse_args(argv):
@@ -55,6 +75,10 @@ def parse_args(argv):
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle"), default="auto")
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--tokenizer-fingerprint")
+    parser.add_argument("--token-frequencies", action="store_true", help="count body Token IDs by role")
+    parser.add_argument("--language-id", action="store_true", help="use optional langdetect profiles")
+    parser.add_argument("--common-han-file", type=Path, help="UTF-8 reference list of Han characters")
+    parser.add_argument("--simulate-cleaning", action="store_true", help="report ordered BASE cleaning outcomes")
     parser.add_argument("--sequence-length", "--training-window", type=int)
     parser.add_argument("--batch-size", type=int, default=1000)
     parser.add_argument("--long-message", type=int, default=4096)
@@ -73,8 +97,8 @@ def parse_args(argv):
         value = getattr(args, name)
         if value is not None and value <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    if (args.sequence_length or args.tokenizer_fingerprint) and not args.tokenizer_dir:
-        parser.error("--sequence-length and --tokenizer-fingerprint require --tokenizer-dir")
+    if (args.sequence_length or args.tokenizer_fingerprint or args.token_frequencies) and not args.tokenizer_dir:
+        parser.error("window, fingerprint and frequency options require --tokenizer-dir")
     return args
 
 
@@ -147,6 +171,7 @@ def open_state(db, signature):
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS record_index (
             file INTEGER, cursor INTEGER, line INTEGER, record INTEGER, raw_sha256 TEXT, normalized_sha256 TEXT,
+            simulation TEXT,
             PRIMARY KEY (file, cursor)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS fingerprints (
@@ -173,7 +198,7 @@ def save_batch(db, file_id, cursor, complete, metrics, keys, observations, recor
             ON CONFLICT DO UPDATE SET count = count + excluded.count
         """, ((level, key, detail, file_id, count) for (level, key, detail), count in keys.items()))
         db.executemany("INSERT INTO observations VALUES (?, ?, ?)", observations)
-        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?)", records)
+        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?)", records)
         db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?, ?)", (file_id, cursor, complete))
     metrics.clear()
     keys.clear()
@@ -188,8 +213,24 @@ def read_records(path):
         yield {"file": str(path), "error_type": type(exc).__name__}, None, None, "file_read_error"
 
 
+def profile_declared_metadata(raw, metrics):
+    fields = raw if isinstance(raw, dict) else {}
+    for name, aliases in {
+        "id": ("id", "conversation_id", "conversation_hash", "message_tree_id"),
+        "timestamp": ("timestamp", "created_at", "created_date"),
+        "license": ("license",),
+        "quality": ("quality", "quality_score", "labels"),
+    }.items():
+        if any(fields.get(alias) is not None and fields[alias] != "" for alias in aliases):
+            metrics["upstream_present_fields", name] += 1
+    declared = fields.get("synthetic")
+    kind = "synthetic" if declared is True else "non_synthetic" if declared is False else "unknown"
+    metrics["upstream_synthetic_declaration", kind] += 1
+
+
 def collect(db, file_id, entry, identity, args, signals):
     from data.base.prepare_base_dialogue import adapt_dialogue
+    from data.base.dialogue_profile_simulation import assess
 
     resume, complete = db.execute("SELECT cursor, complete FROM progress WHERE file = ?",
                                   (file_id,)).fetchone() or (0, 0)
@@ -222,12 +263,17 @@ def collect(db, file_id, entry, identity, args, signals):
             continue
         findings = []
         normalized_sha = None
+        delta, messages = {}, None
 
         def flag(name, scope, message=None):
             feature = name in FEATURES
+            safety = name.split(":", 3) if name.startswith("safety:") else None
             finding = {"category": name, "reason": name, "module": scope,
                        "severity": "info" if feature else "high" if name in SEVERE else "review",
                        "review": not feature}
+            if safety:
+                _, category, severity, label = safety
+                finding.update(category=category, reason=label, severity=severity, module="safety")
             if message is not None:
                 finding["message"] = message
             findings.append(finding)
@@ -241,6 +287,7 @@ def collect(db, file_id, entry, identity, args, signals):
                 keys["exact", fingerprint, ""] += 1
             if reason is None:
                 metrics["counts", "json_or_parquet_parsed"] += 1
+                profile_declared_metadata(raw, metrics)
                 try:
                     messages = adapt_dialogue(raw, args.source_format)
                 except ValueError as exc:
@@ -271,8 +318,9 @@ def collect(db, file_id, entry, identity, args, signals):
                     normalized_sha = next((key for level, key, _ in record_keys if level == "normalized"), None)
             else:
                 metrics["counts", "parse_failed"] += 1
+            simulation = assess(messages, reason, signals, delta, findings) if args.simulate_cleaning else None
             records.append((file_id, cursor, location.get("line"), location.get("record"),
-                            fingerprint, normalized_sha))
+                            fingerprint, normalized_sha, simulation))
         if reason:
             flag(reason, "input")
         if findings:
@@ -303,6 +351,8 @@ def report_metrics(rows, args):
     }
     quality = {}
     for name in QUALITY_RATIOS:
+        if name.startswith("token_ngram_") and not args.tokenizer_dir:
+            continue
         metrics = [sections.pop(f"quality_bucket_{name}_{unit}", {})
                    for unit in ("messages", "characters", "tokens")]
         quality[name] = [
@@ -313,10 +363,43 @@ def report_metrics(rows, args):
             for key in [*(str(n) for n in range(0, 101, 10)), "undefined"]
         ]
     sections["message_quality_buckets"] = quality
+    sections["rank_correlations"] = {
+        name: binned_rank_correlation(sections.pop("rank_length_vs_" + name, {}))
+        for name in ("character_ngram_3", "repeated_line_characters")
+    }
+    sections["threshold_simulation"] = {
+        name: [
+            {"threshold_percent": threshold, "eligible_messages": sum(row["messages"] for row in buckets[:-1]),
+             "matched": {unit: (sum(row[unit] for row in buckets[:-1] if row["lower_percent"] >= threshold)
+                                if unit != "tokens" or args.tokenizer_dir else None)
+                         for unit in ("messages", "characters", "tokens")}}
+            for threshold in (10, 30, 50, 70, 90)
+        ] for name, buckets in quality.items()
+    }
     counts = sections.setdefault("counts", {})
     for key in ("records", "json_or_parquet_parsed", "parse_failed", "adapt_failed", "dialogues",
                 "messages", "text_messages", "review_records", "file_read_error"):
         counts.setdefault(key, 0)
+    role_totals = sections.get("roles", {})
+    sections["role_summary"] = {
+        role: {
+            "messages": count, "text_messages": (n := sections.get("role_text_messages", {}).get(role, 0)),
+            "empty_messages": (empty := sections.get("role_empty_messages", {}).get(role, 0)),
+            "empty_text_ratio": ratio(empty, n),
+            "mean_characters": ratio(sections.get("role_characters", {}).get(role, 0), n),
+            "mean_tokens": ratio(sections.get("role_tokens", {}).get(role, 0), n) if args.tokenizer_dir else None,
+        } for role, count in role_totals.items()
+    }
+    qa = sections.get("qa_counts", {})
+    sections["unanswered_user_block_ratio"] = ratio(qa.get("unanswered_user_blocks", 0),
+                                                    qa.get("nonempty_user_blocks", 0))
+    structure = sections.get("text_structure_counts", {})
+    sections["text_structure_ratios"] = {
+        "blank_line_ratio": ratio(structure.get("blank_lines", 0), structure.get("lines", 0)),
+        "list_line_ratio": ratio(structure.get("list_lines", 0), structure.get("lines", 0)),
+        **{key + "_ratio": ratio(structure.get(key, 0), structure.get("sentences", 0))
+           for key in ("sentences_with_terminal_punctuation", "short_sentences", "long_sentences")},
+    }
     if (counts["records"] != counts["json_or_parquet_parsed"] + counts["parse_failed"]
             or counts["json_or_parquet_parsed"] != counts["dialogues"] + counts["adapt_failed"]
             or counts["messages"] != sum(sections.get("roles", {}).values())
@@ -325,6 +408,20 @@ def report_metrics(rows, args):
             or sections["dialogue_characters"]["total"] != sum(sections.get("characters", {}).values())):
         raise ValueError("profile totals failed reconciliation")
     sections["character_distribution"] = distribution(sections.get("characters", {}))
+    han = sections.get("han_frequency", {})
+    sections["han_summary"] = {
+        "distinct": len(han), "occurrences": sum(han.values()),
+        "hapax_characters": sum(count == 1 for count in han.values()),
+    }
+    if args.common_han is not None:
+        present = len(args.common_han.intersection(han))
+        sections["han_summary"]["reference_coverage"] = {
+            "reference_size": len(args.common_han), "present": present, "ratio": present / len(args.common_han),
+        }
+    generic = sections.setdefault("generic_replies", {})
+    generic["message_ratio"] = ratio(generic.get("messages", 0), sections.get("role_text_messages", {}).get("assistant", 0))
+    generic["token_ratio"] = (ratio(generic.get("tokens", 0), sections.get("role_tokens", {}).get("assistant", 0))
+                              if args.tokenizer_dir else None)
     for scope, units in (("dialogue", counts["dialogues"]), ("message", counts["text_messages"])):
         lengths = sections[f"{scope}_characters"]
         token_lengths = sections["message_tokens" if scope == "message" else "dialogue_content_tokens"]
@@ -362,6 +459,25 @@ def report_metrics(rows, args):
         sections["characters_per_rendered_token"] = ratio(counts.get("rendered_characters", 0),
                                                            rendered["total"])
         sections["rendered_unavailable"] = counts["dialogues"] - rendered["count"]
+        sections["training_windows"] = []
+        for window in sorted({512, 1024, 2048, 4096} | ({args.sequence_length} if args.sequence_length else set())):
+            too_long = [(length + 1, n) for length, n in rendered["histogram"].items() if length + 1 > window]
+            over = sum(n for _, n in too_long)
+            sections["training_windows"].append({
+                "window": window, "documents": rendered["count"], "complete_documents": rendered["count"] - over,
+                "complete_ratio": ratio(rendered["count"] - over, rendered["count"]),
+                "oversized_document_tokens": sum(length * n for length, n in too_long),
+                "one_window_excess_tokens": sum((length - window) * n for length, n in too_long),
+            })
+        if args.token_frequencies:
+            frequencies = sections.setdefault("token_id_frequency", {})
+            if sum(frequencies.values()) != content["total"]:
+                raise ValueError("Token ID frequencies do not reconcile with body Token totals")
+            sections["token_frequency_summary"] = {
+                "used_ids": len(frequencies), "unseen_ids": args.vocabulary_size - len(frequencies),
+                "ids_with_one_occurrence": sum(n == 1 for n in frequencies.values()),
+                "top_100": sorted(frequencies.items(), key=lambda item: (-item[1], int(item[0])))[:100],
+            }
         if args.sequence_length:
             rendered["window"] = args.sequence_length
             rendered["window_boundary_tokens"] = 1
@@ -446,6 +562,27 @@ def duplicate_relationships(db, sources):
                 GROUP BY {column} HAVING n > 1 ORDER BY n DESC, {column} LIMIT 100
             """)
         ]
+        if label == "answer":
+            frequency_distribution = [
+                {"occurrences_per_answer": occurrences, "distinct_answers": distinct,
+                 "answer_blocks": occurrences * distinct}
+                for occurrences, distinct in db.execute("""
+                    SELECT n, COUNT(*) FROM (
+                        SELECT SUM(count) AS n FROM fingerprints WHERE level = 'question_answer' GROUP BY detail
+                    ) GROUP BY n ORDER BY n
+                """)
+            ]
+            total = sum(row["answer_blocks"] for row in frequency_distribution)
+            results["answer_block_concentration"] = {
+                "answer_blocks": total,
+                "distinct_answers": sum(row["distinct_answers"] for row in frequency_distribution),
+                "repeated_answer_block_ratio": ratio(
+                    sum(row["answer_blocks"] for row in frequency_distribution if row["occurrences_per_answer"] > 1),
+                    total),
+                "top_answer_ratio": ratio(results["frequent_answers"][0]["occurrences"] if
+                                          results["frequent_answers"] else min(total, 1), total),
+                "frequency_distribution": frequency_distribution,
+            }
     return results
 
 
@@ -466,12 +603,23 @@ def build_report(db, inputs, args, download=None):
         for index in file_ids:
             counts = dict(db.execute("SELECT label, count FROM metrics WHERE file = ? AND section = 'counts'",
                                      (index,)))
-            files.append({**inputs[index], "counts": counts})
+            files.append({**inputs[index], "counts": counts, "metrics": metrics([index])})
         by_source.append({"source": source, "files": files,
                           "metrics": metrics(file_ids), "duplicates": duplicates(db, file_ids)})
     report = {
         "schema": SCHEMA, "definitions": NOTICE, "dataset": metrics(), "sources": by_source,
         "duplication": {**duplicates(db), **duplicate_relationships(db, sources)},
+    }
+    if args.simulate_cleaning:
+        from data.base.dialogue_profile_simulation import report as simulation_report
+
+        report["cleaning_simulation"] = simulation_report(db, inputs, args.tokenizer_dir is not None)
+    dialogue_total = report["dataset"]["counts"]["dialogues"]
+    report["source_concentration"] = {
+        "dialogue_shares": {row["source"]: ratio(row["metrics"]["counts"]["dialogues"], dialogue_total)
+                            for row in by_source},
+        "dialogue_hhi": (sum((row["metrics"]["counts"]["dialogues"] / dialogue_total) ** 2
+                             for row in by_source) if dialogue_total else None),
     }
     if download:
         file_ids = {entry["shard"]: index for index, entry in enumerate(inputs)}
@@ -527,15 +675,35 @@ def main(argv=None):
     if work.is_symlink() or any(Path(entry["path"]).is_relative_to(work.resolve()) for entry in inputs):
         raise ValueError("checkpoint must be separate from all input files")
     tokenizer = None
+    detector = language_detector() if args.language_id else None
     settings = {
         "source_format": args.source_format, "sequence_length": args.sequence_length,
         "long_message": args.long_message, "long_dialogue": args.long_dialogue,
         "regex": version("regex"), "opencc": version("opencc"),
+        "language_id": version("langdetect") if detector else None,
+        "token_frequencies": args.token_frequencies,
+        "simulate_cleaning": args.simulate_cleaning,
     }
+    if args.simulate_cleaning:
+        from data.base.prepare_base_dialogue import RULE_VERSION
+
+        settings["cleaner_rules"] = RULE_VERSION
+    args.common_han = None
+    if args.common_han_file:
+        from data.base.dialogue_profile_corpus import HAN
+        from hashlib import sha256
+
+        raw_reference = args.common_han_file.read_bytes()
+        reference = set("".join(raw_reference.decode("utf-8-sig").split()))
+        if not reference or not all(HAN.fullmatch(char) for char in reference):
+            raise ValueError("--common-han-file must contain only Han characters and whitespace")
+        args.common_han = reference
+        settings["common_han_sha256"] = "sha256:" + sha256(raw_reference).hexdigest()
     if args.tokenizer_dir:
         from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir
 
         tokenizer, _ = load_tokenizer_from_dir(args.tokenizer_dir)
+        args.vocabulary_size = tokenizer.get_vocab_size()
         settings["tokenizer_fingerprint"] = tokenizer.semantic_fingerprint
         settings["tokenizer_normalization"] = tokenizer.normalization
         settings["tokenizer_pretokenizer"] = tokenizer.pretokenizer_contract
@@ -553,7 +721,8 @@ def main(argv=None):
         with closing(sqlite3.connect(work / "state.sqlite")) as db:
             db.execute("PRAGMA temp_store = FILE")
             open_state(db, signature)
-            signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue)
+            signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue,
+                              detect_language=detector, token_frequencies=args.token_frequencies)
             scanning = perf_counter()
             for file_id, (entry, identity) in enumerate(zip(inputs, identities, strict=True)):
                 collect(db, file_id, entry, identity, args, signals)

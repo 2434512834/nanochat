@@ -34,18 +34,27 @@ def workbook(path, tables):
                 sheet.write_row(0, 0, headings, header)
                 return sheet
 
+            def finish_sheet(sheet, rows):
+                sheet.autofilter(0, 0, rows, len(headings) - 1)
+                if rows and name == "Rank correlation":
+                    column = headings.index("rho")
+                    sheet.conditional_format(1, column, rows, column, {
+                        "type": "3_color_scale", "min_type": "num", "min_value": -1,
+                        "mid_type": "num", "mid_value": 0, "max_type": "num", "max_value": 1,
+                    })
+
             part = 1
             sheet = sheet_for(part)
             index = 1
             for row in rows:
                 if index == 1_048_576:
-                    sheet.autofilter(0, 0, index - 1, len(headings) - 1)
+                    finish_sheet(sheet, index - 1)
                     part += 1
                     sheet = sheet_for(part)
                     index = 1
                 sheet.write_row(index, 0, row)
                 index += 1
-            sheet.autofilter(0, 0, index - 1, len(headings) - 1)
+            finish_sheet(sheet, index - 1)
 
 
 def publish(directory, report, manifest, db):
@@ -54,6 +63,9 @@ def publish(directory, report, manifest, db):
         ("source", item["source"], item["metrics"]) for item in report["sources"]
     ] + [
         ("split", item["split"], item["metrics"]) for item in report.get("splits", [])
+    ] + [
+        ("file", file["shard"] if "shard" in file else file["path"], file["metrics"])
+        for item in report["sources"] for file in item["files"]
     ]
 
     def language_rows():
@@ -109,6 +121,46 @@ def publish(directory, report, manifest, db):
                     yield (scope, source, name, row["lower_percent"], row["upper_percent_exclusive"],
                            row["messages"], row["characters"], row["tokens"])
 
+    def threshold_rows():
+        for scope, source, metrics in stats:
+            for name, scenarios in metrics["threshold_simulation"].items():
+                for row in scenarios:
+                    hits = row["matched"]
+                    yield (scope, source, name, row["threshold_percent"], row["eligible_messages"],
+                           hits["messages"], hits["characters"], hits["tokens"])
+
+    def correlation_rows():
+        for scope, source, metrics in stats:
+            for name, row in metrics["rank_correlations"].items():
+                yield scope, source, name, row["pairs"], row["rho"]
+
+    def role_rows():
+        for scope, source, metrics in stats:
+            for role, row in metrics["role_summary"].items():
+                yield (scope, source, role, row["messages"], row["text_messages"], row["empty_messages"],
+                       row["empty_text_ratio"], row["mean_characters"], row["mean_tokens"])
+
+    def frequency_rows():
+        for scope, source, metrics in stats:
+            for dimension in ("overall", "role", "language", "script"):
+                prefix = "token_id_by_" + dimension + "_"
+                groups = ([("", metrics.get("token_id_frequency", {}))] if dimension == "overall" else
+                          [(key.removeprefix(prefix), values) for key, values in metrics.items()
+                           if key.startswith(prefix)])
+                for label, values in groups:
+                    for token_id, count in values.items():
+                        yield scope, source, dimension, label, int(token_id), count
+
+    def han_rows():
+        for scope, source, metrics in stats:
+            for char, count in metrics.get("han_frequency", {}).items():
+                yield scope, source, char, f"U+{ord(char):04X}", count
+
+    def window_rows():
+        for scope, source, metrics in stats:
+            for row in metrics.get("training_windows", []):
+                yield scope, source, *(row[key] for key in window_keys)
+
     def duplicates():
         groups = [("dataset", "", report["duplication"])] + [
             ("source", item["source"], item["duplicates"]) for item in report["sources"]
@@ -146,6 +198,8 @@ def publish(directory, report, manifest, db):
     group = ("scope", "source")
     counts_head = (*group, "section", "label", "count")
     histogram_head = (*group, "measure", "length", "count")
+    window_keys = ("window", "documents", "complete_documents", "complete_ratio",
+                   "oversized_document_tokens", "one_window_excess_tokens")
     bucket_head = (*group, "measure", "lower", "upper_exclusive", "count", "ratio")
     with (directory / "abnormal_samples.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
         for (payload,) in db.execute("SELECT payload FROM observations ORDER BY file, cursor"):
@@ -154,20 +208,37 @@ def publish(directory, report, manifest, db):
         ("Language", (*group, "unit", "classification", "label", "count", "ratio", "characters",
                       "character_ratio", "tokens", "token_ratio"), language_rows()),
         ("Characters", (*group, "category", "count", "ratio"), character_rows()),
+        ("Han frequency", (*group, "character", "code_point", "count"), han_rows()),
+        ("Language ID", counts_head, counts_rows(("message_detected_languages", "paragraph_detected_languages",
+                                                "dialogue_detected_language_groups",
+                                                "message_language_confidence_decile",
+                                                "paragraph_language_confidence_decile"))),
     ])
     workbook(directory / "text_quality.xlsx", [
         ("Observations", (*group, "unit", "category", "count", "ratio"), quality_rows()),
         ("Ratio buckets", (*group, "measure", "lower_percent", "upper_percent_exclusive",
                            "messages", "characters", "tokens"), quality_bucket_rows()),
+        ("Threshold simulation", (*group, "measure", "threshold_percent", "eligible_messages",
+                                  "matched_messages", "matched_characters", "matched_tokens"), threshold_rows()),
+        ("Rank correlation", (*group, "length_vs", "pairs", "rho"), correlation_rows()),
+        ("Safety", counts_head, counts_rows(("safety_message_categories", "safety_message_severities"))),
+        ("Chinese corpus", counts_head, counts_rows(("corpus_characters", "generic_replies"))),
         ("Locations", ("sample_id", "source", "file", "line", "record", "message", "raw_sha256",
                        "category", "severity"), location_rows()),
     ])
     workbook(directory / "dialogue_structure.xlsx", [
-        ("Counts", counts_head, counts_rows(("counts", "roles", "dialogue_flags"))),
+        ("Counts", counts_head, counts_rows(("counts", "roles", "dialogue_flags", "qa_counts",
+                                            "text_structure_counts", "text_structure_ratios"))),
+        ("Roles", (*group, "role", "messages", "text_messages", "empty_messages", "empty_text_ratio",
+                   "mean_characters", "mean_tokens"), role_rows()),
         ("Lengths", histogram_head, histogram_rows(("turns", "message_characters", "dialogue_characters",
                                                    "dialogue_messages"))),
         ("Length buckets", bucket_head,
          length_bucket_rows(("turns", "message_characters", "dialogue_characters", "dialogue_messages"))),
+        ("Text and QA lengths", histogram_head,
+         histogram_rows(("lines_per_message", "paragraphs_per_message", "sentences_per_message",
+                         "line_characters", "paragraph_characters", "sentence_characters",
+                         "question_characters", "answer_characters", "answer_question_ratio_percent"))),
     ])
     workbook(directory / "duplication_analysis.xlsx", [
         ("Groups", (*group, "level", "occurrences", "unique", "duplicate_groups",
@@ -178,6 +249,9 @@ def publish(directory, report, manifest, db):
         *((name.title(), ("sha256", "occurrences"),
            ((row["sha256"], row["occurrences"]) for row in report["duplication"][f"frequent_{name}"]))
           for name in ("questions", "answers")),
+        ("Answer concentration", ("occurrences_per_answer", "distinct_answers", "answer_blocks"),
+         ((row["occurrences_per_answer"], row["distinct_answers"], row["answer_blocks"])
+          for row in report["duplication"]["answer_block_concentration"]["frequency_distribution"])),
     ])
     split_tables = []
     if "splits" in report:
@@ -190,7 +264,18 @@ def publish(directory, report, manifest, db):
              ((split["split"], row["shard"], row["status"], row["records_read"])
               for split in report["splits"] for row in split["shards"])),
         ]
+    if "cleaning_simulation" in report:
+        simulation = report["cleaning_simulation"]
+        split_tables.extend([
+            ("Cleaning totals", ("outcome", "records"), simulation["counts"].items()),
+            ("Cleaning first rejection", ("reason", "records", "records_with_raw_tokens", "raw_tokens"),
+             ((key, row["records"], row["records_with_raw_tokens"], row["raw_tokens"])
+              for key, row in simulation["first_rejection"].items())),
+            ("Profile signal overlaps", ("signals", "records"), simulation["profile_signal_combinations"].items()),
+        ])
     workbook(directory / "source_distribution.xlsx", [
+        ("Upstream metadata", counts_head,
+         counts_rows(("upstream_present_fields", "upstream_synthetic_declaration"))),
         ("Sources", ("source", "files", "records", "parsed", "parse_failed", "dialogues", "messages",
                      "simplified_ratio", "traditional_ratio", "latin_ratio", "mixed_ratio", "mean_turns",
                      "mean_characters", "mean_content_tokens", "exact_duplicate_ratio", "review_ratio"),
@@ -204,6 +289,7 @@ def publish(directory, report, manifest, db):
         *split_tables,
     ])
     workbook(directory / "tokenizer_statistics.xlsx", [
+        ("Training windows", (*group, *window_keys), window_rows()),
         ("Summary", (*group, "measure", "available", "count", "total", "mean", "p50", "p90", "p95", "p99",
                      "window", "over_window", "over_window_ratio"), token_summary()),
         ("Lengths", histogram_head,
@@ -211,6 +297,7 @@ def publish(directory, report, manifest, db):
         ("Length buckets", bucket_head,
          length_bucket_rows(("message_tokens", "dialogue_content_tokens", "dialogue_rendered_tokens"))),
         ("Content types", counts_head, counts_rows(("content_types", "content_type_tokens"))),
+        ("Token IDs", (*group, "dimension", "label", "token_id", "occurrences"), frequency_rows()),
     ])
     atomic_write_json(directory / "profile.json", report, pretty=True)
     manifest["artifacts"] = {

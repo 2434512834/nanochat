@@ -4,6 +4,7 @@ from collections import Counter
 from functools import lru_cache
 from itertools import groupby
 import re
+from math import sqrt
 from time import perf_counter
 import unicodedata
 
@@ -11,6 +12,10 @@ import regex
 from opencc import OpenCC
 
 from data.base.prepare_base_dialogue import CODE_SPANS, REPETITION, ROLE_LABELS, normalized_dialogue_key
+from data.base.dialogue_profile_quality import (
+    ngram_buckets, repeat_ratio_bucket, safety_labels, text_structure,
+)
+from data.base.dialogue_profile_corpus import corpus_signals, is_generic_answer
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.text import escape_tokenizer_reserved_strings, normalize_nfc_whitespace_key, normalize_pretrain_text
 
@@ -51,6 +56,9 @@ def histogram(counter):
     weighted = sum(length * count for length, count in counter.items())
     result = {"count": total, "total": weighted, "mean": weighted / total if total else None,
               "histogram": dict(sorted(counter.items()))}
+    if total:
+        result.update(min=min(counter), max=max(counter), stddev=sqrt(
+            sum(count * (value - result["mean"]) ** 2 for value, count in counter.items()) / total))
     quantiles = iter((50, 90, 95, 99))
     current = next(quantiles, None)
     cumulative = 0
@@ -63,11 +71,14 @@ def histogram(counter):
 
 
 class Signals:
-    def __init__(self, tokenizer, sequence_length, long_message, long_dialogue):
+    def __init__(self, tokenizer, sequence_length, long_message, long_dialogue, *,
+                 detect_language=None, token_frequencies=False):
         self.tokenizer = tokenizer
         self.window = sequence_length
         self.long_message = long_message
         self.long_dialogue = long_dialogue
+        self.detect_language = detect_language
+        self.token_frequencies = token_frequencies
         self.tokenizer_seconds = 0.0
         self.to_simplified = OpenCC("t2s.json")
         self.to_traditional = OpenCC("s2t.json")
@@ -126,7 +137,8 @@ class Signals:
     def message_features(self, content):
         measure = self.cached_character_counts if len(content) <= 512 else character_counts
         composition = measure(content)
-        tokens = self.encoded_length(content, ordinary=True) if self.tokenizer else None
+        token_ids = tuple(self.encode(content, ordinary=True)) if self.tokenizer else None
+        tokens = len(token_ids) if token_ids is not None else None
         key = normalize_nfc_whitespace_key(content)
         parts = paragraphs(content)
         detected = {name for name, pattern in PATTERNS.items() if pattern.search(content)}
@@ -160,16 +172,45 @@ class Signals:
             "punctuation": sum(unicodedata.category(char).startswith("P") for char in content),
             "repeated_line_characters": repeated_chars,
         }
-        buckets = {name: str(min(100, 10 * (10 * value // len(content)))) if content else "undefined"
+        buckets = {name: repeat_ratio_bucket(value, len(content))
                    for name, value in numerators.items()}
-        return composition, tokens, key, flags, content_types, fingerprints, buckets
+        structure, repetition = text_structure(content, parts)
+        buckets.update(repetition)
+        buckets.update(ngram_buckets(key, "character_ngram", range(2, 6)))
+        if token_ids is not None:
+            buckets.update(ngram_buckets(token_ids, "token_ngram", range(2, 5)))
+        findings = safety_labels(content)
+        for category, severity, label in findings:
+            flags.add(f"safety:{category}:{severity}:{label}")
+        languages = Counter()
+        if self.detect_language:
+            prose = CODE_SPANS.sub(" ", content)
+            predictions = {}
+            for scope, pieces in (("message", [prose]), ("paragraph", paragraphs(prose))):
+                for piece in pieces:
+                    piece = piece.strip()
+                    if piece not in predictions:
+                        predictions[piece] = self.detect_language(piece)
+                    language, score = predictions[piece]
+                    languages[scope + "_detected_languages", language] += 1
+                    bucket = min(int(score * 10), 10) if score is not None else "unscored"
+                    languages[scope + "_language_confidence_decile", bucket] += 1
+                    if scope == "message" and language == "unknown" and score is not None:
+                        flags.add("language_id_low_confidence")
+        frequencies = Counter(token_ids) if self.token_frequencies else {}
+        corpus_counts, han, corpus_flags = corpus_signals(content, self.to_simplified)
+        flags.update(corpus_flags)
+        structure.update({("corpus_characters", name): count for name, count in corpus_counts.items()})
+        structure.update({("han_frequency", char): count for char, count in han.items()})
+        return (composition, tokens, key, flags, content_types, fingerprints, buckets,
+                structure, languages, frequencies, is_generic_answer(content))
 
-    def encoded_length(self, text, *, ordinary=False):
+    def encode(self, text, *, ordinary=False):
         started = perf_counter()
         encode = self.tokenizer.encode_ordinary if ordinary else self.tokenizer.encode
-        length = len(encode(text))
+        tokens = encode(text)
         self.tokenizer_seconds += perf_counter() - started
-        return length
+        return tokens
 
     @staticmethod
     def add_language(metrics, scope, language, chars, tokens):
@@ -194,6 +235,7 @@ class Signals:
         all_tokens = 0
         all_characters = 0
         dialogue_flags = set()
+        paragraph_languages = set()
         if not messages:
             dialogue_flags.add("empty_dialogue")
         for index, message in enumerate(messages, 1):
@@ -214,29 +256,62 @@ class Signals:
             if not isinstance(content, str):
                 flags.add("invalid_message_content")
                 can_render = False
-                sequence.append((None, None))
+                sequence.append((None, None, 0))
             else:
                 size = len(content)
                 measure = self.cached_message if size <= 512 else self.message_features
-                composition, tokens, key, detected, content_types, fingerprints, buckets = measure(content)
+                (composition, tokens, key, detected, content_types, fingerprints, buckets,
+                 structure, languages, frequencies, generic_answer) = measure(content)
+                metrics.update(structure)
+                metrics.update(languages)
+                paragraph_languages.update(label for section, label in languages
+                                           if section == "paragraph_detected_languages" and label != "unknown")
+                role_label = role if valid_role else "invalid"
+                metrics["role_text_messages", role_label] += 1
+                metrics["role_characters", role_label] += size
+                if not key:
+                    metrics["role_empty_messages", role_label] += 1
                 for name, bucket in buckets.items():
                     metrics[f"quality_bucket_{name}_messages", bucket] += 1
                     metrics[f"quality_bucket_{name}_characters", bucket] += size
                     if tokens is not None:
                         metrics[f"quality_bucket_{name}_tokens", bucket] += tokens
+                    if name in ("character_ngram_3", "repeated_line_characters") and bucket != "undefined":
+                        metrics["rank_length_vs_" + name, f"{size.bit_length()},{bucket}"] += 1
                 for category, value in composition.items():
                     metrics["characters", category] += value
                 if tokens is not None:
                     all_tokens += tokens
                     metrics["message_tokens", tokens] += 1
+                    metrics["role_tokens", role_label] += tokens
+                if role == "assistant" and generic_answer:
+                    flags.add("generic_reply_phrase")
+                    metrics["generic_replies", "messages"] += 1
+                    metrics["generic_replies", "characters"] += size
+                    if tokens is not None:
+                        metrics["generic_replies", "tokens"] += tokens
+                script = self.language([content])
+                detected_language = next((label for section, label in languages
+                                          if section == "message_detected_languages"), None)
+                frequency_group = ("token_id_by_language_" + detected_language if detected_language is not None
+                                   else "token_id_by_script_" + script[0])
+                for token, frequency in frequencies.items():
+                    metrics["token_id_frequency", token] += frequency
+                    metrics["token_id_by_role_" + role_label, token] += frequency
+                    metrics[frequency_group, token] += frequency
                 all_characters += size
-                self.add_language(metrics, "message", self.language([content]), size, tokens)
+                self.add_language(metrics, "message", script, size, tokens)
                 metrics["message_characters", size] += 1
                 metrics["counts", "text_messages"] += 1
                 texts.append(content)
-                sequence.append((role if valid_role else None, key))
+                sequence.append((role if valid_role else None, key, size))
                 duplicate_keys.extend(fingerprints)
                 flags.update(detected)
+                safety = [name.split(":", 3) for name in detected if name.startswith("safety:")]
+                for category in {item[1] for item in safety}:
+                    metrics["safety_message_categories", category] += 1
+                for severity in {item[2] for item in safety}:
+                    metrics["safety_message_severities", severity] += 1
                 for name in content_types:
                     metrics["content_types", name] += 1
                     if tokens is not None:
@@ -245,18 +320,40 @@ class Signals:
             for name in sorted(flags):
                 flag(name, "message", index)
 
-        blocks = [(role, tuple(key for _, key in block))
+        blocks = [(role, tuple((key, size) for _, key, size in block))
                   for role, block in groupby(sequence, key=lambda item: item[0])]
         if blocks and blocks[0][0] == "system":
             blocks.pop(0)
-        for (role, first), (following, second) in zip(blocks, blocks[1:]):
-            if role == "user" and following == "assistant" and all(first) and all(second):
-                question = canonical_json_sha256("\n".join(first))
-                answer = canonical_json_sha256("\n".join(second))
+        previous_answer = None
+        for index, (role, first) in enumerate(blocks):
+            if role != "user" or not any(key for key, _ in first):
+                continue
+            metrics["qa_counts", "nonempty_user_blocks"] += 1
+            following, second = blocks[index + 1] if index + 1 < len(blocks) else (None, ())
+            first_keys = tuple(key for key, _ in first)
+            second_keys = tuple(key for key, _ in second)
+            if following == "assistant" and any(second_keys):
+                metrics["qa_counts", "answered_user_blocks"] += 1
+                question_chars = sum(size for _, size in first)
+                answer_chars = sum(size for _, size in second)
+                metrics["question_characters", question_chars] += 1
+                metrics["answer_characters", answer_chars] += 1
+                metrics["answer_question_ratio_percent", 100 * answer_chars // question_chars] += 1
+            else:
+                metrics["qa_counts", "unanswered_user_blocks"] += 1
+            if following == "assistant" and all(first_keys) and all(second_keys):
+                question = canonical_json_sha256("\n".join(first_keys))
+                answer = canonical_json_sha256("\n".join(second_keys))
                 pairs.append((question, answer))
-                if first == second:
+                if previous_answer == answer:
+                    metrics["qa_counts", "consecutive_repeated_answer_blocks"] += 1
+                    dialogue_flags.add("repeated_answer_on_next_turn")
+                previous_answer = answer
+                if first_keys == second_keys:
                     dialogue_flags.add("echoed_question")
-        for (role, first), (following, second) in zip(sequence, sequence[1:]):
+            else:
+                previous_answer = None
+        for (role, first, _), (following, second, _) in zip(sequence, sequence[1:]):
             if role in ("user", "assistant") and role == following:
                 metrics["counts", "consecutive_same_role_transitions"] += 1
                 if first and first == second:
@@ -269,7 +366,7 @@ class Signals:
             dialogue_flags.add("starts_with_assistant")
         if len(set(pairs)) < len(pairs):
             dialogue_flags.add("repeated_turn")
-        keys = [key for _, key in sequence if key]
+        keys = [key for _, key, _ in sequence if key]
         if len(set(keys)) < len(keys):
             dialogue_flags.add("repeated_message")
         if all_characters > self.long_dialogue:
@@ -277,6 +374,9 @@ class Signals:
         metrics["turns", len(pairs)] += 1
         metrics["dialogue_characters", all_characters] += 1
         metrics["dialogue_messages", len(messages)] += 1
+        if self.detect_language:
+            group = "+".join(sorted(paragraph_languages)) if paragraph_languages else "unknown"
+            metrics["dialogue_detected_language_groups", group] += 1
         self.add_language(metrics, "dialogue", self.language(texts), all_characters,
                           all_tokens if self.tokenizer else None)
         if self.tokenizer:
@@ -287,7 +387,7 @@ class Signals:
             except ValueError:
                 rendered = None
             if rendered is not None:
-                length = self.encoded_length(rendered)
+                length = len(self.encode(rendered))
                 metrics["counts", "rendered_characters"] += len(rendered)
                 metrics["dialogue_rendered_tokens", length] += 1
                 if self.window and length + 1 > self.window:
