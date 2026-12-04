@@ -8,10 +8,12 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import ExitStack, closing
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import regex
+from opencc import OpenCC
 
 from data.dialogue_formats import adapt_record
 from nanochat.data_quality.data_safety import scan_text_safety
@@ -20,9 +22,10 @@ from nanochat.report_artifacts import atomic_write_json
 from nanochat.text import normalize_nfc_whitespace_key, normalize_pretrain_text
 
 
-RULE_VERSION = "nanochat.base_dialogue.v1"
+RULE_VERSION = "nanochat.base_dialogue.v2"
 ROLE_LABELS = {"system": "系统", "user": "用户", "assistant": "助手"}
 HAN = regex.compile(r"\p{Script=Han}")
+KANA = regex.compile(r"[\p{Script=Hiragana}\p{Script=Katakana}]")
 REPETITION = re.compile(r"(.)(?:\1){19,}")
 
 
@@ -57,7 +60,7 @@ def iter_records(path):
         yield {"file": str(path), "record": index}, canonical_json_sha256(raw), raw, None
 
 
-def clean_dialogue(raw, source_format):
+def clean_dialogue(raw, source_format, *, simplified, review_message_chars=4096):
     if isinstance(raw, list) and source_format == "auto":
         source_format = "lccc"
     if source_format == "auto" and isinstance(raw, dict):
@@ -71,55 +74,73 @@ def clean_dialogue(raw, source_format):
         raise ValueError("invalid_structure")
 
     messages = []
-    expected_role = "user"
-    turns = []
     for index, message in enumerate(raw["messages"]):
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise ValueError("invalid_message")
         role = message.get("role")
         if message.get("tool_calls") or role == "tool":
             raise ValueError("unsupported_tool_dialogue")
-        if not (index == 0 and role == "system"):
-            if role != expected_role:
-                raise ValueError("invalid_role_order")
-            expected_role = "assistant" if role == "user" else "user"
+        if role not in ("user", "assistant") and not (index == 0 and role == "system"):
+            raise ValueError("invalid_role_order")
         try:
             content = normalize_pretrain_text(message["content"])
         except ValueError:
             raise ValueError("invalid_text") from None
         if any(item.severity in {"high", "critical"} for item in scan_text_safety(content)):
             raise ValueError("high_risk_text")
+        if simplified.convert(content) != content:
+            raise ValueError("traditional_or_mixed_chinese")
+        if KANA.search(content):
+            raise ValueError("japanese_kana")
         messages.append((role, content))
-        if role == "assistant":
-            turns.append((messages[-2][1], content))
 
-    if expected_role != "user" or len(turns) < 2:
+    # Count adjacent messages of the same role as one block for validation.
+    # Rendering still emits each original message separately.
+    blocks = [
+        (role, tuple(text for _, text in block))
+        for role, block in groupby(messages, key=lambda message: message[0])
+        if role != "system"
+    ]
+    if blocks and blocks[0][0] != "user":
+        raise ValueError("invalid_role_order")
+    if len(blocks) < 4 or len(blocks) % 2:
         raise ValueError("incomplete_multi_turn")
-    if not any(HAN.search(text) for turn in turns for text in turn):
+    if not any(HAN.search(text) for _, block in blocks for text in block):
         raise ValueError("no_chinese_text")
 
+    turns = [(question, answer) for (_, question), (_, answer) in zip(blocks[::2], blocks[1::2])]
+    turn_keys = [
+        tuple(normalize_nfc_whitespace_key("\n".join(block)) for block in turn)
+        for turn in turns
+    ]
     flags = []
-    if len(set(turns)) < len(turns):
+    if len(set(turn_keys)) < len(turn_keys):
         flags.append("repeated_turn")
-    if any(question.strip() == answer.strip() for question, answer in turns):
+    if any(question == answer for question, answer in turn_keys):
         flags.append("echoed_question")
     if any(REPETITION.search(content) for _, content in messages):
         flags.append("repeated_characters")
+    max_message_chars = max(len(content) for _, content in messages)
+    if max_message_chars > review_message_chars:
+        flags.append("long_message")
 
     text = "\n\n".join(f"{ROLE_LABELS[role]}：\n{content}" for role, content in messages)
-    return text, normalize_nfc_whitespace_key(turns[0][0]), len(turns), flags
+    first_prompt = turn_keys[0][0]
+    group_prompt = first_prompt.rstrip(" 。！!？?") or first_prompt
+    return text, group_prompt, len(turns), max_message_chars, flags
 
 
 def write_row(handle, row):
     handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
 
 
-def prepare(inputs, output, *, source_format, val_ratio, seed):
+def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_chars=4096):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
     review_flags = Counter()
+    simplified = OpenCC("t2s.json")
     with TemporaryDirectory(prefix=".base-dialogue-", dir=output.parent) as workspace:
         stage = Path(workspace) / "published"
         stage.mkdir()
@@ -134,7 +155,10 @@ def prepare(inputs, output, *, source_format, val_ratio, seed):
                         provenance = {"source": location, "source_sha256": fingerprint}
                         if reason is None:
                             try:
-                                text, first_prompt, turns, flags = clean_dialogue(raw, source_format)
+                                text, first_prompt, turns, max_message_chars, flags = clean_dialogue(
+                                    raw, source_format, simplified=simplified,
+                                    review_message_chars=review_message_chars,
+                                )
                             except ValueError as exc:
                                 reason = str(exc)
                             else:
@@ -143,6 +167,7 @@ def prepare(inputs, output, *, source_format, val_ratio, seed):
                                 row = {
                                     **provenance, "text": text, "dialogue_id": digest,
                                     "group_id": group, "turns": turns, "chars": len(text),
+                                    "max_message_chars": max_message_chars,
                                     "review_flags": flags,
                                 }
                                 inserted = database.execute(
@@ -168,6 +193,7 @@ def prepare(inputs, output, *, source_format, val_ratio, seed):
                 "ORDER BY group_id LIMIT ?", (val_groups,),
             )
             with ExitStack() as stack:
+                review = stack.enter_context((stage / "review.jsonl").open("w", encoding="utf-8"))
                 outputs = {
                     split: stack.enter_context((stage / f"{split}.jsonl").open("w", encoding="utf-8"))
                     for split in ("train", "val")
@@ -179,15 +205,21 @@ def prepare(inputs, output, *, source_format, val_ratio, seed):
                     split = "val" if is_validation else "train"
                     outputs[split].write(row + "\n")
                     counts[split] += 1
+                    document = json.loads(row)
+                    if document["review_flags"]:
+                        counts["review"] += 1
+                        write_row(review, {**document, "split": split, "rule_version": RULE_VERSION})
 
         report = {
             "schema": RULE_VERSION,
             "inputs": [str(path) for path in inputs],
             "source_format": source_format,
+            "language_policy": "han_required_opencc_t2s_unchanged_no_kana",
+            "review_message_chars": review_message_chars,
             "counts": dict(counts),
             "review_flags": dict(review_flags),
             "split": {
-                "unit": "normalized_first_user_prompt", "seed": seed,
+                "unit": "normalized_first_user_block_without_terminal_punctuation", "seed": seed,
                 "groups": groups, "validation_groups": val_groups, "requested_val_ratio": val_ratio,
             },
         }
@@ -203,16 +235,19 @@ def main(argv=None):
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle"), default="auto")
     parser.add_argument("--val-ratio", type=float, default=0.01, help="fraction of dialogue groups for validation")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--review-message-chars", type=int, default=4096)
     args = parser.parse_args(argv)
     if not 0 <= args.val_ratio < 1:
         parser.error("--val-ratio must be in [0, 1)")
+    if args.review_message_chars <= 0:
+        parser.error("--review-message-chars must be positive")
     inputs = [path.resolve() for path in args.input]
     for path in inputs:
         if not path.is_file() or not path.name.endswith((".json", ".jsonl", ".jsonl.gz")):
             parser.error(f"expected an existing JSON, JSONL or JSONL.GZ file: {path}")
     report = prepare(
         inputs, args.output_dir.absolute(), source_format=args.source_format,
-        val_ratio=args.val_ratio, seed=args.seed,
+        val_ratio=args.val_ratio, seed=args.seed, review_message_chars=args.review_message_chars,
     )
     print(json.dumps(report["counts"], ensure_ascii=False))
 
