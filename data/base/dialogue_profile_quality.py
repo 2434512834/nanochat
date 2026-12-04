@@ -17,15 +17,13 @@ def repeat_ratio_bucket(duplicates, total):
     return str(10 * (10 * duplicates // total)) if total else "undefined"
 
 
-def ngram_buckets(values, prefix, orders):
-    return {
-        f"{prefix}_{order}": repeat_ratio_bucket(
-            max(len(values) - order + 1, 0) - len({values[i:i + order]
-                                                   for i in range(len(values) - order + 1)}),
-            max(len(values) - order + 1, 0),
-        )
-        for order in orders
-    }
+def ngram_counts(values, prefix, orders):
+    result = {}
+    for order in orders:
+        positions = max(len(values) - order + 1, 0)
+        distinct = len({values[i:i + order] for i in range(positions)})
+        result[f"{prefix}_{order}"] = positions, positions - distinct
+    return result
 
 
 def text_structure(text, paragraphs):

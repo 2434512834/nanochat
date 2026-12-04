@@ -15,7 +15,7 @@ def assess(messages, reason, signals, delta, findings):
     ) if signals.tokenizer and reason is None else None
     record = {
         "reason": reason, "raw_tokens": raw_tokens,
-        "before_language": next((label for section, label in delta if section == "dialogue_language"), None),
+        "before_script": next((label for section, label in delta if section == "dialogue_script"), None),
         "before_turns": next((label for section, label in delta if section == "turns"), None),
         "signals": sorted({item["category"] for item in findings if item["category"] in (
             "pii", "secret", "marketing_phrase", "traffic_prompt", "ends_with_user", "private_use",
@@ -30,7 +30,7 @@ def assess(messages, reason, signals, delta, findings):
         else:
             rendered, _, turns, _, _ = rendered_result
             record.update(digest=canonical_json_sha256(rendered), normalized=normalized_dialogue_key(cleaned),
-                          after_language=signals.language([text for _, text in cleaned])[0], after_turns=turns,
+                          after_script=signals.classify_script([text for _, text in cleaned])[0], after_turns=turns,
                           rendered_tokens=len(signals.encode(rendered, ordinary=True)) if signals.tokenizer else None)
     return json.dumps(record, ensure_ascii=True)
 
@@ -67,8 +67,8 @@ def report(db, inputs, has_tokenizer):
         if raw_tokens is not None:
             tokenized += 1
             raw_total += raw_tokens
-        if row["before_language"] is not None:
-            before_languages[row["before_language"]] += 1
+        if row["before_script"] is not None:
+            before_languages[row["before_script"]] += 1
             before_turns[row["before_turns"]] += 1
         if row["signals"]:
             combinations[" + ".join(row["signals"])] += 1
@@ -76,7 +76,7 @@ def report(db, inputs, has_tokenizer):
             counts["retained"] += 1
             source_counts["retained"] += 1
             rendered_total += row["rendered_tokens"] or 0
-            after_languages[row["after_language"]] += 1
+            after_languages[row["after_script"]] += 1
             after_turns[row["after_turns"]] += 1
         else:
             counts["rejected"] += 1

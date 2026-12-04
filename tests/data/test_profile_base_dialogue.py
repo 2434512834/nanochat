@@ -36,21 +36,25 @@ def test_json_stream_handles_boundaries_and_malformed_items(tmp_path):
 def test_signals_separate_language_script_and_content():
     signals = Signals(None, None, 4096, 16384)
     examples = {
-        "这是一段简体文字": "han_simplified",
-        "這是一段繁體文字": "han_traditional",
-        "這是一段简体文字": "han_mixed",
-        "山": "han_unknown",
+        "这是一段简体文字": "han_evidence",
+        "這是一段繁體文字": "han_evidence",
+        "這是一段简体文字": "han_evidence",
+        "山": "han_evidence",
         "This is some text.": "latin_evidence",
         "请解释 Python 数据类型": "han_latin_mixed",
-        "日本語の文": "japanese_evidence",
-        "한글 표현": "korean_evidence",
+        "日本語の文": "han_evidence+kana_evidence",
+        "한글 표현": "hangul_evidence",
         "Русский текст": "other_letters",
         "12345": "digits_only",
         "！！": "symbols_only",
         " \t": "unknown",
     }
     for text, label in examples.items():
-        assert signals.language([text])[0] == label
+        assert signals.classify_script([text])[0] == label
+    assert signals.classify_script(["这是一段简体文字"])[3] == "simplified"
+    assert signals.classify_script(["這是一段繁體文字"])[3] == "traditional"
+    assert signals.classify_script(["這是一段简体文字"])[3] == "mixed"
+    assert signals.classify_script(["山"])[3] == "unknown"
 
 
 def test_profile_sources_resume_and_integrity(tmp_path, monkeypatch):
@@ -159,7 +163,9 @@ def test_real_tokenizer_bundle_and_rendered_lengths(tmp_path):
     profiler.main([*args, loaded.semantic_fingerprint])
     metrics = json.loads((out / "profile.json").read_bytes())["dataset"]
     assert metrics["message_tokens"]["total"] == 4
-    assert metrics["message_language_distribution"]["latin_evidence"]["tokens"] == 1
+    assert metrics["message_script_distribution"]["latin_evidence"]["tokens"] == 1
+    assert metrics["language_identification"]["status"] == "disabled"
+    assert "message_detected_languages" not in metrics
     assert metrics["token_id_by_role_user"] == {"256": 1}
     assert metrics["token_frequency_summary"]["used_ids"] == 4
     assert sum(metrics["token_id_frequency"].values()) == 4
@@ -310,6 +316,23 @@ def test_optional_language_identification_with_real_profiles(tmp_path):
     assert metrics["message_detected_languages"]["unknown"] == 1
 
 
+def test_cuda_script_evidence_does_not_imply_an_english_prediction():
+    from collections import Counter
+
+    content = "今天使用 CUDA 训练模型。"
+    messages = [{"role": "user", "content": content}]
+    for detector in (None, lambda text: ("zh-cn", 0.99)):
+        metrics = Counter()
+        Signals(None, None, 4096, 16384, detect_language=detector).inspect(
+            messages, metrics, lambda *args: None,
+        )
+        assert metrics["message_script", "han_latin_mixed"] == 1
+        assert metrics["message_primary_script", "han_evidence"] == 1
+        assert metrics["message_auxiliary_script", "latin_evidence"] == 1
+        assert metrics["message_detected_languages", "en"] == 0
+        assert metrics["message_detected_languages", "zh-cn"] == int(detector is not None)
+
+
 def test_chinese_corpus_signals_and_cleaning_trial_match_production(tmp_path):
     from data.base.prepare_base_dialogue import prepare
 
@@ -356,3 +379,103 @@ def test_chinese_corpus_signals_and_cleaning_trial_match_production(tmp_path):
     assert simulation["retained_rendered_tokens"] is None
     assert simulation["profile_signal_combinations"]["marketing_phrase + private_use"] == 1
     profiler.main(["--verify", str(output)])
+
+
+def test_near_duplicate_screening_and_ngram_accounting(tmp_path):
+    def write_rows(path, rows):
+        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+
+    original = [
+        "请说明怎样安排周末阅读计划，并给出适合初学者的建议。",
+        "可先选择感兴趣的主题，再每天安排二十分钟。读完后记录摘要和疑问。",
+        "如果周六没有时间，怎么安排剩下的内容？",
+        "可以把任务分成三个小部分，在周日上午依次完成。",
+    ]
+    changed = [message.replace("二十分钟", "三十分钟") for message in original]
+    second_variant = [message.replace("二十分钟", "四十分钟") for message in original]
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    write_rows(first, [original, original, ["aaaaa"]])
+    write_rows(second, [changed, second_variant, ["如何烹饪蔬菜？", "用蒸锅烹饪可以保留食材原有的风味。"]])
+    hashes = [sha256_file(path) for path in (first, second)]
+    out = tmp_path / "profile"
+    profiler.main(args_for(first, second, out, "--near-duplicates"))
+    report = json.loads((out / "profile.json").read_bytes())
+    near = report["duplication"]["near"]
+    assert near["status"] == "screened"
+    assert near["eligible_records"] == 5
+    assert near["unique_screened_dialogues"] == 4
+    assert near["confirmed_pairs"] >= 2
+    assert near["matched_dialogues"] == 3
+    assert near["examples"][0]["a"]["line"] == 1
+    assert near["examples"][0]["b"]["raw_sha256"].startswith("sha256:")
+    assert report["duplication"]["exact"]["duplicate_occurrences"] == 1
+    ngrams = report["sources"][0]["metrics"]["ngram_repetition"]["character_ngram_3"]
+    assert ngrams["repeated_positions"] >= 2
+    assert ngrams["repeated_position_ratio"] == ngrams["repeated_positions"] / ngrams["positions"]
+    assert [sha256_file(path) for path in (first, second)] == hashes
+    profiler.main(["--verify", str(out)])
+
+    limited = tmp_path / "limited"
+    profiler.main(args_for(first, second, limited, "--near-duplicates", "--near-candidate-limit", "1"))
+    limited_near = json.loads((limited / "profile.json").read_bytes())["duplication"]["near"]
+    assert limited_near["status"] == "candidate_limit_reached"
+    assert limited_near["candidate_lists_truncated"] >= 1
+
+
+def test_semantic_sample_reproducibility_and_verdict_acceptance(tmp_path):
+    from data.base import semantic_dialogue_audit as audit
+
+    source = tmp_path / "raw.jsonl"
+    source.write_text("".join(json.dumps(["如何核对结果？", f"请先查看原始报告，样本编号为 {index}。"])
+                              + "\n" for index in range(5)), encoding="utf-8")
+    original = sha256_file(source)
+    outputs = [tmp_path / "first", tmp_path / "second"]
+    for directory in outputs:
+        profiler.main(["--input", str(source), "--output-dir", str(directory),
+                       "--semantic-sample-per-stratum", "2", "--semantic-sample-seed", "42"])
+        profiler.main(["--verify", str(directory)])
+    sample_path = outputs[0] / audit.SAMPLE_FILENAME
+    assert sample_path.read_bytes() == (outputs[1] / audit.SAMPLE_FILENAME).read_bytes()
+    assert sha256_file(source) == original
+    sample = json.loads(sample_path.read_bytes())
+    assert sample["strata"][0]["population"] == 5
+    assert len(sample["samples"]) == 2
+    assert "原始报告" not in sample_path.read_text(encoding="utf-8")
+
+    def verdicts(path, coherence, fingerprint=None, rows=None):
+        assessments = [
+            {"sample_id": item["sample_id"], "sample_fingerprint": fingerprint or sample["report_fingerprint"],
+             "checks": {"coherence": coherence, "relevance": "pass", "entity_consistency": "uncertain"}}
+            for item in (sample["samples"] if rows is None else rows)
+        ]
+        path.write_text("".join(json.dumps(item) + "\n" for item in assessments), encoding="utf-8")
+
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    verdicts(first, "pass")
+    verdicts(second, "flag")
+    args = ["--sample", str(sample_path), "--verdicts", f"a={first}", "--verdicts", f"b={second}",
+            "--min-reviews", "2"]
+    bad_agreement = tmp_path / "bad-agreement.json"
+    with pytest.raises(SystemExit) as exc:
+        audit.main([*args, "--min-agreement", "0.8", "--output", str(bad_agreement)])
+    assert exc.value.code == 1
+    scored = json.loads(bad_agreement.read_bytes())
+    assert scored["status"] == "insufficient_agreement"
+    assert scored["checks"]["coherence"]["disagreement"] == 2
+    assert scored["reviewer_agreement"][0]["checks"]["coherence"]["cohen_kappa"] == 0
+    assert scored["review_backlog"][0]["checks"]["coherence"] == "disagreement"
+    verdicts(second, "pass")
+    audit.main([*args, "--min-agreement", "0.8", "--output", str(tmp_path / "accepted.json")])
+    verdicts(second, "pass", rows=sample["samples"][:1])
+    incomplete = tmp_path / "missing.json"
+    with pytest.raises(SystemExit):
+        audit.main([*args, "--output", str(incomplete)])
+    assert json.loads(incomplete.read_bytes())["checks"]["relevance"]["coverage"] == 0.5
+
+    verdicts(second, "pass", fingerprint="sha256:" + "0" * 64)
+    with pytest.raises(ValueError, match="different sample"):
+        audit.main([*args, "--output", str(tmp_path / "invalid.json")])
+    verdicts(second, "pass", rows=sample["samples"][:1] * 2)
+    with pytest.raises(ValueError, match="duplicate sample_id"):
+        audit.main([*args, "--output", str(tmp_path / "duplicates.json")])

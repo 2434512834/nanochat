@@ -7,6 +7,7 @@ from time import perf_counter
 
 from nanochat.fingerprints import sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
+from data.base.semantic_dialogue_audit import SAMPLE_FILENAME, build_sample
 
 
 WORKBOOKS = {
@@ -68,10 +69,10 @@ def publish(directory, report, manifest, db):
         for item in report["sources"] for file in item["files"]
     ]
 
-    def language_rows():
+    def script_rows():
         for scope, source, metrics in stats:
             for unit in ("message", "dialogue"):
-                for category in ("language", "primary", "auxiliary", "han_style"):
+                for category in ("script", "primary_script", "auxiliary_script", "han_style"):
                     for label, row in metrics[f"{unit}_{category}_distribution"].items():
                         yield (scope, source, unit, category, label, row["count"], row["ratio"],
                                row["characters"], row["character_ratio"], row["tokens"], row["token_ratio"])
@@ -156,6 +157,12 @@ def publish(directory, report, manifest, db):
             for char, count in metrics.get("han_frequency", {}).items():
                 yield scope, source, char, f"U+{ord(char):04X}", count
 
+    def ngram_rows():
+        for scope, source, metrics in stats:
+            for name, row in metrics.get("ngram_repetition", {}).items():
+                yield (scope, source, name, row["eligible_messages"], row["positions"],
+                       row["repeated_positions"], row["repeated_position_ratio"])
+
     def window_rows():
         for scope, source, metrics in stats:
             for row in metrics.get("training_windows", []):
@@ -175,13 +182,14 @@ def publish(directory, report, manifest, db):
         for item in report["sources"]:
             metrics = item["metrics"]
             counts = metrics["counts"]
-            language = metrics["dialogue_language_distribution"]
+            script = metrics["dialogue_script_distribution"]
+            han_style = metrics["dialogue_han_style_distribution"]
             yield (item["source"], len(item["files"]), counts["records"], counts["json_or_parquet_parsed"],
                    counts["parse_failed"], counts["dialogues"], counts["messages"],
-                   language.get("han_simplified", {}).get("ratio"),
-                   language.get("han_traditional", {}).get("ratio"),
-                   language.get("latin_evidence", {}).get("ratio"),
-                   language.get("han_latin_mixed", {}).get("ratio"),
+                   han_style.get("simplified", {}).get("ratio"),
+                   han_style.get("traditional", {}).get("ratio"),
+                   script.get("latin_evidence", {}).get("ratio"),
+                   script.get("han_latin_mixed", {}).get("ratio"),
                    metrics["turns"]["mean"], metrics["dialogue_characters"]["mean"],
                    (metrics["dialogue_content_tokens"] or {}).get("mean"),
                    item["duplicates"]["exact"]["duplicate_ratio"],
@@ -205,11 +213,14 @@ def publish(directory, report, manifest, db):
         for (payload,) in db.execute("SELECT payload FROM observations ORDER BY file, cursor"):
             handle.write(payload + "\n")
     workbook(directory / "language_distribution.xlsx", [
-        ("Language", (*group, "unit", "classification", "label", "count", "ratio", "characters",
-                      "character_ratio", "tokens", "token_ratio"), language_rows()),
+        ("Script Detection", (*group, "unit", "classification", "label", "count", "ratio", "characters",
+                      "character_ratio", "tokens", "token_ratio"), script_rows()),
         ("Characters", (*group, "category", "count", "ratio"), character_rows()),
         ("Han frequency", (*group, "character", "code_point", "count"), han_rows()),
-        ("Language ID", counts_head, counts_rows(("message_detected_languages", "paragraph_detected_languages",
+        ("Identification settings", (*group, "status", "detector", "minimum_confidence"),
+         ((scope, source, info["status"], info["detector"], info["minimum_confidence"])
+          for scope, source, metrics in stats for info in [metrics["language_identification"]])),
+        ("Language Identification", counts_head, counts_rows(("message_detected_languages", "paragraph_detected_languages",
                                                 "dialogue_detected_language_groups",
                                                 "message_language_confidence_decile",
                                                 "paragraph_language_confidence_decile"))),
@@ -218,6 +229,8 @@ def publish(directory, report, manifest, db):
         ("Observations", (*group, "unit", "category", "count", "ratio"), quality_rows()),
         ("Ratio buckets", (*group, "measure", "lower_percent", "upper_percent_exclusive",
                            "messages", "characters", "tokens"), quality_bucket_rows()),
+        ("N-gram repetition", (*group, "n_gram", "eligible_messages", "positions",
+                               "repeated_positions", "repeated_position_ratio"), ngram_rows()),
         ("Threshold simulation", (*group, "measure", "threshold_percent", "eligible_messages",
                                   "matched_messages", "matched_characters", "matched_tokens"), threshold_rows()),
         ("Rank correlation", (*group, "length_vs", "pairs", "rho"), correlation_rows()),
@@ -240,6 +253,20 @@ def publish(directory, report, manifest, db):
                          "line_characters", "paragraph_characters", "sentence_characters",
                          "question_characters", "answer_characters", "answer_question_ratio_percent"))),
     ])
+    near = report["duplication"]["near"]
+    near_tables = [("Near summary", ("metric", "value"),
+                    ((key, value) for key, value in near.items() if not isinstance(value, list)))]
+    if near["status"] != "disabled":
+        fields = ("source", "file", "line", "record", "raw_sha256")
+        near_tables.extend([
+            ("Near pairs by source", ("source_a", "source_b", "confirmed_pairs"),
+             ((row["source_a"], row["source_b"], row["confirmed_pairs"])
+              for row in near["pair_counts_by_representative_source"])),
+            ("Near examples", (*(f"a_{key}" for key in fields), *(f"b_{key}" for key in fields),
+                               "hamming", "jaccard"),
+             ((*(row["a"][key] for key in fields), *(row["b"][key] for key in fields),
+               row["hamming"], row["jaccard"]) for row in near["examples"])),
+        ])
     workbook(directory / "duplication_analysis.xlsx", [
         ("Groups", (*group, "level", "occurrences", "unique", "duplicate_groups",
                     "duplicate_occurrences", "duplicate_ratio"), duplicates()),
@@ -252,6 +279,7 @@ def publish(directory, report, manifest, db):
         ("Answer concentration", ("occurrences_per_answer", "distinct_answers", "answer_blocks"),
          ((row["occurrences_per_answer"], row["distinct_answers"], row["answer_blocks"])
           for row in report["duplication"]["answer_block_concentration"]["frequency_distribution"])),
+        *near_tables,
     ])
     split_tables = []
     if "splits" in report:
@@ -277,7 +305,7 @@ def publish(directory, report, manifest, db):
         ("Upstream metadata", counts_head,
          counts_rows(("upstream_present_fields", "upstream_synthetic_declaration"))),
         ("Sources", ("source", "files", "records", "parsed", "parse_failed", "dialogues", "messages",
-                     "simplified_ratio", "traditional_ratio", "latin_ratio", "mixed_ratio", "mean_turns",
+                     "han_simplified_ratio", "han_traditional_ratio", "latin_script_ratio", "han_latin_script_ratio", "mean_turns",
                      "mean_characters", "mean_content_tokens", "exact_duplicate_ratio", "review_ratio"),
          source_rows()),
         ("Files", ("source", "path", "size", "sha256", "records", "parsed", "parse_failed",
@@ -299,10 +327,23 @@ def publish(directory, report, manifest, db):
         ("Content types", counts_head, counts_rows(("content_types", "content_type_tokens"))),
         ("Token IDs", (*group, "dimension", "label", "token_id", "occurrences"), frequency_rows()),
     ])
+    artifact_names = set(REPORT_FILES)
+    sampling = manifest["settings"].get("semantic_sampling")
+    if sampling:
+        sample = build_sample(db, manifest["inputs"], manifest["signature"], sampling["per_stratum"],
+                              sampling["seed"], manifest["status"], manifest["settings"]["source_format"])
+        atomic_write_json(directory / SAMPLE_FILENAME, sample, pretty=True)
+        artifact_names.add(SAMPLE_FILENAME)
+        report["semantic_review_sample"] = {
+            "status": "awaiting_external_reviews", "artifact": SAMPLE_FILENAME,
+            "sample_fingerprint": sample["report_fingerprint"],
+            "selected": len(sample["samples"]), "strata": len(sample["strata"]),
+            "eligible": sum(row["population"] for row in sample["strata"]),
+        }
     atomic_write_json(directory / "profile.json", report, pretty=True)
     manifest["artifacts"] = {
         name: {"sha256": "sha256:" + sha256_file(directory / name), "size": (directory / name).stat().st_size}
-        for name in sorted(REPORT_FILES)
+        for name in sorted(artifact_names)
     }
     manifest["timing_seconds"]["report_and_artifact_hashes"] = perf_counter() - started
     atomic_write_json(directory / "manifest.json", manifest, pretty=True)
@@ -313,7 +354,9 @@ def verify_report(directory):
     manifest = strict_json_loads((directory / "manifest.json").read_bytes())
     if not isinstance(manifest, dict) or not isinstance(manifest.get("artifacts"), dict):
         raise ValueError("invalid profile manifest")
-    if set(manifest["artifacts"]) != REPORT_FILES or manifest.get("status") not in ("complete", "partial"):
+    sampling = manifest.get("settings", {}).get("semantic_sampling")
+    expected = REPORT_FILES | ({SAMPLE_FILENAME} if sampling else set())
+    if set(manifest["artifacts"]) != expected or manifest.get("status") not in ("complete", "partial"):
         raise ValueError("unexpected profile artifact list or status")
     for name, identity in manifest["artifacts"].items():
         path = directory / name
@@ -321,4 +364,4 @@ def verify_report(directory):
                 or path.stat().st_size != identity.get("size")
                 or "sha256:" + sha256_file(path) != identity.get("sha256")):
             raise ValueError(f"artifact integrity check failed: {path}")
-    print(f"{directory}: {len(REPORT_FILES)} artifacts verified ({manifest['status']})")
+    print(f"{directory}: {len(expected)} artifacts verified ({manifest['status']})")

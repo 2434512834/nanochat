@@ -462,7 +462,11 @@ def hashed_char_ngrams(text: str, width: int) -> frozenset[int]:
 
 def lexical_simhash64(text: str, *, ngram_size=5) -> str:
     """Return a lexical SimHash candidate signature, never a semantic label."""
-    hashes = sorted(hashed_char_ngrams(text, ngram_size))
+    return simhash64_from_hashes(hashed_char_ngrams(text, ngram_size))
+
+
+def simhash64_from_hashes(hashes) -> str:
+    """Build the catalog's SimHash from an existing hashed shingle set."""
     if not hashes:
         return "0000000000000000"
     weights = [0] * 64

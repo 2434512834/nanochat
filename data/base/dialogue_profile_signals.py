@@ -13,7 +13,7 @@ from opencc import OpenCC
 
 from data.base.prepare_base_dialogue import CODE_SPANS, REPETITION, ROLE_LABELS, normalized_dialogue_key
 from data.base.dialogue_profile_quality import (
-    ngram_buckets, repeat_ratio_bucket, safety_labels, text_structure,
+    ngram_counts, repeat_ratio_bucket, safety_labels, text_structure,
 )
 from data.base.dialogue_profile_corpus import corpus_signals, is_generic_answer
 from nanochat.fingerprints import canonical_json_sha256
@@ -83,10 +83,10 @@ class Signals:
         self.to_simplified = OpenCC("t2s.json")
         self.to_traditional = OpenCC("s2t.json")
         self.cached_character_counts = lru_cache(maxsize=4096)(character_counts)
-        self.cached_language_evidence = lru_cache(maxsize=4096)(self.language_evidence)
+        self.cached_script_evidence = lru_cache(maxsize=4096)(self.script_evidence)
         self.cached_message = lru_cache(maxsize=4096)(self.message_features)
 
-    def language_evidence(self, text):
+    def script_evidence(self, text):
         prose = CODE_SPANS.sub(" ", text)
         measure = self.cached_character_counts if len(prose) <= 512 else character_counts
         counts = measure(prose)
@@ -98,12 +98,12 @@ class Signals:
                 script.add("simplified")
         return counts, script, bool(prose.strip())
 
-    def language(self, texts):
+    def classify_script(self, texts):
         evidence = Counter()
         script = set()
         digits = symbols = False
         for text in texts:
-            measure = self.cached_language_evidence if len(text) <= 512 else self.language_evidence
+            measure = self.cached_script_evidence if len(text) <= 512 else self.script_evidence
             counts, directions, nonempty = measure(text)
             evidence.update(counts)
             script.update(directions)
@@ -114,17 +114,17 @@ class Signals:
         else:
             han_style = next(iter(script), "unknown")
         families = {
-            "japanese_evidence": evidence["kana"],
-            "korean_evidence": evidence["hangul"],
+            "kana_evidence": evidence["kana"],
+            "hangul_evidence": evidence["hangul"],
             "latin_evidence": evidence["latin"],
             "other_letters": evidence["other_letters"],
+            "han_evidence": evidence["han"],
         }
-        if not (evidence["kana"] or evidence["hangul"]):
-            families["han_" + han_style] = evidence["han"]
         ranked = sorted(((-count, name) for name, count in families.items() if count))
         primary = ranked[0][1] if ranked else "unknown"
-        if evidence["han"] and evidence["latin"] and not (evidence["kana"] or evidence["hangul"]):
-            label = "han_latin_mixed"
+        if len(ranked) > 1:
+            labels = {name for _, name in ranked}
+            label = "han_latin_mixed" if labels == {"han_evidence", "latin_evidence"} else "+".join(sorted(labels))
         elif ranked:
             label = primary
         elif digits and not any(evidence[k] for k in ("emoji", "math_symbols", "other",
@@ -176,9 +176,14 @@ class Signals:
                    for name, value in numerators.items()}
         structure, repetition = text_structure(content, parts)
         buckets.update(repetition)
-        buckets.update(ngram_buckets(key, "character_ngram", range(2, 6)))
+        ngrams = ngram_counts(key, "character_ngram", range(2, 6))
         if token_ids is not None:
-            buckets.update(ngram_buckets(token_ids, "token_ngram", range(2, 5)))
+            ngrams.update(ngram_counts(token_ids, "token_ngram", range(2, 5)))
+        for name, (positions, repeated) in ngrams.items():
+            buckets[name] = repeat_ratio_bucket(repeated, positions)
+            structure["ngram_positions", name] += positions
+            structure["ngram_repeated_positions", name] += repeated
+            structure["ngram_eligible_messages", name] += int(positions > 0)
         findings = safety_labels(content)
         for category, severity, label in findings:
             flags.add(f"safety:{category}:{severity}:{label}")
@@ -213,10 +218,10 @@ class Signals:
         return tokens
 
     @staticmethod
-    def add_language(metrics, scope, language, chars, tokens):
-        label, primary, auxiliary, han_style = language
-        for key, labels in (("language", [label]), ("primary", [primary]),
-                            ("auxiliary", auxiliary), ("han_style", [han_style])):
+    def add_script(metrics, scope, script, chars, tokens):
+        label, primary, auxiliary, han_style = script
+        for key, labels in (("script", [label]), ("primary_script", [primary]),
+                            ("auxiliary_script", auxiliary), ("han_style", [han_style])):
             for name in labels:
                 metrics[scope + "_" + key, name] += 1
                 metrics[scope + "_" + key + "_characters", name] += chars
@@ -290,17 +295,17 @@ class Signals:
                     metrics["generic_replies", "characters"] += size
                     if tokens is not None:
                         metrics["generic_replies", "tokens"] += tokens
-                script = self.language([content])
+                script = self.classify_script([content])
                 detected_language = next((label for section, label in languages
                                           if section == "message_detected_languages"), None)
-                frequency_group = ("token_id_by_language_" + detected_language if detected_language is not None
-                                   else "token_id_by_script_" + script[0])
                 for token, frequency in frequencies.items():
                     metrics["token_id_frequency", token] += frequency
                     metrics["token_id_by_role_" + role_label, token] += frequency
-                    metrics[frequency_group, token] += frequency
+                    metrics["token_id_by_script_" + script[0], token] += frequency
+                    if detected_language is not None:
+                        metrics["token_id_by_language_" + detected_language, token] += frequency
                 all_characters += size
-                self.add_language(metrics, "message", script, size, tokens)
+                self.add_script(metrics, "message", script, size, tokens)
                 metrics["message_characters", size] += 1
                 metrics["counts", "text_messages"] += 1
                 texts.append(content)
@@ -377,7 +382,7 @@ class Signals:
         if self.detect_language:
             group = "+".join(sorted(paragraph_languages)) if paragraph_languages else "unknown"
             metrics["dialogue_detected_language_groups", group] += 1
-        self.add_language(metrics, "dialogue", self.language(texts), all_characters,
+        self.add_script(metrics, "dialogue", self.classify_script(texts), all_characters,
                           all_tokens if self.tokenizer else None)
         if self.tokenizer:
             metrics["dialogue_content_tokens", all_tokens] += 1

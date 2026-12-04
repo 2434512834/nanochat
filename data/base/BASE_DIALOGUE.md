@@ -34,7 +34,8 @@ python -m data.base.profile_base_dialogue --download-report download-check.json 
 - **问答结构**以连续同角色消息为一块。非空用户块紧接非空助手块时计为结构上已回答，并记录两块的字符长度、长度比例和相邻轮回答重复。回答是否相关需另行复核。
 - **安全统计**复用仓库扫描器，按消息记录个人信息、密钥和高风险命令的启发式命中。报告保留类别、严重度和原始定位，匹配原文和匹配片段均不写入报告。
 - **局部重复**按消息统计字符 2–5 gram、Token 2–4 gram（需要 Tokenizer）、重复句子和重复段落字符。重复 n-gram 比例等于额外重复位置数除以全部位置数。相关表对消息长度和重复率的分桶计算近似 Spearman。阈值表逐项统计单个阈值将命中的消息、字符和 Token 量，多个阈值的命中可能重叠。
-- **可选语言识别**用 `--language-id` 启用项目 `eval` 依赖中的 langdetect。输出消息和段落的预测、置信度分桶及对话内已识别段落的语言组合。少于八个字母类字符或分数低于 0.8 记为未知。分数是识别器输出，简繁与脚本统计仍使用原来的口径。
+- **文字脚本识别**默认运行，输出汉字、拉丁字母、假名、韩文等文字证据，另列 OpenCC 简繁线索。`今天使用 CUDA 训练模型。` 会有汉字与拉丁字母两种脚本证据，主要脚本是汉字。
+- **可选语言识别**用 `--language-id` 启用项目 `eval` 依赖中的 langdetect。输出消息和段落预测、置信度分桶及对话内已识别段落的语言组合。少于八个字母类字符或分数低于 0.8 记为未知。未启用时显示 `disabled`，语言结果不从脚本推断。
 - **可选 Token ID 频率**用 `--tokenizer-dir path/to/tokenizer --token-frequencies` 启用。统计正文 Token ID 的整体和按角色频率、Top 100、一次出现及零出现词表项。Token 表仅输出 ID 与频次。
 
 新增指标按全局、来源和文件汇总，有 split 时也按 split 汇总。所有统计保持只读。旧版断点需使用新的输出目录重新运行。
@@ -51,6 +52,35 @@ python -m data.base.profile_base_dialogue --input raw/dialogue.jsonl --output-di
 - `--simulate-cleaning` 复用正式清洗器的规范化、对话渲染和精确／规范化去重规则，按画像输入顺序保留首个合格样本。报告累计每条记录的第一次拒绝原因、保留数量、语言线索和轮数变化。画像信号交叉命中另表展示。一条记录只计入一个拒绝原因。试跑不会生成训练集、验证集或清洗正文。
 - 同时提供 Tokenizer 时，试跑区分拒绝记录的原始正文 Token 和保留记录的渲染 Token。无法解析或适配的记录没有估算正文 Token。保留训练 Token 另计每文档一个 BOS。窗口表给出 512、1024、2048、4096 及指定窗口的完整覆盖和单窗口超出量。实际 packing、padding 和问答跨窗口比例需要用真实训练加载器另行测量。
 
+### 近似重复与 N-gram
+
+```powershell
+python -m data.base.profile_base_dialogue --input raw/dialogue.jsonl --output-dir out/near-profile --near-duplicates
+```
+
+近似筛查为可选项。画像以规范化对话的首条记录为代表，使用含角色与消息边界的字符 4-gram，先用 64 位 SimHash 的八分带索引找候选，再核对汉明距离和哈希后的 4-gram Jaccard。默认至少 12 个不同片段、汉明距离最多 7、Jaccard 至少 0.80。报告给出候选比较数、确认对数、命中代表数、来源组合和最多 100 对可定位示例。每个代表默认最多比较 500 个候选，触及上限且有剩余候选时报告 `candidate_limit_reached`。该方法针对词面相似，报告中的近似对不参与清洗或自动合并。
+
+字符 2–5 gram 与 Token 2–4 gram 的消息级重复率分桶继续保留，并增加按消息分别累计的全部位置数、额外重复位置数和可计算的消息数。由这些总量计算加权重复率。字符统计使用 NFC 与空白规范化，Token 统计需要加载正式 Tokenizer。近似筛查中的跨对话 Jaccard 与这里的消息内重复率是两个指标。
+
+### 前置语义抽样与评分验收
+
+```powershell
+python -m data.base.profile_base_dialogue --input raw/dialogue.jsonl --output-dir out/semantic-profile --semantic-sample-per-stratum 20 --semantic-sample-seed 42
+python -m data.base.semantic_dialogue_audit --sample out/semantic-profile/semantic_sample.json --verdicts reviewer-a=offline/a.jsonl --verdicts reviewer-b=offline/b.jsonl --min-reviews 2 --min-agreement 0.8 --output out/semantic-score.json
+```
+
+每层按来源、split、文字脚本、完整问答轮数区间和正文字符长度区间分组，用固定种子的哈希顺序抽样。同一输入和配置可重现同一批记录，报告说明每层总体记录数和抽取数。样本包只包含样本 ID、原始位置、文件及记录指纹、分层信息和评分说明。审核人员在确认文件 SHA256 后，按行号或记录编号查看原始对话。
+
+每位审核人单独提供 JSONL，每行使用样本包中的 `sample_id`，并将样本包的 `report_fingerprint` 填入 `sample_fingerprint`。同一样本在同一审核文件中只能出现一次。以下是字段示例：
+
+```json
+{"sample_id":"sha256:样本ID","sample_fingerprint":"sha256:样本包指纹","checks":{"coherence":"pass","relevance":"flag","entity_consistency":"uncertain"}}
+```
+
+判定取值为 `pass`、`flag` 或 `uncertain`。无法从对话判断时记为 `uncertain`，漏填单项计作未评。报告按层和检查项列出通过、标记、不确定、争议及缺评，并报告审核人配对的一致率和 Cohen's kappa。验收默认要求每层每项覆盖 100%，可通过 `--min-coverage` 修改。覆盖率或指定的一致率门槛不满足时仍写报告，命令返回非零状态。验收针对审核覆盖和一致性，结果用于抽样复核，没有自动过滤动作。样本得分的分母是抽样记录。
+
+正式清洗器的 `--semantic-audit` 继续接收清洗后 `dialogue_id` 对应的审核记录，前置样本 ID 使用原始记录定位。
+
 输入中的消息角色、正文及代码布局用于清洗和去重。OpenCC 和文字脚本提供语言线索，共用汉字以及只有汉字的日文无法可靠区分。语言门禁跳过常见 Markdown 代码区域，保留技术术语。个人信息匹配由现有安全扫描器处理，命中样本的拒绝记录只含来源、指纹及原因。
 
 离线语义审核可用 `--semantic-audit verdicts.jsonl` 导入。每行格式如下，`dialogue_id` 使用已清洗样本中的 ID。各检查取值为 `pass`、`flag`、`uncertain`，后两者列入 `review.jsonl`。审核记录通过来源和 ID 回查。判定由外部离线模型或人工提供。
@@ -65,8 +95,10 @@ python -m data.base.profile_base_dialogue --input raw/dialogue.jsonl --output-di
 
 清洗前的 `profile.json` 包括全局 `dataset`、逐来源 `sources` 和全局 `duplication`。下例节选了记录、对话和消息计数，以及混合文字脚本的比例。
 
+从画像 v5 开始，原 `*_language_distribution` 脚本字段改名为 `*_script_distribution`，主要和辅助脚本字段也使用 `*_script_*` 命名。语言识别结果仍使用 `*_detected_languages` 字段，Excel 分别列在 `Script Detection` 和 `Language Identification` 工作表。旧断点需使用新输出目录重新生成。
+
 ```json
-{"dataset":{"counts":{"records":4,"dialogues":4,"messages":16},"message_language_distribution":{"han_latin_mixed":{"count":11,"ratio":0.6875}},"dialogue_rendered_tokens":null}}
+{"dataset":{"counts":{"records":4,"dialogues":4,"messages":16},"message_script_distribution":{"han_latin_mixed":{"count":11,"ratio":0.6875}},"language_identification":{"status":"disabled"},"dialogue_rendered_tokens":null}}
 ```
 
 清洗后的 `cleaning_report.json` 示例。

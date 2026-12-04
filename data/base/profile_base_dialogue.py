@@ -19,9 +19,10 @@ from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
 
 
-SCHEMA = "nanochat.base_dialogue_profile.v4"
+SCHEMA = "nanochat.base_dialogue_profile.v7"
 NOTICE = {
-    "language": "Script evidence, not reliable language identification. Latin script is not necessarily English.",
+    "script_detection": "Unicode script evidence. Latin characters can be terms in text written in any language.",
+    "language_identification": "Optional whole-message and paragraph predictions with confidence; no script fallback.",
     "han_style": "Directional OpenCC evidence; shared Han stays unknown. Phrase mappings can be ambiguous.",
     "composition": "Exclusive Unicode code-point categories. Emoji counts pictographic code points, not graphemes.",
     "exact": "JSONL hashes include the physical line. JSON hashes use the original item bytes and "
@@ -79,6 +80,13 @@ def parse_args(argv):
     parser.add_argument("--language-id", action="store_true", help="use optional langdetect profiles")
     parser.add_argument("--common-han-file", type=Path, help="UTF-8 reference list of Han characters")
     parser.add_argument("--simulate-cleaning", action="store_true", help="report ordered BASE cleaning outcomes")
+    parser.add_argument("--near-duplicates", action="store_true", help="screen lexical near-duplicate dialogues")
+    parser.add_argument("--near-max-hamming", type=int, default=7)
+    parser.add_argument("--near-min-jaccard", type=float, default=0.80)
+    parser.add_argument("--near-candidate-limit", type=int, default=500)
+    parser.add_argument("--semantic-sample-per-stratum", type=int, default=0,
+                        help="export up to this many raw dialogue locators per semantic review stratum")
+    parser.add_argument("--semantic-sample-seed", type=int, default=0)
     parser.add_argument("--sequence-length", "--training-window", type=int)
     parser.add_argument("--batch-size", type=int, default=1000)
     parser.add_argument("--long-message", type=int, default=4096)
@@ -88,6 +96,12 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.verify is not None:
         return args
+    if args.semantic_sample_per_stratum < 0:
+        parser.error("--semantic-sample-per-stratum must be nonnegative")
+    if not 0 <= args.near_max_hamming <= 7:
+        parser.error("--near-max-hamming must be in [0, 7] for the eight-band index")
+    if not 0 < args.near_min_jaccard <= 1 or args.near_candidate_limit < 1:
+        parser.error("near-duplicate Jaccard must be in (0, 1] and candidate limit must be positive")
     if args.download_report:
         if not args.download_root or not args.split or args.input or args.source:
             parser.error("--download-report requires --download-root and --split, and uses its own inputs")
@@ -172,6 +186,8 @@ def open_state(db, signature):
         CREATE TABLE IF NOT EXISTS record_index (
             file INTEGER, cursor INTEGER, line INTEGER, record INTEGER, raw_sha256 TEXT, normalized_sha256 TEXT,
             simulation TEXT,
+            near_simhash TEXT, near_shingles BLOB,
+            semantic_script TEXT, semantic_turns INTEGER, semantic_characters INTEGER,
             PRIMARY KEY (file, cursor)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS fingerprints (
@@ -198,7 +214,7 @@ def save_batch(db, file_id, cursor, complete, metrics, keys, observations, recor
             ON CONFLICT DO UPDATE SET count = count + excluded.count
         """, ((level, key, detail, file_id, count) for (level, key, detail), count in keys.items()))
         db.executemany("INSERT INTO observations VALUES (?, ?, ?)", observations)
-        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?)", records)
+        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", records)
         db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?, ?)", (file_id, cursor, complete))
     metrics.clear()
     keys.clear()
@@ -231,6 +247,8 @@ def profile_declared_metadata(raw, metrics):
 def collect(db, file_id, entry, identity, args, signals):
     from data.base.prepare_base_dialogue import adapt_dialogue
     from data.base.dialogue_profile_simulation import assess
+    if args.near_duplicates:
+        from data.base.dialogue_profile_near import signature as near_signature
 
     resume, complete = db.execute("SELECT cursor, complete FROM progress WHERE file = ?",
                                   (file_id,)).fetchone() or (0, 0)
@@ -263,6 +281,7 @@ def collect(db, file_id, entry, identity, args, signals):
             continue
         findings = []
         normalized_sha = None
+        near = (None, None)
         delta, messages = {}, None
 
         def flag(name, scope, message=None):
@@ -297,7 +316,7 @@ def collect(db, file_id, entry, identity, args, signals):
                     cached = repeated.get(fingerprint)
                     if cached is not None:
                         repeated.move_to_end(fingerprint)
-                        delta, record_keys, tags = cached
+                        delta, record_keys, tags, normalized_sha, near = cached
                         metrics.update(delta)
                         for name, scope, message in tags:
                             flag(name, scope, message)
@@ -310,17 +329,25 @@ def collect(db, file_id, entry, identity, args, signals):
 
                         record_keys = signals.inspect(messages, delta, observe)
                         metrics.update(delta)
-                        if fingerprint and len(record_keys) <= 32 and len(tags) <= 16:
-                            repeated[fingerprint] = delta, record_keys, tags
+                        normalized_sha = next((key for level, key, _ in record_keys if level == "normalized"), None)
+                        if args.near_duplicates and normalized_sha is not None:
+                            near = near_signature(messages)
+                        if fingerprint and len(record_keys) <= 32 and len(tags) <= 16 and len(near[1] or b"") <= 8192:
+                            repeated[fingerprint] = delta, record_keys, tags, normalized_sha, near
                             if len(repeated) > 256:
                                 repeated.popitem(last=False)
                     keys.update(record_keys)
-                    normalized_sha = next((key for level, key, _ in record_keys if level == "normalized"), None)
             else:
                 metrics["counts", "parse_failed"] += 1
             simulation = assess(messages, reason, signals, delta, findings) if args.simulate_cleaning else None
+            semantic = (None, None, None)
+            if (args.semantic_sample_per_stratum and normalized_sha is not None
+                    and any(message["content"].strip() for message in messages)):
+                values = {section: label for section, label in delta
+                          if section in ("dialogue_script", "turns", "dialogue_characters")}
+                semantic = values["dialogue_script"], values["turns"], values["dialogue_characters"]
             records.append((file_id, cursor, location.get("line"), location.get("record"),
-                            fingerprint, normalized_sha, simulation))
+                            fingerprint, normalized_sha, simulation, *near, *semantic))
         if reason:
             flag(reason, "input")
         if findings:
@@ -363,6 +390,13 @@ def report_metrics(rows, args):
             for key in [*(str(n) for n in range(0, 101, 10)), "undefined"]
         ]
     sections["message_quality_buckets"] = quality
+    sections["ngram_repetition"] = {
+        name: {"positions": total,
+               "repeated_positions": (repeated := sections.get("ngram_repeated_positions", {}).get(name, 0)),
+               "eligible_messages": sections.get("ngram_eligible_messages", {}).get(name, 0),
+               "repeated_position_ratio": ratio(repeated, total)}
+        for name, total in sections.get("ngram_positions", {}).items()
+    }
     sections["rank_correlations"] = {
         name: binned_rank_correlation(sections.pop("rank_length_vs_" + name, {}))
         for name in ("character_ngram_3", "repeated_line_characters")
@@ -425,12 +459,12 @@ def report_metrics(rows, args):
     for scope, units in (("dialogue", counts["dialogues"]), ("message", counts["text_messages"])):
         lengths = sections[f"{scope}_characters"]
         token_lengths = sections["message_tokens" if scope == "message" else "dialogue_content_tokens"]
-        if (sum(sections.get(scope + "_language", {}).values()) != units
-                or sum(sections.get(scope + "_language_characters", {}).values()) != lengths["total"]
-                or (token_lengths is not None and sum(sections.get(scope + "_language_tokens", {}).values())
+        if (sum(sections.get(scope + "_script", {}).values()) != units
+                or sum(sections.get(scope + "_script_characters", {}).values()) != lengths["total"]
+                or (token_lengths is not None and sum(sections.get(scope + "_script_tokens", {}).values())
                     != token_lengths["total"])):
-            raise ValueError(f"{scope} language totals failed reconciliation")
-        for category in ("language", "primary", "auxiliary", "han_style"):
+            raise ValueError(f"{scope} script totals failed reconciliation")
+        for category in ("script", "primary_script", "auxiliary_script", "han_style"):
             section = f"{scope}_{category}"
             char_totals = sections.get(section + "_characters", {})
             token_totals = sections.get(section + "_tokens", {})
@@ -444,6 +478,11 @@ def report_metrics(rows, args):
                     "token_ratio": ratio(tokens, token_lengths["total"]) if tokens is not None else None,
                 }
             sections[section + "_distribution"] = rows
+    sections["language_identification"] = {
+        "status": "enabled" if args.language_id else "disabled",
+        "detector": "langdetect" if args.language_id else None,
+        "minimum_confidence": 0.8 if args.language_id else None,
+    }
     sections["flag_distribution"] = {
         scope: distribution(sections.get(scope + "_flags", {}), denominator)
         for scope, denominator in (("message", counts["messages"]), ("dialogue", counts["dialogues"]),
@@ -610,6 +649,13 @@ def build_report(db, inputs, args, download=None):
         "schema": SCHEMA, "definitions": NOTICE, "dataset": metrics(), "sources": by_source,
         "duplication": {**duplicates(db), **duplicate_relationships(db, sources)},
     }
+    if args.near_duplicates:
+        from data.base.dialogue_profile_near import screen
+
+        report["duplication"]["near"] = screen(db, inputs, args.near_max_hamming,
+                                               args.near_min_jaccard, args.near_candidate_limit)
+    else:
+        report["duplication"]["near"] = {"status": "disabled"}
     if args.simulate_cleaning:
         from data.base.dialogue_profile_simulation import report as simulation_report
 
@@ -683,6 +729,10 @@ def main(argv=None):
         "language_id": version("langdetect") if detector else None,
         "token_frequencies": args.token_frequencies,
         "simulate_cleaning": args.simulate_cleaning,
+        "near_duplicates": {"max_hamming": args.near_max_hamming, "min_jaccard": args.near_min_jaccard,
+                            "candidate_limit": args.near_candidate_limit} if args.near_duplicates else None,
+        "semantic_sampling": {"per_stratum": args.semantic_sample_per_stratum,
+                              "seed": args.semantic_sample_seed} if args.semantic_sample_per_stratum else None,
     }
     if args.simulate_cleaning:
         from data.base.prepare_base_dialogue import RULE_VERSION
