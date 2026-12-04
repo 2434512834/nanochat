@@ -229,6 +229,8 @@ python -m data.acquisition.download_workbook_datasets \
 
 #### 从零训练多轮对话
 
+原始 BASE 多轮对话可以先用 `python -m data.base.profile_base_dialogue --input raw/dialogue.jsonl --output-dir out/profile` 做只读画像。报告覆盖语言线索、文本质量、角色与轮次、重复和来源分布，并支持加载正式 Tokenizer。随后可运行独立的 BASE 对话清洗入口。详见 [BASE 多轮对话指南](data/base/BASE_DIALOGUE.md)。
+
 BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` 清洗原始 JSONL，
 再用 `data.base.prepare_pretrain_data` 生成 BASE 训练和验证分片。将留出的对话验证集
 与 BASE 语料隔离，并把正式评测材料纳入 BASE 污染审计。

@@ -54,7 +54,8 @@ def test_split_groups_punctuation_variants_and_exports_review(tmp_path):
         for line in (output / "review.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert len(review) == 3
-    variants = [row for row in review if "什么是 list" in row["text"]]
+    assert all("text" not in row for row in review)
+    variants = [row for row in review if row["source"]["line"] in (1, 2)]
     assert len(variants) == 2
     assert len({row["split"] for row in variants}) == 1
 

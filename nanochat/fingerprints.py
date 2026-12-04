@@ -201,6 +201,7 @@ def stable_file_snapshot_details(
     if path.is_symlink():
         raise FileNotFoundError(f"required regular non-symlink file not found: {path}")
     try:
+        path_before = os.stat(path, follow_symlinks=False)
         with open(path, "rb") as handle:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
@@ -215,8 +216,12 @@ def stable_file_snapshot_details(
         raise RuntimeError(f"{path}: file changed while it was being authenticated") from exc
     if (
         not stat.S_ISREG(path_after.st_mode)
+        or file_stat_identity(path_before) != file_stat_identity(path_after)
         or file_stat_identity(before) != file_stat_identity(after)
-        or file_stat_identity(after) != file_stat_identity(path_after)
+        # Windows fstat and stat can report different ctime values for the
+        # same file. Both same-API comparisons above still check ctime.
+        or (file_stat_identity(after)[:4] != file_stat_identity(path_after)[:4])
+        or (os.name != "nt" and after.st_ctime_ns != path_after.st_ctime_ns)
         or len(data) != after.st_size
     ):
         raise RuntimeError(f"{path}: file changed while it was being authenticated")

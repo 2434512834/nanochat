@@ -1,0 +1,595 @@
+"""Profile raw BASE dialogue, with resumable read-only analysis and reports."""
+
+import argparse
+from bisect import bisect_right
+from collections import Counter, OrderedDict
+from contextlib import closing
+from datetime import datetime, timezone
+from importlib.metadata import version
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+import zlib
+
+from data.base.dialogue_profile_reader import iter_profile_records
+from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
+
+
+SCHEMA = "nanochat.base_dialogue_profile.v2"
+NOTICE = {
+    "language": "Script evidence, not reliable language identification. Latin script is not necessarily English.",
+    "han_style": "Directional OpenCC evidence; shared Han stays unknown. Phrase mappings can be ambiguous.",
+    "composition": "Exclusive Unicode code-point categories. Emoji counts pictographic code points, not graphemes.",
+    "exact": "JSONL hashes include the physical line. JSON hashes use the original item bytes and "
+             "Parquet hashes use canonical row JSON.",
+    "normalized": "Same NFC/whitespace key as BASE cleaning, with layout-sensitive text preserved.",
+    "turns": "Adjacent user and assistant role blocks with nonempty text; invalid messages interrupt blocks.",
+    "rendered_tokens": "Prospective document length with BASE role labels, separators and text normalization. "
+                       "Window comparisons also include the training document's BOS token.",
+    "content_tokens": "Sum of ordinary encodings of individual raw message bodies.",
+    "flags": "Multiple observations can apply to a record. Feature tags are not rejection reasons.",
+}
+FEATURES = {"url", "email", "markdown", "code", "math", "markup", "emoji", "short",
+            "ends_with_user", "digit_dense", "long_message", "long_dialogue", "rendered_over_window"}
+SEVERE = {"invalid_json", "invalid_json_array", "file_read_error", "invalid_message_content",
+          "illegal_control", "replacement_character"}
+TOKEN_HISTOGRAMS = ("message_tokens", "dialogue_content_tokens", "dialogue_rendered_tokens")
+HISTOGRAMS = (*TOKEN_HISTOGRAMS, "turns", "message_characters", "dialogue_characters",
+              "dialogue_messages")
+DUPLICATE_LEVELS = ("exact", "normalized", "message", "paragraph")
+LENGTH_BUCKETS = (1, 32, 128, 256, 512, 1024, 2048, 4096, 8192)
+QUALITY_RATIOS = ("whitespace", "digits", "punctuation", "repeated_line_characters")
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, action="append", default=[])
+    parser.add_argument("--source", metavar="NAME=PATH", action="append", default=[])
+    parser.add_argument("--download-report", type=Path, help="HF downloader --check-json report")
+    parser.add_argument("--download-root", type=Path)
+    parser.add_argument("--split", metavar="NAME=GLOB", action="append", default=[])
+    parser.add_argument("--output-dir", type=Path, default=Path("base_dialogue_profile"))
+    parser.add_argument("--source-format", choices=("auto", "lccc", "belle"), default="auto")
+    parser.add_argument("--tokenizer-dir", type=Path)
+    parser.add_argument("--tokenizer-fingerprint")
+    parser.add_argument("--sequence-length", "--training-window", type=int)
+    parser.add_argument("--batch-size", type=int, default=1000)
+    parser.add_argument("--long-message", type=int, default=4096)
+    parser.add_argument("--long-dialogue", type=int, default=16384)
+    parser.add_argument("--verify", type=Path, metavar="REPORT_DIR",
+                        help="verify the published artifact hashes")
+    args = parser.parse_args(argv)
+    if args.verify is not None:
+        return args
+    if args.download_report:
+        if not args.download_root or not args.split or args.input or args.source:
+            parser.error("--download-report requires --download-root and --split, and uses its own inputs")
+    elif args.download_root or args.split or not (args.input or args.source):
+        parser.error("provide --input/--source, or --download-report with --download-root and --split")
+    for name in ("batch_size", "long_message", "long_dialogue", "sequence_length"):
+        value = getattr(args, name)
+        if value is not None and value <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if (args.sequence_length or args.tokenizer_fingerprint) and not args.tokenizer_dir:
+        parser.error("--sequence-length and --tokenizer-fingerprint require --tokenizer-dir")
+    return args
+
+
+def inputs_for(args):
+    paths = [(str(path.resolve()), path) for path in args.input]
+    for spec in args.source:
+        source, separator, raw_path = spec.partition("=")
+        if not (source.strip() and separator and raw_path):
+            raise ValueError("--source expects NAME=PATH")
+        paths.append((source, Path(raw_path)))
+    inputs = []
+    identities = []
+    seen = set()
+    for source, path in paths:
+        path = path.resolve(strict=True)
+        if path in seen:
+            raise ValueError(f"input already supplied: {path}")
+        if not path.is_file() or not path.name.endswith((".json", ".jsonl", ".jsonl.gz", ".parquet")):
+            raise ValueError(f"expected a JSON, JSONL, JSONL.GZ or dialogue Parquet file: {path}")
+        seen.add(path)
+        size, digest, identity = input_fingerprint(path)
+        inputs.append({"source": source, "path": str(path), "size": size, "sha256": digest})
+        identities.append(identity)
+    return inputs, identities
+
+
+def downloaded_inputs(download):
+    from data.acquisition.download_hf_dataset_full import _file_digest
+
+    inputs, identities = [], []
+    for shard in download["shards"]:
+        if shard["download_status"] != "verified_files":
+            continue
+        path = Path(shard["path"])
+        if not path.is_file():
+            shard["download_status"] = "missing_now"
+            continue
+        size, digest, identity = input_fingerprint(path)
+        if (size != shard["bytes"]
+                or (shard["sha256"] and digest != "sha256:" + shard["sha256"])
+                or (shard["git_blob_sha1"] and _file_digest(path, git_blob=True) != shard["git_blob_sha1"])):
+            shard["download_status"] = "changed_now"
+            continue
+        inputs.append({"source": download["repo_id"], "split": shard["split"], "shard": shard["shard"],
+                       "path": str(path), "size": size, "sha256": digest})
+        identities.append(identity)
+    return inputs, identities
+
+
+def input_fingerprint(path):
+    path = Path(path)
+    initial_stat = path.stat()
+    before = file_stat_identity(initial_stat)
+    digest = sha256_file(path)
+    if before != file_stat_identity(path.stat()):
+        raise ValueError(f"input changed while hashing: {path}")
+    return initial_stat.st_size, "sha256:" + digest, before
+
+
+def open_state(db, signature):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id = 1), signature TEXT);
+        CREATE TABLE IF NOT EXISTS progress (file INTEGER PRIMARY KEY, cursor INTEGER, complete INTEGER);
+        CREATE TABLE IF NOT EXISTS metrics (
+            file INTEGER, section TEXT, label TEXT, count INTEGER,
+            PRIMARY KEY (file, section, label)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS observations (
+            file INTEGER, cursor INTEGER, payload TEXT, PRIMARY KEY (file, cursor)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS record_index (
+            file INTEGER, cursor INTEGER, line INTEGER, record INTEGER, raw_sha256 TEXT, normalized_sha256 TEXT,
+            PRIMARY KEY (file, cursor)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS fingerprints (
+            level TEXT, key TEXT, detail TEXT, file INTEGER, count INTEGER,
+            PRIMARY KEY (level, key, detail, file)
+        ) WITHOUT ROWID;
+    """)
+    with db:
+        db.execute("INSERT OR IGNORE INTO identity VALUES (1, ?)", (signature,))
+        if db.execute("SELECT signature FROM identity").fetchone()[0] != signature:
+            raise ValueError("checkpoint inputs, rules, or tokenizer changed; choose a new --output-dir")
+    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise ValueError("checkpoint database integrity check failed")
+
+
+def save_batch(db, file_id, cursor, complete, metrics, keys, observations, records):
+    with db:
+        db.executemany("""
+            INSERT INTO metrics VALUES (?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET count = count + excluded.count
+        """, ((file_id, section, str(label), count) for (section, label), count in metrics.items()))
+        db.executemany("""
+            INSERT INTO fingerprints VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET count = count + excluded.count
+        """, ((level, key, detail, file_id, count) for (level, key, detail), count in keys.items()))
+        db.executemany("INSERT INTO observations VALUES (?, ?, ?)", observations)
+        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?)", records)
+        db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?, ?)", (file_id, cursor, complete))
+    metrics.clear()
+    keys.clear()
+    observations.clear()
+    records.clear()
+
+
+def read_records(path):
+    try:
+        yield from iter_profile_records(path)
+    except (OSError, EOFError, zlib.error) as exc:
+        yield {"file": str(path), "error_type": type(exc).__name__}, None, None, "file_read_error"
+
+
+def collect(db, file_id, entry, identity, args, signals):
+    from data.base.prepare_base_dialogue import adapt_dialogue
+
+    resume, complete = db.execute("SELECT cursor, complete FROM progress WHERE file = ?",
+                                  (file_id,)).fetchone() or (0, 0)
+    if complete:
+        return
+    metrics = Counter()
+    keys = Counter()
+    observations = []
+    records = []
+    repeated = OrderedDict()
+    cursor = resume
+    path = Path(entry["path"])
+    if file_stat_identity(path.stat()) != identity:
+        raise ValueError(f"input changed before profiling: {path}")
+
+    def checkpoint(complete):
+        if file_stat_identity(path.stat()) != identity:
+            with db:
+                # An interrupted file can be replayed only from its original
+                # contents. Discard the affected file's untrusted aggregates.
+                for table in ("progress", "metrics", "fingerprints", "observations", "record_index"):
+                    db.execute(f"DELETE FROM {table} WHERE file = ?", (file_id,))
+            raise ValueError(f"input changed during profiling: {path}")
+        save_batch(db, file_id, cursor, complete, metrics, keys, observations, records)
+
+    for cursor, (location, fingerprint, raw, reason) in enumerate(read_records(path), 1):
+        if cursor <= resume:
+            if reason == "file_read_error":
+                raise OSError(f"{path}: cannot replay the checkpoint prefix")
+            continue
+        findings = []
+        normalized_sha = None
+
+        def flag(name, scope, message=None):
+            feature = name in FEATURES
+            finding = {"category": name, "reason": name, "module": scope,
+                       "severity": "info" if feature else "high" if name in SEVERE else "review",
+                       "review": not feature}
+            if message is not None:
+                finding["message"] = message
+            findings.append(finding)
+            metrics[scope + "_flags", name] += 1
+
+        if reason is not None:
+            metrics["counts", reason] += 1
+        if reason != "file_read_error":
+            metrics["counts", "records"] += 1
+            if fingerprint:
+                keys["exact", fingerprint, ""] += 1
+            if reason is None:
+                metrics["counts", "json_or_parquet_parsed"] += 1
+                try:
+                    messages = adapt_dialogue(raw, args.source_format)
+                except ValueError as exc:
+                    reason = str(exc)
+                    metrics["counts", "adapt_failed"] += 1
+                else:
+                    cached = repeated.get(fingerprint)
+                    if cached is not None:
+                        repeated.move_to_end(fingerprint)
+                        delta, record_keys, tags = cached
+                        metrics.update(delta)
+                        for name, scope, message in tags:
+                            flag(name, scope, message)
+                    else:
+                        delta, tags = Counter(), []
+
+                        def observe(name, scope, message=None):
+                            tags.append((name, scope, message))
+                            flag(name, scope, message)
+
+                        record_keys = signals.inspect(messages, delta, observe)
+                        metrics.update(delta)
+                        if fingerprint and len(record_keys) <= 32 and len(tags) <= 16:
+                            repeated[fingerprint] = delta, record_keys, tags
+                            if len(repeated) > 256:
+                                repeated.popitem(last=False)
+                    keys.update(record_keys)
+                    normalized_sha = next((key for level, key, _ in record_keys if level == "normalized"), None)
+            else:
+                metrics["counts", "parse_failed"] += 1
+            records.append((file_id, cursor, location.get("line"), location.get("record"),
+                            fingerprint, normalized_sha))
+        if reason:
+            flag(reason, "input")
+        if findings:
+            if reason != "file_read_error" and any(item["review"] for item in findings):
+                metrics["counts", "review_records"] += 1
+            row = {"sample_id": canonical_json_sha256([entry["source"], location, fingerprint]),
+                   "source": entry["source"], **location, "raw_sha256": fingerprint, "findings": findings}
+            observations.append((file_id, cursor, json.dumps(row, ensure_ascii=True)))
+        if cursor % args.batch_size == 0:
+            checkpoint(False)
+            if cursor % (args.batch_size * 10) == 0:
+                print(f"{path}: {cursor:,}", file=sys.stderr)
+    checkpoint(True)
+
+
+def report_metrics(rows, args):
+    from data.base.dialogue_profile_signals import histogram
+
+    sections = {}
+    for section, label, count in rows:
+        sections.setdefault(section, {})[label] = count
+    for section in HISTOGRAMS:
+        counts = sections.get(section, {})
+        sections[section] = (None if section in TOKEN_HISTOGRAMS and not args.tokenizer_dir else
+                             histogram({int(key): count for key, count in counts.items()}))
+    sections["length_buckets"] = {
+        section: length_buckets(sections[section]) for section in HISTOGRAMS
+    }
+    quality = {}
+    for name in QUALITY_RATIOS:
+        metrics = [sections.pop(f"quality_bucket_{name}_{unit}", {})
+                   for unit in ("messages", "characters", "tokens")]
+        quality[name] = [
+            {"lower_percent": None if key == "undefined" else int(key),
+             "upper_percent_exclusive": int(key) + 10 if key not in ("100", "undefined") else None,
+             "messages": metrics[0].get(key, 0), "characters": metrics[1].get(key, 0),
+             "tokens": metrics[2].get(key, 0) if args.tokenizer_dir else None}
+            for key in [*(str(n) for n in range(0, 101, 10)), "undefined"]
+        ]
+    sections["message_quality_buckets"] = quality
+    counts = sections.setdefault("counts", {})
+    for key in ("records", "json_or_parquet_parsed", "parse_failed", "adapt_failed", "dialogues",
+                "messages", "text_messages", "review_records", "file_read_error"):
+        counts.setdefault(key, 0)
+    if (counts["records"] != counts["json_or_parquet_parsed"] + counts["parse_failed"]
+            or counts["json_or_parquet_parsed"] != counts["dialogues"] + counts["adapt_failed"]
+            or counts["messages"] != sum(sections.get("roles", {}).values())
+            or counts["text_messages"] != sections["message_characters"]["count"]
+            or sections["message_characters"]["total"] != sections["dialogue_characters"]["total"]
+            or sections["dialogue_characters"]["total"] != sum(sections.get("characters", {}).values())):
+        raise ValueError("profile totals failed reconciliation")
+    sections["character_distribution"] = distribution(sections.get("characters", {}))
+    for scope, units in (("dialogue", counts["dialogues"]), ("message", counts["text_messages"])):
+        lengths = sections[f"{scope}_characters"]
+        token_lengths = sections["message_tokens" if scope == "message" else "dialogue_content_tokens"]
+        if (sum(sections.get(scope + "_language", {}).values()) != units
+                or sum(sections.get(scope + "_language_characters", {}).values()) != lengths["total"]
+                or (token_lengths is not None and sum(sections.get(scope + "_language_tokens", {}).values())
+                    != token_lengths["total"])):
+            raise ValueError(f"{scope} language totals failed reconciliation")
+        for category in ("language", "primary", "auxiliary", "han_style"):
+            section = f"{scope}_{category}"
+            char_totals = sections.get(section + "_characters", {})
+            token_totals = sections.get(section + "_tokens", {})
+            rows = {}
+            for label, value in sections.get(section, {}).items():
+                chars = char_totals.get(label, 0)
+                tokens = token_totals.get(label, 0) if token_lengths is not None else None
+                rows[label] = {
+                    "count": value, "ratio": ratio(value, units), "characters": chars,
+                    "character_ratio": ratio(chars, lengths["total"]), "tokens": tokens,
+                    "token_ratio": ratio(tokens, token_lengths["total"]) if tokens is not None else None,
+                }
+            sections[section + "_distribution"] = rows
+    sections["flag_distribution"] = {
+        scope: distribution(sections.get(scope + "_flags", {}), denominator)
+        for scope, denominator in (("message", counts["messages"]), ("dialogue", counts["dialogues"]),
+                                   ("input", counts["records"] + counts["file_read_error"]))
+    }
+    content = sections["dialogue_content_tokens"]
+    rendered = sections["dialogue_rendered_tokens"]
+    if content is not None:
+        if content["total"] != sections["message_tokens"]["total"]:
+            raise ValueError("message and dialogue content token totals differ")
+        sections["characters_per_content_token"] = ratio(sections["dialogue_characters"]["total"],
+                                                          content["total"])
+        sections["characters_per_rendered_token"] = ratio(counts.get("rendered_characters", 0),
+                                                           rendered["total"])
+        sections["rendered_unavailable"] = counts["dialogues"] - rendered["count"]
+        if args.sequence_length:
+            rendered["window"] = args.sequence_length
+            rendered["window_boundary_tokens"] = 1
+            rendered["over_window"] = sum(n for length, n in rendered["histogram"].items()
+                                          if length + 1 > args.sequence_length)
+            rendered["over_window_ratio"] = ratio(rendered["over_window"], rendered["count"])
+    return sections
+
+
+def length_buckets(summary):
+    if summary is None:
+        return None
+    edges = (0, *LENGTH_BUCKETS, None)
+    bins = [{"lower": low, "upper_exclusive": high, "count": 0}
+            for low, high in zip(edges, edges[1:])]
+    for length, count in summary["histogram"].items():
+        bins[bisect_right(LENGTH_BUCKETS, length)]["count"] += count
+    for bucket in bins:
+        bucket["ratio"] = ratio(bucket["count"], summary["count"])
+    return bins
+
+
+def ratio(value, denominator):
+    return value / denominator if denominator else None
+
+
+def distribution(values, denominator=None):
+    total = sum(values.values()) if denominator is None else denominator
+    return {label: {"count": count, "ratio": ratio(count, total)} for label, count in values.items()}
+
+
+def duplicates(db, file_ids=None):
+    where = "" if file_ids is None else f"WHERE file IN ({','.join('?' for _ in file_ids)})"
+    parameters = () if file_ids is None else file_ids
+    results = {}
+    rows = db.execute(f"""
+        SELECT level, SUM(n), COUNT(*), SUM(n > 1), SUM(n - 1)
+        FROM (SELECT level, SUM(count) AS n FROM fingerprints {where}
+              GROUP BY level, key, detail)
+        GROUP BY level
+    """, parameters)
+    for level, occurrences, unique, groups, excess in rows:
+        if level in DUPLICATE_LEVELS:
+            results[level] = {"occurrences": occurrences, "unique": unique,
+                              "duplicate_groups": groups, "duplicate_occurrences": excess,
+                              "duplicate_ratio": ratio(excess, occurrences)}
+    for level in DUPLICATE_LEVELS:
+        results.setdefault(level, {"occurrences": 0, "unique": 0, "duplicate_groups": 0,
+                                   "duplicate_occurrences": 0, "duplicate_ratio": None})
+    return results
+
+
+def duplicate_relationships(db, sources):
+    db.execute("CREATE TEMP TABLE profile_sources (file INTEGER PRIMARY KEY, source TEXT)")
+    db.executemany("INSERT INTO profile_sources VALUES (?, ?)",
+                   ((file_id, source) for source, file_ids in sources.items() for file_id in file_ids))
+    cross = [
+        {"level": level, "source_a": a, "source_b": b, "shared_keys": count}
+        for level, a, b, count in db.execute("""
+            WITH source_keys AS (
+                SELECT level, key, source FROM fingerprints JOIN profile_sources USING (file)
+                WHERE level IN ('exact', 'normalized', 'message', 'paragraph')
+                GROUP BY level, key, source
+            )
+            SELECT a.level, a.source, b.source, COUNT(*)
+            FROM source_keys a JOIN source_keys b ON a.level = b.level AND a.key = b.key
+            WHERE a.source < b.source
+            GROUP BY a.level, a.source, b.source ORDER BY a.level, a.source, b.source
+        """)
+    ]
+    results = {"cross_source": cross}
+    for label, column in (("question", "key"), ("answer", "detail")):
+        results["diverse_" + label + "_groups"] = db.execute(f"""
+            SELECT COUNT(*) FROM (
+                SELECT {column} FROM fingerprints WHERE level = 'question_answer'
+                GROUP BY {column} HAVING COUNT(DISTINCT {"detail" if column == "key" else "key"}) > 1
+            )
+        """).fetchone()[0]
+        results["frequent_" + label + "s"] = [
+            {"sha256": key, "occurrences": count} for key, count in db.execute(f"""
+                SELECT {column}, SUM(count) AS n FROM fingerprints WHERE level = 'question_answer'
+                GROUP BY {column} HAVING n > 1 ORDER BY n DESC, {column} LIMIT 100
+            """)
+        ]
+    return results
+
+
+def build_report(db, inputs, args, download=None):
+    def metrics(file_ids=None):
+        where = "" if file_ids is None else f"WHERE file IN ({','.join('?' for _ in file_ids)})"
+        return report_metrics(db.execute(f"""
+            SELECT section, label, SUM(count) FROM metrics {where}
+            GROUP BY section, label ORDER BY section, label
+        """, () if file_ids is None else file_ids), args)
+
+    sources = {}
+    for file_id, entry in enumerate(inputs):
+        sources.setdefault(entry["source"], []).append(file_id)
+    by_source = []
+    for source, file_ids in sources.items():
+        files = []
+        for index in file_ids:
+            counts = dict(db.execute("SELECT label, count FROM metrics WHERE file = ? AND section = 'counts'",
+                                     (index,)))
+            files.append({**inputs[index], "counts": counts})
+        by_source.append({"source": source, "files": files,
+                          "metrics": metrics(file_ids), "duplicates": duplicates(db, file_ids)})
+    report = {
+        "schema": SCHEMA, "definitions": NOTICE, "dataset": metrics(), "sources": by_source,
+        "duplication": {**duplicates(db), **duplicate_relationships(db, sources)},
+    }
+    if download:
+        file_ids = {entry["shard"]: index for index, entry in enumerate(inputs)}
+        counts_by_file = {row["shard"]: row["counts"] for source in by_source for row in source["files"]}
+        splits = []
+        for split in download["declared_splits"]:
+            shards = []
+            included = []
+            for shard in download["shards"]:
+                if shard["split"] != split:
+                    continue
+                key = shard["shard"]
+                counts = counts_by_file.get(key, {})
+                status = shard["download_status"]
+                if key in file_ids:
+                    included.append(file_ids[key])
+                    status = ("read_incomplete" if counts.get("file_read_error")
+                              or counts.get("invalid_json_array") else "profiled")
+                shards.append({"shard": key, "status": status, "records_read": counts.get("records", 0)})
+            expected = len(shards)
+            profiled = sum(row["status"] == "profiled" for row in shards)
+            splits.append({"split": split, "expected_shards": expected, "profiled_shards": profiled,
+                           "shard_coverage_ratio": ratio(profiled, expected), "expected_records": None,
+                           "records_read": sum(row["records_read"] for row in shards),
+                           "record_coverage_ratio": None, "shards": shards, "metrics": metrics(included)})
+        report["download_source"] = {key: value for key, value in download.items() if key != "shards"}
+        report["splits"] = splits
+    return report
+
+
+def main(argv=None):
+    started = perf_counter()
+    args = parse_args(argv)
+    from data.base.dialogue_profile_report import publish, verify_report
+
+    if args.verify is not None:
+        verify_report(args.verify)
+        return
+    from data.base.dialogue_profile_signals import Signals
+
+    download = None
+    if args.download_report:
+        from data.base.dialogue_profile_download import load_download_sources
+
+        download = load_download_sources(args.download_report, args.download_root, args.split)
+        inputs, identities = downloaded_inputs(download)
+    else:
+        inputs, identities = inputs_for(args)
+    output = args.output_dir.absolute()
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"report already exists: {output}")
+    work = output.with_name("." + output.name + ".checkpoint")
+    if work.is_symlink() or any(Path(entry["path"]).is_relative_to(work.resolve()) for entry in inputs):
+        raise ValueError("checkpoint must be separate from all input files")
+    tokenizer = None
+    settings = {
+        "source_format": args.source_format, "sequence_length": args.sequence_length,
+        "long_message": args.long_message, "long_dialogue": args.long_dialogue,
+        "regex": version("regex"), "opencc": version("opencc"),
+    }
+    if args.tokenizer_dir:
+        from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir
+
+        tokenizer, _ = load_tokenizer_from_dir(args.tokenizer_dir)
+        settings["tokenizer_fingerprint"] = tokenizer.semantic_fingerprint
+        settings["tokenizer_normalization"] = tokenizer.normalization
+        settings["tokenizer_pretokenizer"] = tokenizer.pretokenizer_contract
+        settings["tiktoken"] = version("tiktoken")
+        if args.tokenizer_fingerprint and args.tokenizer_fingerprint != tokenizer.semantic_fingerprint:
+            raise ValueError("tokenizer fingerprint mismatch")
+    signature = canonical_json_sha256([SCHEMA, inputs, settings, download])
+    work.mkdir(parents=True, exist_ok=True)
+    if any((work / name).is_symlink() for name in ("lock.sqlite", "state.sqlite")):
+        raise ValueError("checkpoint databases cannot be symbolic links")
+    with closing(sqlite3.connect(work / "lock.sqlite", timeout=0)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        if output.exists():
+            raise FileExistsError(f"report already exists: {output}")
+        with closing(sqlite3.connect(work / "state.sqlite")) as db:
+            db.execute("PRAGMA temp_store = FILE")
+            open_state(db, signature)
+            signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue)
+            scanning = perf_counter()
+            for file_id, (entry, identity) in enumerate(zip(inputs, identities, strict=True)):
+                collect(db, file_id, entry, identity, args, signals)
+            analyzed = perf_counter()
+            for entry, identity in zip(inputs, identities, strict=True):
+                if input_fingerprint(entry["path"]) != (entry["size"], entry["sha256"], identity):
+                    raise ValueError(f"input changed during profiling: {entry['path']}")
+            report = build_report(db, inputs, args, download)
+            if download:
+                incomplete = any(not row["expected_shards"] or row["profiled_shards"] != row["expected_shards"]
+                                 for row in report["splits"])
+            else:
+                incomplete = False
+            manifest = {
+                "schema": SCHEMA, "rules": SCHEMA, "inputs": inputs, "settings": settings,
+                "batch_size": args.batch_size, "signature": signature,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "timing_seconds": {
+                    "setup": scanning - started, "scan_and_checkpoint": analyzed - scanning,
+                    "tokenizer_encoding_in_scan": signals.tokenizer_seconds if tokenizer else None,
+                    "input_recheck_and_aggregation": perf_counter() - analyzed,
+                },
+                "status": "partial" if incomplete or any(report["dataset"]["counts"].get(reason) for reason in
+                                           ("file_read_error", "invalid_json_array")) else "complete",
+            }
+            if download:
+                manifest["download_source"] = report["download_source"]
+            with TemporaryDirectory(prefix="publish-", dir=work) as staging:
+                directory = Path(staging) / "report"
+                directory.mkdir()
+                publish(directory, report, manifest, db)
+                directory.rename(output)
+    print(output)
+    if manifest["status"] == "partial":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

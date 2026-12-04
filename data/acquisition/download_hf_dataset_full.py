@@ -690,6 +690,10 @@ def main(argv=None):
                 record["size"] = _remote_size_for_download(source, headers, args.timeout)
         report = _local_completeness_report(output_root, records)
         report.update(repo_id=args.repo_id, requested_revision=args.revision, revision=revision)
+        report["selection"] = {
+            "pattern": args.pattern, "indices": args.indices, "start_index": args.start_index,
+            "end_index": args.end_index, "max_files": args.max_files,
+        }
         _print_check_report(report)
         if args.check_json:
             _write_json_report(args.check_json, report)
