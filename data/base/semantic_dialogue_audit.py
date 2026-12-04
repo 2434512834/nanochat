@@ -88,7 +88,7 @@ def build_sample(db, inputs, snapshot, per_stratum, seed, status, source_format)
     return report
 
 
-def load_scores(path, sample_hash, known_ids):
+def load_scores(path, sample_hash, known_ids, numeric=None):
     result = {}
     with path.open("rb") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -104,6 +104,14 @@ def load_scores(path, sample_hash, known_ids):
                     or any(value not in VERDICTS for value in checks.values())):
                 raise ValueError(f"{location}: invalid semantic checks")
             result[identifier] = checks
+            if "scores" in item:
+                ratings = item["scores"]
+                if (not isinstance(ratings, dict) or set(ratings) - set(checks)
+                        or any(type(value) not in (int, float) or not 1 <= value <= 5
+                               for value in ratings.values())):
+                    raise ValueError(f"{location}: optional scores must be in [1, 5] and have corresponding checks")
+                if numeric is not None:
+                    numeric[identifier] = ratings
     return result
 
 
@@ -177,6 +185,8 @@ def main(argv=None):
     parser.add_argument("--sample", type=Path, required=True)
     parser.add_argument("--verdicts", action="append", required=True, metavar="REVIEWER=JSONL")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--gold", type=Path, help="human gold verdict JSONL for the same sample")
+    parser.add_argument("--reviewer-metadata", type=Path, help="JSON mapping reviewer names to model and prompt versions")
     parser.add_argument("--min-reviews", type=int, default=1)
     parser.add_argument("--min-coverage", type=float, default=1.0,
                         help="minimum per-check coverage in every nonempty stratum")
@@ -211,11 +221,31 @@ def main(argv=None):
         if path in seen_paths:
             parser.error("each reviewer must supply a distinct verdict file")
         seen_paths.add(path)
-        reviewers[name] = load_scores(path, fingerprint, ids)
+        numeric = {}
+        reviewers[name] = load_scores(path, fingerprint, ids, numeric)
         identities[name] = {
             "path": str(path), "parsed_verdict_fingerprint": canonical_json_sha256(reviewers[name]),
             "reviewed_samples": len(reviewers[name]),
         }
+        if numeric:
+            identities[name]["numeric_score_fingerprint"] = canonical_json_sha256(numeric)
+            identities[name]["numeric_score_summary"] = {}
+            for check in CHECKS:
+                values = [ratings[check] for ratings in numeric.values() if check in ratings]
+                if values:
+                    identities[name]["numeric_score_summary"][check] = {
+                        "count": len(values), "mean": sum(values) / len(values),
+                        "min": min(values), "max": max(values),
+                    }
+    if args.reviewer_metadata:
+        metadata = strict_json_loads(args.reviewer_metadata.read_bytes(), source=args.reviewer_metadata)
+        if not isinstance(metadata, dict) or set(metadata) - set(reviewers):
+            raise ValueError("reviewer metadata must be keyed by supplied reviewer names")
+        for name, entry in metadata.items():
+            if (not isinstance(entry, dict) or set(entry) - {"model", "prompt_version"}
+                    or any(not isinstance(value, str) or not value.strip() for value in entry.values())):
+                raise ValueError("reviewer metadata accepts model and prompt_version strings")
+            identities[name]["metadata"] = entry
     strata = [
         {"stratum": dict(zip(STRATUM_FIELDS, key, strict=True)),
          "checks": review_summary(sample_ids, reviewers, args.min_reviews)}
@@ -244,6 +274,24 @@ def main(argv=None):
         "strata": strata, "reviewer_agreement": reviewer_agreement,
         "review_backlog": review_backlog(ids, reviewers, args.min_reviews),
     }
+    if args.gold:
+        from data.base.dialogue_language_evaluation import classification_metrics
+
+        gold = load_scores(args.gold, fingerprint, ids)
+        if not gold:
+            raise ValueError("human gold verdict file is empty")
+        report["human_gold"] = {
+            "fingerprint": canonical_json_sha256(gold),
+            "reviews": {
+                name: {check: {
+                    **classification_metrics((gold[key][check], predicted[key][check])
+                                             for key in gold.keys() & predicted.keys()
+                                             if check in gold[key] and check in predicted[key]),
+                    "gold_examples": sum(check in row for row in gold.values()),
+                } for check in CHECKS}
+                for name, predicted in reviewers.items()
+            },
+        }
     report["report_fingerprint"] = canonical_report_fingerprint(report)
     atomic_write_json(args.output, report, pretty=True)
     print(args.output)

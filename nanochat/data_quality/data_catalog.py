@@ -293,6 +293,7 @@ class _StableJsonlReader:
         digest = hashlib.sha256()
         byte_count = 0
         line_count = 0
+        path_before = os.stat(lexical_path, follow_symlinks=False)
         with lexical_path.open("rb") as handle:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
@@ -308,8 +309,11 @@ class _StableJsonlReader:
             raise RuntimeError(f"input changed while cataloging: {lexical_path}") from exc
         if (
             not stat.S_ISREG(path_after.st_mode)
+            or file_stat_identity(path_before) != file_stat_identity(path_after)
             or file_stat_identity(before) != file_stat_identity(after)
-            or file_stat_identity(after) != file_stat_identity(path_after)
+            # Windows can expose a different ctime through a file descriptor.
+            or file_stat_identity(after)[:4] != file_stat_identity(path_after)[:4]
+            or (os.name != "nt" and after.st_ctime_ns != path_after.st_ctime_ns)
             or byte_count != after.st_size
         ):
             raise RuntimeError(f"input changed while cataloging: {lexical_path}")

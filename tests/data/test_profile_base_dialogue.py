@@ -44,7 +44,7 @@ def test_signals_separate_language_script_and_content():
         "请解释 Python 数据类型": "han_latin_mixed",
         "日本語の文": "han_evidence+kana_evidence",
         "한글 표현": "hangul_evidence",
-        "Русский текст": "other_letters",
+        "Русский текст": "cyrillic_evidence",
         "12345": "digits_only",
         "！！": "symbols_only",
         " \t": "unknown",
@@ -249,6 +249,19 @@ def test_download_report_split_coverage_and_weighted_buckets(tmp_path):
     with ZipFile(output / "source_distribution.xlsx") as book:
         assert b"Split coverage" in book.read("xl/workbook.xml")
     profiler.main(["--verify", str(output)])
+
+    source_metadata = tmp_path / "source-metadata.json"
+    source_metadata.write_text(json.dumps({
+        "test/dialogues": {"license": "test-license", "split_records": {"train": 2}},
+    }), encoding="utf-8")
+    declared = tmp_path / "declared"
+    with pytest.raises(SystemExit):
+        profiler.main(["--download-report", str(check_path), "--download-root", str(root),
+                       "--split", "train=train-*.jsonl", "--source-metadata", str(source_metadata),
+                       "--output-dir", str(declared)])
+    source_report = json.loads((declared / "profile.json").read_bytes())
+    assert source_report["sources"][0]["upstream_metadata"]["license"] == "test-license"
+    assert source_report["splits"][0]["record_coverage_ratio"] == 0.5
 
     train.write_bytes(train.read_bytes().replace(b"1234", b"4321"))
     stale = tmp_path / "stale"
@@ -466,7 +479,17 @@ def test_semantic_sample_reproducibility_and_verdict_acceptance(tmp_path):
     assert scored["reviewer_agreement"][0]["checks"]["coherence"]["cohen_kappa"] == 0
     assert scored["review_backlog"][0]["checks"]["coherence"] == "disagreement"
     verdicts(second, "pass")
-    audit.main([*args, "--min-agreement", "0.8", "--output", str(tmp_path / "accepted.json")])
+    gold = tmp_path / "gold.jsonl"
+    verdicts(gold, "pass")
+    ratings = [json.loads(line) for line in first.read_text(encoding="utf-8").splitlines()]
+    for rating in ratings:
+        rating["scores"] = {"coherence": 4}
+    first.write_text("".join(json.dumps(row) + "\n" for row in ratings), encoding="utf-8")
+    accepted = tmp_path / "accepted.json"
+    audit.main([*args, "--gold", str(gold), "--min-agreement", "0.8", "--output", str(accepted)])
+    score = json.loads(accepted.read_bytes())
+    assert score["reviewers"]["a"]["numeric_score_summary"]["coherence"]["mean"] == 4
+    assert score["human_gold"]["reviews"]["a"]["coherence"]["macro_f1"] == 1
     verdicts(second, "pass", rows=sample["samples"][:1])
     incomplete = tmp_path / "missing.json"
     with pytest.raises(SystemExit):
@@ -479,3 +502,108 @@ def test_semantic_sample_reproducibility_and_verdict_acceptance(tmp_path):
     verdicts(second, "pass", rows=sample["samples"][:1] * 2)
     with pytest.raises(ValueError, match="duplicate sample_id"):
         audit.main([*args, "--output", str(tmp_path / "duplicates.json")])
+
+
+def test_typed_parquet_and_real_format_adapters_report_overlap(tmp_path):
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    train = tmp_path / "train.parquet"
+    validation = tmp_path / "validation.jsonl"
+    benchmark = tmp_path / "benchmark.jsonl"
+    lexicon = tmp_path / "lexicon.tsv"
+    lexicon.write_text("测试\tword\n上下文\ttechnical\n", encoding="utf-8")
+    messages = [{"role": "user", "content": "请测试这些上下文。"},
+                {"role": "assistant", "content": "好的，今天会测试。"}]
+    pq.write_table(pa.Table.from_pylist([{
+        "conversation_hash": "upstream-hash", "conversation": messages,
+        "timestamp": datetime(2025, 1, 1, tzinfo=timezone.utc), "binary": b"\x00\xff", "score": Decimal("1.50"),
+    }]), train)
+    root = {"role": "prompter", "text": messages[0]["content"], "replies": [
+        {"role": "assistant", "text": "Another answer", "rank": 1, "replies": []},
+        {"role": "assistant", "text": messages[1]["content"], "rank": 0, "replies": []},
+    ]}
+    validation.write_text(json.dumps({"message_tree_id": "tree1", "prompt": root}) + "\n", encoding="utf-8")
+    benchmark.write_text(json.dumps({"id": "q", "text": messages[0]["content"]}) + "\n", encoding="utf-8")
+    output = tmp_path / "profile"
+    profiler.main(["--split-input", f"train={train}", "--split-input", f"validation={validation}",
+                   "--benchmark-jsonl", str(benchmark), "--chinese-lexicon", str(lexicon),
+                   "--han-growth", "--output-dir", str(output)])
+    report = json.loads((output / "profile.json").read_bytes())
+    assert report["dataset"]["counts"]["dialogues"] == 2
+    assert report["dataset"]["oasst_tree"] == {"trees": 1, "nodes": 3, "leaves": 2, "omitted_nodes": 1}
+    assert report["dataset"]["benchmark_match_counts"]["raw_exact"] == 2
+    assert {row["level"]: row["shared_keys"] for row in report["duplication"]["cross_split"]}["normalized"] == 1
+    assert report["dataset"]["lexicon_word_frequency"] == {"上下文": 2, "测试": 4}
+    assert report["han_coverage_growth"][-1]["dialogues"] == 2
+
+
+def test_custom_simulation_policy_and_comparison(tmp_path):
+    from data.base.prepare_base_dialogue import prepare
+
+    source = tmp_path / "raw.jsonl"
+    accepted = ["可以给一个例子吗？", "可以。", "再给一个呢？", "再给你一个例子。"]
+    rows = [accepted, accepted, ["請閱讀。”", "好的"]]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    cleaned = tmp_path / "actual"
+    prepare([source], cleaned, source_format="auto", val_ratio=0, seed=42)
+    default = tmp_path / "comparison"
+    profiler.main(["--input", str(source), "--compare-cleaning-report", str(cleaned / "cleaning_report.json"),
+                   "--output-dir", str(default)])
+    baseline = json.loads((default / "profile.json").read_bytes())["cleaning_simulation"]
+    assert baseline["actual_comparison"]["simulated_minus_actual"] == {"input": 0, "retained": 0, "rejected": 0}
+    assert any("incomplete_multi_turn" in group and "traditional_or_mixed_chinese" in group
+               for group in baseline["evaluable_rule_overlaps"])
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"ignore_text_rules": ["traditional_or_mixed_chinese"],
+                                  "min_complete_turns": 1, "exact_dedup": False, "normalized_dedup": False}),
+                      encoding="utf-8")
+    custom = tmp_path / "custom"
+    profiler.main(["--input", str(source), "--simulation-policy", str(policy), "--output-dir", str(custom)])
+    simulation = json.loads((custom / "profile.json").read_bytes())["cleaning_simulation"]
+    assert simulation["counts"] == {"input": 3, "retained": 3, "rejected": 0}
+
+
+def test_offline_classification_metrics_and_language_threshold(tmp_path):
+    pytest.importorskip("langdetect")
+    from data.base.dialogue_language_evaluation import classification_metrics, language_evaluation
+
+    metrics = classification_metrics([("en", "en"), ("en", "unknown"), ("zh-cn", "zh-cn")])
+    assert metrics["accuracy"] == pytest.approx(2 / 3)
+    assert metrics["per_label"]["en"]["f1"] == pytest.approx(2 / 3)
+    assert metrics["confusion_matrix"]["en"]["unknown"] == 1
+    gold = tmp_path / "labels.jsonl"
+    gold.write_text('{"text":"CUDA","language":"unknown"}\n'
+                    '{"text":"Here is a longer English sentence to check this language detector.","language":"en"}\n',
+                    encoding="utf-8")
+    report = language_evaluation(gold, 0.8, 8)
+    assert report["accuracy"] == 1
+    assert report["unknown_ratio"] == 0.5
+
+
+def test_packing_measurement_counts_masked_targets():
+    from data.base.measure_dialogue_packing import measure
+
+    class Labels:
+        def numel(self):
+            return 4
+
+        def __eq__(self, value):
+            assert value == -1
+            return self
+
+        def sum(self):
+            return self
+
+        def item(self):
+            return 1
+
+    state = {"loaded_tokens": 11, "cropped_tokens": 2, "inserted_bos_tokens": 1}
+    report = measure(iter([(None, Labels(), state)] * 2), 2)
+    assert report["effective_targets"] == 6
+    assert report["effective_target_ratio"] == 0.75
+    assert report["cropped_to_loaded_ratio"] == pytest.approx(2 / 11)

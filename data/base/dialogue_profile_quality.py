@@ -88,7 +88,7 @@ def binned_rank_correlation(groups):
     return {"pairs": total, "rho": xy / sqrt(xx * yy) if xx and yy else None}
 
 
-def language_detector():
+def language_detector(minimum_confidence=0.8, minimum_letters=8):
     try:
         from langdetect import DetectorFactory
         from langdetect.detector_factory import PROFILES_DIRECTORY
@@ -100,7 +100,7 @@ def language_detector():
     factory.set_seed(0)
 
     def detect(text):
-        if sum(char.isalpha() for char in text) < 8:
+        if sum(char.isalpha() for char in text) < minimum_letters:
             return "unknown", None
         try:
             detector = factory.create()
@@ -108,6 +108,6 @@ def language_detector():
             top = detector.get_probabilities()[0]
         except (LangDetectException, IndexError):
             return "unknown", None
-        return (top.lang if top.prob >= 0.8 else "unknown"), top.prob
+        return (top.lang if top.prob >= minimum_confidence else "unknown"), top.prob
 
     return detect

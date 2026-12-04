@@ -1,6 +1,6 @@
 # BASE 多轮对话统计与清洗
 
-支持本地 JSON、JSONL、JSONL.GZ 和对话 Parquet。Parquet 行需包含 `messages` 或 BELLE 多轮字段。Hugging Face 数据可先导出为 Parquet 或 JSONL。画像入口逐条读取 JSON 数组，清洗入口的 JSON 输入仍限 32 MiB。
+支持本地 JSON、JSONL、JSONL.GZ 和对话 Parquet。除 `messages`、LCCC 和 BELLE，还能识别 WildChat 的 `conversation` 和 OASST 的嵌套 `prompt.replies`。OASST 对话级统计每树选一条路径，每个分叉优先取最小 rank，同 rank 或缺 rank 时按原始顺序，另报告整树节点数、叶子数和未纳入路径的节点数。平铺 OASST 消息需先重建树。Parquet 指纹保留普通 JSON 行的旧算法，日期、时间、二进制、Decimal 等非 JSON 原生类型使用带类型的编码。画像入口逐条读取 JSON 数组，清洗入口的 JSON 输入仍限 32 MiB。
 
 ```powershell
 python -m data.base.profile_base_dialogue --source lccc=raw/lccc.jsonl --source belle=raw/belle.jsonl.gz --output-dir out/profile
@@ -80,6 +80,22 @@ python -m data.base.semantic_dialogue_audit --sample out/semantic-profile/semant
 判定取值为 `pass`、`flag` 或 `uncertain`。无法从对话判断时记为 `uncertain`，漏填单项计作未评。报告按层和检查项列出通过、标记、不确定、争议及缺评，并报告审核人配对的一致率和 Cohen's kappa。验收默认要求每层每项覆盖 100%，可通过 `--min-coverage` 修改。覆盖率或指定的一致率门槛不满足时仍写报告，命令返回非零状态。验收针对审核覆盖和一致性，结果用于抽样复核，没有自动过滤动作。样本得分的分母是抽样记录。
 
 正式清洗器的 `--semantic-audit` 继续接收清洗后 `dialogue_id` 对应的审核记录，前置样本 ID 使用原始记录定位。
+
+### 额外验收入口
+
+```powershell
+python -m data.base.profile_base_dialogue --split-input train=raw/train.jsonl --split-input validation=raw/validation.jsonl --benchmark-jsonl eval/reference.jsonl --output-dir out/audit
+python -m data.base.dialogue_language_evaluation --gold eval/language-gold.jsonl --confidence 0.8 --min-letters 8 --output out/language-eval.json
+python -m data.base.measure_dialogue_packing --parquet train/shard_00000.parquet --tokenizer-dir path/to/tokenizer --batches 16 --output out/packing.json
+```
+
+- 跨 split 报告统计精确、规范化、消息、段落和问题重叠。显式传入 Benchmark JSONL（每行一个 `text` 和可选 `id`）后，复用数据目录的精确、规范化和字符 N-gram 包含筛查。命中按消息对比参考文本，并按对话归并，不代表已证实评测污染。
+- 画像可用 `--language-confidence` 和 `--language-min-letters` 调整语言识别门槛。消息与对话的多语言组合按通过识别门槛的段落字符占比计算，`--language-mix-min-share` 默认 0.15，分母包括未知段落。独立语言评估接收人工提供的 `text`、`language` 金标，报告 Accuracy、逐类 Precision／Recall／F1、宏 F1 和混淆矩阵。脚本、内容类型、语言预测继续分开。
+- `--simulation-policy` 接收 JSON，支持 `ignore_text_rules`、`min_complete_turns`、`require_han`、`exact_dedup`、`normalized_dedup` 和 `review_sample_seed`。例如可将 `traditional_or_mixed_chinese` 加入 `ignore_text_rules` 做反事实试跑。可独立评估的正式规则另有交叉表，重复命中基于当前策略已保留的先前记录。每种拒绝原因按种子哈希抽最多十条复核定位。传入 `--compare-cleaning-report` 可对照同一批输入的正式报告，新的正式报告带输入 SHA256，相同 Tokenizer 时还比较原始正文和保留渲染 Token 总量。
+- 语义评分可附每项 1–5 分的 `scores`、审核人的模型和提示版本（`--reviewer-metadata`），以及相同样本包的人工金标 JSONL（`--gold`）。金标报告覆盖评出的标签和缺少预测的金标数量。文字 IP 和带地址标签的匹配属于安全提示，报告仅输出标签。
+- `--source-metadata` 接收以来源名为键的 JSON，可声明 `license`、`url`、`revision`、`usage_terms`、`published_at`、`collected_at`，以及 `split_records` 上游行数。分片覆盖率与基于声明的记录覆盖率分别列出。声明随报告保存，方便审核。
+- `--chinese-lexicon` 接收 UTF-8 TSV，第一列为汉字词语，第二列可选类别。报告按最长不重叠词匹配统计词频、成语或口语等用户定义类别，反映字典覆盖范围。`--han-growth` 按实际输入顺序记录汉字覆盖增长。Tokenizer 对照报告另列每个 Unicode 码点一个 Token 的基线。
+- Packing 命令通过实际 BASE loader 读取已发布的文本 Parquet。每个 `--parquet` 可配一个 `--weight`。输出裁剪、额外 BOS、掩码目标和有效目标，统计范围是指定批次。文本 Parquet 缺少问答边界，跨窗问答仍需结构化输入。
 
 输入中的消息角色、正文及代码布局用于清洗和去重。OpenCC 和文字脚本提供语言线索，共用汉字以及只有汉字的日文无法可靠区分。语言门禁跳过常见 Markdown 代码区域，保留技术术语。个人信息匹配由现有安全扫描器处理，命中样本的拒绝记录只含来源、指纹及原因。
 

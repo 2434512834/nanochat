@@ -21,12 +21,14 @@ from nanochat.text import escape_tokenizer_reserved_strings, normalize_nfc_white
 
 
 CHARACTERS = regex.compile(
-    r"(?P<han>\p{Han}+)|(?P<kana>[\p{Hiragana}\p{Katakana}]+)|(?P<hangul>\p{Hangul}+)|"
+    r"(?P<han>\p{Han}+)|(?P<hiragana>\p{Hiragana}+)|(?P<katakana>\p{Katakana}+)|(?P<hangul>\p{Hangul}+)|"
+    r"(?P<cyrillic>\p{Cyrillic}+)|(?P<arabic_letters>[\p{Arabic}&&\p{L}]+)|"
     r"(?P<latin>\p{Latin}+)|(?P<digits>\p{Nd}+)|(?P<whitespace>\s+)|"
     r"(?P<emoji>\p{Extended_Pictographic}+)|(?P<math_symbols>\p{Sm}+)|"
     r"(?P<cjk_punctuation>[，。！？；：、（）《》「」『』【】…]+)|"
     r"""(?P<ascii_punctuation>[!"#$%'&()*,\-./:;?@\[\]^`_{\\}]+)|"""
-    r"(?P<other_letters>\p{L})|(?P<other>[\s\S])"
+    r"(?P<other_numbers>\p{N})|(?P<combining_marks>\p{M})|(?P<other_letters>\p{L})|(?P<other>[\s\S])",
+    regex.V1,
 )
 PATTERNS = {
     "repeated_punctuation": regex.compile(r"(\p{P})\1{3,}"),
@@ -72,13 +74,15 @@ def histogram(counter):
 
 class Signals:
     def __init__(self, tokenizer, sequence_length, long_message, long_dialogue, *,
-                 detect_language=None, token_frequencies=False):
+                 detect_language=None, token_frequencies=False, lexical_count=None, language_mix_min_share=0.15):
         self.tokenizer = tokenizer
         self.window = sequence_length
         self.long_message = long_message
         self.long_dialogue = long_dialogue
         self.detect_language = detect_language
+        self.language_mix_min_share = language_mix_min_share
         self.token_frequencies = token_frequencies
+        self.lexical_count = lexical_count
         self.tokenizer_seconds = 0.0
         self.to_simplified = OpenCC("t2s.json")
         self.to_traditional = OpenCC("s2t.json")
@@ -91,7 +95,7 @@ class Signals:
         measure = self.cached_character_counts if len(prose) <= 512 else character_counts
         counts = measure(prose)
         script = set()
-        if counts["han"] and not counts["kana"] and not counts["hangul"]:
+        if counts["han"] and not (counts["hiragana"] or counts["katakana"] or counts["hangul"]):
             if self.to_simplified.convert(prose) != prose:
                 script.add("traditional")
             if self.to_traditional.convert(prose) != prose:
@@ -114,11 +118,13 @@ class Signals:
         else:
             han_style = next(iter(script), "unknown")
         families = {
-            "kana_evidence": evidence["kana"],
+            "kana_evidence": evidence["hiragana"] + evidence["katakana"],
             "hangul_evidence": evidence["hangul"],
             "latin_evidence": evidence["latin"],
             "other_letters": evidence["other_letters"],
             "han_evidence": evidence["han"],
+            "cyrillic_evidence": evidence["cyrillic"],
+            "arabic_script_evidence": evidence["arabic_letters"],
         }
         ranked = sorted(((-count, name) for name, count in families.items() if count))
         primary = ranked[0][1] if ranked else "unknown"
@@ -191,6 +197,7 @@ class Signals:
         if self.detect_language:
             prose = CODE_SPANS.sub(" ", content)
             predictions = {}
+            paragraph_characters = Counter()
             for scope, pieces in (("message", [prose]), ("paragraph", paragraphs(prose))):
                 for piece in pieces:
                     piece = piece.strip()
@@ -198,15 +205,21 @@ class Signals:
                         predictions[piece] = self.detect_language(piece)
                     language, score = predictions[piece]
                     languages[scope + "_detected_languages", language] += 1
+                    if scope == "paragraph":
+                        paragraph_characters[language] += len(piece)
+                        languages["paragraph_detected_language_characters", language] += len(piece)
                     bucket = min(int(score * 10), 10) if score is not None else "unscored"
                     languages[scope + "_language_confidence_decile", bucket] += 1
                     if scope == "message" and language == "unknown" and score is not None:
                         flags.add("language_id_low_confidence")
+            languages["message_detected_language_groups", self.language_group(paragraph_characters)] += 1
         frequencies = Counter(token_ids) if self.token_frequencies else {}
         corpus_counts, han, corpus_flags = corpus_signals(content, self.to_simplified)
         flags.update(corpus_flags)
         structure.update({("corpus_characters", name): count for name, count in corpus_counts.items()})
         structure.update({("han_frequency", char): count for char, count in han.items()})
+        if self.lexical_count:
+            structure.update(self.lexical_count(content))
         return (composition, tokens, key, flags, content_types, fingerprints, buckets,
                 structure, languages, frequencies, is_generic_answer(content))
 
@@ -216,6 +229,12 @@ class Signals:
         tokens = encode(text)
         self.tokenizer_seconds += perf_counter() - started
         return tokens
+
+    def language_group(self, counts):
+        total = sum(counts.values())
+        labels = [label for label, size in sorted(counts.items())
+                  if label != "unknown" and size and size >= total * self.language_mix_min_share]
+        return "+".join(labels) if labels else "unknown"
 
     @staticmethod
     def add_script(metrics, scope, script, chars, tokens):
@@ -240,7 +259,7 @@ class Signals:
         all_tokens = 0
         all_characters = 0
         dialogue_flags = set()
-        paragraph_languages = set()
+        paragraph_languages = Counter()
         if not messages:
             dialogue_flags.add("empty_dialogue")
         for index, message in enumerate(messages, 1):
@@ -269,8 +288,8 @@ class Signals:
                  structure, languages, frequencies, generic_answer) = measure(content)
                 metrics.update(structure)
                 metrics.update(languages)
-                paragraph_languages.update(label for section, label in languages
-                                           if section == "paragraph_detected_languages" and label != "unknown")
+                paragraph_languages.update({label: count for (section, label), count in languages.items()
+                                            if section == "paragraph_detected_language_characters"})
                 role_label = role if valid_role else "invalid"
                 metrics["role_text_messages", role_label] += 1
                 metrics["role_characters", role_label] += size
@@ -380,7 +399,7 @@ class Signals:
         metrics["dialogue_characters", all_characters] += 1
         metrics["dialogue_messages", len(messages)] += 1
         if self.detect_language:
-            group = "+".join(sorted(paragraph_languages)) if paragraph_languages else "unknown"
+            group = self.language_group(paragraph_languages)
             metrics["dialogue_detected_language_groups", group] += 1
         self.add_script(metrics, "dialogue", self.classify_script(texts), all_characters,
                           all_tokens if self.tokenizer else None)

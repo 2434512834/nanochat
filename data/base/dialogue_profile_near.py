@@ -44,6 +44,7 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
     """)
     counts = Counter()
     pairs_by_source = Counter()
+    pairs_by_split = Counter()
     examples = []
 
     def location(file, cursor):
@@ -94,6 +95,9 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
             db.execute("UPDATE near_nodes SET matched = 1 WHERE id IN (?, ?)", (node, prior))
             source_pair = tuple(sorted((inputs[file]["source"], inputs[other_file]["source"])))
             pairs_by_source[source_pair] += 1
+            left, right = inputs[file].get("split"), inputs[other_file].get("split")
+            if left and right and left != right:
+                pairs_by_split[tuple(sorted((left, right)))] += 1
             if len(examples) < MAX_EXAMPLES:
                 examples.append({"a": location(other_file, other_cursor), "b": location(file, cursor),
                                  "hamming": distance, "jaccard": similarity})
@@ -113,6 +117,9 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
         "matched_dialogue_ratio": matched / screened if screened else None,
         "pair_counts_by_representative_source": [
             {"source_a": a, "source_b": b, "confirmed_pairs": n} for (a, b), n in sorted(pairs_by_source.items())
+        ],
+        "cross_split_pairs_by_representative": [
+            {"split_a": a, "split_b": b, "confirmed_pairs": n} for (a, b), n in sorted(pairs_by_split.items())
         ],
         "examples": examples,
     }

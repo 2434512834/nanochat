@@ -18,7 +18,7 @@ from opencc import OpenCC
 from data.dialogue_formats import adapt_record
 from data.base.dialogue_profile import DialogueProfile
 from nanochat.data_quality.data_safety import scan_text_safety
-from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
+from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
 from nanochat.text import normalize_nfc_whitespace_key, normalize_pretrain_text
 
@@ -35,13 +35,20 @@ CODE_SPANS = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`")
 def iter_records(path):
     if path.suffix == ".parquet":
         import pyarrow.parquet as pq
+        from data.base.parquet_row_fingerprint import parquet_row_fingerprint
 
         with pq.ParquetFile(path) as parquet:
             index = 0
             for batch in parquet.iter_batches(batch_size=256):
                 for row in batch.to_pylist():
                     index += 1
-                    yield {"file": str(path), "record": index}, canonical_json_sha256(row), row, None
+                    location = {"file": str(path), "record": index}
+                    try:
+                        fingerprint = parquet_row_fingerprint(row)
+                    except (TypeError, ValueError, RecursionError):
+                        yield location, None, None, "unsupported_parquet_value"
+                    else:
+                        yield location, fingerprint, row, None
         return
     if path.name.endswith((".jsonl", ".jsonl.gz")):
         opener = gzip.open if path.suffix == ".gz" else open
@@ -80,8 +87,13 @@ def adapt_dialogue(raw, source_format):
     if isinstance(raw, list) and source_format == "auto":
         source_format = "lccc"
     if source_format == "auto" and isinstance(raw, dict):
-        if "messages" not in raw and "instruction" in raw:
-            source_format = "belle"
+        if "messages" not in raw:
+            if "conversation" in raw:
+                source_format = "wildchat"
+            elif "prompt" in raw and "message_tree_id" in raw:
+                source_format = "oasst"
+            elif "instruction" in raw:
+                source_format = "belle"
     try:
         raw = adapt_record(raw, source_format)
     except ValueError:
@@ -91,7 +103,22 @@ def adapt_dialogue(raw, source_format):
     return raw["messages"]
 
 
-def normalize_messages(raw_messages, simplified):
+def text_rejections(content, simplified):
+    findings = scan_text_safety(content)
+    if any(item.severity in {"high", "critical"} and item.category != "pii" for item in findings):
+        yield "high_risk_text"
+    if any(item.category == "pii" for item in findings):
+        yield "personal_information"
+    prose = CODE_SPANS.sub(" ", content)
+    if simplified.convert(prose) != prose:
+        yield "traditional_or_mixed_chinese"
+    if KANA.search(prose):
+        yield "japanese_kana"
+    if HANGUL.search(prose) and not HAN.search(prose):
+        yield "hangul_without_han"
+
+
+def normalize_messages(raw_messages, simplified, *, ignored_rules=(), observed=None):
     messages = []
     for index, message in enumerate(raw_messages):
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
@@ -105,20 +132,11 @@ def normalize_messages(raw_messages, simplified):
             content = normalize_pretrain_text(message["content"])
         except ValueError:
             raise ValueError("invalid_text") from None
-        findings = scan_text_safety(content)
-        if any(item.severity in {"high", "critical"} and item.category != "pii" for item in findings):
-            raise ValueError("high_risk_text")
-        if any(item.category == "pii" for item in findings):
-            raise ValueError("personal_information")
-        prose = CODE_SPANS.sub(" ", content)
-        if simplified.convert(prose) != prose:
-            raise ValueError("traditional_or_mixed_chinese")
-        if KANA.search(prose):
-            raise ValueError("japanese_kana")
-        if HANGUL.search(prose):
-            # Korean quotations in otherwise Chinese dialogue are reviewed.
-            if not HAN.search(prose):
-                raise ValueError("hangul_without_han")
+        for reason in text_rejections(content, simplified):
+            if observed is not None:
+                observed.add(reason)
+            if reason not in ignored_rules:
+                raise ValueError(reason)
         messages.append((role, content))
     return messages
 
@@ -128,7 +146,16 @@ def clean_dialogue(raw, source_format, *, simplified, review_message_chars=4096)
     return render_dialogue(messages, review_message_chars)
 
 
-def render_dialogue(messages, review_message_chars):
+def structure_rejections(blocks, min_complete_turns, require_han):
+    if blocks and blocks[0][0] != "user":
+        yield "invalid_role_order"
+    if len(blocks) < 2 * min_complete_turns or len(blocks) % 2:
+        yield "incomplete_multi_turn"
+    if require_han and not any(HAN.search(CODE_SPANS.sub(" ", text)) for _, block in blocks for text in block):
+        yield "no_chinese_text"
+
+
+def render_dialogue(messages, review_message_chars, *, min_complete_turns=2, require_han=True, observed=None):
     # Count adjacent messages of the same role as one block for validation.
     # Rendering still emits each original message separately.
     blocks = [
@@ -136,12 +163,13 @@ def render_dialogue(messages, review_message_chars):
         for role, block in groupby(messages, key=lambda message: message[0])
         if role != "system"
     ]
-    if blocks and blocks[0][0] != "user":
-        raise ValueError("invalid_role_order")
-    if len(blocks) < 4 or len(blocks) % 2:
-        raise ValueError("incomplete_multi_turn")
-    if not any(HAN.search(CODE_SPANS.sub(" ", text)) for _, block in blocks for text in block):
-        raise ValueError("no_chinese_text")
+    failures = structure_rejections(blocks, min_complete_turns, require_han)
+    first_failure = next(failures, None)
+    if first_failure is not None:
+        if observed is not None:
+            observed.add(first_failure)
+            observed.update(failures)
+        raise ValueError(first_failure)
 
     turns = [(question, answer) for (_, question), (_, answer) in zip(blocks[::2], blocks[1::2])]
     turn_keys = [
@@ -182,12 +210,14 @@ def write_row(handle, row):
 
 def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_chars=4096,
             tokenizer=None, training_window=None, semantic_audit=None):
+    inputs = list(inputs)
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
     review_flags = Counter()
     simplified = OpenCC("t2s.json")
+    input_hashes = ["sha256:" + sha256_file(path) for path in inputs]
     before = DialogueProfile(tokenizer, training_window)
     after = DialogueProfile(tokenizer, training_window)
     with TemporaryDirectory(prefix=".base-dialogue-", dir=output.parent) as workspace:
@@ -310,6 +340,7 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
         report = {
             "schema": RULE_VERSION,
             "inputs": [str(path) for path in inputs],
+            "input_sha256": input_hashes,
             "source_format": source_format,
             "language_policy": "han_required_opencc_t2s_unchanged_no_kana",
             "review_message_chars": review_message_chars,
@@ -320,6 +351,12 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
                 "groups": groups, "validation_groups": val_groups, "requested_val_ratio": val_ratio,
             },
         }
+        if input_hashes != ["sha256:" + sha256_file(path) for path in inputs]:
+            raise ValueError("cleaning inputs changed while processing")
+        if tokenizer is not None:
+            report["tokenizer_fingerprint"] = getattr(tokenizer, "semantic_fingerprint", None)
+            report["token_counts"] = {"raw_body": sum(before.language_tokens.values()),
+                                      "retained_rendered": sum(length * count for length, count in after.lengths.items())}
         atomic_write_json(stage / "cleaning_report.json", report, pretty=True)
         atomic_write_json(stage / "language_distribution.json", {
             "before": before.report(), "after": after.report(),
@@ -360,7 +397,7 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, help="JSON defaults, overridden by explicit CLI options")
     parser.add_argument("--input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--source-format", choices=("auto", "lccc", "belle"), default="auto")
+    parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
     parser.add_argument("--val-ratio", type=float, default=0.01, help="fraction of dialogue groups for validation")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--review-message-chars", type=int, default=4096)

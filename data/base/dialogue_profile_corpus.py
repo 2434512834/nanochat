@@ -2,6 +2,7 @@
 
 from collections import Counter
 from itertools import zip_longest
+from ipaddress import ip_address
 import re
 import unicodedata
 
@@ -43,6 +44,43 @@ FORMAT_CHARACTERS = {
     "\u200b": "zero_width_space", "\u200c": "zero_width_non_joiner",
     "\u200d": "zero_width_joiner", "\u2060": "word_joiner",
 }
+IP_CANDIDATE = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f:]*:[0-9A-Fa-f:]+)(?![\w.:])")
+ADDRESS_HINT = re.compile(r"(?:住址|家庭地址|居住地址)[：:].{3,60}(?:街|路|巷|弄).{0,20}\d+号")
+HAN_RUNS = regex.compile(r"\p{Script=Han}+")
+
+
+def lexical_dictionary(path):
+    """Load an explicit TSV lexicon with optional category in column two."""
+    words = {}
+    for line_number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        word, separator, category = line.strip().partition("\t")
+        if not word:
+            continue
+        if not HAN_RUNS.fullmatch(word) or word in words or (separator and not re.fullmatch(r"[\w-]{1,32}", category)):
+            raise ValueError(f"{path}:{line_number}: invalid or duplicate Han lexical entry")
+        words[word] = category or "word"
+    if not words:
+        raise ValueError("Chinese lexicon is empty")
+    width = max(map(len, words))
+
+    def count(text):
+        matches = Counter()
+        for run in HAN_RUNS.findall(text):
+            position = 0
+            while position < len(run):
+                for end in range(min(len(run), position + width), position, -1):
+                    word = run[position:end]
+                    if word in words:
+                        matches["lexicon_word_frequency", word] += 1
+                        matches["lexicon_category_occurrences", words[word]] += 1
+                        matches["lexicon_counts", "matched_han_characters"] += len(word)
+                        position = end
+                        break
+                else:
+                    position += 1
+        return matches
+
+    return count
 
 
 def is_generic_answer(text):
@@ -69,6 +107,15 @@ def corpus_signals(content, simplified):
     metrics["han_outside_basic_block"] = sum(count for char, count in han.items() if EXTENDED_HAN.fullmatch(char))
     prose = CODE_SPANS.sub(" ", content)
     flags = {label for label, pattern in WEB_SIGNALS.items() if pattern.search(prose)}
+    for candidate in IP_CANDIDATE.finditer(prose):
+        try:
+            ip_address(candidate.group())
+        except ValueError:
+            continue
+        flags.add("ip_address_text_signal")
+        break
+    if ADDRESS_HINT.search(prose):
+        flags.add("address_text_signal")
     stack = []
     paired = True
     for char in prose:

@@ -19,7 +19,7 @@ from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
 
 
-SCHEMA = "nanochat.base_dialogue_profile.v7"
+SCHEMA = "nanochat.base_dialogue_profile.v8"
 NOTICE = {
     "script_detection": "Unicode script evidence. Latin characters can be terms in text written in any language.",
     "language_identification": "Optional whole-message and paragraph predictions with confidence; no script fallback.",
@@ -72,14 +72,24 @@ def parse_args(argv):
     parser.add_argument("--download-report", type=Path, help="HF downloader --check-json report")
     parser.add_argument("--download-root", type=Path)
     parser.add_argument("--split", metavar="NAME=GLOB", action="append", default=[])
+    parser.add_argument("--split-input", metavar="SPLIT=PATH", action="append", default=[])
+    parser.add_argument("--source-metadata", type=Path)
+    parser.add_argument("--benchmark-jsonl", type=Path, action="append", default=[])
     parser.add_argument("--output-dir", type=Path, default=Path("base_dialogue_profile"))
-    parser.add_argument("--source-format", choices=("auto", "lccc", "belle"), default="auto")
+    parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--tokenizer-fingerprint")
     parser.add_argument("--token-frequencies", action="store_true", help="count body Token IDs by role")
     parser.add_argument("--language-id", action="store_true", help="use optional langdetect profiles")
+    parser.add_argument("--language-confidence", type=float, default=0.8)
+    parser.add_argument("--language-min-letters", type=int, default=8)
+    parser.add_argument("--language-mix-min-share", type=float, default=0.15)
     parser.add_argument("--common-han-file", type=Path, help="UTF-8 reference list of Han characters")
+    parser.add_argument("--chinese-lexicon", type=Path, help="optional UTF-8 TSV of words and category labels")
+    parser.add_argument("--han-growth", action="store_true", help="report cumulative distinct Han coverage")
     parser.add_argument("--simulate-cleaning", action="store_true", help="report ordered BASE cleaning outcomes")
+    parser.add_argument("--simulation-policy", type=Path)
+    parser.add_argument("--compare-cleaning-report", type=Path)
     parser.add_argument("--near-duplicates", action="store_true", help="screen lexical near-duplicate dialogues")
     parser.add_argument("--near-max-hamming", type=int, default=7)
     parser.add_argument("--near-min-jaccard", type=float, default=0.80)
@@ -96,6 +106,12 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.verify is not None:
         return args
+    if args.simulation_policy or args.compare_cleaning_report:
+        args.simulate_cleaning = True
+    if not 0 < args.language_confidence <= 1 or args.language_min_letters < 1:
+        parser.error("language confidence must be in (0, 1] and minimum letters must be positive")
+    if not 0 <= args.language_mix_min_share <= 0.5:
+        parser.error("language mixture minimum share must be in [0, 0.5]")
     if args.semantic_sample_per_stratum < 0:
         parser.error("--semantic-sample-per-stratum must be nonnegative")
     if not 0 <= args.near_max_hamming <= 7:
@@ -103,9 +119,9 @@ def parse_args(argv):
     if not 0 < args.near_min_jaccard <= 1 or args.near_candidate_limit < 1:
         parser.error("near-duplicate Jaccard must be in (0, 1] and candidate limit must be positive")
     if args.download_report:
-        if not args.download_root or not args.split or args.input or args.source:
+        if not args.download_root or not args.split or args.input or args.source or args.split_input:
             parser.error("--download-report requires --download-root and --split, and uses its own inputs")
-    elif args.download_root or args.split or not (args.input or args.source):
+    elif args.download_root or args.split or not (args.input or args.source or args.split_input):
         parser.error("provide --input/--source, or --download-report with --download-root and --split")
     for name in ("batch_size", "long_message", "long_dialogue", "sequence_length"):
         value = getattr(args, name)
@@ -117,16 +133,22 @@ def parse_args(argv):
 
 
 def inputs_for(args):
-    paths = [(str(path.resolve()), path) for path in args.input]
+    paths = [(str(path.resolve()), path, None) for path in args.input]
     for spec in args.source:
         source, separator, raw_path = spec.partition("=")
         if not (source.strip() and separator and raw_path):
             raise ValueError("--source expects NAME=PATH")
-        paths.append((source, Path(raw_path)))
+        paths.append((source, Path(raw_path), None))
+    for spec in args.split_input:
+        split, separator, raw_path = spec.partition("=")
+        if not split.strip() or not separator or not raw_path:
+            raise ValueError("--split-input expects SPLIT=PATH")
+        path = Path(raw_path)
+        paths.append((str(path.resolve()), path, split))
     inputs = []
     identities = []
     seen = set()
-    for source, path in paths:
+    for source, path, split in paths:
         path = path.resolve(strict=True)
         if path in seen:
             raise ValueError(f"input already supplied: {path}")
@@ -135,6 +157,8 @@ def inputs_for(args):
         seen.add(path)
         size, digest, identity = input_fingerprint(path)
         inputs.append({"source": source, "path": str(path), "size": size, "sha256": digest})
+        if split is not None:
+            inputs[-1]["split"] = split
         identities.append(identity)
     return inputs, identities
 
@@ -188,6 +212,7 @@ def open_state(db, signature):
             simulation TEXT,
             near_simhash TEXT, near_shingles BLOB,
             semantic_script TEXT, semantic_turns INTEGER, semantic_characters INTEGER,
+            han_growth_chars TEXT,
             PRIMARY KEY (file, cursor)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS fingerprints (
@@ -214,7 +239,7 @@ def save_batch(db, file_id, cursor, complete, metrics, keys, observations, recor
             ON CONFLICT DO UPDATE SET count = count + excluded.count
         """, ((level, key, detail, file_id, count) for (level, key, detail), count in keys.items()))
         db.executemany("INSERT INTO observations VALUES (?, ?, ?)", observations)
-        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", records)
+        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", records)
         db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?, ?)", (file_id, cursor, complete))
     metrics.clear()
     keys.clear()
@@ -242,6 +267,10 @@ def profile_declared_metadata(raw, metrics):
     declared = fields.get("synthetic")
     kind = "synthetic" if declared is True else "non_synthetic" if declared is False else "unknown"
     metrics["upstream_synthetic_declaration", kind] += 1
+    for flag in ("toxic", "redacted"):
+        value = fields.get(flag)
+        label = "yes" if value is True else "no" if value is False else "unknown"
+        metrics["upstream_" + flag, label] += 1
 
 
 def collect(db, file_id, entry, identity, args, signals):
@@ -313,6 +342,16 @@ def collect(db, file_id, entry, identity, args, signals):
                     reason = str(exc)
                     metrics["counts", "adapt_failed"] += 1
                 else:
+                    if isinstance(raw, dict) and ("prompt" in raw and "message_tree_id" in raw
+                                                   and "messages" not in raw and "conversation" not in raw):
+                        from data.dialogue_formats import oasst_tree
+
+                        if args.source_format in ("auto", "oasst"):
+                            _, nodes, leaves = oasst_tree(raw)
+                            metrics["oasst_tree", "trees"] += 1
+                            metrics["oasst_tree", "nodes"] += nodes
+                            metrics["oasst_tree", "leaves"] += leaves
+                            metrics["oasst_tree", "omitted_nodes"] += nodes - len(messages)
                     cached = repeated.get(fingerprint)
                     if cached is not None:
                         repeated.move_to_end(fingerprint)
@@ -328,6 +367,15 @@ def collect(db, file_id, entry, identity, args, signals):
                             flag(name, scope, message)
 
                         record_keys = signals.inspect(messages, delta, observe)
+                        if args.benchmark_match:
+                            kinds = {kind for message in messages if isinstance(message, dict)
+                                     and isinstance(message.get("content"), str)
+                                     for kind in args.benchmark_match(message["content"])}
+                            for kind in sorted(kinds):
+                                observe("benchmark_" + kind, "dialogue")
+                            for kind in kinds:
+                                delta["benchmark_match_counts", kind] += 1
+                            delta["benchmark_match_counts", "matched_dialogues"] += bool(kinds)
                         metrics.update(delta)
                         normalized_sha = next((key for level, key, _ in record_keys if level == "normalized"), None)
                         if args.near_duplicates and normalized_sha is not None:
@@ -339,7 +387,8 @@ def collect(db, file_id, entry, identity, args, signals):
                     keys.update(record_keys)
             else:
                 metrics["counts", "parse_failed"] += 1
-            simulation = assess(messages, reason, signals, delta, findings) if args.simulate_cleaning else None
+            simulation = (assess(messages, reason, signals, delta, findings, args.cleaning_policy)
+                          if args.simulate_cleaning else None)
             semantic = (None, None, None)
             if (args.semantic_sample_per_stratum and normalized_sha is not None
                     and any(message["content"].strip() for message in messages)):
@@ -347,7 +396,9 @@ def collect(db, file_id, entry, identity, args, signals):
                           if section in ("dialogue_script", "turns", "dialogue_characters")}
                 semantic = values["dialogue_script"], values["turns"], values["dialogue_characters"]
             records.append((file_id, cursor, location.get("line"), location.get("record"),
-                            fingerprint, normalized_sha, simulation, *near, *semantic))
+                            fingerprint, normalized_sha, simulation, *near, *semantic,
+                            "".join(sorted(label for section, label in delta if section == "han_frequency"))
+                            if args.han_growth and reason is None else None))
         if reason:
             flag(reason, "input")
         if findings:
@@ -481,7 +532,9 @@ def report_metrics(rows, args):
     sections["language_identification"] = {
         "status": "enabled" if args.language_id else "disabled",
         "detector": "langdetect" if args.language_id else None,
-        "minimum_confidence": 0.8 if args.language_id else None,
+        "minimum_confidence": args.language_confidence if args.language_id else None,
+        "minimum_letters": args.language_min_letters if args.language_id else None,
+        "minimum_paragraph_language_share": args.language_mix_min_share if args.language_id else None,
     }
     sections["flag_distribution"] = {
         scope: distribution(sections.get(scope + "_flags", {}), denominator)
@@ -498,6 +551,11 @@ def report_metrics(rows, args):
         sections["characters_per_rendered_token"] = ratio(counts.get("rendered_characters", 0),
                                                            rendered["total"])
         sections["rendered_unavailable"] = counts["dialogues"] - rendered["count"]
+        sections["rendered_character_token_baseline"] = {
+            "scope": "one token per rendered Unicode code point, excluding BOS",
+            "character_tokens": counts.get("rendered_characters", 0), "actual_tokens": rendered["total"],
+            "actual_to_character_ratio": ratio(rendered["total"], counts.get("rendered_characters", 0)),
+        }
         sections["training_windows"] = []
         for window in sorted({512, 1024, 2048, 4096} | ({args.sequence_length} if args.sequence_length else set())):
             too_long = [(length + 1, n) for length, n in rendered["histogram"].items() if length + 1 > window]
@@ -626,6 +684,7 @@ def duplicate_relationships(db, sources):
 
 
 def build_report(db, inputs, args, download=None):
+    from data.base.dialogue_profile_inputs import split_overlap
     def metrics(file_ids=None):
         where = "" if file_ids is None else f"WHERE file IN ({','.join('?' for _ in file_ids)})"
         return report_metrics(db.execute(f"""
@@ -643,12 +702,19 @@ def build_report(db, inputs, args, download=None):
             counts = dict(db.execute("SELECT label, count FROM metrics WHERE file = ? AND section = 'counts'",
                                      (index,)))
             files.append({**inputs[index], "counts": counts, "metrics": metrics([index])})
-        by_source.append({"source": source, "files": files,
+        by_source.append({"source": source, "files": files, "upstream_metadata": args.upstream_metadata.get(source),
                           "metrics": metrics(file_ids), "duplicates": duplicates(db, file_ids)})
     report = {
         "schema": SCHEMA, "definitions": NOTICE, "dataset": metrics(), "sources": by_source,
         "duplication": {**duplicates(db), **duplicate_relationships(db, sources)},
     }
+    report["duplication"]["cross_split"] = split_overlap(db, inputs)
+    if args.han_growth:
+        from data.base.dialogue_profile_inputs import han_coverage_growth
+
+        report["han_coverage_growth"] = han_coverage_growth(db, args.common_han)
+    if args.benchmark_settings:
+        report["benchmark_screening"] = args.benchmark_settings
     if args.near_duplicates:
         from data.base.dialogue_profile_near import screen
 
@@ -657,15 +723,22 @@ def build_report(db, inputs, args, download=None):
     else:
         report["duplication"]["near"] = {"status": "disabled"}
     if args.simulate_cleaning:
-        from data.base.dialogue_profile_simulation import report as simulation_report
+        from data.base.dialogue_profile_simulation import compare_cleaning, report as simulation_report
 
-        report["cleaning_simulation"] = simulation_report(db, inputs, args.tokenizer_dir is not None)
+        simulation = simulation_report(db, inputs, args.tokenizer_dir is not None, args.cleaning_policy)
+        if args.actual_cleaning is not None:
+            simulation["actual_comparison"] = compare_cleaning(simulation, args.actual_cleaning,
+                                                              inputs, args.source_format, args.tokenizer_identity)
+        report["cleaning_simulation"] = simulation
     dialogue_total = report["dataset"]["counts"]["dialogues"]
+    source_sizes = [row["metrics"]["counts"]["dialogues"] for row in by_source]
     report["source_concentration"] = {
         "dialogue_shares": {row["source"]: ratio(row["metrics"]["counts"]["dialogues"], dialogue_total)
                             for row in by_source},
         "dialogue_hhi": (sum((row["metrics"]["counts"]["dialogues"] / dialogue_total) ** 2
                              for row in by_source) if dialogue_total else None),
+        "top1_dialogue_share": ratio(max(source_sizes, default=0), dialogue_total),
+        "top5_dialogue_share": ratio(sum(sorted(source_sizes, reverse=True)[:5]), dialogue_total),
     }
     if download:
         file_ids = {entry["shard"]: index for index, entry in enumerate(inputs)}
@@ -687,12 +760,23 @@ def build_report(db, inputs, args, download=None):
                 shards.append({"shard": key, "status": status, "records_read": counts.get("records", 0)})
             expected = len(shards)
             profiled = sum(row["status"] == "profiled" for row in shards)
+            records = sum(row["records_read"] for row in shards)
+            declared = args.upstream_metadata.get(download["repo_id"], {}).get("split_records", {}).get(split)
             splits.append({"split": split, "expected_shards": expected, "profiled_shards": profiled,
-                           "shard_coverage_ratio": ratio(profiled, expected), "expected_records": None,
-                           "records_read": sum(row["records_read"] for row in shards),
-                           "record_coverage_ratio": None, "shards": shards, "metrics": metrics(included)})
+                           "shard_coverage_ratio": ratio(profiled, expected), "expected_records": declared,
+                           "records_read": records, "record_coverage_ratio": ratio(records, declared),
+                           "shards": shards, "metrics": metrics(included)})
         report["download_source"] = {key: value for key, value in download.items() if key != "shards"}
         report["splits"] = splits
+    elif any("split" in entry for entry in inputs):
+        report["splits"] = []
+        for split in dict.fromkeys(entry["split"] for entry in inputs if "split" in entry):
+            indices = [i for i, entry in enumerate(inputs) if entry.get("split") == split]
+            summary = metrics(indices)
+            report["splits"].append({"split": split, "metrics": summary, "expected_shards": None,
+                                     "profiled_shards": None, "shard_coverage_ratio": None,
+                                     "expected_records": None, "records_read": summary["counts"]["records"],
+                                     "record_coverage_ratio": None, "shards": []})
     return report
 
 
@@ -705,6 +789,9 @@ def main(argv=None):
         verify_report(args.verify)
         return
     from data.base.dialogue_profile_signals import Signals
+    from data.base.dialogue_profile_inputs import benchmark_screen, source_metadata
+    from data.base.dialogue_profile_simulation import load_policy
+    from nanochat.fingerprints import strict_json_loads
 
     download = None
     if args.download_report:
@@ -721,19 +808,45 @@ def main(argv=None):
     if work.is_symlink() or any(Path(entry["path"]).is_relative_to(work.resolve()) for entry in inputs):
         raise ValueError("checkpoint must be separate from all input files")
     tokenizer = None
-    detector = language_detector() if args.language_id else None
+    args.tokenizer_identity = None
+    detector = language_detector(args.language_confidence, args.language_min_letters) if args.language_id else None
+    args.upstream_metadata = source_metadata(args.source_metadata)
+    args.benchmark_match, args.benchmark_settings = benchmark_screen(args.benchmark_jsonl) if args.benchmark_jsonl else (None, None)
+    args.cleaning_policy = load_policy(args.simulation_policy) if args.simulate_cleaning else None
+    args.actual_cleaning = (strict_json_loads(args.compare_cleaning_report.read_bytes(),
+                                           source=args.compare_cleaning_report)
+                            if args.compare_cleaning_report else None)
+    if args.actual_cleaning is not None and not isinstance(args.actual_cleaning, dict):
+        raise ValueError("cleaning comparison report must be an object")
     settings = {
         "source_format": args.source_format, "sequence_length": args.sequence_length,
         "long_message": args.long_message, "long_dialogue": args.long_dialogue,
         "regex": version("regex"), "opencc": version("opencc"),
         "language_id": version("langdetect") if detector else None,
+        "language_confidence": args.language_confidence if detector else None,
+        "language_min_letters": args.language_min_letters if detector else None,
+        "language_mix_min_share": args.language_mix_min_share if detector else None,
+        "upstream_metadata": args.upstream_metadata,
+        "han_growth": args.han_growth,
+        "benchmark": args.benchmark_settings,
         "token_frequencies": args.token_frequencies,
         "simulate_cleaning": args.simulate_cleaning,
+        "cleaning_policy": args.cleaning_policy,
+        "cleaning_comparison_sha256": canonical_json_sha256(args.actual_cleaning) if args.actual_cleaning else None,
         "near_duplicates": {"max_hamming": args.near_max_hamming, "min_jaccard": args.near_min_jaccard,
                             "candidate_limit": args.near_candidate_limit} if args.near_duplicates else None,
         "semantic_sampling": {"per_stratum": args.semantic_sample_per_stratum,
                               "seed": args.semantic_sample_seed} if args.semantic_sample_per_stratum else None,
     }
+    lexical_count = None
+    if args.chinese_lexicon:
+        from data.base.dialogue_profile_corpus import lexical_dictionary
+
+        digest = sha256_file(args.chinese_lexicon)
+        lexical_count = lexical_dictionary(args.chinese_lexicon)
+        if sha256_file(args.chinese_lexicon) != digest:
+            raise ValueError("Chinese lexicon changed while loading")
+        settings["lexicon_sha256"] = "sha256:" + digest
     if args.simulate_cleaning:
         from data.base.prepare_base_dialogue import RULE_VERSION
 
@@ -753,6 +866,7 @@ def main(argv=None):
         from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir
 
         tokenizer, _ = load_tokenizer_from_dir(args.tokenizer_dir)
+        args.tokenizer_identity = tokenizer.semantic_fingerprint
         args.vocabulary_size = tokenizer.get_vocab_size()
         settings["tokenizer_fingerprint"] = tokenizer.semantic_fingerprint
         settings["tokenizer_normalization"] = tokenizer.normalization
@@ -772,7 +886,8 @@ def main(argv=None):
             db.execute("PRAGMA temp_store = FILE")
             open_state(db, signature)
             signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue,
-                              detect_language=detector, token_frequencies=args.token_frequencies)
+                              detect_language=detector, token_frequencies=args.token_frequencies,
+                              lexical_count=lexical_count, language_mix_min_share=args.language_mix_min_share)
             scanning = perf_counter()
             for file_id, (entry, identity) in enumerate(zip(inputs, identities, strict=True)):
                 collect(db, file_id, entry, identity, args, signals)

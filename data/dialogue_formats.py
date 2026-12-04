@@ -5,9 +5,43 @@ import re
 BELLE_TURN = re.compile(r"^(Human|Assistant):", re.MULTILINE)
 
 
+def oasst_tree(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("prompt"), dict):
+        raise ValueError("OASST tree requires a prompt node")
+    root = raw["prompt"]
+    stack = [root]
+    nodes = leaves = 0
+    while stack:
+        node = stack.pop()
+        if (not isinstance(node, dict) or node.get("role") not in ("prompter", "assistant")
+                or not isinstance(node.get("text"), str) or not isinstance(node.get("replies"), list)):
+            raise ValueError("invalid OASST message node")
+        nodes += 1
+        leaves += not node["replies"]
+        stack.extend(node["replies"])
+    branch = []
+    node = root
+    while node is not None:
+        branch.append({"role": "user" if node["role"] == "prompter" else "assistant",
+                       "content": node["text"], "message_id": node.get("message_id")})
+        replies = node["replies"]
+        node = min(replies, key=lambda item: (
+            not isinstance(item.get("rank"), int),
+            item["rank"] if isinstance(item.get("rank"), int) else 0,
+        ), default=None)
+    return branch, nodes, leaves
+
+
 def adapt_record(raw, source_format):
     if source_format == "auto":
         return raw
+    if source_format == "wildchat":
+        if not isinstance(raw, dict) or not isinstance(raw.get("conversation"), list):
+            raise ValueError("WildChat record requires a conversation list")
+        return {"messages": raw["conversation"]}
+    if source_format == "oasst":
+        messages, _, _ = oasst_tree(raw)
+        return {"messages": messages}
     if source_format == "lccc":
         if not isinstance(raw, list) or any(not isinstance(text, str) for text in raw):
             raise ValueError("LCCC record must be an array of alternating utterance strings")

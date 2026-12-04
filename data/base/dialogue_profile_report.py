@@ -221,6 +221,7 @@ def publish(directory, report, manifest, db):
          ((scope, source, info["status"], info["detector"], info["minimum_confidence"])
           for scope, source, metrics in stats for info in [metrics["language_identification"]])),
         ("Language Identification", counts_head, counts_rows(("message_detected_languages", "paragraph_detected_languages",
+                                                "message_detected_language_groups", "paragraph_detected_language_characters",
                                                 "dialogue_detected_language_groups",
                                                 "message_language_confidence_decile",
                                                 "paragraph_language_confidence_decile"))),
@@ -268,6 +269,10 @@ def publish(directory, report, manifest, db):
                row["hamming"], row["jaccard"]) for row in near["examples"])),
         ])
     workbook(directory / "duplication_analysis.xlsx", [
+        ("Cross split", ("split_a", "split_b", "level", "shared_keys", "occurrences_a", "occurrences_b"),
+         ((row["split_a"], row["split_b"], row["level"], row["shared_keys"],
+           row["occurrences_a"], row["occurrences_b"]) for row in report["duplication"]["cross_split"])),
+        ("Benchmark findings", counts_head, counts_rows(("benchmark_match_counts",))),
         ("Groups", (*group, "level", "occurrences", "unique", "duplicate_groups",
                     "duplicate_occurrences", "duplicate_ratio"), duplicates()),
         ("Cross source", ("level", "source_a", "source_b", "shared_keys"),
@@ -302,8 +307,13 @@ def publish(directory, report, manifest, db):
             ("Profile signal overlaps", ("signals", "records"), simulation["profile_signal_combinations"].items()),
         ])
     workbook(directory / "source_distribution.xlsx", [
+        ("Declared provenance", ("source", "license", "url", "revision", "usage_terms", "published_at", "collected_at"),
+         ((item["source"], *(item["upstream_metadata"].get(key) for key in
+                             ("license", "url", "revision", "usage_terms", "published_at", "collected_at")))
+          for item in report["sources"] if item.get("upstream_metadata"))),
         ("Upstream metadata", counts_head,
-         counts_rows(("upstream_present_fields", "upstream_synthetic_declaration"))),
+         counts_rows(("upstream_present_fields", "upstream_synthetic_declaration",
+                      "upstream_toxic", "upstream_redacted"))),
         ("Sources", ("source", "files", "records", "parsed", "parse_failed", "dialogues", "messages",
                      "han_simplified_ratio", "han_traditional_ratio", "latin_script_ratio", "han_latin_script_ratio", "mean_turns",
                      "mean_characters", "mean_content_tokens", "exact_duplicate_ratio", "review_ratio"),
