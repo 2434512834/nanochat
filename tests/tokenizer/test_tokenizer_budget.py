@@ -9,7 +9,7 @@ from scripts.tokenizer import tok_train
 from scripts.tokenizer.reuse_tokenizer import reuse_tokenizer
 from nanochat.tokenizer import tokenizer as tokenizer_module
 
-from nanochat.text import tokenizer_document_window
+from nanochat.tokenizer.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import SUPPORTED_PRETOKENIZERS, split_pattern_for_pretokenizer
 from tasks.tokenizer.tok_eval import EvalText, evaluate_text
 from tasks.tokenizer.tok_eval_gate import load_manifest_eval_texts
@@ -150,6 +150,7 @@ def test_tokenizer_samples_weighted_budgets_in_seeded_order(tmp_path):
     assert sampled != sample(43, paths)
     assert sum(map(len, sampled)) == 9
     args = parse_args(["--vocab-size", "512", "--corpus-manifest", "corpus.json",
+                       "--data-dir", str(tmp_path),
                        "--allow-unaudited-data"])
     assert args.pretokenizer == "qwen3"
 

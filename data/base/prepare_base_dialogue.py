@@ -20,7 +20,7 @@ from data.base.dialogue_profile import DialogueProfile
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
-from nanochat.text import normalize_nfc_whitespace_key, normalize_pretrain_text
+from data.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
 
 
 RULE_VERSION = "nanochat.base_dialogue.v3"

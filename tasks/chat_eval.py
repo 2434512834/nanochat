@@ -673,8 +673,8 @@ def main():
         "-a",
         "--task-name",
         type=str,
-        default=None,
-        help="Task name. Default = all tasks. Use | to split multiple tasks.",
+        required=True,
+        help="Task name, a | separated list, or all for the configured benchmark suite.",
     )
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     parser.add_argument("-m", "--max-new-tokens", type=int, default=512)
@@ -760,7 +760,7 @@ def main():
     if args.chinese_smoke_problems < 1:
         parser.error("--chinese-smoke-problems must be positive")
     task_names, task_problem_limits = resolve_task_plan(
-        args.task_name,
+        None if args.task_name == "all" else args.task_name,
         eval_profile=args.eval_profile,
         include_chinese_gate=args.include_chinese_gate,
         include_university_gate=args.include_university_gate,

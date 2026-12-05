@@ -1,4 +1,4 @@
-"""Shared text-cleaning contracts for training and data preparation.
+"""Shared text-cleaning contracts for corpus preparation and auditing.
 
 The normalizers are intentionally narrower than Unicode NFKC.  They unify
 line endings and full-width ASCII where appropriate without rewriting
@@ -8,15 +8,7 @@ unrelated symbols such as circled numbers, superscripts, or ligatures.
 import re
 import unicodedata
 
-
-def tokenizer_document_window(text, doc_cap, *, rng=None):
-    """Cap tokenizer training text, optionally sampling its start with the caller's seeded RNG."""
-    if isinstance(doc_cap, bool) or not isinstance(doc_cap, int) or doc_cap < 1:
-        raise ValueError("doc_cap must be a positive integer")
-    if not isinstance(text, str):
-        raise ValueError(f"Tokenizer text must be str, got {type(text).__name__}")
-    start = rng.randrange(len(text) - doc_cap + 1) if rng is not None and len(text) > doc_cap else 0
-    return text[start : start + doc_cap]
+from nanochat.tokenizer.text import TOKENIZER_RESERVED_STRINGS
 
 
 TEXT_PROFILE_PROSE = "prose"
@@ -28,19 +20,6 @@ TEXT_PROFILES = (TEXT_PROFILE_PROSE, TEXT_PROFILE_CODE_MATH, TEXT_PROFILE_LAYOUT
 # Protocol spellings are escaped while raw corpus text is cleaned.  They are
 # registered separately as atomic tokenizer tokens and must not survive in
 # ordinary pretraining documents.
-TOKENIZER_RESERVED_STRINGS = (
-    "<|endoftext|>",
-    "<|im_start|>",
-    "<|im_end|>",
-    "<|fim_prefix|>",
-    "<|fim_middle|>",
-    "<|fim_suffix|>",
-    "<|fim_pad|>",
-    "<|repo_name|>",
-    "<|file_sep|>",
-    "<think>",
-    "</think>",
-)
 _TOKENIZER_RESERVED_RE = re.compile(
     "|".join(
         re.escape(token) for token in sorted(TOKENIZER_RESERVED_STRINGS, key=len, reverse=True)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -17,11 +18,19 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from data.text_cleaning import normalize_pretrain_text
+from nanochat.data_loaders.dataset import (
+    MAX_SHARD,
+    index_to_filename,
+    list_parquet_files,
+    select_parquet_paths,
+)
 from nanochat.data_quality.data_catalog import (
     governance_catalog_binding,
     load_verified_data_catalog_snapshot,
@@ -32,8 +41,6 @@ from nanochat.data_quality.data_integrity import (
     stat_signature,
     validate_pretrain_text_parquet_manifest,
 )
-from nanochat.data_loaders.dataset import MAX_SHARD, index_to_filename, list_parquet_files, select_parquet_paths
-from nanochat.model.fim import FIMConfig, apply_fim, rng_for_fim
 from nanochat.fingerprints import (
     canonical_report_fingerprint,
     content_file_entries,
@@ -42,7 +49,7 @@ from nanochat.fingerprints import (
     sha256_file,
     strict_json_loads,
 )
-from nanochat.text import normalize_pretrain_text
+from nanochat.model.fim import FIMConfig, apply_fim, rng_for_fim
 
 SCHEMA = PRETRAIN_TEXT_PARQUET_SCHEMA
 MANIFEST_FILENAME = PRETRAIN_TEXT_PARQUET_MANIFEST
@@ -143,6 +150,11 @@ def parse_args(argv=None):
         help="drop exact duplicates after normalization using a disk-backed index",
     )
     parser.add_argument("--progress-every", type=int, default=100_000)
+    parser.add_argument(
+        "--verify-source-hash",
+        action="store_true",
+        help="Re-read each source to verify its streaming SHA256 before publishing.",
+    )
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
     if args.chars_per_shard < 1 or args.row_group_size < 1:
@@ -243,24 +255,75 @@ def _resolve_output_dir(raw_path: str) -> Path:
     return resolved
 
 
-def _source_records(paths, roles):
-    records = []
-    for path in sorted(paths):
-        before = path.stat()
-        before_signature = stat_signature(before)
-        digest = sha256_file(path)
-        after_signature = stat_signature(path.stat())
-        if after_signature != before_signature:
-            raise RuntimeError(f"source file changed while hashing: {path}")
-        records.append(
-            {
-                "path": str(path),
-                "roles": sorted(roles[path]),
-                "bytes": before.st_size,
-                "sha256": digest,
-            }
-        )
-    return records
+def _source_signature(path):
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"source file disappeared during conversion: {path}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"source is not a regular file: {path}")
+    return stat_signature(info)
+
+
+def _verify_source_signature(path, expected):
+    if _source_signature(path) != expected:
+        raise RuntimeError(f"source file changed during conversion: {path}")
+
+
+@contextmanager
+def _open_pinned_source(path, expected_signature):
+    _verify_source_signature(path, expected_signature)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if stat_signature(os.fstat(handle.fileno())) != expected_signature:
+            raise RuntimeError(f"source file changed before reading: {path}")
+        yield handle
+        if stat_signature(os.fstat(handle.fileno())) != expected_signature:
+            raise RuntimeError(f"source file changed while reading: {path}")
+        _verify_source_signature(path, expected_signature)
+
+
+class _SourceBytes(io.RawIOBase):
+    """Feed raw bytes to the text decoder while hashing that same stream."""
+
+    def __init__(self, handle, digest):
+        super().__init__()
+        self.handle = handle
+        self.digest = digest
+        self.bytes_read = 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        count = self.handle.readinto(buffer)
+        if count:
+            self.bytes_read += count
+            if self.digest is not None:
+                self.digest.update(memoryview(buffer)[:count])
+        return count
+
+
+def _source_records(paths, roles, signatures, digests):
+    return [
+        {
+            "path": str(path),
+            "roles": sorted(roles[path]),
+            "bytes": signatures[path][2],
+            "sha256": digests[path],
+        }
+        for path in paths
+    ]
+
+
+def _rehash_source_snapshots(signatures, digests):
+    for path, signature in signatures.items():
+        digest = hashlib.sha256()
+        with _open_pinned_source(path, signature) as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != digests[path]:
+            raise RuntimeError(f"source SHA256 changed during conversion: {path}")
 
 
 def _load_catalog_token_counter(tokenizer_dir):
@@ -412,39 +475,45 @@ def _json_rows(payload, *, source, text_field):
     raise ValueError(f"{source}: JSON root must be text, an object, or a list")
 
 
-def iter_documents(path: Path, *, text_field: str, txt_mode: str):
+def iter_documents(
+    path: Path, *, text_field: str, txt_mode: str, expected_signature=None, digest=None
+):
+    signature = _source_signature(path) if expected_signature is None else expected_signature
+    with _open_pinned_source(path, signature) as raw:
+        source_bytes = _SourceBytes(raw, digest)
+        with io.TextIOWrapper(io.BufferedReader(source_bytes), encoding="utf-8") as handle:
+            yield from _iter_text_documents(handle, path, text_field=text_field, txt_mode=txt_mode)
+        if source_bytes.bytes_read != signature[2]:
+            raise RuntimeError(f"source byte count changed while reading: {path}")
+
+
+def _iter_text_documents(handle, path, *, text_field, txt_mode):
     suffix = path.suffix.lower()
     if suffix == ".txt":
-        with path.open("r", encoding="utf-8", errors="strict", newline=None) as handle:
-            if txt_mode == "document":
-                yield str(path), handle.read()
-            else:
-                for line_number, line in enumerate(handle, start=1):
-                    # Universal-newline mode guarantees a single trailing "\n"
-                    # for terminated lines.  It is a record separator here, not
-                    # part of the document; preserve every other character.
-                    line = line.removesuffix("\n")
-                    if line.strip():
-                        yield f"{path}:{line_number}", line
+        if txt_mode == "document":
+            yield str(path), handle.read()
+        else:
+            for line_number, line in enumerate(handle, start=1):
+                # Keep the document's layout apart from the universal newline record separator.
+                line = line.removesuffix("\n")
+                if line.strip():
+                    yield f"{path}:{line_number}", line
         return
     if suffix == ".jsonl":
-        with path.open("r", encoding="utf-8", errors="strict") as handle:
-            for line_number, line in enumerate(handle, start=1):
-                if not line.strip():
-                    continue
-                source = f"{path}:{line_number}"
-                row = strict_json_loads(line, source=source)
-                yield source, _extract_text(row, text_field, source=source)
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            source = f"{path}:{line_number}"
+            row = strict_json_loads(line, source=source)
+            yield source, _extract_text(row, text_field, source=source)
         return
-    with path.open("r", encoding="utf-8", errors="strict") as handle:
-        payload = strict_json_loads(handle.read(), source=path)
+    payload = strict_json_loads(handle.read(), source=path)
     for index, row in enumerate(
         _json_rows(payload, source=str(path), text_field=text_field),
         start=1,
     ):
         source = f"{path}:{index}"
         yield source, _extract_text(row, text_field, source=source)
-
 
 class ExactDeduplicator:
     def __init__(self, path: Path, enabled: bool):
@@ -596,10 +665,14 @@ def _write_sources(
     deduplicator,
     args,
     counters,
+    source_signatures,
+    source_digests,
 ):
     for path in sources:
+        file_digest = hashlib.sha256()
         for source, raw_text in iter_documents(
-            path, text_field=args.text_field, txt_mode=args.txt_mode
+            path, text_field=args.text_field, txt_mode=args.txt_mode,
+            expected_signature=source_signatures[path], digest=file_digest,
         ):
             counters["source_documents"] += 1
             try:
@@ -645,6 +718,7 @@ def _write_sources(
                     f"duplicates={counters['duplicates_removed']:,}",
                     flush=True,
                 )
+        source_digests[path] = file_digest.hexdigest()
 
 
 def _write_catalog_sources(
@@ -655,21 +729,18 @@ def _write_catalog_sources(
     deduplicator,
     args,
     counters,
+    source_signatures,
+    source_digests,
 ):
     seen_locations = set()
     for path in context["source_paths"]:
         logical_path = context["logical_by_path"][path]
         expected_snapshot = context["snapshot_by_logical"][logical_path]
         expected_by_line = context["documents_by_path"][logical_path]
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
         file_digest = hashlib.sha256()
         byte_count = 0
         line_count = 0
-        with os.fdopen(descriptor, "rb") as handle:
-            before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                raise ValueError(f"catalog source is not a regular file: {path}")
+        with _open_pinned_source(path, source_signatures[path]) as handle:
             for line_number, raw_line in enumerate(handle, start=1):
                 file_digest.update(raw_line)
                 byte_count += len(raw_line)
@@ -741,17 +812,6 @@ def _write_catalog_sources(
                         f"duplicates={counters['duplicates_removed']:,}",
                         flush=True,
                     )
-            after = os.fstat(handle.fileno())
-        try:
-            path_after = os.stat(path, follow_symlinks=False)
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"catalog source changed during conversion: {path}") from exc
-        if (
-            not stat.S_ISREG(path_after.st_mode)
-            or stat_signature(before) != stat_signature(after)
-            or stat_signature(after) != stat_signature(path_after)
-        ):
-            raise RuntimeError(f"catalog source changed during conversion: {path}")
         actual_snapshot = {
             "logical_path": logical_path,
             "sha256": "sha256:" + file_digest.hexdigest(),
@@ -767,6 +827,8 @@ def _write_catalog_sources(
                 "catalog source byte snapshot differs during conversion: "
                 f"expected={expected_identity}, actual={actual_snapshot}"
             )
+
+        source_digests[path] = file_digest.hexdigest()
 
     expected_locations = {
         (logical_path, line_number)
@@ -953,7 +1015,8 @@ def main(argv=None):
                 document["split"]
             )
     source_paths = tuple(sorted(roles))
-    source_records_before = _source_records(source_paths, roles)
+    source_signatures = {path: _source_signature(path) for path in (*train_sources, *val_sources)}
+    source_digests = {}
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(
@@ -998,6 +1061,8 @@ def main(argv=None):
                 deduplicator=deduplicator,
                 args=args,
                 counters=counters,
+                source_signatures=source_signatures,
+                source_digests=source_digests,
             )
         elif val_sources:
             _write_sources(
@@ -1008,6 +1073,8 @@ def main(argv=None):
                 deduplicator=deduplicator,
                 args=args,
                 counters=counters,
+                source_signatures=source_signatures,
+                source_digests=source_digests,
             )
         if catalog_context is None:
             _write_sources(
@@ -1018,6 +1085,8 @@ def main(argv=None):
                 deduplicator=deduplicator,
                 args=args,
                 counters=counters,
+                source_signatures=source_signatures,
+                source_digests=source_digests,
             )
         train_writer.close()
         val_writer.close()
@@ -1025,24 +1094,10 @@ def main(argv=None):
         if dedup_path.exists():
             dedup_path.unlink()
 
-        source_records_after = _source_records(source_paths, roles)
-        if source_records_after != source_records_before:
-            raise RuntimeError("source files changed during conversion; refusing to publish")
-        # Re-discover directory roots to catch files added or removed while the
-        # conversion was running, not just modifications to frozen paths.
-        rediscovered_train, _ = discover_sources(args.train_input, output_dir=output_dir)
-        rediscovered_val = ()
-        if args.val_input:
-            rediscovered_val, _ = discover_sources(args.val_input, output_dir=output_dir)
-        if set(rediscovered_train) != set(train_sources) or set(rediscovered_val) != set(
-            val_sources
-        ):
-            raise RuntimeError("source file set changed during conversion; refusing to publish")
-
         output_entries, output_fingerprint = _validate_generated(staging_dir)
         manifest = {
             "schema": SCHEMA,
-            "source_files": source_records_before,
+            "source_files": _source_records(source_paths, roles, source_signatures, source_digests),
             "source_documents": counters["source_documents"],
             "text_field": args.text_field,
             "txt_mode": args.txt_mode,
@@ -1108,6 +1163,21 @@ def main(argv=None):
         staged_identity = validate_pretrain_text_parquet_manifest(staging_dir)
         if staged_identity is None:
             raise RuntimeError("generated custom pretrain manifest was not authenticated")
+        if args.verify_source_hash:
+            _rehash_source_snapshots(source_signatures, source_digests)
+        # Re-discover directory roots to catch files added or removed while the
+        # conversion was running, not just modifications to frozen paths.
+        rediscovered_train, _ = discover_sources(args.train_input, output_dir=output_dir)
+        rediscovered_val = ()
+        if args.val_input:
+            rediscovered_val, _ = discover_sources(args.val_input, output_dir=output_dir)
+        if set(rediscovered_train) != set(train_sources) or set(rediscovered_val) != set(
+            val_sources
+        ):
+            raise RuntimeError("source file set changed during conversion; refusing to publish")
+
+        for path, signature in source_signatures.items():
+            _verify_source_signature(path, signature)
         _publish(
             staging_dir,
             output_dir,

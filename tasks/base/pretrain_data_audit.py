@@ -27,7 +27,6 @@ from nanochat.data_quality.data_integrity import validate_pretrain_text_parquet_
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.data_quality.data_value import document_value_signals
 from nanochat.data_loaders.dataset import (
-    DATA_DIR,
     MAX_SHARD,
     list_parquet_files,
     select_parquet_paths,
@@ -50,9 +49,9 @@ from nanochat.fingerprints import (
     validate_report_fingerprint,
 )
 from nanochat.runtime.paths import get_base_dir
-from nanochat.text import normalize_nfc_casefold_key as normalize_text
-from nanochat.text import semantic_text_key
-from nanochat.tokenizer.tokenizer import TOKENIZER_ADDED_TOKENS, RustBPETokenizer, count_han_chars
+from data.text_cleaning import normalize_nfc_casefold_key as normalize_text
+from data.text_cleaning import semantic_text_key
+from nanochat.tokenizer.tokenizer import TOKENIZER_ADDED_TOKENS, load_tokenizer_from_dir, count_han_chars
 
 AUDIT_SCHEMA = "nanochat.pretrain_data_audit.v3"
 SIMHASH_BITS = 64
@@ -1495,7 +1494,7 @@ def split_quality_gate(split_report):
 
 
 def build_audit_report(
-    data_dir=None,
+    data_dir,
     *,
     max_train_shards=16,
     max_row_groups_per_shard=4,
@@ -1531,7 +1530,7 @@ def build_audit_report(
     ):
         raise ValueError("row_batch_size must be a positive integer")
     parquet_paths = list_parquet_files(data_dir=data_dir)
-    fingerprint_root = data_dir or DATA_DIR
+    fingerprint_root = data_dir
     data_fingerprint, fingerprint_entries = fingerprint_parquet_files(
         parquet_paths,
         root=fingerprint_root,
@@ -1682,7 +1681,7 @@ def build_audit_report(
         "ok": blocking_issues == 0,
         "blocking_issue_count": blocking_issues,
         "warning_count": warning_count,
-        "data_dir": str(data_dir or DATA_DIR),
+        "data_dir": str(data_dir),
         "data_fingerprint": data_fingerprint,
         "data_fingerprint_algorithm": "sha256-relative-path-split-content-v2",
         "data_fingerprint_file_count": len(fingerprint_entries),
@@ -1938,7 +1937,7 @@ def _preflight_cli_paths(args):
     """Reject input/output aliases and destructive report publication early."""
     if not args.output:
         return
-    data_dir = Path(args.data_dir or DATA_DIR).expanduser()
+    data_dir = Path(args.data_dir).expanduser()
     paths = {
         "data directory": data_dir,
         "report output": args.output,
@@ -1971,8 +1970,8 @@ def build_arg_parser():
     parser.add_argument(
         "--data-dir",
         type=str,
-        default="",
-        help="parquet shard directory; default uses nanochat.dataset.DATA_DIR",
+        required=True,
+        help="parquet shard directory",
     )
     parser.add_argument(
         "--max-train-shards",
@@ -2124,12 +2123,12 @@ def main(argv=None):
         args.max_train_shards = 0
         args.max_row_groups_per_shard = 0
         args.max_docs_per_split = 0
-    tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir) if args.tokenizer_dir else None
+    tokenizer = load_tokenizer_from_dir(args.tokenizer_dir)[0] if args.tokenizer_dir else None
     tokenizer_fingerprint_value = tokenizer.semantic_fingerprint if tokenizer is not None else None
     if tokenizer is not None and not isinstance(tokenizer_fingerprint_value, str):
         raise RuntimeError("loaded tokenizer has no authenticated semantic fingerprint")
     report = build_audit_report(
-        data_dir=args.data_dir or None,
+        data_dir=args.data_dir,
         max_train_shards=args.max_train_shards,
         max_row_groups_per_shard=args.max_row_groups_per_shard,
         max_docs_per_split=args.max_docs_per_split,

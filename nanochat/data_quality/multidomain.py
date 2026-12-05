@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from data.parquet_records import iter_records as iter_parquet_records
-from nanochat.text import semantic_text_key, validate_text_characters
+from data.text_cleaning import semantic_text_key, validate_text_characters
 
 from nanochat.fingerprints import (
     require_unchanged_file_snapshot,

@@ -35,7 +35,7 @@ from nanochat.fingerprints import (
     is_sha256_fingerprint,
     strict_json_loads,
 )
-from nanochat.text import normalize_nfc_casefold_key, normalize_pretrain_text
+from data.text_cleaning import normalize_nfc_casefold_key, normalize_pretrain_text
 
 DATA_CATALOG_SCHEMA = "nanochat.data_catalog.v2"
 TRAINING_MANIFEST_SCHEMA = "nanochat.training_data_manifest.v1"

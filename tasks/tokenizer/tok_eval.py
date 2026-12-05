@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from nanochat.data_loaders.dataset import (
-    DATA_DIR,
     iter_parquet_paths_batched,
     list_parquet_files,
     select_parquet_paths,
@@ -23,7 +22,7 @@ from nanochat.report_artifacts import (
     validate_output_target,
 )
 from nanochat.tokenizer.tokenizer import (
-    RustBPETokenizer,
+    load_tokenizer_from_dir,
     count_han_chars,
     math_context_report,
     resolve_tokenizer_dir,
@@ -225,6 +224,7 @@ def parse_args(argv=None):
         action="store_true",
         help="Evaluate only fixed probe texts; useful before downloading ClimbMix shards.",
     )
+    parser.add_argument("--tokenizer-type", choices=("bpe", "word"))
     parser.add_argument(
         "--tokenizer-dir", type=str, default="", help="Explicit tokenizer artifact directory"
     )
@@ -245,7 +245,10 @@ def parse_args(argv=None):
         action="store_true",
         help="Make the optional math atomic/context capability a required, exit-code-bearing check",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.skip_dataset and not args.data_dir:
+        parser.error("specify --data-dir or use --skip-dataset for fixed probes only")
+    return args
 
 
 def _sample_split_documents(paths, *, seed):
@@ -263,8 +266,8 @@ def _sample_split_documents(paths, *, seed):
     return documents
 
 
-def dataset_eval_texts(data_dir=""):
-    paths = list_parquet_files(data_dir or None)
+def dataset_eval_texts(data_dir):
+    paths = list_parquet_files(data_dir)
     # Cover deterministically shuffled row groups across the corpus instead of
     # labelling the first train/val row groups as representative held-out data.
     train_docs = _sample_split_documents(
@@ -324,8 +327,6 @@ def evaluate_text_with_ids(tokenizer, eval_text):
         "name": eval_text.name,
         "group": eval_text.group,
         "raw_text_sha256": raw_text_sha256,
-        "normalized_text_sha256": raw_text_sha256,
-        "input_was_normalized": False,
         "bytes": byte_count,
         "chars": char_count,
         "han_chars": han_count,
@@ -456,11 +457,9 @@ def print_token_diagnostics(diagnostics):
 
 def main(argv=None):
     args = parse_args(argv)
-    if args.tokenizer_dir:
-        tokenizer_dir = resolve_tokenizer_dir(args.tokenizer_dir)
-    else:
-        # Resolve the default artifact directory once for the complete run.
-        tokenizer_dir = resolve_tokenizer_dir()
+    tokenizer_dir = resolve_tokenizer_dir(
+        args.tokenizer_dir or None, tokenizer_type=args.tokenizer_type
+    )
     tokenizer_dir = str(Path(tokenizer_dir).resolve())
     if args.output:
         paths = {
@@ -473,13 +472,13 @@ def main(argv=None):
                 if path.is_file():
                     paths[f"tokenizer input file {index}"] = path
         if not args.skip_dataset:
-            data_dir = Path(args.data_dir or DATA_DIR).expanduser()
+            data_dir = Path(args.data_dir).expanduser()
             paths["dataset directory"] = data_dir
             for index, path in enumerate(list_parquet_files(str(data_dir))):
                 paths[f"dataset input shard {index}"] = path
         ensure_distinct_paths(paths)
         validate_output_target(args.output, overwrite=args.overwrite)
-    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+    tokenizer = load_tokenizer_from_dir(tokenizer_dir)[0]
     print("\nVocab sizes:")
     print(f"Ours: {tokenizer.get_vocab_size()}")
 

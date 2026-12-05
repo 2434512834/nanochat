@@ -13,7 +13,7 @@ from nanochat.report_artifacts import (
     validate_output_target,
 )
 from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
-from tasks.local_sft import iter_records, normalize_record
+from data.sft.records import iter_records, normalize_record
 
 
 def main(argv=None):

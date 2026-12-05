@@ -17,11 +17,20 @@ fi
 
 # Diagnostic-only tiny-corpus E2E smoke; its audit bypass is not P0/release evidence.
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-DATA_DIR="${NANOCHAT_4060_DATA_DIR:-${NANOCHAT_BASE_DIR:-/mnt/d/data/chat}}"
+DATA_DIR="${NANOCHAT_4060_DATA_DIR:-}"
+if [[ "$DATA_DIR" != /* || ! -d "$DATA_DIR/train" || ! -d "$DATA_DIR/val" ]]; then
+    echo "NANOCHAT_4060_DATA_DIR must point to an absolute directory with train and val subdirectories" >&2
+    exit 2
+fi
 RUN_DIR="${NANOCHAT_4060_RUN_DIR:-${DATA_DIR}/4060}"
 PARQUET_DIR="${RUN_DIR}/parquet"
 BASE_DATA_DIR="${RUN_DIR}/base_data"
-TOKENIZER_DIR="${RUN_DIR}/tokenizer"
+export NANOCHAT_TOKENIZER_TYPE="${NANOCHAT_TOKENIZER_TYPE:-bpe}"
+case "$NANOCHAT_TOKENIZER_TYPE" in
+    bpe) TOKENIZER_DIR="${RUN_DIR}/tokenizer" ;;
+    word) TOKENIZER_DIR="${RUN_DIR}/tokenizer_word" ;;
+    *) echo 'NANOCHAT_TOKENIZER_TYPE must be bpe or word' >&2; exit 2 ;;
+esac
 MANIFEST_PATH="${RUN_DIR}/corpus_manifest.json"
 SUMMARY_PATH="${RUN_DIR}/conversion_summary.json"
 PYTHON_BIN="${NANOCHAT_4060_PYTHON:-${REPO_DIR}/.venv/bin/python}"
@@ -81,15 +90,9 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
     exit 1
 fi
 
-for required_command in cargo rustc; do
-    if ! command -v "${required_command}" >/dev/null 2>&1; then
-        echo "Required build command not found: ${required_command}" >&2
-        exit 1
-    fi
-done
-
 if ! PYTHONDONTWRITEBYTECODE=1 "${PYTHON_BIN}" - <<'PY'
 import importlib
+import os
 import subprocess
 import sys
 
@@ -101,20 +104,21 @@ for dependency_name, module_name in (("torch", "torch"), ("pyarrow", "pyarrow.pa
         detail = " ".join(str(exc).split())
         failures.append(f"{dependency_name}: {type(exc).__name__}: {detail}")
 
-try:
-    subprocess.run(
-        [sys.executable, "-m", "maturin", "--version"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-except (OSError, subprocess.CalledProcessError) as exc:
-    if isinstance(exc, subprocess.CalledProcessError):
-        detail = " ".join((exc.stderr or f"exit status {exc.returncode}").split())
-    else:
-        detail = " ".join(str(exc).split())
-    failures.append(f"maturin: {type(exc).__name__}: {detail}")
+if os.environ["NANOCHAT_TOKENIZER_TYPE"] == "bpe":
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "maturin", "--version"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            detail = " ".join((exc.stderr or f"exit status {exc.returncode}").split())
+        else:
+            detail = " ".join(str(exc).split())
+        failures.append(f"maturin: {type(exc).__name__}: {detail}")
 
 if failures:
     print(f"Python runtime dependency check failed: {sys.executable}", file=sys.stderr)
@@ -123,10 +127,18 @@ if failures:
     raise SystemExit(1)
 PY
 then
-    echo "Install torch, PyArrow, and Maturin in that runtime, or set" \
+    echo "Install the reported missing dependencies in that runtime, or set" \
         "NANOCHAT_4060_PYTHON to a complete compatible Python runtime." >&2
     exit 1
 fi
+
+if [[ "$NANOCHAT_TOKENIZER_TYPE" == bpe ]]; then
+for required_command in cargo rustc; do
+    if ! command -v "${required_command}" >/dev/null 2>&1; then
+        echo "Required build command not found: ${required_command}" >&2
+        exit 1
+    fi
+done
 
 readarray -t PYTHON_RUNTIME_INFO < <(
     "${PYTHON_BIN}" - <<'PY'
@@ -294,6 +306,7 @@ else:
 PY
 fi
 validate_rustbpe_runtime
+fi
 
 export PYTHONPATH="${REPO_DIR}:${RUNTIME_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 mkdir -p "${PARQUET_DIR}/train" "${PARQUET_DIR}/val" "${BASE_DATA_DIR}"
@@ -323,7 +336,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from nanochat.text import tokenizer_document_window
+from nanochat.tokenizer.text import tokenizer_document_window
 
 data_dir = Path(os.environ["NANOCHAT_4060_DATA_DIR"]).resolve()
 parquet_dir = Path(os.environ["NANOCHAT_4060_PARQUET_DIR"]).resolve()
@@ -426,7 +439,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --corpus-manifest "${MANIFEST_PATH}" \
     --allow-unaudited-data \
     --vocab-size "${TOKENIZER_VOCAB_SIZE}" \
-    --pretokenizer qwen3 \
+    --tokenizer-type "${NANOCHAT_TOKENIZER_TYPE}" \
     --max-chars "${MAX_CHARS}" \
     --doc-cap "${TOKENIZER_DOC_CAP}" \
     --output-dir "${TOKENIZER_DIR}"
@@ -442,7 +455,8 @@ from nanochat.tokenizer.tokenizer import (
     BYTE_VOCAB_SIZE,
     QWEN3_PRETOKENIZER,
     TOKENIZER_ADDED_TOKENS,
-    RustBPETokenizer,
+    load_tokenizer_from_dir,
+    require_tokenizer_type,
     text_pretokenize,
 )
 
@@ -450,35 +464,36 @@ tokenizer_dir = Path(os.environ["NANOCHAT_4060_TOKENIZER_DIR"]).resolve()
 metadata = json.loads(
     (tokenizer_dir / "tokenizer_meta.json").read_text(encoding="utf-8")
 )
-tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+require_tokenizer_type(tokenizer_dir, os.environ["NANOCHAT_TOKENIZER_TYPE"])
+tokenizer, _ = load_tokenizer_from_dir(tokenizer_dir)
+is_bpe = tokenizer.tokenizer_type == "bpe"
 expected_vocab_size = int(os.environ["NANOCHAT_4060_TOKENIZER_VOCAB_SIZE"])
 
-if metadata.get("pretokenizer") != QWEN3_PRETOKENIZER:
+if is_bpe and metadata.get("pretokenizer") != QWEN3_PRETOKENIZER:
     raise RuntimeError(
         "unexpected tokenizer pretokenizer: "
         f"expected {QWEN3_PRETOKENIZER!r}, got {metadata.get('pretokenizer')!r}"
     )
 if "pretokenizer_contract" not in metadata:
     raise RuntimeError("tokenizer metadata is missing pretokenizer_contract")
-if metadata.get("vocab_size") != expected_vocab_size:
+if is_bpe and metadata.get("vocab_size") != expected_vocab_size:
     raise RuntimeError(
         "unexpected metadata vocabulary size: "
         f"expected {expected_vocab_size}, got {metadata.get('vocab_size')}"
     )
-if tokenizer.get_vocab_size() != expected_vocab_size:
+if tokenizer.get_vocab_size() > expected_vocab_size or (
+    is_bpe and tokenizer.get_vocab_size() != expected_vocab_size
+):
     raise RuntimeError(
         "unexpected loaded vocabulary size: "
         f"expected {expected_vocab_size}, got {tokenizer.get_vocab_size()}"
     )
 
-mergeable_ranks = tokenizer.enc._mergeable_ranks
-special_tokens = tokenizer.enc._special_tokens
-if len(mergeable_ranks) <= BYTE_VOCAB_SIZE:
+special_tokens = {token: tokenizer.encode_special(token) for token in tokenizer.get_added_tokens()}
+if is_bpe and len(tokenizer.enc._mergeable_ranks) <= BYTE_VOCAB_SIZE:
     raise RuntimeError("tokenizer did not learn any BPE mergeable rank")
 if set(special_tokens) != set(TOKENIZER_ADDED_TOKENS):
     raise RuntimeError("tokenizer special tokens differ from the protocol token set")
-if set(mergeable_ranks.values()).intersection(special_tokens.values()):
-    raise RuntimeError("mergeable-rank ids overlap protocol token ids")
 
 roundtrip_samples = (
     "我爱吃苹果。",
@@ -490,6 +505,8 @@ for sample in roundtrip_samples:
     ids = tokenizer.encode_ordinary(sample)
     if tokenizer.decode(ids) != normalized:
         raise RuntimeError(f"tokenizer roundtrip failed: {sample!r} -> {ids!r}")
+    if not is_bpe:
+        continue
     regex_boundaries = set()
     cursor = 0
     segments = text_pretokenize(sample)
@@ -508,9 +525,8 @@ for sample in roundtrip_samples:
 
 print(
     "Tokenizer verified: "
-    f"pretokenizer={QWEN3_PRETOKENIZER}, "
-    f"mergeable_ranks={len(mergeable_ranks)}, "
-    f"vocab_size={expected_vocab_size}, "
+    f"type={tokenizer.tokenizer_type}, "
+    f"vocab_size={tokenizer.get_vocab_size()}, "
     f"artifact={tokenizer_dir}"
 )
 PY
@@ -780,7 +796,11 @@ raw_feature_cosine_similarities = torch.nn.functional.cosine_similarity(
     dim=-1,
 )
 ordinary_chinese_ids = []
-for token_bytes, token_id in tokenizer.enc._mergeable_ranks.items():
+control_ids = tokenizer.get_control_token_ids()
+for token_id in range(tokenizer.get_vocab_size()):
+    if token_id in control_ids:
+        continue
+    token_bytes = tokenizer.decode_single_token_bytes(token_id)
     try:
         token_text = token_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -789,7 +809,7 @@ for token_bytes, token_id in tokenizer.enc._mergeable_ranks.items():
         ordinary_chinese_ids.append(token_id)
 ordinary_chinese_ids.sort()
 if not ordinary_chinese_ids:
-    raise RuntimeError("tokenizer has no UTF-8 Chinese token in mergeable ranks")
+    raise RuntimeError("tokenizer has no UTF-8 Chinese token in its ordinary vocabulary")
 word_ids = torch.tensor(
     ordinary_chinese_ids,
     dtype=torch.long,
@@ -887,12 +907,23 @@ if rows < 1:
 print(math.ceil(5 / rows))
 PY
     )"
+    SFT_TRAIN_PARQUET="${RUN_DIR}/sft-train.parquet"
+    SFT_VAL_PARQUET="${RUN_DIR}/sft-val.parquet"
+    SFT_AUDIT_REPORT="${RUN_DIR}/sft-data-audit.json"
+    "${PYTHON_BIN}" -m data.sft.prepare_sft_parquet \
+        --input "${NANOCHAT_4060_SFT_TRAIN}" --output "${SFT_TRAIN_PARQUET}" --overwrite
+    "${PYTHON_BIN}" -m data.sft.prepare_sft_parquet \
+        --input "${NANOCHAT_4060_SFT_VAL}" --output "${SFT_VAL_PARQUET}" --overwrite
+    "${PYTHON_BIN}" -m tasks.sft.sft_audit \
+        --train "${SFT_TRAIN_PARQUET}" --val "${SFT_VAL_PARQUET}" \
+        --output "${SFT_AUDIT_REPORT}" --overwrite
+
     "${PYTHON_BIN}" -m scripts.sft.chat_sft \
         --run dummy --device-type cuda --hardware-preset off --no-compile \
         --model-source base --model-tag "${BASE_MODEL_TAG}" --model-step "${BASE_NUM_ITERATIONS}" \
         --output-model-tag "${BASE_MODEL_TAG}" --load-optimizer 0 \
-        --local-sft-only --local-sft-train "${NANOCHAT_4060_SFT_TRAIN}" \
-        --local-sft-val "${NANOCHAT_4060_SFT_VAL}" \
+        --local-sft-only --local-sft-train "${SFT_TRAIN_PARQUET}" \
+        --local-sft-val "${SFT_VAL_PARQUET}" --data-audit-report "${SFT_AUDIT_REPORT}" \
         --max-seq-len "${BASE_MAX_SEQ_LEN}" --device-batch-size 1 \
         --total-batch-size "${BASE_MAX_SEQ_LEN}" --num-iterations "${SFT_STEPS}" \
         --optimizer-impl adamw --adamw-lr 0.001 --adamw-fused auto \

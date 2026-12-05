@@ -13,12 +13,16 @@ Required for all profiles:
   NANOCHAT_TOKENIZER_AUDIT    Full pretraining corpus audit for tokenizer training
   NANOCHAT_CONTAMINATION_REFERENCE  Benchmark JSONL unless a BASE audit is supplied
 
+Required for chat profiles: set NANOCHAT_DIALOGUE_INPUT or NANOCHAT_SFT_MIXTURE.
+
 Optional:
+  NANOCHAT_TOKENIZER_TYPE     bpe (default) or word (local experiment)
   NANOCHAT_TOKENIZER_DIR      Copy an existing tokenizer bundle (manifest and tokenizer audit then optional)
   NANOCHAT_TOKENIZER_EVAL_MANIFEST  Optional independent quality-gate evaluation manifest
   NANOCHAT_REQUIRE_MATH_CONTEXT    Require math atomic/context checks (default: 0)
   NANOCHAT_BASE_AUDIT         Reuse a P0 audit bound to the selected tokenizer and BASE data
   NANOCHAT_SFT_MIXTURE        SFT mixture JSON
+  NANOCHAT_CHAT_EVAL_TASKS    SFT benchmark tasks (use | to separate names, or all)
   NANOCHAT_SFT_AUDIT          SFT audit for local mixture inputs
   NANOCHAT_DIALOGUE_INPUT    Raw multi-turn JSON/JSONL/JSONL.GZ/Parquet for local SFT
   NANOCHAT_DIALOGUE_FORMAT   auto (default), lccc, or belle-multiturn
@@ -64,6 +68,12 @@ fi
 dry_run=0
 if [[ "${1:-}" == --dry-run ]]; then dry_run=1; fi
 python_bin="${NANOCHAT_PYTHON:-python}"
+export NANOCHAT_TOKENIZER_TYPE="${NANOCHAT_TOKENIZER_TYPE:-bpe}"
+case "$NANOCHAT_TOKENIZER_TYPE" in
+    bpe) tokenizer_slot=tokenizer ;;
+    word) tokenizer_slot=tokenizer_word ;;
+    *) echo 'NANOCHAT_TOKENIZER_TYPE must be bpe or word' >&2; exit 2 ;;
+esac
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 require_input() {
@@ -113,6 +123,14 @@ fi
 sft_args=()
 dialogue_input="${NANOCHAT_DIALOGUE_INPUT:-}"
 if [[ "$mode" == chat ]]; then
+    if [[ -z "$dialogue_input" && -z "${NANOCHAT_SFT_MIXTURE:-}" ]]; then
+        if (( dry_run )); then
+            NANOCHAT_SFT_MIXTURE=/example/NANOCHAT_SFT_MIXTURE
+        else
+            echo "Set NANOCHAT_DIALOGUE_INPUT or NANOCHAT_SFT_MIXTURE for SFT training" >&2
+            exit 2
+        fi
+    fi
     if [[ -n "$dialogue_input" ]]; then
         if [[ -n "${NANOCHAT_SFT_MIXTURE:-}" || -n "${NANOCHAT_SFT_AUDIT:-}" ]]; then
             echo "NANOCHAT_DIALOGUE_INPUT prepares and audits its own local SFT data" >&2
@@ -134,7 +152,7 @@ export NANOCHAT_BASE_DIR
 run mkdir -p -- "$(dirname -- "$NANOCHAT_BASE_DIR")"
 run mkdir -- "$NANOCHAT_BASE_DIR"
 run mkdir -- "$NANOCHAT_BASE_DIR/.launcher"
-tokenizer_dir="$NANOCHAT_BASE_DIR/tokenizer"
+tokenizer_dir="$NANOCHAT_BASE_DIR/$tokenizer_slot"
 report_dir="$NANOCHAT_BASE_DIR/.launcher"
 if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
     dialogue_dir="$NANOCHAT_BASE_DIR/dialogue"
@@ -150,10 +168,13 @@ if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
 else
     run "$python_bin" -m scripts.tokenizer.tok_train --data-dir "$NANOCHAT_DATA_DIR" \
         --corpus-manifest "$NANOCHAT_CORPUS_MANIFEST" --data-audit-report "$NANOCHAT_TOKENIZER_AUDIT" \
-        --vocab-size "$vocab" --max-chars "$chars" --output-dir "$tokenizer_dir"
+        --tokenizer-type "$NANOCHAT_TOKENIZER_TYPE" --vocab-size "$vocab" --max-chars "$chars" --output-dir "$tokenizer_dir"
 fi
 run "$python_bin" -m scripts.evaluation.tok_eval --tokenizer-dir "$tokenizer_dir" \
     --data-dir "$NANOCHAT_DATA_DIR" --output "$report_dir/tokenizer.json" "${math_args[@]}"
+if [[ "$NANOCHAT_TOKENIZER_TYPE" == word ]]; then
+    gate_args+=(--roundtrip-only)
+fi
 run "$python_bin" -m scripts.evaluation.tok_eval_gate --tokenizer-dir "$tokenizer_dir" \
     --output "$report_dir/tokenizer-gate.json" "${gate_args[@]}"
 
@@ -197,8 +218,9 @@ case "$mode" in
             run "$python_bin" -m scripts.evaluation.dialogue_eval --model-tag "$profile" \
                 --input "$dialogue_dir/val.jsonl" --device-type "$device" \
                 --output "$report_dir/dialogue-generation.json"
-        else
+        elif [[ -n "${NANOCHAT_CHAT_EVAL_TASKS:-}" ]]; then
             run "$python_bin" -m scripts.evaluation.chat_eval --source sft --model-tag "$profile" \
+                --task-name "$NANOCHAT_CHAT_EVAL_TASKS" \
                 --device-type "$device" --batch-size "$batch" --max-problems 16 \
                 --max-new-tokens 64 --output "$report_dir/chat.json"
         fi

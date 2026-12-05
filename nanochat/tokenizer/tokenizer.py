@@ -4,7 +4,6 @@ import copy
 import json
 import os
 import struct
-import unicodedata
 from collections import Counter
 from collections.abc import Collection
 from functools import lru_cache
@@ -16,11 +15,13 @@ import tiktoken
 from chat.chat_protocol import ChatProtocolMixin
 from nanochat.fingerprints import (
     TOKENIZER_SIDECAR_IDENTITY_SCHEMA,
+    WORD_VOCAB_FILES,
+    strict_json_loads,
     require_unchanged_file_snapshot,
     snapshot_tokenizer_sidecars,
     stable_file_snapshot,
 )
-from nanochat.text import TOKENIZER_RESERVED_STRINGS
+from nanochat.tokenizer.text import TOKENIZER_RESERVED_STRINGS
 
 # Qwen3 protocol token strings. Their order and AddedToken descriptors match
 # Qwen3, while ids are assigned after merge ranks learned from the local corpus.
@@ -79,13 +80,12 @@ SPLIT_PATTERN = QWEN3_SPLIT_PATTERN
 
 QWEN3_PRETOKENIZER = "qwen3"
 SUPPORTED_PRETOKENIZERS = frozenset((QWEN3_PRETOKENIZER,))
-TEXT_NORMALIZATION = "none"
 BYTE_VOCAB_SIZE = 256
 MAX_U32 = (1 << 32) - 1
 MAX_U64 = (1 << 64) - 1
 TOKEN_BYTES_FILE = "token_bytes.i32le"
 TOKEN_BYTES_FORMAT = "little_endian_int32_v1"
-TOKENIZER_METADATA_SCHEMA = "nanochat.tokenizer.v4"
+TOKENIZER_METADATA_SCHEMA = "nanochat.tokenizer.v5"
 TOKENIZER_DEFAULT_SLOT = "tokenizer"
 
 
@@ -137,9 +137,8 @@ def expected_pretokenizer_contract(pretokenizer):
     """Return the exact preprocessing identity stored with every tokenizer."""
     if pretokenizer == QWEN3_PRETOKENIZER:
         return {
-            "schema": "nanochat.qwen3_regex_contract.v1",
+            "schema": "nanochat.qwen3_regex_contract.v2",
             "algorithm": QWEN3_PRETOKENIZER,
-            "normalization": TEXT_NORMALIZATION,
             "regex_pattern": QWEN3_SPLIT_PATTERN,
             "training_split_pattern": QWEN3_SPLIT_PATTERN,
             "output_stage": "bpe_mergeable_ranks",
@@ -150,35 +149,13 @@ def expected_pretokenizer_contract(pretokenizer):
     )
 
 
-def validate_text_tokenizer_contract(
-    split_pattern,
-    normalization,
-    pretokenizer,
-):
-    """Require one explicit, reproducible normalizer/pretokenizer contract."""
-    expected = {
-        "split_pattern": split_pattern_for_pretokenizer(pretokenizer),
-        "normalization": TEXT_NORMALIZATION,
-        "pretokenizer": pretokenizer,
-    }
-    actual = {
-        "split_pattern": split_pattern,
-        "normalization": normalization,
-        "pretokenizer": pretokenizer,
-    }
-    mismatches = {
-        name: (actual[name], wanted) for name, wanted in expected.items() if actual[name] != wanted
-    }
-    if mismatches:
-        details = ", ".join(
-            f"{name}={value!r}, expected {wanted!r}" for name, (value, wanted) in mismatches.items()
+def validate_text_tokenizer_contract(split_pattern, pretokenizer):
+    expected = split_pattern_for_pretokenizer(pretokenizer)
+    if split_pattern != expected:
+        raise ValueError(
+            f"Qwen3 text tokenizer contract mismatch: split_pattern={split_pattern!r}, "
+            f"expected {expected!r}"
         )
-        contract_name = (
-            "Qwen3 text tokenizer contract"
-            if pretokenizer == QWEN3_PRETOKENIZER
-            else "Text tokenizer contract"
-        )
-        raise ValueError(f"{contract_name} mismatch: {details}")
 
 
 def text_pretokenize(text):
@@ -341,7 +318,7 @@ def _math_atomic_probe_row(tokenizer, text):
     if b"".join(token_pieces) != encoded:
         return {
             "text": text,
-            "normalized_text": text,
+            "text": text,
             "token_ids": token_ids,
             "atomic": False,
             "target_characters": 0,
@@ -385,7 +362,7 @@ def _math_atomic_probe_row(tokenizer, text):
         byte_start = byte_end
     return {
         "text": text,
-        "normalized_text": text,
+        "text": text,
         "token_ids": token_ids,
         "atomic": target_count > 0 and not failed,
         "target_characters": target_count,
@@ -398,7 +375,7 @@ def math_context_report(tokenizer):
     """Report math atom coverage without changing tokenizer encode semantics."""
     char_rows = []
     for char in MATH_CONTEXT_REQUIRED_CHARACTERS:
-        ids = tokenizer.enc.encode_ordinary(char)
+        ids = tokenizer.encode_ordinary(char)
         atomic = len(ids) == 1 and tokenizer.decode_single_token_bytes(ids[0]) == char.encode(
             "utf-8"
         )
@@ -444,24 +421,13 @@ def _load_rustbpe_training_backend():
     return rustbpe
 
 
-class RustBPETokenizer(ChatProtocolMixin):
-    """Frozen tiktoken runtime with an explicit offline RustBPE training entrypoint.
+class TokenizerRuntime(ChatProtocolMixin):
+    """Shared encoding, chat protocol, and artifact identity interface."""
 
-    ``train_from_iterator`` is the only stage that observes corpus frequencies
-    and learns merge ranks. Constructing, loading, and encoding with an instance
-    use those fixed ranks and never update tokenizer state.
-    """
+    normalization = "none"
 
-    def __init__(
-        self,
-        enc,
-        *,
-        normalization=TEXT_NORMALIZATION,
-        pretokenizer=QWEN3_PRETOKENIZER,
-        pretokenizer_contract=None,
-    ):
+    def _init_runtime(self, enc, pretokenizer):
         self.enc = enc
-        self.normalization = normalization
         self.pretokenizer = pretokenizer
         self._native_training_stats = None
         self.__artifact_dir = None
@@ -476,283 +442,8 @@ class RustBPETokenizer(ChatProtocolMixin):
                 f"found={sorted(available_special_names)}, "
                 f"expected={sorted(expected_special_names)}"
             )
-        validate_text_tokenizer_contract(
-            enc._pat_str,
-            self.normalization,
-            self.pretokenizer,
-        )
-        expected_contract = expected_pretokenizer_contract(self.pretokenizer)
-        if pretokenizer_contract is None:
-            pretokenizer_contract = expected_contract
-        if pretokenizer_contract != expected_contract:
-            raise ValueError(
-                "tokenizer pretokenizer_contract mismatch: "
-                f"found={pretokenizer_contract!r}, expected={expected_contract!r}"
-            )
-        self.pretokenizer_contract = copy.deepcopy(expected_contract)
         self._atomic_added_tokens = TOKENIZER_ADDED_TOKENS
         self.bos_token_id = self.encode_special("<|endoftext|>")
-
-    @classmethod
-    def train_from_iterator(
-        cls,
-        text_iterator,
-        vocab_size,
-        *,
-        memory_limit_bytes=None,
-        pretokenizer=QWEN3_PRETOKENIZER,
-        buffer_size=8192,
-    ):
-        """Train from corpus documents using their original text."""
-        if isinstance(text_iterator, str):
-            raise ValueError("text_iterator must be an iterable of documents, not a single string")
-        if isinstance(vocab_size, bool) or not isinstance(vocab_size, int):
-            raise ValueError("vocab_size must be an integer")
-        if vocab_size > MAX_U32:
-            raise ValueError(f"vocab_size must be <= {MAX_U32}, got {vocab_size}")
-        added_tokens = TOKENIZER_ADDED_TOKENS
-        vocab_size_no_special = vocab_size - len(added_tokens)
-        if vocab_size_no_special <= BYTE_VOCAB_SIZE:
-            minimum = BYTE_VOCAB_SIZE + len(added_tokens) + 1
-            raise ValueError(
-                "Tokenizer training requires at least one learned merge; "
-                f"vocab_size must be >= {minimum}, got {vocab_size}"
-            )
-        if memory_limit_bytes is not None and (
-            isinstance(memory_limit_bytes, bool)
-            or not isinstance(memory_limit_bytes, int)
-            or memory_limit_bytes <= 0
-            or memory_limit_bytes > MAX_U64
-        ):
-            raise ValueError(f"memory_limit_bytes must be an integer in [1, {MAX_U64}] or None")
-        if isinstance(buffer_size, bool) or not isinstance(buffer_size, int) or buffer_size <= 0:
-            raise ValueError("buffer_size must be a positive integer")
-        pattern = split_pattern_for_pretokenizer(pretokenizer)
-        validate_text_tokenizer_contract(pattern, TEXT_NORMALIZATION, pretokenizer)
-        # This frequency/boundary audit belongs to tokenizer training. It must
-        # never run merely because an inference process loads a model.
-        validate_text_pretokenizer_behavior()
-        training_iterator = text_iterator
-        # 1) train using rustbpe
-        training_backend = _load_rustbpe_training_backend()
-        tokenizer_type = getattr(training_backend, "Tokenizer", None)
-        if not callable(tokenizer_type):
-            raise RuntimeError("rustbpe training backend has no callable Tokenizer")
-        tokenizer = cast(Any, tokenizer_type())
-        for method in ("train_from_iterator", "get_last_training_stats", "get_pattern", "get_mergeable_ranks"):
-            if not callable(getattr(tokenizer, method, None)):
-                raise RuntimeError(
-                    f"The installed rustbpe extension does not expose required {method}(); "
-                    "rebuild/install the current native extension."
-                )
-        # the special tokens are inserted later in __init__, we don't train them here
-        if memory_limit_bytes is None:
-            tokenizer.train_from_iterator(
-                training_iterator,
-                vocab_size_no_special,
-                buffer_size=buffer_size,
-                pattern=pattern,
-            )
-        else:
-            try:
-                tokenizer.train_from_iterator(
-                    training_iterator,
-                    vocab_size_no_special,
-                    buffer_size=buffer_size,
-                    pattern=pattern,
-                    memory_limit_bytes=memory_limit_bytes,
-                )
-            except TypeError as exc:
-                if "memory_limit_bytes" not in str(exc):
-                    raise
-                raise RuntimeError(
-                    "The installed rustbpe extension does not expose the required "
-                    "memory_limit_bytes safety control; rebuild/install the current native "
-                    "extension before running tokenizer training."
-                ) from exc
-        try:
-            raw_training_stats = tokenizer.get_last_training_stats()
-        except AttributeError as exc:
-            raise RuntimeError(
-                "The installed rustbpe extension does not expose required training statistics; "
-                "rebuild/install the current native extension."
-            ) from exc
-        native_training_stats = dict(raw_training_stats)
-        # 2) construct the associated tiktoken encoding for inference
-        pattern = tokenizer.get_pattern()
-        validate_text_tokenizer_contract(pattern, TEXT_NORMALIZATION, pretokenizer)
-        mergeable_ranks_list = tokenizer.get_mergeable_ranks()
-        mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
-        _validate_base_byte_ranks(mergeable_ranks, source="native RustBPE vocabulary")
-        tokens_offset = len(mergeable_ranks)
-        special_tokens = {name: tokens_offset + i for i, name in enumerate(added_tokens)}
-        enc = tiktoken.Encoding(
-            name="rustbpe",
-            pat_str=pattern,
-            mergeable_ranks=mergeable_ranks,  # dict[bytes, int] (token bytes -> merge priority rank)
-            special_tokens=special_tokens,  # dict[str, int] (special token name -> token id)
-        )
-        trained = cls(
-            enc,
-            normalization=TEXT_NORMALIZATION,
-            pretokenizer=pretokenizer,
-        )
-        trained._native_training_stats = native_training_stats
-        return trained
-
-    @classmethod
-    def from_directory(cls, tokenizer_dir):
-        tokenizer_dir = os.path.realpath(os.fspath(tokenizer_dir))
-        meta_path = os.path.join(tokenizer_dir, "tokenizer_meta.json")
-
-        try:
-            sidecars, semantic_digest, sidecar_identity = snapshot_tokenizer_sidecars(tokenizer_dir)
-            special_tokens_raw = sidecars["special_tokens.json"]
-            mergeable_ranks_raw = sidecars["mergeable_ranks.json"]
-            metadata = sidecars["tokenizer_meta.json"]
-        except ValueError as exc:
-            raise ValueError(f"Invalid tokenizer sidecar JSON in {tokenizer_dir}: {exc}") from exc
-
-        if not isinstance(metadata, dict):
-            raise ValueError(f"{meta_path} must contain an object")
-        pattern = metadata.get("split_pattern")
-        normalization = metadata.get("normalization")
-        pretokenizer = metadata.get("pretokenizer")
-        pretokenizer_contract = metadata.get("pretokenizer_contract")
-        if not isinstance(pattern, str):
-            raise ValueError(f"{meta_path} split_pattern must be text")
-        if not isinstance(normalization, str):
-            raise ValueError(f"{meta_path} normalization must be text")
-        if not isinstance(pretokenizer, str):
-            raise ValueError(f"{meta_path} pretokenizer must be text")
-        validate_text_tokenizer_contract(
-            pattern,
-            normalization,
-            pretokenizer,
-        )
-        expected_contract = expected_pretokenizer_contract(pretokenizer)
-        if pretokenizer_contract != expected_contract:
-            raise ValueError(
-                f"{meta_path} pretokenizer_contract mismatch: "
-                f"found={pretokenizer_contract!r}, expected={expected_contract!r}"
-            )
-        required_metadata = {
-            "schema": TOKENIZER_METADATA_SCHEMA,
-            "vocab_source": "local_training",
-            "official_vocab_imported": False,
-            "training_backend": TOKENIZER_TRAINING_BACKEND,
-            "runtime_backend": TOKENIZER_RUNTIME_BACKEND,
-            "merge_ranks_frozen": True,
-            "runtime_frequency_updates": False,
-            "added_tokens": list(TOKENIZER_ADDED_TOKENS),
-            "special_tokens": list(TOKENIZER_SPECIAL_TOKENS),
-            "ordinary_added_tokens": list(TOKENIZER_ORDINARY_ADDED_TOKENS),
-            "unicode_version": unicodedata.unidata_version,
-            "add_bos_token": False,
-            "bos_token": None,
-            "model_bos_token": "<|endoftext|>",
-            "eos_token": "<|im_end|>",
-            "pad_token": "<|endoftext|>",
-            "chat_template": "chatml",
-            "roundtrip_contract": f"decode_encode_returns_{normalization}_text",
-            "token_bytes_file": TOKEN_BYTES_FILE,
-            "token_bytes_format": TOKEN_BYTES_FORMAT,
-        }
-        mismatches = {
-            key: (metadata.get(key), expected)
-            for key, expected in required_metadata.items()
-            if metadata.get(key) != expected
-        }
-        if mismatches:
-            raise ValueError(
-                "tokenizer metadata contract mismatch: "
-                + "; ".join(
-                    f"{key}={actual!r}, expected {expected!r}"
-                    for key, (actual, expected) in mismatches.items()
-                )
-            )
-
-        try:
-            expected_special_names = set(TOKENIZER_ADDED_TOKENS)
-            special_token_names = set(special_tokens_raw)
-            if special_token_names != expected_special_names:
-                raise ValueError(
-                    "special token layout mismatch; "
-                    f"found={sorted(special_token_names)}, "
-                    f"expected={sorted(expected_special_names)}"
-                )
-            special_tokens = {}
-            for token, token_id in special_tokens_raw.items():
-                if isinstance(token_id, bool) or not isinstance(token_id, int):
-                    raise TypeError(f"special token {token!r} id must be an integer")
-                special_tokens[token] = token_id
-
-            mergeable_ranks = {}
-            ranks = set()
-            for index, item in enumerate(mergeable_ranks_raw):
-                if not isinstance(item, dict):
-                    raise TypeError(f"mergeable_ranks.json item {index} must be an object")
-                token_hex = item.get("token_hex")
-                rank = item.get("rank")
-                if not isinstance(token_hex, str) or not token_hex:
-                    raise TypeError(
-                        f"mergeable_ranks.json item {index} token_hex must be a non-empty string"
-                    )
-                if isinstance(rank, bool) or not isinstance(rank, int):
-                    raise TypeError(f"mergeable_ranks.json item {index} rank must be an integer")
-                token_bytes = bytes.fromhex(token_hex)
-                if not token_bytes:
-                    raise ValueError(
-                        f"mergeable_ranks.json item {index} token_hex decodes to empty bytes"
-                    )
-                if token_bytes in mergeable_ranks:
-                    raise ValueError(f"duplicate mergeable token at item {index}: {token_hex}")
-                if rank in ranks:
-                    raise ValueError(f"duplicate mergeable rank at item {index}: {rank}")
-                mergeable_ranks[token_bytes] = rank
-                ranks.add(rank)
-
-            expected_ranks = set(range(len(mergeable_ranks)))
-            if ranks != expected_ranks:
-                raise ValueError("mergeable ranks must be contiguous integers starting at 0")
-            _validate_base_byte_ranks(
-                mergeable_ranks,
-                source="mergeable_ranks.json",
-            )
-            expected_special_tokens = {
-                token: len(mergeable_ranks) + index
-                for index, token in enumerate(TOKENIZER_ADDED_TOKENS)
-            }
-            if special_tokens != expected_special_tokens:
-                raise ValueError("special token ids must be contiguous and follow mergeable ranks")
-            expected_vocab_size = len(mergeable_ranks) + len(expected_special_tokens)
-            if metadata.get("vocab_size") != expected_vocab_size:
-                raise ValueError(
-                    f"metadata vocab_size must be {expected_vocab_size}, "
-                    f"got {metadata.get('vocab_size')!r}"
-                )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid tokenizer sidecar format in {tokenizer_dir}: {exc}") from exc
-
-        enc = tiktoken.Encoding(
-            name="rustbpe",
-            pat_str=pattern,
-            mergeable_ranks=mergeable_ranks,
-            special_tokens=special_tokens,
-        )
-        tokenizer = cls(
-            enc,
-            normalization=normalization,
-            pretokenizer=pretokenizer,
-            pretokenizer_contract=pretokenizer_contract,
-        )
-        _require_sidecar_identity_unchanged(sidecar_identity)
-        tokenizer._bind_artifact_dir(
-            tokenizer_dir,
-            semantic_fingerprint="sha256:" + semantic_digest,
-            sidecar_identity=sidecar_identity,
-        )
-        return tokenizer
 
     def _bind_artifact_dir(
         self,
@@ -1043,18 +734,13 @@ class RustBPETokenizer(ChatProtocolMixin):
 
     def core_metadata(self):
         metadata = {
-            "schema": TOKENIZER_METADATA_SCHEMA,
             "vocab_source": "local_training",
             "official_vocab_imported": False,
-            "training_backend": TOKENIZER_TRAINING_BACKEND,
-            "runtime_backend": TOKENIZER_RUNTIME_BACKEND,
-            "merge_ranks_frozen": True,
             "runtime_frequency_updates": False,
             "vocab_size": self.get_vocab_size(),
             "split_pattern": self.enc._pat_str,
             "pretokenizer": self.pretokenizer,
             "pretokenizer_contract": copy.deepcopy(self.pretokenizer_contract),
-            "normalization": self.normalization,
             "added_tokens": list(self.get_added_tokens()),
             "special_tokens": list(TOKENIZER_SPECIAL_TOKENS),
             "ordinary_added_tokens": list(TOKENIZER_ORDINARY_ADDED_TOKENS),
@@ -1068,12 +754,306 @@ class RustBPETokenizer(ChatProtocolMixin):
             "eos_token": "<|im_end|>",
             "pad_token": "<|endoftext|>",
             "chat_template": "chatml",
-            "unicode_version": unicodedata.unidata_version,
-            "roundtrip_contract": f"decode_encode_returns_{self.normalization}_text",
+            "roundtrip_contract": "decode_encode_returns_original_text",
             "token_bytes_file": TOKEN_BYTES_FILE,
             "token_bytes_format": TOKEN_BYTES_FORMAT,
         }
         return metadata
+
+
+class RustBPETokenizer(TokenizerRuntime):
+    """Frozen tiktoken runtime with an explicit offline RustBPE training entrypoint.
+
+    ``train_from_iterator`` is the only stage that observes corpus frequencies
+    and learns merge ranks. Constructing, loading, and encoding with an instance
+    use those fixed ranks and never update tokenizer state.
+    """
+
+    def __init__(
+        self,
+        enc,
+        *,
+        pretokenizer=QWEN3_PRETOKENIZER,
+        pretokenizer_contract=None,
+    ):
+        self._init_runtime(enc, pretokenizer)
+        validate_text_tokenizer_contract(
+            enc._pat_str,
+            self.pretokenizer,
+        )
+        expected_contract = expected_pretokenizer_contract(self.pretokenizer)
+        if pretokenizer_contract is None:
+            pretokenizer_contract = expected_contract
+        if pretokenizer_contract != expected_contract:
+            raise ValueError(
+                "tokenizer pretokenizer_contract mismatch: "
+                f"found={pretokenizer_contract!r}, expected={expected_contract!r}"
+            )
+        self.pretokenizer_contract = copy.deepcopy(expected_contract)
+    tokenizer_type = "bpe"
+
+    @classmethod
+    def train_from_iterator(
+        cls,
+        text_iterator,
+        vocab_size,
+        *,
+        memory_limit_bytes=None,
+        pretokenizer=QWEN3_PRETOKENIZER,
+        buffer_size=8192,
+    ):
+        """Train from corpus documents using their original text."""
+        if isinstance(text_iterator, str):
+            raise ValueError("text_iterator must be an iterable of documents, not a single string")
+        if isinstance(vocab_size, bool) or not isinstance(vocab_size, int):
+            raise ValueError("vocab_size must be an integer")
+        if vocab_size > MAX_U32:
+            raise ValueError(f"vocab_size must be <= {MAX_U32}, got {vocab_size}")
+        added_tokens = TOKENIZER_ADDED_TOKENS
+        vocab_size_no_special = vocab_size - len(added_tokens)
+        if vocab_size_no_special <= BYTE_VOCAB_SIZE:
+            minimum = BYTE_VOCAB_SIZE + len(added_tokens) + 1
+            raise ValueError(
+                "Tokenizer training requires at least one learned merge; "
+                f"vocab_size must be >= {minimum}, got {vocab_size}"
+            )
+        if memory_limit_bytes is not None and (
+            isinstance(memory_limit_bytes, bool)
+            or not isinstance(memory_limit_bytes, int)
+            or memory_limit_bytes <= 0
+            or memory_limit_bytes > MAX_U64
+        ):
+            raise ValueError(f"memory_limit_bytes must be an integer in [1, {MAX_U64}] or None")
+        if isinstance(buffer_size, bool) or not isinstance(buffer_size, int) or buffer_size <= 0:
+            raise ValueError("buffer_size must be a positive integer")
+        pattern = split_pattern_for_pretokenizer(pretokenizer)
+        validate_text_tokenizer_contract(pattern, pretokenizer)
+        # This frequency/boundary audit belongs to tokenizer training. It must
+        # never run merely because an inference process loads a model.
+        validate_text_pretokenizer_behavior()
+        training_iterator = text_iterator
+        # 1) train using rustbpe
+        training_backend = _load_rustbpe_training_backend()
+        tokenizer_type = getattr(training_backend, "Tokenizer", None)
+        if not callable(tokenizer_type):
+            raise RuntimeError("rustbpe training backend has no callable Tokenizer")
+        tokenizer = cast(Any, tokenizer_type())
+        for method in ("train_from_iterator", "get_last_training_stats", "get_pattern", "get_mergeable_ranks"):
+            if not callable(getattr(tokenizer, method, None)):
+                raise RuntimeError(
+                    f"The installed rustbpe extension does not expose required {method}(); "
+                    "rebuild/install the current native extension."
+                )
+        # the special tokens are inserted later in __init__, we don't train them here
+        if memory_limit_bytes is None:
+            tokenizer.train_from_iterator(
+                training_iterator,
+                vocab_size_no_special,
+                buffer_size=buffer_size,
+                pattern=pattern,
+            )
+        else:
+            try:
+                tokenizer.train_from_iterator(
+                    training_iterator,
+                    vocab_size_no_special,
+                    buffer_size=buffer_size,
+                    pattern=pattern,
+                    memory_limit_bytes=memory_limit_bytes,
+                )
+            except TypeError as exc:
+                if "memory_limit_bytes" not in str(exc):
+                    raise
+                raise RuntimeError(
+                    "The installed rustbpe extension does not expose the required "
+                    "memory_limit_bytes safety control; rebuild/install the current native "
+                    "extension before running tokenizer training."
+                ) from exc
+        try:
+            raw_training_stats = tokenizer.get_last_training_stats()
+        except AttributeError as exc:
+            raise RuntimeError(
+                "The installed rustbpe extension does not expose required training statistics; "
+                "rebuild/install the current native extension."
+            ) from exc
+        native_training_stats = dict(raw_training_stats)
+        # 2) construct the associated tiktoken encoding for inference
+        pattern = tokenizer.get_pattern()
+        validate_text_tokenizer_contract(pattern, pretokenizer)
+        mergeable_ranks_list = tokenizer.get_mergeable_ranks()
+        mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
+        _validate_base_byte_ranks(mergeable_ranks, source="native RustBPE vocabulary")
+        tokens_offset = len(mergeable_ranks)
+        special_tokens = {name: tokens_offset + i for i, name in enumerate(added_tokens)}
+        enc = tiktoken.Encoding(
+            name="rustbpe",
+            pat_str=pattern,
+            mergeable_ranks=mergeable_ranks,  # dict[bytes, int] (token bytes -> merge priority rank)
+            special_tokens=special_tokens,  # dict[str, int] (special token name -> token id)
+        )
+        trained = cls(
+            enc,
+            pretokenizer=pretokenizer,
+        )
+        trained._native_training_stats = native_training_stats
+        return trained
+
+    @classmethod
+    def from_directory(cls, tokenizer_dir):
+        tokenizer_dir = os.path.realpath(os.fspath(tokenizer_dir))
+        meta_path = os.path.join(tokenizer_dir, "tokenizer_meta.json")
+
+        try:
+            sidecars, semantic_digest, sidecar_identity = snapshot_tokenizer_sidecars(tokenizer_dir)
+            special_tokens_raw = sidecars["special_tokens.json"]
+            mergeable_ranks_raw = sidecars["mergeable_ranks.json"]
+            metadata = sidecars["tokenizer_meta.json"]
+        except ValueError as exc:
+            raise ValueError(f"Invalid tokenizer sidecar JSON in {tokenizer_dir}: {exc}") from exc
+
+        if not isinstance(metadata, dict):
+            raise ValueError(f"{meta_path} must contain an object")
+        pattern = metadata.get("split_pattern")
+        pretokenizer = metadata.get("pretokenizer")
+        pretokenizer_contract = metadata.get("pretokenizer_contract")
+        if not isinstance(pattern, str):
+            raise ValueError(f"{meta_path} split_pattern must be text")
+        if not isinstance(pretokenizer, str):
+            raise ValueError(f"{meta_path} pretokenizer must be text")
+        validate_text_tokenizer_contract(
+            pattern,
+            pretokenizer,
+        )
+        expected_contract = expected_pretokenizer_contract(pretokenizer)
+        if pretokenizer_contract != expected_contract:
+            raise ValueError(
+                f"{meta_path} pretokenizer_contract mismatch: "
+                f"found={pretokenizer_contract!r}, expected={expected_contract!r}"
+            )
+        required_metadata = {
+            "schema": TOKENIZER_METADATA_SCHEMA,
+            "vocab_source": "local_training",
+            "official_vocab_imported": False,
+            "training_backend": TOKENIZER_TRAINING_BACKEND,
+            "runtime_backend": TOKENIZER_RUNTIME_BACKEND,
+            "merge_ranks_frozen": True,
+            "runtime_frequency_updates": False,
+            "added_tokens": list(TOKENIZER_ADDED_TOKENS),
+            "special_tokens": list(TOKENIZER_SPECIAL_TOKENS),
+            "ordinary_added_tokens": list(TOKENIZER_ORDINARY_ADDED_TOKENS),
+            "add_bos_token": False,
+            "bos_token": None,
+            "model_bos_token": "<|endoftext|>",
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "chat_template": "chatml",
+            "roundtrip_contract": "decode_encode_returns_original_text",
+            "token_bytes_file": TOKEN_BYTES_FILE,
+            "token_bytes_format": TOKEN_BYTES_FORMAT,
+        }
+        mismatches = {
+            key: (metadata.get(key), expected)
+            for key, expected in required_metadata.items()
+            if metadata.get(key) != expected
+        }
+        if mismatches:
+            raise ValueError(
+                "tokenizer metadata contract mismatch: "
+                + "; ".join(
+                    f"{key}={actual!r}, expected {expected!r}"
+                    for key, (actual, expected) in mismatches.items()
+                )
+            )
+
+        try:
+            expected_special_names = set(TOKENIZER_ADDED_TOKENS)
+            special_token_names = set(special_tokens_raw)
+            if special_token_names != expected_special_names:
+                raise ValueError(
+                    "special token layout mismatch; "
+                    f"found={sorted(special_token_names)}, "
+                    f"expected={sorted(expected_special_names)}"
+                )
+            special_tokens = {}
+            for token, token_id in special_tokens_raw.items():
+                if isinstance(token_id, bool) or not isinstance(token_id, int):
+                    raise TypeError(f"special token {token!r} id must be an integer")
+                special_tokens[token] = token_id
+
+            mergeable_ranks = {}
+            ranks = set()
+            for index, item in enumerate(mergeable_ranks_raw):
+                if not isinstance(item, dict):
+                    raise TypeError(f"mergeable_ranks.json item {index} must be an object")
+                token_hex = item.get("token_hex")
+                rank = item.get("rank")
+                if not isinstance(token_hex, str) or not token_hex:
+                    raise TypeError(
+                        f"mergeable_ranks.json item {index} token_hex must be a non-empty string"
+                    )
+                if isinstance(rank, bool) or not isinstance(rank, int):
+                    raise TypeError(f"mergeable_ranks.json item {index} rank must be an integer")
+                token_bytes = bytes.fromhex(token_hex)
+                if not token_bytes:
+                    raise ValueError(
+                        f"mergeable_ranks.json item {index} token_hex decodes to empty bytes"
+                    )
+                if token_bytes in mergeable_ranks:
+                    raise ValueError(f"duplicate mergeable token at item {index}: {token_hex}")
+                if rank in ranks:
+                    raise ValueError(f"duplicate mergeable rank at item {index}: {rank}")
+                mergeable_ranks[token_bytes] = rank
+                ranks.add(rank)
+
+            expected_ranks = set(range(len(mergeable_ranks)))
+            if ranks != expected_ranks:
+                raise ValueError("mergeable ranks must be contiguous integers starting at 0")
+            _validate_base_byte_ranks(
+                mergeable_ranks,
+                source="mergeable_ranks.json",
+            )
+            expected_special_tokens = {
+                token: len(mergeable_ranks) + index
+                for index, token in enumerate(TOKENIZER_ADDED_TOKENS)
+            }
+            if special_tokens != expected_special_tokens:
+                raise ValueError("special token ids must be contiguous and follow mergeable ranks")
+            expected_vocab_size = len(mergeable_ranks) + len(expected_special_tokens)
+            if metadata.get("vocab_size") != expected_vocab_size:
+                raise ValueError(
+                    f"metadata vocab_size must be {expected_vocab_size}, "
+                    f"got {metadata.get('vocab_size')!r}"
+                )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid tokenizer sidecar format in {tokenizer_dir}: {exc}") from exc
+
+        enc = tiktoken.Encoding(
+            name="rustbpe",
+            pat_str=pattern,
+            mergeable_ranks=mergeable_ranks,
+            special_tokens=special_tokens,
+        )
+        tokenizer = cls(
+            enc,
+            pretokenizer=pretokenizer,
+            pretokenizer_contract=pretokenizer_contract,
+        )
+        _require_sidecar_identity_unchanged(sidecar_identity)
+        tokenizer._bind_artifact_dir(
+            tokenizer_dir,
+            semantic_fingerprint="sha256:" + semantic_digest,
+            sidecar_identity=sidecar_identity,
+        )
+        return tokenizer
+
+    def core_metadata(self):
+        return {
+            **super().core_metadata(),
+            "schema": TOKENIZER_METADATA_SCHEMA,
+            "training_backend": TOKENIZER_TRAINING_BACKEND,
+            "runtime_backend": TOKENIZER_RUNTIME_BACKEND,
+            "merge_ranks_frozen": True,
+        }
 
     def save_sidecars(self, tokenizer_dir):
         """Write human-auditable tokenizer vocabulary sidecars."""
@@ -1109,38 +1089,65 @@ def _is_tokenizer_artifact_dir(path):
     path = os.path.realpath(os.fspath(path))
     return all(
         os.path.isfile(os.path.join(path, filename))
-        for filename in (
-            "mergeable_ranks.json",
-            "special_tokens.json",
-            "tokenizer_meta.json",
-            TOKEN_BYTES_FILE,
-        )
+        for filename in ("special_tokens.json", "tokenizer_meta.json", TOKEN_BYTES_FILE)
+    ) and (
+        os.path.isfile(os.path.join(path, "mergeable_ranks.json"))
+        or all(os.path.isfile(os.path.join(path, name)) for name in WORD_VOCAB_FILES)
     )
 
 
-def _resolve_tokenizer_artifact_path(path):
+def _resolve_tokenizer_artifact_path(path, tokenizer_type="bpe"):
     """Interpret ``path`` as a tokenizer artifact or a base directory."""
     path = os.path.abspath(os.path.expanduser(os.fspath(path)))
     if _is_tokenizer_artifact_dir(path):
         return os.path.realpath(path)
-    default_artifact = os.path.join(path, TOKENIZER_DEFAULT_SLOT)
+    default_artifact = os.path.join(path, tokenizer_slot(tokenizer_type))
     if _is_tokenizer_artifact_dir(default_artifact):
         return os.path.realpath(default_artifact)
     return None
 
 
-def resolve_tokenizer_dir(base_dir=None):
+def resolve_tokenizer_dir(base_dir=None, *, tokenizer_type=None):
     """Resolve the tokenizer artifact directory from an artifact path or base directory."""
     from nanochat.runtime.paths import get_base_dir
 
     base_dir = get_base_dir() if base_dir is None else base_dir
-    tokenizer_dir = _resolve_tokenizer_artifact_path(base_dir)
+    selected_type = tokenizer_type or os.environ.get("NANOCHAT_TOKENIZER_TYPE")
+    slot = tokenizer_slot(selected_type or "bpe")
+    tokenizer_dir = _resolve_tokenizer_artifact_path(base_dir, selected_type or "bpe")
     if tokenizer_dir is None:
         raise FileNotFoundError(
-            f"Tokenizer artifact not found at {base_dir!r} or {os.path.join(base_dir, TOKENIZER_DEFAULT_SLOT)!r}; "
+            f"Tokenizer artifact not found at {base_dir!r} or {os.path.join(base_dir, slot)!r}; "
             "Run `python -m scripts.tokenizer.tok_train` first."
         )
+    if selected_type:
+        require_tokenizer_type(tokenizer_dir, selected_type)
     return tokenizer_dir
+
+
+def tokenizer_slot(tokenizer_type):
+    if tokenizer_type == "bpe":
+        return TOKENIZER_DEFAULT_SLOT
+    if tokenizer_type == "word":
+        return "tokenizer_word"
+    raise ValueError(f"Unknown tokenizer type: {tokenizer_type!r}; expected bpe or word")
+
+
+def artifact_tokenizer_type(tokenizer_dir):
+    path = os.path.join(tokenizer_dir, "tokenizer_meta.json")
+    payload, _ = stable_file_snapshot(path)
+    metadata = strict_json_loads(payload, source=path)
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{path} must contain an object")
+    tokenizer_type = metadata.get("tokenizer_type", "bpe")
+    tokenizer_slot(tokenizer_type)
+    return tokenizer_type
+
+
+def require_tokenizer_type(tokenizer_dir, expected):
+    actual = artifact_tokenizer_type(tokenizer_dir)
+    if actual != expected:
+        raise ValueError(f"Tokenizer at {tokenizer_dir} is {actual!r}, expected {expected!r}")
 
 
 def write_token_bytes_file(path, token_bytes):
@@ -1224,7 +1231,12 @@ def validate_token_bytes(tokenizer, token_bytes):
 
 def load_tokenizer_from_dir(tokenizer_dir):
     """Load and validate one tokenizer artifact directory as a single bundle."""
-    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+    if artifact_tokenizer_type(tokenizer_dir) == "word":
+        from nanochat.tokenizer.word_tokenizer import WordTokenizer
+
+        tokenizer = WordTokenizer.from_directory(tokenizer_dir)
+    else:
+        tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
     token_bytes = get_token_bytes_for_tokenizer(tokenizer)
     return tokenizer, token_bytes
 

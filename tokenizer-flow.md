@@ -12,7 +12,7 @@ flowchart TD
     D --> E{"--dry-run？"}
     E -->|是| F["预检结束"]
     E -->|否| G["scripts/tokenizer/tok_train.py<br/>iter_manifest_training_texts()"]
-    G --> H["nanochat/text.py<br/>tokenizer_document_window()：处理单条文本"]
+    G --> H["nanochat/tokenizer/text.py<br/>tokenizer_document_window()：处理单条文本"]
     H -->|按数据集字符预算产出文本| I["nanochat/tokenizer/tokenizer.py<br/>RustBPETokenizer.train_from_iterator()"]
     I -->|调用 Rust 训练，按配置传入内存上限| J["nanochat/tokenizer/rustbpe/src/lib.rs<br/>train_from_iterator()：学习 BPE 合并规则"]
     J -->|返回合并规则| K["nanochat/tokenizer/tokenizer.py<br/>构建 tiktoken 编解码器"]

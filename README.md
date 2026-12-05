@@ -57,6 +57,8 @@ SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--loca
 
 `data.base.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
 
+源文件的 SHA256 在读取原始字节时同步计算，发布前复查文件元信息并重新发现输入文件。需要在发布前再次读取源文件、核对完整 SHA256 时，可加 `--verify-source-hash`。
+
 ```bash
 python -m data.base.prepare_pretrain_data \
   --train-input /mnt/d/data/chat/raw/train \
@@ -72,7 +74,7 @@ python -m scripts.evaluation.pretrain_data_audit \
   --output /mnt/d/data/chat/audits/pretrain-full.json
 ```
 
-清洗规则集中在 `nanochat.text`；SFT、本地数据审计和预训练数据转换共用同一实现。预训练文本在转换为 Parquet 时转义 tokenizer 协议字符串的尖括号，保证原始 special token 字符串不进入普通语料，同时保留 `think` 等可读语义；分词器训练只消费已清洗的 Parquet，不再负责处理这些字符串。
+清洗规则集中在 `data.text_cleaning`；SFT、本地数据审计和预训练数据转换共用同一实现。预训练文本在转换为 Parquet 时转义 tokenizer 协议字符串的尖括号，保证原始 special token 字符串不进入普通语料，同时保留 `think` 等可读语义；分词器训练只消费已清洗的 Parquet，不再负责处理这些字符串。
 预训练清洗保留 Markdown 标题、列表、表格、引用、代码块换行和缩进；结构压平只允许出现在明确选择的 prose profile 中，不能用于普通预训练文档。预训练 Parquet 转换默认启用归一化后精确去重；`pretrain_data_audit` 独立检查 exact/normalized duplicate、SimHash 近似重复、train/val 泄漏、乱码/非法控制字符、低质量模板、reserved/control token 字符串污染、安全风险、中文/英文/代码/数学/其它内容分布，并输出 `data_value` 诊断块，记录结构比例、语言混合、信息密度、字符熵、重复行、可读代码和疑似 minified/vendor 代码等启发式信号。
 
 `data_value` 是诊断和 A/B 设计依据，不是已验证的模型能力收益；默认不会因为这些分数自动删除文档。是否按质量分、时间、provenance 或 curriculum 调整采样，必须在小模型固定预算实验中比较 validation loss、任务评测和污染/安全指标后再进入训练策略。
@@ -145,6 +147,22 @@ python -m scripts.evaluation.pretrain_data_audit \
 
 重新训练会替换 `--output-dir` 指向的 tokenizer artifact；`tok_eval_gate` 只负责独立评估和输出 PASS/FAIL，不更新运行时指针。
 
+#### 实验单词分词器
+
+分词器默认使用 `bpe`。本地实验可在现有训练命令上加 `--tokenizer-type word`，或设置 `NANOCHAT_TOKENIZER_TYPE=word`。两种类型的默认产物目录分别是 `${NANOCHAT_BASE_DIR}/tokenizer` 和 `${NANOCHAT_BASE_DIR}/tokenizer_word`。`word` 的 `--vocab-size` 是词表容量上限，实际大小取决于语料。
+
+`word` 按汉字、数字和符号逐字符切分，连续的拉丁字母构成一个词。常见词和字符按语料频次入表，普通空格可附着到后续 token。未登录字符、单词和未能附着的空白按 UTF-8 字节回退，可无损还原。协议 token 保持原子性。
+
+```bash
+# 训练或加载 word 产物时，保留这个变量供 BASE、SFT 和推理入口选型
+export NANOCHAT_TOKENIZER_TYPE=word
+bash launchers/3090.sh --dry-run
+python -m scripts.evaluation.tok_eval --tokenizer-type word --skip-dataset
+python -m scripts.evaluation.tok_eval_gate --tokenizer-type word --roundtrip-only
+```
+
+上例中的评测命令需要先训练或导入产物。Shell 启动器会继续记录压缩率，`word` 默认只将无损往返和协议 token 隔离用作门槛。切换分词器需要从匹配词表的 checkpoint 开始。
+
 分词器元信息约束说明：
 
 - `tokenizer_meta.json` 会固定写入 `chat_template: "chatml"`，用于统一会话渲染语义。
@@ -194,7 +212,7 @@ python -m scripts.evaluation.tok_eval_gate \
 ```bash
 # 核验整张表
 python -m data.acquisition.download_workbook_datasets \
-  --output-dir /mnt/d/data/chat/acquisition/workbook
+  --all-rows --output-dir /mnt/d/data/chat/acquisition/workbook
 
 # 只复查指定行，并更新已有报告
 python -m data.acquisition.download_workbook_datasets \
@@ -446,6 +464,8 @@ BASE 数据混合配置只能引用已审计训练 shard。`weight` 是整数语
 只供 `tok_train` 使用。配置及其指纹、倍频语义会写入训练 contract 和
 checkpoint metadata。
 
+SFT 必须显式指定训练数据。直接运行时使用 `--local-sft-train`、`--sft-mixture-config` 或 `--data-plugin`。3090 等聊天启动配置需要设置 `NANOCHAT_DIALOGUE_INPUT` 或 `NANOCHAT_SFT_MIXTURE`。Mixture 模式可用 `NANOCHAT_CHAT_EVAL_TASKS` 显式选择额外评测任务。分词器训练、BASE 和 MID 也必须传入 `--data-dir`。
+
 中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `tasks.sft.sft_audit`。
 
 新 SFT 训练默认用前 5% 的进度将学习率从峰值的 80% 线性升到峰值。`--lr-scale`
@@ -544,8 +564,8 @@ python -m scripts.rl.chat_rl --process-reward-mode dense \
   --profile-jsonl auto \
   --task-train /mnt/d/data/chat/rl/train.jsonl --task-val /mnt/d/data/chat/rl/val.jsonl
 
-python -m scripts.evaluation.chat_eval -i sft                         # 日常中文 smoke
-python -m scripts.evaluation.chat_eval -i sft --eval-profile release  # 发布完整中文门禁
+python -m scripts.evaluation.chat_eval -i sft --task-name all         # 日常中文 smoke
+python -m scripts.evaluation.chat_eval -i sft --task-name all --eval-profile release  # 发布完整中文门禁
 ```
 
 `reward_model`/`hybrid` 奖励要求正的 RM 权重。训练和验证分别记录但默认继承同一
@@ -692,6 +712,25 @@ python -m scripts.diagnostics.estimate_memory \
 
 ```bash
 python -m scripts.evaluation.runtime_bench -i sft --continuous-batching
+```
+
+连续批处理每轮先执行就绪的 Decode，再用剩余 token 额度执行至多一个轮转选出的 Prefill Chunk。
+服务端和 benchmark 都接受 `--batch-token-budget`，默认取
+`--prefill-chunk-size` 加该负载的活跃请求上限，因此默认保留原有 Prefill Chunk 大小。
+收紧预算时，剩余额度会缩小 Prefill Chunk。预算至少要能容纳所有活跃请求的一步 Decode。
+连续批处理报告另外记录逐流的 P95 TTFT、ITL 和请求完成延迟，原有批次耗时和输出 token/s 指标仍可用于对比。
+
+用 `--hybrid-batching` 可显式启用混合前向。调度器把就绪的 Decode 行与一个 Prefill Chunk
+合并到同一次模型调用，每行只写入有效位置的 KV。token 预算也限制补齐后实际提交的
+张量大小。分页分配失败或显式强制的 Attention 后端无法运行变长 Query 时，调度器会分开执行。
+默认使用分开前向，以避免当前分页 SDPA 路径的补齐开销抬高 TTFT 和请求尾延迟。
+
+对照混合模式时，两次运行使用相同的模型、预算和输入组合，仅第二次添加 `--hybrid-batching`。
+
+```bash
+python -m scripts.evaluation.runtime_bench -i sft --continuous-batching \
+  --batch-sizes 8 --prompt-tokens 512 --short-prompt-tokens 64 \
+  --prefill-chunk-size 128 --batch-token-budget 136 --hybrid-batching
 ```
 
 服务端和 benchmark 也提供成组优化预设：

@@ -23,12 +23,6 @@ from nanochat.report_artifacts import ensure_distinct_paths, validate_output_tar
 from tasks.verifiers import extract_math_answer
 
 DATA_ROOT = Path(default_base_dir())
-DEFAULT_INPUT = (
-    DATA_ROOT
-    / "nanochat_math_20260718"
-    / "math_rollout_curriculum_v1_expanded_s20260723"
-    / "train.jsonl"
-)
 DEFAULT_SFT_OUTPUT = DATA_ROOT / "reasoning" / "zh_math_code.train.jsonl"
 DEFAULT_RL_OUTPUT = DATA_ROOT / "reasoning" / "zh_math_code.multidomain.train.jsonl"
 DEFAULT_LIMIT = 200_000
@@ -308,7 +302,7 @@ def convert(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--sft-output", type=Path, default=DEFAULT_SFT_OUTPUT)
     parser.add_argument("--rl-output", type=Path, default=DEFAULT_RL_OUTPUT)
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT)

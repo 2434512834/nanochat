@@ -37,6 +37,11 @@ from chat.chat import (
     ChatSession,
     load_chat_session,
 )
+from chat.continuous_batching import ContinuousBatchingCapacityError
+from chat.sampling_audit import build_sampling_identity
+from nanochat.common import COMPUTE_DTYPE
+from nanochat.fingerprints import is_sha256_fingerprint
+from nanochat.model.flash_attention import can_use_fa3_for
 from nanochat.runtime.checkpoint_manager import (
     CHECKPOINT_SHA256_KEY,
     RESOLVED_CHECKPOINT_KEY,
@@ -44,11 +49,6 @@ from nanochat.runtime.checkpoint_manager import (
     normalize_parent_checkpoint,
     parse_checkpoint_step,
 )
-from nanochat.common import COMPUTE_DTYPE
-from chat.continuous_batching import ContinuousBatchingCapacityError
-from nanochat.fingerprints import is_sha256_fingerprint
-from nanochat.model.flash_attention import can_use_fa3_for
-from chat.sampling_audit import build_sampling_identity
 
 MAX_SESSION_ID_CHARS = 128
 LOGGER = logging.getLogger(__name__)
@@ -369,6 +369,19 @@ def add_batching_cli_arguments(parser):
         help="prompt tokens processed per prefill chunk; 0 disables chunking",
     )
     parser.add_argument(
+        "--hybrid-batching",
+        action="store_true",
+        help="opt in to one ragged paged forward for ready Decode rows and a Prefill chunk",
+    )
+    parser.add_argument(
+        "--batch-token-budget",
+        type=int,
+        help=(
+            "maximum decode and prefill input tokens per scheduler tick; "
+            "defaults to prefill chunk size plus max batch size"
+        ),
+    )
+    parser.add_argument(
         "--prefix-cache-entries",
         type=int,
         default=0,
@@ -394,6 +407,11 @@ def validate_batching_cli_arguments(args, parser):
         parser.error("--prefix-cache-entries must be >= 0")
     if args.continuous_batching and args.prefill_chunk_size < 1:
         parser.error("--prefill-chunk-size must be >= 1 with continuous batching")
+    if getattr(args, "hybrid_batching", False) and not args.continuous_batching:
+        parser.error("--hybrid-batching requires continuous batching")
+    budget = getattr(args, "batch_token_budget", None)
+    if budget is not None and budget < args.max_batch_size:
+        parser.error("--batch-token-budget must be >= --max-batch-size")
     # Zero intentionally disables cross-request prefix reuse. Continuous
     # batching itself does not depend on a shared prefix cache, and keeping the
     # cache opt-in avoids cross-request prompt-membership side channels.
@@ -472,6 +490,8 @@ def build_serving_engine(bootstrap_session, args, *, continuous_engine_cls=None)
         page_size=args.kv_page_size,
         num_pages=args.kv_cache_pages,
         prefill_chunk_size=args.prefill_chunk_size,
+        batch_token_budget=getattr(args, "batch_token_budget", None),
+        hybrid_batching=getattr(args, "hybrid_batching", False),
         prefix_cache_entries=args.prefix_cache_entries,
         kv_cache_dtype=getattr(args, "kv_cache_dtype", "compute"),
         prefix_cache_namespace=getattr(args, "prefix_cache_namespace", None),

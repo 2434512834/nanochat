@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from nanochat.text import (
+from data.text_cleaning import (
     TOKENIZER_RESERVED_STRINGS,
     escape_tokenizer_reserved_strings,
     normalize_nfc_casefold_key,

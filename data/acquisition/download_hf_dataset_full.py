@@ -24,7 +24,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
-from nanochat.runtime.paths import default_base_dir
 from nanochat.report_artifacts import atomic_write_json, validate_output_target
 
 DEFAULT_HUB_HOST = "https://huggingface.co"
@@ -73,7 +72,7 @@ _HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--repo-id", default="BAAI/CCI3-HQ", help="HF dataset id, e.g. BAAI/CCI3-HQ"
+        "--repo-id", required=True, help="HF dataset id, e.g. BAAI/CCI3-HQ"
     )
     parser.add_argument("--revision", default="main", help="Dataset branch, tag, or commit SHA")
     parser.add_argument(
@@ -81,7 +80,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--output-dir",
-        default=str(Path(default_base_dir()) / "datasets" / "CCI3-HQ"),
+        required=True,
         help="Output directory for downloaded files",
     )
     parser.add_argument(

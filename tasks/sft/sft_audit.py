@@ -20,8 +20,8 @@ from tasks.eval_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
-from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
-from tasks.local_sft import (
+from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
+from data.sft.records import (
     load_records,
     normalize_record,
 )

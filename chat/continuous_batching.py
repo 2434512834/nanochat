@@ -19,9 +19,10 @@ from typing import Any, cast
 
 import torch
 
-from nanochat.common import COMPUTE_DTYPE
 from chat.engine import sample_next_token
 from chat.kv_cache import KVPagePool, PagedKVBatchView, PagePoolExhausted, PrefixKVCache
+from nanochat.common import COMPUTE_DTYPE
+from nanochat.model.flash_attention import supports_ragged_kv_queries
 
 _DONE = object()
 
@@ -66,6 +67,7 @@ class _Request:
     generated: int = 0
     phase: str = "pending"
     submitted_at: float | None = None
+    finished_at: float | None = None
     admission_barrier: Event | None = None
 
 
@@ -133,6 +135,8 @@ class ContinuousBatchingEngine:
         record_decode_events=False,
         max_pending_requests=256,
         prefix_cache_namespace=None,
+        batch_token_budget=None,
+        hybrid_batching=False,
     ):
         for name, value in (
             ("max_batch_size", max_batch_size),
@@ -143,6 +147,10 @@ class ContinuousBatchingEngine:
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if batch_token_budget is None:
+            batch_token_budget = prefill_chunk_size + max_batch_size
+        if type(batch_token_budget) is not int or batch_token_budget < max_batch_size:
+            raise ValueError("batch_token_budget must be an integer >= max_batch_size")
         if (
             isinstance(prefix_cache_entries, bool)
             or not isinstance(prefix_cache_entries, int)
@@ -151,6 +159,8 @@ class ContinuousBatchingEngine:
             raise ValueError("prefix_cache_entries must be a non-negative integer")
         if kv_cache_dtype != "compute":
             raise ValueError("kv_cache_dtype must be 'compute'")
+        if not isinstance(hybrid_batching, bool):
+            raise TypeError("hybrid_batching must be a boolean")
         if not isinstance(record_decode_events, bool):
             raise TypeError("record_decode_events must be a boolean")
 
@@ -158,6 +168,8 @@ class ContinuousBatchingEngine:
         self.tokenizer = tokenizer
         self.max_batch_size = max_batch_size
         self.prefill_chunk_size = prefill_chunk_size
+        self.batch_token_budget = batch_token_budget
+        self.hybrid_batching = hybrid_batching
         self.kv_cache_dtype = kv_cache_dtype
         self.record_decode_events = record_decode_events
         self.prefix_cache_namespace = prefix_cache_namespace
@@ -188,7 +200,6 @@ class ContinuousBatchingEngine:
         self._closed = False
         self._request_ids = count()
         self._prefill_cursor = 0
-        self._decode_cursor = 0
         self._active = {}
         self._active_lock = Lock()
         self._stats_lock = Lock()
@@ -200,7 +211,12 @@ class ContinuousBatchingEngine:
             "failed": 0,
             "prefix_exact_hits": 0,
             "prefix_longest_hits": 0,
+            "mixed_calls": 0,
+            "mixed_page_fallbacks": 0,
+            "mixed_input_tokens": 0,
+            "mixed_padded_tokens": 0,
             "prefill_calls": 0,
+            "prefill_tokens": 0,
             "decode_calls": 0,
             "decode_rows": 0,
             "decode_wall_time_sec": 0.0,
@@ -267,6 +283,8 @@ class ContinuousBatchingEngine:
             result["decode_events"] = tuple(dict(event) for event in result["decode_events"])
         with self._active_lock:
             result["active_requests"] = len(self._active)
+        result["hybrid_batching"] = self.hybrid_batching
+        result["batch_token_budget"] = self.batch_token_budget
         result["pending_requests"] = self._pending.qsize()
         result["pool_allocated_pages"] = self.pool.allocated_pages
         result["kv_cache_dtype"] = self.kv_cache_dtype
@@ -469,23 +487,28 @@ class ContinuousBatchingEngine:
             if not handle.done:
                 handle.cancel()
 
-    def generate_batch(
+    def generate_batch(self, tokens, num_samples=1, **kwargs):
+        """Generate independent samples from a shared prompt."""
+        if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
+            raise ValueError("num_samples must be a positive integer")
+        return self.generate_batch_rows([list(tokens)] * num_samples, **kwargs)
+
+    def generate_batch_rows(
         self,
-        tokens,
-        num_samples=1,
+        token_rows,
         *,
         include_terminal_tokens=False,
         stop_token_ids=None,
+        on_stream_event=None,
         **kwargs,
     ):
-        """Compatibility batch API using independent scheduler requests.
+        """Generate independently seeded streams, including for different prompt lengths.
 
-        Requests are submitted together so the worker may batch their decode
-        steps. Consumption is deterministic and bounded; each row gets a
-        distinct derived seed while preserving single-sample reproducibility.
+        The optional observer receives (row, submitted_at, event_at, finished)
+        for worker emissions of returned tokens and request completion.
         """
-        if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
-            raise ValueError("num_samples must be a positive integer")
+        if on_stream_event is not None and not callable(on_stream_event):
+            raise TypeError("on_stream_event must be callable")
         if not isinstance(include_terminal_tokens, bool):
             raise TypeError("include_terminal_tokens must be bool")
         call_kwargs = dict(kwargs)
@@ -493,13 +516,13 @@ class ContinuousBatchingEngine:
         if isinstance(base_seed, bool) or not isinstance(base_seed, int):
             raise TypeError("seed must be an integer")
         handles = self.submit_batch(
-            [list(tokens) for _ in range(num_samples)],
+            token_rows,
             seed=base_seed,
             stop_token_ids=stop_token_ids,
             **call_kwargs,
         )
-        results = [list(tokens) for _ in handles]
-        masks = [[0] * len(tokens) for _ in handles]
+        results = [list(tokens) for tokens in token_rows]
+        masks = [[0] * len(tokens) for tokens in token_rows]
         pending = set(range(len(handles)))
         terminal_seen = set()
 
@@ -507,6 +530,8 @@ class ContinuousBatchingEngine:
             handle = handles[index]
             if message is _DONE:
                 pending.discard(index)
+                if on_stream_event is not None:
+                    on_stream_event(index, handle.submitted_at, handle._request.finished_at, True)
                 return
             if isinstance(message, _ErrorMessage):
                 raise message.error
@@ -516,12 +541,12 @@ class ContinuousBatchingEngine:
                 raise RuntimeError("continuous request emitted data after a terminal token")
             if token in handle._request.stop_token_ids:
                 terminal_seen.add(index)
-                if include_terminal_tokens:
-                    results[index].append(token)
-                    masks[index].append(message.mask)
-                return
+                if not include_terminal_tokens:
+                    return
             results[index].append(token)
             masks[index].append(message.mask)
+            if on_stream_event is not None:
+                on_stream_event(index, handle.submitted_at, message.emitted_at, False)
 
         try:
             # Drain every row together. Sequentially exhausting one handle
@@ -592,6 +617,7 @@ class ContinuousBatchingEngine:
             self._bump("cancelled")
         else:
             self._bump("completed")
+        request.finished_at = time.perf_counter()
         request.output.put(_DONE)
         request.done.set()
 
@@ -691,31 +717,37 @@ class ContinuousBatchingEngine:
                 if not self.prefix_cache.evict_lru(1):
                     raise
 
-    def _prefill_one_chunk(self, request):
-        remaining = len(request.prompt) - request.prefill_offset
+    def _prefill_chunk(self, request, token_budget):
+        start = request.prefill_offset
+        remaining = len(request.prompt) - start
         if remaining <= 0:
             raise RuntimeError("prefill request has no remaining tokens")
-        chunk_len = min(self.prefill_chunk_size, remaining)
-        start = request.prefill_offset
-        chunk = request.prompt[start : start + chunk_len]
-        is_last = start + chunk_len == len(request.prompt)
+        chunk_len = min(self.prefill_chunk_size, remaining, token_budget)
+        return request.prompt[start : start + chunk_len], chunk_len == remaining
+
+    def _commit_prefill_chunk(self, request, chunk_len, next_logits=None):
+        self._bump("prefill_calls")
+        self._bump("prefill_tokens", chunk_len)
+        request.prefill_offset += chunk_len
+        if next_logits is not None and not request.cancelled.is_set():
+            self.prefix_cache.store(
+                request.prompt,
+                request.kv_handle,
+                payload=next_logits,
+                cache_namespace=self.prefix_cache_namespace,
+            )
+            request.phase = "decode"
+
+    def _prefill_one_chunk(self, request, token_budget):
+        chunk, is_last = self._prefill_chunk(request, token_budget)
         ids = torch.tensor([chunk], dtype=torch.long, device=self.device)
         logits = self._evict_and_retry(
             lambda: self._run_model(ids, [request], logits_to_keep=1, skip_logits=not is_last)
         )
-        self._bump("prefill_calls")
-        request.prefill_offset += chunk_len
-        if not is_last:
-            return
-        next_logits = self._last_logits(logits)[0]
-        self.prefix_cache.store(
-            request.prompt,
-            request.kv_handle,
-            payload=next_logits,
-            cache_namespace=self.prefix_cache_namespace,
-        )
-        request.phase = "decode"
-        self._sample_and_emit(request, next_logits)
+        next_logits = self._last_logits(logits)[0] if is_last else None
+        self._commit_prefill_chunk(request, len(chunk), next_logits)
+        if next_logits is not None:
+            self._sample_and_emit(request, next_logits)
 
     def _sample_tensor(self, request, logits):
         if request.phase == "done" or request.cancelled.is_set():
@@ -771,7 +803,11 @@ class ContinuousBatchingEngine:
             [[request.decode_token] for request in requests], dtype=torch.long, device=self.device
         )
         logits = self._evict_and_retry(lambda: self._run_model(ids, requests, logits_to_keep=1))
-        logits = self._last_logits(logits)
+        self._emit_batch_tokens(
+            requests, self._last_logits(logits), decode_count=len(requests), started=decode_started
+        )
+
+    def _emit_batch_tokens(self, requests, logits, *, decode_count, started, mixed=False):
         self._bump("decode_calls")
         sampled = [
             self._sample_tensor(request, logits[row]) for row, request in enumerate(requests)
@@ -784,17 +820,18 @@ class ContinuousBatchingEngine:
             torch.cat(sampled_tensors, dim=0).reshape(-1).tolist() if sampled_tensors else []
         )
         decode_finished = time.perf_counter()
-        duration = decode_finished - decode_started
-        self._bump("decode_rows", len(requests))
+        duration = decode_finished - started
+        self._bump("decode_rows", decode_count)
         self._bump("decode_wall_time_sec", duration)
-        self._bump("decode_only_wall_time_sec", duration)
-        self._bump("decode_batch_sizes", len(requests))
+        if not mixed:
+            self._bump("decode_only_wall_time_sec", duration)
+        self._bump("decode_batch_sizes", decode_count)
         self._bump(
             "decode_events",
             {
-                "batch_size": len(requests),
+                "batch_size": decode_count,
                 "duration_sec": duration,
-                "mixed": False,
+                "mixed": mixed,
             },
         )
         if not sampled_tensors:
@@ -807,6 +844,47 @@ class ContinuousBatchingEngine:
             if token_tensor is not None:
                 self._emit_sampled_token(request, sampled_tokens[token_index])
                 token_index += 1
+
+    def _try_hybrid_batch(self, decode, prefill):
+        decode_count = len(decode)
+        # The current model consumes a rectangular tensor even for ragged KV.
+        # Bound its actual width as well as the number of valid input tokens.
+        prefill_budget = self.batch_token_budget // (decode_count + 1)
+        chunk, is_last = self._prefill_chunk(prefill, prefill_budget)
+        width = len(chunk)
+        rows = [[request.decode_token] + [0] * (width - 1) for request in decode]
+        ids = torch.tensor([*rows, chunk], dtype=torch.long, device=self.device)
+        requests = [*decode, prefill]
+        lengths = (*([1] * decode_count), width)
+        started = time.perf_counter()
+        try:
+            logits = self._evict_and_retry(
+                lambda: self._run_model(
+                    ids,
+                    requests,
+                    logits_to_keep=1,
+                    append_lengths=lengths,
+                    logits_row_indices=None if is_last else tuple(range(decode_count)),
+                )
+            )
+        except PagePoolExhausted:
+            # Reservations are rolled back by the paged batch before retrying.
+            self._bump("mixed_page_fallbacks")
+            return False
+
+        self._bump("mixed_calls")
+        self._bump("mixed_input_tokens", sum(lengths))
+        self._bump("mixed_padded_tokens", ids.numel() - sum(lengths))
+        logits = self._last_logits(logits)
+        self._commit_prefill_chunk(prefill, width, logits[-1] if is_last else None)
+        self._emit_batch_tokens(
+            requests if is_last else decode,
+            logits,
+            decode_count=decode_count,
+            started=started,
+            mixed=True,
+        )
+        return True
 
     def _decode_with_page_backpressure(self, requests):
         """Decode a ready batch without letting one page miss kill healthy rows.
@@ -847,6 +925,56 @@ class ContinuousBatchingEngine:
     def _active_snapshot(self):
         with self._active_lock:
             return list(self._active.values())
+
+    def _run_scheduled_batches(self, snapshot):
+        # Each ready decode reserves one input token. The output queue bound
+        # keeps a slow stream consumer from running ahead of its reader.
+        decode_ready = [
+            request
+            for request in snapshot
+            if request.phase == "decode"
+            and request.decode_token is not None
+            and not request.cancelled.is_set()
+            and request.output.qsize() < 2
+        ]
+        prefill_ready = [
+            request
+            for request in snapshot
+            if request.phase == "prefill" and not request.cancelled.is_set()
+        ]
+        prefill = None
+        if prefill_ready:
+            index = self._prefill_cursor % len(prefill_ready)
+            self._prefill_cursor = (index + 1) % len(prefill_ready)
+            prefill = prefill_ready[index]
+
+        if (
+            self.hybrid_batching
+            and decode_ready
+            and prefill is not None
+            and supports_ragged_kv_queries()
+            and not self._stop.is_set()
+        ):
+            try:
+                if self._try_hybrid_batch(decode_ready, prefill):
+                    return
+            except Exception as exc:
+                # Once the mixed forward commits, replaying would append KV twice.
+                for request in [*decode_ready, prefill]:
+                    self._finish(request, error=exc)
+                return
+
+        try:
+            self._decode_with_page_backpressure(decode_ready)
+        except Exception as exc:
+            for request in decode_ready:
+                self._finish(request, error=exc)
+
+        if prefill is not None and not prefill.cancelled.is_set() and not self._stop.is_set():
+            try:
+                self._prefill_one_chunk(prefill, self.batch_token_budget - len(decode_ready))
+            except Exception as exc:
+                self._finish(prefill, error=exc)
 
     def _worker_main(self):
         with self._stats_lock:
@@ -892,40 +1020,7 @@ class ContinuousBatchingEngine:
                     snapshot[0].admission_barrier.wait(timeout=0.001)
                     continue
 
-                # Capture decode-ready rows before prefill completion so each
-                # request emits at most one token per scheduler tick.
-                decode_candidates = [
-                    request
-                    for request in self._active_snapshot()
-                    if (
-                        request.phase == "decode"
-                        and request.decode_token is not None
-                        # Bound producer lead to two streamed tokens per request.
-                        # Besides controlling memory, this gives cancellation a
-                        # deterministic scheduling point without preventing
-                        # newly-prefilled rows from joining the same decode batch.
-                        and request.output.qsize() < 2
-                    )
-                ]
-                decode_ready = decode_candidates[: self.max_batch_size]
-                prefill_ready = [
-                    request
-                    for request in self._active_snapshot()
-                    if request.phase == "prefill" and not request.cancelled.is_set()
-                ]
-                if prefill_ready:
-                    prefill_index = self._prefill_cursor % len(prefill_ready)
-                    self._prefill_cursor = (prefill_index + 1) % len(prefill_ready)
-                    request = prefill_ready[prefill_index]
-                    try:
-                        self._prefill_one_chunk(request)
-                    except Exception as exc:
-                        self._finish(request, error=exc)
-                try:
-                    self._decode_with_page_backpressure(decode_ready)
-                except Exception as exc:
-                    for request in decode_ready:
-                        self._finish(request, error=exc)
+                self._run_scheduled_batches(snapshot)
         finally:
             for request in self._active_snapshot():
                 self._finish(request, cancelled=True)

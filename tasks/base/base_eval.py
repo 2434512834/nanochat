@@ -6,7 +6,7 @@ Supports three evaluation modes (comma-separated):
   --eval bpb     : Bits per byte on train/val splits
   --eval sample  : Generate samples from the model
 
-Default is all three: --eval core,bpb,sample
+Select evaluation modes explicitly with --eval.
 
 Examples:
 
@@ -32,7 +32,7 @@ from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_ste
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
 from tasks.base.core_eval import evaluate_task
 from nanochat.data_loaders.dataloader import tokenizing_distributed_data_loader_bos_bestfit
-from nanochat.data_loaders.dataset import DATA_DIR, list_parquet_files, select_parquet_paths
+from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
 from chat.engine import Engine
 from tasks.eval_artifacts import (
     atomic_write_json,
@@ -320,8 +320,8 @@ def main():
     parser.add_argument(
         "--eval",
         type=str,
-        default="core,bpb,sample",
-        help="Comma-separated evaluations to run: core,bpb,sample (default: all)",
+        required=True,
+        help="Comma-separated evaluations to run: core,bpb,sample",
     )
     parser.add_argument(
         "--source",
@@ -374,7 +374,7 @@ def main():
         "--data-dir",
         type=str,
         default="",
-        help="optional raw-text parquet directory for BPB train/val evaluation",
+        help="raw-text parquet directory for BPB train/val evaluation",
     )
     parser.add_argument(
         "--output",
@@ -404,6 +404,8 @@ def main():
 
     # Parse evaluation modes
     eval_modes = {mode.strip() for mode in args.eval.split(",")}
+    if "bpb" in eval_modes and not args.data_dir:
+        parser.error("--eval bpb requires --data-dir")
     valid_modes = {"core", "bpb", "sample"}
     invalid = eval_modes - valid_modes
     if invalid:
@@ -517,7 +519,7 @@ def main():
                 f"evaluating {evaluated_tokens:,} tokens across {steps} steps"
             )
 
-        bpb_data_dir = os.path.realpath(args.data_dir or DATA_DIR)
+        bpb_data_dir = os.path.realpath(args.data_dir)
         explicit_parquet_paths = tuple(
             os.path.realpath(path) for path in list_parquet_files(bpb_data_dir)
         )

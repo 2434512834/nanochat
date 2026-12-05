@@ -78,7 +78,7 @@ from nanochat.data_loaders.dataloader_checkpoint import (
     build_ranked_dataloader_state,
     select_ranked_dataloader_state,
 )
-from nanochat.data_loaders.dataset import DATA_DIR, list_parquet_files, select_parquet_paths
+from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
 from chat.engine import Engine
 from nanochat.fingerprints import (
     build_training_data_stream_identity,
@@ -753,8 +753,8 @@ parser.add_argument(
 parser.add_argument(
     "--data-dir",
     type=str,
-    default="",
-    help="optional raw-text parquet directory used for both train and validation splits",
+    required=True,
+    help="raw-text parquet directory used for both train and validation splits",
 )
 parser.add_argument(
     "--data-mix-config",
@@ -805,6 +805,8 @@ parser.add_argument(
 )
 def main(resources):
     args = parser.parse_args()
+    if not args.data_dir:
+        parser.error("--data-dir must be non-empty")
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
     activation_checkpointing_cli_flags = frozenset(
         {
@@ -1441,7 +1443,7 @@ def main(resources):
             "--data-catalog and --data-catalog-root"
         )
     raw_data_freeze: dict[str, Any] | None = None
-    loader_data_dir = os.path.realpath(os.fspath(args.data_dir or DATA_DIR))
+    loader_data_dir = os.path.realpath(os.fspath(args.data_dir))
     if p0_data_audit is not None:
         audited_data_dir_value = p0_data_audit.get("data_dir")
         if not isinstance(audited_data_dir_value, str):
@@ -2356,7 +2358,7 @@ def main(resources):
     print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 
     if p0_data_audit is not None:
-        trained_data_dir = args.data_dir or DATA_DIR
+        trained_data_dir = args.data_dir
         if not trained_data_dir:
             raise ValueError("training data directory must be configured")
         audited_data_dir = p0_data_audit.get("data_dir")

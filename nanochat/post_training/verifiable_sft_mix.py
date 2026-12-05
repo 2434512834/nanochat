@@ -10,8 +10,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from nanochat.fingerprints import canonical_json_sha256
-from nanochat.text import DEFAULT_SFT_TEXT_PROFILE
-from tasks.local_sft import load_records, normalize_record
+from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE
+from data.sft.records import load_records, normalize_record
 
 VERIFIABLE_SFT_CONFIG_SCHEMA = "nanochat.verifiable_sft_mixture_config.v1"
 VERIFIABLE_SFT_REPORT_SCHEMA = "nanochat.verifiable_sft_mixture_report.v1"

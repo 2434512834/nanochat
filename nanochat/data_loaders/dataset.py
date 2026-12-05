@@ -12,8 +12,6 @@ import stat
 
 import pyarrow.parquet as pq
 
-from nanochat.runtime.paths import get_base_dir
-
 # -----------------------------------------------------------------------------
 # The specifics of the current pretraining dataset
 
@@ -26,18 +24,14 @@ def index_to_filename(index):
     return f"shard_{index:05d}.parquet"
 
 
-base_dir = get_base_dir(create=False)
-DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
 SHARD_FILENAME_RE = re.compile(r"^shard_(\d{5})\.parquet$")
 
 # -----------------------------------------------------------------------------
 # These functions are useful utilities to other modules, can/should be imported
 
 
-def list_parquet_files(data_dir=None):
+def list_parquet_files(data_dir):
     """Looks into a data dir and returns full paths to all parquet files."""
-    data_dir = DATA_DIR if data_dir is None else data_dir
-
     if os.path.islink(data_dir):
         raise ValueError(f"Dataset directory must not be a symbolic link: {data_dir}")
     if not os.path.exists(data_dir):

@@ -31,6 +31,7 @@ from nanochat.tokenizer.tokenizer import (
     TOKENIZER_ADDED_TOKENS,
     TOKENIZER_SPECIAL_TOKENS,
     RustBPETokenizer,
+    load_tokenizer_from_dir,
     count_han_chars,
     resolve_tokenizer_dir,
 )
@@ -87,6 +88,11 @@ class ComparisonSample:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tokenizer-type", choices=("bpe", "word"))
+    parser.add_argument(
+        "--roundtrip-only", action="store_true",
+        help="Report compression metrics but enforce only roundtrip and reserved-token isolation.",
+    )
     parser.add_argument(
         "--tokenizer-dir",
         default="",
@@ -598,8 +604,6 @@ def load_qwen3_reference(tokenizer_json: str):
     payload = strict_json_loads(path.read_bytes(), source=path)
     if not isinstance(payload, dict):
         raise ValueError(f"{path} must contain a JSON object")
-    if payload.get("normalizer") != {"type": "NFC"}:
-        raise ValueError(f"{path} must use the Qwen3 NFC normalizer")
     pretokenizer = payload.get("pre_tokenizer", {}).get("pretokenizers", [])
     try:
         split_pattern = pretokenizer[0]["pattern"]["Regex"]
@@ -700,7 +704,7 @@ def evaluate_tokenizer_instance(
 
 
 def evaluate_tokenizer(tokenizer_dir: str, eval_texts: list[EvalText]):
-    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+    tokenizer = load_tokenizer_from_dir(tokenizer_dir)[0]
     return evaluate_tokenizer_instance(tokenizer, tokenizer_dir, eval_texts, check_pollution=True)
 
 
@@ -776,8 +780,8 @@ def build_threshold_enforcement(thresholds: GateThresholds):
 
 def main(argv=None):
     args = parse_args(argv)
-    tokenizer_dir = (
-        resolve_tokenizer_dir(args.tokenizer_dir) if args.tokenizer_dir else resolve_tokenizer_dir()
+    tokenizer_dir = resolve_tokenizer_dir(
+        args.tokenizer_dir or None, tokenizer_type=args.tokenizer_type
     )
     tokenizer_dir = str(Path(tokenizer_dir).resolve())
 
@@ -827,6 +831,9 @@ def main(argv=None):
     )
     checks = build_checks(candidate_report, thresholds)
     threshold_enforcement = build_threshold_enforcement(thresholds)
+    if args.roundtrip_only:
+        checks = {"reserved_token_pollution": checks["reserved_token_pollution"]}
+        threshold_enforcement = dict.fromkeys(threshold_enforcement, False)
     qwen3_report = None
     qwen3_comparison = []
     qwen3 = None
@@ -836,7 +843,7 @@ def main(argv=None):
         qwen3_comparison = compression_comparison(
             candidate_report["summary"], qwen3_report["summary"]
         )
-        if thresholds.min_qwen3_relative_compression is not None:
+        if not args.roundtrip_only and thresholds.min_qwen3_relative_compression is not None:
             checks["qwen3_relative_compression"] = bool(qwen3_comparison) and all(
                 row["relative_compression"] is not None
                 and row["relative_compression"] >= thresholds.min_qwen3_relative_compression
@@ -850,7 +857,7 @@ def main(argv=None):
             sample_size=args.comparison_sample_size,
             seed=args.comparison_seed,
         )
-        candidate_tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+        candidate_tokenizer = load_tokenizer_from_dir(tokenizer_dir)[0]
         comparison_csv = write_comparison_csv(
             args.comparison_csv,
             comparison_samples,

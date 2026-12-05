@@ -16,17 +16,17 @@ import time
 
 import torch
 
-from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
-from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
 from chat.continuous_batching import ContinuousBatchingEngine
 from chat.engine import Engine
+from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
+from nanochat.model.flash_attention import attention_backend, available_attention_backends
+from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from nanochat.runtime.paths import get_base_dir
 from tasks.eval_artifacts import (
     atomic_write_json,
     checkpoint_report_filename,
     resolved_checkpoint_from_meta,
 )
-from nanochat.model.flash_attention import attention_backend, available_attention_backends
-from nanochat.runtime.paths import get_base_dir
 
 
 def close_runtime_engine(engine):
@@ -131,13 +131,15 @@ def make_engine(
         page_size=args.kv_page_size,
         num_pages=args.kv_cache_pages,
         prefill_chunk_size=args.prefill_chunk_size,
+        batch_token_budget=getattr(args, "batch_token_budget", None),
+        hybrid_batching=getattr(args, "hybrid_batching", False),
         prefix_cache_entries=0,
     )
 
 
-def completion_digest(results, prompt_length):
+def completion_digest(results, prompt_lengths):
     digest = hashlib.sha256()
-    for row in results:
+    for row, prompt_length in zip(results, prompt_lengths, strict=True):
         generated = row[prompt_length:]
         digest.update(len(generated).to_bytes(8, "little"))
         for token in generated:
@@ -145,26 +147,35 @@ def completion_digest(results, prompt_length):
     return digest.hexdigest()
 
 
-def run_call(engine, prompt_tokens, *, batch_size, max_new_tokens, seed, device):
+def run_call(
+    engine, prompt_tokens, *, batch_size, max_new_tokens, seed, device,
+    on_stream_event=None, short_prompt_tokens=None,
+):
+    stream_options = {"on_stream_event": on_stream_event} if on_stream_event is not None else {}
+    generation = dict(max_tokens=max_new_tokens, temperature=0.0, top_k=1, top_p=1.0, seed=seed)
+    prompt_lengths = [len(prompt_tokens)] * batch_size
     sync(device)
     started = time.perf_counter()
     with torch.inference_mode():
-        results, _masks = engine.generate_batch(
-            prompt_tokens,
-            num_samples=batch_size,
-            max_tokens=max_new_tokens,
-            temperature=0.0,
-            top_k=1,
-            top_p=1.0,
-            seed=seed,
-        )
+        if short_prompt_tokens is None:
+            results, _masks = engine.generate_batch(
+                prompt_tokens, num_samples=batch_size, **generation, **stream_options
+            )
+        else:
+            short_prompt = prompt_tokens[:short_prompt_tokens]
+            rows = [short_prompt if index % 2 == 0 else prompt_tokens for index in range(batch_size)]
+            prompt_lengths = [len(row) for row in rows]
+            results, _masks = engine.generate_batch_rows(rows, **generation, **stream_options)
     sync(device)
     elapsed = time.perf_counter() - started
-    generated_tokens = sum(max(0, len(row) - len(prompt_tokens)) for row in results)
-    return elapsed, generated_tokens, completion_digest(results, len(prompt_tokens))
+    generated_tokens = sum(
+        len(row) - length for row, length in zip(results, prompt_lengths, strict=True)
+    )
+    return elapsed, generated_tokens, completion_digest(results, prompt_lengths)
 
 
 def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
+    short_prompt_tokens = getattr(args, "short_prompt_tokens", None)
     for warmup_index in range(args.warmup):
         run_call(
             engine,
@@ -173,13 +184,32 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
             max_new_tokens=args.max_new_tokens,
             seed=args.seed + warmup_index,
             device=device,
+            short_prompt_tokens=short_prompt_tokens,
         )
     if torch.device(device).type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     samples = []
     generated = []
     completion_digests = []
+    continuous = isinstance(engine, ContinuousBatchingEngine)
+    ttft = []
+    itl = []
+    request_latencies = []
+    previous_emitted = [None] * batch_size
+
+    def on_stream_event(index, submitted_at, event_at, finished):
+        if finished:
+            request_latencies.append(event_at - submitted_at)
+            return
+        previous = previous_emitted[index]
+        if previous is None:
+            ttft.append(event_at - submitted_at)
+        else:
+            itl.append(event_at - previous)
+        previous_emitted[index] = event_at
+
     for iteration in range(args.iterations):
+        previous_emitted[:] = [None] * batch_size
         elapsed, generated_tokens, completion_sha256 = run_call(
             engine,
             prompt_tokens,
@@ -187,6 +217,8 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
             max_new_tokens=args.max_new_tokens,
             seed=args.seed + args.warmup + iteration,
             device=device,
+            on_stream_event=on_stream_event if continuous else None,
+            short_prompt_tokens=short_prompt_tokens,
         )
         samples.append(elapsed)
         generated.append(generated_tokens)
@@ -211,7 +243,14 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
             "".join(completion_digests).encode("ascii")
         ).hexdigest(),
     }
-    if isinstance(engine, ContinuousBatchingEngine):
+    if short_prompt_tokens is not None:
+        row["short_prompt_tokens"] = short_prompt_tokens
+    if continuous:
+        row.update(
+            ttft_p95_sec=percentile(ttft, 0.95),
+            itl_p95_sec=percentile(itl, 0.95),
+            stream_request_latency_p95_sec=percentile(request_latencies, 0.95),
+        )
         row["runtime_stats"] = engine.stats()
     return row
 
@@ -257,6 +296,24 @@ def build_parser():
     parser.add_argument("--kv-page-size", type=int, default=256)
     parser.add_argument("--kv-cache-pages", type=int, default=64)
     parser.add_argument("--prefill-chunk-size", type=int, default=256)
+    parser.add_argument(
+        "--short-prompt-tokens",
+        type=int,
+        help="alternate this shorter prompt length with the full prompt in continuous batches",
+    )
+    parser.add_argument(
+        "--hybrid-batching",
+        action="store_true",
+        help="opt in to mixed Prefill and Decode model forwards with continuous batching",
+    )
+    parser.add_argument(
+        "--batch-token-budget",
+        type=int,
+        help=(
+            "continuous batching input tokens per tick; "
+            "defaults to chunk size plus active request cap"
+        ),
+    )
     parser.add_argument(
         "--output",
         default="auto",
@@ -332,6 +389,17 @@ def main(argv=None):
     ):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.short_prompt_tokens is not None:
+        if not args.continuous_batching or args.short_prompt_tokens < 1:
+            parser.error("--short-prompt-tokens must be positive and requires continuous batching")
+        if min(batch_sizes) < 2:
+            parser.error("--short-prompt-tokens requires batch sizes of at least 2")
+    if args.hybrid_batching and not args.continuous_batching:
+        parser.error("--hybrid-batching requires continuous batching")
+    if args.batch_token_budget is not None:
+        minimum = max(args.max_batch_size, *batch_sizes) if args.continuous_batching else 1
+        if args.batch_token_budget < minimum:
+            parser.error(f"--batch-token-budget must be >= {minimum} for this sweep")
     device_type = autodetect_device_type() if args.device_type == "auto" else args.device_type
     _ddp, _ddp_rank, _ddp_local_rank, ddp_world_size, device = compute_init(
         device_type, seed=args.seed
@@ -348,6 +416,8 @@ def main(argv=None):
     )
     resolved_checkpoint = resolved_checkpoint_from_meta(meta)
     prompt_tokens = build_prompt_tokens(tokenizer, args.prompt, args.prompt_tokens)
+    if args.short_prompt_tokens is not None and args.short_prompt_tokens >= len(prompt_tokens):
+        parser.error("--short-prompt-tokens must be less than the full prompt length")
 
     sweep = []
     active_engine = None

@@ -79,7 +79,8 @@ from nanochat.runtime.schedules import (
     eval_steps_for_token_budget,
     fractional_warmup_warmdown_multiplier,
 )
-from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
+from data.sft.records import split_prompt_groups
+from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
 from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profile_path
 from nanochat.runtime.training_runtime import (
@@ -112,21 +113,18 @@ from tasks.sft.sft_audit import (
 from tasks.common import (
     IndexedTaskView,
     TaskMixture,
-    TaskView,
     build_sft_data_contract,
     collect_hub_dataset_contracts,
     validate_sft_resume_data_contract,
 )
 from tasks.data_plugin import build_plugin_datasets_with_contract
 from tasks.local_sft import LocalSFT
-from tasks.mmlu import MMLU
 from tasks.sft_mixture_config import (
     build_dataset,
     normalize_mixture_config,
     split_uses_weights,
     summarize_config,
 )
-from tasks.smoltalk import SmolTalk
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -436,12 +434,6 @@ parser.add_argument(
 )
 # Data mixture
 parser.add_argument(
-    "--mmlu-epochs",
-    type=int,
-    default=3,
-    help="number of epochs of MMLU in training mixture (teaches Multiple Choice)",
-)
-parser.add_argument(
     "--sft-mixture-config",
     type=str,
     default="",
@@ -508,7 +500,7 @@ parser.add_argument(
     help="repeat local training data this many times in the mixture",
 )
 parser.add_argument(
-    "--local-sft-only", action="store_true", help="train/evaluate only on local SFT data"
+    "--local-sft-only", action="store_true", help="legacy flag for --local-sft-train; explicit local training already uses only local files"
 )
 parser.add_argument(
     "--isolate-conversations",
@@ -521,12 +513,6 @@ parser.add_argument(
     type=float,
     default=0.05,
     help="deterministic front-of-file holdout when local train is provided without a separate val file",
-)
-parser.add_argument(
-    "--smoltalk-validation-examples",
-    type=int,
-    default=24000,
-    help="rows held out from shuffled SmolTalk train for checkpoint selection",
 )
 def main(resources):
     args = parser.parse_args()
@@ -567,8 +553,6 @@ def main(resources):
         parser.error("--num-iterations must be -1 or positive")
     if args.resume and (args.model_source != "sft" or not args.load_optimizer):
         parser.error("--resume requires --model-source=sft and --load-optimizer=1")
-    if args.mmlu_epochs < 0:
-        parser.error("--mmlu-epochs must be nonnegative")
     if args.chatcore_max_cat == 0 or args.chatcore_max_cat < -1:
         parser.error("--chatcore-max-cat must be -1 or positive")
     if args.loss_impl == "liger_fused":
@@ -586,8 +570,6 @@ def main(resources):
         parser.error("--local-sft-repeat must be >= 1")
     if not 0 < args.local_sft_validation_fraction < 1:
         parser.error("--local-sft-validation-fraction must be in (0, 1)")
-    if args.smoltalk_validation_examples < 1:
-        parser.error("built-in validation example counts must be positive")
     if args.adamw_lr is not None and (not math.isfinite(args.adamw_lr) or args.adamw_lr <= 0):
         parser.error("--adamw-lr must be positive and finite")
     if args.optimizer_impl == "muon" and args.adamw_lr is not None:
@@ -631,6 +613,8 @@ def main(resources):
         )
     except ValueError as exc:
         parser.error(str(exc))
+    if not (args.data_plugin or args.sft_mixture_config or args.local_sft_train):
+        parser.error("specify SFT training data with --local-sft-train, --sft-mixture-config, or --data-plugin")
     if args.local_sft_only and not args.local_sft_train:
         parser.error("--local-sft-only requires --local-sft-train")
     if args.data_plugin and (
@@ -770,6 +754,41 @@ def main(resources):
                     "the data changed after auditing"
                 )
     # -----------------------------------------------------------------------------
+
+    local_train_tasks = []
+    local_val_tasks = []
+    if args.local_sft_train:
+        local_all = LocalSFT(
+            args.local_sft_train,
+            fmt=args.local_sft_format,
+            text_profile=args.local_sft_text_profile,
+        )
+        if args.local_sft_val:
+            local_train = local_all
+        else:
+            train_indices, val_indices, group_count = split_prompt_groups(
+                local_all, validation_fraction=args.local_sft_validation_fraction, seed=args.seed
+            )
+            local_val_tasks = [IndexedTaskView(local_all, val_indices)]
+            local_train = IndexedTaskView(local_all, train_indices)
+            print0(
+                "Local SFT prompt-group holdout: "
+                f"{len(val_indices):,} val / {len(local_train):,} train rows "
+                f"({group_count:,} semantic prompt groups)"
+            )
+        local_train_tasks = [local_train for _ in range(args.local_sft_repeat)]
+        print0(
+            f"Local SFT train: {args.local_sft_train} ({len(local_train):,} rows x{args.local_sft_repeat})"
+        )
+
+    if args.local_sft_val:
+        local_val = LocalSFT(
+            args.local_sft_val,
+            fmt=args.local_sft_format,
+            text_profile=args.local_sft_text_profile,
+        )
+        local_val_tasks = [local_val]
+        print0(f"Local SFT val: {args.local_sft_val} ({len(local_val):,} rows)")
 
     # Compute init
     device_type = provisional_device_type
@@ -1150,95 +1169,8 @@ def main(resources):
                     )
                 print0(line)
     else:
-        local_train_tasks = []
-        local_val_tasks = []
-        if args.local_sft_train:
-            local_all = LocalSFT(
-                args.local_sft_train,
-                fmt=args.local_sft_format,
-                text_profile=args.local_sft_text_profile,
-            )
-            if args.local_sft_val:
-                local_train = local_all
-            else:
-                holdout = max(1, round(len(local_all) * args.local_sft_validation_fraction))
-                if holdout >= len(local_all):
-                    raise ValueError(
-                        "local SFT data needs at least two rows when --local-sft-val is omitted"
-                    )
-                prompt_groups = {}
-                for row_index in range(len(local_all)):
-                    conversation = local_all[row_index]
-                    prompt_key = semantic_text_key(
-                        "\n".join(
-                            message["content"]
-                            for message in conversation["messages"]
-                            if message["role"] == "user"
-                        )
-                    )
-                    prompt_groups.setdefault(prompt_key, []).append(row_index)
-                ordered_groups = sorted(
-                    prompt_groups.items(),
-                    key=lambda item: hashlib.sha256(f"{args.seed}:{item[0]}".encode()).digest(),
-                )
-                val_indices = []
-                for _prompt_key, group_indices in ordered_groups:
-                    if len(val_indices) >= holdout:
-                        break
-                    val_indices.extend(group_indices)
-                val_index_set = set(val_indices)
-                train_indices = [index for index in range(len(local_all)) if index not in val_index_set]
-                if not train_indices:
-                    raise ValueError(
-                        "prompt-group holdout consumed every local SFT row; provide an explicit validation file"
-                    )
-                local_val_tasks = [IndexedTaskView(local_all, val_indices)]
-                local_train = IndexedTaskView(local_all, train_indices)
-                print0(
-                    "Local SFT prompt-group holdout: "
-                    f"{len(val_indices):,} val / {len(local_train):,} train rows "
-                    f"({len(prompt_groups):,} semantic prompt groups)"
-                )
-            local_train_tasks = [local_train for _ in range(args.local_sft_repeat)]
-            print0(
-                f"Local SFT train: {args.local_sft_train} ({len(local_train):,} rows x{args.local_sft_repeat})"
-            )
-
-        if args.local_sft_val:
-            local_val = LocalSFT(
-                args.local_sft_val,
-                fmt=args.local_sft_format,
-                text_profile=args.local_sft_text_profile,
-            )
-            local_val_tasks = [local_val]
-            print0(f"Local SFT val: {args.local_sft_val} ({len(local_val):,} rows)")
-
-        smoltalk_val = None
-        if args.local_sft_only:
-            train_tasks = local_train_tasks
-        else:
-            smoltalk_all = SmolTalk(split="train")
-            mmlu_train = MMLU(subset="all", split="auxiliary_train")
-            smoltalk_train = TaskView(smoltalk_all, start=args.smoltalk_validation_examples)
-            smoltalk_val = TaskView(smoltalk_all, stop=args.smoltalk_validation_examples)
-            if not len(smoltalk_train):
-                raise ValueError("built-in validation holdouts must leave training rows")
-            train_tasks = [
-                smoltalk_train,
-                *[mmlu_train for _ in range(args.mmlu_epochs)],
-                *local_train_tasks,
-            ]
-        if args.local_sft_only:
-            val_tasks = local_val_tasks
-        else:
-            assert smoltalk_val is not None
-            val_tasks = [
-                smoltalk_val,
-                MMLU(subset="all", split="validation"),
-                *local_val_tasks,
-            ]
-        train_dataset = TaskMixture(train_tasks)
-        val_dataset = TaskMixture(val_tasks)
+        train_dataset = TaskMixture(local_train_tasks)
+        val_dataset = TaskMixture(local_val_tasks)
 
     # Local SFT sources were read once by the audit and once by the concrete
     # dataset constructors above. Re-audit now so a mutation between those reads is

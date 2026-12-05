@@ -146,6 +146,11 @@ def current_attention_backend():
     return "fa2" if HAS_FA2 else "sdpa"
 
 
+def supports_ragged_kv_queries():
+    """Whether the configured policy allows the paged SDPA fallback."""
+    return _override_impl in (None, "sdpa")
+
+
 @contextmanager
 def attention_backend(backend):
     """Temporarily force ``fa2``/``fa3``/``sdpa`` or restore automatic selection.

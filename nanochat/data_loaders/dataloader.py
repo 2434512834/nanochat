@@ -46,6 +46,28 @@ from nanochat.packing.packer_state import (
 
 _DATA_ORDER_ALGORITHM = COMPACT_WEIGHTED_DATA_ORDER_ALGORITHM
 _UINT64_MASK = (1 << 64) - 1
+_PARQUET_READ_COUNTERS = (
+    "source_rows",
+    "valid_documents",
+    "skipped_null",
+    "skipped_empty",
+    "skipped_whitespace",
+    "invalid_type",
+    "empty_batch_count",
+)
+
+
+def _parquet_read_counters(saved=None):
+    counters = dict.fromkeys(_PARQUET_READ_COUNTERS, 0)
+    if saved is not None:
+        if not isinstance(saved, dict):
+            raise ValueError("parquet_read_stats must be an object")
+        for name in counters:
+            count = saved.get(name, 0)
+            if type(count) is not int or count < 0:
+                raise ValueError(f"parquet_read_stats.{name} must be a non-negative integer")
+            counters[name] = count
+    return counters
 
 
 def _mix_uint64(value):
@@ -422,6 +444,7 @@ def _document_batches(
     file_contracts=None,
     directory_contract=None,
     data_order_seed,
+    read_stats=None,
 ):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
@@ -431,6 +454,8 @@ def _document_batches(
     """
     _ddp, ddp_rank, _ddp_local_rank, ddp_world_size = get_dist_info()
     column_name = "text"
+    if read_stats is None:
+        read_stats = _parquet_read_counters()
 
     file_contracts = file_contracts or {}
     verified_signatures = {
@@ -476,6 +501,8 @@ def _document_batches(
                     cumulative_weights.append(weighted_unit_count)
         finally:
             parquet_file.close()
+    if weighted_unit_count == 0:
+        raise ValueError(f"{split} has no valid documents: the Parquet files contain no rows")
     if weighted_unit_count < ddp_world_size:
         raise ValueError(
             f"{split} has only {weighted_unit_count} weighted row batches "
@@ -486,7 +513,7 @@ def _document_batches(
     cumulative_weights = tuple(cumulative_weights)
 
     # Pad at most world_size-1 leading row batches so every rank receives the
-    # same number per epoch and therefore crosses epoch boundaries together.
+    # same number of raw batches per epoch, before filtering.
     groups_per_rank = (weighted_unit_count + ddp_world_size - 1) // ddp_world_size
     padded_group_count = groups_per_rank * ddp_world_size
 
@@ -533,6 +560,8 @@ def _document_batches(
     cached_parquet_file = None
     try:
         while True:  # iterate infinitely (multi-epoch)
+            valid_before_epoch = read_stats["valid_documents"]
+            complete_epoch = start_position == ddp_rank
             for global_position in range(start_position, padded_group_count, ddp_world_size):
                 pq_idx, rg_idx, row_start, row_stop = schedule[global_position]
                 filepath = parquet_paths[pq_idx]
@@ -578,7 +607,7 @@ def _document_batches(
                         f"{filepath} row_group={rg_idx} must contain column {column_name!r}, "
                         f"got {rg.schema.names}"
                     )
-                batch = (
+                source_rows = (
                     rg.column(column_name)
                     .slice(
                         row_start,
@@ -586,6 +615,32 @@ def _document_batches(
                     )
                     .to_pylist()
                 )
+                read_stats["source_rows"] += len(source_rows)
+                batch = []
+                for row_index, text in enumerate(source_rows, start=row_start):
+                    if text is None:
+                        read_stats["skipped_null"] += 1
+                    elif not isinstance(text, str):
+                        read_stats["invalid_type"] += 1
+                        file_row_index = row_index + sum(
+                            cached_parquet_file.metadata.row_group(index).num_rows
+                            for index in range(rg_idx)
+                        )
+                        raise TypeError(
+                            f"{filepath} row_group={rg_idx} row_index={row_index} "
+                            f"file_row_index={file_row_index} (zero-based): expected str or None, "
+                            f"got {type(text).__name__}; parquet_read_stats={read_stats}"
+                        )
+                    elif not text:
+                        read_stats["skipped_empty"] += 1
+                    elif not text.strip():
+                        read_stats["skipped_whitespace"] += 1
+                    else:
+                        batch.append(text)
+                        read_stats["valid_documents"] += 1
+                if not batch:
+                    read_stats["empty_batch_count"] += 1
+                    continue
                 yield (
                     batch,
                     (
@@ -594,6 +649,12 @@ def _document_batches(
                         epoch,
                         global_position,
                     ),
+                )
+            # A resumed suffix can be empty even if the earlier part of its epoch was valid.
+            if complete_epoch and read_stats["valid_documents"] == valid_before_epoch:
+                raise ValueError(
+                    f"{split} epoch {epoch} has no valid documents on rank "
+                    f"{ddp_rank}/{ddp_world_size}; parquet_read_stats={read_stats}"
                 )
             epoch += 1
             start_position = ddp_rank
@@ -696,6 +757,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         restored_snapshot["upstream_cursor"] if restored_snapshot is not None else None
     )
     counter_state = restored_snapshot["counters"] if restored_snapshot is not None else None
+    read_stats = _parquet_read_counters(
+        None if resume_state_dict is None else resume_state_dict.get("parquet_read_stats")
+    )
     batches = _document_batches(
         split,
         upstream_resume_cursor,
@@ -705,6 +769,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         file_contracts=file_contracts,
         directory_contract=directory_contract,
         data_order_seed=data_order_seed,
+        read_stats=read_stats,
     )
     doc_buffer = list(restored_snapshot["doc_buffer"]) if restored_snapshot is not None else []
     # An old snapshot cannot identify its carried fragments. Keep its original
@@ -861,6 +926,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "documents_loaded": documents_loaded,
             },
         )
+
+        # Optional diagnostics are independent of the exact resume contract.
+        state_dict["parquet_read_stats"] = read_stats.copy()
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)

@@ -16,7 +16,7 @@ from nanochat.report_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
-from nanochat.text import normalize_pretrain_text
+from data.text_cleaning import normalize_pretrain_text
 
 
 def parse_args(argv=None):

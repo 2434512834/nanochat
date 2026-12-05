@@ -21,10 +21,11 @@ MAX_INT32_VOCAB_SIZE = MAX_INT32_TOKEN_ID + 1
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHARD_RE = re.compile(r"^shard_(\d{5})\.parquet$")
 _VAL_SHARD = "shard_06542.parquet"
-_TOKENIZER_FILES = ("mergeable_ranks.json", "special_tokens.json", "tokenizer_meta.json")
+WORD_VOCAB_FILES = ("character_vocab.json", "word_vocab.json")
 TOKENIZER_SIDECAR_IDENTITY_SCHEMA = "nanochat.tokenizer_sidecar_identity.v1"
 _SEMANTIC_TOKENIZER_META_FIELDS = (
     "schema",
+    "tokenizer_type",
     "vocab_source",
     "official_vocab_imported",
     "training_backend",
@@ -35,7 +36,6 @@ _SEMANTIC_TOKENIZER_META_FIELDS = (
     "split_pattern",
     "pretokenizer",
     "pretokenizer_contract",
-    "normalization",
     "added_tokens",
     "special_tokens",
     "ordinary_added_tokens",
@@ -45,7 +45,6 @@ _SEMANTIC_TOKENIZER_META_FIELDS = (
     "eos_token",
     "pad_token",
     "chat_template",
-    "unicode_version",
     "roundtrip_contract",
     "token_bytes_file",
     "token_bytes_format",
@@ -167,7 +166,7 @@ def _semantic_tokenizer_fingerprint(
         key: metadata[key] for key in _SEMANTIC_TOKENIZER_META_FIELDS if key in metadata
     }
     payload = {
-        "schema": "nanochat.semantic_tokenizer_identity.v2",
+        "schema": "nanochat.semantic_tokenizer_identity.v3",
         "mergeable_ranks": mergeable_ranks,
         "special_tokens": special_tokens,
         "metadata": semantic_metadata,
@@ -269,17 +268,27 @@ def snapshot_tokenizer_sidecars(
     root = Path(os.path.realpath(os.fspath(tokenizer_dir)))
     values: dict[str, Any] = {}
     identities: dict[str, dict[str, object]] = {}
-    for filename in _TOKENIZER_FILES:
+    def read_sidecar(filename):
         path = root / filename
         data, identity = stable_file_snapshot(path)
         values[filename] = strict_json_loads(data, source=path)
         identities[filename] = identity
 
+    read_sidecar("tokenizer_meta.json")
+    read_sidecar("special_tokens.json")
+    metadata = values["tokenizer_meta.json"]
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{root}/tokenizer_meta.json must contain an object")
+    if metadata.get("tokenizer_type") == "word":
+        for filename in WORD_VOCAB_FILES:
+            read_sidecar(filename)
+        vocabulary = [{"file": name, "entries": values[name]} for name in WORD_VOCAB_FILES]
+    else:
+        read_sidecar("mergeable_ranks.json")
+        vocabulary = values["mergeable_ranks.json"]
+
     semantic_digest = _semantic_tokenizer_fingerprint(
-        values["mergeable_ranks.json"],
-        values["special_tokens.json"],
-        values["tokenizer_meta.json"],
-        source=root,
+        vocabulary, values["special_tokens.json"], metadata, source=root
     )
     for filename, identity in identities.items():
         require_unchanged_file_snapshot(root / filename, identity)
@@ -299,15 +308,18 @@ def tokenizer_fingerprint(tokenizer_dir: str | Path) -> str:
 
 
 def tokenizer_artifact_fingerprint(tokenizer_dir: str | Path) -> str:
-    """Hash the three JSON sidecars and token-byte table used at runtime."""
+    """Hash the JSON sidecars and token-byte table used at runtime."""
     root = Path(os.path.realpath(os.fspath(tokenizer_dir)))
     digest = hashlib.sha256()
     identities: dict[str, dict[str, object]] = {}
     payloads: dict[str, bytes] = {}
-    for filename in _TOKENIZER_FILES:
+    values, _semantic_digest, snapshot = snapshot_tokenizer_sidecars(root)
+    vocabulary_files = WORD_VOCAB_FILES if "mergeable_ranks.json" not in values else ("mergeable_ranks.json",)
+    for filename in (*vocabulary_files, "special_tokens.json", "tokenizer_meta.json"):
         path = root / filename
         data, identity = stable_file_snapshot(path)
-        strict_json_loads(data, source=path)
+        if identity != snapshot["files"][filename]:
+            raise RuntimeError(f"{path}: tokenizer sidecar changed during hashing")
         identities[filename] = identity
         payloads[filename] = data
 

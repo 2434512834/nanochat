@@ -1,17 +1,14 @@
 """
 JSON-configurable SFT data mixtures.
 
-The default nanochat SFT mixture is intentionally simple, but larger training
-projects usually make data mixtures explicit and reproducible. This module keeps
-that idea lightweight: a JSON file expands into the same Task objects that
-chat_sft.py already uses.
+An explicit JSON file selects the Task objects used by chat_sft.py.
 """
 
 import math
 import random
 
 from nanochat.fingerprints import strict_json_loads
-from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
+from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 
 TASK_NAMES = {"smoltalk", "mmlu", "local_sft"}
 SLICE_KEYS = {"start", "stop", "step"}

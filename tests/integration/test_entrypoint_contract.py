@@ -52,7 +52,7 @@ class EntrypointContractTests(unittest.TestCase):
 
     def test_sft_rejects_invalid_cli_ranges_before_loading_checkpoint(self):
         for flag in (
-            "--load-optimizer=2", "--mmlu-epochs=-3", "--chatcore-max-cat=0", "--grad-clip-norm=-1",
+            "--load-optimizer=2", "--chatcore-max-cat=0", "--grad-clip-norm=-1",
         ):
             with self.subTest(flag=flag):
                 result = subprocess.run(
@@ -65,6 +65,18 @@ class EntrypointContractTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(flag.split("=")[0], result.stderr.splitlines()[-1])
+
+    def test_sft_requires_explicit_training_data(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "scripts.sft.chat_sft", "--device-type=cpu",
+             "--hardware-preset=off", "--local-sft-val", "unused.jsonl"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("specify SFT training data", result.stderr)
 
     def test_training_entrypoints_accept_help(self):
         for name in ("tokenizer.tok_train", "base.base_train", "sft.chat_sft", "rl.chat_rl"):

@@ -28,13 +28,14 @@ from nanochat.fingerprints import (
 )
 from tasks.p0_contract import load_verified_data_audit_snapshot
 from nanochat.runtime.paths import get_base_dir
-from nanochat.text import tokenizer_document_window
+from nanochat.tokenizer.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import (
-    TEXT_NORMALIZATION,
     QWEN3_PRETOKENIZER,
     SUPPORTED_PRETOKENIZERS,
     TOKEN_BYTES_FILE,
     RustBPETokenizer,
+    require_tokenizer_type,
+    tokenizer_slot,
     load_tokenizer_from_dir,
     validate_token_bytes,
     write_token_bytes_file,
@@ -47,7 +48,6 @@ from scripts.tokenizer.tok_train_validation import (
 
 CORPUS_MANIFEST_SCHEMA = "chat.corpus_manifest.v1"
 GIB = 1024**3
-DATA_DIR = os.path.join(get_base_dir(create=False), "base_data_climbmix")
 
 
 def parse_args(argv=None):
@@ -87,7 +87,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--data-dir",
         type=str,
-        default=DATA_DIR,
+        required=True,
         help="ClimbMix-layout parquet directory to train from",
     )
     parser.add_argument(
@@ -140,8 +140,13 @@ def parse_args(argv=None):
         help=(
             "Tokenizer artifact directory. A new training run replaces this directory; "
             "a relative path resolves from cwd. "
-            "Default: NANOCHAT_BASE_DIR/tokenizer."
+            "Default: tokenizer or tokenizer_word under NANOCHAT_BASE_DIR."
         ),
+    )
+    parser.add_argument(
+        "--tokenizer-type", choices=("bpe", "word"),
+        default=os.environ.get("NANOCHAT_TOKENIZER_TYPE") or "bpe",
+        help="Use Qwen3 regex BPE or the experimental Han-character/Latin-word tokenizer.",
     )
     parser.add_argument(
         "--pretokenizer",
@@ -153,6 +158,10 @@ def parse_args(argv=None):
         ),
     )
     args = parser.parse_args(argv)
+    if args.tokenizer_type not in {"bpe", "word"}:
+        parser.error("--tokenizer-type must be bpe or word")
+    if not args.data_dir:
+        parser.error("--data-dir must be non-empty")
     if args.allow_unverified_data_for_dry_run and not args.dry_run:
         parser.error("--allow-unverified-data-for-dry-run requires --dry-run")
     if args.allow_unaudited_data and args.data_audit_report:
@@ -806,6 +815,8 @@ def _write_tokenizer_artifacts(
 
         _fsync_tree(staging_dir)
         if os.path.lexists(output_dir):
+            if os.path.isfile(os.path.join(output_dir, "tokenizer_meta.json")):
+                require_tokenizer_type(output_dir, tokenizer.tokenizer_type)
             backup_path = os.path.join(
                 parent_dir,
                 f".{os.path.basename(output_dir)}.backup.{os.getpid()}.{time.time_ns()}",
@@ -863,7 +874,9 @@ def main(argv=None):
     pipeline_started = time.perf_counter()
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     args = parse_args(argv)
-    tokenizer_dir = args.output_dir or os.path.join(get_base_dir(), "tokenizer")
+    tokenizer_dir = args.output_dir or os.path.join(get_base_dir(), tokenizer_slot(args.tokenizer_type))
+    if os.path.isfile(os.path.join(tokenizer_dir, "tokenizer_meta.json")):
+        require_tokenizer_type(tokenizer_dir, args.tokenizer_type)
     vocab_size_plan = {
         "mode": "explicit",
         "resolved_vocab_size": args.vocab_size,
@@ -878,8 +891,9 @@ def main(argv=None):
     print("vocab_size_plan: " + json.dumps(vocab_size_plan, ensure_ascii=False, sort_keys=True))
     print(f"corpus_manifest: {args.corpus_manifest}")
     print("data_order: sequential")
-    print(f"pretokenizer: {args.pretokenizer}")
-    print(f"normalization: {TEXT_NORMALIZATION}")
+    print(f"tokenizer type: {args.tokenizer_type}")
+    if args.tokenizer_type == "bpe":
+        print(f"pretokenizer: {args.pretokenizer}")
 
     print_stage(2, 6, "validating corpus manifest and parquet inputs")
     manifest_started = time.perf_counter()
@@ -980,19 +994,29 @@ def main(argv=None):
 
     print_stage(4, 6, "building tokenizer vocabulary")
     t0 = time.perf_counter()
-    tokenizer = RustBPETokenizer.train_from_iterator(
-        corpus_text_iter,
-        args.vocab_size,
-        memory_limit_bytes=rust_limit,
-        pretokenizer=args.pretokenizer,
-        buffer_size=args.native_buffer_size,
-    )
+    if args.tokenizer_type == "word":
+        from nanochat.tokenizer.word_tokenizer import WordTokenizer
+
+        tokenizer = WordTokenizer.train_from_iterator(
+            corpus_text_iter, args.vocab_size, memory_limit_bytes=rust_limit
+        )
+    else:
+        tokenizer = RustBPETokenizer.train_from_iterator(
+            corpus_text_iter,
+            args.vocab_size,
+            memory_limit_bytes=rust_limit,
+            pretokenizer=args.pretokenizer,
+            buffer_size=args.native_buffer_size,
+        )
     train_time = time.perf_counter() - t0
     stream_setup_time = t0 - stream_started
     native_training_stats = tokenizer.get_last_training_stats()
     print_stage(5, 6, "validating vocabulary and byte lengths")
     validation_started = time.perf_counter()
-    validate_trained_vocab_size(tokenizer, args.vocab_size)
+    if args.tokenizer_type == "bpe":
+        validate_trained_vocab_size(tokenizer, args.vocab_size)
+    else:
+        print(f"Word vocabulary: {tokenizer.get_vocab_size():,} / {args.vocab_size:,} slots")
     if stats.get("effective_chars", 0) < args.max_chars:
         raise RuntimeError(
             "Tokenizer corpus was exhausted before --max-chars: "
@@ -1065,7 +1089,7 @@ def main(argv=None):
         "data_layout": "corpus_manifest",
         "shard_order": "manifest_glob_sorted",
         "source_data_layout": "corpus_manifest_relative_globs_sizes_and_mtimes",
-        "split_pattern_name": args.pretokenizer,
+        "split_pattern_name": tokenizer.pretokenizer,
         "train_time_seconds": train_time,
     }
     print_stage(6, 6, "revalidating data evidence and writing tokenizer artifacts")
@@ -1087,7 +1111,7 @@ def main(argv=None):
         "Tokenizer timing: "
         f"manifest={manifest_time:.2f}s, "
         f"stream_setup={stream_setup_time:.2f}s, "
-        f"rust_train={train_time:.2f}s, "
+        f"vocab_train={train_time:.2f}s, "
         f"vocab_validation={vocabulary_validation_time:.2f}s, "
         f"publish={publish_time:.2f}s, "
         f"total={total_time:.2f}s",

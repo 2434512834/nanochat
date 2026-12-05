@@ -35,7 +35,7 @@ from nanochat.fingerprints import (
 from nanochat.model.gpt_config import GPTConfig, resolve_padded_vocab_size
 from nanochat.memory_report import parameter_counts
 from tasks.p0_contract import load_verified_data_audit_snapshot
-from nanochat.tokenizer.tokenizer import RustBPETokenizer, resolve_tokenizer_dir
+from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir, resolve_tokenizer_dir
 from nanochat.runtime.training_contract import validate_training_contract_integrity
 
 SCALING_CONFIG_SCHEMA = "nanochat.scaling_law_config.v1"
@@ -900,7 +900,7 @@ def _resolve_artifacts(config: Mapping[str, Any], *, base_dir: str) -> dict[str,
     def catalog_token_count(text):
         nonlocal catalog_tokenizer
         if catalog_tokenizer is None:
-            catalog_tokenizer = RustBPETokenizer.from_directory(runtime_tokenizer_dir)
+            catalog_tokenizer = load_tokenizer_from_dir(runtime_tokenizer_dir)[0]
         return len(catalog_tokenizer.encode_ordinary(text))
     _expected_fingerprint(
         tokenizer_semantic,

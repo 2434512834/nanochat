@@ -202,9 +202,9 @@ def _parse_benchmark(value):
 def _load_token_counter(tokenizer_dir):
     if not tokenizer_dir:
         return None, None
-    from nanochat.tokenizer.tokenizer import RustBPETokenizer
+    from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir
 
-    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+    tokenizer = load_tokenizer_from_dir(tokenizer_dir)[0]
     fingerprint = tokenizer.semantic_fingerprint
     if not is_sha256_fingerprint(fingerprint):
         raise RuntimeError("loaded tokenizer has no authenticated semantic fingerprint")

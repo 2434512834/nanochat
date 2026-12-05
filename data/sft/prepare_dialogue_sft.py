@@ -18,8 +18,8 @@ from data.dialogue_formats import adapt_record
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
-from nanochat.text import semantic_text_key
-from tasks.local_sft import iter_records, normalize_record
+from data.text_cleaning import semantic_text_key
+from data.sft.records import iter_records, normalize_record
 from tasks.sft.sft_audit import supervised_contexts
 
 HAN = regex.compile(r"\p{Script=Han}")

@@ -64,7 +64,6 @@ from nanochat.data_loaders.dataloader_checkpoint import (
     build_ranked_dataloader_state,
     select_ranked_dataloader_state,
 )
-from nanochat.data_loaders.dataset import DATA_DIR
 from nanochat.fingerprints import (
     content_file_entries,
     content_file_set_fingerprint_from_entries,
@@ -194,8 +193,8 @@ def parse_args():
     parser.add_argument(
         "--data-dir",
         type=str,
-        default="",
-        help="raw-text parquet directory for MID train/val; empty reuses the BASE corpus",
+        required=True,
+        help="raw-text parquet directory for MID train/val",
     )
     parser.add_argument("--num-iterations", type=int, default=1000)
     parser.add_argument(
@@ -343,6 +342,8 @@ def parse_args():
     parser.add_argument("--memory-activation-multiplier", type=float, default=12.0)
     parser.add_argument("--memory-runtime-overhead-gib", type=float, default=1.0)
     args = parser.parse_args()
+    if not args.data_dir:
+        parser.error("--data-dir must be non-empty")
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
     provisional_device_type = (
         autodetect_device_type() if args.device_type == "" else args.device_type
@@ -454,7 +455,7 @@ def main():
             f"Auto memory preflight budget: {args.memory_preflight_gib:.2f} GiB/rank (95% of CUDA memory)"
         )
     master_process = ddp_rank == 0
-    resolved_data_dir = os.path.realpath(args.data_dir or DATA_DIR)
+    resolved_data_dir = os.path.realpath(args.data_dir)
     data_identity_payload: list[dict[str, Any] | None] = [None]
     if master_process:
         try:

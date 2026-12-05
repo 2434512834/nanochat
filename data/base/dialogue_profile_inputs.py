@@ -6,7 +6,7 @@ from nanochat.data_quality.data_catalog import (
     BenchmarkSource, CatalogPolicy, _benchmark_index, _contamination_matches, _sha256_bytes,
 )
 from nanochat.fingerprints import strict_json_loads
-from nanochat.text import normalize_pretrain_text
+from data.text_cleaning import normalize_pretrain_text
 
 
 def benchmark_screen(paths):

@@ -8,9 +8,9 @@ Each normalized row has this shape:
 import hashlib
 import json
 
-from nanochat.text import TEXT_PROFILE_CODE_MATH, normalize_text_content
+from data.text_cleaning import TEXT_PROFILE_CODE_MATH, normalize_text_content
 from tasks.common import Task
-from tasks.local_sft import (
+from data.sft.records import (
     CONTENT_KEYS,
     INPUT_KEYS,
     INSTRUCTION_KEYS,

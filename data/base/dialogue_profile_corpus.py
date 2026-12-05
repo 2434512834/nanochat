@@ -9,7 +9,7 @@ import unicodedata
 import regex
 
 from data.base.prepare_base_dialogue import CODE_SPANS
-from nanochat.text import normalize_nfc_whitespace_key
+from data.text_cleaning import normalize_nfc_whitespace_key
 
 
 HAN = regex.compile(r"\p{Script=Han}")

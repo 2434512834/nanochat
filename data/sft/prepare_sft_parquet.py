@@ -5,7 +5,7 @@ from pathlib import Path
 
 from data.parquet_records import write_records
 from nanochat.report_artifacts import ensure_distinct_paths
-from nanochat.text import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
+from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 
 
 def main(argv=None):
@@ -19,7 +19,7 @@ def main(argv=None):
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
     ensure_distinct_paths({"input": args.input, "output": args.output})
-    from tasks.local_sft import iter_records, normalize_record
+    from data.sft.records import iter_records, normalize_record
 
     rows = (
         normalize_record(row, fmt=args.format, source=source, text_profile=args.text_profile)
