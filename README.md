@@ -557,6 +557,25 @@ RM 的 train/val prompt 必须不相交，训练/验证共用 margin，尾批按
 
 `chat_eval` 日常默认使用 `development` profile：ChatCORE 保持原范围，C-Eval、C-Eval-Hard、CMMLU 各抽取 32 题作为中文 smoke，不生成正式 `chinese_gate_metric`。发布时必须显式使用 `--eval-profile release` 跑完整中文门禁；绑定 P0 manifest 时也会强制该模式。不要把 smoke 或 `--max-problems` 抽样结果当作发布门禁。
 
+#### SFT 最终留出集对照
+
+SFT 验证集用于 BPB、选择最佳检查点和早停。训练结束后，用单独保留的最终测试集对照实际起训的 Base 和 SFT 的 `best`。测试输入使用与本地 SFT 相同的消息格式，每个待评测轮次都提供参考 Assistant 回复。
+
+```bash
+python -m scripts.evaluation.sft_compare \
+  --sft-model-tag my-sft --sft-audit /mnt/d/data/chat/audits/sft.json \
+  --test paraphrase exact /mnt/d/data/chat/final-test/paraphrase.jsonl \
+  --test novel exact /mnt/d/data/chat/final-test/novel.jsonl \
+  --test multi_turn review /mnt/d/data/chat/final-test/dialogue.jsonl \
+  --output /mnt/d/data/chat/reports/sft-final-comparison.json
+```
+
+本地数据使用训练时对应的审计报告。混合内置 Hub 数据时，命令还会核对 checkpoint 记录的 mixture 配置与本地 Hub 缓存指纹；配置文件迁移后可用 `--sft-mixture-config` 指向相同内容。比较会拒绝测试集中检测到的训练或验证提示词和监督上下文重复。自动划分的本地数据以划分前的来源做检查。自定义数据插件目前缺少可重放的切分审计入口。
+
+报告记录两个检查点的身份、Tokenizer 指纹、测试集指纹和生成设置。两边共用同一提示模板及上下文上限，按同题改写、全新问题和多轮对话分别报告。测试集作者负责区分同题改写和全新问题，并在训练和检查点选择阶段保留这些测试数据。
+
+`exact` 比较去除首尾空白并做 NFC 归一化后的完整回答。上下文放不下设定的生成预算时，该轮标为跳过并计入分母，报告另外标注生成覆盖率和是否正常遇到结束标记。`review` 输出配对回答供人工按正确性和约束遵守评分。多轮测试分别回填参考回复和模型自身回复，两种模式沿用相同的用户消息，首轮和后续轮分开统计。单独检查某个模型时，`scripts.evaluation.dialogue_eval --history generated` 也可以使用自生成历史。
+
 RLVR 的步骤奖励默认使用 `correct_only`。只有版本化 verifier 通过独立可靠性验收，并提供符合 `nanochat.verifier_acceptance.v1` 的报告后，才允许启用 `dense`：
 
 ```bash

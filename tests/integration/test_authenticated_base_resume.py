@@ -91,7 +91,7 @@ def _build_fixture(root):
     return data, audit
 
 
-def _run_base(root, data, audit, name, *, restart=False, interrupt=False):
+def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8):
     args = [
         "--model-tag",
         name,
@@ -114,11 +114,11 @@ def _run_base(root, data, audit, name, *, restart=False, interrupt=False):
         "--device-batch-size",
         "1",
         "--total-batch-size",
-        "8",
+        str(sequence_len),
         "--max-seq-len",
-        "8",
+        str(sequence_len),
         "--eval-tokens",
-        "8",
+        str(sequence_len),
         "--eval-every",
         "-1",
         "--optimizer-impl",
@@ -278,7 +278,7 @@ with ExitStack() as resources:
 @pytest.mark.slow
 def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
     data, audit = _build_fixture(tmp_path)
-    _run_base(tmp_path, data, audit, "chain-base")
+    _run_base(tmp_path, data, audit, "chain-base", sequence_len=64)
     train_sft = tmp_path / "sft-train.jsonl"
     val_sft = tmp_path / "sft-val.jsonl"
     for path, question, answer in [
@@ -341,6 +341,46 @@ def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
     sft_weights, _, _ = load_checkpoint(sft_dir, 1, "cpu")
     base_weights, _, _ = load_checkpoint(tmp_path / "base_checkpoints" / "chain-base", 3, "cpu")
     assert not torch.equal(sft_weights["lm_head.weight"], base_weights["lm_head.weight"])
+
+    sft_audit = tmp_path / "sft-audit.json"
+    _run_stage(
+        tmp_path, ["-m", "tasks.sft.sft_audit"],
+        ["--train", str(train_sft), "--val", str(val_sft), "--output", str(sft_audit)],
+    )
+    final_test = tmp_path / "sft-test.jsonl"
+    _write_jsonl(final_test, [{
+        "messages": [
+            {"role": "user", "content": "Pet"},
+            {"role": "assistant", "content": "Dog"},
+            {"role": "user", "content": "It?"},
+            {"role": "assistant", "content": "Dog"},
+        ],
+    }])
+    comparison = tmp_path / "sft-comparison.json"
+    compare_args = [
+        "--sft-model-tag", "chain-sft", "--sft-audit", str(sft_audit),
+        "--max-new-tokens", "2",
+    ]
+    _run_stage(
+        tmp_path, ["-m", "scripts.evaluation.sft_compare"],
+        [*compare_args, "--test", "multi_turn", "exact", str(final_test), "--output", str(comparison)],
+    )
+    report = json.loads(comparison.read_text(encoding="utf-8"))
+    assert report["base_checkpoint"]["step"] == 3
+    assert report["sft_checkpoint"]["step"] == 1
+    assert {row["history"] for row in report["summary"]} == {"reference", "generated"}
+    assert {row["turn"] for row in report["summary"]} == {"first", "followup"}
+    assert all(row["paired_generated"] == 1 for row in report["summary"])
+
+    leaked_test = tmp_path / "leaked-test.jsonl"
+    _write_jsonl(leaked_test, [{"prompt": "Color?", "completion": "Different answer."}])
+    leaked_report = tmp_path / "leaked-comparison.json"
+    with pytest.raises(AssertionError, match="final test overlaps SFT validation"):
+        _run_stage(
+            tmp_path, ["-m", "scripts.evaluation.sft_compare"],
+            [*compare_args, "--test", "novel", "exact", str(leaked_test), "--output", str(leaked_report)],
+        )
+    assert not leaked_report.exists()
 
     train_rl = tmp_path / "rl-train.jsonl"
     val_rl = tmp_path / "rl-val.jsonl"
