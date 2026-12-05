@@ -147,9 +147,12 @@ def validate_text_characters(text, *, source):
         raise ValueError(f"{source} contains an embedded Unicode BOM")
     if "\ufffd" in text:
         raise ValueError(f"{source} contains Unicode replacement characters")
+    # Directional overrides can hide the logical order of text. Keep joiners,
+    # direction marks, and isolates available for ordinary multilingual text.
     invalid = {
         char for char in text
-        if unicodedata.category(char) in {"Cc", "Cs"} and char not in "\t\n"
+        if char in "\u202d\u202e"
+        or (unicodedata.category(char) in {"Cc", "Cs"} and char not in "\t\n")
     }
     if invalid:
         codes = ", ".join(f"U+{ord(char):04X}" for char in sorted(invalid))

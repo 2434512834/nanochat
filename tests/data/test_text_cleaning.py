@@ -9,7 +9,36 @@ from data.text_cleaning import (
     normalize_pretrain_text,
     semantic_text_key,
 )
+from nanochat.data_quality.multidomain import normalize_record as normalize_rl_record
 from tasks.local_sft import LocalSFT, normalize_record
+
+
+@pytest.mark.parametrize("override", ["\u202d", "\u202e"])
+def test_training_text_rejects_directional_overrides(override):
+    text = f"前缀{override}abc"
+    codepoint = f"U\\+{ord(override):04X}"
+    with pytest.raises(ValueError, match=codepoint):
+        normalize_pretrain_text(text)
+    with pytest.raises(ValueError, match=codepoint):
+        normalize_record({"prompt": text, "completion": "答案"})
+    with pytest.raises(ValueError, match=codepoint):
+        normalize_rl_record({
+            "domain": "math",
+            "prompt": text,
+            "verifier": {"type": "math_answer", "expected": "3"},
+        })
+
+
+def test_training_text_preserves_joiners_and_directional_isolates():
+    text = "👩\u200d💻 می\u200cروم a\u2060b \u2067שלום\u2069"
+    assert normalize_pretrain_text(text) == text
+    assert normalize_record({"prompt": text, "completion": "答案"})["messages"][0]["content"] == text
+    assert normalize_rl_record({
+        "id": "unicode",
+        "domain": "math",
+        "prompt": text,
+        "verifier": {"type": "math_answer", "expected": "3"},
+    })["prompt"] == text
 
 
 def test_pretrain_reserved_tokens_are_escaped_not_deleted():
