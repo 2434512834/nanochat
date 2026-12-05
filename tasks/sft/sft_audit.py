@@ -20,13 +20,12 @@ from tasks.eval_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
-from data.sft.records import (
-    load_records,
-    normalize_record,
-)
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
+from data.sft.records import load_records
+from nanochat.post_training.sft_records import normalize_record
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION, iter_format_controls
+from nanochat.post_training.sft_contexts import supervised_contexts
 from tasks.sft_mixture_config import load_mixture_config, summarize_config
 
 AUDIT_SCHEMA = "nanochat.sft_audit.v2"
@@ -91,18 +90,6 @@ def message_text(messages, role=None):
         message["content"] for message in messages if role is None or message["role"] == role
     ]
     return "\n".join(selected).strip()
-
-
-def supervised_contexts(messages):
-    """Yield each assistant target with the identity of its preceding history."""
-    prefix = hashlib.sha256()
-    for message in messages:
-        normalized = {"role": message["role"], "content": semantic_text_key(message["content"])}
-        if "reasoning_content" in message:
-            normalized["reasoning_content"] = semantic_text_key(message["reasoning_content"])
-        if message["role"] == "assistant":
-            yield prefix.hexdigest(), digest(stable_json(normalized))
-        prefix.update((stable_json(normalized) + "\n").encode("utf-8"))
 
 
 def audit_split(

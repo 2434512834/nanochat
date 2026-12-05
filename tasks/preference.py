@@ -8,13 +8,13 @@ Each normalized row has this shape:
 import hashlib
 import json
 
-from data.text_cleaning import (
+from nanochat.data_quality.text_cleaning import (
     TEXT_PROFILE_CODE_MATH,
     normalize_text_content,
     validate_text_characters,
 )
 from tasks.common import Task
-from data.sft.records import (
+from nanochat.post_training.sft_records import (
     CONTENT_KEYS,
     INPUT_KEYS,
     INSTRUCTION_KEYS,
@@ -23,9 +23,9 @@ from data.sft.records import (
     PROMPT_KEYS,
     drop_empty_messages,
     first_present,
-    load_records,
     normalize_messages,
 )
+from data.sft.records import load_records
 
 CHOSEN_KEYS = ("chosen", "accepted", "preferred", "winner", "better", "正例", "优选", "更好回答")
 REJECTED_KEYS = (

@@ -4,30 +4,26 @@ Utilities for saving and loading model/optim/state checkpoints.
 
 import contextlib
 import copy
-import hashlib
 import json
 import logging
 import math
 import os
 import re
 import shutil
-import stat
-import tempfile
 import uuid
 from collections.abc import Mapping, MutableMapping
 
 import torch
 
-from nanochat.common import safe_torch_load, setup_default_logging
+from nanochat.common import setup_default_logging
 from nanochat.fingerprints import (
     canonical_json_bytes,
-    file_stat_identity,
     is_sha256_fingerprint,
     require_sha256_fingerprint,
-    strict_json_loads,
 )
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_config import GPTConfig, resolve_padded_vocab_size
+from nanochat.runtime import checkpoint_metadata
 from nanochat.runtime.async_checkpoint import AsyncCheckpointManager
 from nanochat.runtime.checkpoint_identity import (
     CHECKPOINT_ARTIFACTS_KEY,
@@ -38,35 +34,14 @@ from nanochat.runtime.checkpoint_identity import (
     TOKENIZER_FINGERPRINT_KEY,
     normalize_parent_checkpoint,
 )
-from nanochat.runtime.checkpoint_identity import (
-    CONVERSION_METHOD_KEY as CONVERSION_METHOD_KEY,
-)
-from nanochat.runtime.checkpoint_identity import (
-    PARENT_CHECKPOINT_KEY as PARENT_CHECKPOINT_KEY,
-)
-from nanochat.runtime.checkpoint_identity import (
-    normalize_checkpoint_lineage as normalize_checkpoint_lineage,
-)
-from nanochat.runtime.checkpoint_identity import (
-    validate_checkpoint_lineage as validate_checkpoint_lineage,
-)
-from nanochat.runtime.checkpoint_metadata import (
-    TRAINING_CONTRACT_PHASES as TRAINING_CONTRACT_PHASES,
-)
-from nanochat.runtime.checkpoint_metadata import (
-    normalize_checkpoint_metadata as normalize_checkpoint_metadata,
-)
-from nanochat.runtime.checkpoint_metadata import (
-    normalize_gpt_config_dict as normalize_gpt_config_dict,
-)
-from nanochat.runtime.checkpoint_metadata import (
-    prepare_checkpoint_metadata as _prepare_metadata_for_save,
-)
-from nanochat.runtime.checkpoint_metadata import (
-    serialize_gpt_config as serialize_gpt_config,
-)
-from nanochat.runtime.checkpoint_metadata import (
-    validate_model_config_compatibility as validate_model_config_compatibility,
+from nanochat.runtime.checkpoint_storage import (
+    atomic_json_dump,
+    atomic_torch_save,
+    load_authenticated_json_artifact,
+    load_authenticated_torch_artifact,
+    load_strict_json_object,
+    lstat_checkpoint_file_identity,
+    stable_file_sha256,
 )
 from nanochat.runtime.paths import get_base_dir
 from nanochat.tokenizer.tokenizer import load_tokenizer_bundle
@@ -103,78 +78,6 @@ def _validate_model_tag(model_tag, *, option="model tag"):
     return model_tag
 
 
-def _lstat_checkpoint_file_identity(path, label):
-    try:
-        path_stat = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(f"Missing {label}: {path}") from exc
-    if not stat.S_ISREG(path_stat.st_mode):
-        raise ValueError(f"{label} must be a regular file: {path}")
-    return file_stat_identity(path_stat)
-
-
-def _open_checkpoint_file(path):
-    """Open one regular checkpoint leaf without following a symbolic link."""
-    path = os.path.abspath(os.fspath(path))
-    if os.path.islink(path):
-        raise ValueError(f"checkpoint artifact must not be a symbolic link: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        if os.path.islink(path):
-            raise ValueError(f"checkpoint artifact must not be a symbolic link: {path}") from exc
-        raise
-    handle = os.fdopen(descriptor, "rb")
-    try:
-        opened = os.fstat(handle.fileno())
-        path_stat = os.lstat(path)
-        if not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(path_stat.st_mode):
-            raise ValueError(f"checkpoint artifact must be a regular file: {path}")
-        if file_stat_identity(opened) != file_stat_identity(path_stat):
-            raise RuntimeError(f"checkpoint changed while it was being opened: {path}")
-    except BaseException:
-        handle.close()
-        raise
-    return handle
-
-
-def _hash_open_checkpoint_file(handle):
-    digest = hashlib.sha256()
-    total = 0
-    handle.seek(0)
-    while chunk := handle.read(1024 * 1024):
-        digest.update(chunk)
-        total += len(chunk)
-    return "sha256:" + digest.hexdigest(), total
-
-
-def _require_open_file_unchanged(path, handle, before, *, total=None):
-    after = os.fstat(handle.fileno())
-    try:
-        path_after = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise RuntimeError(f"checkpoint changed while it was being authenticated: {path}") from exc
-    identity = file_stat_identity(before)
-    if (
-        identity != file_stat_identity(after)
-        or identity != file_stat_identity(path_after)
-        or not stat.S_ISREG(path_after.st_mode)
-        or (total is not None and total != after.st_size)
-    ):
-        raise RuntimeError(f"checkpoint changed while it was being authenticated: {path}")
-
-
-def _stable_file_sha256(path):
-    """Hash one immutable regular checkpoint file and reject replacement."""
-    path = os.path.abspath(os.fspath(path))
-    with _open_checkpoint_file(path) as handle:
-        before = os.fstat(handle.fileno())
-        digest, total = _hash_open_checkpoint_file(handle)
-        _require_open_file_unchanged(path, handle, before, total=total)
-    return digest, file_stat_identity(before)
-
-
 def _distributed_checkpoint_payload_digests(checkpoint_path):
     """Hash every immutable DCP payload leaf except the self-describing JSON."""
     root = os.path.realpath(os.path.abspath(os.fspath(checkpoint_path)))
@@ -201,7 +104,7 @@ def _distributed_checkpoint_payload_digests(checkpoint_path):
             relative_path = os.path.relpath(path, root).replace(os.sep, "/")
             if relative_path == DISTRIBUTED_CHECKPOINT_META_FILENAME:
                 continue
-            digest, _identity = _stable_file_sha256(path)
+            digest, _identity = stable_file_sha256(path)
             digests[relative_path] = digest
     if ".metadata" not in digests:
         raise FileNotFoundError(
@@ -272,79 +175,6 @@ def _verify_distributed_checkpoint_artifacts(checkpoint_path, contract, *, sourc
             f"distributed checkpoint artifact digest mismatch: {', '.join(mismatched)}: {source}"
         )
     return expected
-
-
-def _load_stable_torch_artifact(path, *, map_location, expected_sha256=None):
-    """Load one stable regular file and return its payload plus observed digest."""
-    if expected_sha256 is not None and (
-        not isinstance(expected_sha256, str) or not is_sha256_fingerprint(expected_sha256)
-    ):
-        raise ValueError("checkpoint manifest SHA256 must be a prefixed digest")
-    path = os.path.abspath(os.fspath(path))
-    with _open_checkpoint_file(path) as handle:
-        before = os.fstat(handle.fileno())
-        digest, total = _hash_open_checkpoint_file(handle)
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise ValueError(f"checkpoint artifact digest mismatch: {path}")
-        _require_open_file_unchanged(path, handle, before, total=total)
-        handle.seek(0)
-        payload = safe_torch_load(handle, map_location=map_location)
-        # Loading stays bound to the authenticated open inode. Re-check its
-        # identity after deserialization without a second full-file hash.
-        _require_open_file_unchanged(
-            path,
-            handle,
-            before,
-            total=total,
-        )
-    return payload, digest
-
-
-def _load_authenticated_torch_artifact(path, expected_sha256, *, map_location):
-    """Load exactly the regular-file bytes authenticated by a manifest digest."""
-    payload, _digest = _load_stable_torch_artifact(
-        path,
-        map_location=map_location,
-        expected_sha256=expected_sha256,
-    )
-    return payload
-
-
-def _load_authenticated_json_artifact(path, expected_sha256):
-    """Parse exactly the regular-file JSON bytes authenticated by a digest."""
-    if not isinstance(expected_sha256, str) or not is_sha256_fingerprint(expected_sha256):
-        raise ValueError("checkpoint manifest SHA256 must be a prefixed digest")
-    path = os.path.abspath(os.fspath(path))
-    with _open_checkpoint_file(path) as handle:
-        before = os.fstat(handle.fileno())
-        payload = handle.read()
-        total = len(payload)
-        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
-        if digest != expected_sha256:
-            raise ValueError(f"checkpoint artifact digest mismatch: {path}")
-        _require_open_file_unchanged(path, handle, before, total=total)
-    parsed = strict_json_loads(payload, source=path)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"checkpoint JSON artifact must be an object: {path}")
-    return parsed
-
-
-def _load_strict_json_object(path, label):
-    """Load one stable regular JSON object without duplicate-key last-wins."""
-    path = os.path.abspath(os.fspath(path))
-    with _open_checkpoint_file(path) as handle:
-        before = os.fstat(handle.fileno())
-        payload = handle.read()
-        _require_open_file_unchanged(
-            path,
-            handle,
-            before,
-            total=len(payload),
-        )
-    parsed = strict_json_loads(payload, source=path)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{label} must be an object: {path}")
-    return parsed
 
 
 def resolve_checkpoint_tag_directory(checkpoints_dir, model_tag, *, must_exist=True):
@@ -508,56 +338,6 @@ def make_checkpoint_reference(
     return normalize_parent_checkpoint(reference, source="checkpoint reference")
 
 
-def _publish_temporary_file(tmp_path, path, *, allow_replace):
-    if allow_replace:
-        os.replace(tmp_path, path)
-        return
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-    except FileExistsError as exc:
-        raise FileExistsError(f"immutable checkpoint artifact already exists: {path}") from exc
-    else:
-        os.close(descriptor)
-    try:
-        os.replace(tmp_path, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
-        raise
-
-
-def _temporary_output_path(path):
-    directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
-    descriptor, tmp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(path)}.tmp-",
-        dir=directory,
-    )
-    os.close(descriptor)
-    return tmp_path
-
-
-def _atomic_torch_save(obj, path, *, allow_replace=True):
-    tmp_path = _temporary_output_path(path)
-    try:
-        torch.save(obj, tmp_path)
-        _publish_temporary_file(tmp_path, path, allow_replace=allow_replace)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp_path)
-
-
-def _atomic_json_dump(obj, path, *, allow_replace=True):
-    tmp_path = _temporary_output_path(path)
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(obj, f, indent=2)
-        _publish_temporary_file(tmp_path, path, allow_replace=allow_replace)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp_path)
-
-
 def _checkpoint_suffix(step):
     if isinstance(step, bool):
         raise TypeError("checkpoint step must be an integer or name, not bool")
@@ -586,7 +366,7 @@ def _validate_distributed_checkpoint_bundle(checkpoint_path):
     root = os.path.realpath(os.path.abspath(os.fspath(checkpoint_path)))
     meta_path = os.path.join(root, DISTRIBUTED_CHECKPOINT_META_FILENAME)
     _require_file(meta_path, "distributed checkpoint metadata")
-    raw_meta_data = _load_strict_json_object(
+    raw_meta_data = load_strict_json_object(
         meta_path,
         "distributed checkpoint metadata",
     )
@@ -600,13 +380,13 @@ def _validate_distributed_checkpoint_bundle(checkpoint_path):
         )
 
     metadata_path = os.path.join(root, ".metadata")
-    metadata_identity = _lstat_checkpoint_file_identity(
+    metadata_identity = lstat_checkpoint_file_identity(
         metadata_path,
         "distributed checkpoint index",
     )
     metadata = dcp.FileSystemReader(root).read_metadata()
     if (
-        _lstat_checkpoint_file_identity(
+        lstat_checkpoint_file_identity(
             metadata_path,
             "distributed checkpoint index",
         )
@@ -621,7 +401,7 @@ def _validate_distributed_checkpoint_bundle(checkpoint_path):
         source=meta_path,
     )
     if (
-        _lstat_checkpoint_file_identity(
+        lstat_checkpoint_file_identity(
             metadata_path,
             "distributed checkpoint index",
         )
@@ -688,14 +468,14 @@ def write_best_distributed_pointer(checkpoint_dir, step, *, metric, value):
         "value": value,
     }
     os.makedirs(checkpoint_dir, exist_ok=True)
-    _atomic_json_dump(payload, os.path.join(checkpoint_dir, BEST_DISTRIBUTED_POINTER_FILENAME))
+    atomic_json_dump(payload, os.path.join(checkpoint_dir, BEST_DISTRIBUTED_POINTER_FILENAME))
     return payload
 
 
 def load_best_distributed_pointer(checkpoint_dir):
     path = os.path.join(checkpoint_dir, BEST_DISTRIBUTED_POINTER_FILENAME)
     _require_file(path, "best distributed checkpoint pointer")
-    payload = _load_strict_json_object(
+    payload = load_strict_json_object(
         path,
         "best distributed checkpoint pointer",
     )
@@ -824,11 +604,11 @@ def _prepare_distributed_checkpoint_metadata(
             "Distributed checkpoint metadata step must exactly match the path selector: "
             f"metadata={getattr(meta_data, 'get', lambda *_: None)('step')!r}, path={step!r}"
         )
-    prepared = _prepare_metadata_for_save(meta_data)
+    prepared = checkpoint_metadata.prepare_checkpoint_metadata(meta_data)
     if "model_config" not in prepared:
         raise ValueError("Distributed checkpoints require complete model_config metadata")
-    runtime_config = serialize_gpt_config(_runtime_model_config(model))
-    validate_model_config_compatibility(
+    runtime_config = checkpoint_metadata.serialize_gpt_config(_runtime_model_config(model))
+    checkpoint_metadata.validate_model_config_compatibility(
         prepared["model_config"],
         runtime_config,
         source="distributed checkpoint metadata and runtime model",
@@ -909,7 +689,7 @@ def _commit_distributed_checkpoint(
     commit_error = None
     if rank == 0:
         try:
-            _atomic_json_dump(
+            atomic_json_dump(
                 committed_meta,
                 os.path.join(temporary_path, DISTRIBUTED_CHECKPOINT_META_FILENAME),
             )
@@ -1008,7 +788,7 @@ def save_distributed_checkpoint(
         "checkpoint_dir": os.path.abspath(os.fspath(checkpoint_dir)),
         "step": step,
         "distributed_backend": distributed_backend,
-        "model_config": serialize_gpt_config(_runtime_model_config(model)),
+        "model_config": checkpoint_metadata.serialize_gpt_config(_runtime_model_config(model)),
         "optimizer_class": _optimizer_class_name(optimizer),
         "world_size": world_size,
     }
@@ -1178,7 +958,7 @@ def load_distributed_checkpoint(
         "checkpoint_dir": os.path.abspath(os.fspath(checkpoint_dir)),
         "step": step,
         "distributed_backend": requested_backend,
-        "model_config": serialize_gpt_config(_runtime_model_config(model)),
+        "model_config": checkpoint_metadata.serialize_gpt_config(_runtime_model_config(model)),
         "optimizer_class": _optimizer_class_name(optimizer),
         "world_size": world_size,
     }
@@ -1198,7 +978,7 @@ def load_distributed_checkpoint(
     if saved_backend == "fsdp2" and not distributed:
         raise RuntimeError("FSDP2 distributed checkpoints require initialized torch.distributed")
 
-    validate_model_config_compatibility(
+    checkpoint_metadata.validate_model_config_compatibility(
         meta_data["model_config"],
         _runtime_model_config(model),
         source="runtime model while loading distributed checkpoint",
@@ -1273,7 +1053,7 @@ def _load_distributed_checkpoint_metadata_bundle(
     raw_meta_data, dcp_metadata = _validate_distributed_checkpoint_bundle(
         checkpoint_path,
     )
-    meta_data = normalize_checkpoint_metadata(raw_meta_data, source=meta_path)
+    meta_data = checkpoint_metadata.normalize_checkpoint_metadata(raw_meta_data, source=meta_path)
     if meta_data.get("checkpoint_format") != DISTRIBUTED_CHECKPOINT_FORMAT:
         raise ValueError(
             f"Unsupported distributed checkpoint format: {meta_data.get('checkpoint_format')!r}"
@@ -1345,7 +1125,7 @@ def materialize_distributed_model_checkpoint(
     if all(existing):
         if os.path.islink(model_path) or os.path.islink(meta_path):
             raise ValueError("distributed model companions must not be symbolic links")
-        existing_meta = _load_strict_json_object(
+        existing_meta = load_strict_json_object(
             meta_path,
             "materialized checkpoint metadata",
         )
@@ -1366,7 +1146,7 @@ def materialize_distributed_model_checkpoint(
             source=meta_path,
         )
         expected_model_digest = artifact_contract["model"]["sha256"]
-        actual_model_digest, _identity = _stable_file_sha256(model_path)
+        actual_model_digest, _identity = stable_file_sha256(model_path)
         if actual_model_digest != expected_model_digest:
             raise ValueError(f"materialized checkpoint artifact digest mismatch: {model_path}")
         return {"model_path": model_path, "meta_path": meta_path, "reused": True}
@@ -1602,7 +1382,7 @@ def normalize_gpt_config_for_vocab_rows(config_dict, physical_rows):
         raise TypeError("physical vocabulary rows must be a positive integer")
     if physical_rows <= 0:
         raise ValueError("physical vocabulary rows must be a positive integer")
-    normalized = normalize_gpt_config_dict(config_dict)
+    normalized = checkpoint_metadata.normalize_gpt_config_dict(config_dict)
 
     vocab_size = normalized["vocab_size"]
     if physical_rows < vocab_size:
@@ -1627,7 +1407,7 @@ def normalize_gpt_config_for_vocab_rows(config_dict, physical_rows):
 def normalize_gpt_config_for_state_dict(config_dict, model_data, *, source="<memory>"):
     """Bind GPTConfig vocabulary padding metadata to physical state-dict rows."""
     try:
-        normalized = normalize_gpt_config_dict(config_dict)
+        normalized = checkpoint_metadata.normalize_gpt_config_dict(config_dict)
         physical_rows = _checkpoint_vocab_rows(
             model_data,
             expected_width=normalized["n_embd"],
@@ -1639,7 +1419,7 @@ def normalize_gpt_config_for_state_dict(config_dict, model_data, *, source="<mem
 
 def normalize_checkpoint_metadata_for_state_dict(meta_data, model_data, source="<memory>"):
     """Authenticate checkpoint JSON and bind its architecture to physical tensors."""
-    normalized_meta = normalize_checkpoint_metadata(meta_data, source=source)
+    normalized_meta = checkpoint_metadata.normalize_checkpoint_metadata(meta_data, source=source)
     raw_model_config = meta_data.get("model_config") if isinstance(meta_data, Mapping) else None
     if isinstance(raw_model_config, Mapping):
         resolved_model_config = normalize_gpt_config_for_state_dict(
@@ -1654,7 +1434,7 @@ def normalize_checkpoint_metadata_for_state_dict(meta_data, model_data, source="
 def validate_checkpoint_model_structure(model_data, model_config, *, source="<memory>"):
     """Build a meta GPT and reject state-dict structure mismatches before allocation.
 
-    Removed legacy parameters are discarded before comparison. The validated meta
+    Unexpected parameters are rejected before comparison. The validated meta
     model is returned so callers can allocate it only after this check succeeds.
     """
     if not isinstance(model_data, MutableMapping):
@@ -1843,6 +1623,18 @@ def _validate_numeric_checkpoint_artifacts(
     }
 
 
+def _require_numeric_artifact_contract(metadata, *, suffix, optimizer_contract, source):
+    contract = _validate_numeric_checkpoint_artifacts(
+        metadata.get(CHECKPOINT_ARTIFACTS_KEY),
+        suffix=suffix,
+        optimizer_contract=optimizer_contract,
+        source=source,
+    )
+    if metadata.get(CHECKPOINT_SHA256_KEY) != contract["model"]["sha256"]:
+        raise ValueError(f"numeric checkpoint model digest disagrees with metadata: {source}")
+    return contract
+
+
 def _validate_optimizer_shard_contract(contract, *, source):
     if not isinstance(contract, Mapping):
         raise ValueError(f"optimizer shard contract must be an object: {source}")
@@ -1909,18 +1701,8 @@ def _load_versioned_best_pointer(
     authenticate_artifacts=False,
 ):
     pointer_path = os.path.abspath(os.path.join(checkpoint_dir, BEST_LEGACY_POINTER_FILENAME))
-    _require_file(pointer_path, "versioned best checkpoint pointer")
-    with _open_checkpoint_file(pointer_path) as handle:
-        before = os.fstat(handle.fileno())
-        pointer_bytes = handle.read()
-        _require_open_file_unchanged(
-            pointer_path,
-            handle,
-            before,
-            total=len(pointer_bytes),
-        )
-    pointer = strict_json_loads(pointer_bytes, source=pointer_path)
-    if not isinstance(pointer, dict) or pointer.get("schema") != BEST_LEGACY_POINTER_SCHEMA:
+    pointer = load_strict_json_object(pointer_path, "versioned best checkpoint pointer")
+    if pointer.get("schema") != BEST_LEGACY_POINTER_SCHEMA:
         raise ValueError(f"invalid versioned best checkpoint pointer: {pointer_path}")
     step = pointer.get("step")
     world_size = pointer.get("world_size")
@@ -1956,12 +1738,12 @@ def _load_versioned_best_pointer(
         )
         _require_file(path, f"best checkpoint {label}")
         if authenticate_artifacts and label == "model":
-            digest, _stat = _stable_file_sha256(path)
+            digest, _stat = stable_file_sha256(path)
             if digest != expected_digest:
                 raise ValueError(f"best checkpoint {label} digest mismatch: {path}")
         resolved[f"{label}_path"] = path
         resolved[f"{label}_sha256"] = expected_digest
-    raw_meta = _load_authenticated_json_artifact(
+    raw_meta = load_authenticated_json_artifact(
         resolved["meta_path"],
         resolved["meta_sha256"],
     )
@@ -2012,7 +1794,7 @@ def _load_versioned_best_pointer(
             )
         artifact = optimizer_artifacts[optimizer_rank]
         if authenticate_artifacts:
-            digest, _authenticated_stat = _stable_file_sha256(artifact["path"])
+            digest, _authenticated_stat = stable_file_sha256(artifact["path"])
             if digest != artifact["sha256"]:
                 raise ValueError(f"best checkpoint optimizer digest mismatch: {artifact['path']}")
         resolved["optimizer_path"] = artifact["path"]
@@ -2069,7 +1851,7 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
                     checkpoint_dir,
                     os.path.join("best_versions", old_version),
                 )
-            prepared = _prepare_metadata_for_save(meta_data)
+            prepared = checkpoint_metadata.prepare_checkpoint_metadata(meta_data)
             prepared["optimizer_shards"] = _optimizer_shard_contract(
                 required=optimizer_data is not None,
                 world_size=world_size,
@@ -2092,8 +1874,8 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
             os.makedirs(version_dir, exist_ok=False)
             model_path = os.path.join(version_dir, "model.pt")
             meta_path = os.path.join(version_dir, "meta.json")
-            _atomic_torch_save(model_data, model_path, allow_replace=False)
-            _atomic_json_dump(prepared, meta_path, allow_replace=False)
+            atomic_torch_save(model_data, model_path, allow_replace=False)
+            atomic_json_dump(prepared, meta_path, allow_replace=False)
             stage = {
                 "step": selected_step,
                 "version": version,
@@ -2115,7 +1897,7 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
     if optimizer_data is not None:
         try:
             optimizer_path = os.path.join(stage["version_dir"], f"optim_rank{rank}.pt")
-            _atomic_torch_save(optimizer_data, optimizer_path, allow_replace=False)
+            atomic_torch_save(optimizer_data, optimizer_path, allow_replace=False)
         except Exception as exc:
             local_error = f"rank {rank}: {type(exc).__name__}: {exc}"
     errors = [local_error]
@@ -2133,7 +1915,7 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
         try:
 
             def record(path):
-                digest, _stat = _stable_file_sha256(path)
+                digest, _stat = stable_file_sha256(path)
                 return {
                     "path": os.path.relpath(path, checkpoint_dir),
                     "sha256": digest,
@@ -2155,7 +1937,7 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
                 "meta": record(stage["meta_path"]),
                 "optimizers": optimizers,
             }
-            _atomic_json_dump(
+            atomic_json_dump(
                 pointer,
                 os.path.join(checkpoint_dir, BEST_LEGACY_POINTER_FILENAME),
                 allow_replace=True,
@@ -2206,7 +1988,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
     prepare_error = None
     if rank == 0:
         try:
-            prepared_meta = _prepare_metadata_for_save(meta_data)
+            prepared_meta = checkpoint_metadata.prepare_checkpoint_metadata(meta_data)
             prepared_meta["optimizer_shards"] = _optimizer_shard_contract(
                 required=optimizer_data is not None,
                 world_size=world_size,
@@ -2260,7 +2042,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         try:
             os.makedirs(checkpoint_dir, exist_ok=True)
             model_path = os.path.join(checkpoint_dir, f"model_{suffix}.pt")
-            _atomic_torch_save(model_data, model_path, allow_replace=False)
+            atomic_torch_save(model_data, model_path, allow_replace=False)
             logger.info(f"Saved model parameters to: {model_path}")
         except BaseException as exc:
             model_error = f"{type(exc).__name__}: {exc}"
@@ -2276,7 +2058,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         try:
             os.makedirs(checkpoint_dir, exist_ok=True)
             optimizer_path = os.path.join(checkpoint_dir, f"optim_{suffix}_rank{rank:d}.pt")
-            _atomic_torch_save(optimizer_data, optimizer_path, allow_replace=False)
+            atomic_torch_save(optimizer_data, optimizer_path, allow_replace=False)
             logger.info(f"Saved optimizer state to: {optimizer_path}")
         except BaseException as exc:
             optimizer_error = f"rank {rank}: {type(exc).__name__}: {exc}"
@@ -2303,14 +2085,14 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
     try:
         if rank == 0:
             assert model_path is not None
-            model_digest, _model_identity = _stable_file_sha256(model_path)
+            model_digest, _model_identity = stable_file_sha256(model_path)
             model_artifact = _checkpoint_digest_record(
                 os.path.basename(model_path),
                 model_digest,
             )
         if optimizer_data is not None:
             assert optimizer_path is not None
-            optimizer_digest, _optimizer_identity = _stable_file_sha256(optimizer_path)
+            optimizer_digest, _optimizer_identity = stable_file_sha256(optimizer_path)
             optimizer_artifact = _checkpoint_digest_record(
                 os.path.basename(optimizer_path),
                 optimizer_digest,
@@ -2379,7 +2161,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
     if rank == 0:
         try:
             meta_path = os.path.join(checkpoint_dir, f"meta_{suffix}.json")
-            _atomic_json_dump(prepared_meta, meta_path, allow_replace=False)
+            atomic_json_dump(prepared_meta, meta_path, allow_replace=False)
             logger.info(f"Saved metadata commit marker to: {meta_path}")
         except BaseException as exc:
             metadata_error = f"{type(exc).__name__}: {exc}"
@@ -2392,9 +2174,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
 def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     suffix = _checkpoint_suffix(step)
     versioned_best = None
-    if step == "best" and os.path.isfile(
-        os.path.join(checkpoint_dir, BEST_LEGACY_POINTER_FILENAME)
-    ):
+    if step == "best":
         versioned_best = _load_versioned_best_pointer(checkpoint_dir)
     # Validate architecture metadata before loading potentially large tensor files.
     meta_path = (
@@ -2406,37 +2186,24 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     if versioned_best is not None:
         raw_meta_data = versioned_best["raw_meta"]
     else:
-        raw_meta_data = _load_strict_json_object(
+        raw_meta_data = load_strict_json_object(
             meta_path,
             "checkpoint metadata",
         )
-    meta_data = normalize_checkpoint_metadata(raw_meta_data, source=meta_path)
+    meta_data = checkpoint_metadata.normalize_checkpoint_metadata(raw_meta_data, source=meta_path)
     if versioned_best is None and isinstance(step, int) and meta_data.get("step") != step:
         raise ValueError(
             "numeric checkpoint metadata step differs from its filename selector: "
             f"metadata={meta_data.get('step')!r}, path={step!r}: {meta_path}"
         )
-    optimizer_contract = raw_meta_data.get("optimizer_shards")
-    if optimizer_contract is not None:
-        optimizer_contract = _validate_optimizer_shard_contract(
-            optimizer_contract,
-            source=meta_path,
-        )
-    artifact_contract = (
-        raw_meta_data.get(CHECKPOINT_ARTIFACTS_KEY) if versioned_best is None else None
+    optimizer_contract = _validate_optimizer_shard_contract(
+        raw_meta_data.get("optimizer_shards"), source=meta_path
     )
-    if artifact_contract is not None:
-        artifact_contract = _validate_numeric_checkpoint_artifacts(
-            artifact_contract,
-            suffix=suffix,
-            optimizer_contract=optimizer_contract,
-            source=meta_path,
+    artifact_contract = None
+    if versioned_best is None:
+        artifact_contract = _require_numeric_artifact_contract(
+            raw_meta_data, suffix=suffix, optimizer_contract=optimizer_contract, source=meta_path
         )
-        stored_checkpoint_digest = raw_meta_data.get(CHECKPOINT_SHA256_KEY)
-        if stored_checkpoint_digest != artifact_contract["model"]["sha256"]:
-            raise ValueError(
-                f"numeric checkpoint model digest disagrees with metadata: {meta_path}"
-            )
     # Load the model state
     model_path = (
         versioned_best["model_path"]
@@ -2444,28 +2211,14 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
         else os.path.join(checkpoint_dir, f"model_{suffix}.pt")
     )
     _require_file(model_path, "model checkpoint")
-    if versioned_best is not None:
-        expected_model_sha256 = versioned_best["model_sha256"]
-    elif artifact_contract is not None:
-        expected_model_sha256 = artifact_contract["model"]["sha256"]
-    else:
-        logger.warning(
-            "Loading legacy numeric checkpoint without persisted artifact digests: %s",
-            meta_path,
-        )
-    if versioned_best is None and artifact_contract is None:
-        model_data, checkpoint_sha256 = _load_stable_torch_artifact(
-            model_path,
-            map_location=device,
-        )
-    else:
-        model_data = _load_authenticated_torch_artifact(
-            model_path,
-            expected_model_sha256,
-            map_location=device,
-        )
-        checkpoint_sha256 = expected_model_sha256
-    _drop_removed_model_keys(model_data)
+    checkpoint_sha256 = (
+        versioned_best["model_sha256"]
+        if versioned_best is not None
+        else artifact_contract["model"]["sha256"]
+    )
+    model_data = load_authenticated_torch_artifact(
+        model_path, checkpoint_sha256, map_location=device
+    )
     meta_data = normalize_checkpoint_metadata_for_state_dict(
         raw_meta_data,
         model_data,
@@ -2478,30 +2231,25 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     # Load the optimizer state if requested
     optimizer_data = None
     if load_optimizer:
-        if optimizer_contract is None:
+        if not optimizer_contract["required"]:
+            raise ValueError(f"checkpoint metadata declares no optimizer state: {meta_path}")
+        _distributed, runtime_world_size = _checkpoint_collective_context()
+        if optimizer_contract["world_size"] != runtime_world_size:
             raise ValueError(
-                f"optimizer checkpoint metadata lacks optimizer_shards contract: {meta_path}"
+                "optimizer checkpoint world_size differs from runtime: "
+                f"saved={optimizer_contract['world_size']}, "
+                f"runtime={runtime_world_size}: {meta_path}"
             )
-        if optimizer_contract is not None:
-            if not optimizer_contract["required"]:
-                raise ValueError(f"checkpoint metadata declares no optimizer state: {meta_path}")
-            _distributed, runtime_world_size = _checkpoint_collective_context()
-            if optimizer_contract["world_size"] != runtime_world_size:
-                raise ValueError(
-                    "optimizer checkpoint world_size differs from runtime: "
-                    f"saved={optimizer_contract['world_size']}, "
-                    f"runtime={runtime_world_size}: {meta_path}"
-                )
-            if rank >= optimizer_contract["world_size"]:
-                raise ValueError(
-                    f"optimizer rank {rank} is outside checkpoint world_size "
-                    f"{optimizer_contract['world_size']}: {meta_path}"
-                )
+        if not 0 <= rank < optimizer_contract["world_size"]:
+            raise ValueError(
+                f"optimizer rank {rank} is outside checkpoint world_size "
+                f"{optimizer_contract['world_size']}: {meta_path}"
+            )
         if versioned_best is not None:
             artifact = versioned_best["optimizer_artifacts"].get(rank)
             if artifact is None:
                 raise ValueError(f"best checkpoint has no unique optimizer shard for rank {rank}")
-            optimizer_data = _load_authenticated_torch_artifact(
+            optimizer_data = load_authenticated_torch_artifact(
                 artifact["path"],
                 artifact["sha256"],
                 map_location=device,
@@ -2518,53 +2266,40 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
                 f"optim_{suffix}_rank{rank:d}.pt",
             )
             _require_file(optimizer_path, "optimizer checkpoint")
-            if artifact_contract is None:
-                optimizer_data = safe_torch_load(optimizer_path, map_location=device)
-            else:
-                optimizer_artifacts = {
-                    record["rank"]: record for record in artifact_contract["optimizers"]
-                }
-                artifact = optimizer_artifacts.get(rank)
-                if artifact is None:
-                    raise ValueError(
-                        f"numeric checkpoint has no optimizer digest for rank {rank}: {meta_path}"
-                    )
-                optimizer_data = _load_authenticated_torch_artifact(
-                    optimizer_path,
-                    artifact["sha256"],
-                    map_location=device,
+            optimizer_artifacts = {
+                record["rank"]: record for record in artifact_contract["optimizers"]
+            }
+            artifact = optimizer_artifacts.get(rank)
+            if artifact is None:
+                raise ValueError(
+                    f"numeric checkpoint has no optimizer digest for rank {rank}: {meta_path}"
                 )
+            optimizer_data = load_authenticated_torch_artifact(
+                optimizer_path,
+                artifact["sha256"],
+                map_location=device,
+            )
     return model_data, optimizer_data, meta_data
 
 
-def _legacy_optimizer_shards_complete(checkpoint_dir, suffix, raw_meta):
-    contract = raw_meta.get("optimizer_shards") if isinstance(raw_meta, Mapping) else None
-    if contract is None:
-        return True
-    contract = _validate_optimizer_shard_contract(
-        contract,
-        source=os.path.join(checkpoint_dir, f"meta_{suffix}.json"),
-    )
-    if not contract["required"]:
-        return True
-    return all(
-        os.path.isfile(os.path.join(checkpoint_dir, f"optim_{suffix}_rank{rank}.pt"))
-        for rank in range(contract["world_size"])
-    )
-
-
-def _legacy_numeric_checkpoint_complete(checkpoint_dir, step):
+def _numeric_checkpoint_complete(checkpoint_dir, step):
     suffix = _checkpoint_suffix(step)
     model_path = os.path.join(checkpoint_dir, f"model_{suffix}.pt")
     meta_path = os.path.join(checkpoint_dir, f"meta_{suffix}.json")
     if not os.path.isfile(model_path) or not os.path.isfile(meta_path):
         return False
     try:
-        raw_meta = _load_strict_json_object(
-            meta_path,
-            "checkpoint metadata",
+        metadata = load_strict_json_object(meta_path, "checkpoint metadata")
+        optimizer_contract = _validate_optimizer_shard_contract(
+            metadata.get("optimizer_shards"), source=meta_path
         )
-        return _legacy_optimizer_shards_complete(checkpoint_dir, suffix, raw_meta)
+        artifacts = _require_numeric_artifact_contract(
+            metadata, suffix=suffix, optimizer_contract=optimizer_contract, source=meta_path
+        )
+        return all(
+            os.path.isfile(os.path.join(checkpoint_dir, record["filename"]))
+            for record in artifacts["optimizers"]
+        )
     except (OSError, ValueError, TypeError) as exc:
         log0(f"Ignoring incomplete checkpoint {meta_path}: {exc}")
         return False
@@ -2670,7 +2405,7 @@ def find_last_step(checkpoint_dir):
         if not os.path.isfile(model_path):
             continue
         step = int(match.group(1))
-        if _legacy_numeric_checkpoint_complete(checkpoint_dir, step):
+        if _numeric_checkpoint_complete(checkpoint_dir, step):
             complete_steps.append(step)
         else:
             log0(f"Ignoring incomplete checkpoint selector {step}: {model_path}")
@@ -2808,15 +2543,12 @@ def _has_complete_checkpoint(checkpoint_dir, step):
     ):
         try:
             resolved_step = load_best_distributed_pointer(checkpoint_dir)["step"]
-            return _legacy_numeric_checkpoint_complete(checkpoint_dir, resolved_step)
+            return _numeric_checkpoint_complete(checkpoint_dir, resolved_step)
         except (FileNotFoundError, ValueError):
             return False
-    suffix = _checkpoint_suffix(step)
-    if isinstance(step, int):
-        return _legacy_numeric_checkpoint_complete(checkpoint_dir, step)
-    return os.path.isfile(os.path.join(checkpoint_dir, f"model_{suffix}.pt")) and os.path.isfile(
-        os.path.join(checkpoint_dir, f"meta_{suffix}.json")
-    )
+    _checkpoint_suffix(step)  # Validate the selector before checking completeness.
+    return isinstance(step, int) and _numeric_checkpoint_complete(checkpoint_dir, step)
+
 
 
 def find_largest_model(checkpoints_dir, step=None):
@@ -2869,15 +2601,8 @@ def find_largest_model(checkpoints_dir, step=None):
 def find_best_step(checkpoint_dir):
     if os.path.isfile(os.path.join(checkpoint_dir, BEST_LEGACY_POINTER_FILENAME)):
         return _load_versioned_best_pointer(checkpoint_dir)["step"]
-    meta_path = os.path.join(checkpoint_dir, "meta_best.json")
-    _require_file(meta_path, "best checkpoint metadata")
-    meta_data = _load_strict_json_object(
-        meta_path,
-        "best checkpoint metadata",
-    )
-    if "step" not in meta_data:
-        raise KeyError(f"Best checkpoint metadata does not contain step: {meta_path}")
-    return int(meta_data["step"])
+    return load_best_distributed_pointer(checkpoint_dir)["step"]
+
 
 
 def resolve_checkpoint_artifact_paths(checkpoint_dir, step):
@@ -2887,9 +2612,7 @@ def resolve_checkpoint_artifact_paths(checkpoint_dir, step):
     ):
         resolved = _load_versioned_best_pointer(checkpoint_dir)
         return resolved["model_path"], resolved["meta_path"], resolved["step"]
-    if step == "best" and os.path.isfile(
-        os.path.join(checkpoint_dir, BEST_DISTRIBUTED_POINTER_FILENAME)
-    ):
+    if step == "best":
         step = load_best_distributed_pointer(checkpoint_dir)["step"]
     suffix = _checkpoint_suffix(step)
     model_path = os.path.join(checkpoint_dir, f"model_{suffix}.pt")
@@ -2928,7 +2651,7 @@ def load_model_from_dir(
     ):
         distributed_best = load_best_distributed_pointer(checkpoint_dir)
         step = distributed_best["step"]
-        if not _legacy_numeric_checkpoint_complete(checkpoint_dir, step):
+        if not _numeric_checkpoint_complete(checkpoint_dir, step):
             raise FileNotFoundError(
                 "The distributed best checkpoint has no standard model companion. "
                 "Run scripts.checkpoint.checkpoint_materialize offline for "
@@ -3002,8 +2725,6 @@ def load_optimizer_state(
     if step is None:
         step = find_last_step(checkpoint_dir)
     suffix = _checkpoint_suffix(step)
-    meta_path = None
-    optimizer_path = None
     versioned_best = None
     if resolved_best_version is not None:
         if not isinstance(resolved_best_version, str) or not BEST_LEGACY_VERSION_RE.fullmatch(
@@ -3023,9 +2744,7 @@ def load_optimizer_state(
                 "immutable best optimizer step differs from resolved model step: "
                 f"model={step!r}, optimizer={versioned_best['step']!r}"
             )
-    elif step == "best" and os.path.isfile(
-        os.path.join(checkpoint_dir, BEST_LEGACY_POINTER_FILENAME)
-    ):
+    elif step == "best":
         versioned_best = _load_versioned_best_pointer(checkpoint_dir)
 
     if versioned_best is not None:
@@ -3055,7 +2774,7 @@ def load_optimizer_state(
         artifact = versioned_best["optimizer_artifacts"].get(rank)
         if artifact is None:
             raise ValueError(f"best checkpoint has no unique optimizer shard for rank {rank}")
-        optimizer_data = _load_authenticated_torch_artifact(
+        optimizer_data = load_authenticated_torch_artifact(
             artifact["path"],
             artifact["sha256"],
             map_location=device,
@@ -3068,99 +2787,44 @@ def load_optimizer_state(
         log0(f"Loaded authenticated optimizer state from {artifact['path']}")
         return optimizer_data
 
-    artifact_contract = None
-    if versioned_best is None:
-        meta_path = os.path.join(checkpoint_dir, f"meta_{suffix}.json")
-        if os.path.isfile(meta_path):
-            optimizer_meta = _load_strict_json_object(
-                meta_path,
-                "optimizer checkpoint metadata",
-            )
-            contract = optimizer_meta.get("optimizer_shards")
-            if contract is None:
-                if require_contract:
-                    raise ValueError(
-                        f"optimizer checkpoint metadata lacks optimizer_shards contract: {meta_path}"
-                    )
-                log0(
-                    "WARNING: legacy optimizer metadata has no shard contract; "
-                    "warm-starting this rank only"
-                )
-            if contract is not None:
-                contract = _validate_optimizer_shard_contract(
-                    contract,
-                    source=meta_path,
-                )
-                if not contract["required"]:
-                    log0(f"Checkpoint declares no optimizer state: {meta_path}")
-                    return None
-                _distributed, runtime_world_size = _checkpoint_collective_context()
-                if contract["world_size"] != runtime_world_size:
-                    message = (
-                        "optimizer checkpoint world_size differs from runtime: "
-                        f"saved={contract['world_size']}, runtime={runtime_world_size}: {meta_path}"
-                    )
-                    if require_contract:
-                        raise ValueError(message)
-                    log0("WARNING: " + message + "; using a fresh optimizer")
-                    return None
-                if rank >= contract["world_size"]:
-                    message = (
-                        f"optimizer rank {rank} is outside checkpoint world_size "
-                        f"{contract['world_size']}: {meta_path}"
-                    )
-                    if require_contract:
-                        raise ValueError(message)
-                    log0("WARNING: " + message + "; using a fresh optimizer")
-                    return None
-            raw_artifact_contract = optimizer_meta.get(CHECKPOINT_ARTIFACTS_KEY)
-            if raw_artifact_contract is not None:
-                artifact_contract = _validate_numeric_checkpoint_artifacts(
-                    raw_artifact_contract,
-                    suffix=suffix,
-                    optimizer_contract=contract,
-                    source=meta_path,
-                )
-                stored_checkpoint_digest = optimizer_meta.get(CHECKPOINT_SHA256_KEY)
-                if stored_checkpoint_digest != artifact_contract["model"]["sha256"]:
-                    raise ValueError(
-                        f"numeric checkpoint model digest disagrees with metadata: {meta_path}"
-                    )
-                if (
-                    expected_checkpoint_sha256 is not None
-                    and stored_checkpoint_digest != expected_checkpoint_sha256
-                ):
-                    raise RuntimeError(
-                        "optimizer checkpoint model digest differs from the model "
-                        f"already loaded: {meta_path}"
-                    )
-        optimizer_path = os.path.join(
-            checkpoint_dir,
-            f"optim_{suffix}_rank{rank:d}.pt",
+    meta_path = os.path.join(checkpoint_dir, f"meta_{suffix}.json")
+    optimizer_meta = load_strict_json_object(meta_path, "optimizer checkpoint metadata")
+    contract = _validate_optimizer_shard_contract(
+        optimizer_meta.get("optimizer_shards"), source=meta_path
+    )
+    artifact_contract = _require_numeric_artifact_contract(
+        optimizer_meta, suffix=suffix, optimizer_contract=contract, source=meta_path
+    )
+    if (
+        expected_checkpoint_sha256 is not None
+        and artifact_contract["model"]["sha256"] != expected_checkpoint_sha256
+    ):
+        raise RuntimeError(
+            "optimizer checkpoint model digest differs from the model "
+            f"already loaded: {meta_path}"
         )
-    if optimizer_path is None:
-        raise RuntimeError("optimizer checkpoint resolution produced no artifact path")
-    if not os.path.exists(optimizer_path):
-        log0(f"Optimizer checkpoint not found: {optimizer_path}")
+    if not contract["required"]:
+        log0(f"Checkpoint declares no optimizer state: {meta_path}")
         return None
-    if artifact_contract is None:
-        log0(f"Loading legacy unauthenticated optimizer state from {optimizer_path}")
-        optimizer_data = safe_torch_load(optimizer_path, map_location=device)
-    else:
-        optimizer_artifacts = {record["rank"]: record for record in artifact_contract["optimizers"]}
-        artifact = optimizer_artifacts.get(rank)
-        if artifact is None:
-            assert meta_path is not None
-            raise ValueError(
-                f"numeric checkpoint has no optimizer digest for rank {rank}: {meta_path}"
-            )
-        log0(f"Loading authenticated optimizer state from {optimizer_path}")
-        optimizer_data = _load_authenticated_torch_artifact(
-            optimizer_path,
-            artifact["sha256"],
-            map_location=device,
+
+    _distributed, runtime_world_size = _checkpoint_collective_context()
+    if contract["world_size"] != runtime_world_size or not 0 <= rank < contract["world_size"]:
+        message = (
+            "optimizer checkpoint shard contract differs from runtime: "
+            f"saved_world_size={contract['world_size']}, runtime_world_size={runtime_world_size}, "
+            f"rank={rank}: {meta_path}"
         )
-    return optimizer_data
+        if require_contract:
+            raise ValueError(message)
+        log0("WARNING: " + message + "; using a fresh optimizer")
+        return None
+
+    artifact = next(record for record in artifact_contract["optimizers"] if record["rank"] == rank)
+    optimizer_path = os.path.join(checkpoint_dir, artifact["filename"])
+    log0(f"Loading authenticated optimizer state from {optimizer_path}")
+    return load_authenticated_torch_artifact(
+        optimizer_path, artifact["sha256"], map_location=device
+    )
 
 
 def restore_optimizer_state(optimizer, optimizer_data):

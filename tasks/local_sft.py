@@ -1,7 +1,8 @@
 """Dataset adapter for local supervised fine-tuning conversations."""
 
-from data.sft.records import iter_records, normalize_record as normalize_record
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, validate_text_profile
+from data.sft.records import iter_records
+from nanochat.post_training.sft_records import normalize_record
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, validate_text_profile
 from tasks.common import Task
 
 

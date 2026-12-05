@@ -57,9 +57,9 @@ SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--loca
 
 `data.base.prepare_pretrain_data` 接受 UTF-8 TXT、CSV、JSON、JSONL、JSONL.GZ 和 Parquet。结构化输入用 `--text-field` 指定文本列或嵌套字段，默认是 `text`。CSV 需要表头。JSON 数组逐条读取，`data`、`train`、`examples`、`rows` 容器中的数组会暂存到临时文件，以处理容器字段之后的其他顶层字段。
 
-TXT 默认保持一文件一文档。整文件读取限制默认为 64 MiB，必须保持更大单篇文档的边界时可显式设置 `--txt-document-max-bytes`。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。转换完成规范化、精确去重、稳定训练/验证划分和流式 Parquet 分片，发布前校验输出。
+TXT 默认保持一文件一文档。整文件读取限制默认为 64 MiB，必须保持更大单篇文档的边界时可显式设置 `--txt-document-max-bytes`。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。普通转换保留原始文本和重复记录，按显式输入写入训练集和验证集的 Parquet 分片，发布前校验输出。
 
-书籍、网页或长文切片可用 `--source-group-field source.book_id` 按来源组自动划分。为每条结构化记录填写非空字符串 ID，同一 ID 即使跨文件也会进入同一集合。自动划分需要至少两个来源组。只有一组时，请改用独立的 `--val-input`。如果相同正文的不同组 ID 会使它跨越训练集和验证集，转换会提示合并组 ID 或去除该重复记录。
+BASE 和对话数据准备必须分别指定 `--train-input` 与 `--val-input`。BASE Catalog 模式读取记录中已声明的 split。
 
 BASE 对话、SFT 和 RLVR 转换也使用共享读取层。CSV 中本应为对象或数组的字段用 JSON 表示，例如 `messages` 或 `verifier`。训练继续读取各阶段的标准产物。HF 仓库文件按已有哈希校验机制续传，工作簿采集器的直连 HTTP 下载凭强 ETag 和 Range 续传。
 
@@ -80,7 +80,7 @@ python -m scripts.evaluation.pretrain_data_audit \
   --output /mnt/d/data/chat/audits/pretrain-full.json
 ```
 
-清洗规则集中在 `data.text_cleaning`；SFT、本地数据审计和预训练数据转换共用同一实现。预训练文本在转换为 Parquet 时转义 tokenizer 协议字符串的尖括号，保证原始 special token 字符串不进入普通语料，同时保留 `think` 等可读语义；分词器训练只消费已清洗的 Parquet，不再负责处理这些字符串。
+清洗规则集中在 `nanochat.data_quality.text_cleaning`；SFT、本地数据审计和预训练数据转换共用同一实现。预训练文本在转换为 Parquet 时转义 tokenizer 协议字符串的尖括号，保证原始 special token 字符串不进入普通语料，同时保留 `think` 等可读语义；分词器训练只消费已清洗的 Parquet，不再负责处理这些字符串。
 预训练清洗保留 Markdown 标题、列表、表格、引用、代码块换行和缩进；结构压平只允许出现在明确选择的 prose profile 中，不能用于普通预训练文档。预训练 Parquet 转换默认启用归一化后精确去重；`pretrain_data_audit` 独立检查 exact/normalized duplicate、SimHash 近似重复、train/val 泄漏、乱码/非法控制字符、低质量模板、reserved/control token 字符串污染、安全风险、中文/英文/代码/数学/其它内容分布，并输出 `data_value` 诊断块，记录结构比例、语言混合、信息密度、字符熵、重复行、可读代码和疑似 minified/vendor 代码等启发式信号。
 
 `data_value` 是诊断和 A/B 设计依据，不是已验证的模型能力收益；默认不会因为这些分数自动删除文档。是否按质量分、时间、provenance 或 curriculum 调整采样，必须在小模型固定预算实验中比较 validation loss、任务评测和污染/安全指标后再进入训练策略。
@@ -262,7 +262,7 @@ BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` �
 对话数据由 `data.sft.prepare_dialogue_sft` 保留逐轮角色、正文和可选的推理内容。
 默认接受 `messages` 和 ShareGPT `conversations`；LCCC 的交替字符串数组用
 `--source-format lccc`，BELLE 多轮的 `Human:` / `Assistant:` 格式用
-`--source-format belle-multiturn`。同一格式的多个输入文件可重复传入 `--input`。
+`--source-format belle-multiturn`。分别传入 `--train-input` 和 `--val-input`，同一集合的多个文件可重复传入对应参数。
 清洗同时保存 `train.jsonl`、`val.jsonl` 和 `dialogue_review.xlsx`，另附拒绝记录和清洗统计。
 JSONL 一行一段完整对话，自带对话 ID 和原始来源。Excel 一行一轮，两份数据分表，
 按对话 ID 筛选并按轮次排序可还原原对话。审核与备注供人工填写，表格改动需要确认后
@@ -273,10 +273,11 @@ JSONL 一行一段完整对话，自带对话 ID 和原始来源。Excel 一行�
 末尾没有参考回复的用户轮会单独计数并移除，完整的监督轮次继续参与清洗。
 默认使用 `--language-policy mixed-zh-en`，要求整段对话含有简体汉字，保留中英混合、代码、公式和纯数字回答。
 `--language-policy strict-zh` 保留原有的逐字段纯中文筛选。两种模式均检查繁体写法、隐私与字符安全。
-划分按规范化后的首轮用户提问分组，启动训练前再由 SFT 审计检查跨集重复和共享监督上下文。
+清洗按输入路径保留集合归属，并检查跨集首问重复和共享监督上下文。启动训练前仍运行 SFT 审计。
 
 ```bash
-NANOCHAT_DIALOGUE_INPUT=/path/to/raw-dialogue.jsonl \
+NANOCHAT_DIALOGUE_VAL_INPUT=/path/to/val-dialogue.jsonl \
+NANOCHAT_DIALOGUE_INPUT=/path/to/train-dialogue.jsonl \
 NANOCHAT_DIALOGUE_FORMAT=auto \
 NANOCHAT_BASE_DIR=/path/to/new-run \
 NANOCHAT_DATA_DIR=/path/to/base-parquet \
@@ -469,7 +470,7 @@ BASE 数据混合配置只能引用已审计训练 shard。`weight` 是整数语
 只供 `tok_train` 使用。配置及其指纹、倍频语义会写入训练 contract 和
 checkpoint metadata。
 
-SFT 必须显式指定训练数据。直接运行时使用 `--local-sft-train`、`--sft-mixture-config` 或 `--data-plugin`。3090 等聊天启动配置需要设置 `NANOCHAT_DIALOGUE_INPUT` 或 `NANOCHAT_SFT_MIXTURE`。Mixture 模式可用 `NANOCHAT_CHAT_EVAL_TASKS` 显式选择额外评测任务。分词器训练、BASE 和 MID 也必须传入 `--data-dir`。
+SFT 必须显式指定训练数据。直接运行时同时传 `--local-sft-train` 和 `--local-sft-val`，也可使用 `--sft-mixture-config` 或 `--data-plugin`。3090 等聊天启动配置需要同时设置 `NANOCHAT_DIALOGUE_INPUT` 和 `NANOCHAT_DIALOGUE_VAL_INPUT`，或设置 `NANOCHAT_SFT_MIXTURE`。Mixture 模式可用 `NANOCHAT_CHAT_EVAL_TASKS` 显式选择额外评测任务。分词器训练、BASE 和 MID 也必须传入 `--data-dir`。
 
 中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `tasks.sft.sft_audit`。
 
@@ -571,7 +572,7 @@ python -m scripts.evaluation.sft_compare \
   --output /mnt/d/data/chat/reports/sft-final-comparison.json
 ```
 
-本地数据使用训练时对应的审计报告。混合内置 Hub 数据时，命令还会核对 checkpoint 记录的 mixture 配置与本地 Hub 缓存指纹；配置文件迁移后可用 `--sft-mixture-config` 指向相同内容。比较会拒绝测试集中检测到的训练或验证提示词和监督上下文重复。自动划分的本地数据以划分前的来源做检查。自定义数据插件目前缺少可重放的切分审计入口。
+本地数据使用训练时对应的审计报告。混合内置 Hub 数据时，命令还会核对 checkpoint 记录的 mixture 配置与本地 Hub 缓存指纹；配置文件迁移后可用 `--sft-mixture-config` 指向相同内容。比较会拒绝测试集中检测到的训练或验证提示词和监督上下文重复。旧 checkpoint 若使用过自动划分，比较时仍检查划分前的来源。自定义数据插件目前缺少可重放的切分审计入口。
 
 报告记录两个检查点的身份、Tokenizer 指纹、测试集指纹和生成设置。两边共用同一提示模板及上下文上限，按同题改写、全新问题和多轮对话分别报告。测试集作者负责区分同题改写和全新问题，并在训练和检查点选择阶段保留这些测试数据。
 

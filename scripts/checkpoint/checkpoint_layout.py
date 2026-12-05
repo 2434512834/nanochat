@@ -13,20 +13,22 @@ import re
 import sys
 from pathlib import Path
 
-from nanochat.runtime.checkpoint_manager import (
-    BEST_LEGACY_VERSION_RE,
+from nanochat.runtime.checkpoint_identity import (
     CONVERSION_METHOD_KEY,
     PARENT_CHECKPOINT_KEY,
+)
+from nanochat.runtime.checkpoint_manager import (
+    BEST_LEGACY_VERSION_RE,
     TOKENIZER_FINGERPRINT_KEY,
     find_largest_model,
     find_last_step,
-    normalize_checkpoint_metadata,
     normalize_gpt_config_for_state_dict,
     parse_checkpoint_step,
     resolve_checkpoint_artifact_paths,
     resolve_checkpoint_tag_directory,
     validate_checkpoint_model_structure,
 )
+from nanochat.runtime.checkpoint_metadata import normalize_checkpoint_metadata
 from nanochat.fingerprints import require_sha256_fingerprint
 from nanochat.model.gpt_config import GPTConfig
 from scripts.checkpoint.checkpoint_manifest import (

@@ -45,10 +45,12 @@ def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
             {"messages": first[:-1] + [{"role": "assistant", "content": "１２３"}]}]
     source = tmp_path / "raw.jsonl"
     source.write_bytes(
-        ("\n".join(map(json.dumps, rows)) + "\n").encode() + b'{"text":"\xff"}\n'
+        ("\n".join(map(json.dumps, rows[:2] + rows[3:])) + "\n").encode() + b'{"text":"\xff"}\n'
     )
     output = tmp_path / "prepared"
-    report = prepare([source], output, val_fraction=0.5, seed=42, language_policy="strict-zh")
+    val = tmp_path / "validation.jsonl"
+    val.write_text(json.dumps(rows[2]), encoding="utf-8")
+    report = prepare([source], output, val_inputs=[val], language_policy="strict-zh")
     splits = [list(LocalSFT(output / f"{name}.jsonl").rows) for name in ("train", "val")]
     assert report["counts"] == {
         "input": 10, "duplicate": 1, "single_turn": 1, "invalid_json": 1,
@@ -92,9 +94,11 @@ def test_mixed_sft_keeps_code_and_formulas_across_dialogue_turns(tmp_path):
         ]},
     ]
     source = tmp_path / "mixed.jsonl"
-    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    source.write_text(json.dumps(rows[0]), encoding="utf-8")
+    val = tmp_path / "validation.jsonl"
+    val.write_text(json.dumps(rows[1]), encoding="utf-8")
     output = tmp_path / "prepared"
-    report = prepare([source], output, val_fraction=0.5, seed=42)
+    report = prepare([source], output, val_inputs=[val])
     assert report["language_policy"] == "simplified_chinese_mixed_english_v1"
     published = [row for split in ("train", "val") for row in LocalSFT(output / f"{split}.jsonl").rows]
     assert sorted(row["messages"][1]["content"] for row in published) == sorted(
@@ -127,11 +131,13 @@ def test_sft_auto_lccc_publishes_clean_rows_and_quarantines_pii(tmp_path):
     other = ["想喝什么？", "喝茶。", "要热的吗？", "要温的。"]
     flagged = ["如何联系？", "请发邮件到 test@example.com。", "收到吗？", "已经收到。"]
     source.write_text(
-        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in (clean, other, flagged)),
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in (clean, flagged)),
         encoding="utf-8",
     )
     output = tmp_path / "prepared"
-    report = prepare([source], output, val_fraction=0.5, seed=42)
+    val = tmp_path / "validation.jsonl"
+    val.write_text(json.dumps(other), encoding="utf-8")
+    report = prepare([source], output, val_inputs=[val])
     assert report["counts"]["personal_information"] == 1
     assert report["counts"]["train"] == 1
     assert "test@example.com" not in (output / "rejected.jsonl").read_text(encoding="utf-8")

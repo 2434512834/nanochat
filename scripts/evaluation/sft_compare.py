@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from chat.engine import Engine
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from nanochat.fingerprints import stable_file_snapshot, strict_json_loads
 from nanochat.report_artifacts import (
     atomic_write_json,
@@ -21,7 +21,9 @@ from nanochat.runtime.checkpoint_identity import (
     TOKENIZER_FINGERPRINT_KEY,
     normalize_parent_checkpoint,
 )
-from nanochat.runtime.checkpoint_manager import load_model
+from nanochat.post_training.sft_contexts import supervised_contexts
+from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from nanochat.runtime.training_contract import validate_training_contract_integrity
 from scripts.evaluation.dialogue_eval import (
     ASSISTANT_PREFILL_MODE,
     GREEDY_GENERATION,
@@ -36,12 +38,13 @@ from tasks.sft.sft_audit import (
     leakage_between,
     message_text,
     stable_json,
-    supervised_contexts,
 )
 from tasks.sft_mixture_config import build_task, normalize_mixture_config
+from tasks.verifiers import MathAnswerVerifier
+from nanochat.post_training.reasoning import extract_final_answer
 
 GROUPS = ("paraphrase", "novel", "multi_turn")
-SCORING = ("exact", "review")
+SCORING = ("exact", "math", "review")
 HISTORIES = ("reference", "generated")
 
 
@@ -180,8 +183,12 @@ def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
                 history=history,
                 require_full_budget=True,
             ):
-                if case["scoring"] == "review":
+                if case["scoring"] != "exact":
                     turn.pop("exact_match", None)
+                if case["scoring"] == "math" and turn["status"] == "generated":
+                    expected = extract_final_answer(turn["reference"])
+                    answer = extract_final_answer(turn["generation"])
+                    turn["verifier_correct"] = MathAnswerVerifier(expected).verify("", answer).correct
                 turns[index, history, turn["message_index"]] = turn
     return turns
 
@@ -202,9 +209,10 @@ def paired_report(cases, base_turns, sft_turns):
         counts["base_generated"] += base["status"] == "generated"
         counts["sft_generated"] += sft["status"] == "generated"
         counts["paired_generated"] += base["status"] == sft["status"] == "generated"
-        if case["scoring"] == "exact":
-            counts["base_matches"] += base.get("exact_match", False)
-            counts["sft_matches"] += sft.get("exact_match", False)
+        if case["scoring"] != "review":
+            metric = "exact_match" if case["scoring"] == "exact" else "verifier_correct"
+            counts["base_matches"] += base.get(metric, False)
+            counts["sft_matches"] += sft.get(metric, False)
         rows.append(
             {
                 "case": index + 1,
@@ -220,9 +228,10 @@ def paired_report(cases, base_turns, sft_turns):
     summary = []
     for (group, history, scoring, bucket), counts in summaries.items():
         row = {"group": group, "history": history, "scoring": scoring, "turn": bucket, **counts}
-        if scoring == "exact":
-            row["base_exact_match"] = counts["base_matches"] / counts["turns"]
-            row["sft_exact_match"] = counts["sft_matches"] / counts["turns"]
+        if scoring != "review":
+            metric = "exact_match" if scoring == "exact" else "verifier_accuracy"
+            row[f"base_{metric}"] = counts["base_matches"] / counts["turns"]
+            row[f"sft_{metric}"] = counts["sft_matches"] / counts["turns"]
             row["delta"] = (counts["sft_matches"] - counts["base_matches"]) / counts["turns"]
         summary.append(row)
     return summary, rows
@@ -231,6 +240,10 @@ def paired_report(cases, base_turns, sft_turns):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sft-model-tag", required=True)
+    parser.add_argument(
+        "--sft-model-step", type=parse_checkpoint_step, default="best",
+        help="authenticated SFT optimizer step; defaults to best validation checkpoint",
+    )
     parser.add_argument(
         "--sft-audit", type=Path, help="required for checkpoint-bound local SFT data"
     )
@@ -243,7 +256,7 @@ def main(argv=None):
         metavar=("GROUP", "SCORING", "PATH"),
         action="append",
         required=True,
-        help="repeat for paraphrase, novel, and multi_turn; scoring is exact or review",
+        help="repeat for paraphrase, novel, and multi_turn; scoring is exact, math (numeric verifier), or review",
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
@@ -309,19 +322,36 @@ def main(argv=None):
         cases.append({**row, "group": group, "scoring": scoring})
 
     device = torch.device(args.device_type)
-    sft_args = {"phase": "eval", "model_tag": args.sft_model_tag, "step": "best"}
+    sft_args = {"phase": "eval", "model_tag": args.sft_model_tag, "step": args.sft_model_step}
     model, tokenizer, metadata = load_model("sft", device, **sft_args)
     sft_reference = require_checkpoint(metadata)
     tokenizer_fingerprint = metadata.get(TOKENIZER_FINGERPRINT_KEY)
-    if (
-        not tokenizer_fingerprint
-        or not metadata.get(RESOLVED_BEST_VERSION_KEY)
-        or metadata.get("checkpoint_kind") != "best"
+    if not tokenizer_fingerprint or (
+        args.sft_model_step == "best" and (
+            not metadata.get(RESOLVED_BEST_VERSION_KEY) or metadata.get("checkpoint_kind") != "best"
+        )
     ):
-        raise ValueError("comparison requires an authenticated best SFT checkpoint and tokenizer")
+        raise ValueError("comparison requires an authenticated SFT checkpoint and tokenizer")
+    contract = metadata.get("training_contract")
+    budget = None
+    if contract is not None:
+        validate_training_contract_integrity(contract)
+        budget = {
+            "optimizer_steps": metadata.get("completed_updates"),
+            "nominal_training_tokens": metadata.get("loop_state", {}).get("total_training_tokens_seen"),
+            "model_config": metadata.get("model_config"),
+            "configuration": contract["configuration"],
+            "runtime": {
+                key: contract["runtime"].get(key)
+                for key in (
+                    "compute_dtype", "device_type", "world_size", "grad_accum_steps",
+                    "tokenizer_fingerprint", "lr_schedule_schema", "attention_backend",
+                )
+            },
+        }
     verify_holdout(metadata, audit, train, validation, test, args.sft_mixture_config)
     sft_context = model.config.sequence_len
-    best_version = metadata[RESOLVED_BEST_VERSION_KEY]
+    best_version = metadata.get(RESOLVED_BEST_VERSION_KEY)
     del model, tokenizer
 
     model, tokenizer, base_reference = load_parent(metadata, device, tokenizer_fingerprint)
@@ -336,7 +366,7 @@ def main(argv=None):
         or reloaded.get(RESOLVED_BEST_VERSION_KEY) != best_version
         or reloaded.get(TOKENIZER_FINGERPRINT_KEY) != tokenizer_fingerprint
     ):
-        raise ValueError("best SFT checkpoint changed during the comparison")
+        raise ValueError("SFT checkpoint changed during the comparison")
     sft_turns = evaluate_cases(model, tokenizer, cases, **settings)
     summary, turns = paired_report(cases, base_turns, sft_turns)
     atomic_write_json(
@@ -349,6 +379,7 @@ def main(argv=None):
             "sft_validation_bpb": metadata.get("val_bpb"),
             "tokenizer_fingerprint": tokenizer_fingerprint,
             "sft_data_contract": metadata["sft_data_contract"],
+            "sft_training_budget": budget,
             "test_fingerprint": test["content_fingerprint"],
             "test_text_profile": args.test_text_profile,
             "test_plan_fingerprint": digest(

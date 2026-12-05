@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from chat.chat_protocol import DIRECT_ASSISTANT_PREFILL_CONTRACT
+from nanochat.protocol.chatml import DIRECT_ASSISTANT_PREFILL_CONTRACT
 
 RL_GENERATION_SAMPLING_SCHEMA = "nanochat.rl_generation_sampling.v3"
 

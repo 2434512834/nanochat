@@ -3,6 +3,7 @@ import json
 import pytest
 
 from nanochat.data_quality.data_poisoning import detect_semantic_poisoning
+from nanochat.post_training.verifiable_sft_mix import build_verifiable_sft_mixture
 from tasks.data_poisoning_audit import main as poisoning_audit
 from tasks.sft.sft_audit import build_audit_report_from_sources
 
@@ -80,3 +81,31 @@ def test_sft_audit_blocks_pii_and_disallowed_unicode(tmp_path):
         ("U+200D", True),
     ]
     assert "test@example.com" not in json.dumps(safety)
+
+
+def test_sft_mixture_distinguishes_material_and_verification(tmp_path):
+    source = tmp_path / "input.jsonl"
+    rows = [
+        {"prompt": "a", "completion": "4", "verifier": {"type": "math_answer", "expected": "4"}},
+        {"prompt": "b", "completion": "5", "verifier": {"type": "math_answer", "expected": "4"}},
+        {"prompt": "c", "completion": "4", "metadata": {"unit_tests": ["check"]}},
+        {"prompt": "d", "completion": "4", "verifier": False},
+        {"prompt": "e", "completion": "4"},
+    ]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    spec = {"path": str(source)}
+    config = {"sources": [spec], "min_examples": 1, "target_examples": len(rows)}
+    records, report = build_verifiable_sft_mixture(config)
+    assert report["verifiable_examples"] == 4
+    assert report["verified_examples"] == 1
+    assert report["verification_status_counts"] == {
+        "passed": 1, "failed": 1, "material_only": 1,
+        "invalid_or_unsupported_rule": 1, "missing_material": 1,
+    }
+    assert len(records) == len(rows)
+
+    spec["require_verified"] = True
+    config["target_examples"] = 1
+    records, report = build_verifiable_sft_mixture(config)
+    assert records[0]["messages"][0]["content"] == "a"
+    assert report["source_reports"][0]["rejected"] == 4

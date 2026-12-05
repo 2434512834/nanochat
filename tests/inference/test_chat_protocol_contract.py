@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from chat.chat_protocol import ChatProtocolMixin
+from nanochat.protocol.chatml import ChatProtocolMixin
 from nanochat.runtime.training_contract import build_training_contract
 from scripts.sft.chat_sft import parser, select_sft_conversation, validate_sft_resume_contract
 

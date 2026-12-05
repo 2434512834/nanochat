@@ -15,7 +15,7 @@ from nanochat.data_loaders.dataloader import (
 )
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_config import GPTConfig
-from nanochat.runtime import checkpoint_identity, checkpoint_metadata
+from nanochat.runtime import checkpoint_metadata
 from nanochat.runtime import checkpoint_manager as checkpoints
 from nanochat.runtime.parallelism import apply_fsdp2
 from nanochat.runtime.schedules import apply_lr_multiplier, warmup_decay_multiplier
@@ -41,7 +41,7 @@ def _tiny_model():
 
 def _metadata(model, step, **fields):
     return {
-        "model_config": checkpoints.serialize_gpt_config(model.config),
+        "model_config": checkpoint_metadata.serialize_gpt_config(model.config),
         "parent_checkpoint": None,
         "conversion_method": "fresh_init",
         "tokenizer_fingerprint": "sha256:" + "a" * 64,
@@ -211,22 +211,18 @@ def test_metadata_rejects_inconsistent_optimizer_cursors(phase):
         "loop_state": {"completed_updates": 2},
     }
     with pytest.raises(ValueError, match="optimizer update cursors disagree"):
-        checkpoints.normalize_checkpoint_metadata(metadata)
+        checkpoint_metadata.normalize_checkpoint_metadata(metadata)
 
 
-def test_existing_checkpoint_imports_resolve_to_extracted_implementations():
-    assert (
-        checkpoints.normalize_checkpoint_metadata
-        is checkpoint_metadata.normalize_checkpoint_metadata
-    )
-    assert checkpoints.normalize_gpt_config_dict is checkpoint_metadata.normalize_gpt_config_dict
-    assert checkpoints.serialize_gpt_config is checkpoint_metadata.serialize_gpt_config
-    assert checkpoints.validate_model_config_compatibility is (
-        checkpoint_metadata.validate_model_config_compatibility
-    )
-    assert (
-        checkpoints.normalize_checkpoint_lineage is checkpoint_identity.normalize_checkpoint_lineage
-    )
-    assert (
-        checkpoints.validate_checkpoint_lineage is checkpoint_identity.validate_checkpoint_lineage
-    )
+def test_numeric_checkpoint_requires_authenticated_artifacts(tmp_path):
+    model = _tiny_model()
+    checkpoints.save_checkpoint(tmp_path, 1, model.state_dict(), None, _metadata(model, 1))
+    meta_path = tmp_path / "meta_000001.json"
+    saved = json.loads(meta_path.read_text())
+    del saved["checkpoint_artifacts"]
+    meta_path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match="artifact contract must be an object"):
+        checkpoints.load_checkpoint(tmp_path, 1, "cpu")
+    with pytest.raises(FileNotFoundError):
+        checkpoints.find_last_step(tmp_path)

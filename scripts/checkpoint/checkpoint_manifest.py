@@ -19,13 +19,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-from nanochat.runtime.checkpoint_manager import (
+from nanochat.runtime.checkpoint_identity import (
     CONVERSION_METHOD_KEY,
     PARENT_CHECKPOINT_KEY,
-    normalize_checkpoint_metadata,
+)
+from nanochat.runtime.checkpoint_manager import (
     normalize_checkpoint_metadata_for_state_dict,
     resolve_checkpoint_tag_directory,
 )
+from nanochat.runtime.checkpoint_metadata import normalize_checkpoint_metadata
 from nanochat.common import safe_torch_load
 from nanochat.runtime.paths import default_base_dir as project_default_base_dir
 

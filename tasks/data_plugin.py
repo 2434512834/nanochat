@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 
 from nanochat.fingerprints import canonical_json_bytes
-from data.text_cleaning import semantic_text_key
+from nanochat.data_quality.text_cleaning import semantic_text_key
 
 PLUGIN_DATA_CONTRACT_SCHEMA = "nanochat.sft_data_plugin.v1"
 PLUGIN_SPLIT_CONTRACT_SCHEMA = "nanochat.sft_resolved_dataset.v1"

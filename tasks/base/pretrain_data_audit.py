@@ -28,6 +28,7 @@ from nanochat.data_quality.unicode_controls import (
     invalid_control_codepoints,
     iter_format_controls,
 )
+from nanochat.data_quality.data_poisoning import detect_semantic_poisoning
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.data_quality.data_value import document_value_signals
 from nanochat.data_loaders.dataset import (
@@ -53,8 +54,8 @@ from nanochat.fingerprints import (
     validate_report_fingerprint,
 )
 from nanochat.runtime.paths import get_base_dir
-from data.text_cleaning import normalize_nfc_casefold_key as normalize_text
-from data.text_cleaning import semantic_text_key
+from nanochat.data_quality.text_cleaning import normalize_nfc_casefold_key as normalize_text
+from nanochat.data_quality.text_cleaning import semantic_text_key
 from nanochat.tokenizer.tokenizer import TOKENIZER_ADDED_TOKENS, load_tokenizer_from_dir, count_han_chars
 
 AUDIT_SCHEMA = "nanochat.pretrain_data_audit.v3"
@@ -766,6 +767,9 @@ def audit_split(
     unicode_examples = []
     unicode_documents = unicode_blocked_documents = 0
     content_safety_examples = []
+    poisoning_prefixes = []
+    poisoning_prefix_limit = 2048
+    poisoning_max_chars = 4096
     content_safety_doc_count = 0
     high_risk_content_safety_doc_count = 0
     other_blocked_content_safety_doc_count = 0
@@ -955,6 +959,8 @@ def audit_split(
                         )
                         continue
                     sampled_docs += 1
+                    if len(poisoning_prefixes) < poisoning_prefix_limit:
+                        poisoning_prefixes.append({"text": text[:poisoning_max_chars]})
                     char_count = len(text)
                     lengths.add(char_count)
                     if not text.strip():
@@ -1323,6 +1329,16 @@ def audit_split(
             "counts_by_category": dict(sorted(content_safety_by_category.items())),
             "counts_by_severity": dict(sorted(content_safety_by_severity.items())),
             "examples": content_safety_examples,
+        },
+        "semantic_poisoning_screen": {
+            "sampling": "first_audited_document_prefixes",
+            "max_documents": poisoning_prefix_limit,
+            "max_chars_per_document": poisoning_max_chars,
+            **{
+                key: value
+                for key, value in detect_semantic_poisoning(poisoning_prefixes).items()
+                if key not in {"clusters", "trigger_findings"}
+            },
         },
         "data_value": {
             "heuristic_contract": "diagnostic_only_not_a_measured_model_quality_gain",
@@ -1737,8 +1753,6 @@ def build_audit_report(
                 if official_corpus_complete and not authenticated_custom_corpus
                 else "authenticated_custom"
                 if production_corpus_authenticated
-                else "authenticated_custom_legacy_unattested"
-                if authenticated_custom_corpus
                 else "unauthenticated_partial"
             ),
             "allow_partial_corpus": bool(allow_partial_corpus),

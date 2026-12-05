@@ -5,7 +5,7 @@ from math import sqrt
 import re
 
 from nanochat.data_quality.data_safety import scan_text_safety
-from data.text_cleaning import normalize_nfc_whitespace_key
+from nanochat.data_quality.text_cleaning import normalize_nfc_whitespace_key
 
 STRUCTURE_HISTOGRAMS = ("lines_per_message", "paragraphs_per_message", "sentences_per_message",
                         "line_characters", "paragraph_characters", "sentence_characters")

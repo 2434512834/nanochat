@@ -13,7 +13,7 @@ Required for all profiles:
   NANOCHAT_TOKENIZER_AUDIT    Full pretraining corpus audit for tokenizer training
   NANOCHAT_CONTAMINATION_REFERENCE  Benchmark JSONL unless a BASE audit is supplied
 
-Required for chat profiles: set NANOCHAT_DIALOGUE_INPUT or NANOCHAT_SFT_MIXTURE.
+Required for chat profiles: set NANOCHAT_DIALOGUE_INPUT and NANOCHAT_DIALOGUE_VAL_INPUT, or NANOCHAT_SFT_MIXTURE.
 
 Optional:
   NANOCHAT_TOKENIZER_TYPE     bpe (default) or word (local experiment)
@@ -25,6 +25,7 @@ Optional:
   NANOCHAT_CHAT_EVAL_TASKS    SFT benchmark tasks (use | to separate names, or all)
   NANOCHAT_SFT_AUDIT          SFT audit for local mixture inputs
   NANOCHAT_DIALOGUE_INPUT    Raw multi-turn JSON/JSONL/JSONL.GZ/Parquet for local SFT
+  NANOCHAT_DIALOGUE_VAL_INPUT  Raw validation file for local SFT
   NANOCHAT_DIALOGUE_FORMAT   auto (default), lccc, or belle-multiturn
   NANOCHAT_PYTHON             Python executable (default: python from your active environment)
   NANOCHAT_NPROC_PER_NODE     GPU count for speedrun and the two sweeps (default: 8)
@@ -122,12 +123,17 @@ fi
 
 sft_args=()
 dialogue_input="${NANOCHAT_DIALOGUE_INPUT:-}"
+dialogue_val_input="${NANOCHAT_DIALOGUE_VAL_INPUT:-}"
 if [[ "$mode" == chat ]]; then
+    if [[ -n "$dialogue_input" && -z "$dialogue_val_input" || -z "$dialogue_input" && -n "$dialogue_val_input" ]]; then
+        echo "Set both NANOCHAT_DIALOGUE_INPUT and NANOCHAT_DIALOGUE_VAL_INPUT" >&2
+        exit 2
+    fi
     if [[ -z "$dialogue_input" && -z "${NANOCHAT_SFT_MIXTURE:-}" ]]; then
         if (( dry_run )); then
             NANOCHAT_SFT_MIXTURE=/example/NANOCHAT_SFT_MIXTURE
         else
-            echo "Set NANOCHAT_DIALOGUE_INPUT or NANOCHAT_SFT_MIXTURE for SFT training" >&2
+            echo "Set both dialogue paths or NANOCHAT_SFT_MIXTURE for SFT training" >&2
             exit 2
         fi
     fi
@@ -137,6 +143,7 @@ if [[ "$mode" == chat ]]; then
             exit 2
         fi
         require_input NANOCHAT_DIALOGUE_INPUT file
+        require_input NANOCHAT_DIALOGUE_VAL_INPUT file
     fi
     if [[ -n "${NANOCHAT_SFT_MIXTURE:-}" ]]; then
         require_input NANOCHAT_SFT_MIXTURE file
@@ -156,11 +163,11 @@ tokenizer_dir="$NANOCHAT_BASE_DIR/$tokenizer_slot"
 report_dir="$NANOCHAT_BASE_DIR/.launcher"
 if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
     dialogue_dir="$NANOCHAT_BASE_DIR/dialogue"
-    run "$python_bin" -m data.sft.prepare_dialogue_sft --input "$dialogue_input" \
+    run "$python_bin" -m data.sft.prepare_dialogue_sft --train-input "$dialogue_input" --val-input "$dialogue_val_input" \
         --output-dir "$dialogue_dir" --source-format "${NANOCHAT_DIALOGUE_FORMAT:-auto}"
     run "$python_bin" -m scripts.evaluation.sft_audit --train "$dialogue_dir/train.jsonl" \
         --val "$dialogue_dir/val.jsonl" --output "$report_dir/dialogue-audit.json"
-    sft_args+=(--local-sft-only --local-sft-train "$dialogue_dir/train.jsonl"
+    sft_args+=(--local-sft-train "$dialogue_dir/train.jsonl"
         --local-sft-val "$dialogue_dir/val.jsonl" --data-audit-report "$report_dir/dialogue-audit.json")
 fi
 if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then

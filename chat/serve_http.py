@@ -122,7 +122,6 @@ class NanoChatHTTPServer(ThreadingHTTPServer):
     max_client_max_tokens: int
     max_body_bytes: int
     max_prompt_chars: int
-    max_session_tokens: int
     max_sessions: int
     session_ttl_seconds: float
     max_session_messages: int
@@ -534,7 +533,9 @@ def resolve_serving_context(bootstrap_session, args, parser):
     """
     model_context = bootstrap_session.get_model_context_tokens()
     requested = int(args.max_context_tokens)
-    effective = model_context or int(args.max_session_tokens) if requested == 0 else requested
+    if model_context is None:
+        parser.error("loaded model must define its sequence_len")
+    effective = model_context if requested == 0 else requested
     if effective < args.max_client_max_tokens + 4:
         parser.error(
             f"effective model context {effective} must be at least "
@@ -545,8 +546,6 @@ def resolve_serving_context(bootstrap_session, args, parser):
     validate_serving_context_capacity(effective, args, parser)
 
     if requested != 0:
-        if model_context is None:
-            parser.error("cannot override context length: loaded model has no sequence_len config")
         if effective != model_context:
             model = getattr(bootstrap_session.engine, "model", None)
             setter = getattr(model, "set_context_length", None)
@@ -1455,12 +1454,6 @@ def main(argv=None):
         "--max-prompt-chars", type=int, default=20_000, help="largest prompt string accepted"
     )
     parser.add_argument(
-        "--max-session-tokens",
-        type=int,
-        default=4096,
-        help="legacy fallback only when a loaded model has no sequence_len",
-    )
-    parser.add_argument(
         "--max-sessions",
         type=int,
         default=1024,
@@ -1591,8 +1584,6 @@ def main(argv=None):
         parser.error("--max-context-tokens must be >= 0")
     if args.summary_compression_tokens < 0:
         parser.error("--summary-compression-tokens must be >= 0")
-    if args.max_session_tokens < 1:
-        parser.error("--max-session-tokens must be >= 1")
     if args.max_sessions < 1:
         parser.error("--max-sessions must be >= 1")
     if args.session_ttl_seconds < 1:
@@ -1662,7 +1653,6 @@ def main(argv=None):
         server.max_client_max_tokens = args.max_client_max_tokens
         server.max_body_bytes = args.max_body_bytes
         server.max_prompt_chars = args.max_prompt_chars
-        server.max_session_tokens = args.max_session_tokens
         server.max_sessions = args.max_sessions
         server.session_ttl_seconds = args.session_ttl_seconds
         server.max_session_messages = args.max_session_messages

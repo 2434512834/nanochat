@@ -78,6 +78,18 @@ class EntrypointContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("specify SFT training data", result.stderr)
 
+    def test_sft_requires_explicit_local_validation(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "scripts.sft.chat_sft", "--device-type=cpu",
+             "--hardware-preset=off", "--local-sft-train", "unused.jsonl"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("requires both --local-sft-train and --local-sft-val", result.stderr)
+
     def test_training_entrypoints_accept_help(self):
         for name in ("tokenizer.tok_train", "base.base_train", "sft.chat_sft", "rl.chat_rl"):
             with self.subTest(module=name):

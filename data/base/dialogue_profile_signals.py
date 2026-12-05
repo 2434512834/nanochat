@@ -17,7 +17,7 @@ from data.base.dialogue_profile_quality import (
 )
 from data.base.dialogue_profile_corpus import corpus_signals, is_generic_answer
 from nanochat.fingerprints import canonical_json_sha256
-from data.text_cleaning import escape_tokenizer_reserved_strings, normalize_nfc_whitespace_key, normalize_pretrain_text
+from nanochat.data_quality.text_cleaning import escape_tokenizer_reserved_strings, normalize_nfc_whitespace_key, normalize_pretrain_text
 
 
 CHARACTERS = regex.compile(

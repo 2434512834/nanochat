@@ -681,6 +681,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     file_contracts=None,
     directory_contract=None,
     data_order_seed=None,
+    parquet_components=None,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -725,6 +726,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         parquet_path_weights,
         data_order_seed,
     )
+    if parquet_components is not None and set(parquet_components) != set(parquet_paths or ()):
+        raise ValueError("component attribution requires a label for every explicit shard")
     resume_contract = {
         "schema": EXACT_RESUME_CONTRACT_SCHEMA,
         "split": split,
@@ -799,6 +802,40 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     documents_loaded = counter_state.get("documents_loaded", 0) if counter_state is not None else 0
     yield_index = restored_snapshot["yield_index"] if restored_snapshot is not None else 0
 
+    component_labels = []
+    component_targets = {}
+    unattributed_targets = 0
+    historical_nominal_tokens = trained_tokens
+    if parquet_components is not None:
+        saved_components = (resume_state_dict or {}).get("component_attribution")
+        if saved_components is None:
+            component_labels = [None] * len(doc_buffer)
+        else:
+            component_labels = list(saved_components["buffer_labels"])
+            component_targets = dict(saved_components["target_tokens"])
+            unattributed_targets = saved_components["unattributed_targets"]
+            historical_nominal_tokens = saved_components["historical_nominal_tokens"]
+            valid_labels = set(parquet_components.values())
+            if (
+                len(component_labels) != len(doc_buffer)
+                or any(label is not None and label not in valid_labels for label in component_labels)
+                or not set(component_targets) <= valid_labels
+                or any(type(value) is not int or value < 0 for value in (
+                    *component_targets.values(), unattributed_targets, historical_nominal_tokens,
+                ))
+                or sum(component_targets.values()) + unattributed_targets + historical_nominal_tokens
+                > trained_tokens
+            ):
+                raise ValueError("invalid component attribution in dataloader checkpoint")
+
+    def count_component_targets(label, start, length, masked_overlap):
+        nonlocal unattributed_targets
+        targets = length - int(start == 0) - int(masked_overlap and length > 1)
+        if label is None:
+            unattributed_targets += targets
+        else:
+            component_targets[label] = component_targets.get(label, 0) + targets
+
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch, global_rg_position, loaded_tokens
         nonlocal source_batches_read, documents_loaded
@@ -821,6 +858,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             loaded_tokens += len(tokens)
             doc_buffer.append(tokens)
             overlap_flags.append(False)
+            if parquet_components is not None:
+                component_labels.append(parquet_components[parquet_paths[pq_idx]])
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
@@ -860,9 +899,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
                 if best_idx >= 0:
                     doc = doc_buffer.pop(best_idx)
-                    if overlap_flags.pop(best_idx):
+                    carried = overlap_flags.pop(best_idx)
+                    if carried:
                         masked_targets.append((row_idx, pos))
                     doc_len = len(doc)
+                    if parquet_components is not None:
+                        count_component_targets(component_labels.pop(best_idx), pos, doc_len, carried)
                     row_buffer[row_idx, pos : pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
                 else:
@@ -870,12 +912,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
                     carried = overlap_flags.pop(shortest_idx)
+                    if parquet_components is not None:
+                        component = component_labels.pop(shortest_idx)
+                        count_component_targets(component, pos, remaining, carried)
                     if carried and remaining > 1:
                         masked_targets.append((row_idx, pos))
                     row_buffer[row_idx, pos : pos + remaining] = torch.tensor(
                         doc[:remaining], dtype=torch.long
                     )
                     if crop_policy == "carry_remainder" and len(doc) > remaining:
+                        if parquet_components is not None:
+                            component_labels.insert(0, component)
                         # Retain the preceding token so it can predict the first
                         # new token. Its synthetic BOS predecessor is masked.
                         if remaining == 1 and doc[0] == bos_token:
@@ -929,6 +976,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
         # Optional diagnostics are independent of the exact resume contract.
         state_dict["parquet_read_stats"] = read_stats.copy()
+        if parquet_components is not None:
+            state_dict["component_attribution"] = {
+                "buffer_labels": list(component_labels),
+                "target_tokens": dict(component_targets),
+                "unattributed_targets": unattributed_targets,
+                "historical_nominal_tokens": historical_nominal_tokens,
+            }
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)

@@ -42,10 +42,12 @@ def test_dialogue_rejects_invalid_language(prompt, reason):
 def test_split_groups_punctuation_variants_and_exports_review(tmp_path):
     source = tmp_path / "dialogues.jsonl"
     rows = [dialogue(prompt) for prompt in ("什么是 list？", "什么是 list!", "怎么用？")]
-    source.write_text("\n".join(json.dumps(row) for row in [*rows, rows[0]]), encoding="utf-8")
+    source.write_text("\n".join(json.dumps(row) for row in [*rows[:2], rows[0]]), encoding="utf-8")
+    val = tmp_path / "validation.jsonl"
     output = tmp_path / "clean"
+    val.write_text(json.dumps(rows[2]), encoding="utf-8")
     report = prepare(
-        [source], output, source_format="auto", val_ratio=0.5, seed=42,
+        [source], output, source_format="auto", val_inputs=[val], seed=42,
         review_message_chars=10,
     )
     assert report["counts"]["duplicate"] == 1
@@ -55,7 +57,7 @@ def test_split_groups_punctuation_variants_and_exports_review(tmp_path):
     ]
     assert len(review) == 3
     assert all("text" not in row for row in review)
-    variants = [row for row in review if row["source"]["line"] in (1, 2)]
+    variants = [row for row in review if row["split"] == "train"]
     assert len(variants) == 2
     assert len({row["split"] for row in variants}) == 1
 
@@ -65,8 +67,10 @@ def test_privacy_and_normalized_duplicates_are_audited(tmp_path):
     email = "sample.reader@example.com"
     rows = [dialogue(prompt) for prompt in ("测试 list", "测试  list", f"邮箱是 {email}")]
     source.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    val = tmp_path / "validation.jsonl"
     output = tmp_path / "clean"
-    report = prepare([source], output, source_format="auto", val_ratio=0, seed=42)
+    val.write_text(json.dumps(dialogue("怎么核对记录？")), encoding="utf-8")
+    report = prepare([source], output, source_format="auto", val_inputs=[val], seed=42)
     assert report["counts"]["personal_information"] == 1
     assert report["counts"]["normalized_duplicate"] == 1
     rejected = (output / "rejected.jsonl").read_text(encoding="utf-8")
@@ -93,3 +97,20 @@ def test_traditional_literal_inside_markdown_code_is_preserved():
         dialogue("请解释 `print('臺灣')`。"), "auto", simplified=OpenCC("t2s.json"),
     )
     assert "`print('臺灣')`" in text
+
+
+@pytest.mark.parametrize("module_name", [
+    "data.base.prepare_base_dialogue",
+    "data.sft.prepare_dialogue_sft",
+])
+def test_dialogue_preparation_requires_validation_path(module_name, tmp_path, capsys):
+    from importlib import import_module
+
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as error:
+        import_module(module_name).main([
+            "--train-input", str(tmp_path / "train.jsonl"), "--output-dir", str(out),
+        ])
+    assert error.value.code == 2
+    assert "--val-input" in capsys.readouterr().err
+    assert not out.exists()

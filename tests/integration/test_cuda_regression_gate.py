@@ -18,8 +18,8 @@ from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optim
 from nanochat.runtime.checkpoint_manager import (
     load_checkpoint,
     save_checkpoint,
-    serialize_gpt_config,
 )
+from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
 

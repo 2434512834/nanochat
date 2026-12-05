@@ -43,7 +43,6 @@ from nanochat.runtime.checkpoint_manager import (
     restore_optimizer_group_options,
     restore_optimizer_state,
     save_checkpoint,
-    serialize_gpt_config,
 )
 from nanochat.common import (
     COMPUTE_DTYPE,
@@ -79,8 +78,8 @@ from nanochat.runtime.schedules import (
     eval_steps_for_token_budget,
     fractional_warmup_warmdown_multiplier,
 )
-from data.sft.records import split_prompt_groups
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
+from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
 from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profile_path
 from nanochat.runtime.training_runtime import (
@@ -111,7 +110,6 @@ from tasks.sft.sft_audit import (
     build_audit_report_from_sources,
 )
 from tasks.common import (
-    IndexedTaskView,
     TaskMixture,
     build_sft_data_contract,
     collect_hub_dataset_contracts,
@@ -513,19 +511,10 @@ parser.add_argument(
     help="repeat local training data this many times in the mixture",
 )
 parser.add_argument(
-    "--local-sft-only", action="store_true", help="legacy flag for --local-sft-train; explicit local training already uses only local files"
-)
-parser.add_argument(
     "--isolate-conversations",
     action=argparse.BooleanOptionalAction,
     default=True,
-    help="use one conversation per row by default; disable to resume legacy packed runs",
-)
-parser.add_argument(
-    "--local-sft-validation-fraction",
-    type=float,
-    default=0.05,
-    help="deterministic front-of-file holdout when local train is provided without a separate val file",
+    help="use one conversation per row by default; disable to pack multiple conversations",
 )
 def main(resources):
     args = parser.parse_args()
@@ -586,8 +575,6 @@ def main(resources):
         parser.error("--init-lr-frac must be finite and in (0, 1]")
     if args.local_sft_repeat < 1:
         parser.error("--local-sft-repeat must be >= 1")
-    if not 0 < args.local_sft_validation_fraction < 1:
-        parser.error("--local-sft-validation-fraction must be in (0, 1)")
     if args.adamw_lr is not None and (not math.isfinite(args.adamw_lr) or args.adamw_lr <= 0):
         parser.error("--adamw-lr must be positive and finite")
     if args.optimizer_impl == "muon" and args.adamw_lr is not None:
@@ -633,15 +620,15 @@ def main(resources):
         parser.error(str(exc))
     if not (args.data_plugin or args.sft_mixture_config or args.local_sft_train):
         parser.error("specify SFT training data with --local-sft-train, --sft-mixture-config, or --data-plugin")
-    if args.local_sft_only and not args.local_sft_train:
-        parser.error("--local-sft-only requires --local-sft-train")
+    if bool(args.local_sft_train) != bool(args.local_sft_val):
+        parser.error("local SFT requires both --local-sft-train and --local-sft-val")
     if args.data_plugin and (
-        args.sft_mixture_config or args.local_sft_train or args.local_sft_val or args.local_sft_only
+        args.sft_mixture_config or args.local_sft_train or args.local_sft_val
     ):
         parser.error(
             "--data-plugin owns the SFT data source; do not combine it with --sft-mixture-config or --local-sft-*"
         )
-    if args.sft_mixture_config and (args.local_sft_train or args.local_sft_val or args.local_sft_only):
+    if args.sft_mixture_config and (args.local_sft_train or args.local_sft_val):
         parser.error(
             "--sft-mixture-config owns the mixture; put local_sft entries in the JSON config instead of --local-sft-*"
         )
@@ -776,24 +763,11 @@ def main(resources):
     local_train_tasks = []
     local_val_tasks = []
     if args.local_sft_train:
-        local_all = LocalSFT(
+        local_train = LocalSFT(
             args.local_sft_train,
             fmt=args.local_sft_format,
             text_profile=args.local_sft_text_profile,
         )
-        if args.local_sft_val:
-            local_train = local_all
-        else:
-            train_indices, val_indices, group_count = split_prompt_groups(
-                local_all, validation_fraction=args.local_sft_validation_fraction, seed=args.seed
-            )
-            local_val_tasks = [IndexedTaskView(local_all, val_indices)]
-            local_train = IndexedTaskView(local_all, train_indices)
-            print0(
-                "Local SFT prompt-group holdout: "
-                f"{len(val_indices):,} val / {len(local_train):,} train rows "
-                f"({group_count:,} semantic prompt groups)"
-            )
         local_train_tasks = [local_train for _ in range(args.local_sft_repeat)]
         print0(
             f"Local SFT train: {args.local_sft_train} ({len(local_train):,} rows x{args.local_sft_repeat})"

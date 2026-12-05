@@ -8,7 +8,8 @@ from unicodedata import normalize
 import torch
 
 from chat.engine import Engine
-from data.sft.records import iter_records, normalize_record
+from data.sft.records import iter_records
+from nanochat.post_training.sft_records import normalize_record
 from nanochat.report_artifacts import (
     atomic_write_json,
     ensure_distinct_paths,

@@ -5,7 +5,9 @@ evidence for a reward, never a claim that the generated chain is a faithful
 readout of hidden state.
 """
 
+import ast
 import math
+import operator
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -110,19 +112,57 @@ def _normalize_math_text(value):
     return value.replace(",", "").strip()
 
 
+_ARITHMETIC_TEXT = re.compile(r"[0-9eE.+*/() \t-]{1,256}")
+_DECIMAL_EXPONENT = re.compile(r"[eE]([+-]?[0-9]+)")
+_ARITHMETIC_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
+_MAX_ARITHMETIC_BITS = 4096
+
+
+def _bounded_fraction(value):
+    if max(value.numerator.bit_length(), value.denominator.bit_length()) > _MAX_ARITHMETIC_BITS:
+        raise ValueError("arithmetic value exceeds the verifier limit")
+    return value
+
+
+def _evaluate_arithmetic(node, source):
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return _bounded_fraction(Fraction(ast.get_source_segment(source, node)))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        number = _evaluate_arithmetic(node.operand, source)
+        return -number if isinstance(node.op, ast.USub) else number
+    if not isinstance(node, ast.BinOp):
+        raise ValueError("unsupported arithmetic expression")
+    operation = type(node.op)
+    if operation not in _ARITHMETIC_OPERATORS and operation is not ast.Pow:
+        raise ValueError("unsupported arithmetic operator")
+    left = _evaluate_arithmetic(node.left, source)
+    right = _evaluate_arithmetic(node.right, source)
+    if operation is ast.Pow:
+        if right.denominator != 1 or abs(right.numerator) > 64:
+            raise ValueError("arithmetic power must be a bounded integer")
+        if max(left.numerator.bit_length(), left.denominator.bit_length()) * abs(right) > _MAX_ARITHMETIC_BITS:
+            raise ValueError("arithmetic power exceeds the verifier limit")
+        return _bounded_fraction(left ** right.numerator)
+    return _bounded_fraction(_ARITHMETIC_OPERATORS[operation](left, right))
+
+
 def _parse_fraction(value):
     value = _normalize_math_text(value)
+    if not _ARITHMETIC_TEXT.fullmatch(value) or any(
+        abs(int(exponent)) > 1000 for exponent in _DECIMAL_EXPONENT.findall(value)
+    ):
+        return None
     try:
-        return Fraction(value)
+        return _bounded_fraction(Fraction(value))
     except (ValueError, ZeroDivisionError):
-        parenthesized = re.fullmatch(r"\(([^()]+)\)/\(([^()]+)\)", value)
-        if parenthesized is None:
-            return None
         try:
-            numerator = Fraction(parenthesized.group(1))
-            denominator = Fraction(parenthesized.group(2))
-            return numerator / denominator
-        except (ValueError, ZeroDivisionError):
+            return _evaluate_arithmetic(ast.parse(value, mode="eval").body, value)
+        except (SyntaxError, ValueError, ZeroDivisionError, RecursionError):
             return None
 
 
@@ -156,8 +196,12 @@ class MathAnswerVerifier:
         expected_fraction = _parse_fraction(expected_text)
         candidate_fraction = _parse_fraction(candidate_text)
         if expected_fraction is not None and candidate_fraction is not None:
-            diff = abs(float(candidate_fraction - expected_fraction))
-            correct = diff <= self.tolerance
+            exact_diff = abs(candidate_fraction - expected_fraction)
+            correct = exact_diff <= Fraction(str(self.tolerance))
+            try:
+                diff = float(exact_diff)
+            except OverflowError:
+                diff = None
             return VerificationResult(
                 correct,
                 self.name,

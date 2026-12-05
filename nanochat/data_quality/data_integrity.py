@@ -13,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat.data_quality.data_catalog import governance_catalog_binding
+from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
 from nanochat.fingerprints import (
     canonical_json_sha256,
@@ -52,11 +53,11 @@ _PRETRAIN_MANIFEST_FIELDS = {
     "data_fingerprint",
     "shards",
     "report_fingerprint",
-}
-_PRETRAIN_OPTIONAL_MANIFEST_FIELDS = {
     "unicode_format_control_policy",
     "reserved_token_strings_removed",
     "reserved_token_strings_policy",
+}
+_PRETRAIN_OPTIONAL_MANIFEST_FIELDS = {
     "fim",
     "governance_catalog",
     "txt_chunk_chars",
@@ -123,17 +124,18 @@ def validate_pretrain_text_parquet_manifest(
     if manifest.get("schema") != PRETRAIN_TEXT_PARQUET_SCHEMA:
         raise ValueError(f"unsupported custom pretrain manifest schema: {manifest.get('schema')!r}")
     validate_report_fingerprint(manifest)
-    if "unicode_format_control_policy" in manifest:
-        unicode_policy = manifest["unicode_format_control_policy"]
-        if (
-            not isinstance(unicode_policy, dict)
-            or set(unicode_policy) != {"version", "blocked_documents"}
-            or not isinstance(unicode_policy["version"], str)
-            or not unicode_policy["version"]
-            or type(unicode_policy["blocked_documents"]) is not int
-            or unicode_policy["blocked_documents"] != 0
-        ):
-            raise ValueError("custom pretrain manifest has an invalid Unicode policy attestation")
+    unicode_policy = manifest["unicode_format_control_policy"]
+    raw_conversion = manifest.get("normalization") == "none"
+    if raw_conversion and unicode_policy is not None:
+        raise ValueError("raw conversion cannot attest to a Unicode cleaning policy")
+    if not raw_conversion and (
+        not isinstance(unicode_policy, dict)
+        or set(unicode_policy) != {"version", "blocked_documents"}
+        or unicode_policy["version"] != UNICODE_POLICY_VERSION
+        or type(unicode_policy["blocked_documents"]) is not int
+        or unicode_policy["blocked_documents"] != 0
+    ):
+        raise ValueError("custom pretrain manifest has an invalid Unicode policy attestation")
     if manifest.get("data_fingerprint_algorithm") != "sha256-relative-path-split-content-v2":
         raise ValueError("custom pretrain manifest has unsupported data fingerprint algorithm")
 
@@ -203,18 +205,19 @@ def validate_pretrain_text_parquet_manifest(
     ):
         if not isinstance(manifest[key], bool):
             raise ValueError(f"custom pretrain manifest {key} must be boolean")
-    if (
-        "reserved_token_strings_removed" in manifest
-        and manifest["reserved_token_strings_removed"] is not True
-    ):
-        raise ValueError("custom pretrain manifest reserved_token_strings_removed must be true")
-    if "reserved_token_strings_policy" in manifest and manifest[
-        "reserved_token_strings_policy"
-    ] not in {
-        "delete_exact_strings_v1",
-        "escape_angle_brackets_v1",
-    }:
+    if manifest["reserved_token_strings_removed"] is raw_conversion:
+        raise ValueError("custom pretrain reserved token attestation disagrees with normalization")
+    expected_reserved_policy = "none" if raw_conversion else "escape_angle_brackets_v1"
+    if manifest["reserved_token_strings_policy"] != expected_reserved_policy:
         raise ValueError("custom pretrain manifest reserved_token_strings_policy is unsupported")
+    if raw_conversion and any((
+        manifest["replacement_characters_rejected"],
+        manifest["control_characters_rejected"],
+        manifest["deduplicate"],
+        manifest.get("fim") is not None,
+        manifest.get("governance_catalog") is not None,
+    )):
+        raise ValueError("raw conversion cannot attest to cleaning, FIM, or catalog verification")
     fim = manifest.get("fim")
     if fim is not None:
         _validate_fim_manifest(fim)
@@ -228,7 +231,7 @@ def validate_pretrain_text_parquet_manifest(
         )
         if governance_catalog != normalized_governance_catalog:
             raise ValueError("custom pretrain governance_catalog binding is invalid")
-    if manifest.get("normalization") != "strict-utf8+line-endings+NFC+layout-preserved":
+    if not raw_conversion and manifest.get("normalization") != "strict-utf8+line-endings+NFC+layout-preserved":
         raise ValueError("custom pretrain manifest normalization contract is unsupported")
     split = manifest.get("split")
     if not isinstance(split, dict) or split.get("method") not in {
@@ -392,12 +395,8 @@ def validate_pretrain_text_parquet_manifest(
         "validation_documents": validation_documents,
         "text_field": text_field,
         "txt_mode": manifest["txt_mode"],
-        "reserved_token_strings_removed": manifest.get("reserved_token_strings_removed"),
-        "reserved_token_strings_contract": (
-            "manifest_attested"
-            if manifest.get("reserved_token_strings_removed") is True
-            else "legacy_v1_unattested"
-        ),
+        "reserved_token_strings_removed": not raw_conversion,
+        "reserved_token_strings_contract": "unverified" if raw_conversion else "manifest_attested",
         "fim": fim,
     }
     if governance_catalog is not None:

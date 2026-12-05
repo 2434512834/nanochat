@@ -20,10 +20,8 @@ def test_strict_steps_use_tags_instead_of_line_breaks():
     assert process_reward.split_process_steps(
         trace("<step>set x\nthen substitute</step><step>compute</step><step>check</step>")
     ) == ["set x\nthen substitute", "compute", "check"]
-    assert process_reward.split_process_steps("first\nsecond", allow_legacy=True) == [
-        "first",
-        "second",
-    ]
+    with pytest.raises(process_reward.ProcessStepParseError, match="invalid_reasoning_trace"):
+        process_reward.split_process_steps("first\nsecond")
 
 
 @pytest.mark.parametrize(

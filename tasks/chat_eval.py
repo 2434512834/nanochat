@@ -279,6 +279,8 @@ def run_generative_eval(
     frequency_penalty,
     max_problems=None,
     seed=42,
+    response_mode="direct",
+    thinking_stats=None,
 ):
 
     ddp, ddp_rank, _ddp_local_rank, ddp_world_size = get_dist_info()
@@ -288,11 +290,17 @@ def run_generative_eval(
 
     # Run the evaluation
     num_passed, total = 0, 0
+    close_token = tokenizer.encode_special("</think>") if response_mode == "thinking" else None
+    stats = dict(samples=0, closed=0, nonempty_reasoning=0, closed_without_answer=0)
     for i in range(ddp_rank, num_problems, ddp_world_size):
         conversation = task_object[i]
 
         # Tokenize the prompt
-        encoded_prompt = tokenizer.render_for_completion(conversation)
+        encoded_prompt = (
+            tokenizer.render_for_completion(conversation, assistant_prefill_mode="thinking")
+            if close_token is not None
+            else tokenizer.render_for_completion(conversation)
+        )
         # Get the completions
         results, _ = engine.generate_batch(
             encoded_prompt,
@@ -308,7 +316,23 @@ def run_generative_eval(
         )
         # Decode the completions as text
         prefix_length = len(encoded_prompt)
-        completions = [tokenizer.decode(result_tokens[prefix_length:]) for result_tokens in results]
+        completions = []
+        for result_tokens in results:
+            generated = result_tokens[prefix_length:]
+            if close_token is None:
+                completions.append(tokenizer.decode(generated))
+                continue
+            stats["samples"] += 1
+            if close_token not in generated:
+                continue
+            boundary = generated.index(close_token)
+            stats["closed"] += 1
+            stats["nonempty_reasoning"] += bool(tokenizer.decode(generated[:boundary]).strip())
+            answer = tokenizer.decode(generated[boundary + 1:]).strip()
+            if answer:
+                completions.append(answer)
+            else:
+                stats["closed_without_answer"] += 1
         # Evaluate success criteria
         outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
         passed = any(outcomes)
@@ -335,6 +359,15 @@ def run_generative_eval(
         dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
         num_passed = num_passed_tensor.item()
         total = total_tensor.item()
+
+    if thinking_stats is not None and close_token is not None:
+        if ddp:
+            counts = torch.tensor(list(stats.values()), dtype=torch.long, device=device)
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            stats = dict(zip(stats, counts.tolist()))
+        thinking_stats.update(stats)
+        for key in ("closed", "nonempty_reasoning", "closed_without_answer"):
+            thinking_stats[f"{key}_rate"] = stats[key] / stats["samples"] if stats["samples"] else 0.0
 
     print0("=" * 50)
     print0(f"Final: {num_passed}/{total} ({100 * num_passed / total:.2f}%)")
@@ -451,7 +484,10 @@ def run_chat_eval(
     max_problems=None,
     seed=42,
     return_details=False,
+    response_mode="direct",
 ):
+    if response_mode not in ("direct", "thinking"):
+        raise ValueError("response_mode must be direct or thinking")
     validate_chat_eval_request(
         batch_size=batch_size,
         num_samples=num_samples,
@@ -475,6 +511,8 @@ def run_chat_eval(
     if len(task_object) == 0:
         raise ValueError(f"chat eval task {task_name!r} contains no problems")
     # Run the evaluation
+    thinking_stats = {}
+    effective_mode = response_mode if task_object.eval_type == "generative" else "direct"
     if task_object.eval_type == "generative":
         num_passed, total = run_generative_eval(
             task_object,
@@ -491,6 +529,8 @@ def run_chat_eval(
             frequency_penalty,
             max_problems=max_problems,
             seed=seed,
+            response_mode=effective_mode,
+            thinking_stats=thinking_stats,
         )
         default_metric_name = "accuracy" if num_samples == 1 else f"pass@{num_samples}"
     elif task_object.eval_type == "categorical":
@@ -531,8 +571,10 @@ def run_chat_eval(
         "passed": num_passed,
         "total": total,
         "eval_type": task_object.eval_type,
+        "response_mode": effective_mode,
+        **({"thinking": thinking_stats} if thinking_stats else {}),
         "random_baseline": task_random_baseline(task_name, task_object, num_problems),
-        "quality_gate_eligible": quality_gate_eligible,
+        "quality_gate_eligible": quality_gate_eligible and effective_mode == "direct",
         "metric_semantics": metric_semantics,
         "suite_identity": task_suite_identity(task_object, num_problems),
     }
@@ -541,11 +583,12 @@ def run_chat_eval(
 # -----------------------------------------------------------------------------
 
 
-def resolve_output_path(path, resolved_checkpoint):
+def resolve_output_path(path, resolved_checkpoint, response_mode="direct"):
     if path != "auto":
         return path
     base_dir = get_base_dir()
-    filename = checkpoint_report_filename("chat_eval", resolved_checkpoint)
+    prefix = "chat_eval_thinking" if response_mode == "thinking" else "chat_eval"
+    filename = checkpoint_report_filename(prefix, resolved_checkpoint)
     return os.path.join(base_dir, "chat_eval", filename)
 
 
@@ -560,24 +603,9 @@ def build_chat_eval_report(
     *,
     device_type,
     manifest_info=None,
-    result_details=None,
+    result_details,
     task_problem_limits=None,
 ):
-    if result_details is None:
-        result_details = {
-            task_name: {
-                "metric": "accuracy",
-                "score": score,
-                "passed": None,
-                "total": None,
-                "eval_type": None,
-                "random_baseline": BASELINE_ACCURACIES.get(task_name),
-                "quality_gate_eligible": True,
-                "metric_semantics": "legacy_unspecified",
-                "suite_identity": None,
-            }
-            for task_name, score in results.items()
-        }
     metrics = {}
     for task_name, score in results.items():
         metric_name = result_details[task_name]["metric"]
@@ -599,6 +627,7 @@ def build_chat_eval_report(
         },
     }
     inference_config = {
+        "response_mode": getattr(args, "response_mode", "direct"),
         "temperature": args.temperature,
         "max_new_tokens": args.max_new_tokens,
         "num_samples": args.num_samples,
@@ -629,6 +658,7 @@ def build_chat_eval_report(
         **identity,
         "tasks": task_names,
         "config": {
+            "response_mode": inference_config["response_mode"],
             "temperature": args.temperature,
             "max_new_tokens": args.max_new_tokens,
             "num_samples": args.num_samples,
@@ -677,6 +707,12 @@ def main():
         help="Task name, a | separated list, or all for the configured benchmark suite.",
     )
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--response-mode",
+        choices=("direct", "thinking"),
+        default="direct",
+        help="Prefill for generative tasks. Categorical tasks always score direct choices.",
+    )
     parser.add_argument("-m", "--max-new-tokens", type=int, default=512)
     parser.add_argument("-n", "--num-samples", type=int, default=1)
     parser.add_argument("-k", "--top-k", type=int, default=50)
@@ -774,6 +810,8 @@ def main():
     if unknown_tasks:
         parser.error(f"unknown task name(s): {', '.join(repr(name) for name in unknown_tasks)}")
     if args.p0_manifest:
+        if args.response_mode != "direct":
+            parser.error("formal manifest-bound evaluation requires --response-mode=direct")
         if UNAVAILABLE_CODE_TASKS.intersection(DEFAULT_CHAT_TASKS):
             parser.error("formal manifest-bound ChatCORE is unavailable without an isolated code-evaluation runner")
         if args.eval_profile != "release":
@@ -802,7 +840,10 @@ def main():
         optimize_for_inference=True,
     )
     resolved_checkpoint = resolved_checkpoint_from_meta(meta)
-    output_path = resolve_output_path(args.output, resolved_checkpoint) if args.output else None
+    output_path = (
+        resolve_output_path(args.output, resolved_checkpoint, args.response_mode)
+        if args.output else None
+    )
     if output_path is not None:
         artifact_paths = {"JSON report": output_path}
         if args.p0_manifest:
@@ -832,6 +873,7 @@ def main():
             max_problems=task_problem_limits[task_name],
             seed=args.seed,
             return_details=True,
+            response_mode=args.response_mode,
         )
         if (
             not isinstance(detail, dict)
@@ -843,12 +885,24 @@ def main():
         result_details[task_name] = detail
         results[task_name] = detail["score"]
         print0(f"{task_name} {detail['metric']}: {100 * detail['score']:.2f}%")
+        if "thinking" in detail:
+            stats = detail["thinking"]
+            print0(
+                f"{task_name} thinking (per sample) | closed {stats['closed_rate']:.2%} | "
+                f"closed with nonempty reasoning {stats['nonempty_reasoning_rate']:.2%} | "
+                f"closed without answer {stats['closed_without_answer_rate']:.2%}"
+            )
 
     # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
     # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
     all_tasks_were_evaluated = all(task_name in results for task_name in CHATCORE_TASKS)
     chatcore_metric = None
-    if all_tasks_were_evaluated and args.num_samples == 1 and args.max_problems is None:
+    if (
+        args.response_mode == "direct"
+        and all_tasks_were_evaluated
+        and args.num_samples == 1
+        and args.max_problems is None
+    ):
         centered_mean = 0
         for task_name in CHATCORE_TASKS:
             acc = results[task_name]
@@ -860,7 +914,8 @@ def main():
 
     chinese_gate_metric = None
     if (
-        all(task_name in results for task_name in CHINESE_GATE_TASKS)
+        args.response_mode == "direct"
+        and all(task_name in results for task_name in CHINESE_GATE_TASKS)
         and args.eval_profile == "release"
         and args.num_samples == 1
         and args.max_problems is None
@@ -875,7 +930,8 @@ def main():
 
     university_gate_metric = None
     if (
-        all(task_name in results for task_name in UNIVERSITY_GATE_TASKS)
+        args.response_mode == "direct"
+        and all(task_name in results for task_name in UNIVERSITY_GATE_TASKS)
         and args.eval_profile == "release"
         and args.num_samples == 1
         and args.max_problems is None

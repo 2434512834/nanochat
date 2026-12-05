@@ -383,7 +383,9 @@ def test_chinese_corpus_signals_and_cleaning_trial_match_production(tmp_path):
     assert sha256_file(source) == before
     assert not (output / "train.jsonl").exists()
 
-    expected = prepare([source], tmp_path / "production", source_format="auto", val_ratio=0, seed=0)["counts"]
+    val = tmp_path / "validation.jsonl"
+    val.write_text(json.dumps(["现在去哪里？", "去图书馆。", "什么时候回来？", "晚上回来。"]), encoding="utf-8")
+    expected = prepare([source], tmp_path / "production", source_format="auto", val_inputs=[val], seed=0)["counts"]
     simulation = profile["cleaning_simulation"]
     assert simulation["counts"] == {"input": 5, "retained": expected["train"], "rejected": 4}
     assert {reason: row["records"] for reason, row in simulation["first_rejection"].items()} == {
@@ -549,9 +551,11 @@ def test_custom_simulation_policy_and_comparison(tmp_path):
     rows = [accepted, accepted, ["請閱讀。”", "好的"]]
     source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     cleaned = tmp_path / "actual"
-    prepare([source], cleaned, source_format="auto", val_ratio=0, seed=42)
+    val = tmp_path / "validation.jsonl"
+    val.write_text(json.dumps(["现在去哪里？", "去图书馆。", "什么时候回来？", "晚上回来。"]), encoding="utf-8")
+    prepare([source], cleaned, source_format="auto", val_inputs=[val], seed=42)
     default = tmp_path / "comparison"
-    profiler.main(["--input", str(source), "--compare-cleaning-report", str(cleaned / "cleaning_report.json"),
+    profiler.main(["--input", str(source), "--input", str(val), "--compare-cleaning-report", str(cleaned / "cleaning_report.json"),
                    "--output-dir", str(default)])
     baseline = json.loads((default / "profile.json").read_bytes())["cleaning_simulation"]
     assert baseline["actual_comparison"]["simulated_minus_actual"] == {"input": 0, "retained": 0, "rejected": 0}

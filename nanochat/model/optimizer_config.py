@@ -33,12 +33,15 @@ def normalize_muon_extensions(values):
 
 
 def resolve_muon_compile(requested, *, checkpoint_configuration=None):
-    """Default to eager for new runs and preserve compiled legacy Muon resumes."""
+    """Default to eager for new runs and require explicit policy for resumes."""
     if requested is not None:
         return requested
     if checkpoint_configuration is None:
         return False
-    return checkpoint_configuration.get("compile_optimizer", True)
+    saved = checkpoint_configuration.get("compile_optimizer")
+    if not isinstance(saved, bool):
+        raise ValueError("resume checkpoint requires an explicit compile_optimizer policy")
+    return saved
 
 
 def resolve_optimizer_selection(

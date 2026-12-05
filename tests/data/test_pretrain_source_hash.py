@@ -2,6 +2,7 @@ import hashlib
 import json
 from collections import Counter
 
+import pyarrow.parquet as pq
 import pytest
 
 from data.base import prepare_pretrain_data as prepare
@@ -10,7 +11,7 @@ from data.base import prepare_pretrain_data as prepare
 @pytest.mark.parametrize(
     ("suffix", "raw", "mode", "expected"),
     [
-        (".txt", "  中英\r\n\r尾  ".encode(), "document", ["  中英\n\n尾  "]),
+        (".txt", "  中英\r\n\r尾  ".encode(), "document", ["  中英\r\n\r尾  "]),
         (".txt", "  中英\r\n\r尾  ".encode(), "line", ["  中英", "尾  "]),
         (
             ".jsonl",
@@ -48,15 +49,16 @@ def conversion_args(source, validation, output):
     ]
 
 
-def test_conversion_does_not_publish_blocked_unicode(tmp_path):
+def test_conversion_preserves_raw_unicode(tmp_path):
     source = tmp_path / "train.jsonl"
     validation = tmp_path / "validation.txt"
     output = tmp_path / "output"
-    source.write_text('{"text":"valid"}\n{"text":"blocked\\u200btext"}\n', encoding="utf-8")
+    texts = ["valid", "e\u0301\u200btext"]
+    source.write_text("".join(json.dumps({"text": text}) + "\n" for text in texts), encoding="utf-8")
     validation.write_text("validation", encoding="utf-8")
-    with pytest.raises(ValueError, match=r"train\.jsonl:2.*U\+200B"):
-        prepare.main(conversion_args(source, validation, output))
-    assert not output.exists()
+    assert prepare.main(conversion_args(source, validation, output)) == 0
+    assert pq.read_table(output / "shard_00000.parquet")["text"].to_pylist() == texts
+
 
 
 @pytest.mark.parametrize(("verify", "reads"), [(False, 1), (True, 2)])

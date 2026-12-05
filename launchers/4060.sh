@@ -922,7 +922,7 @@ PY
         --run dummy --device-type cuda --hardware-preset off --no-compile \
         --model-source base --model-tag "${BASE_MODEL_TAG}" --model-step "${BASE_NUM_ITERATIONS}" \
         --output-model-tag "${BASE_MODEL_TAG}" --load-optimizer 0 \
-        --local-sft-only --local-sft-train "${SFT_TRAIN_PARQUET}" \
+        --local-sft-train "${SFT_TRAIN_PARQUET}" \
         --local-sft-val "${SFT_VAL_PARQUET}" --data-audit-report "${SFT_AUDIT_REPORT}" \
         --max-seq-len "${BASE_MAX_SEQ_LEN}" --device-batch-size 1 \
         --total-batch-size "${BASE_MAX_SEQ_LEN}" --num-iterations "${SFT_STEPS}" \

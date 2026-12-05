@@ -5,7 +5,7 @@
 ```powershell
 python -m data.base.profile_base_dialogue --source lccc=raw/lccc.jsonl --source belle=raw/belle.jsonl.gz --output-dir out/profile
 python -m data.base.profile_base_dialogue --verify out/profile
-python -m data.base.prepare_base_dialogue --input raw/dialogue.jsonl --output-dir out/clean --config data/base/dialogue_config.example.json
+python -m data.base.prepare_base_dialogue --train-input raw/train.jsonl --val-input raw/val.jsonl --output-dir out/clean --config data/base/dialogue_config.example.json
 python -m data.base.prepare_pretrain_data --train-input out/clean/train.jsonl --val-input out/clean/val.jsonl --output-dir out/parquet
 ```
 

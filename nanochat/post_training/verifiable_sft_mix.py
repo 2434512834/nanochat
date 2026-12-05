@@ -10,8 +10,10 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from nanochat.fingerprints import canonical_json_sha256
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE
-from data.sft.records import load_records, normalize_record
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE
+from data.sft.records import load_records
+from nanochat.post_training.sft_records import normalize_record
+from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY
 
 VERIFIABLE_SFT_CONFIG_SCHEMA = "nanochat.verifiable_sft_mixture_config.v1"
 VERIFIABLE_SFT_REPORT_SCHEMA = "nanochat.verifiable_sft_mixture_report.v1"
@@ -95,6 +97,30 @@ def _has_verifier_evidence(row):
     return isinstance(metadata, Mapping) and _mapping_has_verifier_evidence(metadata)
 
 
+def _verification_status(row, messages, has_evidence):
+    """Check a declarative rule against the final user/assistant pair."""
+    if not has_evidence:
+        return "missing_material"
+    metadata = row.get("metadata")
+    metadata_spec = metadata.get("verifier") if isinstance(metadata, Mapping) else None
+    spec = row.get("verifier", metadata_spec)
+    if spec is None:
+        return "material_only"
+    try:
+        binding = DEFAULT_VERIFIER_REGISTRY.build(spec, online_safe_only=True)
+    except (TypeError, ValueError):
+        return "invalid_or_unsupported_rule"
+    if binding is None:
+        return "material_only"
+    if len(messages) < 2 or messages[-1]["role"] != "assistant" or messages[-2]["role"] != "user":
+        return "valid_rule_without_target"
+    try:
+        result = binding.verify(messages[-2]["content"], messages[-1]["content"])
+    except (ArithmeticError, TypeError, ValueError):
+        return "verification_error"
+    return "passed" if result.correct else "failed"
+
+
 def _normalize_source_spec(spec, index):
     spec = _require_mapping(spec, f"sources[{index}]")
     path = spec.get("path")
@@ -109,6 +135,10 @@ def _normalize_source_spec(spec, index):
         "require_verifier": _require_bool(
             spec.get("require_verifier", False),
             f"sources[{index}].require_verifier",
+        ),
+        "require_verified": _require_bool(
+            spec.get("require_verified", False),
+            f"sources[{index}].require_verified",
         ),
     }
     if normalized["format"] not in {"auto", "messages", "sharegpt", "prompt_completion"}:
@@ -125,7 +155,8 @@ def _load_source_records(spec, source_index):
     for row_index, row in enumerate(raw_rows):
         source = f"{spec['path']}:{row_index + 1}"
         try:
-            if spec["require_verifier"] and not _has_verifier_evidence(row):
+            has_evidence = _has_verifier_evidence(row)
+            if spec["require_verifier"] and not has_evidence:
                 raise ValueError("missing verifier evidence")
             normalized = normalize_record(
                 row,
@@ -133,6 +164,9 @@ def _load_source_records(spec, source_index):
                 source=source,
                 text_profile=spec["text_profile"],
             )
+            verification_status = _verification_status(row, normalized["messages"], has_evidence)
+            if spec["require_verified"] and verification_status != "passed":
+                raise ValueError(f"verification did not pass: {verification_status}")
             domain = _source_domain(row, spec)
             normalized = dict(normalized)
             metadata = dict(
@@ -145,7 +179,8 @@ def _load_source_records(spec, source_index):
                     "domain": domain,
                     "source_path": str(Path(spec["path"]).resolve(strict=False)),
                     "source_index": row_index,
-                    "verifiable": _has_verifier_evidence(row),
+                    "verifiable": has_evidence,
+                    "verification_status": verification_status,
                 }
             )
             normalized["metadata"] = metadata
@@ -258,6 +293,7 @@ def build_verifiable_sft_mixture(config):
                 "rejected": len(rejected),
                 "rejected_examples": rejected[:20],
                 "require_verifier": spec["require_verifier"],
+                "require_verified": spec["require_verified"],
             }
         )
     deduped = _dedupe(all_items)
@@ -290,6 +326,9 @@ def build_verifiable_sft_mixture(config):
     records = [item["record"] for item in selected]
     domain_counts = dict(sorted(Counter(item["domain"] for item in selected).items()))
     verifiable = sum(bool(record.get("metadata", {}).get("verifiable")) for record in records)
+    verification_status_counts = Counter(
+        record["metadata"]["verification_status"] for record in records
+    )
     report = {
         "schema": VERIFIABLE_SFT_REPORT_SCHEMA,
         "status": "ok",
@@ -303,6 +342,9 @@ def build_verifiable_sft_mixture(config):
         "repeated_examples": repeated_examples,
         "verifiable_examples": verifiable,
         "verifiable_rate": verifiable / len(records) if records else 0.0,
+        "verification_status_counts": dict(sorted(verification_status_counts.items())),
+        "verified_examples": verification_status_counts["passed"],
+        "verified_rate": verification_status_counts["passed"] / len(records) if records else 0.0,
         "domain_counts": domain_counts,
         "source_reports": source_reports,
         "allow_repeat": allow_repeat,

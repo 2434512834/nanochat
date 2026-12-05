@@ -25,7 +25,7 @@ from data.raw_records import (
     open_jsonl,
     unique_json_wrapper,
 )
-from data.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
+from nanochat.data_quality.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
@@ -210,16 +210,23 @@ def write_row(handle, row):
     handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
 
 
-def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_chars=4096,
+def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_message_chars=4096,
             tokenizer=None, training_window=None, semantic_audit=None):
-    inputs = list(inputs)
+    inputs = [Path(path).resolve() for path in inputs]
+    val_inputs = [Path(path).resolve() for path in val_inputs]
+    if not inputs or not val_inputs:
+        raise ValueError("both training and validation inputs are required")
+    if set(inputs) & set(val_inputs):
+        raise ValueError("training and validation input paths overlap")
+    split_inputs = [(path, split) for paths, split in ((inputs, "train"), (val_inputs, "val")) for path in paths]
+
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
     review_flags = Counter()
     simplified = OpenCC("t2s.json")
-    input_hashes = ["sha256:" + sha256_file(path) for path in inputs]
+    input_hashes = ["sha256:" + sha256_file(path) for path in inputs + val_inputs]
     before = DialogueProfile(tokenizer, training_window)
     after = DialogueProfile(tokenizer, training_window)
     with TemporaryDirectory(prefix=".base-dialogue-", dir=output.parent) as workspace:
@@ -228,7 +235,7 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
         with closing(sqlite3.connect(Path(workspace) / "dialogue.sqlite")) as database:
             database.execute(
                 "CREATE TABLE documents (digest TEXT PRIMARY KEY, normalized TEXT UNIQUE, "
-                "group_id TEXT, row TEXT)"
+                "group_id TEXT, split TEXT, row TEXT)"
             )
             database.execute("CREATE TABLE semantic_review (digest TEXT PRIMARY KEY, checks TEXT)")
             if semantic_audit is not None:
@@ -247,7 +254,7 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
                         (item["dialogue_id"], json.dumps(checks)),
                     )
             with (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected:
-                for path in inputs:
+                for path, split in split_inputs:
                     for location, fingerprint, raw, reason in iter_records(path):
                         counts["input"] += 1
                         provenance = {"source": location, "source_sha256": fingerprint}
@@ -278,18 +285,20 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
                                     "review_flags": flags,
                                 }
                                 inserted = database.execute(
-                                    "INSERT INTO documents VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                                    (digest, normalized, group, json.dumps(row, ensure_ascii=False)),
+                                    "INSERT INTO documents VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                                    (digest, normalized, group, split, json.dumps(row, ensure_ascii=False)),
                                 )
                                 if inserted.rowcount:
                                     review_flags.update(flags)
                                     after.add([{"role": role, "content": content} for role, content in messages],
                                               text=text)
                                 else:
-                                    representative = database.execute(
-                                        "SELECT digest FROM documents WHERE digest = ? OR normalized = ?",
+                                    representative, existing_split = database.execute(
+                                        "SELECT digest, split FROM documents WHERE digest = ? OR normalized = ?",
                                         (digest, normalized),
-                                    ).fetchone()[0]
+                                    ).fetchone()
+                                    if existing_split != split:
+                                        raise ValueError(f"{location}: duplicate dialogue across train and validation")
                                     reason = "duplicate" if representative == digest else "normalized_duplicate"
                         if reason is not None:
                             counts[reason] += 1
@@ -298,25 +307,16 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
                                 "representative_dialogue_id": representative,
                             })
 
-            groups = database.execute("SELECT COUNT(DISTINCT group_id) FROM documents").fetchone()[0]
-            if not groups or (val_ratio > 0 and groups < 2):
-                raise ValueError(f"too few valid dialogue groups to split: {groups}, counts={dict(counts)}")
-            val_groups = min(groups - 1, max(1, round(groups * val_ratio))) if val_ratio else 0
-            database.execute(
-                "CREATE TEMP TABLE validation AS SELECT DISTINCT group_id FROM documents "
-                "ORDER BY group_id LIMIT ?", (val_groups,),
-            )
             with ExitStack() as stack:
                 review = stack.enter_context((stage / "review.jsonl").open("w", encoding="utf-8"))
                 outputs = {
                     split: stack.enter_context((stage / f"{split}.jsonl").open("w", encoding="utf-8"))
                     for split in ("train", "val")
                 }
-                for row, is_validation, semantic_checks in database.execute(
-                    "SELECT row, group_id IN (SELECT group_id FROM validation), checks "
+                for row, split, semantic_checks in database.execute(
+                    "SELECT row, split, checks "
                     "FROM documents LEFT JOIN semantic_review USING (digest) ORDER BY documents.rowid"
                 ):
-                    split = "val" if is_validation else "train"
                     outputs[split].write(row + "\n")
                     counts[split] += 1
                     document = json.loads(row)
@@ -333,27 +333,26 @@ def prepare(inputs, output, *, source_format, val_ratio, seed, review_message_ch
             for key in ("digest", "normalized", "group_id"):
                 leak_counts[key] = database.execute(
                     f"SELECT COUNT(*) FROM (SELECT {key} FROM documents GROUP BY {key} "
-                    "HAVING MIN(group_id IN (SELECT group_id FROM validation)) "
-                    "< MAX(group_id IN (SELECT group_id FROM validation)))"
+                    "HAVING MIN(split) "
+                    "< MAX(split))"
                 ).fetchone()[0]
             if any(leak_counts.values()):
                 raise RuntimeError("BASE dialogue split leakage detected")
 
+        if not counts["train"] or not counts["val"]:
+            raise ValueError("train and validation must both contain valid dialogues")
         report = {
             "schema": RULE_VERSION,
-            "inputs": [str(path) for path in inputs],
+            "inputs": [str(path) for path in inputs + val_inputs],
             "input_sha256": input_hashes,
             "source_format": source_format,
             "language_policy": "han_required_opencc_t2s_unchanged_no_kana",
             "review_message_chars": review_message_chars,
             "counts": dict(counts),
             "review_flags": dict(review_flags),
-            "split": {
-                "unit": "normalized_first_user_block_without_terminal_punctuation", "seed": seed,
-                "groups": groups, "validation_groups": val_groups, "requested_val_ratio": val_ratio,
-            },
+            "split": {"method": "explicit", "validation_inputs": [str(path) for path in val_inputs]},
         }
-        if input_hashes != ["sha256:" + sha256_file(path) for path in inputs]:
+        if input_hashes != ["sha256:" + sha256_file(path) for path in inputs + val_inputs]:
             raise ValueError("cleaning inputs changed while processing")
         if tokenizer is not None:
             report["tokenizer_fingerprint"] = getattr(tokenizer, "semantic_fingerprint", None)
@@ -389,7 +388,7 @@ def main(argv=None):
         if not isinstance(defaults, dict):
             config_parser.error("--config must contain a JSON object")
         expected_types = {
-            "val_ratio": (int, float), "seed": (int,), "review_message_chars": (int,),
+            "seed": (int,), "review_message_chars": (int,),
             "training_window": (int,),
         }
         for key, value in defaults.items():
@@ -397,10 +396,10 @@ def main(argv=None):
                 config_parser.error(f"unsupported or invalid config option: {key}")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="JSON defaults, overridden by explicit CLI options")
-    parser.add_argument("--input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
+    parser.add_argument("--val-input", type=Path, action="append", required=True)
+    parser.add_argument("--train-input", "--input", dest="input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
-    parser.add_argument("--val-ratio", type=float, default=0.01, help="fraction of dialogue groups for validation")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--review-message-chars", type=int, default=4096)
     parser.add_argument("--tokenizer-dir", type=Path)
@@ -408,8 +407,6 @@ def main(argv=None):
     parser.add_argument("--semantic-audit", type=Path, help="offline dialogue verdicts in JSONL")
     parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
-    if not 0 <= args.val_ratio < 1:
-        parser.error("--val-ratio must be in [0, 1)")
     if args.review_message_chars <= 0:
         parser.error("--review-message-chars must be positive")
     if args.training_window is not None and (args.training_window <= 0 or not args.tokenizer_dir):
@@ -420,14 +417,14 @@ def main(argv=None):
 
         tokenizer, _ = load_tokenizer_from_dir(args.tokenizer_dir)
     inputs = [path.resolve() for path in args.input]
-    for path in inputs:
+    for path in inputs + args.val_input:
         if not path.is_file() or not path.name.lower().endswith(STRUCTURED_SUFFIXES):
             parser.error(f"expected an existing JSON, JSONL, JSONL.GZ, CSV or Parquet file: {path}")
     if args.semantic_audit and args.semantic_audit.suffix != ".jsonl":
         parser.error("--semantic-audit requires a JSONL file")
     report = prepare(
         inputs, args.output_dir.absolute(), source_format=args.source_format,
-        val_ratio=args.val_ratio, seed=args.seed, review_message_chars=args.review_message_chars,
+        val_inputs=args.val_input, seed=args.seed, review_message_chars=args.review_message_chars,
         tokenizer=tokenizer, training_window=args.training_window,
         semantic_audit=args.semantic_audit,
     )

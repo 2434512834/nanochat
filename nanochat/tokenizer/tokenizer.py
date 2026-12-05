@@ -12,7 +12,7 @@ from typing import Any, cast
 import regex as unicode_regex
 import tiktoken
 
-from chat.chat_protocol import ChatProtocolMixin
+from nanochat.protocol.chatml import ChatProtocolMixin
 from nanochat.fingerprints import (
     TOKENIZER_SIDECAR_IDENTITY_SCHEMA,
     WORD_VOCAB_FILES,

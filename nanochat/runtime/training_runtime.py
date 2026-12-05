@@ -21,14 +21,6 @@ require_int = _training_validation.require_int
 GRADIENT_SYNC_MODES = ("per_param", "bucketed")
 
 
-def optional_nonempty_string(value, source):
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{source} must be a non-empty string or null")
-    return value
-
-
 def require_mapping(value, source):
     if not isinstance(value, dict):
         raise ValueError(f"{source} must be an object")

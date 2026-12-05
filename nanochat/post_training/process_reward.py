@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from chat.chat_protocol import ALLOWED_ROLES
+from nanochat.protocol.chatml import ALLOWED_ROLES
 from nanochat.common import safe_torch_load
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.model.gpt import GPT
@@ -393,22 +393,9 @@ class ProcessStepParseError(ValueError):
     """A completion cannot be scored as a complete step sequence."""
 
 
-def split_process_steps(completion, *, allow_legacy=False):
+def split_process_steps(completion):
     trace = parse_reasoning_trace(completion)
     text = trace.thinking
-    if (
-        allow_legacy
-        and isinstance(completion, str)
-        and "<step" not in completion
-        and "</step" not in completion
-    ):
-        # Legacy plain reasoning is opt-in. Malformed tagged traces still fail.
-        if not any(tag in completion for tag in ("<think", "</think", "<answer", "</answer")):
-            text = completion
-        if text and (trace.valid or text == completion):
-            steps = [line.strip() for line in text.splitlines() if line.strip()]
-            if steps:
-                return steps
     if not trace.valid:
         raise ProcessStepParseError("invalid_reasoning_trace")
     steps = []
@@ -465,13 +452,12 @@ def score_process_completion(
     *,
     max_seq_len=None,
     device=None,
-    allow_legacy=False,
     generation_truncated=False,
 ):
     if generation_truncated:
         return _unscored_process_completion("generation_truncated")
     try:
-        steps = split_process_steps(completion, allow_legacy=allow_legacy)
+        steps = split_process_steps(completion)
     except ProcessStepParseError as error:
         return _unscored_process_completion(str(error))
     messages = list(conversation.get("messages", []))

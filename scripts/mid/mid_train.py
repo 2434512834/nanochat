@@ -41,8 +41,8 @@ from nanochat.runtime.checkpoint_manager import (
     restore_optimizer_group_options,
     restore_optimizer_state,
     save_checkpoint,
-    serialize_gpt_config,
 )
+from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 from nanochat.common import (
     COMPUTE_DTYPE,
     autodetect_device_type,

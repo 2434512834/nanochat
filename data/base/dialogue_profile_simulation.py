@@ -179,14 +179,13 @@ def compare_cleaning(simulation, actual, inputs, source_format, tokenizer_finger
         raise ValueError("cleaning report rules, ordered input paths or source format do not match")
     counts = actual["counts"]
     hashes = actual.get("input_sha256")
-    if hashes is not None and hashes != [row["sha256"] for row in inputs]:
+    if hashes != [row["sha256"] for row in inputs]:
         raise ValueError("cleaning report input SHA256 does not match")
     retained = counts.get("train", 0) + counts.get("val", 0)
     rejected = counts["input"] - retained
     simulated = simulation["counts"]
     comparison = {
-        "input_identity": ("ordered paths, SHA256 and cleaner rule version" if hashes is not None else
-                           "ordered paths and cleaner rule version; legacy reports have no input hashes"),
+        "input_identity": "ordered paths, SHA256 and cleaner rule version",
         "actual": {"input": counts["input"], "retained": retained, "rejected": rejected},
         "simulated_minus_actual": {"input": simulated["input"] - counts["input"],
                                   "retained": simulated["retained"] - retained,

@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import math
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -15,12 +14,13 @@ from xlsxwriter import Workbook
 
 from data.dialogue_formats import adapt_record
 from data.raw_records import open_jsonl
-from data.sft.records import iter_records, normalize_record
-from data.text_cleaning import semantic_text_key
+from data.sft.records import iter_records
+from nanochat.post_training.sft_records import normalize_record
+from nanochat.data_quality.text_cleaning import semantic_text_key
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
-from tasks.sft.sft_audit import supervised_contexts
+from nanochat.post_training.sft_contexts import supervised_contexts
 
 HAN = regex.compile(r"\p{Script=Han}")
 LANGUAGE_POLICIES = {
@@ -106,17 +106,16 @@ def finish_review_sheet(sheet, next_row):
 
 
 def write_split(database, stage, workbook, formats, split, validation, counts):
-    condition = "IN" if validation else "NOT IN"
     query = (
-        "SELECT digest, source, record FROM records WHERE group_id "
-        f"{condition} (SELECT group_id FROM validation) ORDER BY seq"
+        "SELECT digest, source, record FROM records "
+        "WHERE split = ? ORDER BY seq"
     )
     label = "验证集" if validation else "训练集"
     sheet = None
     sheet_number = 0
     next_row = EXCEL_MAX_ROWS
     with (stage / f"{split}.jsonl").open("w", encoding="utf-8") as destination:
-        for digest, source, record in database.execute(query):
+        for digest, source, record in database.execute(query, (split,)):
             row = json.loads(record)
             row.update(dialogue_id=digest, source=source)
             destination.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
@@ -151,8 +150,15 @@ def write_split(database, stage, workbook, formats, split, validation, counts):
 
 
 def prepare(
-    inputs, output, *, val_fraction, seed, source_format="auto", language_policy="mixed-zh-en",
+    inputs, output, *, val_inputs, seed=42, source_format="auto", language_policy="mixed-zh-en",
 ):
+    inputs = [Path(path).resolve() for path in inputs]
+    val_inputs = [Path(path).resolve() for path in val_inputs]
+    if not inputs or not val_inputs:
+        raise ValueError("both training and validation inputs are required")
+    if set(inputs) & set(val_inputs):
+        raise ValueError("training and validation input paths overlap")
+    split_inputs = [(path, split) for paths, split in ((inputs, "train"), (val_inputs, "val")) for path in paths]
     if language_policy not in LANGUAGE_POLICIES:
         raise ValueError(f"unknown dialogue language policy: {language_policy}")
     if output.exists() or output.is_symlink():
@@ -166,13 +172,13 @@ def prepare(
         with closing(sqlite3.connect(Path(workspace) / "split.sqlite")) as database:
             database.execute(
                 "CREATE TABLE records (seq INTEGER PRIMARY KEY, digest TEXT UNIQUE, "
-                "group_id TEXT, source TEXT, record TEXT)"
+                "group_id TEXT, split TEXT, source TEXT, record TEXT)"
             )
             database.execute(
                 "CREATE TABLE targets (context TEXT, answer TEXT, record_id INTEGER)"
             )
             with (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected:
-                for path in inputs:
+                for path, split in split_inputs:
                     for source, raw, reason in iter_raw(path):
                         counts["input"] += 1
                         if reason is None:
@@ -206,11 +212,16 @@ def prepare(
                                         [seed, semantic_text_key(users[0])]
                                     )
                                     inserted = database.execute(
-                                        "INSERT INTO records (digest, group_id, source, record) "
-                                        "VALUES (?, ?, ?, ?) ON CONFLICT(digest) DO NOTHING",
-                                        (digest, group_id, source, json.dumps(row, ensure_ascii=False)),
+                                        "INSERT INTO records (digest, group_id, split, source, record) "
+                                        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(digest) DO NOTHING",
+                                        (digest, group_id, split, source, json.dumps(row, ensure_ascii=False)),
                                     )
                                     if inserted.rowcount == 0:
+                                        existing_split, = database.execute(
+                                            "SELECT split FROM records WHERE digest = ?", (digest,)
+                                        ).fetchone()
+                                        if existing_split != split:
+                                            raise ValueError(f"{source}: duplicate dialogue across train and validation")
                                         reason = "duplicate"
                                     else:
                                         database.executemany(
@@ -223,6 +234,15 @@ def prepare(
                             rejected.write(json.dumps(
                                 {"source": source, "reason": reason}, ensure_ascii=False
                             ) + "\n")
+                if database.execute(
+                    "SELECT 1 FROM records GROUP BY group_id HAVING MIN(split) <> MAX(split) LIMIT 1"
+                ).fetchone():
+                    raise ValueError("first-user prompt overlap across train and validation")
+                if database.execute(
+                    "SELECT 1 FROM targets JOIN records ON records.seq = targets.record_id "
+                    "GROUP BY context HAVING MIN(split) <> MAX(split) LIMIT 1"
+                ).fetchone():
+                    raise ValueError("supervised context overlap across train and validation")
                 database.execute(
                     "CREATE TEMP TABLE conflicts AS SELECT DISTINCT record_id FROM targets "
                     "WHERE context IN (SELECT context FROM targets GROUP BY context "
@@ -237,17 +257,6 @@ def prepare(
                     ) + "\n")
                 database.execute("DELETE FROM records WHERE seq IN (SELECT record_id FROM conflicts)")
 
-            groups = database.execute("SELECT COUNT(DISTINCT group_id) FROM records").fetchone()[0]
-            if groups < 2:
-                raise ValueError(
-                    f"need at least two distinct first-user prompts after cleaning; "
-                    f"kept_groups={groups}, counts={dict(counts)}"
-                )
-            validation_groups = min(groups - 1, max(1, round(groups * val_fraction)))
-            database.execute(
-                "CREATE TEMP TABLE validation AS SELECT DISTINCT group_id FROM records "
-                "ORDER BY group_id LIMIT ?", (validation_groups,),
-            )
             with Workbook(str(stage / "dialogue_review.xlsx"), {
                 "constant_memory": True, "tmpdir": str(stage), "use_zip64": True,
                 "strings_to_formulas": False, "strings_to_urls": False,
@@ -258,17 +267,15 @@ def prepare(
                 }
                 write_split(database, stage, workbook, formats, "train", False, counts)
                 write_split(database, stage, workbook, formats, "val", True, counts)
+        if not counts["train"] or not counts["val"]:
+            raise ValueError("train and validation must both contain valid dialogues")
         report = {
             "schema": "nanochat.dialogue_sft_preparation.v1",
             "inputs": [str(path.resolve()) for path in inputs],
             "source_format": source_format,
             "language_policy": LANGUAGE_POLICIES[language_policy],
             "counts": dict(counts),
-            "split": {
-                "unit": "normalized_first_user_prompt", "seed": seed,
-                "requested_val_fraction": val_fraction, "groups": groups,
-                "validation_groups": validation_groups,
-            },
+            "split": {"method": "explicit", "validation_inputs": [str(path) for path in val_inputs]},
         }
         atomic_write_json(stage / "preparation.json", report, pretty=True)
         stage.rename(output)
@@ -277,9 +284,9 @@ def prepare(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, action="append", required=True)
+    parser.add_argument("--val-input", type=Path, action="append", required=True)
+    parser.add_argument("--train-input", "--input", dest="input", type=Path, action="append", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle-multiturn"), default="auto")
     parser.add_argument(
@@ -287,12 +294,10 @@ def main(argv=None):
         help="Allow English, code and formulas in Chinese dialogues, or require Han in every field.",
     )
     args = parser.parse_args(argv)
-    if not math.isfinite(args.val_fraction) or not 0 < args.val_fraction < 1:
-        parser.error("--val-fraction must be between zero and one")
-    if any(not path.is_file() for path in args.input):
+    if any(not path.is_file() for path in args.input + args.val_input):
         parser.error("--input must be a file; repeat the flag for multiple files")
     print(json.dumps(prepare(
-        args.input, args.output_dir, val_fraction=args.val_fraction, seed=args.seed,
+        args.input, args.output_dir, val_inputs=args.val_input, seed=args.seed,
         source_format=args.source_format, language_policy=args.language_policy,
     ), ensure_ascii=False))
 

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from data.text_cleaning import (
+from nanochat.data_quality.text_cleaning import (
     TOKENIZER_RESERVED_STRINGS,
     escape_tokenizer_reserved_strings,
     normalize_nfc_casefold_key,
@@ -12,7 +12,8 @@ from data.text_cleaning import (
 from nanochat.data_quality.data_poisoning import detect_semantic_poisoning, scan_backdoor_triggers
 from nanochat.data_quality.multidomain import normalize_record as normalize_rl_record
 from nanochat.data_quality.unicode_controls import UnicodeFormatControlError
-from tasks.local_sft import LocalSFT, normalize_record
+from nanochat.post_training.sft_records import normalize_record
+from tasks.local_sft import LocalSFT
 
 
 @pytest.mark.parametrize("control", ["\u200b", "\u202d", "\u202e", "\u2060", "\u2066"])

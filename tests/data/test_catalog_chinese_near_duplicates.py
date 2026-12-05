@@ -7,7 +7,7 @@ from nanochat.data_quality.data_catalog import (
     CatalogPolicy,
     CatalogSource,
     build_data_catalog,
-    load_verified_data_catalog,
+    load_verified_data_catalog_snapshot,
 )
 
 
@@ -59,7 +59,7 @@ def test_chinese_shingles_against_labeled_pairs(tmp_path, left, right, duplicate
     for name, catalog in (("legacy", legacy), ("updated", updated)):
         path = tmp_path / f"{name}.json"
         path.write_text(json.dumps(catalog), encoding="utf-8")
-        rebuilt, _ = load_verified_data_catalog(
-            path, root=tmp_path, require_frozen=False, require_training_eligible=False,
+        rebuilt, _, _ = load_verified_data_catalog_snapshot(
+            path, source_root=tmp_path, require_frozen=False, require_training_eligible=False,
         )
         assert rebuilt == catalog

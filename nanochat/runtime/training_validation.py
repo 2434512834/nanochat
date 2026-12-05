@@ -33,6 +33,14 @@ def require_finite_float(value, source, *, minimum=0.0, maximum=None):
     return result
 
 
+def optional_nonempty_string(value, source):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{source} must be a non-empty string or null")
+    return value
+
+
 def require_bool(value, source):
     if not isinstance(value, bool):
         raise ValueError(f"{source} must be a boolean")

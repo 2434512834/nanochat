@@ -16,7 +16,7 @@ from nanochat.report_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
-from data.text_cleaning import EmptyPretrainTextError, InvalidTextControlError, normalize_pretrain_text
+from nanochat.data_quality.text_cleaning import EmptyPretrainTextError, InvalidTextControlError, normalize_pretrain_text
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION, UnicodeFormatControlError
 
 

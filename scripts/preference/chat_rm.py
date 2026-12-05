@@ -16,8 +16,8 @@ from nanochat.runtime.checkpoint_manager import (
     TOKENIZER_FINGERPRINT_KEY,
     load_model,
     parse_checkpoint_step,
-    serialize_gpt_config,
 )
+from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
 from nanochat.data_quality.data_integrity import (
     local_data_content_identity,

@@ -8,7 +8,7 @@ import math
 import random
 
 from nanochat.fingerprints import strict_json_loads
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 
 TASK_NAMES = {"smoltalk", "mmlu", "local_sft"}
 SLICE_KEYS = {"start", "stop", "step"}

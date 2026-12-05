@@ -959,11 +959,7 @@ def _validate_pretrain_audit_derivations(
     if authenticated_custom:
         _audit_expect(
             layout.get("kind"),
-            (
-                "authenticated_custom"
-                if manifest_attested
-                else "authenticated_custom_legacy_unattested"
-            ),
+            "authenticated_custom",
             f"{source}.corpus_layout.kind",
         )
     allow_partial = _audit_bool(

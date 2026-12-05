@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from nanochat.runtime.checkpoint_manager import normalize_gpt_config_dict
+from nanochat.runtime.checkpoint_metadata import normalize_gpt_config_dict
 from chat.engine import KVCache
 from nanochat.model.flash_attention import flash_attn
 from nanochat.model.gpt import GPT

@@ -35,7 +35,7 @@ from nanochat.fingerprints import (
     is_sha256_fingerprint,
     strict_json_loads,
 )
-from data.text_cleaning import normalize_nfc_casefold_key, normalize_pretrain_text
+from nanochat.data_quality.text_cleaning import normalize_nfc_casefold_key, normalize_pretrain_text
 
 DATA_CATALOG_SCHEMA = "nanochat.data_catalog.v2"
 TRAINING_MANIFEST_SCHEMA = "nanochat.training_data_manifest.v1"
@@ -2239,27 +2239,6 @@ def load_verified_data_catalog_snapshot(
     return catalog, file_identity, receipt
 
 
-def load_verified_data_catalog(
-    path: str | Path,
-    *,
-    root: str | Path,
-    token_counter: Callable[[str], int] | None = None,
-    tokenizer_fingerprint: str | None = None,
-    require_frozen=True,
-    require_training_eligible=True,
-):
-    """Compatibility wrapper returning ``(catalog, verification_report)``."""
-    catalog, _file_identity, receipt = load_verified_data_catalog_snapshot(
-        path,
-        source_root=root,
-        token_counter=token_counter,
-        tokenizer_fingerprint=tokenizer_fingerprint,
-        require_frozen=require_frozen,
-        require_training_eligible=require_training_eligible,
-    )
-    return catalog, receipt
-
-
 def governance_catalog_binding(file_identity, verification):
     """Return the exact catalog evidence embedded into converted Parquet manifests."""
     if not isinstance(file_identity, Mapping) or set(file_identity) != {
@@ -2381,7 +2360,6 @@ __all__ = [
     "lexical_char_ngrams",
     "lexical_simhash64",
     "normalized_word_shingles",
-    "load_verified_data_catalog",
     "load_verified_data_catalog_snapshot",
     "realized_mix",
     "validate_data_catalog",

@@ -11,14 +11,18 @@ import json
 import sys
 from pathlib import Path
 
-from nanochat.runtime.checkpoint_manager import (
+from nanochat.runtime.checkpoint_identity import (
     CONVERSION_METHOD_KEY,
     PARENT_CHECKPOINT_KEY,
+    normalize_checkpoint_lineage,
+)
+from nanochat.runtime.checkpoint_manager import (
     TOKENIZER_FINGERPRINT_KEY,
     make_checkpoint_reference,
-    normalize_checkpoint_lineage,
-    normalize_gpt_config_dict,
     parse_checkpoint_step,
+)
+from nanochat.runtime.checkpoint_metadata import (
+    normalize_gpt_config_dict,
     serialize_gpt_config,
 )
 from nanochat.fingerprints import require_sha256_fingerprint

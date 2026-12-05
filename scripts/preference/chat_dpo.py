@@ -36,6 +36,8 @@ from nanochat.runtime.checkpoint_manager import (
     resolve_training_output_model_tag,
     restore_optimizer_state,
     save_checkpoint,
+)
+from nanochat.runtime.checkpoint_metadata import (
     serialize_gpt_config,
     validate_model_config_compatibility,
 )
@@ -718,10 +720,7 @@ if __name__ == "__main__":
     )
     user_config["compile_optimizer"] = args.optimizer_impl == "muon" and optimizer_compile
     dpo_configuration = vars(args).copy()
-    del dpo_configuration["compile_optimizer"]
-    # A missing field represents the compiled behavior of legacy checkpoints.
-    if args.optimizer_impl == "muon" and not optimizer_compile:
-        dpo_configuration["compile_optimizer"] = False
+    dpo_configuration["compile_optimizer"] = user_config["compile_optimizer"]
     dpo_training_contract = build_training_contract(
         "chat_dpo",
         dpo_configuration,

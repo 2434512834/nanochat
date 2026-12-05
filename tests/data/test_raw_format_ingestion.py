@@ -78,7 +78,7 @@ def test_txt_chunk_manifest_and_paragraph_boundaries(tmp_path):
     source.write_bytes("第一段\r\n换行\r\n \r\n第二段".encode())
     assert [row for _, row in prepare_pretrain_data.iter_documents(
         source, text_field="text", txt_mode="paragraph",
-    )] == ["第一段\n换行", "第二段"]
+    )] == ["第一段\r\n换行", "第二段"]
     val = tmp_path / "validation.jsonl"
     val.write_text('{"text":"validation"}', encoding="utf-8")
     output = tmp_path / "prepared"
@@ -91,114 +91,37 @@ def test_txt_chunk_manifest_and_paragraph_boundaries(tmp_path):
     assert manifest["train_documents"] == 3
 
 
-@pytest.mark.parametrize("ratio, destination", [("0.000001", "val"), ("0.999999", "train")])
-def test_empty_automatic_split_moves_duplicate_group(tmp_path, ratio, destination):
-    source = tmp_path / "input.txt"
-    source.write_text("first\nsecond\nfirst\n", encoding="utf-8")
+def test_pretrain_requires_explicit_validation(tmp_path, capsys):
+    source = tmp_path / "train.txt"
+    source.write_text("first\nsecond\n", encoding="utf-8")
     output = tmp_path / "prepared"
-    assert prepare_pretrain_data.main([
-        "--train-input", str(source), "--output-dir", str(output),
-        "--txt-mode", "line", "--val-ratio", ratio, "--no-deduplicate",
-    ]) == 0
-    manifest = json.loads((output / "manifest.json").read_bytes())
-    assert manifest["split"]["empty_split_fallback"]["destination"] == destination
-    assert manifest["split"]["actual_validation_ratio"] == (2 if destination == "val" else 1) / 3
-    rows = {"train": [], "val": []}
-    for shard in manifest["shards"]:
-        rows[shard["split"]].extend(
-            pq.read_table(output / shard["filename"]).column("text").to_pylist()
-        )
-    assert rows[destination] == ["first", "first"]
-    assert rows["train" if destination == "val" else "val"] == ["second"]
-
-
-def test_automatic_split_requires_distinct_documents(tmp_path):
-    source = tmp_path / "input.txt"
-    source.write_text("same\nsame\n", encoding="utf-8")
-    output = tmp_path / "prepared"
-    with pytest.raises(ValueError, match="two distinct clean documents.*--val-input"):
+    with pytest.raises(SystemExit) as error:
         prepare_pretrain_data.main([
             "--train-input", str(source), "--output-dir", str(output), "--txt-mode", "line",
         ])
+    assert error.value.code == 2
+    assert "--val-input is required" in capsys.readouterr().err
     assert not output.exists()
 
 
-@pytest.mark.parametrize(
-    "ratio, has_fallback, validation_group",
-    [("0.000001", True, "book-a"), ("0.5", False, "book-b")],
-)
-def test_grouped_automatic_split_keeps_cross_file_chunks_together(
-    tmp_path, ratio, has_fallback, validation_group,
-):
-    sources = [tmp_path / name for name in ("a.jsonl", "b.jsonl")]
-    for index, source in enumerate(sources):
-        source.write_text("".join(
-            json.dumps({"text": f"{group} chunk {index}", "source": {"book": group}}) + "\n"
-            for group in ("book-a", "book-b")
-        ), encoding="utf-8")
+def test_pretrain_preserves_duplicates_within_and_across_explicit_inputs(tmp_path):
+    train = tmp_path / "train.txt"
+    val = tmp_path / "val.txt"
+    train.write_text("train text\ncommon text\ncommon text\n", encoding="utf-8")
+    val.write_text("common text\n", encoding="utf-8")
     output = tmp_path / "prepared"
     assert prepare_pretrain_data.main([
-        "--train-input", str(sources[0]), "--train-input", str(sources[1]),
-        "--output-dir", str(output), "--source-group-field", "source.book",
-        "--val-ratio", ratio, "--split-seed", "1",
+        "--train-input", str(train), "--val-input", str(val),
+        "--output-dir", str(output), "--txt-mode", "line",
     ]) == 0
-    manifest = json.loads((output / "manifest.json").read_bytes())
-    assert manifest["split"]["source_group_field"] == "source.book"
-    fallback = manifest["split"].get("empty_split_fallback")
-    assert (fallback is not None) == has_fallback
-    if fallback is not None:
-        assert fallback["method"] == "first_source_group"
-    rows = {
-        shard["split"]: pq.read_table(output / shard["filename"]).column("text").to_pylist()
+    manifest = json.loads((output / prepare_pretrain_data.MANIFEST_FILENAME).read_text())
+    assert manifest["normalization"] == "none"
+    assert manifest["duplicates_removed"] == 0
+    texts = {
+        shard["split"]: pq.read_table(output / shard["filename"])["text"].to_pylist()
         for shard in manifest["shards"]
     }
-    training_group, = {"book-a", "book-b"} - {validation_group}
-    assert rows == {
-        "train": [f"{training_group} chunk {index}" for index in range(2)],
-        "val": [f"{validation_group} chunk {index}" for index in range(2)],
-    }
-
-
-@pytest.mark.parametrize(
-    "groups, texts, error",
-    [
-        (["one", "one"], ["first", "second"], "two distinct source groups.*--val-input"),
-        (["one", ""], ["first", "second"], "source group field.*empty"),
-        (["one", "two"], ["same", "same"], "identical text is assigned to both splits"),
-    ],
-)
-def test_grouped_split_rejects_invalid_or_leaking_groups(tmp_path, groups, texts, error):
-    source = tmp_path / "input.jsonl"
-    source.write_text("".join(
-        json.dumps({"text": text, "group": group}) + "\n" for group, text in zip(groups, texts)
-    ), encoding="utf-8")
-    output = tmp_path / "prepared"
-    with pytest.raises(ValueError, match=error):
-        prepare_pretrain_data.main([
-            "--train-input", str(source), "--output-dir", str(output),
-            "--source-group-field", "group", "--no-deduplicate", "--val-ratio", "0.000001",
-        ])
-    assert not output.exists()
-
-
-def test_nonempty_automatic_split_keeps_hash_assignment(tmp_path):
-    source = tmp_path / "input.txt"
-    texts = [f"document {index}" for index in range(20)]
-    source.write_text("\n".join(texts), encoding="utf-8")
-    output = tmp_path / "prepared"
-    assert prepare_pretrain_data.main([
-        "--train-input", str(source), "--output-dir", str(output),
-        "--txt-mode", "line", "--val-ratio", "0.5", "--split-seed", "0",
-    ]) == 0
-    manifest = json.loads((output / "manifest.json").read_bytes())
-    assert "empty_split_fallback" not in manifest["split"]
-    expected_val = [
-        text for text in texts if prepare_pretrain_data._stable_validation_split(
-            hashlib.sha256(text.encode()).digest(), ratio=0.5, seed=0,
-        )
-    ]
-    validation = next(shard for shard in manifest["shards"] if shard["split"] == "val")
-    assert pq.read_table(output / validation["filename"]).column("text").to_pylist() == expected_val
+    assert texts == {"train": ["train text", "common text", "common text"], "val": ["common text"]}
 
 
 def test_dialogue_csv_to_stage_records(tmp_path):

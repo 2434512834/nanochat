@@ -32,9 +32,9 @@ import torch
 import torch.distributed as dist
 import wandb
 
+from nanochat.runtime.checkpoint_identity import PARENT_CHECKPOINT_KEY
 from nanochat.runtime.checkpoint_manager import (
     CHECKPOINT_SHA256_KEY,
-    PARENT_CHECKPOINT_KEY,
     RESOLVED_BEST_VERSION_KEY,
     RESOLVED_CHECKPOINT_KEY,
     TOKENIZER_FINGERPRINT_KEY,
@@ -47,6 +47,8 @@ from nanochat.runtime.checkpoint_manager import (
     resolve_training_output_model_tag,
     restore_optimizer_state,
     save_checkpoint,
+)
+from nanochat.runtime.checkpoint_metadata import (
     serialize_gpt_config,
     validate_model_config_compatibility,
 )
@@ -439,6 +441,10 @@ parser.add_argument(
     help="stop RL when the RM overoptimization trend gate recommends stopping",
 )
 parser.add_argument(
+    "--dynamic-sampling-retries", type=int, default=0,
+    help="experimental extra groups per rollout slot after tied rewards; 0 disables",
+)
+parser.add_argument(
     "--max-consecutive-zero-signal-batches",
     type=int,
     default=100,
@@ -668,6 +674,11 @@ def main(resources):
         require(args.num_epochs > 0, "--num-epochs must be positive")
         require(args.device_batch_size > 0, "--device-batch-size must be positive")
         require(args.examples_per_step > 0, "--examples-per-step must be positive")
+        require(0 <= args.dynamic_sampling_retries <= 32, "--dynamic-sampling-retries must be in [0, 32]")
+        require(
+            not args.dynamic_sampling_retries or args.num_samples > 1,
+            "dynamic sampling requires more than one sample per group",
+        )
         require(
             args.num_samples >= 2,
             "--num-samples must be at least 2; one sample always has zero group-relative advantage",
@@ -1027,14 +1038,7 @@ def main(resources):
             include_reference=True,
         )
         rm_tokenizer_fingerprint = _reward_model_payload.get(TOKENIZER_FINGERPRINT_KEY)
-        if rm_tokenizer_fingerprint is None:
-            # Historical reward artifacts bind to their exact source policy.
-            if _reward_model_payload.get("source_checkpoint") != parent_checkpoint:
-                raise ValueError(
-                    "legacy reward checkpoint lacks a tokenizer fingerprint and was not "
-                    "trained from the current policy checkpoint"
-                )
-        elif rm_tokenizer_fingerprint != meta[TOKENIZER_FINGERPRINT_KEY]:
+        if rm_tokenizer_fingerprint != meta[TOKENIZER_FINGERPRINT_KEY]:
             raise ValueError("RL policy/reward model tokenizer fingerprint mismatch")
         del _reward_model_payload
         if args.reward_source == "reward_model" and args.reasoning_mode:
@@ -1467,6 +1471,8 @@ def main(resources):
         "resume",
     }
     rl_configuration = vars(args).copy()
+    if not args.dynamic_sampling_retries:
+        del rl_configuration["dynamic_sampling_retries"]
     if not args.process_step_prompt:
         del rl_configuration["process_step_prompt"]
     if prm_reference is None:
@@ -1475,10 +1481,7 @@ def main(resources):
     else:
         rl_configuration["process_reward_model_checkpoint"] = prm_path
         rl_configuration["prm_reference"] = prm_reference
-    del rl_configuration["compile_optimizer"]
-    # A missing field represents the compiled behavior of legacy checkpoints.
-    if args.optimizer_impl == "muon" and not optimizer_compile:
-        rl_configuration["compile_optimizer"] = False
+    rl_configuration["compile_optimizer"] = user_config["compile_optimizer"]
     rl_training_contract = build_training_contract(
         "chat_rl",
         rl_configuration,
@@ -2140,6 +2143,8 @@ def main(resources):
         trajectory_counts = [0] * 5
         informative_groups = 0
         effective_signal_groups = 0
+        extra_rollout_groups = 0
+        exhausted_dynamic_slots = 0
         local_valid_tokens = torch.zeros((), dtype=torch.long, device=device)
         local_replay_valid_tokens = torch.zeros((), dtype=torch.long, device=device)
         local_sampled_log_ratio_sum = torch.zeros((), dtype=torch.float, device=device)
@@ -2154,6 +2159,15 @@ def main(resources):
                 + ddp_rank * examples_per_rank
                 + example_step
             )
+            draw_start = global_draw_index * (args.dynamic_sampling_retries + 1)
+            for retry in range(args.dynamic_sampling_retries + 1):
+                rollout = get_rollout(draw_start + retry)
+                if rollout[-1]["has_advantage_signal"]:
+                    break
+            extra_rollout_groups += retry
+            exhausted_dynamic_slots += int(
+                args.dynamic_sampling_retries > 0 and not rollout[-1]["has_advantage_signal"]
+            )
             (
                 inputs_all,
                 targets_all,
@@ -2161,7 +2175,7 @@ def main(resources):
                 advantages_all,
                 sampling_logprobs_all,
                 rollout_quality,
-            ) = get_rollout(global_draw_index)
+            ) = rollout
             valid_mask_all = targets_all >= 0
             with torch.no_grad():
                 if value_head is not None:
@@ -2398,6 +2412,12 @@ def main(resources):
             if raw_reward_model_scores
             else None
         )
+        dynamic_counts = torch.tensor(
+            [extra_rollout_groups, exhausted_dynamic_slots], dtype=torch.long, device=device,
+        )
+        if ddp and args.dynamic_sampling_retries:
+            dist.all_reduce(dynamic_counts, op=dist.ReduceOp.SUM)
+        extra_rollout_groups, exhausted_dynamic_slots = dynamic_counts.tolist()
         advantage_signal_rate = global_informative_groups.item() / args.examples_per_step
         effective_signal_rate = global_effective_signal_groups.item() / args.examples_per_step
         if ddp:
@@ -2447,6 +2467,8 @@ def main(resources):
             "terminated_by_eot_count": eot_count,
             "truncated_by_max_tokens_count": max_tokens_count,
             "other_stop_count": other_stop_count,
+            "dynamic_sampling_extra_groups": extra_rollout_groups,
+            "dynamic_sampling_exhausted_slots": exhausted_dynamic_slots,
             "truncated_verifier_pass_count": truncated_pass_count,
             "rollout_truncation_rate": max_tokens_count / (args.examples_per_step * args.num_samples),
         }
@@ -2595,10 +2617,6 @@ def main(resources):
             **audit_metrics,
             "step": update_index,
             "rollout_batch": rollout_batch_index,
-            # ``reward`` is retained as a compatibility alias for existing profile
-            # consumers; the explicit key states that component centering may
-            # already have occurred before reward normalization.
-            "reward": mean_mixed_reward_pre_normalization,
             "mixed_reward_pre_normalization": (mean_mixed_reward_pre_normalization),
             "training_reward": mean_training_reward,
             "sequence_length": mean_sequence_length,

@@ -4,8 +4,20 @@ import argparse
 from pathlib import Path
 
 from data.parquet_records import write_records
-from data.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
+from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 from nanochat.report_artifacts import ensure_distinct_paths
+
+
+def check_content_safety(row, *, source):
+    for message in row["messages"]:
+        for field in ("content", "reasoning_content"):
+            if field not in message:
+                continue
+            for finding in scan_text_safety(message[field]):
+                if finding.category in BLOCKING_CATEGORIES or finding.severity in BLOCKING_SEVERITIES:
+                    raise ValueError(f"{source}: SFT {field} blocked by content safety ({finding.label})")
+    return row
 
 
 def main(argv=None):
@@ -19,10 +31,14 @@ def main(argv=None):
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
     ensure_distinct_paths({"input": args.input, "output": args.output})
-    from data.sft.records import iter_records, normalize_record
+    from data.sft.records import iter_records
+    from nanochat.post_training.sft_records import normalize_record
 
     rows = (
-        normalize_record(row, fmt=args.format, source=source, text_profile=args.text_profile)
+        check_content_safety(
+            normalize_record(row, fmt=args.format, source=source, text_profile=args.text_profile),
+            source=source,
+        )
         for source, row in iter_records(
             args.input, exclude_path=args.output.resolve(), allow_raw_parquet=True,
         )

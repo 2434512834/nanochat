@@ -1,4 +1,4 @@
-"""Clean raw text and structured data and publish nanochat ``text`` Parquet shards.
+"""Convert raw text and structured data and publish nanochat ``text`` Parquet shards.
 
 The command is deliberately local and fail-closed: it never downloads data,
 never silently skips malformed records, and publishes only after source files
@@ -25,7 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from data.raw_records import JSON_WRAPPERS, STRUCTURED_SUFFIXES, iter_structured_rows
-from data.text_cleaning import normalize_pretrain_text
+from nanochat.data_quality.text_cleaning import normalize_pretrain_text
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_loaders.dataset import (
     MAX_SHARD,
@@ -51,7 +51,6 @@ from nanochat.fingerprints import (
     sha256_file,
     strict_json_loads,
 )
-from nanochat.model.fim import FIMConfig, apply_fim, rng_for_fim
 
 SCHEMA = PRETRAIN_TEXT_PARQUET_SCHEMA
 MANIFEST_FILENAME = PRETRAIN_TEXT_PARQUET_MANIFEST
@@ -62,8 +61,8 @@ TEXT_SCHEMA = pa.schema([pa.field("text", pa.string(), nullable=False)])
 DEFAULT_TXT_DOCUMENT_MAX_BYTES = 64 * 1024 * 1024
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def _argument_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "--train-input",
         action="append",
@@ -97,10 +96,6 @@ def parse_args(argv=None):
     )
     parser.add_argument("--text-field", default="text", help="text column or dotted object field")
     parser.add_argument(
-        "--source-group-field",
-        help="non-empty source group ID column or dotted field for automatic train/val splitting",
-    )
-    parser.add_argument(
         "--txt-mode",
         choices=("document", "line", "paragraph", "chunk"),
         default="document",
@@ -115,53 +110,10 @@ def parse_args(argv=None):
     parser.add_argument("--row-group-size", type=int, default=1024)
     parser.add_argument("--compression-level", type=int, default=3)
     parser.add_argument(
-        "--val-ratio",
-        type=float,
-        default=0.01,
-        help="stable hash split used only when --val-input is absent",
-    )
-    parser.add_argument("--split-seed", type=int, default=42)
-    parser.add_argument(
-        "--fim-rate",
-        type=float,
-        default=0.0,
-        help="probability of applying FIM to eligible train documents",
-    )
-    parser.add_argument(
-        "--fim-spm-rate",
-        type=float,
-        default=0.5,
-        help="probability of suffix-prefix-middle order after FIM is selected",
-    )
-    parser.add_argument(
-        "--fim-seed", type=int, default=42, help="deterministic seed for FIM sampling"
-    )
-    parser.add_argument(
-        "--fim-min-chars",
-        type=int,
-        default=256,
-        help="minimum normalized document characters before FIM can apply",
-    )
-    parser.add_argument(
-        "--fim-min-middle-chars",
-        type=int,
-        default=16,
-        help="minimum sampled middle span characters",
-    )
-    parser.add_argument(
-        "--fim-max-middle-fraction",
-        type=float,
-        default=0.5,
-        help="maximum middle span as a fraction of the document",
-    )
-    parser.add_argument(
-        "--fim-apply-to-val", action="store_true", help="also apply FIM to validation documents"
-    )
-    parser.add_argument(
         "--deduplicate",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="drop exact duplicates after normalization using a disk-backed index",
+        default=None,
+        help="exact deduplication for catalog-bound or augmented data",
     )
     parser.add_argument("--progress-every", type=int, default=100_000)
     parser.add_argument(
@@ -170,13 +122,16 @@ def parse_args(argv=None):
         help="Re-read each source to verify its streaming SHA256 before publishing.",
     )
     parser.add_argument("--overwrite", action="store_true")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _validate_args(parser, args):
     if args.chars_per_shard < 1 or args.row_group_size < 1:
         parser.error("--chars-per-shard and --row-group-size must be positive")
     if not 1 <= args.compression_level <= 22:
         parser.error("--compression-level must be in [1, 22]")
-    if not 0.0 < args.val_ratio < 1.0:
-        parser.error("--val-ratio must be in (0, 1)")
+    if not (args.val_input or args.data_catalog):
+        parser.error("--val-input is required unless using --data-catalog with explicit splits")
     if args.progress_every < 0:
         parser.error("--progress-every must be non-negative")
     if args.txt_document_max_bytes <= 0:
@@ -185,11 +140,6 @@ def parse_args(argv=None):
         parser.error("--txt-chunk-chars must be positive")
     if not args.text_field or any(not part for part in args.text_field.split(".")):
         parser.error("--text-field must be a non-empty dotted field path")
-    if args.source_group_field is not None:
-        if any(not part for part in args.source_group_field.split(".")):
-            parser.error("--source-group-field must be a non-empty dotted field path")
-        if args.val_input or args.data_catalog:
-            parser.error("--source-group-field is only used with automatic splitting")
     if bool(args.data_catalog) != bool(args.data_catalog_root):
         parser.error("--data-catalog and --data-catalog-root must be provided together")
     if args.data_catalog:
@@ -197,24 +147,20 @@ def parse_args(argv=None):
             parser.error("catalog-bound conversion requires --tokenizer-dir")
         if args.val_input:
             parser.error("catalog-bound conversion derives train/val from catalog splits")
-        if not args.deduplicate:
+        if args.deduplicate is False:
             parser.error("catalog-bound conversion requires --deduplicate")
         if args.txt_mode != "document":
             parser.error("catalog-bound JSONL conversion requires --txt-mode=document")
     elif args.tokenizer_dir:
         parser.error("--tokenizer-dir is only used with --data-catalog")
-    try:
-        args.fim_config = FIMConfig(
-            rate=args.fim_rate,
-            spm_rate=args.fim_spm_rate,
-            seed=args.fim_seed,
-            min_chars=args.fim_min_chars,
-            min_middle_chars=args.fim_min_middle_chars,
-            max_middle_fraction=args.fim_max_middle_fraction,
-            apply_to_val=args.fim_apply_to_val,
-        )
-    except (TypeError, ValueError) as exc:
-        parser.error(str(exc))
+
+
+def parse_args(argv=None):
+    parser = _argument_parser(__doc__)
+    args = parser.parse_args(argv)
+    _validate_args(parser, args)
+    if args.deduplicate and not args.data_catalog:
+        parser.error("--deduplicate requires --data-catalog")
     return args
 
 
@@ -487,31 +433,10 @@ def iter_documents(
     path: Path, *, text_field: str, txt_mode: str, txt_chunk_chars=65536,
     expected_signature=None, digest=None, txt_document_max_bytes=DEFAULT_TXT_DOCUMENT_MAX_BYTES,
 ):
-    for source, text, _ in _iter_document_fields(
-        path, text_field=text_field, txt_mode=txt_mode, txt_chunk_chars=txt_chunk_chars,
-        expected_signature=expected_signature, digest=digest,
-        txt_document_max_bytes=txt_document_max_bytes,
-    ):
-        yield source, text
-
-
-def _iter_document_fields(
-    path, *, text_field, txt_mode, txt_chunk_chars,
-    expected_signature, digest, group_field=None,
-    txt_document_max_bytes=DEFAULT_TXT_DOCUMENT_MAX_BYTES,
-):
     csv_column = path.suffix.lower() == ".csv"
 
     def extract(source, row):
-        text = _extract_text(row, text_field, source=source, csv_column=csv_column)
-        group = None
-        if group_field is not None:
-            if not isinstance(row, dict):
-                raise ValueError(f"{source}: source groups require structured records")
-            group = _extract_text(row, group_field, source=source, csv_column=csv_column).strip()
-            if not group:
-                raise ValueError(f"{source}: source group field {group_field!r} is empty")
-        return source, text, group
+        return source, _extract_text(row, text_field, source=source, csv_column=csv_column)
 
     signature = _source_signature(path) if expected_signature is None else expected_signature
     with _open_pinned_source(path, signature) as raw:
@@ -526,19 +451,17 @@ def _iter_document_fields(
         source_bytes = _SourceBytes(raw, digest)
         with io.BufferedReader(source_bytes) as handle:
             if path.suffix.lower() == ".txt":
-                if group_field is not None:
-                    raise ValueError(f"{path}: --source-group-field requires structured records")
                 if txt_mode == "document" and signature[2] > txt_document_max_bytes:
                     raise ValueError(
                         f"{path}: TXT document exceeds --txt-document-max-bytes "
                         f"({signature[2]} > {txt_document_max_bytes}); use --txt-mode chunk "
                         "or raise the limit explicitly to keep one document"
                     )
-                with io.TextIOWrapper(handle, encoding="utf-8") as text:
+                with io.TextIOWrapper(handle, encoding="utf-8", newline="") as text:
                     for source, document in _iter_txt_documents(
                         text, path, txt_mode, txt_chunk_chars, signature[2],
                     ):
-                        yield source, document, None
+                        yield source, document
             else:
                 rows = iter_structured_rows(
                     path, raw=handle, wrappers=JSON_WRAPPERS,
@@ -548,6 +471,12 @@ def _iter_document_fields(
                     yield extract(source, row)
         if source_bytes.bytes_read != signature[2]:
             raise RuntimeError(f"source byte count changed while reading: {path}")
+
+
+def _remove_line_ending(text):
+    if text.endswith("\r\n"):
+        return text[:-2]
+    return text[:-1] if text.endswith(("\r", "\n")) else text
 
 
 def _iter_txt_documents(handle, path, mode, chunk_chars, source_bytes):
@@ -565,7 +494,7 @@ def _iter_txt_documents(handle, path, mode, chunk_chars, source_bytes):
     elif mode == "line":
         for index, line in enumerate(handle, 1):
             if line.strip():
-                yield f"{path}:{index}", line.removesuffix("\n")
+                yield f"{path}:{index}", _remove_line_ending(line)
     else:
         paragraph = []
         for index, line in enumerate(handle, 1):
@@ -574,10 +503,10 @@ def _iter_txt_documents(handle, path, mode, chunk_chars, source_bytes):
                     start = index
                 paragraph.append(line)
             elif paragraph:
-                yield f"{path}:{start}", "".join(paragraph).removesuffix("\n")
+                yield f"{path}:{start}", _remove_line_ending("".join(paragraph))
                 paragraph.clear()
         if paragraph:
-            yield f"{path}:{start}", "".join(paragraph).removesuffix("\n")
+            yield f"{path}:{start}", _remove_line_ending("".join(paragraph))
 
 class ExactDeduplicator:
     def __init__(self, path: Path, enabled: bool, *, track_splits=False):
@@ -603,8 +532,7 @@ class ExactDeduplicator:
         ).fetchone()
         if stored_split != split:
             raise ValueError(
-                f"{source}: identical text is assigned to both splits by its source groups; "
-                "use a shared source group ID or remove the cross-group duplicate"
+                f"{source}: identical text appears in both training and validation inputs"
             )
 
     def admit(self, digest: bytes) -> bool:
@@ -732,64 +660,10 @@ class TextShardWriter:
             self.writer = None
 
 
-def _stable_validation_split(digest: bytes, *, ratio: float, seed: int) -> bool:
-    seed_bytes = str(seed).encode("ascii")
-    value = int.from_bytes(hashlib.sha256(seed_bytes + b"\0" + digest).digest()[:8], "big")
-    return value < int(ratio * (1 << 64))
-
-
-def _iter_normalized_documents(path, *, args, signature, file_digest=None):
-    for source, raw_text, group in _iter_document_fields(
-        path, text_field=args.text_field, txt_mode=args.txt_mode,
-        txt_chunk_chars=args.txt_chunk_chars,
-        expected_signature=signature, digest=file_digest,
-        group_field=args.source_group_field, txt_document_max_bytes=args.txt_document_max_bytes,
-    ):
-        try:
-            text = normalize_pretrain_text(raw_text)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{source}: {exc}") from exc
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        split_key = digest if group is None else hashlib.sha256(group.encode("utf-8")).digest()
-        yield source, text, digest, split_key
-
-
-def _automatic_split_fallback(sources, *, args, source_signatures):
-    first_key = None
-    first_is_validation = False
-    has_distinct_key = False
-    for path in sources:
-        for _, _, _, split_key in _iter_normalized_documents(
-            path, args=args, signature=source_signatures[path],
-        ):
-            is_validation = _stable_validation_split(
-                split_key, ratio=args.val_ratio, seed=args.split_seed,
-            )
-            if first_key is None:
-                first_key = split_key
-                first_is_validation = is_validation
-            elif is_validation != first_is_validation:
-                return None
-            elif split_key != first_key:
-                has_distinct_key = True
-    if not has_distinct_key:
-        if args.source_group_field is not None:
-            raise ValueError(
-                "grouped automatic split requires at least two distinct source groups; "
-                "provide independent validation data with --val-input and omit --source-group-field"
-            )
-        raise ValueError(
-            "automatic train/validation split requires at least two distinct clean documents; "
-            "provide independent validation data with --val-input"
-        )
-    # Move the whole first group, or all copies of its document in ungrouped mode.
-    return first_key, "train" if first_is_validation else "val"
-
-
 def _write_sources(
     sources,
     *,
-    forced_split,
+    split,
     train_writer,
     val_writer,
     deduplicator,
@@ -797,44 +671,34 @@ def _write_sources(
     counters,
     source_signatures,
     source_digests,
-    split_fallback=None,
+    transform=None,
 ):
     for path in sources:
         file_digest = hashlib.sha256()
-        for source, text, digest, split_key in _iter_normalized_documents(
-            path, args=args, signature=source_signatures[path], file_digest=file_digest,
+        for source, text in iter_documents(
+            path,
+            text_field=args.text_field,
+            txt_mode=args.txt_mode,
+            txt_chunk_chars=args.txt_chunk_chars,
+            expected_signature=source_signatures[path],
+            digest=file_digest,
+            txt_document_max_bytes=args.txt_document_max_bytes,
         ):
             counters["source_documents"] += 1
-            split = forced_split
-            if split_fallback is not None and split_key == split_fallback[0]:
-                split = split_fallback[1]
-            elif split is None:
-                split = (
-                    "val"
-                    if _stable_validation_split(
-                        split_key,
-                        ratio=args.val_ratio,
-                        seed=args.split_seed,
-                    )
-                    else "train"
-                )
-            deduplicator.check_split(digest, split, source=source)
-            if not deduplicator.admit(digest):
-                counters["duplicates_removed"] += 1
-                continue
-            fim_config = args.fim_config
-            if fim_config.enabled and (split == "train" or fim_config.apply_to_val):
-                rng = rng_for_fim(seed=fim_config.seed, source=source, digest=digest)
-                text, fim_meta = apply_fim(text, rng, fim_config)
-                if fim_meta["applied"]:
-                    counters["fim_applied_documents"] += 1
-                    counters[f"fim_{fim_meta['format'].lower()}_documents"] += 1
-                else:
-                    counters["fim_skipped_documents"] += 1
-                    key = f"fim_skipped_{fim_meta['reason']}"
-                    counters[key] = counters.get(key, 0) + 1
-            elif fim_config.enabled:
-                counters["fim_passthrough_documents"] += 1
+            if deduplicator is not None:
+                try:
+                    text = normalize_pretrain_text(text)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{source}: {exc}") from exc
+            if deduplicator is not None or transform is not None:
+                digest = hashlib.sha256(text.encode("utf-8")).digest()
+            if deduplicator is not None:
+                deduplicator.check_split(digest, split, source=source)
+                if not deduplicator.admit(digest):
+                    counters["duplicates_removed"] += 1
+                    continue
+            if transform is not None:
+                text = transform(text, split=split, source=source, digest=digest)
             (val_writer if split == "val" else train_writer).add(text)
             counters[f"{split}_documents"] += 1
             if args.progress_every and counters["source_documents"] % args.progress_every == 0:
@@ -859,6 +723,7 @@ def _write_catalog_sources(
     counters,
     source_signatures,
     source_digests,
+    transform=None,
 ):
     seen_locations = set()
     for path in context["source_paths"]:
@@ -912,23 +777,8 @@ def _write_catalog_sources(
                     continue
 
                 split = document["split"]
-                fim_config = args.fim_config
-                if fim_config.enabled and (split == "train" or fim_config.apply_to_val):
-                    rng = rng_for_fim(
-                        seed=fim_config.seed,
-                        source=source,
-                        digest=document_digest,
-                    )
-                    text, fim_meta = apply_fim(text, rng, fim_config)
-                    if fim_meta["applied"]:
-                        counters["fim_applied_documents"] += 1
-                        counters[f"fim_{fim_meta['format'].lower()}_documents"] += 1
-                    else:
-                        counters["fim_skipped_documents"] += 1
-                        key = f"fim_skipped_{fim_meta['reason']}"
-                        counters[key] = counters.get(key, 0) + 1
-                elif fim_config.enabled:
-                    counters["fim_passthrough_documents"] += 1
+                if transform is not None:
+                    text = transform(text, split=split, source=source, digest=document_digest)
                 (val_writer if split == "val" else train_writer).add(text)
                 counters[f"{split}_documents"] += 1
                 if args.progress_every and counters["source_documents"] % args.progress_every == 0:
@@ -1107,7 +957,10 @@ def _publish(
 
 
 def main(argv=None):
-    args = parse_args(argv)
+    return convert(parse_args(argv))
+
+
+def convert(args, *, transform=None, transform_report=None):
     output_dir = _resolve_output_dir(args.output_dir)
     catalog_context = _catalog_conversion_context(args)
     train_sources, _ = discover_sources(args.train_input, output_dir=output_dir)
@@ -1125,7 +978,7 @@ def main(argv=None):
             )
         train_sources = expected_sources
     overlap = set(train_sources) & set(val_sources)
-    if overlap:
+    if overlap and (catalog_context is not None or transform is not None):
         raise ValueError(f"train/validation inputs overlap: {sorted(map(str, overlap))}")
 
     roles = {}
@@ -1145,19 +998,14 @@ def main(argv=None):
     source_paths = tuple(sorted(roles))
     source_signatures = {path: _source_signature(path) for path in (*train_sources, *val_sources)}
     source_digests = {}
-    split_fallback = None
-    if catalog_context is None and not val_sources:
-        split_fallback = _automatic_split_fallback(
-            train_sources, args=args, source_signatures=source_signatures,
-        )
-
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(
         tempfile.mkdtemp(prefix=f".{output_dir.name}.staging.", dir=output_dir.parent)
     )
     dedup_path = staging_dir / ".dedup.sqlite3"
-    deduplicator = ExactDeduplicator(
-        dedup_path, args.deduplicate, track_splits=args.source_group_field is not None,
+    clean_text = catalog_context is not None or transform is not None
+    deduplicate = clean_text and args.deduplicate is not False
+    deduplicator = (
+        ExactDeduplicator(dedup_path, deduplicate, track_splits=True) if clean_text else None
     )
     train_writer = TextShardWriter(
         staging_dir,
@@ -1178,16 +1026,9 @@ def main(argv=None):
         "train_documents": 0,
         "val_documents": 0,
         "duplicates_removed": 0,
-        "fim_applied_documents": 0,
-        "fim_skipped_documents": 0,
-        "fim_passthrough_documents": 0,
-        "fim_psm_documents": 0,
-        "fim_spm_documents": 0,
     }
     published = False
     try:
-        # Explicit validation is admitted first so cross-split duplicates are
-        # removed from training rather than weakening the holdout.
         if catalog_context is not None:
             _write_catalog_sources(
                 catalog_context,
@@ -1198,11 +1039,12 @@ def main(argv=None):
                 counters=counters,
                 source_signatures=source_signatures,
                 source_digests=source_digests,
+                transform=transform,
             )
         elif val_sources:
             _write_sources(
                 val_sources,
-                forced_split="val",
+                split="val",
                 train_writer=train_writer,
                 val_writer=val_writer,
                 deduplicator=deduplicator,
@@ -1210,11 +1052,12 @@ def main(argv=None):
                 counters=counters,
                 source_signatures=source_signatures,
                 source_digests=source_digests,
+                transform=transform,
             )
         if catalog_context is None:
             _write_sources(
                 train_sources,
-                forced_split="train" if val_sources else None,
+                split="train",
                 train_writer=train_writer,
                 val_writer=val_writer,
                 deduplicator=deduplicator,
@@ -1222,11 +1065,12 @@ def main(argv=None):
                 counters=counters,
                 source_signatures=source_signatures,
                 source_digests=source_digests,
-                split_fallback=split_fallback,
+                transform=transform,
             )
         train_writer.close()
         val_writer.close()
-        deduplicator.close()
+        if deduplicator is not None:
+            deduplicator.close()
         if dedup_path.exists():
             dedup_path.unlink()
 
@@ -1238,65 +1082,23 @@ def main(argv=None):
             "text_field": args.text_field,
             "txt_mode": args.txt_mode,
             **({"txt_chunk_chars": args.txt_chunk_chars} if args.txt_mode == "chunk" else {}),
-            "normalization": "strict-utf8+line-endings+NFC+layout-preserved",
-            "reserved_token_strings_removed": True,
-            "reserved_token_strings_policy": "escape_angle_brackets_v1",
-            "replacement_characters_rejected": True,
-            "control_characters_rejected": True,
-            "unicode_format_control_policy": {"version": UNICODE_POLICY_VERSION, "blocked_documents": 0},
-            "deduplicate": bool(args.deduplicate),
+            "normalization": "strict-utf8+line-endings+NFC+layout-preserved" if clean_text else "none",
+            "reserved_token_strings_removed": clean_text,
+            "reserved_token_strings_policy": "escape_angle_brackets_v1" if clean_text else "none",
+            "replacement_characters_rejected": clean_text,
+            "control_characters_rejected": clean_text,
+            "unicode_format_control_policy": (
+                {"version": UNICODE_POLICY_VERSION, "blocked_documents": 0} if clean_text else None
+            ),
+            "deduplicate": deduplicate,
             "duplicates_removed": counters["duplicates_removed"],
-            "fim": {
-                **args.fim_config.as_dict(),
-                "applied_documents": counters["fim_applied_documents"],
-                "skipped_documents": counters["fim_skipped_documents"],
-                "passthrough_documents": counters["fim_passthrough_documents"],
-                "format_counts": {
-                    "PSM": counters["fim_psm_documents"],
-                    "SPM": counters["fim_spm_documents"],
-                },
-                "skip_reasons": {
-                    key.removeprefix("fim_skipped_"): value
-                    for key, value in sorted(counters.items())
-                    if key.startswith("fim_skipped_") and key != "fim_skipped_documents"
-                },
-            },
             "split": (
                 {
                     "method": "catalog",
                     "catalog_fingerprint": catalog_context["catalog"]["catalog_fingerprint"],
                 }
                 if catalog_context is not None
-                else (
-                    {"method": "explicit", "validation_inputs": len(val_sources)}
-                    if val_sources
-                    else {
-                        "method": "sha256",
-                        "validation_ratio": args.val_ratio,
-                        "actual_validation_ratio": val_writer.total_documents / (
-                            train_writer.total_documents + val_writer.total_documents
-                        ),
-                        "seed": args.split_seed,
-                        **(
-                            {"source_group_field": args.source_group_field}
-                            if args.source_group_field is not None else {}
-                        ),
-                        **(
-                            {"empty_split_fallback": {
-                                "method": (
-                                    "first_source_group" if args.source_group_field is not None
-                                    else "first_distinct_document"
-                                ),
-                                "destination": split_fallback[1],
-                                (
-                                    "source_group_sha256" if args.source_group_field is not None
-                                    else "normalized_sha256"
-                                ): split_fallback[0].hex(),
-                            }}
-                            if split_fallback is not None else {}
-                        ),
-                    }
-                )
+                else {"method": "explicit", "validation_inputs": len(val_sources)}
             ),
             "train_documents": train_writer.total_documents,
             "validation_documents": val_writer.total_documents,
@@ -1311,6 +1113,8 @@ def main(argv=None):
             "data_fingerprint": output_fingerprint,
             "shards": train_writer.shards + val_writer.shards,
         }
+        if transform_report is not None:
+            manifest.update(transform_report())
         if catalog_context is not None:
             manifest["governance_catalog"] = catalog_context["binding"]
         manifest["report_fingerprint"] = canonical_report_fingerprint(manifest)
@@ -1345,7 +1149,8 @@ def main(argv=None):
         )
         published = True
     finally:
-        deduplicator.close()
+        if deduplicator is not None:
+            deduplicator.close()
         if not published and staging_dir.exists():
             train_writer.abort()
             val_writer.abort()

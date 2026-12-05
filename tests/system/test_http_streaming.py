@@ -59,7 +59,6 @@ def running_server():
                 "max_prompt_chars": 1000,
                 "max_context_tokens": 128,
                 "max_sessions": 4,
-                "max_session_tokens": 128,
                 "max_session_messages": 10,
                 "max_session_chars": 1000,
                 "summary_compression_tokens": 0,

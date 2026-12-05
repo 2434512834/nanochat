@@ -34,8 +34,8 @@ from nanochat.runtime.checkpoint_manager import (
     TOKENIZER_FINGERPRINT_KEY,
     load_model,
     parse_checkpoint_step,
-    serialize_gpt_config,
 )
+from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 from nanochat.runtime.paths import get_base_dir
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
 from nanochat.runtime.training_runtime import (
