@@ -438,6 +438,17 @@ def _unscored_process_completion(reason):
     }
 
 
+def process_reward_contributions(scores, *, weight, reference_mean):
+    """Apply PRM only to groups whose candidates can all be scored."""
+    if not 0 < weight <= 1 or not 0 <= reference_mean <= 1:
+        raise ValueError("PRM weight must be in (0, 1] and reference mean in [0, 1]")
+    if any(score is None for score in scores):
+        return [0.0] * len(scores)
+    if any(not 0 <= score <= 1 for score in scores):
+        raise ValueError("PRM scores must be in [0, 1]")
+    return [weight * (score - reference_mean) for score in scores]
+
+
 @torch.no_grad()
 def score_process_completion(
     model,

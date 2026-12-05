@@ -84,6 +84,13 @@ from nanochat.post_training.reasoning import (
     with_reasoning_instruction,
 )
 from nanochat.post_training.reward_model import load_reward_model_checkpoint
+from nanochat.post_training.process_reward import (
+    load_process_reward_model_checkpoint,
+    process_reward_contributions,
+    score_process_completion,
+)
+from nanochat.fingerprints import sha256_file
+from nanochat.runtime.checkpoint_manager import validate_tokenizer_fingerprint
 from tasks.reward_model_eval import RewardOveroptimizationMonitor, reward_overoptimization_report
 from nanochat.post_training.rl_context import validate_rollout_context
 from nanochat.post_training.rl_objective import (
@@ -365,6 +372,19 @@ parser.add_argument(
     choices=["verifier", "reward_model", "hybrid"],
     default="verifier",
     help="rollout reward source; hybrid adds verifier reward and weighted RM score",
+)
+parser.add_argument(
+    "--process-step-prompt", action="store_true",
+    help="request explicit step blocks for either A/B arm",
+)
+parser.add_argument(
+    "--process-reward-model-checkpoint", default="",
+    help="frozen step-level PRM used as a verifier reward bonus",
+)
+parser.add_argument("--prm-weight", type=float, default=None, help="frozen PRM mixing weight")
+parser.add_argument(
+    "--prm-reference-mean", type=float, default=None,
+    help="mean PRM score measured on frozen development rollouts",
 )
 parser.add_argument(
     "--reward-model-checkpoint",
@@ -957,6 +977,30 @@ def main(resources):
         )
     reward_model = None
     reward_model_reference = None
+    prm = None
+    prm_reference = None
+    if args.process_step_prompt and not (args.reasoning_mode and args.inject_reasoning_instruction):
+        parser.error("--process-step-prompt requires reasoning mode and instruction injection")
+    if args.process_reward_model_checkpoint:
+        if not args.process_step_prompt or args.reward_source != "verifier":
+            parser.error("PRM requires --process-step-prompt and --reward-source verifier")
+        if (
+            args.prm_weight is None or not 0 < args.prm_weight <= 1
+            or args.prm_reference_mean is None or not 0 <= args.prm_reference_mean <= 1
+        ):
+            parser.error("PRM requires --prm-weight in (0, 1] and --prm-reference-mean in [0, 1]")
+        prm_path = os.path.realpath(args.process_reward_model_checkpoint)
+        digest = sha256_file(prm_path)
+        prm, prm_payload = load_process_reward_model_checkpoint(prm_path, device)
+        if sha256_file(prm_path) != digest:
+            raise ValueError("PRM checkpoint changed during loading")
+        validate_tokenizer_fingerprint(
+            prm_payload.get(TOKENIZER_FINGERPRINT_KEY), meta[TOKENIZER_FINGERPRINT_KEY], prm_path
+        )
+        del prm_payload
+        prm_reference = {"sha256": digest, "reward_rule": "complete_group_v1"}
+    elif args.prm_weight is not None or args.prm_reference_mean is not None:
+        parser.error("PRM reward arguments require --process-reward-model-checkpoint")
     if args.reward_source in {"reward_model", "hybrid"}:
         reward_model, _reward_model_payload, reward_model_reference = load_reward_model_checkpoint(
             args.reward_model_checkpoint,
@@ -1027,10 +1071,15 @@ def main(resources):
         )
     require_held_out_split(train_task.rows, val_task.rows)
 
-    def render_rollout_prompt(conversation):
+    def prepare_rollout_conversation(conversation):
         if args.reasoning_mode and args.inject_reasoning_instruction:
-            conversation = with_reasoning_instruction(conversation)
-        return tokenizer.render_for_completion(conversation, assistant_prefill_mode="direct")
+            return with_reasoning_instruction(conversation, process_steps=args.process_step_prompt)
+        return conversation
+
+    def render_rollout_prompt(conversation):
+        return tokenizer.render_for_completion(
+            prepare_rollout_conversation(conversation), assistant_prefill_mode="direct"
+        )
 
     # Check both splits before evaluating or applying any optimizer updates.
     # Never silently change the immutable generation sampling contract.
@@ -1160,6 +1209,9 @@ def main(resources):
             sampling_step += 1
 
         verifier_rewards = []
+        prm_scores = []
+        prm_failures = {}
+        prm_conversation = prepare_rollout_conversation(conversation) if prm is not None else None
         process_scores = []
         outcome_scores = []
         for sample_tokens in generated_token_sequences:
@@ -1182,6 +1234,15 @@ def main(resources):
                 else generated_tokens
             )
             generated_text = tokenizer.decode(scoring_tokens)
+            if prm is not None:
+                prm_result = score_process_completion(
+                    prm, tokenizer, prm_conversation, generated_text,
+                    device=device, generation_truncated=reached_limit,
+                )
+                prm_scores.append(prm_result["mean_step_score"])
+                reason = prm_result["reason"]
+                if reason is not None:
+                    prm_failures[reason] = prm_failures.get(reason, 0) + 1
             detail = (
                 train_task.evaluate_detail(conversation, generated_text)
                 if hasattr(train_task, "evaluate_detail")
@@ -1281,6 +1342,20 @@ def main(resources):
             rewards_tensor = verifier_rewards_tensor + args.reward_model_weight * rm_rewards_tensor
         else:
             rewards_tensor = verifier_rewards_tensor
+        if prm is not None:
+            contributions = process_reward_contributions(
+                prm_scores, weight=args.prm_weight, reference_mean=args.prm_reference_mean
+            )
+            rewards_tensor = rewards_tensor + rewards_tensor.new_tensor(contributions)
+            profile.write(
+                "prm_rollout",
+                global_draw_index=global_draw_index,
+                candidates=len(prm_scores),
+                scored=sum(score is not None for score in prm_scores),
+                failures=prm_failures,
+                contribution_mean=sum(contributions) / len(contributions),
+                contribution_abs_mean=sum(map(abs, contributions)) / len(contributions),
+            )
         mixed_rewards_pre_normalization = rewards_tensor
         training_rewards_tensor = normalize_rewards(
             mixed_rewards_pre_normalization,
@@ -1386,6 +1461,14 @@ def main(resources):
         "resume",
     }
     rl_configuration = vars(args).copy()
+    if not args.process_step_prompt:
+        del rl_configuration["process_step_prompt"]
+    if prm_reference is None:
+        for key in ("process_reward_model_checkpoint", "prm_weight", "prm_reference_mean"):
+            del rl_configuration[key]
+    else:
+        rl_configuration["process_reward_model_checkpoint"] = prm_path
+        rl_configuration["prm_reference"] = prm_reference
     del rl_configuration["compile_optimizer"]
     # A missing field represents the compiled behavior of legacy checkpoints.
     if args.optimizer_impl == "muon" and not optimizer_compile:

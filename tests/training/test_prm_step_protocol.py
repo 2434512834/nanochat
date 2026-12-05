@@ -5,7 +5,9 @@ import pytest
 import torch
 
 from nanochat.post_training import process_reward
+from nanochat.post_training.reasoning import with_reasoning_instruction
 from scripts.prm.chat_prm import process_checkpoint_is_better
+from scripts.prm.rollout_audit import audit_rollouts
 from tasks.prm.prm_eval import process_reward_metrics
 
 
@@ -116,3 +118,47 @@ def test_error_metrics_and_checkpoint_tie_break():
     assert process_checkpoint_is_better(0.19, 0.1, **best)
     assert process_checkpoint_is_better(0.2000001, 0.8, **best)
     assert not process_checkpoint_is_better(0.21, 0.9, **best)
+
+
+def test_prm_audit_matches_group_reward_and_preserves_failed_group_advantages():
+    def candidate(text, process_correct):
+        return {
+            "completion": text,
+            "correct": True,
+            "verifier_reward": 1,
+            "answer": "42",
+            "process_correct": process_correct,
+        }
+
+    good, bad, invalid = (
+        candidate("good", True),
+        candidate("bad", False),
+        candidate("invalid", False),
+    )
+    groups = [
+        {"conversation": {}, "candidates": [good, bad]},
+        {"conversation": {}, "candidates": [good, invalid]},
+    ]
+
+    def scorer(_conversation, completion, _truncated):
+        score = {"good": 0.9, "bad": 0.1, "invalid": None}[completion]
+        return {
+            "reason": None if score is not None else "invalid_reasoning_trace",
+            "steps": int(score is not None),
+            "mean_step_score": score,
+        }
+
+    report = audit_rollouts(groups, scorer=scorer, weight=0.25, reference_mean=0.5)
+    assert report["coverage"] == 0.75
+    assert report["fully_scored_groups"] == 1
+    assert report["same_answer_pair_ordering"] == {"verifier_tied": 1, "mixed_correct": 1}
+    assert report["max_unavailable_advantage_change"] == 0
+
+
+def test_step_protocol_prompt_is_independent_of_reward():
+    conversation = {"messages": [{"role": "user", "content": "Solve"}]}
+    assert (
+        "<step>"
+        in with_reasoning_instruction(conversation, process_steps=True)["messages"][0]["content"]
+    )
+    assert "<step>" not in with_reasoning_instruction(conversation)["messages"][0]["content"]

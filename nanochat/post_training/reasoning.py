@@ -182,11 +182,18 @@ def reasoning_instruction(mode="on", *, structured=True):
     return prompt
 
 
-def with_reasoning_instruction(conversation, *, mode="on"):
+def with_reasoning_instruction(conversation, *, mode="on", process_steps=False):
     if not isinstance(conversation, dict) or not isinstance(conversation.get("messages"), list):
         raise ValueError("conversation must contain a messages list")
     messages = [dict(message) for message in conversation["messages"]]
-    reasoning_text = reasoning_instruction(mode)
+    if process_steps and mode != "on":
+        raise ValueError("process steps require reasoning mode")
+    reasoning_text = reasoning_instruction(mode, structured=not process_steps)
+    if process_steps:
+        reasoning_text += (
+            " Inside <think>, put each logical step within its own <step>...</step>"
+            " block. Put all reasoning text inside these blocks."
+        )
     if messages and messages[0].get("role") == "system":
         original = messages[0].get("content", "")
         if not isinstance(original, str):
