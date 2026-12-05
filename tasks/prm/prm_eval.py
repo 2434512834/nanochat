@@ -8,13 +8,13 @@ import torch
 from nanochat.post_training.process_reward import build_process_step_batch, process_step_loss
 
 
-def _average_precision(observations, *, positive_count):
+def _average_precision(observations, *, positive_count, error_class=False):
     seen = found = 0
     average_precision = 0.0
-    ordered = sorted(observations, key=lambda item: item[0], reverse=True)
+    ordered = sorted(observations, key=lambda item: item[0], reverse=not error_class)
     for _, group in groupby(ordered, key=lambda item: item[0]):
         labels = [label for _, label in group]
-        gain = sum(label >= 0.5 for label in labels)
+        gain = sum((label < 0.5) if error_class else (label >= 0.5) for label in labels)
         found += gain
         seen += len(labels)
         average_precision += (gain / positive_count) * (found / seen)
@@ -57,9 +57,14 @@ def process_reward_metrics(probabilities, labels, *, bins=10, threshold=0.5):
             true_positive += label >= 0.5
 
     average_precision = None
+    error_average_precision = None
     negatives = size - positives
     if 0 < positives < size:
         average_precision = _average_precision(observations, positive_count=positives)
+        error_average_precision = _average_precision(
+            observations, positive_count=negatives, error_class=True
+        )
+    true_negative = negatives - (predicted_positive - true_positive)
 
     return {
         "steps": size,
@@ -72,8 +77,10 @@ def process_reward_metrics(probabilities, labels, *, bins=10, threshold=0.5):
         },
         "ranking": {
             "average_precision": average_precision,
+            "error_average_precision": error_average_precision,
             "precision": true_positive / predicted_positive if predicted_positive else None,
             "recall": true_positive / positives if positives else None,
+            "error_recall": true_negative / negatives if negatives else None,
             "positives": positives,
             "negatives": negatives,
             "threshold": threshold,
@@ -94,13 +101,17 @@ def evaluate_process_reward_model(
     device,
     pinned_host_transfer=False,
 ):
-    model.eval()
     total = min(len(dataset), max_examples if max_examples > 0 else len(dataset))
+    if not total:
+        raise ValueError("PRM validation dataset must contain supervised steps")
+    model.eval()
     losses = []
     accuracies = []
     positives = []
     probability_batches = []
     label_batches = []
+    audit_results = {}
+    first_error = {}
     cursor = 0
     while cursor < total:
         examples = dataset[cursor : min(total, cursor + examples_per_step)]
@@ -120,6 +131,25 @@ def evaluate_process_reward_model(
         positives.append(float(batch.labels.mean().item()) * len(examples))
         probability_batches.append(result.probabilities.detach().float().cpu())
         label_batches.append(batch.labels.detach().cpu())
+        for example, probability, correct in zip(
+            examples,
+            probability_batches[-1].tolist(),
+            result.accuracy.tolist(),
+            strict=True,
+        ):
+            audit_label = example.get("audit_label")
+            if audit_label is not None:
+                summary = audit_results.setdefault(audit_label, {"count": 0, "correct": 0})
+                summary["count"] += 1
+                summary["correct"] += int(correct)
+                trajectory = example.get("trajectory")
+                if trajectory is not None:
+                    expected, predicted = first_error.get(trajectory, (None, None))
+                    if expected is None and audit_label == "introduces_error":
+                        expected = example["id"]
+                    if predicted is None and probability < 0.5:
+                        predicted = example["id"]
+                    first_error[trajectory] = (expected, predicted)
         cursor += len(examples)
     denom = max(total, 1)
     model.train()
@@ -128,6 +158,16 @@ def evaluate_process_reward_model(
         "accuracy": sum(accuracies) / denom,
         "positive_rate": sum(positives) / denom,
         "examples": total,
+        "audit_labels": audit_results,
+        "first_error": {
+            "trajectories_with_labeled_error": sum(
+                expected is not None for expected, _ in first_error.values()
+            ),
+            "exact_matches": sum(
+                expected is not None and expected == predicted
+                for expected, predicted in first_error.values()
+            ),
+        },
         **process_reward_metrics(
             torch.cat(probability_batches).reshape(-1).tolist() if probability_batches else [],
             torch.cat(label_batches).reshape(-1).tolist() if label_batches else [],

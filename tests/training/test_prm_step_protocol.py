@@ -1,0 +1,118 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from nanochat.post_training import process_reward
+from scripts.prm.chat_prm import process_checkpoint_is_better
+from tasks.prm.prm_eval import process_reward_metrics
+
+
+def trace(body):
+    return f"<think>{body}</think>\n<answer>42</answer>"
+
+
+def test_strict_steps_use_tags_instead_of_line_breaks():
+    assert process_reward.split_process_steps(
+        trace("<step>set x\nthen substitute</step><step>compute</step><step>check</step>")
+    ) == ["set x\nthen substitute", "compute", "check"]
+    assert process_reward.split_process_steps("first\nsecond", allow_legacy=True) == [
+        "first",
+        "second",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("<step> </step><step>later</step>", "empty_step"),
+        ("<step><step>nested</step></step>", "nested_or_malformed_step"),
+        ("<step>valid</step><step>incomplete", "incomplete_or_malformed_step"),
+        ("<step>valid</step>extra<step>later</step>", "text_outside_steps"),
+        ("untagged", "text_outside_steps"),
+    ],
+)
+def test_invalid_step_discards_whole_completion(body, reason):
+    result = process_reward.score_process_completion(None, None, {}, trace(body))
+    assert result["status"] == "unscored"
+    assert result["reason"] == reason
+    assert result["mean_step_score"] is None
+
+
+def test_distinguishes_decoding_and_prm_context_truncation(monkeypatch):
+    completion = trace("<step>one\ntwo</step><step>three</step>")
+    assert (
+        process_reward.score_process_completion(
+            None, None, {}, completion, generation_truncated=True
+        )["reason"]
+        == "generation_truncated"
+    )
+
+    def build_batch(tokenizer, examples, **kwargs):
+        assert [example["response"] for example in examples] == ["one\ntwo", "one\ntwo\nthree"]
+        assert kwargs["allow_response_truncation"] is False
+        raise process_reward.AssistantResponseTooLong
+
+    monkeypatch.setattr(process_reward, "build_process_step_batch", build_batch)
+    result = process_reward.score_process_completion(
+        None,
+        None,
+        {"messages": [{"role": "user", "content": "problem"}]},
+        completion,
+        max_seq_len=16,
+        device="cpu",
+    )
+    assert result["reason"] == "prm_response_truncated"
+
+
+def test_scores_one_probability_per_logical_step(monkeypatch):
+    def build_batch(tokenizer, examples, **kwargs):
+        assert [example["response"] for example in examples] == ["one\ntwo", "one\ntwo\nthree"]
+        return SimpleNamespace(inputs=None, targets=None, truncated_response_count=0)
+
+    def model(inputs, targets):
+        return torch.tensor([0.0, 0.0])
+
+    monkeypatch.setattr(process_reward, "build_process_step_batch", build_batch)
+    result = process_reward.score_process_completion(
+        model,
+        None,
+        {"messages": [{"role": "user", "content": "problem"}]},
+        trace("<step>one\ntwo</step><step>three</step>"),
+        max_seq_len=16,
+        device="cpu",
+    )
+    assert result["status"] == "scored"
+    assert result["step_scores"] == [0.5, 0.5]
+
+
+def test_unverifiable_step_remains_in_explicit_prefix_context(tmp_path):
+    path = tmp_path / "steps.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "prompt": "calculate",
+                "steps": [
+                    {"text": "mistake", "audit_label": "introduces_error"},
+                    {"text": "unclear", "prefix": "replacement", "audit_label": "unverifiable"},
+                    {"text": "detected", "audit_label": "detects_error"},
+                    {"text": "fixed", "audit_label": "corrects_error"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    records = process_reward.normalize_process_records(path)
+    assert [record["label"] for record in records] == [0.0, 1.0, 1.0]
+    assert records[1]["response"] == "replacement\nunclear\ndetected"
+
+
+def test_error_metrics_and_checkpoint_tie_break():
+    ranking = process_reward_metrics([0.9, 0.6, 0.6, 0.1], [1, 0, 1, 0])["ranking"]
+    assert ranking["error_average_precision"] == pytest.approx(5 / 6)
+    assert ranking["error_recall"] == 0.5
+    best = {"best_val_loss": 0.2, "best_error_average_precision": 0.7}
+    assert process_checkpoint_is_better(0.19, 0.1, **best)
+    assert process_checkpoint_is_better(0.2000001, 0.8, **best)
+    assert not process_checkpoint_is_better(0.21, 0.9, **best)

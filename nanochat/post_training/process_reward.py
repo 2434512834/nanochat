@@ -1,6 +1,7 @@
 """Process reward model contracts for step-level supervision."""
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,13 +15,26 @@ from nanochat.common import safe_torch_load
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_config import GPTConfig
-from nanochat.post_training.preference import pad_inputs_targets, render_assistant_branch
+from nanochat.model.value_head import last_valid_indices
+from nanochat.post_training.preference import (
+    AssistantResponseTooLong,
+    pad_inputs_targets,
+    render_assistant_branch,
+)
 from nanochat.post_training.reasoning import parse_reasoning_trace
 from nanochat.runtime.training_runtime import host_to_device_tensor
-from nanochat.model.value_head import last_valid_indices
 
 PRM_CHECKPOINT_SCHEMA = "nanochat.process_reward_model_checkpoint.v2"
 PROCESS_SUPERVISION_SCHEMA = "nanochat.process_supervision.v1"
+_STEP_BLOCK = re.compile(r"<step>(.*?)</step>", re.DOTALL)
+_STEP_LABELS = {
+    "introduces_error": 0.0,
+    "propagates_error": 0.0,
+    "detects_error": 1.0,
+    "corrects_error": 1.0,
+    "valid_step": 1.0,
+    "unverifiable": None,
+}
 
 
 @dataclass(frozen=True)
@@ -127,11 +141,26 @@ def _step_text(step, *, source):
 
 
 def _step_label(step, *, source):
+    if "audit_label" in step:
+        audit_label = step["audit_label"]
+        if not isinstance(audit_label, str) or audit_label not in _STEP_LABELS:
+            raise ValueError(f"{source}: unsupported audit_label")
+        expected = _STEP_LABELS[audit_label]
+        if expected is None:
+            return None
+        for key in ("label", "correct"):
+            if key in step and _normalize_label(step[key], source=source) != expected:
+                raise ValueError(f"{source}: {key} conflicts with audit_label")
+        return expected
     if "label" in step:
         return _normalize_label(step["label"], source=source)
     if "correct" in step:
         return _normalize_label(step["correct"], source=source)
     raise ValueError(f"{source}: process step needs label or correct")
+
+
+def _append_process_step(prefix, text):
+    return f"{prefix.rstrip()}\n{text}" if prefix else text
 
 
 def normalize_process_records(path):
@@ -160,7 +189,10 @@ def normalize_process_records(path):
                 if explicit_prefix is not None and not isinstance(explicit_prefix, str):
                     raise ValueError(f"{source}: steps[{step_index}].prefix must be text")
                 step_prefix = prefix if explicit_prefix is None else explicit_prefix.strip()
-                response = f"{step_prefix.rstrip()}\n{text}" if step_prefix else text
+                response = _append_process_step(step_prefix, text)
+                prefix = response
+                if label is None:
+                    continue
                 example_id = str(
                     row.get("id", row.get("problem_id", f"{Path(path).stem}-{line_number}"))
                 )
@@ -170,9 +202,10 @@ def normalize_process_records(path):
                         "messages": messages,
                         "response": response,
                         "label": label,
+                        "audit_label": step.get("audit_label"),
+                        "trajectory": line_number,
                     }
                 )
-                prefix = response
     if not examples:
         raise ValueError(f"{path}: no process reward examples")
     return examples
@@ -349,17 +382,80 @@ def process_step_loss(model, batch, *, pos_weight=None):
     return ProcessRewardLossResult(loss, logits.detach(), probabilities, accuracy)
 
 
-def split_process_steps(completion):
-    trace = parse_reasoning_trace(completion, require_thinking=False)
-    text = trace.thinking if trace.thinking else str(completion)
-    steps = [line.strip() for line in text.splitlines() if line.strip()]
-    return steps or [str(completion).strip()]
+class ProcessStepParseError(ValueError):
+    """A completion cannot be scored as a complete step sequence."""
+
+
+def split_process_steps(completion, *, allow_legacy=False):
+    trace = parse_reasoning_trace(completion)
+    text = trace.thinking
+    if (
+        allow_legacy
+        and isinstance(completion, str)
+        and "<step" not in completion
+        and "</step" not in completion
+    ):
+        # Legacy plain reasoning is opt-in. Malformed tagged traces still fail.
+        if not any(tag in completion for tag in ("<think", "</think", "<answer", "</answer")):
+            text = completion
+        if text and (trace.valid or text == completion):
+            steps = [line.strip() for line in text.splitlines() if line.strip()]
+            if steps:
+                return steps
+    if not trace.valid:
+        raise ProcessStepParseError("invalid_reasoning_trace")
+    steps = []
+    cursor = 0
+    for match in _STEP_BLOCK.finditer(text):
+        if text[cursor : match.start()].strip():
+            raise ProcessStepParseError("text_outside_steps")
+        step = match.group(1).strip()
+        if not step:
+            raise ProcessStepParseError("empty_step")
+        if "<step" in step or "</step" in step:
+            raise ProcessStepParseError("nested_or_malformed_step")
+        steps.append(step)
+        cursor = match.end()
+    if "<step" in text[cursor:] or "</step" in text[cursor:]:
+        raise ProcessStepParseError("incomplete_or_malformed_step")
+    if text[cursor:].strip():
+        raise ProcessStepParseError("text_outside_steps")
+    if not steps:
+        raise ProcessStepParseError("no_steps")
+    if "<step" in trace.answer or "</step" in trace.answer:
+        raise ProcessStepParseError("step_in_answer")
+    return steps
+
+
+def _unscored_process_completion(reason):
+    return {
+        "status": "unscored",
+        "reason": reason,
+        "mean_step_score": None,
+        "min_step_score": None,
+        "steps": 0,
+        "step_scores": [],
+    }
 
 
 @torch.no_grad()
 def score_process_completion(
-    model, tokenizer, conversation, completion, *, max_seq_len=None, device=None
+    model,
+    tokenizer,
+    conversation,
+    completion,
+    *,
+    max_seq_len=None,
+    device=None,
+    allow_legacy=False,
+    generation_truncated=False,
 ):
+    if generation_truncated:
+        return _unscored_process_completion("generation_truncated")
+    try:
+        steps = split_process_steps(completion, allow_legacy=allow_legacy)
+    except ProcessStepParseError as error:
+        return _unscored_process_completion(str(error))
     messages = list(conversation.get("messages", []))
     if messages and messages[-1].get("role") == "assistant":
         messages = messages[:-1]
@@ -367,28 +463,35 @@ def score_process_completion(
         raise ValueError("conversation must contain prompt messages")
     max_seq_len = max_seq_len or model.config.sequence_len
     device = model.gpt.get_device() if device is None else device
-    cumulative = []
+    cumulative = ""
     examples = []
-    for index, step in enumerate(split_process_steps(completion)):
-        cumulative.append(step)
+    for index, step in enumerate(steps):
+        cumulative = _append_process_step(cumulative, step)
         examples.append(
             {
                 "id": f"candidate:step{index}",
                 "messages": messages,
-                "response": "\n".join(cumulative),
+                "response": cumulative,
                 "label": 0.0,
             }
         )
-    batch = build_process_step_batch(
-        tokenizer,
-        examples,
-        max_seq_len=max_seq_len,
-        device=device,
-        allow_response_truncation=True,
-    )
+    try:
+        batch = build_process_step_batch(
+            tokenizer,
+            examples,
+            max_seq_len=max_seq_len,
+            device=device,
+            allow_response_truncation=False,
+        )
+    except AssistantResponseTooLong:
+        return _unscored_process_completion("prm_response_truncated")
+    if batch.truncated_response_count:
+        return _unscored_process_completion("prm_response_truncated")
     logits = model(batch.inputs, batch.targets).float()
     probabilities = torch.sigmoid(logits)
     return {
+        "status": "scored",
+        "reason": None,
         "mean_step_score": float(probabilities.mean().item()),
         "min_step_score": float(probabilities.min().item()),
         "steps": int(probabilities.numel()),

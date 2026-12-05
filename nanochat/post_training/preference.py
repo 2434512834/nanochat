@@ -81,6 +81,10 @@ def render_preference_pair(tokenizer, example, max_seq_len, *, allow_response_tr
     }
 
 
+class AssistantResponseTooLong(ValueError):
+    """The complete assistant branch exceeds the configured context window."""
+
+
 def render_assistant_branch(
     tokenizer,
     prompt_messages,
@@ -109,7 +113,7 @@ def render_assistant_branch(
         raise ValueError("tokenizer rendered an empty preference response")
     truncated = len(ids) - 1 > max_seq_len
     if truncated and not allow_response_truncation:
-        raise ValueError(
+        raise AssistantResponseTooLong(
             "preference response exceeds the context window; refusing silent truncation: "
             f"rendered_tokens={len(ids) - 1}, max_seq_len={max_seq_len}. "
             "Increase --max-seq-len or explicitly pass --allow-response-truncation."

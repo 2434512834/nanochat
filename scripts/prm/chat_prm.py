@@ -11,20 +11,14 @@ import time
 
 import torch
 
-from nanochat.runtime.checkpoint_manager import (
-    RESOLVED_CHECKPOINT_KEY,
-    load_model,
-    parse_checkpoint_step,
-    serialize_gpt_config,
+from nanochat.common import (
+    COMPUTE_DTYPE,
+    autodetect_device_type,
+    compute_cleanup,
+    compute_init,
+    print0,
 )
-from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
 from nanochat.data_quality.data_integrity import local_data_content_identity
-from nanochat.runtime.training_runtime import (
-    HARDWARE_PRESETS,
-    apply_post_training_hardware_defaults,
-    apply_post_training_optimizer_defaults,
-)
-from nanochat.runtime.paths import get_base_dir
 from nanochat.post_training.process_reward import (
     PRM_CHECKPOINT_SCHEMA,
     ProcessRewardModel,
@@ -33,9 +27,23 @@ from nanochat.post_training.process_reward import (
     process_step_loss,
     require_disjoint_process_prompts,
 )
-from tasks.prm.prm_eval import evaluate_process_reward_model
-from nanochat.runtime.training_runtime import nonfinite_grad_flag, resolve_adamw_fused_bool
+from nanochat.runtime.checkpoint_manager import (
+    RESOLVED_CHECKPOINT_KEY,
+    TOKENIZER_FINGERPRINT_KEY,
+    load_model,
+    parse_checkpoint_step,
+    serialize_gpt_config,
+)
+from nanochat.runtime.paths import get_base_dir
+from nanochat.runtime.training_runtime import (
+    HARDWARE_PRESETS,
+    apply_post_training_hardware_defaults,
+    apply_post_training_optimizer_defaults,
+    nonfinite_grad_flag,
+    resolve_adamw_fused_bool,
+)
 from nanochat.runtime.training_validation import require_finite_nonnegative
+from tasks.prm.prm_eval import evaluate_process_reward_model
 
 
 def batch_examples(dataset, indices, start, count):
@@ -45,28 +53,21 @@ def batch_examples(dataset, indices, start, count):
 
 def process_checkpoint_is_better(
     val_loss,
-    val_accuracy,
+    error_average_precision,
     *,
     best_val_loss,
-    best_accuracy,
+    best_error_average_precision,
 ):
-    """Prefer accuracy, then use validation loss to break exact ties."""
-    values = {
-        "val_loss": val_loss,
-        "val_accuracy": val_accuracy,
-        "best_val_loss": best_val_loss,
-        "best_accuracy": best_accuracy,
-    }
-    for name, value in values.items():
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or math.isnan(float(value))
-        ):
-            raise ValueError(f"{name} must be numeric and not NaN")
-    return float(val_accuracy) > float(best_accuracy) or (
-        float(val_accuracy) == float(best_accuracy) and float(val_loss) < float(best_val_loss)
-    )
+    """Prefer unweighted validation BCE, then error AP within 1e-6 BCE."""
+    if not math.isfinite(val_loss) or math.isnan(best_val_loss):
+        raise ValueError("checkpoint selection requires valid validation losses")
+    if math.isclose(val_loss, best_val_loss, rel_tol=0.0, abs_tol=1e-6):
+        if error_average_precision is not None:
+            return (
+                best_error_average_precision is None
+                or error_average_precision > best_error_average_precision
+            )
+    return val_loss < best_val_loss
 
 
 def save_process_reward_checkpoint(path, model, *, meta, step, metrics, config):
@@ -76,6 +77,7 @@ def save_process_reward_checkpoint(path, model, *, meta, step, metrics, config):
         "step": int(step),
         "created_at": time.time(),
         "source_checkpoint": meta.get(RESOLVED_CHECKPOINT_KEY),
+        TOKENIZER_FINGERPRINT_KEY: meta.get(TOKENIZER_FINGERPRINT_KEY),
         "model_config": serialize_gpt_config(model.gpt.config),
         "training_config": dict(config),
         "metrics": dict(metrics),
@@ -145,7 +147,9 @@ def main(argv=None):
         "--pos-weight", type=float, default=0.0, help="BCE positive-class weight; 0 disables"
     )
     parser.add_argument("--eval-every", type=int, default=100)
-    parser.add_argument("--eval-examples", type=int, default=256)
+    parser.add_argument(
+        "--eval-examples", type=int, default=0, help="Validation step cap; 0 evaluates the full set"
+    )
     parser.add_argument("--save-every", type=int, default=0)
     args = parser.parse_args(argv)
     cli_tokens = sys.argv[1:] if argv is None else list(argv)
@@ -272,7 +276,7 @@ def main(argv=None):
     else:
         print0("torch.compile disabled for PRM")
 
-    best_accuracy = -1.0
+    best_error_average_precision = None
     best_val_loss = float("inf")
     global_step = 0
     rng = random.Random(args.seed)
@@ -360,18 +364,22 @@ def main(argv=None):
                     pinned_host_transfer=args.pinned_host_transfer,
                 )
                 latest_metrics["val"] = val_metrics
+                ranking = val_metrics["ranking"]
+                error_ap = ranking["error_average_precision"]
                 print0(
                     f"eval step {global_step}: "
                     f"val_loss={val_metrics['loss']:.4f} "
-                    f"val_acc={val_metrics['accuracy']:.4f}"
+                    f"val_acc={val_metrics['accuracy']:.4f} "
+                    f"val_error_ap={error_ap} val_error_recall={ranking['error_recall']} "
+                    f"val_ece={val_metrics['calibration']['ece']:.4f}"
                 )
                 if process_checkpoint_is_better(
                     val_metrics["loss"],
-                    val_metrics["accuracy"],
+                    error_ap,
                     best_val_loss=best_val_loss,
-                    best_accuracy=best_accuracy,
+                    best_error_average_precision=best_error_average_precision,
                 ):
-                    best_accuracy = val_metrics["accuracy"]
+                    best_error_average_precision = error_ap
                     best_val_loss = val_metrics["loss"]
                     best_path = os.path.splitext(output_path)[0] + "_best.pt"
                     save_process_reward_checkpoint(
