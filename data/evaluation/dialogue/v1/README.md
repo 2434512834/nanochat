@@ -1,6 +1,6 @@
 # 中文对话留出集 v1
 
-这组原创样例包含 8 段对话，覆盖日常问答、上下文记忆、人名保持、地点与数字、指令遵循、同义问法和新场景组合。适合验证评测流程及人工抽查。保持样例与训练、验证和模型选择数据隔离。正式对比使用实际 checkpoint 对应的数据审计，报告中的 `test_fingerprint` 和 `test_plan_fingerprint` 用于确认两次运行使用了相同语料和判分安排。
+这组原创样例包含 16 段对话，覆盖日常问答、上下文记忆、人名保持、地点与数字、指令遵循、同义问法和新场景组合。多轮样例也涵盖日期更正、否定约束、剩余预算、未完成任务和用户偏好。适合验证评测流程及人工抽查。保持样例与训练、验证和模型选择数据隔离。正式对比使用实际 checkpoint 对应的数据审计，报告中的 `test_fingerprint` 和 `test_plan_fingerprint` 用于确认两次运行使用了相同语料和判分安排。
 
 在 WSL 的仓库根目录运行，对本地 SFT 传入训练对应的审计报告。
 
@@ -11,6 +11,7 @@ python -m scripts.evaluation.sft_compare \
   --test paraphrase exact data/evaluation/dialogue/v1/paraphrase_exact.jsonl \
   --test novel review data/evaluation/dialogue/v1/novel_review.jsonl \
   --test multi_turn exact data/evaluation/dialogue/v1/multi_turn_exact.jsonl \
+  --test multi_turn review data/evaluation/dialogue/v1/multi_turn_review.jsonl \
   --max-new-tokens 32 --output "$REPORT_PATH"
 ```
 

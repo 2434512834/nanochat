@@ -5,6 +5,8 @@ import pytest
 
 from scripts.evaluation import sft_compare
 from scripts.evaluation.dialogue_eval import generate_dialogue
+from tasks import smoltalk
+from tasks.common import HubDataset
 from tasks.sft.sft_audit import audit_split
 
 
@@ -91,7 +93,16 @@ def test_generated_history_uses_model_output_and_never_reference_answer():
         assert result["repeated_phrase"] == (None if tokens == [4] else "请耐心等候")
 
 
-def test_hub_validation_prompts_are_checked_against_final_test(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("train_lineage", "val_prompt", "error"),
+    [
+        ({"source_group_id": "train-article"}, "What is this?", "overlaps SFT val Hub source"),
+        ({"source_group_id": "test-article"}, "When?", "article isolation failed against SFT train"),
+        ({}, "When?", r"missing=\{'train': 1, 'val': 0\}"),
+        ({"source_group_id": "train-article"}, "When?", None),
+    ],
+)
+def test_smoltalk_holdout_checks_prompts_and_article_lineage(tmp_path, monkeypatch, train_lineage, val_prompt, error):
     configuration = tmp_path / "mixture.json"
     config = {
         "train": [{"task": "smoltalk", "split": "train"}],
@@ -111,29 +122,33 @@ def test_hub_validation_prompts_are_checked_against_final_test(tmp_path, monkeyp
         "builtin_hub_datasets": hub_identity,
     }
     monkeypatch.setattr(sft_compare, "collect_hub_dataset_contracts", lambda *tasks: hub_identity)
-    monkeypatch.setattr(
-        sft_compare,
-        "build_task",
-        lambda entry: [
-            {
-                "metadata": {"source_group_id": entry["split"]},
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "What is this?" if entry["split"] == "test" else "Where?",
-                    },
-                    {"role": "assistant", "content": "Training dataset answer"},
-                ],
-            }
-        ],
-    )
+
+    def load_dataset(repo_id, *, split):
+        assert repo_id == "HuggingFaceTB/smol-smoltalk"
+        lineage = {"metadata": {"source_group_id": "val-article"}} if split == "test" else train_lineage
+        return HubDataset([{
+            **lineage,
+            "source": "openhermes-50k",
+            "messages": [
+                {"role": "user", "content": val_prompt if split == "test" else "Where?"},
+                {"role": "assistant", "content": "Hub answer"},
+            ],
+        }])
+
+    monkeypatch.setattr(smoltalk, "load_hub_dataset", load_dataset)
+    assert smoltalk.SmolTalk("train")[0]["metadata"] == {**train_lineage, "hub_source": "openhermes-50k"}
     test_input = tmp_path / "test.jsonl"
     test_input.write_text(
         '{"prompt":"What is this?","completion":"Other answer","source_group_id":"test-article"}\n', encoding="utf-8"
     )
     test = audit_split("test", [test_input])
-    with pytest.raises(ValueError, match="final test overlaps SFT val Hub source"):
-        sft_compare.verify_hub_holdout({}, components, test, configuration)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            sft_compare.verify_hub_holdout({}, components, test, configuration)
+    else:
+        reports = sft_compare.verify_hub_holdout({}, components, test, configuration)
+        assert reports.keys() == {"hub_train", "hub_val"}
+        assert all(report["formal_training_allowed"] for report in reports.values())
 
 
 def test_math_scoring_and_mixture_budget(monkeypatch):

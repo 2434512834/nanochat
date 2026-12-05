@@ -4,6 +4,7 @@ https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk
 We use the "smol" version, which is more appropriate for smaller models.
 """
 
+from nanochat.data_quality.article_lineage import record_metadata
 from tasks.common import Task, load_hub_dataset
 
 
@@ -48,8 +49,11 @@ class SmolTalk(Task):
                 raise ValueError(
                     f"message {i} has role {message.get('role')!r}, expected {expected_role!r}"
                 )
-        # ---------------------------------------------------------------------
-        # create and return the Conversation object (ok to emit the system message too)
-        return {
-            "messages": messages,
-        }
+        metadata = record_metadata(row, source=f"SmolTalk row {index}")
+        # The Hub source column labels a contributing dataset.
+        if "source" in row:
+            metadata.setdefault("hub_source", row["source"])
+        conversation = {"messages": messages}
+        if metadata:
+            conversation["metadata"] = metadata
+        return conversation
