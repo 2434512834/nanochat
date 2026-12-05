@@ -1159,49 +1159,6 @@
       ]
     },
     {
-      "row": 63,
-      "name": "Salesforce xLAM Function Calling 60K",
-      "workbook_status": "Hugging Face 受限数据集，需取得访问授权",
-      "workbook_links": [
-        "https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k/tree/26d14ebfe18b1f7b524bd39b404b50af5dc97866",
-        "https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k"
-      ],
-      "sources": [
-        {
-          "kind": "hf",
-          "id": "Salesforce/xlam-function-calling-60k",
-          "revision": "26d14ebfe18b1f7b524bd39b404b50af5dc97866",
-          "relation": "original"
-        },
-        {
-          "kind": "hf",
-          "id": "NousResearch/hermes-function-calling-v1",
-          "relation": "replacement"
-        }
-      ]
-    },
-    {
-      "row": 64,
-      "name": "ToolBench / ToolLLM",
-      "workbook_status": "未确认可下载的独立发布版本",
-      "workbook_links": [
-        "https://github.com/OpenBMB/ToolBench",
-        "https://github.com/OpenBMB/ToolBench"
-      ],
-      "sources": [
-        {
-          "kind": "hf",
-          "id": "ToolBench/ToolBench",
-          "relation": "mirror"
-        },
-        {
-          "kind": "hf",
-          "id": "NousResearch/hermes-function-calling-v1",
-          "relation": "replacement"
-        }
-      ]
-    },
-    {
       "row": 65,
       "name": "m-a-p/COIG-P",
       "workbook_status": "样本已下载",
@@ -2290,24 +2247,6 @@
           "id": "allenai/reward-bench",
           "revision": "168d848cdbbea9764fae4a544dc9ca1e6cca4931",
           "relation": "original"
-        }
-      ]
-    },
-    {
-      "row": 129,
-      "name": "Berkeley Function Calling Leaderboard（BFCL）",
-      "workbook_status": "样本已下载",
-      "workbook_links": [
-        "https://github.com/ShishirPatil/gorilla/tree/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
-        "https://gorilla.cs.berkeley.edu/leaderboard.html"
-      ],
-      "sources": [
-        {
-          "kind": "gh",
-          "id": "ShishirPatil/gorilla",
-          "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
-          "relation": "original",
-          "pattern": "/bfcl_eval/data/BFCL_.*\\.json$"
         }
       ]
     },

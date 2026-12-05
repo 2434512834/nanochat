@@ -54,7 +54,7 @@ class DialogueProfile:
                 self.quality["invalid_message"] += 1
                 continue
             role = message.get("role")
-            role = role if role in ("system", "user", "assistant", "tool") else "invalid"
+            role = role if role in ("system", "user", "assistant") else "invalid"
             self.roles[role] += 1
             roles.append(role)
             content = message["content"]

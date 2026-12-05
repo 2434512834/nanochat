@@ -109,7 +109,7 @@ class ChatProtocolContractTests(unittest.TestCase):
         self.assertEqual(mask[len(prefix)], 1)
 
     def test_payload_validation_still_rejects_unsupported_message_fields(self):
-        self.conversation["messages"][0]["tool_calls"] = []
+        self.conversation["messages"][0]["unsupported_field"] = []
         with self.assertRaisesRegex(ValueError, "unsupported field"):
             self.tokenizer.render_for_completion(self.conversation)
 

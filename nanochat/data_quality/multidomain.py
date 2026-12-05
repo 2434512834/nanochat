@@ -32,7 +32,6 @@ DOMAIN_NAMES = frozenset(
         "science",
         "math",
         "search",
-        "tool",
         "agent",
         "safety",
         "honesty",

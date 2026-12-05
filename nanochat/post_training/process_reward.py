@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from chat.chat_protocol import ALLOWED_ROLES
 from nanochat.common import safe_torch_load
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.model.gpt import GPT
@@ -101,8 +102,10 @@ def _messages_from_row(row, *, source):
                 raise ValueError(f"{source}: messages[{index}] must be an object")
             role = message.get("role")
             content = message.get("content")
-            if role not in {"system", "user", "tool", "assistant"} or not isinstance(content, str):
-                raise ValueError(f"{source}: messages[{index}] needs role and string content")
+            if not isinstance(role, str) or role not in ALLOWED_ROLES:
+                raise ValueError(f"{source}: messages[{index}].role is unsupported: {role!r}")
+            if not isinstance(content, str):
+                raise ValueError(f"{source}: messages[{index}].content must be a string")
             normalized.append({"role": role, "content": content})
         if normalized[-1]["role"] == "assistant":
             normalized = normalized[:-1]

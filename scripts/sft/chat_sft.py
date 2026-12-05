@@ -1450,7 +1450,7 @@ def main(resources):
             )
 
             # Apply the loss mask from render_conversation (mask=1 for assistant completions,
-            # mask=0 for user prompts, structural tokens, and tool outputs). mask[1:] aligns
+            # mask=0 for user prompts and structural tokens). mask[1:] aligns
             # with targets (shifted by 1). Unmasked positions get -1 (ignore_index).
             mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
             mask_targets = mask_tensor[:, 1:].to(device=device)

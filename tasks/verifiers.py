@@ -206,7 +206,7 @@ class JsonObjectVerifier:
                 if key not in value:
                     raise ValueError(f"missing key: {key}")
                 # In Python, bool subclasses int. JSON schema semantics do not:
-                # a tool argument declared as integer must reject true/false.
+                # an argument declared as integer must reject true/false.
                 expected_types = (
                     expected_type if isinstance(expected_type, tuple) else (expected_type,)
                 )

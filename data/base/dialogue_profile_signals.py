@@ -264,7 +264,7 @@ class Signals:
             dialogue_flags.add("empty_dialogue")
         for index, message in enumerate(messages, 1):
             role = message.get("role") if isinstance(message, dict) else None
-            valid_role = role in ("system", "user", "assistant", "tool")
+            valid_role = role in ("system", "user", "assistant")
             metrics["roles", role if valid_role else "invalid"] += 1
             valid_role_order = role in ("user", "assistant") or (role == "system" and index == 1)
             content = message.get("content") if isinstance(message, dict) else None
@@ -272,10 +272,8 @@ class Signals:
             if not valid_role:
                 flags.add("invalid_role")
             elif not valid_role_order:
-                flags.add("tool_role" if role == "tool" else "misplaced_system")
-            if isinstance(message, dict) and message.get("tool_calls"):
-                flags.add("tool_calls")
-            if not valid_role_order or "tool_calls" in flags:
+                flags.add("misplaced_system")
+            if not valid_role_order:
                 can_render = False
             if not isinstance(content, str):
                 flags.add("invalid_message_content")
@@ -418,8 +416,9 @@ class Signals:
                     dialogue_flags.add("rendered_over_window")
         for name in sorted(dialogue_flags):
             flag(name, "dialogue")
-        if messages and len(normalized) == len(messages) and all(role in (*ROLE_LABELS, "tool")
-                                                                 for role, _ in normalized):
+        if messages and len(normalized) == len(messages) and all(
+            role in ROLE_LABELS for role, _ in normalized
+        ):
             duplicate_keys.append(("normalized", normalized_dialogue_key(normalized), ""))
         duplicate_keys.extend(("question_answer", question, answer) for question, answer in pairs)
         return duplicate_keys

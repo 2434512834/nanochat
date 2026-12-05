@@ -809,7 +809,6 @@ def main():
             artifact_paths["P0 manifest input"] = args.p0_manifest
         ensure_distinct_paths(artifact_paths)
         validate_output_target(output_path, overwrite=args.overwrite)
-    # Capability evaluation scores model output, not calculator-assisted output.
     engine = Engine(model, tokenizer)
 
     # Run all the task evaluations sequentially

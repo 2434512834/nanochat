@@ -405,7 +405,7 @@ class ContinuousBatchingEngine:
             frequency_penalty=frequency_penalty,
             rng=rng,
             # Sampling penalties apply only to generated output, never to the
-            # request prompt or its ChatML/tool protocol controls.
+            # request prompt or its ChatML protocol controls.
             current_tokens=[],
             stop_token_ids=self._normalize_stop_token_ids(stop_token_ids),
             admission_barrier=_admission_barrier,

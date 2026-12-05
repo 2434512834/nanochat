@@ -23,7 +23,7 @@
       "local_default_pretokenizer": "qwen3",
       "local_default_pipeline": "NFC -> Qwen3 regex -> BPE mergeable ranks.",
       "qwen3_regex_pretokenizer": "qwen3",
-      "special_tokens": "Uses nanochat TOKENIZER_ADDED_TOKENS, including tool, think, and FIM control tokens."
+      "special_tokens": "Uses nanochat TOKENIZER_ADDED_TOKENS, including think and FIM control tokens."
     },
     "presets": [
       {

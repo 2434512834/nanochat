@@ -1142,20 +1142,12 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             raise ValueError(
                 f"field 'model' must equal the deployed model {self.nanochat_server.openai_model!r}"
             )
-        unsupported = sorted(
-            field
-            for field in (
-                "tools",
-                "tool_choice",
-                "response_format",
-                "nanochat_structured_retries",
-                "reasoning",
-                "reasoning_effort",
-                "nanochat_reasoning",
-                "nanochat_auto_select",
-            )
-            if field in payload
-        )
+        allowed_fields = {
+            "model", "messages", "max_completion_tokens", "max_tokens", "temperature",
+            "top_k", "top_p", "logits_softcap", "repetition_penalty", "presence_penalty",
+            "frequency_penalty", "seed", "stop", "stream", "n", "session_id",
+        }
+        unsupported = sorted(payload.keys() - allowed_fields)
         if unsupported:
             raise ValueError("unsupported OpenAI request field(s): " + ", ".join(unsupported))
         if "max_completion_tokens" in payload and "max_tokens" in payload:

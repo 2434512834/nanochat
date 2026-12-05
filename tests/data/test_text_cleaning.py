@@ -120,10 +120,11 @@ def test_local_sft_rejects_invalid_text_before_cleanup(char):
 
 def test_local_sft_rejects_unsupported_message_fields_and_options():
     record = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}
-    record["messages"][1]["tool_calls"] = []
-    with pytest.raises(ValueError, match="message 1: tool_calls"):
+
+    record["messages"][1]["unsupported_field"] = []
+    with pytest.raises(ValueError, match="message 1: unsupported_field"):
         normalize_record(record)
-    del record["messages"][1]["tool_calls"]
+    del record["messages"][1]["unsupported_field"]
     record["sft_options"] = {"truncaton": "error"}
     with pytest.raises(ValueError, match="sft_options fields: truncaton"):
         normalize_record(record)

@@ -542,7 +542,7 @@ class TokenizerRuntime(ChatProtocolMixin):
 
         tiktoken stores every atomic token in one internal special-token table.
         This public contract preserves the Qwen3 distinction: structural ChatML
-        tokens are special, while tool/FIM/think markers are ordinary added
+        tokens are special, while FIM/think markers are ordinary added
         tokens. The default encode path recognizes every descriptor atomically,
         matching Qwen3; payload renderers use the explicit ordinary-text path.
         """

@@ -124,8 +124,6 @@ def normalize_messages(raw_messages, simplified, *, ignored_rules=(), observed=N
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise ValueError("invalid_message")
         role = message.get("role")
-        if message.get("tool_calls") or role == "tool":
-            raise ValueError("unsupported_tool_dialogue")
         if role not in ("user", "assistant") and not (index == 0 and role == "system"):
             raise ValueError("invalid_role_order")
         try:

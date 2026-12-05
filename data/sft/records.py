@@ -44,7 +44,7 @@ ROLE_KEYS = ("role", "from", "speaker", "角色", "身份")
 CONTENT_KEYS = ("content", "value", "text", "内容", "文本", "消息")
 REASONING_CONTENT_KEY = "reasoning_content"
 MESSAGE_ALIASES = set(ROLE_KEYS + CONTENT_KEYS)
-SFT_OPTION_FIELDS = {"truncation", "allow_undeclared_tools", "source"}
+SFT_OPTION_FIELDS = {"truncation", "source"}
 INPUT_KEYS = ("input", "输入", "上下文", "context")
 INSTRUCTION_KEYS = ("instruction", "指令", "任务")
 PROMPT_KEYS = ("prompt", "question", "query", "问题", "提问", "问")
@@ -146,11 +146,6 @@ def normalize_sft_options(options, source="<record>"):
     if truncation not in {"truncate", "error"}:
         raise ValueError(f"{source}: sft_options.truncation must be 'truncate' or 'error'")
     normalized = {"truncation": truncation}
-    allow_undeclared_tools = options.get("allow_undeclared_tools", False)
-    if not isinstance(allow_undeclared_tools, bool):
-        raise ValueError(f"{source}: sft_options.allow_undeclared_tools must be a boolean")
-    if allow_undeclared_tools:
-        normalized["allow_undeclared_tools"] = True
     if "source" in options:
         if not isinstance(options["source"], str) or not options["source"].strip():
             raise ValueError(f"{source}: sft_options.source must be non-empty text")
