@@ -1,5 +1,7 @@
 """Neural-network building blocks for the dense GPT model."""
 
+from contextlib import contextmanager
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -29,9 +31,36 @@ class RMSNorm(nn.Module):
 class Linear(nn.Linear):
     """Linear layer with FP32 master weights and activation-dtype matmuls."""
 
+    bf16_autocast = False
+
     def forward(self, x):
+        if (
+            self.bf16_autocast and self.training and torch.is_grad_enabled()
+            and x.dtype == torch.bfloat16 and self.weight.dtype == torch.float32
+        ):
+            with torch.autocast(x.device.type, dtype=torch.bfloat16):
+                return F.linear(x, self.weight, self.bias)
         bias = None if self.bias is None else _cast_if_needed(self.bias, x.dtype)
         return F.linear(x, _cast_if_needed(self.weight, x.dtype), bias)
+
+
+def enable_bf16_linear_autocast(model, *, loss_impl):
+    for module in model.modules():
+        if isinstance(module, Linear):
+            module.bf16_autocast = True
+    if loss_impl in {"chunked", "chunked_valid_only"}:
+        # Sharing the cast within one backward would aggregate the chunks'
+        # head gradients in BF16 before converting them to FP32.
+        model.lm_head.bf16_autocast = False
+
+
+@contextmanager
+def bf16_linear_autocast_step(device_type):
+    # Keep the cache alive across microbatches while only enabling autocast
+    # inside Linear. The loss, other forward ops and backward use their usual dtypes.
+    with torch.autocast(device_type, dtype=torch.bfloat16, cache_enabled=True):
+        with torch.autocast(device_type, enabled=False):
+            yield
 
 
 def swiglu_hidden_size(n_embd, hidden_mult=None):

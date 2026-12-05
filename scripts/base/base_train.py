@@ -86,6 +86,7 @@ from nanochat.fingerprints import (
 )
 from nanochat.model.flash_attention import explain_attention_backend
 from nanochat.model.gpt import GPT
+from nanochat.model.gpt_components import bf16_linear_autocast_step, enable_bf16_linear_autocast
 from nanochat.model.gpt_config import GPTConfig
 from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
 from nanochat.runtime.training_runtime import (
@@ -190,6 +191,11 @@ parser.add_argument(
     default="off",
     choices=HARDWARE_PRESETS,
     help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+)
+parser.add_argument(
+    "--bf16-linear-autocast",
+    action="store_true",
+    help="experimentally cache FP32 Linear casts in BF16 CUDA training with full loss and no activation checkpointing",
 )
 parser.add_argument(
     "--distributed-backend",
@@ -1306,6 +1312,10 @@ def main(resources):
         raise SystemExit("FSDP2 requires torchrun, including CPU/world_size=1 diagnostic runs")
     if fsdp2_enabled and device_type == "mps":
         raise SystemExit("FSDP2 is only enabled for CUDA or CPU, not MPS")
+    if args.bf16_linear_autocast and (
+        fsdp2_enabled or device_type != "cuda" or COMPUTE_DTYPE != torch.bfloat16
+    ):
+        raise SystemExit("--bf16-linear-autocast requires non-FSDP2 BF16 CUDA training")
     if not fsdp2_enabled and args.optimizer_impl == "adamw" and ddp_world_size > 1:
         raise SystemExit("Multi-rank standard AdamW requires --distributed-backend=fsdp2")
     master_process = ddp_rank == 0  # this process will do logging, checkpointing etc.
@@ -2430,6 +2440,14 @@ def main(resources):
         )
     elif args.loss_impl == "liger_fused":
         print0("Liger fused linear cross entropy: enabled")
+    if args.bf16_linear_autocast:
+        if args.loss_impl != "full" or args.activation_checkpointing:
+            raise SystemExit(
+                "--bf16-linear-autocast requires --loss-impl=full and activation checkpointing disabled; "
+                "checkpoint recomputation can invalidate the cache between microbatches"
+            )
+        enable_bf16_linear_autocast(model, loss_impl=args.loss_impl)
+        print0("Experimental BF16 Linear autocast enabled")
     orig_model = model  # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
     orig_model.prepare_context(args.max_seq_len)
     if args.compile:
@@ -4034,7 +4052,11 @@ def main(resources):
         )
         loss_weight_sum = train_loss_sum.clone() if variable_loss_denominator else None
         eos_token_id = tokenizer.get_eos_token_id()
-        try:
+        with ExitStack() as step_context:
+            if fsdp2_enabled:
+                step_context.callback(orig_model.set_requires_gradient_sync, True, recurse=True)
+            if args.bf16_linear_autocast:
+                step_context.enter_context(bf16_linear_autocast_step(device_type))
             for micro_step in range(grad_accum_steps):
                 if batch_digest is not None:
                     for tensor in (x, y):
@@ -4123,9 +4145,6 @@ def main(resources):
                     dataloader_state_dict = dataloader_pending_state_dict
                     x, y, dataloader_pending_state_dict = next(train_loader)
                 data_wait_time += time.time() - data_t0
-        finally:
-            if fsdp2_enabled:
-                orig_model.set_requires_gradient_sync(True, recurse=True)
         batch_fingerprint = "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
         nominal_local_tokens = target_tokens_per_micro_rank * grad_accum_steps
         if variable_loss_denominator:
