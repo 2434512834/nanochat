@@ -58,6 +58,7 @@ _PRETRAIN_OPTIONAL_MANIFEST_FIELDS = {
     "reserved_token_strings_policy",
     "fim",
     "governance_catalog",
+    "txt_chunk_chars",
 }
 
 
@@ -161,8 +162,12 @@ def validate_pretrain_text_parquet_manifest(
         or any(not part for part in text_field.split("."))
     ):
         raise ValueError("custom pretrain manifest text_field must be a non-empty dotted path")
-    if manifest.get("txt_mode") not in {"document", "line"}:
-        raise ValueError("custom pretrain manifest txt_mode must be 'document' or 'line'")
+    if manifest.get("txt_mode") not in {"document", "line", "paragraph", "chunk"}:
+        raise ValueError("custom pretrain manifest has an invalid txt_mode")
+    if manifest["txt_mode"] == "chunk":
+        _manifest_int(manifest, "txt_chunk_chars", minimum=1)
+    elif "txt_chunk_chars" in manifest:
+        raise ValueError("custom pretrain manifest txt_chunk_chars requires chunk mode")
     train_documents = _manifest_int(manifest, "train_documents", minimum=1)
     validation_documents = _manifest_int(manifest, "validation_documents", minimum=1)
     duplicates_removed = _manifest_int(manifest, "duplicates_removed")
@@ -358,6 +363,8 @@ def validate_pretrain_text_parquet_manifest(
     }
     if governance_catalog is not None:
         identity["governance_catalog"] = governance_catalog
+    if "txt_chunk_chars" in manifest:
+        identity["txt_chunk_chars"] = manifest["txt_chunk_chars"]
     return identity
 
 

@@ -55,9 +55,13 @@ SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--loca
 转换后的对话用默认的 `auto` 或 `messages` 格式读取。RLVR 的 Parquet 保留提示词、判分规则和过程检查，
 可用 `--task-train`、`--task-val` 读取。验证集可用相同命令单独转换。
 
-`data.base.prepare_pretrain_data` 统一处理 UTF-8 文本、JSON 和 JSONL，完成规范化、精确去重、稳定训练/验证划分、流式 Parquet 分片、发布前复验和带回滚的发布切换。
+`data.base.prepare_pretrain_data` 接受 UTF-8 TXT、CSV、JSON、JSONL、JSONL.GZ 和 Parquet。结构化输入用 `--text-field` 指定文本列或嵌套字段，默认是 `text`。CSV 需要表头。JSON 数组逐条读取，`data`、`train`、`examples`、`rows` 容器中的数组会暂存到临时文件，以处理容器字段之后的其他顶层字段。
 
-源文件的 SHA256 在读取原始字节时同步计算，发布前复查文件元信息并重新发现输入文件。需要在发布前再次读取源文件、核对完整 SHA256 时，可加 `--verify-source-hash`。
+TXT 默认保持一文件一文档。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。转换完成规范化、精确去重、稳定训练/验证划分和流式 Parquet 分片，发布前校验输出。
+
+BASE 对话、SFT 和 RLVR 转换也使用共享读取层。CSV 中本应为对象或数组的字段用 JSON 表示，例如 `messages` 或 `verifier`。训练继续读取各阶段的标准产物。HF 仓库文件按已有哈希校验机制续传，工作簿采集器的直连 HTTP 下载凭强 ETag 和 Range 续传。
+
+顺序格式读取时同步计算源文件 SHA256。Parquet 通过固定的文件句柄顺序计算哈希，再分批解码。发布前复查文件元信息和输入文件集合。加 `--verify-source-hash` 可在发布前重新读取源文件并核对完整 SHA256。
 
 ```bash
 python -m data.base.prepare_pretrain_data \

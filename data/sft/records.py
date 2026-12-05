@@ -5,7 +5,13 @@ import os
 from pathlib import Path
 
 from data.parquet_records import iter_records as iter_parquet_records
-from nanochat.fingerprints import strict_json_loads
+from data.raw_records import (
+    JSON_WRAPPERS,
+    STRUCTURED_SUFFIXES,
+    decode_csv_fields,
+    first_json_wrapper,
+    iter_structured_rows,
+)
 from data.text_cleaning import (
     DEFAULT_SFT_TEXT_PROFILE,
     normalize_text_content,
@@ -55,7 +61,7 @@ def load_records(path):
     return [row for _, row in iter_records(path)]
 
 
-def iter_records(path, *, exclude_path=None):
+def iter_records(path, *, exclude_path=None, allow_raw_parquet=False):
     path = os.fspath(path)
     if exclude_path is not None and Path(path).resolve() == exclude_path:
         return
@@ -63,40 +69,32 @@ def iter_records(path, *, exclude_path=None):
         raise FileNotFoundError(path)
     if os.path.isdir(path):
         for name in sorted(os.listdir(path)):
-            if name.endswith((".json", ".jsonl", ".parquet")):
-                yield from iter_records(os.path.join(path, name), exclude_path=exclude_path)
+            if name.lower().endswith(STRUCTURED_SUFFIXES):
+                yield from iter_records(
+                    os.path.join(path, name), exclude_path=exclude_path,
+                    allow_raw_parquet=allow_raw_parquet,
+                )
         return
-    if path.endswith(".parquet"):
-        yield from iter_parquet_records(path, stage="sft", source=path)
+    if path.lower().endswith(".parquet"):
+        yield from iter_parquet_records(path, stage="sft", source=path, allow_raw=allow_raw_parquet)
         return
-    if path.endswith(".jsonl"):
-        with open(path, "rb") as f:
-            for line_number, line in enumerate(f, start=1):
-                line = line.strip()
-                if line:
-                    source = f"{path}:{line_number}"
-                    yield source, strict_json_loads(line, source=source)
+    if path.lower().endswith(".csv"):
+        for source, row in iter_structured_rows(path):
+            yield source, decode_csv_fields(row, (*MESSAGE_LIST_KEYS, "sft_options"), source=source)
         return
-    if path.endswith(".json"):
-        with open(path, "rb") as f:
-            obj = strict_json_loads(f.read(), source=path)
-        if isinstance(obj, list):
-            yield from ((f"{path}:{i}", row) for i, row in enumerate(obj, start=1))
-            return
-        if isinstance(obj, dict):
-            for key in ("data", "train", "examples", "rows"):
-                if isinstance(obj.get(key), list):
-                    yield from ((f"{path}:{i}", row) for i, row in enumerate(obj[key], start=1))
-                    return
-            if has_any_key(obj, MESSAGE_LIST_KEYS) or has_any_key(obj, OUTPUT_KEYS):
-                yield f"{path}:1", obj
-                return
-        raise ValueError(
-            f"JSON file must contain an SFT record, list, or data/train/examples/rows: {path}"
-        )
-    raise ValueError(
-        f"Unsupported local SFT file type: {path}. Expected .json, .jsonl, .parquet, or a directory"
+    yield from iter_structured_rows(
+        path, wrappers=JSON_WRAPPERS,
+        select_wrapper=lambda row: _sft_json_wrapper(row, path),
     )
+
+
+def _sft_json_wrapper(row, path):
+    key = first_json_wrapper(row)
+    if key is not None:
+        return key
+    if has_any_key(row, MESSAGE_LIST_KEYS) or has_any_key(row, OUTPUT_KEYS):
+        return None
+    raise ValueError(f"JSON file must contain an SFT record, list, or data/train/examples/rows: {path}")
 
 
 def normalize_record(

@@ -1,7 +1,6 @@
 """Clean raw multi-turn SFT data and publish disjoint training and validation files."""
 
 import argparse
-import gzip
 import json
 import math
 import sqlite3
@@ -15,11 +14,12 @@ from opencc import OpenCC
 from xlsxwriter import Workbook
 
 from data.dialogue_formats import adapt_record
+from data.raw_records import open_jsonl
+from data.sft.records import iter_records, normalize_record
+from data.text_cleaning import semantic_text_key
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
-from data.text_cleaning import semantic_text_key
-from data.sft.records import iter_records, normalize_record
 from tasks.sft.sft_audit import supervised_contexts
 
 HAN = regex.compile(r"\p{Script=Han}")
@@ -47,9 +47,8 @@ def dialogue_language_rejection(messages, simplified):
 
 
 def iter_raw(path):
-    if path.name.endswith((".jsonl", ".jsonl.gz")):
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rb") as handle:
+    if path.name.lower().endswith((".jsonl", ".jsonl.gz")):
+        with open_jsonl(path) as handle:
             for number, line in enumerate(handle, 1):
                 source = f"{path}:{number}"
                 if not line.strip():
@@ -61,20 +60,8 @@ def iter_raw(path):
                     yield source, None, "invalid_json"
                     continue
                 yield source, row, None
-    elif path.suffix == ".parquet":
-        import pyarrow.parquet as pq
-
-        with pq.ParquetFile(path) as parquet:
-            if (parquet.schema_arrow.metadata or {}).get(b"nanochat.record_schema") is None:
-                number = 0
-                for batch in parquet.iter_batches(batch_size=1024):
-                    for row in batch.to_pylist():
-                        number += 1
-                        yield f"{path}:{number}", row, None
-                return
-        yield from ((source, row, None) for source, row in iter_records(path))
     else:
-        yield from ((source, row, None) for source, row in iter_records(path))
+        yield from ((source, row, None) for source, row in iter_records(path, allow_raw_parquet=True))
 
 
 def normalize_dialogue(raw, source_format, source, counts):

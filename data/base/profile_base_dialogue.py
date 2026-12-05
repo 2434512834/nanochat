@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 import zlib
 
+from data.raw_records import STRUCTURED_SUFFIXES
 from data.base.dialogue_profile_reader import iter_profile_records
 from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank_correlation, language_detector
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
@@ -152,7 +153,7 @@ def inputs_for(args):
         path = path.resolve(strict=True)
         if path in seen:
             raise ValueError(f"input already supplied: {path}")
-        if not path.is_file() or not path.name.endswith((".json", ".jsonl", ".jsonl.gz", ".parquet")):
+        if not path.is_file() or not path.name.lower().endswith(STRUCTURED_SUFFIXES):
             raise ValueError(f"expected a JSON, JSONL, JSONL.GZ or dialogue Parquet file: {path}")
         seen.add(path)
         size, digest, identity = input_fingerprint(path)

@@ -279,23 +279,87 @@ def download_full(source, output, timeout, token, workers):
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and size is not None and target.stat().st_size == size:
             continue
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-            temp = Path(stream.name)
-            try:
-                with hub._open_url(url, hub._headers(None), timeout) as response:
-                    length = response.headers.get("Content-Length")
-                    expected_size = size if size is not None else int(length) if length else None
-                    head = response.read(65536)
-                    describe_payload(head, path, response.headers.get_content_type(), False)
-                    stream.write(head)
-                    shutil.copyfileobj(response, stream)
-                stream.close()
-                if expected_size is not None and temp.stat().st_size != expected_size:
-                    raise ValueError(f"size mismatch for {path}")
-                temp.replace(target)
-            finally:
-                temp.unlink(missing_ok=True)
+        download_http_file(url, target, timeout, expected_size=size)
     return 0
+
+
+def download_http_file(url, target, timeout, *, expected_size=None):
+    """Resume a direct download when the server supplies a strong ETag."""
+    partial = target.with_name(target.name + ".partial")
+    state = target.with_name(target.name + ".partial.json")
+    for path in (partial, state):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"unsafe download state path: {path}")
+
+    def reset():
+        state.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
+
+    try:
+        saved = json.loads(state.read_bytes())
+    except (FileNotFoundError, ValueError):
+        saved = None
+    etag = saved.get("etag") if isinstance(saved, dict) and saved.get("url") == url else None
+    if not isinstance(etag, str) or not re.fullmatch(r'"[^"]*"', etag):
+        etag = None
+    offset = partial.stat().st_size if partial.exists() and etag else 0
+    if expected_size is not None and offset >= expected_size:
+        offset = 0
+    headers = hub._headers(None, {"Accept-Encoding": "identity"})
+    if offset:
+        headers.update({"Range": f"bytes={offset}-", "If-Range": etag})
+    try:
+        response = hub._open_url(url, headers, timeout)
+    except HTTPError as exc:
+        if not offset or exc.code != 416:
+            raise
+        exc.close()
+        reset()
+        return download_http_file(url, target, timeout, expected_size=expected_size)
+    with response:
+        length = response.headers.get("Content-Length")
+        length = int(length) if length is not None else None
+        response_etag = response.headers.get("ETag")
+        if length is not None and length < 0:
+            raise ValueError(f"invalid Content-Length for {target}")
+        if response.status == 206 and offset:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+            if not match:
+                raise ValueError(f"invalid Content-Range for {target}")
+            start, end, total = map(int, match.groups())
+            if (
+                not (start == offset <= end == total - 1)
+                or (expected_size is not None and expected_size != total)
+                or (length is not None and length != total - offset)
+                or (response_etag is not None and response_etag != etag)
+            ):
+                raise ValueError(f"invalid resumed response for {target}")
+        elif response.status == 200:
+            offset = 0
+            reset()
+            total = expected_size if expected_size is not None else length
+            if expected_size is not None and length is not None and expected_size != length:
+                raise ValueError(f"size mismatch for {target}")
+            if response_etag and re.fullmatch(r'"[^"]*"', response_etag):
+                write_bytes(state, json.dumps({"url": url, "etag": response_etag}).encode())
+        else:
+            raise ValueError(f"unexpected HTTP {response.status} for {target}")
+        with partial.open("ab" if offset else "wb") as stream:
+            shutil.copyfileobj(response, stream, length=1024 * 1024)
+
+    size = partial.stat().st_size
+    if total is not None and size != total:
+        if size > total:
+            reset()
+        raise ValueError(f"size mismatch for {target}: {size} != {total}")
+    try:
+        with partial.open("rb") as stream:
+            describe_payload(stream.read(65536), target, response.headers.get_content_type(), False)
+    except ValueError:
+        reset()
+        raise
+    partial.replace(target)
+    state.unlink(missing_ok=True)
 
 
 def write_reports(output, results):

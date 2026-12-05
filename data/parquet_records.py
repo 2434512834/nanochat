@@ -6,6 +6,7 @@ import tempfile
 from itertools import islice
 from pathlib import Path
 
+from data.raw_records import iter_parquet_rows
 from nanochat.fingerprints import strict_json_loads
 from nanochat.report_artifacts import validate_output_target
 
@@ -83,7 +84,7 @@ def write_records(path, rows, *, stage, overwrite=False):
     return count
 
 
-def iter_records(file, *, stage, source):
+def iter_records(file, *, stage, source, allow_raw=False):
     """Read the stage's versioned schema and restore optional or JSON fields."""
     import pyarrow.parquet as pq
 
@@ -91,24 +92,24 @@ def iter_records(file, *, stage, source):
     with pq.ParquetFile(file) as parquet:
         actual = parquet.schema_arrow
         expected = record_schema(stage)
-        if not actual.equals(expected) or (actual.metadata or {}).get(
-            b"nanochat.record_schema"
-        ) != expected.metadata[b"nanochat.record_schema"]:
+        version = (actual.metadata or {}).get(b"nanochat.record_schema")
+        if allow_raw and version is None:
+            for row_number, row in enumerate(iter_parquet_rows(parquet), 1):
+                yield f"{source}:{row_number}", row
+            return
+        if not actual.equals(expected) or version != expected.metadata[b"nanochat.record_schema"]:
             raise ValueError(f"{source}: expected {stage}.v1 Parquet records")
-        row_number = 0
-        for batch in parquet.iter_batches():
-            for row in batch.to_pylist():
-                row_number += 1
-                location = f"{source}:{row_number}"
-                for key in fields:
-                    value = row.pop(key)
-                    if value is None and stage == "sft":
-                        continue
-                    if value is None:
-                        raise ValueError(f"{location}: missing {key}")
-                    row[key] = strict_json_loads(value, source=f"{location}: {key}")
-                if stage == "sft" and isinstance(row["messages"], list):
-                    for message in row["messages"]:
-                        if isinstance(message, dict) and message.get("reasoning_content") is None:
-                            message.pop("reasoning_content", None)
-                yield location, row
+        for row_number, row in enumerate(iter_parquet_rows(parquet), 1):
+            location = f"{source}:{row_number}"
+            for key in fields:
+                value = row.pop(key)
+                if value is None and stage == "sft":
+                    continue
+                if value is None:
+                    raise ValueError(f"{location}: missing {key}")
+                row[key] = strict_json_loads(value, source=f"{location}: {key}")
+            if stage == "sft" and isinstance(row["messages"], list):
+                for message in row["messages"]:
+                    if isinstance(message, dict) and message.get("reasoning_content") is None:
+                        message.pop("reasoning_content", None)
+            yield location, row

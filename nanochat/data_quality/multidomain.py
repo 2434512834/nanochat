@@ -152,8 +152,6 @@ def load_records_snapshot(
 ) -> tuple[list[dict], dict[str, object]]:
     path = Path(path)
     payload, identity = stable_file_snapshot(path)
-    records = []
-    ids = set()
     if path.suffix == ".parquet":
         rows = iter_parquet_records(io.BytesIO(payload), stage="rl", source=path)
     else:
@@ -162,16 +160,21 @@ def load_records_snapshot(
             for number, line in enumerate(payload.splitlines(), start=1)
             if line.strip()
         )
+    records = list(iter_normalized_records(rows, path=path))
+    require_unchanged_file_snapshot(path, identity)
+    return records, identity
+
+
+def iter_normalized_records(rows, *, path):
+    ids = set()
     for source, row in rows:
         record = normalize_record(row, source=source)
         if record["id"] in ids:
             raise ValueError(f"{source}: duplicate id {record['id']!r}")
         ids.add(record["id"])
-        records.append(record)
-    if not records:
+        yield record
+    if not ids:
         raise ValueError(f"{path}: no multi-domain rows")
-    require_unchanged_file_snapshot(path, identity)
-    return records, identity
 
 
 def load_records(path: str | Path) -> list[dict]:

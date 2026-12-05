@@ -1,7 +1,6 @@
 """Clean multi-turn dialogue into text JSONL for BASE Parquet preparation."""
 
 import argparse
-import gzip
 import hashlib
 import json
 import re
@@ -15,13 +14,21 @@ from tempfile import TemporaryDirectory
 import regex
 from opencc import OpenCC
 
-from data.dialogue_formats import adapt_record
 from data.base.dialogue_profile import DialogueProfile
+from data.dialogue_formats import adapt_record
+from data.raw_records import (
+    JSON_WRAPPERS,
+    STRUCTURED_SUFFIXES,
+    decode_csv_fields,
+    first_json_wrapper,
+    iter_json_rows,
+    iter_table_rows,
+    open_jsonl,
+)
+from data.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
-from data.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
-
 
 RULE_VERSION = "nanochat.base_dialogue.v3"
 ROLE_LABELS = {"system": "系统", "user": "用户", "assistant": "助手"}
@@ -33,26 +40,29 @@ CODE_SPANS = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`")
 
 
 def iter_records(path):
-    if path.suffix == ".parquet":
-        import pyarrow.parquet as pq
+    if path.suffix.lower() in (".csv", ".parquet"):
         from data.base.parquet_row_fingerprint import parquet_row_fingerprint
 
-        with pq.ParquetFile(path) as parquet:
-            index = 0
-            for batch in parquet.iter_batches(batch_size=256):
-                for row in batch.to_pylist():
-                    index += 1
-                    location = {"file": str(path), "record": index}
+        for index, row in iter_table_rows(path):
+            location = {"file": str(path), "record": index}
+            try:
+                fingerprint = parquet_row_fingerprint(row)
+            except (TypeError, ValueError, RecursionError):
+                yield location, None, None, "unsupported_parquet_value"
+            else:
+                if path.suffix.lower() == ".csv":
+                    fields = ["messages", "conversations", "conversation"]
+                    if "message_tree_id" in row:
+                        fields.append("prompt")
                     try:
-                        fingerprint = parquet_row_fingerprint(row)
-                    except (TypeError, ValueError, RecursionError):
-                        yield location, None, None, "unsupported_parquet_value"
-                    else:
-                        yield location, fingerprint, row, None
+                        decode_csv_fields(row, fields, source=f"{path}:{index}")
+                    except (ValueError, RecursionError):
+                        yield location, fingerprint, None, "invalid_json"
+                        continue
+                yield location, fingerprint, row, None
         return
-    if path.name.endswith((".jsonl", ".jsonl.gz")):
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rb") as handle:
+    if path.name.lower().endswith((".jsonl", ".jsonl.gz")):
+        with open_jsonl(path) as handle:
             for line_number, line in enumerate(handle, 1):
                 location = {"file": str(path), "line": line_number}
                 fingerprint = "sha256:" + hashlib.sha256(line).hexdigest()
@@ -68,19 +78,15 @@ def iter_records(path):
         return
 
     with path.open("rb") as handle:
-        data = handle.read(32 * 1024 * 1024 + 1)
-    if len(data) > 32 * 1024 * 1024:
-        raise ValueError(f"{path}: JSON exceeds 32 MiB; export as JSONL or Parquet for streaming")
-    try:
-        payload = strict_json_loads(data.removeprefix(b"\xef\xbb\xbf"), source=path)
-    except (ValueError, RecursionError):
-        yield {"file": str(path)}, "sha256:" + hashlib.sha256(data).hexdigest(), None, "invalid_json"
-        return
-    rows = payload if isinstance(payload, list) else [payload]
-    if rows and all(isinstance(item, str) for item in rows):
-        rows = [rows]
-    for index, raw in enumerate(rows, 1):
-        yield {"file": str(path), "record": index}, canonical_json_sha256(raw), raw, None
+        rows = iter_json_rows(
+            handle, path, group_strings=True, wrappers=JSON_WRAPPERS,
+            select_wrapper=lambda row: (
+                None if {"messages", "conversation", "instruction", "prompt"} & row.keys()
+                else first_json_wrapper(row)
+            ),
+        )
+        for index, raw in enumerate(rows, 1):
+            yield {"file": str(path), "record": index}, canonical_json_sha256(raw), raw, None
 
 
 def adapt_dialogue(raw, source_format):
@@ -417,8 +423,8 @@ def main(argv=None):
         tokenizer, _ = load_tokenizer_from_dir(args.tokenizer_dir)
     inputs = [path.resolve() for path in args.input]
     for path in inputs:
-        if not path.is_file() or not path.name.endswith((".json", ".jsonl", ".jsonl.gz", ".parquet")):
-            parser.error(f"expected an existing JSON, JSONL, JSONL.GZ or Parquet file: {path}")
+        if not path.is_file() or not path.name.lower().endswith(STRUCTURED_SUFFIXES):
+            parser.error(f"expected an existing JSON, JSONL, JSONL.GZ, CSV or Parquet file: {path}")
     if args.semantic_audit and args.semantic_audit.suffix != ".jsonl":
         parser.error("--semantic-audit requires a JSONL file")
     report = prepare(

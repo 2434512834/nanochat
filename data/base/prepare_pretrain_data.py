@@ -1,4 +1,4 @@
-"""Clean raw text/JSON data and publish nanochat ``text`` Parquet shards.
+"""Clean raw text and structured data and publish nanochat ``text`` Parquet shards.
 
 The command is deliberately local and fail-closed: it never downloads data,
 never silently skips malformed records, and publishes only after source files
@@ -24,6 +24,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from data.raw_records import JSON_WRAPPERS, STRUCTURED_SUFFIXES, iter_structured_rows
 from data.text_cleaning import normalize_pretrain_text
 from nanochat.data_loaders.dataset import (
     MAX_SHARD,
@@ -53,7 +54,7 @@ from nanochat.model.fim import FIMConfig, apply_fim, rng_for_fim
 
 SCHEMA = PRETRAIN_TEXT_PARQUET_SCHEMA
 MANIFEST_FILENAME = PRETRAIN_TEXT_PARQUET_MANIFEST
-SUPPORTED_SUFFIXES = {".txt", ".json", ".jsonl"}
+SUPPORTED_SUFFIXES = (".txt", *STRUCTURED_SUFFIXES)
 TEXT_SCHEMA = pa.schema([pa.field("text", pa.string(), nullable=False)])
 
 
@@ -90,13 +91,14 @@ def parse_args(argv=None):
             "required with --data-catalog"
         ),
     )
-    parser.add_argument("--text-field", default="text", help="JSON field, including dotted paths")
+    parser.add_argument("--text-field", default="text", help="text column or dotted object field")
     parser.add_argument(
         "--txt-mode",
-        choices=("document", "line"),
+        choices=("document", "line", "paragraph", "chunk"),
         default="document",
-        help="treat each .txt file as one document or each non-empty line as a document",
+        help="TXT boundaries: whole file, nonempty line, blank-line paragraph, or character chunk",
     )
+    parser.add_argument("--txt-chunk-chars", type=int, default=65536, help="maximum characters in chunk mode")
     parser.add_argument("--chars-per-shard", type=int, default=250_000_000)
     parser.add_argument("--row-group-size", type=int, default=1024)
     parser.add_argument("--compression-level", type=int, default=3)
@@ -165,6 +167,8 @@ def parse_args(argv=None):
         parser.error("--val-ratio must be in (0, 1)")
     if args.progress_every < 0:
         parser.error("--progress-every must be non-negative")
+    if args.txt_chunk_chars <= 0:
+        parser.error("--txt-chunk-chars must be positive")
     if not args.text_field or any(not part for part in args.text_field.split(".")):
         parser.error("--text-field must be a non-empty dotted field path")
     if bool(args.data_catalog) != bool(args.data_catalog_root):
@@ -222,12 +226,12 @@ def discover_sources(raw_paths, *, output_dir: Path):
             for candidate in sorted(path.rglob("*")):
                 if candidate.is_symlink():
                     raise ValueError(f"input directory contains a symbolic link: {candidate}")
-                if candidate.is_file() and candidate.suffix.lower() in SUPPORTED_SUFFIXES:
+                if candidate.is_file() and candidate.name.lower().endswith(SUPPORTED_SUFFIXES):
                     resolved_candidate = candidate.resolve()
                     if not _is_within(resolved_candidate, path):
                         raise ValueError(f"input file escapes its source directory: {candidate}")
                     sources.append(resolved_candidate)
-        elif path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
+        elif path.is_file() and path.name.lower().endswith(SUPPORTED_SUFFIXES):
             if path == output_dir:
                 raise ValueError("output directory must differ from every input file")
             sources.append(path)
@@ -425,13 +429,13 @@ def _catalog_conversion_context(args):
     }
 
 
-def _extract_text(record, field, *, source):
+def _extract_text(record, field, *, source, csv_column=False):
     if isinstance(record, str):
         return record
     if not isinstance(record, dict):
-        raise ValueError(f"{source}: expected a string or JSON object")
+        raise ValueError(f"{source}: expected a string or record")
     value = record
-    for part in field.split("."):
+    for part in ([field] if csv_column else field.split(".")):
         if not isinstance(value, dict) or part not in value:
             raise ValueError(f"{source}: missing text field {field!r}")
         value = value[part]
@@ -449,71 +453,74 @@ def _has_dotted_field(record, field):
     return True
 
 
-def _json_rows(payload, *, source, text_field):
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, (str, dict)):
-        if isinstance(payload, dict):
-            # A configured text field wins over generic dataset-wrapper names.
-            # This keeps records such as {"text": "...", "data": metadata}
-            # from being mistaken for a top-level dataset container.
-            if _has_dotted_field(payload, text_field):
-                return [payload]
-            wrapper_keys = [key for key in ("data", "train", "examples", "rows") if key in payload]
-            if len(wrapper_keys) > 1:
-                raise ValueError(
-                    f"{source}: ambiguous JSON dataset wrappers {wrapper_keys}; "
-                    "keep exactly one wrapper field"
-                )
-            if wrapper_keys:
-                key = wrapper_keys[0]
-                rows = payload[key]
-                if not isinstance(rows, list):
-                    raise ValueError(f"{source}: JSON field {key!r} must be a list")
-                return rows
-        return [payload]
-    raise ValueError(f"{source}: JSON root must be text, an object, or a list")
+def _json_wrapper(record, *, source, text_field):
+    if _has_dotted_field(record, text_field):
+        return None
+    keys = [key for key in JSON_WRAPPERS if key in record]
+    if len(keys) > 1:
+        raise ValueError(f"{source}: ambiguous JSON dataset wrappers {keys}; keep exactly one wrapper field")
+    if keys and not isinstance(record[keys[0]], list):
+        raise ValueError(f"{source}: JSON field {keys[0]!r} must be a list")
+    return keys[0] if keys else None
 
 
 def iter_documents(
-    path: Path, *, text_field: str, txt_mode: str, expected_signature=None, digest=None
+    path: Path, *, text_field: str, txt_mode: str, txt_chunk_chars=65536,
+    expected_signature=None, digest=None,
 ):
     signature = _source_signature(path) if expected_signature is None else expected_signature
     with _open_pinned_source(path, signature) as raw:
+        if path.suffix.lower() == ".parquet":
+            if digest is not None:
+                for chunk in iter(lambda: raw.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                raw.seek(0)
+            for source, row in iter_structured_rows(path, raw=raw):
+                yield source, _extract_text(row, text_field, source=source)
+            return
         source_bytes = _SourceBytes(raw, digest)
-        with io.TextIOWrapper(io.BufferedReader(source_bytes), encoding="utf-8") as handle:
-            yield from _iter_text_documents(handle, path, text_field=text_field, txt_mode=txt_mode)
+        with io.BufferedReader(source_bytes) as handle:
+            if path.suffix.lower() == ".txt":
+                with io.TextIOWrapper(handle, encoding="utf-8") as text:
+                    yield from _iter_txt_documents(text, path, txt_mode, txt_chunk_chars)
+            else:
+                rows = iter_structured_rows(
+                    path, raw=handle, wrappers=JSON_WRAPPERS,
+                    select_wrapper=lambda row: _json_wrapper(row, source=path, text_field=text_field),
+                )
+                for source, row in rows:
+                    yield source, _extract_text(
+                        row, text_field, source=source, csv_column=path.suffix.lower() == ".csv",
+                    )
         if source_bytes.bytes_read != signature[2]:
             raise RuntimeError(f"source byte count changed while reading: {path}")
 
 
-def _iter_text_documents(handle, path, *, text_field, txt_mode):
-    suffix = path.suffix.lower()
-    if suffix == ".txt":
-        if txt_mode == "document":
-            yield str(path), handle.read()
-        else:
-            for line_number, line in enumerate(handle, start=1):
-                # Keep the document's layout apart from the universal newline record separator.
-                line = line.removesuffix("\n")
-                if line.strip():
-                    yield f"{path}:{line_number}", line
-        return
-    if suffix == ".jsonl":
-        for line_number, line in enumerate(handle, start=1):
-            if not line.strip():
-                continue
-            source = f"{path}:{line_number}"
-            row = strict_json_loads(line, source=source)
-            yield source, _extract_text(row, text_field, source=source)
-        return
-    payload = strict_json_loads(handle.read(), source=path)
-    for index, row in enumerate(
-        _json_rows(payload, source=str(path), text_field=text_field),
-        start=1,
-    ):
-        source = f"{path}:{index}"
-        yield source, _extract_text(row, text_field, source=source)
+def _iter_txt_documents(handle, path, mode, chunk_chars):
+    if mode == "document":
+        yield str(path), handle.read()
+    elif mode == "chunk":
+        if chunk_chars <= 0:
+            raise ValueError("TXT chunk size must be positive")
+        for index, chunk in enumerate(iter(lambda: handle.read(chunk_chars), ""), 1):
+            if chunk.strip():
+                yield f"{path}:{index}", chunk
+    elif mode == "line":
+        for index, line in enumerate(handle, 1):
+            if line.strip():
+                yield f"{path}:{index}", line.removesuffix("\n")
+    else:
+        paragraph = []
+        for index, line in enumerate(handle, 1):
+            if line.strip():
+                if not paragraph:
+                    start = index
+                paragraph.append(line)
+            elif paragraph:
+                yield f"{path}:{start}", "".join(paragraph).removesuffix("\n")
+                paragraph.clear()
+        if paragraph:
+            yield f"{path}:{start}", "".join(paragraph).removesuffix("\n")
 
 class ExactDeduplicator:
     def __init__(self, path: Path, enabled: bool):
@@ -672,6 +679,7 @@ def _write_sources(
         file_digest = hashlib.sha256()
         for source, raw_text in iter_documents(
             path, text_field=args.text_field, txt_mode=args.txt_mode,
+            txt_chunk_chars=args.txt_chunk_chars,
             expected_signature=source_signatures[path], digest=file_digest,
         ):
             counters["source_documents"] += 1
@@ -1101,6 +1109,7 @@ def main(argv=None):
             "source_documents": counters["source_documents"],
             "text_field": args.text_field,
             "txt_mode": args.txt_mode,
+            **({"txt_chunk_chars": args.txt_chunk_chars} if args.txt_mode == "chunk" else {}),
             "normalization": "strict-utf8+line-endings+NFC+layout-preserved",
             "reserved_token_strings_removed": True,
             "reserved_token_strings_policy": "escape_angle_brackets_v1",
