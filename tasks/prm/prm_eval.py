@@ -144,14 +144,29 @@ def evaluate_process_reward_model(
                 summary["correct"] += int(correct)
                 trajectory = example.get("trajectory")
                 if trajectory is not None:
-                    expected, predicted = first_error.get(trajectory, (None, None))
+                    expected, predicted, unverifiable = first_error.get(
+                        trajectory, (None, None, False)
+                    )
                     if expected is None and audit_label == "introduces_error":
                         expected = example["id"]
+                        unverifiable = example.get("has_prior_unverifiable_step", False)
                     if predicted is None and probability < 0.5:
                         predicted = example["id"]
-                    first_error[trajectory] = (expected, predicted)
+                    first_error[trajectory] = (expected, predicted, unverifiable)
         cursor += len(examples)
     denom = max(total, 1)
+    # Coverage is measured among evaluated trajectories with a labeled error.
+    labeled_errors = [
+        (expected, predicted, unverifiable)
+        for expected, predicted, unverifiable in first_error.values()
+        if expected is not None
+    ]
+    unverifiable_trajectories = sum(unverifiable for _, _, unverifiable in labeled_errors)
+    localizable = len(labeled_errors) - unverifiable_trajectories
+    exact_matches = sum(
+        expected == predicted and not unverifiable
+        for expected, predicted, unverifiable in labeled_errors
+    )
     model.train()
     return {
         "loss": sum(losses) / denom,
@@ -160,14 +175,14 @@ def evaluate_process_reward_model(
         "examples": total,
         "audit_labels": audit_results,
         "first_error": {
-            "trajectories_with_labeled_error": sum(
-                expected is not None for expected, _ in first_error.values()
-            ),
-            "exact_matches": sum(
-                expected is not None and expected == predicted
-                for expected, predicted in first_error.values()
-            ),
+            "trajectories_with_labeled_error": len(labeled_errors),
+            "exact_matches": exact_matches,
         },
+        "first_error_localization_coverage": (
+            localizable / len(labeled_errors) if labeled_errors else None
+        ),
+        "first_error_unverifiable_trajectories": unverifiable_trajectories,
+        "first_error_exact_match_rate": exact_matches / localizable if localizable else None,
         **process_reward_metrics(
             torch.cat(probability_batches).reshape(-1).tolist() if probability_batches else [],
             torch.cat(label_batches).reshape(-1).tolist() if label_batches else [],

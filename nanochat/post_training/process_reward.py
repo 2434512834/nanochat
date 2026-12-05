@@ -146,9 +146,11 @@ def _step_label(step, *, source):
         if not isinstance(audit_label, str) or audit_label not in _STEP_LABELS:
             raise ValueError(f"{source}: unsupported audit_label")
         expected = _STEP_LABELS[audit_label]
-        if expected is None:
-            return None
         for key in ("label", "correct"):
+            if expected is None:
+                if step.get(key) is not None:
+                    raise ValueError(f"{source}: {key} conflicts with audit_label=unverifiable")
+                continue
             if key in step and _normalize_label(step[key], source=source) != expected:
                 raise ValueError(f"{source}: {key} conflicts with audit_label")
         return expected
@@ -180,6 +182,7 @@ def normalize_process_records(path):
             if not isinstance(steps, list) or not steps:
                 raise ValueError(f"{source}: steps must be a non-empty list")
             prefix = ""
+            has_prior_unverifiable_step = False
             for step_index, step in enumerate(steps):
                 if not isinstance(step, Mapping):
                     raise ValueError(f"{source}: steps[{step_index}] must be an object")
@@ -192,6 +195,7 @@ def normalize_process_records(path):
                 response = _append_process_step(step_prefix, text)
                 prefix = response
                 if label is None:
+                    has_prior_unverifiable_step = True
                     continue
                 example_id = str(
                     row.get("id", row.get("problem_id", f"{Path(path).stem}-{line_number}"))
@@ -204,8 +208,11 @@ def normalize_process_records(path):
                         "label": label,
                         "audit_label": step.get("audit_label"),
                         "trajectory": line_number,
+                        "has_prior_unverifiable_step": has_prior_unverifiable_step,
                     }
                 )
+                if step.get("audit_label") is None:
+                    has_prior_unverifiable_step = True
     if not examples:
         raise ValueError(f"{path}: no process reward examples")
     return examples

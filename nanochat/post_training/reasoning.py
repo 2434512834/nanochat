@@ -192,7 +192,7 @@ def with_reasoning_instruction(conversation, *, mode="on", process_steps=False):
     if process_steps:
         reasoning_text += (
             " Inside <think>, put each logical step within its own <step>...</step>"
-            " block. Put all reasoning text inside these blocks."
+            " block. A step may span multiple lines. Put all reasoning text inside these blocks."
         )
     if messages and messages[0].get("role") == "system":
         original = messages[0].get("content", "")
