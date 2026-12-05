@@ -150,12 +150,14 @@ def inputs_for(args):
     identities = []
     seen = set()
     for source, path, split in paths:
-        path = path.resolve(strict=True)
-        if path in seen:
-            raise ValueError(f"input already supplied: {path}")
+        resolved = path.resolve(strict=True)
+        if resolved in seen:
+            raise ValueError(f"input already supplied: {resolved}")
+        # Hub snapshots name symlinks by format while their blobs have no suffix.
+        path = resolved if resolved.name.lower().endswith(STRUCTURED_SUFFIXES) else path.absolute()
         if not path.is_file() or not path.name.lower().endswith(STRUCTURED_SUFFIXES):
             raise ValueError(f"expected a JSON, JSONL, JSONL.GZ or dialogue Parquet file: {path}")
-        seen.add(path)
+        seen.add(resolved)
         size, digest, identity = input_fingerprint(path)
         inputs.append({"source": source, "path": str(path), "size": size, "sha256": digest})
         if split is not None:
@@ -806,7 +808,7 @@ def main(argv=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"report already exists: {output}")
     work = output.with_name("." + output.name + ".checkpoint")
-    if work.is_symlink() or any(Path(entry["path"]).is_relative_to(work.resolve()) for entry in inputs):
+    if work.is_symlink() or any(Path(entry["path"]).resolve().is_relative_to(work.resolve()) for entry in inputs):
         raise ValueError("checkpoint must be separate from all input files")
     tokenizer = None
     args.tokenizer_identity = None

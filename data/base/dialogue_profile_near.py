@@ -4,6 +4,7 @@ from collections import Counter
 from itertools import islice
 from heapq import merge
 from itertools import groupby
+from math import ceil, floor
 from struct import iter_unpack
 
 from nanochat.data_quality.data_catalog import hashed_char_ngrams, simhash64_from_hashes
@@ -28,14 +29,16 @@ def shingle_set(blob):
 
 
 def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
+    db.create_function("near_hamming", 2, lambda a, b: (int(a, 16) ^ int(b, 16)).bit_count(),
+                       deterministic=True)
     db.executescript("""
         CREATE TEMP TABLE near_nodes (
             id INTEGER PRIMARY KEY, normalized TEXT UNIQUE, matched INTEGER NOT NULL DEFAULT 0,
             file INTEGER, cursor INTEGER, simhash TEXT, shingles BLOB
         );
         CREATE TEMP TABLE near_bands (
-            band INTEGER, value INTEGER, node INTEGER,
-            PRIMARY KEY (band, value, node)
+            band INTEGER, value INTEGER, shingle_count INTEGER, node INTEGER,
+            PRIMARY KEY (band, value, shingle_count, node)
         ) WITHOUT ROWID;
     """)
     rows = db.execute("""
@@ -66,10 +69,20 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
         counts["unique_screened_dialogues"] += 1
         value = int(simhash, 16)
         bands = [(band, (value >> (band * 8)) & 255) for band in range(BANDS)]
+        shingle_count = len(blob) // 8
+        # Both checks are necessary for a match. Apply them before the cap
+        # so early band collisions cannot crowd out viable candidates.
+        minimum = floor(shingle_count * min_jaccard)
+        maximum = min(ceil(min(shingle_count / min_jaccard, 2**63 - 1)), 2**63 - 1)
         lists = [
             [row[0] for row in db.execute(
-                "SELECT node FROM near_bands WHERE band = ? AND value = ? ORDER BY node LIMIT ?",
-                (band, byte, candidate_limit + 1),
+                """SELECT b.node FROM near_bands AS b JOIN near_nodes AS n ON n.id = b.node
+                   WHERE b.band = ? AND b.value = ? AND b.shingle_count BETWEEN ? AND ?
+                     AND 1.0 * min(b.shingle_count, ?) / max(b.shingle_count, ?) >= ?
+                     AND near_hamming(n.simhash, ?) <= ?
+                   ORDER BY b.node LIMIT ?""",
+                (band, byte, minimum, maximum, shingle_count, shingle_count, min_jaccard,
+                 simhash, max_hamming, candidate_limit + 1),
             )] for band, byte in bands
         ]
         candidates = list(islice((item for item, _ in groupby(merge(*lists))), candidate_limit + 1))
@@ -82,8 +95,6 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
                 "SELECT file, cursor, simhash, shingles FROM near_nodes WHERE id = ?", (prior,),
             ).fetchone()
             distance = (value ^ int(other_hash, 16)).bit_count()
-            if distance > max_hamming or min(len(blob), len(other_blob)) < min_jaccard * max(len(blob), len(other_blob)):
-                continue
             if current is None:
                 current = shingle_set(blob)
             previous = shingle_set(other_blob)
@@ -101,8 +112,8 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
             if len(examples) < MAX_EXAMPLES:
                 examples.append({"a": location(other_file, other_cursor), "b": location(file, cursor),
                                  "hamming": distance, "jaccard": similarity})
-        db.executemany("INSERT INTO near_bands VALUES (?, ?, ?)",
-                       ((band, byte, node) for band, byte in bands))
+        db.executemany("INSERT INTO near_bands VALUES (?, ?, ?, ?)",
+                       ((band, byte, shingle_count, node) for band, byte in bands))
     screened = counts["unique_screened_dialogues"]
     matched = db.execute("SELECT COUNT(*) FROM near_nodes WHERE matched = 1").fetchone()[0]
     return {
@@ -110,6 +121,7 @@ def screen(db, inputs, max_hamming, min_jaccard, candidate_limit):
         "method": "lexical_simhash64_banded_then_hashed_character_ngram_jaccard",
         "ngram_width": NGRAM_WIDTH, "minimum_distinct_shingles": MIN_SHINGLES, "bands": BANDS,
         "max_hamming": max_hamming, "min_jaccard": min_jaccard, "candidate_limit_per_dialogue": candidate_limit,
+        "candidate_prefilters": ["shingle_count_ratio", "simhash_hamming_distance"],
         "eligible_records": counts["eligible_records"], "unique_screened_dialogues": screened,
         "candidate_pairs_examined": counts["candidate_pairs_examined"],
         "candidate_lists_truncated": counts["candidate_lists_truncated"],

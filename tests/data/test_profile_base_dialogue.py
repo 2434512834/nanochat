@@ -438,6 +438,33 @@ def test_near_duplicate_screening_and_ngram_accounting(tmp_path):
     assert limited_near["candidate_lists_truncated"] >= 1
 
 
+def test_near_candidate_cap_ignores_impossible_band_collisions():
+    import sqlite3
+
+    from data.base.dialogue_profile_near import screen
+
+    with sqlite3.connect(":memory:") as db:
+        db.execute("""CREATE TABLE record_index (
+            file, cursor, normalized_sha256, near_simhash, near_shingles, line, record, raw_sha256
+        )""")
+        for cursor, shingle_count, simhash in (
+            (1, 20, "00ffffffffffffff"),
+            (2, 12, "0000000000000000"),
+            (3, 20, "0000000000000000"),
+            (4, 20, "0000000000000001"),
+        ):
+            blob = b"".join(value.to_bytes(8, "big") for value in range(shingle_count))
+            db.execute("INSERT INTO record_index VALUES (0, ?, ?, ?, ?, ?, NULL, 'hash')",
+                       (cursor, str(cursor), simhash, blob, cursor))
+        report = screen(db, [{"source": "fixture", "path": "fixture.jsonl"}], 7, 0.8, 1)
+
+    assert report["status"] == "screened"
+    assert report["candidate_pairs_examined"] == 1
+    assert report["confirmed_pairs"] == 1
+    assert report["examples"][0]["a"]["line"] == 3
+    assert report["examples"][0]["b"]["line"] == 4
+
+
 def test_semantic_sample_reproducibility_and_verdict_acceptance(tmp_path):
     from data.base import semantic_dialogue_audit as audit
 
