@@ -155,20 +155,15 @@ class EmptyPretrainTextError(ValueError):
     """A pretraining document has no text after normalization."""
 
 
-def validate_text_characters(text, *, source, base_policy=False):
+def validate_text_characters(text, *, source, allow_initial_bom=False):
     if not isinstance(text, str):
         raise TypeError(f"text must be a string, got {type(text).__name__}")
-    if base_policy:
-        findings = tuple(iter_format_controls(text, allow_initial_bom=True))
-        if any(not item.allowed for item in findings):
-            raise UnicodeFormatControlError(source, findings)
-        text = text.removeprefix("\ufeff")
-    if "\ufeff" in text:
-        raise ValueError(f"{source} contains an embedded Unicode BOM")
+    findings = tuple(iter_format_controls(text, allow_initial_bom=allow_initial_bom))
+    if any(not item.allowed for item in findings):
+        raise UnicodeFormatControlError(source, findings)
     if "\ufffd" in text:
         raise ValueError(f"{source} contains Unicode replacement characters")
-    invalid = invalid_control_codepoints(text, allow_cr=base_policy)
-    invalid.update(char for char in "\u202d\u202e" if char in text)
+    invalid = invalid_control_codepoints(text, allow_cr=True)
     if invalid:
         codes = ", ".join(f"U+{ord(char):04X}" for char in sorted(invalid))
         raise InvalidTextControlError(f"{source} contains unsupported control characters or surrogates: {codes}")
@@ -181,7 +176,7 @@ def normalize_pretrain_text(text):
     preserves document layout, and rejects replacement/control characters that
     would make a supposedly clean corpus ambiguous.
     """
-    validate_text_characters(text, source="pretraining document", base_policy=True)
+    validate_text_characters(text, source="pretraining document", allow_initial_bom=True)
     text = _normalize_common_text(text)
     text = unicodedata.normalize("NFC", text)
     text = escape_tokenizer_reserved_strings(text)

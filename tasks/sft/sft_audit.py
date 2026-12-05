@@ -25,6 +25,8 @@ from data.sft.records import (
     load_records,
     normalize_record,
 )
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
+from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION, iter_format_controls
 from tasks.sft_mixture_config import load_mixture_config, summarize_config
 
 AUDIT_SCHEMA = "nanochat.sft_audit.v2"
@@ -118,6 +120,10 @@ def audit_split(
     rows = []
     role_counts = Counter()
     turn_counts = Counter()
+    safety_findings = Counter()
+    format_controls = Counter()
+    safety_flagged_rows = 0
+    would_block_by_source = Counter()
     overlong = []
     duplicate_conversations = []
     seen_conversations = {}
@@ -208,8 +214,28 @@ def audit_split(
                 continue
             messages = cast(list[dict[str, str]], raw_messages)
             training_record = canonical_training_record(normalized)
+            row_findings = set()
+            row_controls = set()
             for message in messages:
                 role_counts[message["role"]] += 1
+                for field in ("content", "reasoning_content"):
+                    text = message.get(field, "")
+                    row_findings.update(
+                        (finding.category, finding.severity, finding.label)
+                        for finding in scan_text_safety(text)
+                    )
+                    row_controls.update(
+                        (finding.codepoint, finding.severity, finding.allowed)
+                        for finding in iter_format_controls(text)
+                    )
+            safety_findings.update(row_findings)
+            format_controls.update(row_controls)
+            safety_flagged_rows += bool(row_findings or row_controls)
+            if any(
+                category in BLOCKING_CATEGORIES or severity in BLOCKING_SEVERITIES
+                for category, severity, _ in row_findings
+            ):
+                would_block_by_source[str(path)] += 1
             turn_counts[len(messages)] += 1
             row_reasoning_chars = sum(len(message.get("reasoning_content", "")) for message in messages)
             reasoning_chars += row_reasoning_chars
@@ -297,6 +323,23 @@ def audit_split(
         "total_raw_records": total_raw,
         "valid_records": len(rows),
         "invalid_records": len(errors),
+        "content_safety": {
+            "scanned_records": len(rows),
+            "flagged_records": safety_flagged_rows,
+            "would_block_records": sum(would_block_by_source.values()),
+            "would_block_by_source": dict(sorted(would_block_by_source.items())),
+            "unicode_policy": UNICODE_POLICY_VERSION,
+            "blocking_severities": list(BLOCKING_SEVERITIES),
+            "blocking_categories": list(BLOCKING_CATEGORIES),
+            "findings": [
+                {"category": category, "severity": severity, "label": label, "records": count}
+                for (category, severity, label), count in sorted(safety_findings.items())
+            ],
+            "format_controls": [
+                {"codepoint": codepoint, "severity": severity, "allowed": allowed, "records": count}
+                for (codepoint, severity, allowed), count in sorted(format_controls.items())
+            ],
+        },
         "fingerprint_schema": FINGERPRINT_SCHEMA,
         "content_fingerprint": content_fingerprint,
         "errors": errors,
@@ -465,6 +508,7 @@ def build_audit_report_from_sources(
     } - already_blocked_sources
     blocking_issues = (
         train_report["invalid_records"]
+        + train_report["content_safety"]["would_block_records"]
         + len(train_report["duplicate_conversations"])
         + len(leakage["conversation_leaks"])
         + len(cross_split_prompt_leaks)
@@ -474,6 +518,7 @@ def build_audit_report_from_sources(
     if val_report:
         blocking_issues += (
             val_report["invalid_records"]
+            + val_report["content_safety"]["would_block_records"]
             + len(val_report["duplicate_conversations"])
             + val_report["conflicting_answer_prompts"]
         )

@@ -28,7 +28,7 @@ from nanochat.data_quality.unicode_controls import (
     invalid_control_codepoints,
     iter_format_controls,
 )
-from nanochat.data_quality.data_safety import scan_text_safety
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.data_quality.data_value import document_value_signals
 from nanochat.data_loaders.dataset import (
     MAX_SHARD,
@@ -768,6 +768,7 @@ def audit_split(
     content_safety_examples = []
     content_safety_doc_count = 0
     high_risk_content_safety_doc_count = 0
+    other_blocked_content_safety_doc_count = 0
     content_safety_by_category = defaultdict(int)
     content_safety_by_severity = defaultdict(int)
     data_value_flag_counts = defaultdict(int)
@@ -1057,10 +1058,12 @@ def audit_split(
                     if safety_findings:
                         content_safety_doc_count += 1
                         high_risk = any(
-                            finding.severity in {"high", "critical"} for finding in safety_findings
+                            finding.severity in BLOCKING_SEVERITIES for finding in safety_findings
                         )
                         if high_risk:
                             high_risk_content_safety_doc_count += 1
+                        elif any(finding.category in BLOCKING_CATEGORIES for finding in safety_findings):
+                            other_blocked_content_safety_doc_count += 1
                         for finding in safety_findings:
                             content_safety_by_category[finding.category] += 1
                             content_safety_by_severity[finding.severity] += 1
@@ -1313,6 +1316,7 @@ def audit_split(
             "docs": content_safety_doc_count,
             "ratio": (content_safety_doc_count / sampled_docs) if sampled_docs else 0.0,
             "high_risk_docs": high_risk_content_safety_doc_count,
+            "additional_pii_docs": other_blocked_content_safety_doc_count,
             "high_risk_ratio": (
                 high_risk_content_safety_doc_count / sampled_docs if sampled_docs else 0.0
             ),
@@ -1483,6 +1487,7 @@ def split_quality_gate(split_report):
     low_quality_ratio = low_quality_docs / sampled_docs if sampled_docs else 0.0
     reserved_token_docs = split_report["reserved_token_strings"]["docs"]
     high_risk_content_docs = split_report["content_safety"]["high_risk_docs"]
+    additional_pii_docs = split_report["content_safety"]["additional_pii_docs"]
     unicode_blocked_docs = split_report["unicode_format_controls"]["blocked_documents"]
     duplicate_blocked = duplicate_docs > 0 and duplicate_ratio >= MAX_WITHIN_SPLIT_DUPLICATE_RATIO
     low_quality_blocked = (
@@ -1492,6 +1497,7 @@ def split_quality_gate(split_report):
         split_report["empty_docs"]
         + reserved_token_docs
         + high_risk_content_docs
+        + additional_pii_docs
         + unicode_blocked_docs
         + (duplicate_docs if duplicate_blocked else 0)
         + (low_quality_docs if low_quality_blocked else 0)
@@ -1519,6 +1525,7 @@ def split_quality_gate(split_report):
         "unicode_format_control_blocked_docs": unicode_blocked_docs,
         "content_safety_docs": split_report["content_safety"]["docs"],
         "content_safety_high_risk_docs": high_risk_content_docs,
+        "content_safety_additional_pii_docs": additional_pii_docs,
         "content_safety_high_risk_blocked": high_risk_content_docs > 0,
     }
 
@@ -1692,6 +1699,8 @@ def build_audit_report(
         + val_report["reserved_token_strings"]["docs"]
         + train_report["content_safety"]["high_risk_docs"]
         + val_report["content_safety"]["high_risk_docs"]
+        + train_report["content_safety"]["additional_pii_docs"]
+        + val_report["content_safety"]["additional_pii_docs"]
         + train_report["unicode_format_controls"]["blocked_documents"]
         + val_report["unicode_format_controls"]["blocked_documents"]
     )
@@ -1809,7 +1818,8 @@ def build_audit_report(
                 else "reject_all_reserved_tokens"
             ),
             "content_safety_scanner": "nanochat.data_safety.scan_text_safety.v1",
-            "content_safety_blocking_severities": ["critical", "high"],
+            "content_safety_blocking_severities": list(BLOCKING_SEVERITIES),
+            "content_safety_blocking_categories": list(BLOCKING_CATEGORIES),
             "low_quality_template_policy": "nanochat.pretrain_low_quality_template.v1",
             "benchmark_reference_parser": "nanochat.pretrain_benchmark_records.v1",
         },

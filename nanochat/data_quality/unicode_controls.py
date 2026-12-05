@@ -1,4 +1,4 @@
-"""Versioned format-control policy for Base corpus admission."""
+"""Versioned format-control policy for training data admission."""
 
 import re
 import unicodedata
@@ -44,7 +44,7 @@ def iter_format_controls(text, *, allow_initial_bom=False):
             severity="review" if allowed else "high",
             allowed=allowed,
             offset=match.start(),
-            reason=_ALLOWED.get(char, "format control is outside the Base allowlist"),
+            reason=_ALLOWED.get(char, "format control is outside the training text allowlist"),
         )
 
 

@@ -20,6 +20,7 @@ from nanochat.runtime.checkpoint_manager import (
     normalize_parent_checkpoint,
 )
 from nanochat.common import safe_torch_load
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_quality.data_integrity import validate_pretrain_text_parquet_manifest
 from tasks.eval_artifacts import (
@@ -181,6 +182,7 @@ def _validate_audit_policy(
         "content_safety_scanner",
         "unicode_format_control_policy",
         "content_safety_blocking_severities",
+        "content_safety_blocking_categories",
         "low_quality_template_policy",
         "benchmark_reference_parser",
     }
@@ -287,8 +289,13 @@ def _validate_audit_policy(
     )
     _audit_expect(
         policy.get("content_safety_blocking_severities"),
-        ["critical", "high"],
+        list(BLOCKING_SEVERITIES),
         f"{source}.audit_policy.content_safety_blocking_severities",
+    )
+    _audit_expect(
+        policy.get("content_safety_blocking_categories"),
+        list(BLOCKING_CATEGORIES),
+        f"{source}.audit_policy.content_safety_blocking_categories",
     )
     _audit_expect(
         policy.get("low_quality_template_policy"),
@@ -523,6 +530,7 @@ def _split_p0_primitive_projection(
             "docs": content_safety.get("docs"),
             "ratio": content_safety.get("ratio"),
             "high_risk_docs": content_safety.get("high_risk_docs"),
+            "additional_pii_docs": content_safety.get("additional_pii_docs"),
             "high_risk_ratio": content_safety.get("high_risk_ratio"),
             "counts_by_category": content_safety.get("counts_by_category"),
             "counts_by_severity": content_safety.get("counts_by_severity"),
@@ -709,8 +717,13 @@ def _validate_split_quality(
         content_safety.get("high_risk_docs"),
         f"{label}.content_safety.high_risk_docs",
     )
-    if high_risk_docs > content_safety_docs:
-        raise ValueError(f"{label}.content_safety.high_risk_docs exceeds content_safety.docs")
+    additional_pii_docs = _audit_nonnegative_int(
+        content_safety.get("additional_pii_docs"),
+        f"{label}.content_safety.additional_pii_docs",
+    )
+    if high_risk_docs + additional_pii_docs > content_safety_docs:
+        raise ValueError(f"{label}.content_safety blocking documents exceed content_safety.docs")
+
     unicode = _audit_mapping(split.get("unicode_format_controls"), f"{label}.unicode_format_controls")
     unicode_docs = _audit_nonnegative_int(unicode.get("documents"), f"{label}.unicode documents")
     unicode_blocked_docs = _audit_nonnegative_int(
@@ -737,6 +750,7 @@ def _validate_split_quality(
         empty_docs
         + reserved_docs
         + high_risk_docs
+        + additional_pii_docs
         + unicode_blocked_docs
         + (duplicate_docs if duplicate_blocked else 0)
         + (low_quality_docs if low_quality_blocked else 0)
@@ -759,6 +773,7 @@ def _validate_split_quality(
         "unicode_format_control_blocked_docs": unicode_blocked_docs,
         "content_safety_docs": content_safety_docs,
         "content_safety_high_risk_docs": high_risk_docs,
+        "content_safety_additional_pii_docs": additional_pii_docs,
         "content_safety_high_risk_blocked": high_risk_docs > 0,
     }
     for field, expected in expected_values.items():

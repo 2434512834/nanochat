@@ -201,7 +201,7 @@ def normalize_role(raw_role):
 
 
 def _normalize_sft_text(text, *, source, profile):
-    validate_text_characters(text.removeprefix("\ufeff").replace("\r", "\n"), source=source)
+    validate_text_characters(text, source=source, allow_initial_bom=True)
     return normalize_text_content(text, profile=profile)
 
 

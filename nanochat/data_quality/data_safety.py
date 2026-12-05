@@ -7,6 +7,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 DATA_SAFETY_SCHEMA = "nanochat.data_safety.v1"
+BLOCKING_SEVERITIES = ("critical", "high")
+BLOCKING_CATEGORIES = ("pii",)
 SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 

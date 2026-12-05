@@ -26,7 +26,7 @@ from data.raw_records import (
     unique_json_wrapper,
 )
 from data.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
-from nanochat.data_quality.data_safety import scan_text_safety
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
 
@@ -90,8 +90,6 @@ def iter_records(path):
 
 
 def adapt_dialogue(raw, source_format):
-    if isinstance(raw, list) and source_format == "auto":
-        source_format = "lccc"
     if source_format == "auto" and isinstance(raw, dict):
         if "messages" not in raw:
             if "conversation" in raw:
@@ -111,9 +109,9 @@ def adapt_dialogue(raw, source_format):
 
 def text_rejections(content, simplified):
     findings = scan_text_safety(content)
-    if any(item.severity in {"high", "critical"} and item.category != "pii" for item in findings):
+    if any(item.severity in BLOCKING_SEVERITIES and item.category not in BLOCKING_CATEGORIES for item in findings):
         yield "high_risk_text"
-    if any(item.category == "pii" for item in findings):
+    if any(item.category in BLOCKING_CATEGORIES for item in findings):
         yield "personal_information"
     prose = CODE_SPANS.sub(" ", content)
     if simplified.convert(prose) != prose:

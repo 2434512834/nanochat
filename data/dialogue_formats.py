@@ -34,7 +34,9 @@ def oasst_tree(raw):
 
 def adapt_record(raw, source_format):
     if source_format == "auto":
-        return raw
+        if not isinstance(raw, list):
+            return raw
+        source_format = "lccc"
     if source_format == "wildchat":
         if not isinstance(raw, dict) or not isinstance(raw.get("conversation"), list):
             raise ValueError("WildChat record requires a conversation list")

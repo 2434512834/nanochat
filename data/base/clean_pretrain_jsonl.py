@@ -9,7 +9,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from nanochat.data_quality.data_safety import scan_text_safety
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import strict_json_loads
 from nanochat.report_artifacts import (
     atomic_write_json,
@@ -82,6 +82,7 @@ def main(argv=None):
         "invalid_control": 0,
         "empty_text": 0,
         "high_risk_safety": 0,
+        "personal_information": 0,
     }
     unicode_counts = {}
     unicode_examples = []
@@ -143,8 +144,11 @@ def main(argv=None):
                                 counts["empty_text"] += 1
                             continue
                         findings = scan_text_safety(normalized_text)
-                        if any(item.severity in {"high", "critical"} for item in findings):
+                        if any(item.severity in BLOCKING_SEVERITIES for item in findings):
                             counts["high_risk_safety"] += 1
+                            continue
+                        if any(item.category in BLOCKING_CATEGORIES for item in findings):
+                            counts["personal_information"] += 1
                             continue
                         candidate_chars = counts["accepted_chars"] + len(normalized_text)
                         if args.max_output_chars and candidate_chars > args.max_output_chars:

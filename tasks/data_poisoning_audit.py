@@ -17,7 +17,14 @@ def main(argv=None):
     parser.add_argument("--source-key", default="source")
     parser.add_argument("--min-cluster-size", type=int, default=5)
     parser.add_argument("--source-concentration-threshold", type=float, default=0.8)
-    parser.add_argument("--fail-on-warning", action="store_true")
+    parser.add_argument(
+        "--fail-on-warning", action="store_true",
+        help="Exit with status 2 when the scan reports a warning",
+    )
+    parser.add_argument(
+        "--fail-on-inconclusive", action="store_true",
+        help="Exit with status 2 when the scan is inconclusive",
+    )
     parser.add_argument("--pretty", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
@@ -38,7 +45,9 @@ def main(argv=None):
     )
     report["input"] = identity
     atomic_write_json(args.output, report, pretty=args.pretty, overwrite=args.overwrite)
-    if args.fail_on_warning and report["status"] != "ok":
+    if (args.fail_on_warning and report["status"] == "warning") or (
+        args.fail_on_inconclusive and report["status"] == "inconclusive"
+    ):
         raise SystemExit(2)
 
 

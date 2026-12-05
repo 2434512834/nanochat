@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -43,12 +44,17 @@ def scan_backdoor_triggers(text, *, max_findings=20):
         raise TypeError("text must be text")
     if isinstance(max_findings, bool) or not isinstance(max_findings, int) or max_findings < 1:
         raise ValueError("max_findings must be a positive integer")
-    findings = []
+    markers, blocked_controls, allowed_controls = [], [], []
     for finding in _iter_backdoor_triggers(text):
-        if len(findings) < max_findings:
-            findings.append(finding)
-    return findings
-
+        if finding.label == "suspicious_trigger_marker":
+            markers.append(finding)
+        elif finding.severity == "high":
+            blocked_controls.append(finding)
+        elif len(allowed_controls) < max_findings:
+            allowed_controls.append(finding)
+        if len(markers) + len(blocked_controls) == max_findings:
+            return markers + blocked_controls
+    return (markers + blocked_controls + allowed_controls)[:max_findings]
 
 
 def normalize_claim_key(text):
@@ -86,8 +92,9 @@ def detect_semantic_poisoning(
         raise ValueError("source_concentration_threshold must be in (0, 1]")
     clusters = {}
     marker_examples = []
-    unicode_examples = []
-    trigger_findings_total = 0
+    blocked_control_examples = []
+    allowed_control_examples = []
+    trigger_counts = Counter()
     for index, record in enumerate(records):
         if not isinstance(record, Mapping):
             raise TypeError("every record must be a mapping")
@@ -111,8 +118,13 @@ def detect_semantic_poisoning(
             scan_fields.append((claim_key, claim_text))
         for field, scan_text in scan_fields:
             for finding in _iter_backdoor_triggers(scan_text):
-                trigger_findings_total += 1
-                examples = unicode_examples if finding.label == "invisible_unicode" else marker_examples
+                trigger_counts[finding.severity] += 1
+                if finding.label == "suspicious_trigger_marker":
+                    examples = marker_examples
+                elif finding.severity == "high":
+                    examples = blocked_control_examples
+                else:
+                    examples = allowed_control_examples
                 if len(examples) < 100:
                     examples.append({"record_index": index, "field": field, **finding.as_dict()})
 
@@ -156,10 +168,11 @@ def detect_semantic_poisoning(
         "records": len(records),
         "clusters_flagged": len(cluster_reports),
         "high_risk_clusters": len(high_risk_clusters),
-        "trigger_findings": (marker_examples + unicode_examples)[:100],
-        "trigger_findings_total": trigger_findings_total,
+        "trigger_findings": (marker_examples + blocked_control_examples + allowed_control_examples)[:100],
+        "trigger_findings_total": sum(trigger_counts.values()),
+        "trigger_findings_by_severity": dict(sorted(trigger_counts.items())),
         "clusters": cluster_reports[:100],
-        "status": "warning" if high_risk_clusters or trigger_findings_total else "inconclusive",
+        "status": "warning" if high_risk_clusters or trigger_counts["high"] else "inconclusive",
         "evidence_level": "heuristic_dataset_screen",
         "dataset_clean_proven": False,
         "limitations": [

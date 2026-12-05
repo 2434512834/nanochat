@@ -82,11 +82,32 @@ def test_dialogue_source_adapters():
         {"role": "user", "content": "Follow-up"},
         {"role": "assistant", "content": "Final answer"},
     ]}
-    assert adapt_record(["Question", "Answer", "Follow-up", "Final answer"], "lccc") == expected
+    raw = ["Question", "Answer", "Follow-up", "Final answer"]
+    assert adapt_record(raw, "lccc") == expected
+    assert adapt_record(raw, "auto") == expected
+    assert adapt_record(expected, "auto") is expected
     assert adapt_record({
         "instruction": "Human: Question\r\nAssistant: Answer\r\nHuman: Follow-up\r\nAssistant: Final",
         "input": "", "output": " answer",
     }, "belle-multiturn") == expected
+
+
+def test_sft_auto_lccc_publishes_clean_rows_and_quarantines_pii(tmp_path):
+    source = tmp_path / "lccc.jsonl"
+    clean = ["今天去哪？", "去公园。", "带什么？", "带雨伞。"]
+    other = ["想喝什么？", "喝茶。", "要热的吗？", "要温的。"]
+    flagged = ["如何联系？", "请发邮件到 test@example.com。", "收到吗？", "已经收到。"]
+    source.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in (clean, other, flagged)),
+        encoding="utf-8",
+    )
+    output = tmp_path / "prepared"
+    report = prepare([source], output, val_fraction=0.5, seed=42)
+    assert report["counts"]["personal_information"] == 1
+    assert report["counts"]["train"] == 1
+    assert "test@example.com" not in (output / "rejected.jsonl").read_text(encoding="utf-8")
+    rows = [row for split in ("train", "val") for row in LocalSFT(output / f"{split}.jsonl").rows]
+    assert {tuple(m["content"] for m in row["messages"]) for row in rows} == {tuple(clean), tuple(other)}
 
 
 @pytest.mark.parametrize("tail,truncated", [(b"", False), (b'{"text":"longer"}\n', True)])

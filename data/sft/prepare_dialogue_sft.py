@@ -17,7 +17,7 @@ from data.dialogue_formats import adapt_record
 from data.raw_records import open_jsonl
 from data.sft.records import iter_records, normalize_record
 from data.text_cleaning import semantic_text_key
-from nanochat.data_quality.data_safety import scan_text_safety
+from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
 from tasks.sft.sft_audit import supervised_contexts
@@ -166,18 +166,20 @@ def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
                                 users = [m["content"] for m in messages if m["role"] == "user"]
                                 if len(users) < 2:
                                     reason = "single_turn"
-                                elif (language_reason := dialogue_language_rejection(
-                                    messages, simplified
-                                )) is not None:
-                                    reason = language_reason
-                                elif any(
-                                    finding.severity in {"high", "critical"}
-                                    for message in messages
-                                    for field in ("content", "reasoning_content")
-                                    for finding in scan_text_safety(message.get(field, ""))
-                                ):
-                                    reason = "high_risk_text"
                                 else:
+                                    findings = [
+                                        finding
+                                        for message in messages
+                                        for field in ("content", "reasoning_content")
+                                        for finding in scan_text_safety(message.get(field, ""))
+                                    ]
+                                    if any(item.category in BLOCKING_CATEGORIES for item in findings):
+                                        reason = "personal_information"
+                                    elif any(item.severity in BLOCKING_SEVERITIES for item in findings):
+                                        reason = "high_risk_text"
+                                    else:
+                                        reason = dialogue_language_rejection(messages, simplified)
+                                if reason is None:
                                     digest = canonical_json_sha256(messages)
                                     group_id = canonical_json_sha256(
                                         [seed, semantic_text_key(users[0])]

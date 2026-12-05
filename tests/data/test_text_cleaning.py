@@ -15,10 +15,10 @@ from nanochat.data_quality.unicode_controls import UnicodeFormatControlError
 from tasks.local_sft import LocalSFT, normalize_record
 
 
-@pytest.mark.parametrize("override", ["\u202d", "\u202e"])
-def test_training_text_rejects_directional_overrides(override):
-    text = f"前缀{override}abc"
-    codepoint = f"U\\+{ord(override):04X}"
+@pytest.mark.parametrize("control", ["\u200b", "\u202d", "\u202e", "\u2060", "\u2066"])
+def test_training_text_rejects_blocked_format_controls(control):
+    text = f"前缀{control}abc"
+    codepoint = f"U\\+{ord(control):04X}"
     with pytest.raises(ValueError, match=codepoint):
         normalize_pretrain_text(text)
     with pytest.raises(ValueError, match=codepoint):

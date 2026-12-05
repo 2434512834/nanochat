@@ -41,6 +41,23 @@ def test_full_unicode_audit_blocks_existing_parquet_and_rejects_old_policy(tmp_p
         load_verified_data_audit_snapshot(path, require_p0=True)
 
 
+def test_parquet_audit_blocks_medium_pii(tmp_path):
+    path = tmp_path / "shard_00000.parquet"
+    pq.write_table(pa.table({"text": ["Contact test@example.com", "Independent clean text."]}), path)
+    pq.write_table(
+        pa.table({"text": ["Validation with independent text."]}),
+        tmp_path / "shard_06542.parquet",
+    )
+    report = build_audit_report(
+        tmp_path, max_train_shards=0, max_row_groups_per_shard=0,
+        max_docs_per_split=0, max_similarity_docs_per_split=0, allow_partial_corpus=True,
+    )
+    assert not report["ok"]
+    split = report["train"]
+    assert split["content_safety"]["high_risk_docs"] == 0
+    assert split["quality_gate"]["content_safety_additional_pii_docs"] == 1
+
+
 def test_old_unicode_policy_rejected_even_with_a_valid_report_fingerprint(tmp_path):
     pq.write_table(pa.table({"text": ["明天出发去图书馆。"]}), tmp_path / "shard_00000.parquet")
     pq.write_table(pa.table({"text": ["Validation with independent text."]}), tmp_path / "shard_06542.parquet")
