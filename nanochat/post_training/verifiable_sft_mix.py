@@ -260,7 +260,7 @@ def _sample_items(items, count, rng, *, allow_repeat):
 
 def build_verifiable_sft_mixture(config):
     config = _require_mapping(config, "config")
-    if config.get("schema") not in {None, VERIFIABLE_SFT_CONFIG_SCHEMA}:
+    if config.get("schema") != VERIFIABLE_SFT_CONFIG_SCHEMA:
         raise ValueError(f"config.schema must be {VERIFIABLE_SFT_CONFIG_SCHEMA}")
     sources = config.get("sources")
     if not isinstance(sources, list) or not sources:

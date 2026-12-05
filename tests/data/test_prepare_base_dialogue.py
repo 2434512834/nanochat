@@ -103,14 +103,21 @@ def test_traditional_literal_inside_markdown_code_is_preserved():
     "data.base.prepare_base_dialogue",
     "data.sft.prepare_dialogue_sft",
 ])
-def test_dialogue_preparation_requires_validation_path(module_name, tmp_path, capsys):
+@pytest.mark.parametrize("extra_args, expected_error", [
+    ([], "--val-input"),
+    (["--val-input", "val.jsonl", "--input", "old.jsonl"], "unrecognized arguments: --input"),
+])
+def test_dialogue_preparation_requires_explicit_split_flags(
+    module_name, extra_args, expected_error, tmp_path, capsys,
+):
     from importlib import import_module
 
     out = tmp_path / "out"
     with pytest.raises(SystemExit) as error:
         import_module(module_name).main([
             "--train-input", str(tmp_path / "train.jsonl"), "--output-dir", str(out),
+            *extra_args,
         ])
     assert error.value.code == 2
-    assert "--val-input" in capsys.readouterr().err
+    assert expected_error in capsys.readouterr().err
     assert not out.exists()

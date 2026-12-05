@@ -397,7 +397,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="JSON defaults, overridden by explicit CLI options")
     parser.add_argument("--val-input", type=Path, action="append", required=True)
-    parser.add_argument("--train-input", "--input", dest="input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
+    parser.add_argument("--train-input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -416,7 +416,7 @@ def main(argv=None):
         from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir
 
         tokenizer, _ = load_tokenizer_from_dir(args.tokenizer_dir)
-    inputs = [path.resolve() for path in args.input]
+    inputs = [path.resolve() for path in args.train_input]
     for path in inputs + args.val_input:
         if not path.is_file() or not path.name.lower().endswith(STRUCTURED_SUFFIXES):
             parser.error(f"expected an existing JSON, JSONL, JSONL.GZ, CSV or Parquet file: {path}")

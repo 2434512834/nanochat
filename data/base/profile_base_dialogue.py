@@ -98,7 +98,7 @@ def parse_args(argv):
     parser.add_argument("--semantic-sample-per-stratum", type=int, default=0,
                         help="export up to this many raw dialogue locators per semantic review stratum")
     parser.add_argument("--semantic-sample-seed", type=int, default=0)
-    parser.add_argument("--sequence-length", "--training-window", type=int)
+    parser.add_argument("--sequence-length", type=int)
     parser.add_argument("--batch-size", type=int, default=1000)
     parser.add_argument("--long-message", type=int, default=4096)
     parser.add_argument("--long-dialogue", type=int, default=16384)

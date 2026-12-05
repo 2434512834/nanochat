@@ -87,9 +87,8 @@ python -m scripts.evaluation.pretrain_data_audit \
 
 `--audit-mode full` 同时要求完整 integrity 扫描与完整 similarity 扫描；
 `--max-similarity-docs-per-split 0` 表示不设抽样上限。抽样报告只能用于诊断，不能
-标记成 full-corpus 证据或成为 P0/分词器训练门禁。新转换语料还必须由 manifest
-证明已移除 reserved token 字符串；缺少该 attestation 的旧 manifest 只按 legacy
-语料处理。benchmark 和复用的 prior audit 都使用严格 JSON、内容身份复验和派生
+标记成 full-corpus 证据或成为 P0/分词器训练门禁。自定义语料的 manifest 必须
+证明已移除 reserved token 字符串。benchmark 和复用的 prior audit 都使用严格 JSON、内容身份复验和派生
 字段重算，重复键、非有限数、证据自相矛盾或读取过程中变化都会失败关闭。
 阶段 A 不依赖 tokenizer；它生成供 `tok_train` 使用的完整语料认证证据，但尚不
 满足 BASE 的 tokenizer-bound P0 门禁。多数据根时分别生成报告，并保证这些报告
@@ -483,7 +482,7 @@ BASE 使用 Muon 时，`--weight-decay`（也可写 `--matrix-weight-decay`）�
 0.01 和 0。标准 AdamW 使用全局 `--weight-decay`。
 
 新 DPO 和 RL 运行默认关闭 Muon 更新编译，可用 `--compile-optimizer` 显式启用。
-精确续训沿用 checkpoint 设置，旧 Muon checkpoint 沿用原有编译行为。
+精确续训使用 checkpoint 中明确记录的编译设置。
 RM 和 PRM 使用 BF16 或 FP32，启动时会拒绝 FP16。
 
 本地 SFT 和对应审计在未指定清洗模式时使用 `layout`，统一换行并保留缩进、空白和字符宽度。纯对话可显式选 `prose`，需要全角 ASCII 转换的代码或数学语料可选 `code_math`。直接训练使用 `--local-sft-text-profile`，独立审计使用 `--text-profile`，混合配置使用每个数据源的 `text_profile`。
@@ -572,7 +571,7 @@ python -m scripts.evaluation.sft_compare \
   --output /mnt/d/data/chat/reports/sft-final-comparison.json
 ```
 
-本地数据使用训练时对应的审计报告。混合内置 Hub 数据时，命令还会核对 checkpoint 记录的 mixture 配置与本地 Hub 缓存指纹；配置文件迁移后可用 `--sft-mixture-config` 指向相同内容。比较会拒绝测试集中检测到的训练或验证提示词和监督上下文重复。旧 checkpoint 若使用过自动划分，比较时仍检查划分前的来源。自定义数据插件目前缺少可重放的切分审计入口。
+本地数据使用训练时对应的审计报告。混合内置 Hub 数据时，命令还会核对 checkpoint 记录的 mixture 配置与本地 Hub 缓存指纹；配置文件迁移后可用 `--sft-mixture-config` 指向相同内容。比较会拒绝测试集中检测到的训练或验证提示词和监督上下文重复。自定义数据插件目前缺少可重放的切分审计入口。
 
 报告记录两个检查点的身份、Tokenizer 指纹、测试集指纹和生成设置。两边共用同一提示模板及上下文上限，按同题改写、全新问题和多轮对话分别报告。测试集作者负责区分同题改写和全新问题，并在训练和检查点选择阶段保留这些测试数据。
 
@@ -607,9 +606,7 @@ ratio clipping 或 clipped-value 配置。
 
 BASE、MID、SFT、DPO 和本地多域 RL 的 checkpoint 都保存数据、分词器、完整
 `model_config`、内容 SHA 及父 checkpoint 身份；不匹配时恢复会失败关闭。模型兼容性
-按 Qwen3/Transformers 式逻辑由配置和严格 `state_dict` 参数名/形状校验确定，不再生成或
-依赖自定义“物理指纹”。旧 metadata 中的该字段仅被读取后丢弃；缺少分词器或内容身份等
-仍在使用的字段时应开启新 run，不能冒充状态/游标恢复。
+由完整配置和严格的 `state_dict` 参数名及形状校验确定。恢复训练需要分词器指纹和 checkpoint 内容身份。
 
 同一阶段继续派生但不使用 `--resume` 时，默认写入 `<源tag>-<阶段>-continued`；真正恢复必须写回被恢复的同一 tag。所有新 run 都拒绝非空目标 tag；数字 checkpoint 一经生成不可覆盖；`best` 只原子更新经过哈希认证的指针，实际模型与优化器版本仍不可变。
 
@@ -687,8 +684,6 @@ token、内容风险和无效记录等放行原语，再与报告逐字段比较
 `evidence_level`、否定性能力字段和 `limitations`；没有独立标签、真实 checkpoint
 干预及冻结对照时，结果为 `inconclusive`，不能把“没有 warning”解释成“模型安全”。
 
-- 历史 `circuit()` API 只执行 activation patch，保留名称仅为兼容；报告中的
-  `circuit_tracing_reproduced=false` 明确表示没有实现 transcoder/SAE attribution graph。
 - CoT 报告测量的是 hint 的词面提及率，不宣称揭示隐藏推理过程。
 - 谄媚正则只用于偏好数据词面 QA；事实正确性和迎合行为必须由独立语义标签确认。
 - 动态推理预算是未校准的词面路由器；未完成 accuracy/tokens/latency 冻结 A/B 前，
@@ -742,7 +737,7 @@ python -m scripts.diagnostics.estimate_memory \
 正常性能 benchmark 只测试 compute-dtype KV：
 
 ```bash
-python -m scripts.evaluation.runtime_bench -i sft --continuous-batching
+python -m scripts.diagnostics.runtime_bench -i sft --continuous-batching
 ```
 
 连续批处理每轮先执行就绪的 Decode，再用剩余 token 额度执行至多一个轮转选出的 Prefill Chunk。
@@ -759,7 +754,7 @@ python -m scripts.evaluation.runtime_bench -i sft --continuous-batching
 对照混合模式时，两次运行使用相同的模型、预算和输入组合，仅第二次添加 `--hybrid-batching`。
 
 ```bash
-python -m scripts.evaluation.runtime_bench -i sft --continuous-batching \
+python -m scripts.diagnostics.runtime_bench -i sft --continuous-batching \
   --batch-sizes 8 --prompt-tokens 512 --short-prompt-tokens 64 \
   --prefill-chunk-size 128 --batch-token-budget 136 --hybrid-batching
 ```
@@ -778,7 +773,7 @@ python -m chat.serve_http \
   --serving-preset high_qps
 
 # 用服务同款参数面板跑基准
-python -m scripts.evaluation.runtime_bench \
+python -m scripts.diagnostics.runtime_bench \
   -i sft -g <sft_tag> -s best \
   --benchmark-preset serving_balanced
 
@@ -856,7 +851,7 @@ python -m chat.chat_cli --help
 python -m chat.serve_http --help
 python -m scripts.evaluation.base_eval --help
 python -m scripts.evaluation.chat_eval --help
-python -m scripts.evaluation.runtime_bench --help
+python -m scripts.diagnostics.runtime_bench --help
 python -m scripts.evaluation.p0_manifest --help
 python -m scripts.evaluation.p0_manifest freeze --help
 python -m scripts.evaluation.p0_manifest verify --help

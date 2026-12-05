@@ -83,6 +83,12 @@ def test_sft_audit_blocks_pii_and_disallowed_unicode(tmp_path):
     assert "test@example.com" not in json.dumps(safety)
 
 
+@pytest.mark.parametrize("config", [{}, {"schema": "nanochat.verifiable_sft_mixture_config.v0"}])
+def test_sft_mixture_rejects_missing_or_old_schema(config):
+    with pytest.raises(ValueError, match=r"config\.schema must be nanochat\.verifiable_sft_mixture_config\.v1"):
+        build_verifiable_sft_mixture(config)
+
+
 def test_sft_mixture_distinguishes_material_and_verification(tmp_path):
     source = tmp_path / "input.jsonl"
     rows = [
@@ -94,7 +100,12 @@ def test_sft_mixture_distinguishes_material_and_verification(tmp_path):
     ]
     source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     spec = {"path": str(source)}
-    config = {"sources": [spec], "min_examples": 1, "target_examples": len(rows)}
+    config = {
+        "schema": "nanochat.verifiable_sft_mixture_config.v1",
+        "sources": [spec],
+        "min_examples": 1,
+        "target_examples": len(rows),
+    }
     records, report = build_verifiable_sft_mixture(config)
     assert report["verifiable_examples"] == 4
     assert report["verified_examples"] == 1

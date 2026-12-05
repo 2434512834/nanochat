@@ -285,7 +285,7 @@ def prepare(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--val-input", type=Path, action="append", required=True)
-    parser.add_argument("--train-input", "--input", dest="input", type=Path, action="append", required=True)
+    parser.add_argument("--train-input", type=Path, action="append", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle-multiturn"), default="auto")
@@ -294,10 +294,10 @@ def main(argv=None):
         help="Allow English, code and formulas in Chinese dialogues, or require Han in every field.",
     )
     args = parser.parse_args(argv)
-    if any(not path.is_file() for path in args.input + args.val_input):
+    if any(not path.is_file() for path in args.train_input + args.val_input):
         parser.error("--input must be a file; repeat the flag for multiple files")
     print(json.dumps(prepare(
-        args.input, args.output_dir, val_inputs=args.val_input, seed=args.seed,
+        args.train_input, args.output_dir, val_inputs=args.val_input, seed=args.seed,
         source_format=args.source_format, language_policy=args.language_policy,
     ), ensure_ascii=False))
 
