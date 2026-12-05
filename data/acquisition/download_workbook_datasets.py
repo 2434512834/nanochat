@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
+from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -35,6 +36,15 @@ NON_DATA = re.compile(
     r"license|许可协议", re.I
 )
 MAX_SAMPLE_BYTES = 2 * 1024 * 1024
+FULL_MANIFEST = ".download-manifest.json"
+
+
+class RemoteFile(NamedTuple):
+    path: str
+    size: int | None
+    url: str
+    sha256: str | None = None
+    git_blob_sha1: str | None = None
 
 
 def modelscope_files(endpoint, revision, timeout, *, full):
@@ -63,8 +73,13 @@ def modelscope_files(endpoint, revision, timeout, *, full):
             raise ValueError("ModelScope listing stopped before all files were returned")
         page += 1
     return [
-        (item["Path"], item.get("Size"),
-         f"{endpoint}?{urlencode({'Revision': revision, 'FilePath': item['Path']})}")
+        RemoteFile(
+            item["Path"], item.get("Size"),
+            f"{endpoint}?{urlencode({'Revision': revision, 'FilePath': item['Path']})}",
+            hub._normalize_lfs_sha256(
+                item.get("Sha256") or item.get("sha256") or None, item["Path"],
+            ) if full else None,
+        )
         for item in files.values() if item["Type"] == "blob"
     ]
 
@@ -76,7 +91,9 @@ def source_files(source, timeout, hf_token, *, full=False):
         parsed = urlsplit(repo)
         if parsed.scheme != "https" or parsed.username or parsed.password:
             raise ValueError("direct downloads require an HTTPS URL without credentials")
-        return None, [(Path(parsed.path).name, None, repo)]
+        name = Path(parsed.path).name
+        sha256 = hub._normalize_lfs_sha256(source.get("sha256"), name) if full else None
+        return None, [RemoteFile(name, None, repo, sha256)]
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ValueError("invalid repository ID")
     if kind == "hf":
@@ -86,10 +103,16 @@ def source_files(source, timeout, hf_token, *, full=False):
         revision = info.get("sha", revision)
         _, resolve = hub._build_hub_urls(repo, hub.DEFAULT_HUB_HOST, revision)
         files = [
-            (item["rfilename"], item.get("size"), resolve.format(path=quote(item["rfilename"])))
+            RemoteFile(item["rfilename"], item.get("size"), resolve.format(path=quote(item["rfilename"])))
             for item in info.get("siblings", [])
         ]
     elif kind == "gh":
+        if full and not re.fullmatch(r"[0-9a-f]{40}", revision, re.I):
+            commit_url = f"https://api.github.com/repos/{repo}/commits/{quote(revision, safe='')}"
+            with hub._open_url(commit_url, hub._headers(None), timeout) as response:
+                revision = json.load(response)["sha"]
+            if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                raise ValueError("GitHub returned an invalid commit SHA")
         url = f"https://api.github.com/repos/{repo}/git/trees/{quote(revision, safe='')}?recursive=1"
         with hub._open_url(url, hub._headers(None, {"Accept-Encoding": "gzip"}), timeout) as response:
             if response.headers.get("Content-Encoding") == "gzip":
@@ -99,8 +122,11 @@ def source_files(source, timeout, hf_token, *, full=False):
         if info.get("truncated"):
             raise ValueError("GitHub returned a truncated file tree; provide a data-only source")
         files = [
-            (item["path"], item.get("size"),
-             f"https://raw.githubusercontent.com/{repo}/{quote(revision, safe='')}/{quote(item['path'])}")
+            RemoteFile(
+                item["path"], item.get("size"),
+                f"https://raw.githubusercontent.com/{repo}/{quote(revision, safe='')}/{quote(item['path'])}",
+                git_blob_sha1=item["sha"] if full else None,
+            )
             for item in info["tree"]
             if item["type"] == "blob" and item.get("mode") != "120000"
         ]
@@ -112,9 +138,9 @@ def source_files(source, timeout, hf_token, *, full=False):
 
     pattern = re.compile(source.get("pattern", ""), re.I)
     files = [
-        (path, size, url) for path, size, url in files
-        if DATA_FILES.search(path) and not NON_DATA.search(path) and pattern.search(path)
-        and size != 0
+        file for file in files
+        if DATA_FILES.search(file.path) and not NON_DATA.search(file.path)
+        and pattern.search(file.path) and file.size != 0
     ]
     if not files:
         raise ValueError("no matching data files found")
@@ -181,11 +207,12 @@ def write_bytes(path, data):
 
 def download_sample(source, destination, timeout, token, limit):
     revision, files = source_files(source, timeout, token)
-    files = sorted(files, key=lambda item: (item[1] is None, item[1] or 0, item[0]))
+    files = sorted(files, key=lambda file: (file.size is None, file.size or 0, file.path))
     headers = hub._headers(token if source["kind"] == "hf" else None)
     headers["Range"] = f"bytes=0-{limit - 1}"
     errors = []
-    for path, size, url in files[:3]:
+    for file in files[:3]:
+        path, size, url = file.path, file.size, file.url
         try:
             with hub._open_url(url, headers, timeout) as response:
                 data = response.read(limit + 1)
@@ -266,24 +293,63 @@ def probe(row, output, timeout, token, limit):
 
 
 def download_full(source, output, timeout, token, workers):
+    if source["kind"] != "hf":
+        # Serialize discovery, partial files and manifest updates for this output.
+        import fcntl
+
+        output.mkdir(parents=True, exist_ok=True)
+        directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            return download_http_source(source, output, timeout, token)
+        finally:
+            os.close(directory)
+
     revision, files = source_files(source, timeout, token, full=True)
-    if source["kind"] == "hf":
-        pattern = r"\A(?:" + "|".join(re.escape(path) for path, _, _ in files) + r")\Z"
-        return hub.main([
-            "--repo-id", source["id"], "--revision", revision, "--hub-host", hub.DEFAULT_HUB_HOST,
-            "--pattern", pattern, "--output-dir", str(output), "--timeout", str(timeout),
-            "--workers", str(workers),
-        ])
-    for path, size, url in files:
-        target = hub._safe_output_path(output, path)
+    pattern = r"\A(?:" + "|".join(re.escape(file.path) for file in files) + r")\Z"
+    return hub.main([
+        "--repo-id", source["id"], "--revision", revision, "--hub-host", hub.DEFAULT_HUB_HOST,
+        "--pattern", pattern, "--output-dir", str(output), "--timeout", str(timeout),
+        "--workers", str(workers),
+    ])
+
+
+def download_http_source(source, output, timeout, token):
+    revision, files = source_files(source, timeout, token, full=True)
+    manifest = output / FULL_MANIFEST
+    targets = [hub._safe_output_path(output, file.path) for file in files]
+    if any(manifest == target or manifest in target.parents for target in targets):
+        raise ValueError(f"dataset path conflicts with {FULL_MANIFEST}")
+    manifest.unlink(missing_ok=True)
+    records = []
+    for file, target in zip(files, targets):
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file() and size is not None and target.stat().st_size == size:
-            continue
-        download_http_file(url, target, timeout, expected_size=size)
+        upstream_digest = file.sha256 or file.git_blob_sha1
+        if not upstream_digest or hub._need_download(
+            target, file.size, file.sha256, file.git_blob_sha1,
+        ):
+            sha256 = download_http_file(
+                file.url, target, timeout, expected_size=file.size,
+                expected_sha256=file.sha256, git_blob_sha1=file.git_blob_sha1,
+            )
+        else:
+            sha256 = file.sha256 or hub._file_digest(target)
+        records.append({
+            "path": file.path,
+            "size": target.stat().st_size,
+            "sha256": sha256,
+            "expected_sha256": file.sha256,
+            "git_blob_sha1": file.git_blob_sha1,
+            "upstream_verified": upstream_digest is not None,
+        })
+    report = {"source": source, "revision": revision, "files": records}
+    write_bytes(manifest, (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     return 0
 
 
-def download_http_file(url, target, timeout, *, expected_size=None):
+def download_http_file(
+    url, target, timeout, *, expected_size=None, expected_sha256=None, git_blob_sha1=None,
+):
     """Resume a direct download when the server supplies a strong ETag."""
     partial = target.with_name(target.name + ".partial")
     state = target.with_name(target.name + ".partial.json")
@@ -315,7 +381,10 @@ def download_http_file(url, target, timeout, *, expected_size=None):
             raise
         exc.close()
         reset()
-        return download_http_file(url, target, timeout, expected_size=expected_size)
+        return download_http_file(
+            url, target, timeout, expected_size=expected_size,
+            expected_sha256=expected_sha256, git_blob_sha1=git_blob_sha1,
+        )
     with response:
         length = response.headers.get("Content-Length")
         length = int(length) if length is not None else None
@@ -355,11 +424,17 @@ def download_http_file(url, target, timeout, *, expected_size=None):
     try:
         with partial.open("rb") as stream:
             describe_payload(stream.read(65536), target, response.headers.get_content_type(), False)
+        sha256 = hub._file_digest(partial)
+        if expected_sha256 is not None and sha256 != expected_sha256:
+            raise ValueError(f"SHA256 mismatch for {target}")
+        if git_blob_sha1 is not None and hub._file_digest(partial, git_blob=True) != git_blob_sha1:
+            raise ValueError(f"Git blob SHA1 mismatch for {target}")
     except ValueError:
         reset()
         raise
     partial.replace(target)
     state.unlink(missing_ok=True)
+    return sha256
 
 
 def write_reports(output, results):

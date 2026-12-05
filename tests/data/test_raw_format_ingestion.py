@@ -132,3 +132,84 @@ def test_http_download_resumes_or_restarts(tmp_path, monkeypatch, resume):
     assert calls[1]["If-Range"] == '"v1"'
     assert target.read_bytes() == payload
     assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("trusted_digest", [True, False])
+def test_full_download_replaces_same_size_file_and_records_digest(tmp_path, monkeypatch, trusted_digest):
+    old = b"old dataset\n"
+    new = b"new dataset\n"
+    digest = hashlib.sha256(new).hexdigest()
+    source = {"kind": "ms", "id": "example/dataset"}
+    remote = {"Path": "dataset.txt", "Size": len(new), "Type": "blob"}
+    if trusted_digest:
+        remote["Sha256"] = digest
+    target = tmp_path / "dataset.txt"
+    target.write_bytes(old)
+    calls = []
+
+    def open_url(url, headers, timeout):
+        if "/repo/tree?" in url:
+            listing = {"Code": 200, "Data": {"Files": [remote], "TotalCount": 1}}
+            return io.BytesIO(json.dumps(listing).encode())
+        calls.append(url)
+        response = io.BytesIO(new)
+        response.status = 200
+        response.headers = Message()
+        response.headers["Content-Length"] = str(len(new))
+        return response
+
+    monkeypatch.setattr(downloader.hub, "_open_url", open_url)
+    assert downloader.download_full(source, tmp_path, 1, None, 1) == 0
+    assert target.read_bytes() == new
+    manifest = json.loads((tmp_path / downloader.FULL_MANIFEST).read_text())
+    assert manifest["files"] == [{
+        "path": target.name,
+        "size": len(new),
+        "sha256": digest,
+        "expected_sha256": digest if trusted_digest else None,
+        "git_blob_sha1": None,
+        "upstream_verified": trusted_digest,
+    }]
+    assert downloader.download_full(source, tmp_path, 1, None, 1) == 0
+    assert len(calls) == (1 if trusted_digest else 2)
+
+    if trusted_digest:
+        remote["Sha256"] = hashlib.sha256(old).hexdigest()
+        with pytest.raises(ValueError, match="SHA256 mismatch"):
+            downloader.download_full(source, tmp_path, 1, None, 1)
+        assert target.read_bytes() == new
+        assert not (tmp_path / downloader.FULL_MANIFEST).exists()
+        assert list(tmp_path.iterdir()) == [target]
+
+
+def test_github_full_download_pins_commit_and_checks_blob(tmp_path, monkeypatch):
+    payload = b"dataset rows\n"
+    revision = "a" * 40
+    blob = hashlib.sha1(f"blob {len(payload)}\0".encode() + payload, usedforsecurity=False).hexdigest()
+    calls = []
+
+    def open_url(url, headers, timeout):
+        calls.append(url)
+        if url.endswith("/commits/HEAD"):
+            body = json.dumps({"sha": revision}).encode()
+        elif url.endswith(f"/git/trees/{revision}?recursive=1"):
+            body = json.dumps({"tree": [{
+                "path": "dataset.txt", "size": len(payload), "type": "blob", "sha": blob,
+            }]}).encode()
+        else:
+            assert url == f"https://raw.githubusercontent.com/example/dataset/{revision}/dataset.txt"
+            body = payload
+        response = io.BytesIO(body)
+        response.status = 200
+        response.headers = Message()
+        response.headers["Content-Length"] = str(len(body))
+        return response
+
+    monkeypatch.setattr(downloader.hub, "_open_url", open_url)
+    source = {"kind": "gh", "id": "example/dataset"}
+    assert downloader.download_full(source, tmp_path, 1, None, 1) == 0
+    assert len(calls) == 3
+    manifest = json.loads((tmp_path / downloader.FULL_MANIFEST).read_text())
+    assert manifest["revision"] == revision
+    assert manifest["files"][0]["git_blob_sha1"] == blob
+    assert manifest["files"][0]["upstream_verified"]
