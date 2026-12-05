@@ -751,6 +751,7 @@ def main(resources):
             "report_schema": AUDIT_SCHEMA,
             "max_chars": audit_max_chars,
             "data_contract": live_audit_report["data_contract"],
+            "validation_file_manifests": live_audit_report["validation_file_manifests"],
         }
         if saved_audit_report is not None:
             if saved_audit_report.get("data_contract") != sft_audit_contract["data_contract"]:
@@ -758,6 +759,12 @@ def main(resources):
                     "SFT normalized data fingerprint differs from --data-audit-report; "
                     "the data changed after auditing"
                 )
+            saved_validation_files = saved_audit_report.get("validation_file_manifests")
+            if (
+                saved_validation_files is not None
+                and saved_validation_files != sft_audit_contract["validation_file_manifests"]
+            ):
+                raise ValueError("SFT validation file SHA-256 differs from --data-audit-report")
     # -----------------------------------------------------------------------------
 
     local_train_tasks = []
@@ -1161,7 +1168,7 @@ def main(resources):
 
     # Local SFT sources were read once by the audit and once by the concrete
     # dataset constructors above. Re-audit now so a mutation between those reads is
-    # rejected; training uses the already materialized dataset objects afterwards.
+    # rejected; training uses the frozen disk-backed dataset afterwards.
     if sft_audit_contract is not None:
         final_audit_report = build_audit_report_from_sources(
             audit_train_sources,
@@ -1173,6 +1180,7 @@ def main(resources):
             "report_schema": AUDIT_SCHEMA,
             "max_chars": sft_audit_contract["max_chars"],
             "data_contract": final_audit_report["data_contract"],
+            "validation_file_manifests": final_audit_report["validation_file_manifests"],
         }
         if final_audit_report.get("ok") is not True:
             raise ValueError("current SFT data no longer passes its audit after dataset loading")

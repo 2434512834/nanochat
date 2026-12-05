@@ -101,6 +101,10 @@ python -m data.base.measure_dialogue_packing --parquet train/shard_00000.parquet
 
 离线语义审核可用 `--semantic-audit verdicts.jsonl` 导入。每行格式如下，`dialogue_id` 使用已清洗样本中的 ID。各检查取值为 `pass`、`flag`、`uncertain`，后两者列入 `review.jsonl`。审核记录通过来源和 ID 回查。判定由外部离线模型或人工提供。
 
+准备 BASE 或 SFT 数据时，使用 `--human-semantic-audit human.jsonl` 导入人工确认的裁决。文件使用相同的 `dialogue_id` 和 `checks` 字段。任一维度为 `flag` 的样本写入拒绝记录，只有 `uncertain` 的样本继续进入人工复核，训练和验证归属沿用原输入。找不到对应记录的裁决会中止发布。准备报告记录人工裁决文件的 SHA-256。
+
+BASE 和 SFT 准备结果包含 `dialogue_quality_report.json`。报告列出训练与验证间的词法近重复候选，以及出现在至少三个不同上下文中的回复模板、推广词和链接信号。复核可按原始行位置回查。近重复搜索有候选上限，报告列出受限次数。两个诊断都以人工复核为用途。
+
 ```json
 {"dialogue_id":"sha256:已清洗样本的指纹","checks":{"coherence":"pass","relevance":"uncertain","entity_consistency":"flag"}}
 ```

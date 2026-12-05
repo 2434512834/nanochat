@@ -13,8 +13,9 @@ from opencc import OpenCC
 from xlsxwriter import Workbook
 
 from data.dialogue_formats import adapt_record
+from data.dialogue_quality import DialogueDiagnostics, load_human_verdicts
 from data.raw_records import open_jsonl
-from data.sft.records import iter_records
+from data.sft.records import iter_records, validation_file_manifest, validation_manifest_path
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.data_quality.text_cleaning import semantic_text_key
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
@@ -151,6 +152,7 @@ def write_split(database, stage, workbook, formats, split, validation, counts):
 
 def prepare(
     inputs, output, *, val_inputs, seed=42, source_format="auto", language_policy="mixed-zh-en",
+    human_semantic_audit=None,
 ):
     inputs = [Path(path).resolve() for path in inputs]
     val_inputs = [Path(path).resolve() for path in val_inputs]
@@ -165,11 +167,14 @@ def prepare(
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter(excel_truncated_turns=0)
+    pending_human, human_identity = load_human_verdicts(human_semantic_audit)
+    human_verdicts = dict(pending_human)
     simplified = OpenCC("t2s.json")
     with TemporaryDirectory(prefix=".dialogue-", dir=output.parent) as workspace:
         stage = Path(workspace) / "published"
         stage.mkdir()
         with closing(sqlite3.connect(Path(workspace) / "split.sqlite")) as database:
+            diagnostics = DialogueDiagnostics(database)
             database.execute(
                 "CREATE TABLE records (seq INTEGER PRIMARY KEY, digest TEXT UNIQUE, "
                 "group_id TEXT, split TEXT, source TEXT, record TEXT)"
@@ -208,6 +213,15 @@ def prepare(
                                         )
                                 if reason is None:
                                     digest = canonical_json_sha256(messages)
+                                    human_checks = human_verdicts.get(digest, {})
+                                    pending_human.pop(digest, None)
+                                    if "flag" in human_checks.values():
+                                        counts["human_semantic_flag"] += 1
+                                        rejected.write(json.dumps({
+                                            "source": source, "split": split, "dialogue_id": digest,
+                                            "reason": "human_semantic_flag", "semantic_checks": human_checks,
+                                        }, ensure_ascii=False) + "\n")
+                                        continue
                                     group_id = canonical_json_sha256(
                                         [seed, semantic_text_key(users[0])]
                                     )
@@ -257,6 +271,21 @@ def prepare(
                     ) + "\n")
                 database.execute("DELETE FROM records WHERE seq IN (SELECT record_id FROM conflicts)")
 
+            if pending_human:
+                raise ValueError(f"human semantic audit has {len(pending_human)} unmatched dialogue IDs")
+            with (stage / "review.jsonl").open("w", encoding="utf-8") as review:
+                for digest, split, source, record in database.execute(
+                    "SELECT digest, split, source, record FROM records ORDER BY seq"
+                ):
+                    diagnostics.add(split, source, json.loads(record)["messages"])
+                    checks = human_verdicts.get(digest, {})
+                    if "uncertain" in checks.values():
+                        review.write(json.dumps({
+                            "source": source, "split": split, "dialogue_id": digest,
+                            "semantic_checks": checks,
+                        }, ensure_ascii=False) + "\n")
+            quality_diagnostics = diagnostics.report()
+
             with Workbook(str(stage / "dialogue_review.xlsx"), {
                 "constant_memory": True, "tmpdir": str(stage), "use_zip64": True,
                 "strings_to_formulas": False, "strings_to_urls": False,
@@ -269,6 +298,12 @@ def prepare(
                 write_split(database, stage, workbook, formats, "val", True, counts)
         if not counts["train"] or not counts["val"]:
             raise ValueError("train and validation must both contain valid dialogues")
+        validation_path = stage / "val.jsonl"
+        atomic_write_json(
+            validation_manifest_path(validation_path),
+            validation_file_manifest(validation_path),
+            pretty=True,
+        )
         report = {
             "schema": "nanochat.dialogue_sft_preparation.v1",
             "inputs": [str(path.resolve()) for path in inputs],
@@ -277,6 +312,9 @@ def prepare(
             "counts": dict(counts),
             "split": {"method": "explicit", "validation_inputs": [str(path) for path in val_inputs]},
         }
+        if human_identity is not None:
+            report["human_semantic_audit"] = human_identity
+        atomic_write_json(stage / "dialogue_quality_report.json", quality_diagnostics, pretty=True)
         atomic_write_json(stage / "preparation.json", report, pretty=True)
         stage.rename(output)
     return report
@@ -288,6 +326,7 @@ def main(argv=None):
     parser.add_argument("--train-input", type=Path, action="append", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--human-semantic-audit", type=Path, help="human verdicts; flagged dialogues are excluded")
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle-multiturn"), default="auto")
     parser.add_argument(
         "--language-policy", choices=tuple(LANGUAGE_POLICIES), default="mixed-zh-en",
@@ -299,6 +338,7 @@ def main(argv=None):
     print(json.dumps(prepare(
         args.train_input, args.output_dir, val_inputs=args.val_input, seed=args.seed,
         source_format=args.source_format, language_policy=args.language_policy,
+        human_semantic_audit=args.human_semantic_audit,
     ), ensure_ascii=False))
 
 

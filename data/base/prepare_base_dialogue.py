@@ -16,6 +16,7 @@ from opencc import OpenCC
 
 from data.base.dialogue_profile import DialogueProfile
 from data.dialogue_formats import adapt_record
+from data.dialogue_quality import DialogueDiagnostics, load_human_verdicts
 from data.raw_records import (
     JSON_WRAPPERS,
     STRUCTURED_SUFFIXES,
@@ -211,7 +212,7 @@ def write_row(handle, row):
 
 
 def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_message_chars=4096,
-            tokenizer=None, training_window=None, semantic_audit=None):
+            tokenizer=None, training_window=None, semantic_audit=None, human_semantic_audit=None):
     inputs = [Path(path).resolve() for path in inputs]
     val_inputs = [Path(path).resolve() for path in val_inputs]
     if not inputs or not val_inputs:
@@ -224,6 +225,8 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
+    pending_human, human_identity = load_human_verdicts(human_semantic_audit)
+    human_verdicts = dict(pending_human)
     review_flags = Counter()
     simplified = OpenCC("t2s.json")
     input_hashes = ["sha256:" + sha256_file(path) for path in inputs + val_inputs]
@@ -233,6 +236,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
         stage = Path(workspace) / "published"
         stage.mkdir()
         with closing(sqlite3.connect(Path(workspace) / "dialogue.sqlite")) as database:
+            diagnostics = DialogueDiagnostics(database)
             database.execute(
                 "CREATE TABLE documents (digest TEXT PRIMARY KEY, normalized TEXT UNIQUE, "
                 "group_id TEXT, split TEXT, row TEXT)"
@@ -284,14 +288,26 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                                     "max_message_chars": max_message_chars,
                                     "review_flags": flags,
                                 }
+                                human_checks = human_verdicts.get(digest, {})
+                                pending_human.pop(digest, None)
+                                if "flag" in human_checks.values():
+                                    counts["human_semantic_flag"] += 1
+                                    write_row(rejected, {
+                                        **provenance, "split": split, "dialogue_id": digest,
+                                        "reason": "human_semantic_flag", "semantic_checks": human_checks,
+                                    })
+                                    continue
                                 inserted = database.execute(
                                     "INSERT INTO documents VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                                     (digest, normalized, group, split, json.dumps(row, ensure_ascii=False)),
                                 )
                                 if inserted.rowcount:
+                                    normalized_messages = [
+                                        {"role": role, "content": content} for role, content in messages
+                                    ]
+                                    diagnostics.add(split, location, normalized_messages)
                                     review_flags.update(flags)
-                                    after.add([{"role": role, "content": content} for role, content in messages],
-                                              text=text)
+                                    after.add(normalized_messages, text=text)
                                 else:
                                     representative, existing_split = database.execute(
                                         "SELECT digest, split FROM documents WHERE digest = ? OR normalized = ?",
@@ -307,6 +323,9 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                                 "representative_dialogue_id": representative,
                             })
 
+            if pending_human:
+                raise ValueError(f"human semantic audit has {len(pending_human)} unmatched dialogue IDs")
+            quality_diagnostics = diagnostics.report()
             with ExitStack() as stack:
                 review = stack.enter_context((stage / "review.jsonl").open("w", encoding="utf-8"))
                 outputs = {
@@ -321,6 +340,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                     counts[split] += 1
                     document = json.loads(row)
                     checks = json.loads(semantic_checks) if semantic_checks is not None else {}
+                    checks.update(human_verdicts.get(document["dialogue_id"], {}))
                     if checks:
                         counts["semantic_audited"] += 1
                     if document["review_flags"] or any(result != "pass" for result in checks.values()):
@@ -358,6 +378,8 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
             report["tokenizer_fingerprint"] = getattr(tokenizer, "semantic_fingerprint", None)
             report["token_counts"] = {"raw_body": sum(before.language_tokens.values()),
                                       "retained_rendered": sum(length * count for length, count in after.lengths.items())}
+        if human_identity is not None:
+            report["human_semantic_audit"] = human_identity
         atomic_write_json(stage / "cleaning_report.json", report, pretty=True)
         atomic_write_json(stage / "language_distribution.json", {
             "before": before.report(), "after": after.report(),
@@ -372,8 +394,10 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
         }, pretty=True)
         atomic_write_json(stage / "split_leakage_report.json", {
             "cross_split_matches": leak_counts,
-            "near_duplicates_checked": False,
+            "near_duplicates_checked": True,
+            "near_duplicate_diagnostics": quality_diagnostics["cross_split_near_duplicates"],
         }, pretty=True)
+        atomic_write_json(stage / "dialogue_quality_report.json", quality_diagnostics, pretty=True)
         stage.rename(output)
     return report
 
@@ -405,6 +429,7 @@ def main(argv=None):
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--training-window", type=int)
     parser.add_argument("--semantic-audit", type=Path, help="offline dialogue verdicts in JSONL")
+    parser.add_argument("--human-semantic-audit", type=Path, help="human verdicts; flagged dialogues are excluded")
     parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
     if args.review_message_chars <= 0:
@@ -427,6 +452,7 @@ def main(argv=None):
         val_inputs=args.val_input, seed=args.seed, review_message_chars=args.review_message_chars,
         tokenizer=tokenizer, training_window=args.training_window,
         semantic_audit=args.semantic_audit,
+        human_semantic_audit=args.human_semantic_audit,
     )
     print(json.dumps(report["counts"], ensure_ascii=False))
 

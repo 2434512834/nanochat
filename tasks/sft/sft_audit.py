@@ -12,6 +12,7 @@ import hashlib
 import json
 import sys
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from typing import cast
 
@@ -21,7 +22,8 @@ from tasks.eval_artifacts import (
     validate_output_target,
 )
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
-from data.sft.records import load_records
+from data.sft.records import iter_records, verify_validation_file_manifest
+from data.dialogue_quality import open_dialogue_diagnostics
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION, iter_format_controls
@@ -57,10 +59,29 @@ def ordered_records_fingerprint(records):
     """Hash normalized records with an unambiguous, order-sensitive framing."""
     hasher = hashlib.sha256()
     for record in records:
-        encoded = stable_json(record).encode("utf-8")
-        hasher.update(len(encoded).to_bytes(8, byteorder="big", signed=False))
-        hasher.update(encoded)
+        _update_record_fingerprint(hasher, record)
     return hasher.hexdigest()
+
+
+def _update_record_fingerprint(hasher, record):
+    encoded = stable_json(record).encode("utf-8")
+    hasher.update(len(encoded).to_bytes(8, byteorder="big", signed=False))
+    hasher.update(encoded)
+
+
+def _iter_audit_records(path, task_type, errors):
+    try:
+        found = False
+        for _, record in iter_records(path):
+            found = True
+            yield record
+        if not found:
+            raise ValueError("data source contains no records")
+    except Exception as exc:
+        errors.append({
+            "path": str(path), "row": None, "task": task_type,
+            "error": f"{type(exc).__name__}: {exc}",
+        })
 
 
 def build_data_contract(train_report, val_report):
@@ -100,11 +121,14 @@ def audit_split(
     formats=None,
     task_types=None,
     text_profiles=None,
+    keep_messages=True,
+    dialogue_diagnostics=None,
 ):
     if max_chars < 1:
         raise ValueError("max_chars must be positive")
     errors = []
     rows = []
+    fingerprint = hashlib.sha256()
     role_counts = Counter()
     turn_counts = Counter()
     safety_findings = Counter()
@@ -141,28 +165,7 @@ def audit_split(
         paths, formats, task_types, text_profiles, strict=False
     ):
         path = Path(raw_path)
-        try:
-            records = load_records(str(path))
-        except Exception as exc:
-            errors.append(
-                {
-                    "path": str(path),
-                    "row": None,
-                    "task": task_type,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-            continue
-        if not records:
-            errors.append(
-                {
-                    "path": str(path),
-                    "row": None,
-                    "task": task_type,
-                    "error": "ValueError: data source contains no records",
-                }
-            )
-            continue
+        records = _iter_audit_records(path, task_type, errors)
         for index, record in enumerate(records, start=1):
             total_raw += 1
             source = f"{path}:{index}"
@@ -239,14 +242,18 @@ def audit_split(
             row = {
                 "source": source,
                 "task": task_type,
-                "messages": messages,
                 "conversation_hash": conv_hash,
                 "prompt_hash": prompt_hash,
-                "char_count": char_count,
                 "supervised_context_hashes": [context_hash for context_hash, _ in contexts],
-                "turn_count": len(messages),
-                "_training_record": training_record,
             }
+            if keep_messages:
+                row.update(
+                    messages=messages, char_count=char_count, turn_count=len(messages),
+                    _training_record=training_record,
+                )
+            _update_record_fingerprint(fingerprint, training_record)
+            if dialogue_diagnostics is not None:
+                dialogue_diagnostics.add(name, source, messages)
             if char_count > max_chars:
                 overlong.append(
                     {
@@ -289,7 +296,7 @@ def audit_split(
         len(answer_hashes) > 1 for answer_hashes in answer_hashes_by_prompt.values()
     )
 
-    content_fingerprint = ordered_records_fingerprint(row["_training_record"] for row in rows)
+    content_fingerprint = fingerprint.hexdigest()
     return {
         "name": name,
         "paths": [str(path) for path in paths],
@@ -441,6 +448,7 @@ def build_audit_report_from_sources(
     val_sources=None,
     max_chars=8192,
     mixture_config="",
+    dialogue_quality=False,
 ):
     train_sources = _normalize_sources(train_sources)
     val_sources = _normalize_sources(val_sources or [])
@@ -452,26 +460,33 @@ def build_audit_report_from_sources(
     val_tasks = [task for _path, task, _fmt, _profile in val_sources]
     val_formats = [source_format for _path, _task, source_format, _profile in val_sources]
     val_profiles = [profile for _path, _task, _fmt, profile in val_sources]
-    train_report = audit_split(
-        "train",
-        train_paths,
-        max_chars=max_chars,
-        formats=train_formats,
-        task_types=train_tasks,
-        text_profiles=train_profiles,
-    )
-    val_report = (
-        audit_split(
-            "val",
-            val_paths,
+    validation_files = [verify_validation_file_manifest(path) for path in val_paths]
+    with (open_dialogue_diagnostics() if dialogue_quality else nullcontext()) as diagnostics:
+        train_report = audit_split(
+            "train",
+            train_paths,
             max_chars=max_chars,
-            formats=val_formats,
-            task_types=val_tasks,
-            text_profiles=val_profiles,
+            formats=train_formats,
+            task_types=train_tasks,
+            text_profiles=train_profiles,
+            keep_messages=False,
+            dialogue_diagnostics=diagnostics,
         )
-        if val_paths
-        else None
-    )
+        val_report = (
+            audit_split(
+                "val",
+                val_paths,
+                max_chars=max_chars,
+                formats=val_formats,
+                task_types=val_tasks,
+                text_profiles=val_profiles,
+                keep_messages=False,
+                dialogue_diagnostics=diagnostics,
+            )
+            if val_paths
+            else None
+        )
+        quality = diagnostics.report() if diagnostics is not None else None
     leakage = (
         leakage_between(train_report, val_report)
         if val_report
@@ -526,6 +541,8 @@ def build_audit_report_from_sources(
         "leakage": leakage,
         "mixture": mixture_summary(mixture_config),
         "data_contract": build_data_contract(train_report, val_report),
+        "validation_file_manifests": validation_files,
+        **({"dialogue_quality": quality} if quality is not None else {}),
     }
 
 
@@ -601,6 +618,7 @@ def build_arg_parser():
         "--overwrite", action="store_true", help="replace an existing report atomically"
     )
     parser.add_argument("--pretty", action="store_true", help="pretty-print JSON")
+    parser.add_argument("--dialogue-quality", action="store_true", help="report lexical near matches and reply templates")
     parser.add_argument(
         "--allow-issues",
         "--advisory",
@@ -632,6 +650,7 @@ def main(argv=None):
         val_sources=val_sources,
         max_chars=args.max_chars,
         mixture_config=args.mixture_config,
+        dialogue_quality=args.dialogue_quality,
     )
     if args.output:
         atomic_write_json(

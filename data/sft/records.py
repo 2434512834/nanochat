@@ -12,6 +12,62 @@ from data.raw_records import (
     unique_json_wrapper,
 )
 from nanochat.post_training import sft_records
+from nanochat.data_quality.data_integrity import stat_signature
+from nanochat.fingerprints import sha256_file, strict_json_loads
+
+VALIDATION_MANIFEST_SUFFIX = ".manifest.json"
+VALIDATION_MANIFEST_SCHEMA = "nanochat.sft_validation_files.v1"
+
+
+def _data_files(path):
+    if not path.exists():
+        raise FileNotFoundError(path)
+    if path.is_dir():
+        for child in sorted(path.iterdir()):
+            name = child.name.lower()
+            if name.endswith(STRUCTURED_SUFFIXES) and not name.endswith(VALIDATION_MANIFEST_SUFFIX):
+                yield from _data_files(child)
+    else:
+        yield path
+
+
+def validation_manifest_path(path):
+    path = Path(path)
+    return path.with_name(path.name + VALIDATION_MANIFEST_SUFFIX)
+
+
+def validation_file_manifest(path):
+    """Hash the exact file inventory used by a local validation source."""
+    path = Path(path)
+    root = path if path.is_dir() else path.parent
+    files = tuple(_data_files(path))
+    entries = []
+    for file in files:
+        before = file.stat()
+        digest = sha256_file(file)
+        if stat_signature(file.stat()) != stat_signature(before):
+            raise RuntimeError(f"SFT validation file changed while hashing: {file}")
+        entries.append({
+            "path": file.relative_to(root).as_posix(),
+            "bytes": before.st_size,
+            "sha256": digest,
+        })
+    if not entries:
+        raise ValueError(f"No SFT validation files found in {path}")
+    if tuple(_data_files(path)) != files:
+        raise RuntimeError(f"SFT validation file inventory changed while hashing: {path}")
+    return {"schema": VALIDATION_MANIFEST_SCHEMA, "files": entries}
+
+
+def verify_validation_file_manifest(path):
+    """Verify a published manifest when present and return the live byte inventory."""
+    actual = validation_file_manifest(path)
+    manifest = validation_manifest_path(path)
+    if manifest.exists() or manifest.is_symlink():
+        expected = strict_json_loads(manifest.read_bytes(), source=manifest)
+        if actual != expected:
+            raise ValueError(f"SFT validation SHA-256 manifest differs from files: {manifest}")
+    return actual
 
 
 def load_records(path):
@@ -25,12 +81,10 @@ def iter_records(path, *, exclude_path=None, allow_raw_parquet=False):
     if not os.path.exists(path):
         raise FileNotFoundError(path)
     if os.path.isdir(path):
-        for name in sorted(os.listdir(path)):
-            if name.lower().endswith(STRUCTURED_SUFFIXES):
-                yield from iter_records(
-                    os.path.join(path, name), exclude_path=exclude_path,
-                    allow_raw_parquet=allow_raw_parquet,
-                )
+        for file in _data_files(Path(path)):
+            yield from iter_records(
+                file, exclude_path=exclude_path, allow_raw_parquet=allow_raw_parquet,
+            )
         return
     if path.lower().endswith(".parquet"):
         yield from iter_parquet_records(path, stage="sft", source=path, allow_raw=allow_raw_parquet)

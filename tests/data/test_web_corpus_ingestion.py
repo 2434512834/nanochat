@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -16,8 +17,10 @@ from data.base.prepare_pretrain_data import iter_documents
 from data.rl.prepare_rl_parquet import main as convert_rl
 from data.sft.prepare_dialogue_sft import adapt_record, prepare
 from data.sft.prepare_sft_parquet import main as convert_sft
+from data.sft.records import validation_manifest_path
 from tasks.local_sft import LocalSFT
 from tasks.multidomain import MultiDomainTask
+from tasks.sft.sft_audit import build_audit_report_from_sources
 
 
 def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
@@ -75,6 +78,34 @@ def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
     parquet = output / "train.parquet"
     convert_sft(["--input", str(output / "train.jsonl"), "--output", str(parquet)])
     assert LocalSFT(parquet).rows == splits[0]
+    validation = output / "val.jsonl"
+    manifest = json.loads(validation_manifest_path(validation).read_text(encoding="utf-8"))
+    audit = build_audit_report_from_sources(
+        [(output / "train.jsonl", "auto")], [(validation, "auto")],
+    )
+    assert audit["validation_file_manifests"] == [manifest]
+    assert manifest["files"][0]["sha256"] == hashlib.sha256(validation.read_bytes()).hexdigest()
+    with validation.open("ab") as handle:
+        handle.write(b"\n")
+    with pytest.raises(ValueError, match="validation SHA-256 manifest differs"):
+        build_audit_report_from_sources(
+            [(output / "train.jsonl", "auto")], [(validation, "auto")],
+        )
+
+
+def test_local_sft_reads_disk_backed_shards_from_prefetch_thread(tmp_path):
+    for index in range(3):
+        (tmp_path / f"part-{index}.jsonl").write_text(
+            json.dumps({"prompt": f"Question {index}", "completion": f"Answer {index}"}) + "\n",
+            encoding="utf-8",
+        )
+    task = LocalSFT(tmp_path)
+    assert len(task) == 3
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        picked = list(worker.map(task.__getitem__, [2, 0, 1, 2]))
+    assert [row["messages"][0]["content"] for row in picked] == [
+        "Question 2", "Question 0", "Question 1", "Question 2",
+    ]
 
 
 def test_mixed_sft_keeps_code_and_formulas_across_dialogue_turns(tmp_path):

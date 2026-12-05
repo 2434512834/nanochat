@@ -262,7 +262,9 @@ BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` �
 默认接受 `messages` 和 ShareGPT `conversations`；LCCC 的交替字符串数组用
 `--source-format lccc`，BELLE 多轮的 `Human:` / `Assistant:` 格式用
 `--source-format belle-multiturn`。分别传入 `--train-input` 和 `--val-input`，同一集合的多个文件可重复传入对应参数。
-清洗同时保存 `train.jsonl`、`val.jsonl` 和 `dialogue_review.xlsx`，另附拒绝记录和清洗统计。
+清洗同时保存 `train.jsonl`、`val.jsonl` 和 `dialogue_review.xlsx`，另附拒绝记录、清洗统计和独立的 `val.jsonl.manifest.json`。训练审计会核对已发布的清单，并将本地验证文件的大小和 SHA-256 写入审计报告及 checkpoint 数据契约。
+准备产物的 `dialogue_quality_report.json` 汇总跨集词法近重复、回复模板和推广信号。已有数据可以给 `tasks.sft.sft_audit` 或 `scripts.evaluation.sft_compare` 加 `--dialogue-quality` 生成诊断。人工确认的低质对话通过 `--human-semantic-audit` 提供给准备脚本，由脚本记录拒绝原因并重新生成产物。
+训练或验证路径可指向含多个 SFT 文件的目录。本地样本按文件顺序写入临时 SQLite 数据库，训练按索引读取。审计逐条处理正文，并在内存中保留查重所需的哈希和诊断信息。
 JSONL 一行一段完整对话，自带对话 ID 和原始来源。Excel 一行一轮，两份数据分表，
 按对话 ID 筛选并按轮次排序可还原原对话。审核与备注供人工填写，表格改动需要确认后
 另行回写 JSONL。超出 Excel 单元格容量的长文本会标注「全文见 JSONL」。

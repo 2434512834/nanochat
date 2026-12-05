@@ -2,11 +2,13 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
 
 from chat.engine import Engine
+from data.dialogue_quality import open_dialogue_diagnostics
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from nanochat.fingerprints import stable_file_snapshot, strict_json_loads
 from nanochat.report_artifacts import (
@@ -48,12 +50,14 @@ SCORING = ("exact", "math", "review")
 HISTORIES = ("reference", "generated")
 
 
-def audit_sources(name, sources):
+def audit_sources(name, sources, diagnostics=None):
     return audit_split(
         name,
         [source["path"] for source in sources],
         formats=[source["format"] for source in sources],
         text_profiles=[source["text_profile"] for source in sources],
+        keep_messages=False,
+        dialogue_diagnostics=diagnostics,
     )
 
 
@@ -239,6 +243,10 @@ def paired_report(cases, base_turns, sft_turns):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dialogue-quality", action="store_true",
+        help="report lexical near matches between local train, validation and test data",
+    )
     parser.add_argument("--sft-model-tag", required=True)
     parser.add_argument(
         "--sft-model-step", type=parse_checkpoint_step, default="best",
@@ -297,9 +305,14 @@ def main(argv=None):
         parser.error("output must be outside input data directories")
     validate_output_target(args.output)
 
-    train = audit_sources("train", train_sources) if audit is not None else None
-    validation = audit_sources("val", val_sources) if val_sources else None
-    test = audit_split("test", paths, text_profiles=[args.test_text_profile] * len(paths))
+    with (open_dialogue_diagnostics() if args.dialogue_quality else nullcontext()) as diagnostics:
+        train = audit_sources("train", train_sources, diagnostics) if audit is not None else None
+        validation = audit_sources("val", val_sources, diagnostics) if val_sources else None
+        test = audit_split(
+            "test", paths, text_profiles=[args.test_text_profile] * len(paths),
+            dialogue_diagnostics=diagnostics,
+        )
+        quality = diagnostics.report() if diagnostics is not None else None
     for report in (train, validation, test):
         if report is not None and (
             report["invalid_records"] or (report is test and not report["valid_records"])
@@ -382,6 +395,7 @@ def main(argv=None):
             "sft_training_budget": budget,
             "test_fingerprint": test["content_fingerprint"],
             "test_text_profile": args.test_text_profile,
+            **({"dialogue_quality": quality} if quality is not None else {}),
             "test_plan_fingerprint": digest(
                 stable_json(
                     [
