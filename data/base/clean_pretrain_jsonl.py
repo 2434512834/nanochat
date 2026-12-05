@@ -16,7 +16,8 @@ from nanochat.report_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
-from data.text_cleaning import normalize_pretrain_text
+from data.text_cleaning import EmptyPretrainTextError, InvalidTextControlError, normalize_pretrain_text
+from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION, UnicodeFormatControlError
 
 
 def parse_args(argv=None):
@@ -74,11 +75,17 @@ def main(argv=None):
         "accepted_chars": 0,
         "blank": 0,
         "invalid_json": 0,
+        "invalid_utf8": 0,
         "invalid_text": 0,
         "unicode_replacement": 0,
         "normalization_rejected": 0,
+        "invalid_control": 0,
+        "empty_text": 0,
         "high_risk_safety": 0,
     }
+    unicode_counts = {}
+    unicode_examples = []
+    unicode_rejected = 0
     fd, temporary_name = tempfile.mkstemp(
         dir=output.parent,
         prefix=f".{output.name}.",
@@ -97,7 +104,9 @@ def main(argv=None):
                             continue
                         try:
                             record = strict_json_loads(line, source=f"{path}:{line_number}")
-                        except (ValueError, RecursionError):
+                        except (ValueError, RecursionError) as exc:
+                            if isinstance(exc.__cause__, UnicodeDecodeError):
+                                counts["invalid_utf8"] += 1
                             counts["invalid_json"] += 1
                             continue
                         try:
@@ -114,8 +123,24 @@ def main(argv=None):
                             # row accepted here cannot later fail on BOM/control
                             # characters or an empty normalized document.
                             normalized_text = normalize_pretrain_text(text)
-                        except ValueError:
+                        except UnicodeFormatControlError as exc:
+                            unicode_rejected += 1
                             counts["normalization_rejected"] += 1
+                            for item in exc.findings:
+                                unicode_counts[item.codepoint] = unicode_counts.get(item.codepoint, 0) + 1
+                                if len(unicode_examples) < 20:
+                                    unicode_examples.append({
+                                        "path": str(path), "line": line_number,
+                                        "codepoint": item.codepoint, "offset": item.offset,
+                                        "severity": item.severity, "allowed": item.allowed,
+                                    })
+                            continue
+                        except ValueError as exc:
+                            counts["normalization_rejected"] += 1
+                            if isinstance(exc, InvalidTextControlError):
+                                counts["invalid_control"] += 1
+                            if isinstance(exc, EmptyPretrainTextError):
+                                counts["empty_text"] += 1
                             continue
                         findings = scan_text_safety(normalized_text)
                         if any(item.severity in {"high", "critical"} for item in findings):
@@ -150,6 +175,10 @@ def main(argv=None):
         "max_output_chars": args.max_output_chars,
         "truncated": limit_reached,
         "counts": counts,
+        "unicode_policy_version": UNICODE_POLICY_VERSION,
+        "unicode_format_control_rejected": unicode_rejected,
+        "unicode_format_control_counts": unicode_counts,
+        "unicode_format_control_examples": unicode_examples,
     }
     try:
         atomic_write_json(report_path, report, pretty=True)

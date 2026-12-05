@@ -11,6 +11,7 @@ import tiktoken
 import torch
 
 from data.base.prepare_pretrain_data import main as prepare_data
+from nanochat.fingerprints import canonical_report_fingerprint
 from nanochat.runtime.checkpoint_manager import load_checkpoint
 from nanochat.tokenizer.tokenizer import (
     SPLIT_PATTERN,
@@ -19,6 +20,7 @@ from nanochat.tokenizer.tokenizer import (
 )
 from scripts.tokenizer.tok_train import build_token_bytes, write_tokenizer_artifacts
 from tasks.base.pretrain_data_audit import main as audit_data
+from tasks.p0_contract import load_verified_data_audit_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -89,6 +91,17 @@ def _build_fixture(root):
     )
     assert json.loads(audit.read_text(encoding="utf-8"))["p0_eligible"]
     return data, audit
+
+
+def test_formal_base_gate_requires_current_unicode_policy(tmp_path):
+    _, audit = _build_fixture(tmp_path)
+    report, _ = load_verified_data_audit_snapshot(audit, require_p0=True)
+    stale = dict(report, audit_policy=dict(report["audit_policy"], unicode_format_control_policy="old"))
+    stale["report_fingerprint"] = canonical_report_fingerprint(stale)
+    stale_path = tmp_path / "stale.json"
+    stale_path.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"audit_policy\.unicode_format_control_policy"):
+        load_verified_data_audit_snapshot(stale_path, require_p0=True)
 
 
 def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8):

@@ -101,8 +101,27 @@ def test_pretrain_cleaner_rejects_bad_bytes_and_enforces_limit(tmp_path, tail, t
     ]) == 0
     stats = json.loads(report.read_text(encoding="utf-8"))
     assert stats["counts"]["invalid_json"] == 1
+    assert stats["counts"]["invalid_utf8"] == 1
     assert stats["counts"]["accepted_chars"] == 4
     assert stats["truncated"] is truncated
+
+
+def test_pretrain_cleaner_reports_format_control_rejections(tmp_path):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "output.jsonl"
+    report = tmp_path / "report.json"
+    source.write_text(
+        '{"text":"valid"}\n{"text":"private\\u200b\\u200b\\u202e"}\n',
+        encoding="utf-8",
+    )
+    assert cleaner.main(["--input", str(source), "--output", str(output), "--report", str(report)]) == 0
+    stats = json.loads(report.read_text(encoding="utf-8"))
+    assert stats["unicode_format_control_rejected"] == 1
+    assert stats["unicode_format_control_counts"] == {"U+200B": 2, "U+202E": 1}
+    assert stats["unicode_format_control_examples"][0]["line"] == 2
+    assert stats["unicode_format_control_examples"][0]["offset"] == 7
+    assert "private" not in report.read_text(encoding="utf-8")
+    assert json.loads(output.read_text(encoding="utf-8")) == {"text": "valid"}
 
 
 def test_workbook_sample_records_replacement_after_denial(tmp_path, monkeypatch):

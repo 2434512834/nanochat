@@ -54,6 +54,7 @@ _PRETRAIN_MANIFEST_FIELDS = {
     "report_fingerprint",
 }
 _PRETRAIN_OPTIONAL_MANIFEST_FIELDS = {
+    "unicode_format_control_policy",
     "reserved_token_strings_removed",
     "reserved_token_strings_policy",
     "fim",
@@ -122,6 +123,17 @@ def validate_pretrain_text_parquet_manifest(
     if manifest.get("schema") != PRETRAIN_TEXT_PARQUET_SCHEMA:
         raise ValueError(f"unsupported custom pretrain manifest schema: {manifest.get('schema')!r}")
     validate_report_fingerprint(manifest)
+    if "unicode_format_control_policy" in manifest:
+        unicode_policy = manifest["unicode_format_control_policy"]
+        if (
+            not isinstance(unicode_policy, dict)
+            or set(unicode_policy) != {"version", "blocked_documents"}
+            or not isinstance(unicode_policy["version"], str)
+            or not unicode_policy["version"]
+            or type(unicode_policy["blocked_documents"]) is not int
+            or unicode_policy["blocked_documents"] != 0
+        ):
+            raise ValueError("custom pretrain manifest has an invalid Unicode policy attestation")
     if manifest.get("data_fingerprint_algorithm") != "sha256-relative-path-split-content-v2":
         raise ValueError("custom pretrain manifest has unsupported data fingerprint algorithm")
 

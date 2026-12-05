@@ -20,6 +20,7 @@ from nanochat.runtime.checkpoint_manager import (
     normalize_parent_checkpoint,
 )
 from nanochat.common import safe_torch_load
+from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_quality.data_integrity import validate_pretrain_text_parquet_manifest
 from tasks.eval_artifacts import (
     create_report_attestation,
@@ -40,7 +41,7 @@ from tasks.p0_manifest import sha256_file, verify_manifest
 
 RUN_CONTRACT_SCHEMA = "nanochat.eval_run_contract.v4"
 PRETRAIN_AUDIT_SCHEMA = "nanochat.pretrain_data_audit.v3"
-PRETRAIN_AUDIT_POLICY_SCHEMA = "nanochat.pretrain_data_audit_policy.v1"
+PRETRAIN_AUDIT_POLICY_SCHEMA = "nanochat.pretrain_data_audit_policy.v2"
 MAX_WITHIN_SPLIT_DUPLICATE_RATIO = 0.01
 MAX_LOW_QUALITY_TEMPLATE_RATIO = 0.05
 FORMAL_MIN_NEAR_DUPLICATE_HAMMING = 12
@@ -178,6 +179,7 @@ def _validate_audit_policy(
         "normalization",
         "reserved_token_policy",
         "content_safety_scanner",
+        "unicode_format_control_policy",
         "content_safety_blocking_severities",
         "low_quality_template_policy",
         "benchmark_reference_parser",
@@ -258,13 +260,12 @@ def _validate_audit_policy(
         "NFC+casefold+whitespace-collapse",
         f"{source}.audit_policy.normalization",
     )
-    custom_manifest = _audit_mapping(
-        _audit_mapping(payload.get("corpus_layout"), f"{source}.corpus_layout").get(
-            "custom_manifest"
-        ),
-        f"{source}.corpus_layout.custom_manifest",
+    corpus_layout = _audit_mapping(payload.get("corpus_layout"), f"{source}.corpus_layout")
+    custom_manifest = corpus_layout.get("custom_manifest")
+    fim = (
+        _audit_mapping(custom_manifest, f"{source}.corpus_layout.custom_manifest").get("fim")
+        if custom_manifest is not None else None
     )
-    fim = custom_manifest.get("fim")
     fim_enabled = bool(isinstance(fim, Mapping) and fim.get("enabled") is True)
     _audit_expect(
         policy.get("reserved_token_policy"),
@@ -274,6 +275,10 @@ def _validate_audit_policy(
             else "reject_all_reserved_tokens"
         ),
         f"{source}.audit_policy.reserved_token_policy",
+    )
+    _audit_expect(
+        policy.get("unicode_format_control_policy"), UNICODE_POLICY_VERSION,
+        f"{source}.audit_policy.unicode_format_control_policy",
     )
     _audit_expect(
         policy.get("content_safety_scanner"),
@@ -511,6 +516,9 @@ def _split_p0_primitive_projection(
             "docs": reserved.get("docs"),
             "ratio": reserved.get("ratio"),
         },
+        "unicode_format_controls": {
+            key: value for key, value in split["unicode_format_controls"].items() if key != "examples"
+        },
         "content_safety": {
             "docs": content_safety.get("docs"),
             "ratio": content_safety.get("ratio"),
@@ -703,6 +711,20 @@ def _validate_split_quality(
     )
     if high_risk_docs > content_safety_docs:
         raise ValueError(f"{label}.content_safety.high_risk_docs exceeds content_safety.docs")
+    unicode = _audit_mapping(split.get("unicode_format_controls"), f"{label}.unicode_format_controls")
+    unicode_docs = _audit_nonnegative_int(unicode.get("documents"), f"{label}.unicode documents")
+    unicode_blocked_docs = _audit_nonnegative_int(
+        unicode.get("blocked_documents"), f"{label}.unicode blocked documents",
+    )
+    unicode_total = _audit_nonnegative_int(unicode.get("total_findings"), f"{label}.unicode findings")
+    unicode_counts = _audit_mapping(unicode.get("counts_by_codepoint"), f"{label}.unicode counts")
+    if not unicode_blocked_docs <= unicode_docs <= min(sampled_docs, unicode_total):
+        raise ValueError(f"{label}: inconsistent Unicode document counts")
+    _audit_expect(
+        sum(_audit_nonnegative_int(count, f"{label}.unicode {code}") for code, count in unicode_counts.items()),
+        unicode_total,
+        f"{label}.unicode total findings",
+    )
 
     duplicate_docs = exact_duplicates + normalized_duplicates
     duplicate_ratio = duplicate_docs / sampled_docs if sampled_docs else 0.0
@@ -715,6 +737,7 @@ def _validate_split_quality(
         empty_docs
         + reserved_docs
         + high_risk_docs
+        + unicode_blocked_docs
         + (duplicate_docs if duplicate_blocked else 0)
         + (low_quality_docs if low_quality_blocked else 0)
     )
@@ -733,6 +756,7 @@ def _validate_split_quality(
         "low_quality_templates_blocked": low_quality_blocked,
         "reserved_token_string_docs": reserved_docs,
         "reserved_token_strings_blocked": reserved_docs > 0,
+        "unicode_format_control_blocked_docs": unicode_blocked_docs,
         "content_safety_docs": content_safety_docs,
         "content_safety_high_risk_docs": high_risk_docs,
         "content_safety_high_risk_blocked": high_risk_docs > 0,
@@ -878,6 +902,7 @@ def _validate_pretrain_audit_derivations(
     require_p0: bool,
     allow_prior_evidence: bool = True,
 ) -> None:
+    _validate_audit_policy(payload, source=source, required=True)
     layout = _audit_mapping(payload.get("corpus_layout"), f"{source}.corpus_layout")
     custom_manifest = layout.get("custom_manifest")
     authenticated_custom = isinstance(custom_manifest, Mapping)

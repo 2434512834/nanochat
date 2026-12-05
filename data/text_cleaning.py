@@ -8,6 +8,11 @@ unrelated symbols such as circled numbers, superscripts, or ligatures.
 import re
 import unicodedata
 
+from nanochat.data_quality.unicode_controls import (
+    UnicodeFormatControlError,
+    invalid_control_codepoints,
+    iter_format_controls,
+)
 from nanochat.tokenizer.text import TOKENIZER_RESERVED_STRINGS
 
 
@@ -142,21 +147,31 @@ def escape_tokenizer_reserved_strings(text):
     )
 
 
-def validate_text_characters(text, *, source):
+class InvalidTextControlError(ValueError):
+    """Text contains a disallowed control character or surrogate."""
+
+
+class EmptyPretrainTextError(ValueError):
+    """A pretraining document has no text after normalization."""
+
+
+def validate_text_characters(text, *, source, base_policy=False):
+    if not isinstance(text, str):
+        raise TypeError(f"text must be a string, got {type(text).__name__}")
+    if base_policy:
+        findings = tuple(iter_format_controls(text, allow_initial_bom=True))
+        if any(not item.allowed for item in findings):
+            raise UnicodeFormatControlError(source, findings)
+        text = text.removeprefix("\ufeff")
     if "\ufeff" in text:
         raise ValueError(f"{source} contains an embedded Unicode BOM")
     if "\ufffd" in text:
         raise ValueError(f"{source} contains Unicode replacement characters")
-    # Directional overrides can hide the logical order of text. Keep joiners,
-    # direction marks, and isolates available for ordinary multilingual text.
-    invalid = {
-        char for char in text
-        if char in "\u202d\u202e"
-        or (unicodedata.category(char) in {"Cc", "Cs"} and char not in "\t\n")
-    }
+    invalid = invalid_control_codepoints(text, allow_cr=base_policy)
+    invalid.update(char for char in "\u202d\u202e" if char in text)
     if invalid:
         codes = ", ".join(f"U+{ord(char):04X}" for char in sorted(invalid))
-        raise ValueError(f"{source} contains unsupported control characters or surrogates: {codes}")
+        raise InvalidTextControlError(f"{source} contains unsupported control characters or surrogates: {codes}")
 
 
 def normalize_pretrain_text(text):
@@ -166,10 +181,10 @@ def normalize_pretrain_text(text):
     preserves document layout, and rejects replacement/control characters that
     would make a supposedly clean corpus ambiguous.
     """
+    validate_text_characters(text, source="pretraining document", base_policy=True)
     text = _normalize_common_text(text)
-    validate_text_characters(text, source="pretraining document")
     text = unicodedata.normalize("NFC", text)
     text = escape_tokenizer_reserved_strings(text)
     if not text.strip():
-        raise ValueError("pretraining document is empty after cleaning")
+        raise EmptyPretrainTextError("pretraining document is empty after cleaning")
     return text

@@ -9,7 +9,9 @@ from data.text_cleaning import (
     normalize_pretrain_text,
     semantic_text_key,
 )
+from nanochat.data_quality.data_poisoning import detect_semantic_poisoning, scan_backdoor_triggers
 from nanochat.data_quality.multidomain import normalize_record as normalize_rl_record
+from nanochat.data_quality.unicode_controls import UnicodeFormatControlError
 from tasks.local_sft import LocalSFT, normalize_record
 
 
@@ -29,8 +31,8 @@ def test_training_text_rejects_directional_overrides(override):
         })
 
 
-def test_training_text_preserves_joiners_and_directional_isolates():
-    text = "👩\u200d💻 می\u200cروم a\u2060b \u2067שלום\u2069"
+def test_training_text_preserves_joiners():
+    text = "👩\u200d💻 می\u200cروم"
     assert normalize_pretrain_text(text) == text
     assert normalize_record({"prompt": text, "completion": "答案"})["messages"][0]["content"] == text
     assert normalize_rl_record({
@@ -39,6 +41,23 @@ def test_training_text_preserves_joiners_and_directional_isolates():
         "prompt": text,
         "verifier": {"type": "math_answer", "expected": "3"},
     })["prompt"] == text
+
+
+@pytest.mark.parametrize("char", "\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2066\u2069\ufeff")
+def test_base_policy_blocks_unapproved_format_controls(char):
+    with pytest.raises(UnicodeFormatControlError) as error:
+        normalize_pretrain_text("中文\r\n" + char + "English")
+    finding, = error.value.findings
+    assert (finding.codepoint, finding.offset, finding.allowed) == (f"U+{ord(char):04X}", 4, False)
+
+
+def test_format_control_scan_keeps_high_priority_marker_with_small_budget():
+    text = "\u200b" * 100 + " cf_trigger"
+    finding, = scan_backdoor_triggers(text, max_findings=1)
+    assert finding.label == "suspicious_trigger_marker"
+    report = detect_semantic_poisoning([{"text": text}])
+    assert report["trigger_findings_total"] == 101
+    assert report["trigger_findings"][0]["label"] == "suspicious_trigger_marker"
 
 
 def test_pretrain_reserved_tokens_are_escaped_not_deleted():

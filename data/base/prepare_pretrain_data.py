@@ -26,6 +26,7 @@ import pyarrow.parquet as pq
 
 from data.raw_records import JSON_WRAPPERS, STRUCTURED_SUFFIXES, iter_structured_rows
 from data.text_cleaning import normalize_pretrain_text
+from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_loaders.dataset import (
     MAX_SHARD,
     index_to_filename,
@@ -1115,6 +1116,7 @@ def main(argv=None):
             "reserved_token_strings_policy": "escape_angle_brackets_v1",
             "replacement_characters_rejected": True,
             "control_characters_rejected": True,
+            "unicode_format_control_policy": {"version": UNICODE_POLICY_VERSION, "blocked_documents": 0},
             "deduplicate": bool(args.deduplicate),
             "duplicates_removed": counters["duplicates_removed"],
             "fim": {

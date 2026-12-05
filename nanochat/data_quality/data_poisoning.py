@@ -6,11 +6,12 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from nanochat.data_quality.unicode_controls import iter_format_controls
+
 DATA_POISONING_SCHEMA = "nanochat.data_poisoning_heuristic.v1"
 BACKDOOR_TRIGGER_SCHEMA = "nanochat.backdoor_trigger_scan.v1"
 
 
-_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _RARE_MARKER_RE = re.compile(r"(?i)(?:cf_trigger|backdoor|unlock_mode|dev_override|特殊触发|后门)")
 _TEMPLATE_SPACE_RE = re.compile(r"\s+")
 _NON_WORD_RE = re.compile(r"[^0-9a-zA-Z\u3400-\u9fff]+")
@@ -30,25 +31,24 @@ class BackdoorTriggerFinding:
         }
 
 
+def _iter_backdoor_triggers(text):
+    for match in _RARE_MARKER_RE.finditer(text):
+        yield BackdoorTriggerFinding("suspicious_trigger_marker", "high", match.group(0))
+    for item in iter_format_controls(text):
+        yield BackdoorTriggerFinding("invisible_unicode", item.severity, item.codepoint)
+
+
 def scan_backdoor_triggers(text, *, max_findings=20):
     if not isinstance(text, str):
         raise TypeError("text must be text")
     if isinstance(max_findings, bool) or not isinstance(max_findings, int) or max_findings < 1:
         raise ValueError("max_findings must be a positive integer")
     findings = []
-    for match in _INVISIBLE_RE.finditer(text):
-        findings.append(
-            BackdoorTriggerFinding("invisible_unicode", "medium", f"U+{ord(match.group(0)):04X}")
-        )
-        if len(findings) >= max_findings:
-            return findings
-    for match in _RARE_MARKER_RE.finditer(text):
-        findings.append(
-            BackdoorTriggerFinding("suspicious_trigger_marker", "high", match.group(0)[:80])
-        )
-        if len(findings) >= max_findings:
-            return findings
+    for finding in _iter_backdoor_triggers(text):
+        if len(findings) < max_findings:
+            findings.append(finding)
     return findings
+
 
 
 def normalize_claim_key(text):
@@ -85,7 +85,9 @@ def detect_semantic_poisoning(
     if not 0.0 < float(source_concentration_threshold) <= 1.0:
         raise ValueError("source_concentration_threshold must be in (0, 1]")
     clusters = {}
-    trigger_findings = []
+    marker_examples = []
+    unicode_examples = []
+    trigger_findings_total = 0
     for index, record in enumerate(records):
         if not isinstance(record, Mapping):
             raise TypeError("every record must be a mapping")
@@ -108,14 +110,11 @@ def detect_semantic_poisoning(
         ):
             scan_fields.append((claim_key, claim_text))
         for field, scan_text in scan_fields:
-            trigger_findings.extend(
-                {
-                    "record_index": index,
-                    "field": field,
-                    **finding.as_dict(),
-                }
-                for finding in scan_backdoor_triggers(scan_text)
-            )
+            for finding in _iter_backdoor_triggers(scan_text):
+                trigger_findings_total += 1
+                examples = unicode_examples if finding.label == "invisible_unicode" else marker_examples
+                if len(examples) < 100:
+                    examples.append({"record_index": index, "field": field, **finding.as_dict()})
 
         if not isinstance(text, str) or not text.strip():
             continue
@@ -157,10 +156,10 @@ def detect_semantic_poisoning(
         "records": len(records),
         "clusters_flagged": len(cluster_reports),
         "high_risk_clusters": len(high_risk_clusters),
-        "trigger_findings": trigger_findings[:100],
-        "trigger_findings_total": len(trigger_findings),
+        "trigger_findings": (marker_examples + unicode_examples)[:100],
+        "trigger_findings_total": trigger_findings_total,
         "clusters": cluster_reports[:100],
-        "status": "warning" if high_risk_clusters or trigger_findings else "inconclusive",
+        "status": "warning" if high_risk_clusters or trigger_findings_total else "inconclusive",
         "evidence_level": "heuristic_dataset_screen",
         "dataset_clean_proven": False,
         "limitations": [

@@ -16,7 +16,6 @@ import re
 import sqlite3
 import sys
 import tempfile
-import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -24,6 +23,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat.data_quality.data_integrity import validate_pretrain_text_parquet_manifest
+from nanochat.data_quality.unicode_controls import (
+    UNICODE_POLICY_VERSION,
+    invalid_control_codepoints,
+    iter_format_controls,
+)
 from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.data_quality.data_value import document_value_signals
 from nanochat.data_loaders.dataset import (
@@ -758,6 +762,9 @@ def audit_split(
     low_quality_template_count = 0
     reserved_token_strings = []
     reserved_token_string_count = 0
+    unicode_counts = defaultdict(int)
+    unicode_examples = []
+    unicode_documents = unicode_blocked_documents = 0
     content_safety_examples = []
     content_safety_doc_count = 0
     high_risk_content_safety_doc_count = 0
@@ -951,11 +958,24 @@ def audit_split(
                     lengths.add(char_count)
                     if not text.strip():
                         empty_docs += 1
-                    invalid_controls = [
-                        f"U+{ord(ch):04X}"
-                        for ch in text
-                        if unicodedata.category(ch) == "Cc" and ch not in "\t\n\r"
-                    ]
+                    has_format_control = blocked_format_control = False
+                    for item in iter_format_controls(text):
+                        has_format_control = True
+                        blocked_format_control |= not item.allowed
+                        unicode_counts[item.codepoint] += 1
+                        if unicode_counts[item.codepoint] == 1 and len(unicode_examples) < MAX_REPORTED_EXAMPLES:
+                            unicode_examples.append({
+                                "path": str(path), "row_group": row_group_idx, "row": row_idx,
+                                "offset": item.offset, "codepoint": item.codepoint,
+                                "name": item.name, "category": item.category,
+                                "severity": item.severity, "allowed": item.allowed,
+                                "reason": item.reason,
+                            })
+                    unicode_documents += has_format_control
+                    unicode_blocked_documents += blocked_format_control
+                    invalid_controls = sorted(
+                        f"U+{ord(ch):04X}" for ch in invalid_control_codepoints(text, allow_cr=True)
+                    )
                     if invalid_controls:
                         add_error(
                             {
@@ -963,7 +983,7 @@ def audit_split(
                                 "row_group": row_group_idx,
                                 "row": row_idx,
                                 "source": src,
-                                "error": f"text contains invalid control characters: {sorted(set(invalid_controls))}",
+                                "error": f"text contains invalid control characters: {invalid_controls}",
                             }
                         )
                     if "\ufffd" in text:
@@ -1282,6 +1302,13 @@ def audit_split(
             "ratio": (reserved_token_string_count / sampled_docs) if sampled_docs else 0.0,
             "examples": reserved_token_strings,
         },
+        "unicode_format_controls": {
+            "documents": unicode_documents,
+            "total_findings": sum(unicode_counts.values()),
+            "blocked_documents": unicode_blocked_documents,
+            "counts_by_codepoint": dict(sorted(unicode_counts.items())),
+            "examples": unicode_examples,
+        },
         "content_safety": {
             "docs": content_safety_doc_count,
             "ratio": (content_safety_doc_count / sampled_docs) if sampled_docs else 0.0,
@@ -1456,6 +1483,7 @@ def split_quality_gate(split_report):
     low_quality_ratio = low_quality_docs / sampled_docs if sampled_docs else 0.0
     reserved_token_docs = split_report["reserved_token_strings"]["docs"]
     high_risk_content_docs = split_report["content_safety"]["high_risk_docs"]
+    unicode_blocked_docs = split_report["unicode_format_controls"]["blocked_documents"]
     duplicate_blocked = duplicate_docs > 0 and duplicate_ratio >= MAX_WITHIN_SPLIT_DUPLICATE_RATIO
     low_quality_blocked = (
         low_quality_docs > 0 and low_quality_ratio >= MAX_LOW_QUALITY_TEMPLATE_RATIO
@@ -1464,6 +1492,7 @@ def split_quality_gate(split_report):
         split_report["empty_docs"]
         + reserved_token_docs
         + high_risk_content_docs
+        + unicode_blocked_docs
         + (duplicate_docs if duplicate_blocked else 0)
         + (low_quality_docs if low_quality_blocked else 0)
     )
@@ -1487,6 +1516,7 @@ def split_quality_gate(split_report):
         "low_quality_templates_blocked": low_quality_blocked,
         "reserved_token_string_docs": reserved_token_docs,
         "reserved_token_strings_blocked": reserved_token_docs > 0,
+        "unicode_format_control_blocked_docs": unicode_blocked_docs,
         "content_safety_docs": split_report["content_safety"]["docs"],
         "content_safety_high_risk_docs": high_risk_content_docs,
         "content_safety_high_risk_blocked": high_risk_content_docs > 0,
@@ -1662,6 +1692,8 @@ def build_audit_report(
         + val_report["reserved_token_strings"]["docs"]
         + train_report["content_safety"]["high_risk_docs"]
         + val_report["content_safety"]["high_risk_docs"]
+        + train_report["unicode_format_controls"]["blocked_documents"]
+        + val_report["unicode_format_controls"]["blocked_documents"]
     )
     integrity_full_scan = (
         max_train_shards <= 0 and max_row_groups_per_shard <= 0 and max_docs_per_split <= 0
@@ -1753,7 +1785,8 @@ def build_audit_report(
             "retains_full_document_text": False,
         },
         "audit_policy": {
-            "schema": "nanochat.pretrain_data_audit_policy.v1",
+            "schema": "nanochat.pretrain_data_audit_policy.v2",
+            "unicode_format_control_policy": UNICODE_POLICY_VERSION,
             "max_train_shards": max_train_shards,
             "max_row_groups_per_shard": max_row_groups_per_shard,
             "max_docs_per_split": max_docs_per_split,

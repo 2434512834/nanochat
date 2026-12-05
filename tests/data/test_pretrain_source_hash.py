@@ -48,6 +48,17 @@ def conversion_args(source, validation, output):
     ]
 
 
+def test_conversion_does_not_publish_blocked_unicode(tmp_path):
+    source = tmp_path / "train.jsonl"
+    validation = tmp_path / "validation.txt"
+    output = tmp_path / "output"
+    source.write_text('{"text":"valid"}\n{"text":"blocked\\u200btext"}\n', encoding="utf-8")
+    validation.write_text("validation", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"train\.jsonl:2.*U\+200B"):
+        prepare.main(conversion_args(source, validation, output))
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(("verify", "reads"), [(False, 1), (True, 2)])
 def test_conversion_reads_sources_once_unless_final_hash_requested(
     tmp_path, monkeypatch, verify, reads
