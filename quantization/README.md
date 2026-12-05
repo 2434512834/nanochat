@@ -44,3 +44,9 @@ WSL 的 RTX 4060 Ti 已通过 PyTorch 2.9.1+cu128 和 TorchAO 0.15.0 的 CUDA �
 - 单层 GPT 的融合与非融合 QKV 均通过保存、恢复、Prefill 和 KV Cache Decode 探测。单个 Linear 已通过新进程的 `weights_only=True` 加载。
 - 恢复 TorchAO 张量时须使用带索引的设备，例如 `cuda:0`。直接使用 `map_location="cuda"` 已实测导致 `assign=True` 失败。
 - 完整 SFT 模型、离线部署包、HTTP 连续批处理和 BF16 对照仍待验收。
+
+## 压缩统计与 CUDA 回归
+
+`reports/module_report.json` 分别记录整模 BF16 参数字节数、含 scale 的量化参数字节数和序列化权重文件大小。共享的 Embedding 与 LM Head 权重只计一次。`--inspect-package` 的 `package_size_bytes` 是包内所有文件的总字节数。运行时峰值显存需单独测量。
+
+CUDA 回归覆盖 GQA 的融合和非融合投影、tied 和 untied Embedding、BPE 和 Word Tokenizer。可用 `python -m pytest -q tests/quantization -m gpu --require-gpu` 单独运行。用例使用合成 checkpoint，实际模型质量和显存以同源 BF16 对照验收为准。

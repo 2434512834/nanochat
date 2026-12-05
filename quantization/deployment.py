@@ -282,6 +282,14 @@ def export_int8(input_dir, output_dir, device="cuda"):
     if output.exists():
         raise FileExistsError(output)
     targets = _targets(model)
+    # parameters() deduplicates the shared Embedding/LM Head Parameter.
+    total_parameters = sum(parameter.numel() for parameter in model.parameters())
+    bf16_bytes = sum(parameter.numel() * parameter.element_size() for parameter in model.parameters())
+    embedding = model.transformer.wte.weight
+    head = model.lm_head.weight
+    embedding_bytes = embedding.numel() * embedding.element_size()
+    lm_head_unique_bytes = 0 if head is embedding else head.numel() * head.element_size()
+    del embedding, head
     before = {name: module.weight.numel() * module.weight.element_size() for name, module in targets.items()}
     quantize(model, config, filter_fn=lambda module, name: name in before and isinstance(module, Linear))
     state = model.state_dict()
@@ -303,6 +311,11 @@ def export_int8(input_dir, output_dir, device="cuda"):
                     if name in targets else weight.numel() * weight.element_size()
                 ),
             })
+    selected = [entry for entry in reports if entry["quantized"]]
+    int8_parameters = sum(entry["parameters"] for entry in selected)
+    selected_before = sum(entry["before_bytes"] for entry in selected)
+    selected_after = sum(entry["after_bytes"] for entry in selected)
+    int8_model_bytes = bf16_bytes - selected_before + selected_after
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as scratch:
         staged = Path(scratch) / "package"
@@ -321,14 +334,24 @@ def export_int8(input_dir, output_dir, device="cuda"):
         _validate_tokenizer(copied, tokenizer.semantic_fingerprint, model.config)
         if copied.sidecar_identity["files"].keys() != tokenizer.sidecar_identity["files"].keys():
             raise ValueError("Copied tokenizer sidecar set differs from the input")
-        selected = [entry for entry in reports if entry["quantized"]]
         _write_json(staged / REPORT, {
             "linear_modules": reports,
             "linear_count": len(reports),
             "selected_count": len(selected),
-            "selected_parameters": sum(entry["parameters"] for entry in selected),
-            "selected_before_bytes": sum(entry["before_bytes"] for entry in selected),
-            "selected_after_bytes": sum(entry["after_bytes"] for entry in selected),
+            "selected_parameters": int8_parameters,
+            "selected_before_bytes": selected_before,
+            "selected_after_bytes": selected_after,
+            "model": {
+                "total_parameters": total_parameters,
+                "int8_parameters": int8_parameters,
+                "bf16_parameters": total_parameters - int8_parameters,
+                "embedding_weight_bytes": embedding_bytes,
+                "lm_head_unique_weight_bytes": lm_head_unique_bytes,
+                "bf16_parameter_bytes": bf16_bytes,
+                "quantized_parameter_bytes_including_scales": int8_model_bytes,
+                "parameter_bytes_reduction_fraction": 1 - int8_model_bytes / bf16_bytes,
+                "serialized_model_bytes": (staged / WEIGHTS).stat().st_size,
+            },
         })
         manifest = {
             "schema": SCHEMA,
@@ -352,10 +375,13 @@ def export_int8(input_dir, output_dir, device="cuda"):
         torch.cuda.empty_cache()
         base_dir = Path(scratch) / "empty-base"
         base_dir.mkdir()
-        subprocess.run(
-            [sys.executable, "-m", "quantization", "--validate-package", str(staged), "--device", str(device)],
-            env={**os.environ, "NANOCHAT_BASE_DIR": str(base_dir)},
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "quantization", "--validate-package", str(staged), "--device", str(device)],
+                env={**os.environ, "NANOCHAT_BASE_DIR": str(base_dir)},
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Fresh-process deployment validation failed (exit {exc.returncode})") from exc
         _publish(staged, output)
     return output

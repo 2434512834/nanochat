@@ -42,7 +42,16 @@ def main():
     try:
         if args.inspect_package is not None:
             manifest, digest = inspect_package(args.inspect_package)
-            print(json.dumps({**manifest, "deployment_artifact_sha256": digest}, indent=2))
+            package_size = sum(record["size_bytes"] for record in manifest["artifacts"].values())
+            package_size += sum(
+                (args.inspect_package / name).stat().st_size
+                for name in ("manifest.json", "manifest.sha256")
+            )
+            print(json.dumps({
+                **manifest,
+                "deployment_artifact_sha256": digest,
+                "package_size_bytes": package_size,
+            }, indent=2))
         elif args.validate_package is not None:
             _validate(args.validate_package, args.device)
             print("INT8 deployment verified in a fresh process")
