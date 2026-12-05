@@ -34,6 +34,7 @@ from nanochat.report_artifacts import atomic_write_json
 
 RULE_VERSION = "nanochat.base_dialogue.v3"
 MIN_COMPLETE_TURNS = 1
+TURN_MODES = ("any", "single_turn", "multi_turn")
 ROLE_LABELS = {"system": "系统", "user": "用户", "assistant": "助手"}
 HAN = regex.compile(r"\p{Script=Han}")
 KANA = regex.compile(r"[\p{Script=Hiragana}\p{Script=Katakana}]")
@@ -216,7 +217,10 @@ def write_row(handle, row):
 
 
 def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_message_chars=4096,
-            tokenizer=None, training_window=None, semantic_audit=None, human_semantic_audit=None):
+            tokenizer=None, training_window=None, semantic_audit=None, human_semantic_audit=None,
+            turn_mode="any"):
+    if turn_mode not in TURN_MODES:
+        raise ValueError(f"unknown turn mode: {turn_mode}")
     inputs = [Path(path).resolve() for path in inputs]
     val_inputs = [Path(path).resolve() for path in val_inputs]
     if not inputs or not val_inputs:
@@ -229,6 +233,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
+    retained_turns = {"train": Counter(), "val": Counter()}
     pending_human, human_identity = load_human_verdicts(human_semantic_audit)
     human_verdicts = dict(pending_human)
     review_flags = Counter()
@@ -317,8 +322,9 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                                         {"role": role, "content": content} for role, content in messages
                                     ]
                                     diagnostics.add(split, location, normalized_messages)
-                                    review_flags.update(flags)
-                                    after.add(normalized_messages, text=text)
+                                    if turn_mode in ("any", "single_turn" if turns == 1 else "multi_turn"):
+                                        review_flags.update(flags)
+                                        after.add(normalized_messages, text=text)
                                 else:
                                     representative, existing_split = database.execute(
                                         "SELECT digest, split FROM documents WHERE digest = ? OR normalized = ?",
@@ -339,6 +345,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
             quality_diagnostics = diagnostics.report()
             with ExitStack() as stack:
                 review = stack.enter_context((stage / "review.jsonl").open("w", encoding="utf-8"))
+                rejected = stack.enter_context((stage / "rejected.jsonl").open("a", encoding="utf-8"))
                 outputs = {
                     split: stack.enter_context((stage / f"{split}.jsonl").open("w", encoding="utf-8"))
                     for split in ("train", "val")
@@ -347,9 +354,19 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                     "SELECT row, split, checks "
                     "FROM documents LEFT JOIN semantic_review USING (digest) ORDER BY documents.rowid"
                 ):
+                    document = json.loads(row)
+                    turns = document["turns"]
+                    if turn_mode not in ("any", "single_turn" if turns == 1 else "multi_turn"):
+                        counts["turn_mode_mismatch"] += 1
+                        write_row(rejected, {
+                            "source": document["source"], "source_sha256": document["source_sha256"],
+                            "split": split, "turns": turns, "reason": "turn_mode_mismatch",
+                            "rule_version": RULE_VERSION,
+                        })
+                        continue
                     outputs[split].write(row + "\n")
                     counts[split] += 1
-                    document = json.loads(row)
+                    retained_turns[split][turns] += 1
                     checks = json.loads(semantic_checks) if semantic_checks is not None else {}
                     checks.update(human_verdicts.get(document["dialogue_id"], {}))
                     if checks:
@@ -377,6 +394,11 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
             "inputs": [str(path) for path in inputs + val_inputs],
             "input_sha256": input_hashes,
             "source_format": source_format,
+            "turn_mode": turn_mode,
+            "retained_turn_distribution": {
+                split: {str(turns): count for turns, count in sorted(distribution.items())}
+                for split, distribution in retained_turns.items()
+            },
             "language_policy": "han_required_opencc_t2s_unchanged_no_kana",
             "review_message_chars": review_message_chars,
             "counts": dict(counts),
@@ -424,7 +446,7 @@ def main(argv=None):
             config_parser.error("--config must contain a JSON object")
         expected_types = {
             "seed": (int,), "review_message_chars": (int,),
-            "training_window": (int,),
+            "training_window": (int,), "turn_mode": (str,),
         }
         for key, value in defaults.items():
             if key not in expected_types or type(value) not in expected_types[key]:
@@ -435,6 +457,7 @@ def main(argv=None):
     parser.add_argument("--train-input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
+    parser.add_argument("--turn-mode", choices=TURN_MODES, default="any")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--review-message-chars", type=int, default=4096)
     parser.add_argument("--tokenizer-dir", type=Path)
@@ -443,6 +466,8 @@ def main(argv=None):
     parser.add_argument("--human-semantic-audit", type=Path, help="human verdicts; flagged dialogues are excluded")
     parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
+    if args.turn_mode not in TURN_MODES:
+        parser.error("--turn-mode must be any, single_turn or multi_turn")
     if args.review_message_chars <= 0:
         parser.error("--review-message-chars must be positive")
     if args.training_window is not None and (args.training_window <= 0 or not args.tokenizer_dir):
@@ -464,6 +489,7 @@ def main(argv=None):
         tokenizer=tokenizer, training_window=args.training_window,
         semantic_audit=args.semantic_audit,
         human_semantic_audit=args.human_semantic_audit,
+        turn_mode=args.turn_mode,
     )
     print(json.dumps(report["counts"], ensure_ascii=False))
 

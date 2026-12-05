@@ -22,6 +22,10 @@ from nanochat.report_artifacts import (
 from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
 
 GREEDY_GENERATION = {"temperature": 0, "top_k": 1, "seed": 42}
+GENERATION_PROFILES = {
+    "greedy": GREEDY_GENERATION,
+    "sampling": {"temperature": 0.7, "top_k": 50, "top_p": 0.9, "seed": 42},
+}
 ASSISTANT_PREFILL_MODE = "direct"
 # Require three consecutive copies with at least four characters per copy.
 REPEATED_PHRASE = re.compile(r"(\S.{2,30}?\S)(?:\s*\1){2}")
@@ -44,6 +48,7 @@ def generate_dialogue(
     max_new_tokens,
     history,
     require_full_budget=False,
+    generation_profile="greedy",
 ):
     """Yield one result per reference assistant turn, with explicit skip reasons."""
     preceding = []
@@ -78,7 +83,7 @@ def generate_dialogue(
             prompt,
             max_tokens=budget,
             include_terminal_tokens=True,
-            **GREEDY_GENERATION,
+            **GENERATION_PROFILES[generation_profile],
         )
         completion = sequences[0][len(prompt) :]
         terminal_token = completion[-1] if completion and completion[-1] in stop_tokens else None
@@ -125,6 +130,7 @@ def main(argv=None):
     parser.add_argument("--max-conversations", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--history", choices=("reference", "generated"), default="reference")
+    parser.add_argument("--generation-profile", choices=GENERATION_PROFILES, default="greedy")
     args = parser.parse_args(argv)
     if args.max_conversations < 1 or args.max_new_tokens < 1:
         parser.error("evaluation limits must be positive")
@@ -152,6 +158,7 @@ def main(argv=None):
             context_limit=model.config.sequence_len,
             max_new_tokens=args.max_new_tokens,
             history=args.history,
+            generation_profile=args.generation_profile,
         ):
             generated += turn["status"] == "generated"
             count_turn_outcomes(outcomes, turn)
@@ -166,6 +173,11 @@ def main(argv=None):
             "model_source": args.source,
             "model_tag": args.model_tag,
             "checkpoint_step": metadata.get("step"),
+            "generation": {
+                **GENERATION_PROFILES[args.generation_profile],
+                "max_new_tokens": args.max_new_tokens,
+                "assistant_prefill_mode": ASSISTANT_PREFILL_MODE,
+            },
             "generated_turns": generated,
             "skipped_turns": len(turns) - generated,
             "turn_outcomes": dict(outcomes),

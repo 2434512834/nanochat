@@ -41,3 +41,11 @@ python -m scripts.evaluation.sft_human_review summarize --bundle review/review.j
 最终测试记录需要真实的文章来源字段。若只提供不同问题而文章来源相同，评测仍会阻止 Train/Val 和 Test 重叠。可选的逐轮规则写在 `metadata.evaluation_checks` 下，键为从 0 开始的 assistant 消息索引。维度为 `entity`、`number` 或 `instruction`，值是现有 verifier 定义。示例为 `{"evaluation_checks":{"1":{"entity":{"type":"contains","contains":["杭州"]}}}}`。
 
 生成指标的停止率、空回复率和截断率以实际生成轮次数为分母。另行报告计划轮数用于判断覆盖率。Distinct-1/2 在各评测分组内按非空白字符计数，二元组不跨回答边界。
+
+`dialogue_eval` 和 `sft_compare` 默认使用 greedy。传入 `--generation-profile sampling` 可用固定采样参数进行对照。报告记录实际的 temperature、top-k、top-p 和 seed。
+
+### 摘要保真度
+
+用留出的多轮 JSONL 运行 `python -m scripts.evaluation.summary_fidelity --model-tag "$SFT_TAG" --input "$CASES" --output "$REPORT" --context-limit 512`。每行用 `messages` 保存对话，最后一轮是依赖早期事实的问题和标准答案，顶层 `verifier` 可写为 `{"type":"exact","expected":"广州"}`。历史长度需超过限额，同时能完整放入 checkpoint 的模型窗口。
+
+报告逐条对照完整历史和实际摘要压缩后的正确性。压缩未触发、摘要不可用或完整历史超出模型窗口的样例各有状态，只对成功压缩的配对打分。可用人名、数字、日期、否定和待办任务构建不同问题。

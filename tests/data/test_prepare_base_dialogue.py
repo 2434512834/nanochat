@@ -3,7 +3,7 @@ import json
 from opencc import OpenCC
 import pytest
 
-from data.base.prepare_base_dialogue import clean_dialogue, prepare
+from data.base.prepare_base_dialogue import clean_dialogue, main, prepare
 from data.base.dialogue_profile import DialogueProfile
 
 
@@ -27,6 +27,40 @@ def test_dialogue_preserves_split_messages_and_flags_long_messages():
     assert group == "什么是 list"
     assert longest > 10
     assert flags == ["long_message"]
+
+
+def test_base_turn_mode_filters_exports_and_reports_distribution(tmp_path):
+    train, val = (tmp_path / name for name in ("train.jsonl", "val.jsonl"))
+    for path, prefix in ((train, "训练"), (val, "验证")):
+        single = dialogue(f"{prefix}单轮问答")
+        single["messages"] = single["messages"][:3]
+        rows = [single, dialogue(f"{prefix}多轮问答")]
+        path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    config = tmp_path / "config.json"
+    config.write_text('{"turn_mode":"single_turn"}', encoding="utf-8")
+    for mode, expected, override in (("single_turn", 1, []), ("multi_turn", 2, ["--turn-mode", "multi_turn"])):
+        out = tmp_path / mode
+        main(["--train-input", str(train), "--val-input", str(val), "--output-dir", str(out),
+              "--config", str(config), *override])
+        report = json.loads((out / "cleaning_report.json").read_text(encoding="utf-8"))
+        assert report["turn_mode"] == mode
+        assert report["counts"]["turn_mode_mismatch"] == 2
+        assert report["retained_turn_distribution"] == {"train": {str(expected): 1}, "val": {str(expected): 1}}
+        for name in ("train", "val"):
+            assert json.loads((out / f"{name}.jsonl").read_text(encoding="utf-8"))["turns"] == expected
+
+
+def test_base_turn_mode_cannot_hide_cross_split_first_prompt_overlap(tmp_path):
+    train, val = (tmp_path / name for name in ("train.jsonl", "val.jsonl"))
+    rows = [dialogue("共享问题"), dialogue("验证独立问题")]
+    single = dialogue("共享问题")
+    single["messages"] = single["messages"][:3]
+    train.write_text("\n".join(map(json.dumps, [single, dialogue("训练独立问题")])), encoding="utf-8")
+    val.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="split leakage"):
+        prepare([train], out, source_format="auto", val_inputs=[val], turn_mode="multi_turn")
+    assert not out.exists()
 
 
 @pytest.mark.parametrize(("prompt", "reason"), [

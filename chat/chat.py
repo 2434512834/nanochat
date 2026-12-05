@@ -382,16 +382,16 @@ class ChatSession:
             )
 
         fit = build_fit(summary)
-        if len(fit.tokens) <= prompt_budget:
+        if len(fit.tokens) <= prompt_budget and fit.summary_tokens <= max_summary_tokens:
             return fit
 
-        low, high = 0, len(summary_token_ids)
+        low, high = 1, min(len(summary_token_ids), max_summary_tokens)
         best_fit = None
         while low <= high:
             middle = (low + high) // 2
             cropped_summary = self._decode_summary_tokens(summary_token_ids[:middle])
             candidate = build_fit(cropped_summary)
-            if len(candidate.tokens) <= prompt_budget:
+            if len(candidate.tokens) <= prompt_budget and candidate.summary_tokens <= max_summary_tokens:
                 best_fit = candidate
                 low = middle + 1
             else:

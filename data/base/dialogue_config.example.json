@@ -1,4 +1,5 @@
 {
   "seed": 42,
-  "review_message_chars": 4096
+  "review_message_chars": 4096,
+  "turn_mode": "any"
 }

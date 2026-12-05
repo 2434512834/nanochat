@@ -187,6 +187,8 @@ python -m scripts.evaluation.tok_eval_gate --tokenizer-type word --roundtrip-onl
 
 上例中的评测命令需要先训练或导入产物。Shell 启动器会继续记录压缩率，`word` 默认只将无损往返和协议 token 隔离用作门槛。切换分词器需要从匹配词表的 checkpoint 开始。
 
+在 WSL 执行 `NANOCHAT_GQA_GROUP_SIZE=2 bash launchers/3090.sh --dry-run` 可以核对 GQA 参数。实际训练时去掉 `--dry-run`，并设置独立的 `NANOCHAT_BASE_DIR`。默认 3090 Profile 使用 MHA，启用后使用 12 个 query heads 和 6 个 KV heads。
+
 分词器元信息约束说明：
 
 - `tokenizer_meta.json` 会固定写入 `chat_template: "chatml"`，用于统一会话渲染语义。

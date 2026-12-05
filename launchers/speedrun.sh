@@ -29,6 +29,7 @@ Optional:
   NANOCHAT_DIALOGUE_FORMAT   auto (default), lccc, or belle-multiturn
   NANOCHAT_PYTHON             Python executable (default: python from your active environment)
   NANOCHAT_NPROC_PER_NODE     GPU count for speedrun and the two sweeps (default: 8)
+  NANOCHAT_GQA_GROUP_SIZE     Query heads per KV head (unset or 0 uses MHA)
 
 --dry-run prints commands without requiring data files or starting training.
 Use a fresh artifact directory for each run.
@@ -58,6 +59,29 @@ case "$profile" in
         mode="$profile"; workers=8; seq=2048; batch=2; accumulation=4; vocab=32768; chars=2000000000 ;;
     *) echo "Unknown launcher profile: $profile" >&2; exit 2 ;;
 esac
+miniseries_depths=(12 14 16 18 20 22 24 26)
+scaling_depths=(10 12 14 16 18 20)
+gqa_group_size="${NANOCHAT_GQA_GROUP_SIZE:-0}"
+if [[ ! "$gqa_group_size" =~ ^(0|[1-9][0-9]?)$ ]]; then
+    echo "NANOCHAT_GQA_GROUP_SIZE must be a nonnegative integer up to 99" >&2
+    exit 2
+fi
+gqa_args=()
+if [[ "$gqa_group_size" != 0 ]]; then
+    case "$mode" in
+        chat) model_depths=("$depth") ;;
+        miniseries) model_depths=("${miniseries_depths[@]}") ;;
+        scaling_laws) model_depths=("${scaling_depths[@]}") ;;
+    esac
+    for model_depth in "${model_depths[@]}"; do
+        # This launcher fixes the BASE aspect ratio and head dimension at 64.
+        if (( model_depth % gqa_group_size != 0 )); then
+            echo "NANOCHAT_GQA_GROUP_SIZE=$gqa_group_size must divide $model_depth query heads" >&2
+            exit 2
+        fi
+    done
+    gqa_args=(--gqa-group-size "$gqa_group_size")
+fi
 case "$profile" in
     speedrun|miniseries|scaling_laws) workers="${NANOCHAT_NPROC_PER_NODE:-8}" ;;
 esac
@@ -207,7 +231,7 @@ train_base() {
     local tag="$1" model_depth="$2"
     shift 2
     run "${distributed[@]}" -m scripts.base.base_train --model-tag "$tag" --depth "$model_depth" \
-        --head-dim 64 --no-tie-embedding "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
+        --aspect-ratio 64 --head-dim 64 "${gqa_args[@]}" --no-tie-embedding "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
         --data-audit-report "$base_audit" --core-metric-every -1 --sample-every -1 \
         --no-final-core-metric --no-final-sample "$@"
     run "${distributed[@]}" -m scripts.evaluation.base_eval --model-tag "$tag" \
@@ -233,13 +257,13 @@ case "$mode" in
         fi
         ;;
     miniseries)
-        for depth in 12 14 16 18 20 22 24 26; do
+        for depth in "${miniseries_depths[@]}"; do
             train_base "miniseries-d$depth" "$depth" --target-tokens-per-param 10.5
         done
         ;;
     scaling_laws)
         for flops in 1e18 2.15e18 4.64e18 1e19; do
-            for depth in 10 12 14 16 18 20; do
+            for depth in "${scaling_depths[@]}"; do
                 train_base "scaling-${flops}-d$depth" "$depth" --target-flops "$flops"
             done
         done

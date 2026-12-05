@@ -34,7 +34,7 @@ from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_ste
 from nanochat.runtime.training_contract import validate_training_contract_integrity
 from scripts.evaluation.dialogue_eval import (
     ASSISTANT_PREFILL_MODE,
-    GREEDY_GENERATION,
+    GENERATION_PROFILES,
     count_turn_outcomes,
     generate_dialogue,
 )
@@ -255,7 +255,7 @@ def case_verifiers(case):
     return checks
 
 
-def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
+def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens, generation_profile="greedy"):
     engine = Engine(model, tokenizer)
     turns = DiskRows()
     for index, case in enumerate(cases):
@@ -270,6 +270,7 @@ def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
                 max_new_tokens=max_new_tokens,
                 history=history,
                 require_full_budget=True,
+                generation_profile=generation_profile,
             ):
                 if case["scoring"] != "exact":
                     turn.pop("exact_match", None)
@@ -394,6 +395,7 @@ def main(argv=None):
     )
     parser.add_argument("--device-type", choices=("cpu", "cuda", "mps"), default="cpu")
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--generation-profile", choices=GENERATION_PROFILES, default="greedy")
     args = parser.parse_args(argv)
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
@@ -495,7 +497,7 @@ def main(argv=None):
     model, tokenizer, base_reference = load_parent(metadata, device, tokenizer_fingerprint)
     context_limit = min(sft_context, model.config.sequence_len)
     settings = {"context_limit": context_limit, "max_new_tokens": args.max_new_tokens}
-    base_turns = evaluate_cases(model, tokenizer, cases, **settings)
+    base_turns = evaluate_cases(model, tokenizer, cases, generation_profile=args.generation_profile, **settings)
     del model, tokenizer
 
     model, tokenizer, reloaded = load_model("sft", device, **sft_args)
@@ -505,7 +507,7 @@ def main(argv=None):
         or reloaded.get(TOKENIZER_FINGERPRINT_KEY) != tokenizer_fingerprint
     ):
         raise ValueError("SFT checkpoint changed during the comparison")
-    sft_turns = evaluate_cases(model, tokenizer, cases, **settings)
+    sft_turns = evaluate_cases(model, tokenizer, cases, generation_profile=args.generation_profile, **settings)
     summary, turns = paired_report(cases, base_turns, sft_turns)
     atomic_write_json_with_rows(
         args.output,
@@ -532,7 +534,7 @@ def main(argv=None):
                 )
             ),
             "generation": {
-                **GREEDY_GENERATION,
+                **GENERATION_PROFILES[args.generation_profile],
                 **settings,
                 "assistant_prefill_mode": ASSISTANT_PREFILL_MODE,
             },

@@ -9,6 +9,8 @@ python -m data.base.prepare_base_dialogue --train-input raw/train.jsonl --val-in
 python -m data.base.prepare_pretrain_data --train-input out/clean/train.jsonl --val-input out/clean/val.jsonl --output-dir out/parquet
 ```
 
+BASE 清洗的 `--turn-mode` 默认为 `any`。使用 `single_turn` 保留一轮完整问答，使用 `multi_turn` 保留至少两轮。用相同的原始 train/val 输入和不同的输出目录，可分别产出两种语料。跨 split 的来源、对话和首问检查仍覆盖输入中通过清洗的对话。清洗报告按 split 给出保留轮数分布，并记录 `turn_mode_mismatch`。
+
 画像接受重复的 `--input` 或 `--source 名称=文件`。同名来源的多文件会汇总，文件级计数和指纹仍保留。输出包括 `profile.json`、六份带筛选的 Excel、带原始位置和指纹的 `abnormal_samples.jsonl`，以及可用 `--verify` 检查的 `manifest.json`。JSONL 指纹按原始行字节计算，JSON 数组按原始元素字节计算，Parquet 使用规范化行 JSON 的指纹。跨格式比较可使用规范化对话和消息指纹。
 
 使用 `--tokenizer-dir path/to/tokenizer --sequence-length 2048` 统计真实 Token。可用 `--tokenizer-fingerprint sha256:…` 校验指定身份。报告分别统计原始消息正文和按 BASE 角色标签渲染的文档，超窗率包含训练数据加载器添加的 BOS。渲染统计只覆盖可正常渲染的对话，并单列无法渲染的数量。未提供分词器时，Token 指标显示为 `null`。清洗入口仍使用 `--training-window` 进行复核。

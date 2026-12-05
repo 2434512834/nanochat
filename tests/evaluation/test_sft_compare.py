@@ -28,8 +28,16 @@ def test_generated_history_uses_model_output_and_never_reference_answer():
             return "Model answer"
 
     class Engine:
+        def __init__(self, profile):
+            self.profile = profile
+
         def generate_batch(self, prompt, **kwargs):
             assert kwargs["include_terminal_tokens"]
+            assert kwargs["seed"] == 42
+            if self.profile == "sampling":
+                assert (kwargs["temperature"], kwargs["top_k"], kwargs["top_p"]) == (0.7, 50, 0.9)
+            else:
+                assert (kwargs["temperature"], kwargs["top_k"]) == (0, 1)
             return [prompt + [2, 3]], None
 
     dialogue = [
@@ -38,16 +46,19 @@ def test_generated_history_uses_model_output_and_never_reference_answer():
         {"role": "user", "content": "Follow-up"},
         {"role": "assistant", "content": "Model answer"},
     ]
-    for history, expected in (("reference", "Reference answer"), ("generated", "Model answer")):
+    for history, expected, profile in (
+        ("reference", "Reference answer", "greedy"), ("generated", "Model answer", "sampling"),
+    ):
         tokenizer = Tokenizer()
         results = list(
             generate_dialogue(
-                Engine(),
+                Engine(profile),
                 tokenizer,
                 dialogue,
                 context_limit=10,
                 max_new_tokens=5,
                 history=history,
+                generation_profile=profile,
             )
         )
         assert tokenizer.histories[1][1]["content"] == expected
