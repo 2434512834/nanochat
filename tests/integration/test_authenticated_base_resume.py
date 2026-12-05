@@ -65,6 +65,7 @@ def _build_fixture(root):
     _write_jsonl(catalog_source, [
         {
             "id": f"{split}-{idx}", "split": split, "text": text,
+            "metadata": {"source_group_id": f"fixture-{split}"},
             "license": "CC0-1.0", "provenance": "authored integration fixture",
             "language": "en", "domain": "prose",
         }
@@ -361,6 +362,7 @@ def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
             path,
             [
                 {
+                    "metadata": {"source_group_id": path.stem},
                     "messages": [
                         {"role": "user", "content": question},
                         {"role": "assistant", "content": answer},
@@ -421,6 +423,7 @@ def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
     )
     final_test = tmp_path / "sft-test.jsonl"
     _write_jsonl(final_test, [{
+        "metadata": {"source_group_id": "authored-fixture:pet-test"},
         "messages": [
             {"role": "user", "content": "Pet"},
             {"role": "assistant", "content": "Dog"},
@@ -461,12 +464,14 @@ def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
         [
             {
                 "id": "one",
+                "metadata": {"source_group_id": "rl-train-one"},
                 "domain": "math",
                 "prompt": "2+2?",
                 "verifier": {"type": "math_answer", "expected": "4"},
             },
             {
                 "id": "two",
+                "metadata": {"source_group_id": "rl-train-two"},
                 "domain": "math",
                 "prompt": "2+3?",
                 "verifier": {"type": "math_answer", "expected": "5"},
@@ -478,6 +483,7 @@ def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
         [
             {
                 "id": "three",
+                "metadata": {"source_group_id": "rl-val-three"},
                 "domain": "math",
                 "prompt": "3+3?",
                 "verifier": {"type": "math_answer", "expected": "6"},

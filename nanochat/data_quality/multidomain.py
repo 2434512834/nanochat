@@ -18,6 +18,7 @@ from tempfile import TemporaryFile
 
 from data.parquet_records import iter_records as iter_parquet_records
 from nanochat.data_loaders.disk_rows import DiskRows
+from nanochat.data_quality.article_lineage import article_isolation, article_keys, record_metadata
 from nanochat.data_quality.text_cleaning import semantic_text_key, validate_text_characters
 
 from nanochat.fingerprints import (
@@ -132,9 +133,7 @@ def normalize_record(row: Mapping[str, object], *, source="row") -> dict:
         raise ValueError(f"{source}: target must be text when present")
     validate_text_characters(system, source=f"{source}: system")
     validate_text_characters(target, source=f"{source}: target")
-    metadata = row.get("metadata", {})
-    if not isinstance(metadata, Mapping):
-        raise ValueError(f"{source}: metadata must be an object")
+    metadata = record_metadata(row, source=source)
     return {
         "id": record_id.strip(),
         "domain": domain,
@@ -205,7 +204,7 @@ def conversation_for_record(record: Mapping[str, object]) -> dict:
             {"role": "assistant", "content": record.get("target") or ""},
         ]
     )
-    return {"messages": messages, "multidomain_record": dict(record)}
+    return {"messages": messages, "multidomain_record": dict(record), "metadata": dict(record.get("metadata", {}))}
 
 
 def verify_completion(record: Mapping[str, object], completion: str) -> DomainVerification:
@@ -294,15 +293,28 @@ def held_out_overlap(train_records, val_records):
         }
         for prompt_hash in sorted(set(train_prompts) & set(val_prompts))
     ]
-    return {"id_overlap": id_overlap, "prompt_overlap": prompt_overlap}
+    def article_rows(records):
+        for record in records:
+            source = str(record["id"])
+            yield source, article_keys(record_metadata(record, source=source), source=source)
+
+    return {
+        "id_overlap": id_overlap,
+        "prompt_overlap": prompt_overlap,
+        "article_isolation": article_isolation(article_rows(train_records), article_rows(val_records)),
+    }
 
 
-def require_held_out_split(train_records, val_records):
+def require_held_out_split(train_records, val_records, *, require_lineage=False):
     overlap = held_out_overlap(train_records, val_records)
-    if overlap["id_overlap"] or overlap["prompt_overlap"]:
+    isolation = overlap["article_isolation"]
+    if overlap["id_overlap"] or overlap["prompt_overlap"] or isolation["conflicts"]:
         raise ValueError(
             "multidomain train/validation leakage: "
             f"id_overlap={len(overlap['id_overlap'])}, "
-            f"prompt_overlap={len(overlap['prompt_overlap'])}"
+            f"prompt_overlap={len(overlap['prompt_overlap'])}, "
+            f"article_overlap={len(isolation['conflicts'])}; {isolation['conflicts'][:3]}"
         )
+    if require_lineage and any(isolation["missing_lineage"].values()):
+        raise ValueError(f"RL article lineage missing: {isolation['missing_lineage']}")
     return overlap

@@ -428,6 +428,9 @@ def verify_mid_data(data_dir, report_path):
     report, report_identity = load_verified_data_audit_snapshot(report_path, require_p0=True)
     if os.path.realpath(report["data_dir"]) != data_dir:
         raise ValueError("--data-audit-report covers a different MID corpus directory")
+    manifest = report["corpus_layout"].get("custom_manifest") or {}
+    if not manifest.get("article_isolation", {}).get("formal_training_allowed"):
+        raise ValueError("MID training requires authenticated article lineage on all train and validation rows")
     fingerprint = report["data_fingerprint"]
     freeze = pin_audited_raw_parquet_files(data_dir, report["data_fingerprint_files"], fingerprint)
     evidence = {

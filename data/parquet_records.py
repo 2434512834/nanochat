@@ -11,7 +11,7 @@ from nanochat.fingerprints import strict_json_loads
 from nanochat.report_artifacts import validate_output_target
 
 
-def record_schema(stage):
+def record_schema(stage, *, legacy=False):
     import pyarrow as pa
 
     text = pa.string()
@@ -27,6 +27,8 @@ def record_schema(stage):
             pa.field("messages", pa.list_(pa.field("element", message)), nullable=False),
             pa.field("sft_options", text),
         ]
+        if not legacy:
+            fields.append(pa.field("metadata", text))
     elif stage == "rl":
         fields = [
             pa.field(name, text, nullable=False)
@@ -34,11 +36,12 @@ def record_schema(stage):
         ]
     else:
         raise ValueError(f"unsupported Parquet record stage: {stage}")
-    return pa.schema(fields, metadata={b"nanochat.record_schema": f"{stage}.v1".encode()})
+    version = 2 if stage == "sft" and not legacy else 1
+    return pa.schema(fields, metadata={b"nanochat.record_schema": f"{stage}.v{version}".encode()})
 
 
 def _json_fields(stage):
-    return ("sft_options",) if stage == "sft" else ("verifier", "process_checks", "metadata")
+    return ("sft_options", "metadata") if stage == "sft" else ("verifier", "process_checks", "metadata")
 
 
 def _encode_row(row, fields):
@@ -97,12 +100,15 @@ def iter_records(file, *, stage, source, allow_raw=False):
             for row_number, row in enumerate(iter_parquet_rows(parquet), 1):
                 yield f"{source}:{row_number}", row
             return
+        if stage == "sft" and version == b"sft.v1":
+            expected = record_schema(stage, legacy=True)
         if not actual.equals(expected) or version != expected.metadata[b"nanochat.record_schema"]:
-            raise ValueError(f"{source}: expected {stage}.v1 Parquet records")
+            expected_version = expected.metadata[b"nanochat.record_schema"].decode()
+            raise ValueError(f"{source}: expected {expected_version} Parquet records")
         for row_number, row in enumerate(iter_parquet_rows(parquet), 1):
             location = f"{source}:{row_number}"
             for key in fields:
-                value = row.pop(key)
+                value = row.pop(key, None)
                 if value is None and stage == "sft":
                     continue
                 if value is None:

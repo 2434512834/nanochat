@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
+from nanochat.data_quality.article_lineage import record_metadata
 from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.report_artifacts import records_to_jsonl
@@ -203,6 +204,7 @@ def build_distilled_sft_record(
             "truncation": "error",
         },
         "metadata": {
+            **record_metadata(row, source=f"distillation row {source_line}"),
             "id": record_id,
             "distillation": lineage,
         },

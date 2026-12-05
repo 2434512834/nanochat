@@ -27,6 +27,7 @@ import torch
 import torch.distributed as dist
 import wandb
 
+from nanochat.data_quality.article_lineage import article_isolation, article_keys, record_metadata
 from nanochat.runtime.checkpoint_manager import (
     CHECKPOINT_SHA256_KEY,
     RESOLVED_BEST_VERSION_KEY,
@@ -118,6 +119,7 @@ from tasks.common import (
 from tasks.data_plugin import build_plugin_datasets_with_contract
 from tasks.local_sft import LocalSFT
 from tasks.sft_mixture_config import (
+    WeightedTaskMixture,
     build_dataset,
     normalize_mixture_config,
     split_uses_weights,
@@ -1189,12 +1191,34 @@ def main(resources):
                 "SFT local/mixture data changed while constructing the training datasets"
             )
 
+    def dataset_article_rows(dataset, location):
+        if isinstance(dataset, (TaskMixture, WeightedTaskMixture)):
+            seen = set()
+            for index, task in enumerate(dataset.tasks):
+                if id(task) not in seen:
+                    seen.add(id(task))
+                    yield from dataset_article_rows(task, f"{location}.source[{index}]")
+            return
+        for index in range(len(dataset)):
+            source = f"{location}[{index}]"
+            metadata = record_metadata(dataset[index], source=source)
+            yield source, article_keys(metadata, source=source)
+
+    article_report = article_isolation(
+        dataset_article_rows(train_dataset, "train"), dataset_article_rows(val_dataset, "val")
+    )
+    if not article_report["formal_training_allowed"]:
+        raise ValueError(
+            f"SFT article isolation failed: missing={article_report['missing_lineage']}, "
+            f"conflicts={article_report['conflicts'][:3]}"
+        )
     builtin_data_contracts = collect_hub_dataset_contracts(train_dataset, val_dataset)
     sft_data_contract = build_sft_data_contract(
         builtin_contracts=builtin_data_contracts,
         audit_contract=sft_audit_contract,
         plugin_contract=plugin_data_contract,
         mixture_contract=mixture_data_contract,
+        article_contract=article_report,
     )
     print0(f"Training mixture: {len(train_dataset):,} rows")
     if args.isolate_conversations:

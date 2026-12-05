@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from nanochat.data_quality.article_lineage import article_keys, record_metadata
 from nanochat.fingerprints import (
     canonical_json_sha256,
     file_stat_identity,
@@ -766,7 +767,10 @@ def _fingerprint_without(payload, field):
 
 
 def _training_document(document):
-    return {key: document[key] for key in _TRAINING_DOCUMENT_FIELDS}
+    result = {key: document[key] for key in _TRAINING_DOCUMENT_FIELDS}
+    if "metadata" in document:
+        result["metadata"] = document["metadata"]
+    return result
 
 
 def _blocking_issue(code, detail, **context):
@@ -830,6 +834,7 @@ def build_data_catalog(
     source_snapshots = []
     first_by_normalized_hash = {}
     first_by_document_id = {}
+    first_by_article = {}
     dedup_counts = Counter()
     near_tree = _HammingBKTree()
     near_records = []
@@ -881,6 +886,18 @@ def build_data_catalog(
                     _field(row, fields.split, source=source_name),
                     f"{source_name}.split",
                 )
+                metadata = record_metadata(row, source=source_name)
+                keys = article_keys(metadata, source=source_name)
+                for key in sorted(keys):
+                    previous_split, previous_location = first_by_article.setdefault(key, (split, location))
+                    if previous_split != split:
+                        blocking.append(_blocking_issue(
+                            "cross_split_source_group",
+                            "original article identity occurs in different splits",
+                            location=location,
+                            first_location=previous_location,
+                            identity=list(key),
+                        ))
                 if document_id in first_by_document_id:
                     previous = first_by_document_id[document_id]
                     raise ValueError(
@@ -927,6 +944,7 @@ def build_data_catalog(
                     },
                     "contamination_matches": [],
                     "admission": {"status": "admitted"},
+                    **({"metadata": metadata} if metadata else {}),
                 }
                 first_by_document_id[document_id] = location
                 canonical = first_by_normalized_hash.get(normalized_hash)
@@ -1083,6 +1101,21 @@ def build_data_catalog(
     training_documents = [document for document in admitted if document["split"] in training_splits]
     if not training_documents:
         blocking.append(_blocking_issue("empty_training_set", "no admitted training documents"))
+    validation_documents = [document for document in admitted if document["split"] == "val"]
+    if not validation_documents:
+        blocking.append(_blocking_issue("empty_validation_set", "no admitted explicit validation documents"))
+    if "val" in training_splits:
+        blocking.append(_blocking_issue("validation_in_training_splits", "validation cannot be a training split"))
+    for split, split_documents in (("train", training_documents), ("val", validation_documents)):
+        missing_lineage = [
+            document["location"] for document in split_documents
+            if not article_keys(document.get("metadata", {}), source=document["location"])
+        ]
+        if missing_lineage:
+            blocking.append(_blocking_issue(
+                "lineage_missing", "formal training requires original article identity",
+                split=split, count=len(missing_lineage), examples=missing_lineage[:20],
+            ))
     realized_languages = {document["language"] for document in training_documents}
     missing_languages = sorted(set(policy.required_languages) - realized_languages)
     if missing_languages:
@@ -1342,8 +1375,9 @@ def _validate_snapshot(snapshot, *, benchmark=False):
 
 
 def _validate_manifest_document(document):
-    if not isinstance(document, Mapping) or set(document) != set(_TRAINING_DOCUMENT_FIELDS):
+    if not isinstance(document, Mapping) or (set(document) - {"metadata"}) != set(_TRAINING_DOCUMENT_FIELDS):
         raise ValueError("training-manifest document fields mismatch")
+    record_metadata(document, source="catalog document")
     _require_metadata_text(document["document_id"], "manifest document_id", max_chars=512)
     location = document["location"]
     if not isinstance(location, Mapping) or set(location) != {"logical_path", "line"}:
@@ -1661,7 +1695,7 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
         "admission",
     }
     for document in documents:
-        if not isinstance(document, Mapping) or set(document) != expected_document_fields:
+        if not isinstance(document, Mapping) or (set(document) - {"metadata"}) != expected_document_fields:
             raise ValueError("catalog document fields mismatch")
         _validate_manifest_document(_training_document(document))
         document_id = document["document_id"]

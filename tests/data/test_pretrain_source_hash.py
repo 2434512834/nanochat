@@ -174,9 +174,11 @@ def test_catalog_conversion_reuses_authenticated_stream_hash(tmp_path):
     kept = []
     digests = {}
     options = {
-        "train_writer": SimpleNamespace(add=kept.append),
+        "train_writer": SimpleNamespace(add=lambda text, **_: kept.append(text)),
         "val_writer": None,
-        "deduplicator": SimpleNamespace(admit=lambda _: True),
+        "deduplicator": SimpleNamespace(
+            admit=lambda _: True, check_article=lambda *_, **__: None, check_split=lambda *_, **__: None,
+        ),
         "args": SimpleNamespace(
             text_field="text", fim_config=SimpleNamespace(enabled=False), progress_every=0
         ),

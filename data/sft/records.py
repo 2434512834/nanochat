@@ -92,7 +92,7 @@ def iter_records(path, *, exclude_path=None, allow_raw_parquet=False):
     if path.lower().endswith(".csv"):
         for source, row in iter_structured_rows(path):
             yield source, decode_csv_fields(
-                row, (*sft_records.MESSAGE_LIST_KEYS, "sft_options"), source=source
+                row, (*sft_records.MESSAGE_LIST_KEYS, "sft_options", "metadata", "source_group_ids", "parent_document_ids"), source=source
             )
         return
     yield from iter_structured_rows(

@@ -1434,6 +1434,11 @@ def main(resources):
             candidate_manifest = corpus_layout.get("custom_manifest")
             if isinstance(candidate_manifest, dict):
                 audited_custom_manifest = candidate_manifest
+    if p0_data_audit is not None and (
+        audited_custom_manifest is None
+        or not audited_custom_manifest.get("article_isolation", {}).get("formal_training_allowed")
+    ):
+        raise ValueError("BASE training requires authenticated article lineage on all train and validation rows")
     parquet_catalog_binding = (
         audited_custom_manifest.get("governance_catalog")
         if audited_custom_manifest is not None

@@ -393,7 +393,7 @@ def collect_hub_dataset_contracts(*datasets):
 
 
 def build_sft_data_contract(
-    *, builtin_contracts=(), audit_contract=None, plugin_contract=None, mixture_contract=None
+    *, builtin_contracts=(), audit_contract=None, plugin_contract=None, mixture_contract=None, article_contract=None
 ):
     """Build one stable, non-empty identity for every SFT input component."""
     components = {}
@@ -412,6 +412,8 @@ def build_sft_data_contract(
         if not isinstance(mixture_contract, dict) or not mixture_contract:
             raise ValueError("SFT mixture contract must be a non-empty object")
         components["mixture"] = mixture_contract
+    if article_contract is not None:
+        components["article_isolation"] = article_contract
     if not components:
         raise ValueError("SFT data contract cannot be empty")
     contract = {

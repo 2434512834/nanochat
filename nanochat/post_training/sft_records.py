@@ -1,5 +1,6 @@
 """Normalize and validate SFT examples independently of their storage format."""
 
+from nanochat.data_quality.article_lineage import record_metadata
 from nanochat.data_quality.text_cleaning import (
     DEFAULT_SFT_TEXT_PROFILE,
     normalize_text_content,
@@ -78,6 +79,9 @@ def normalize_record(
     normalized: dict[str, object] = {"messages": messages}
     if "sft_options" in record:
         normalized["sft_options"] = normalize_sft_options(record["sft_options"], source=source)
+    metadata = record_metadata(record, source=source)
+    if metadata:
+        normalized["metadata"] = metadata
     return normalized
 
 

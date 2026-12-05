@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 
+from nanochat.data_quality.article_lineage import record_metadata
 from nanochat.runtime.paths import default_base_dir
 from nanochat.report_artifacts import ensure_distinct_paths, validate_output_target
 from tasks.verifiers import extract_math_answer
@@ -91,7 +92,7 @@ def normalize_math_row(row: Mapping[str, object], index: int, *, source_name: st
         "metadata": {
             "source": source_name,
             "source_index": index,
-            **dict(row.get("metadata", {}) if isinstance(row.get("metadata"), Mapping) else {}),
+            **record_metadata(row, source=f"{source_name}:{index + 1}"),
         },
     }
 

@@ -884,6 +884,8 @@ def main(resources):
             "RL task data changed while loading; refusing to bind checkpoint "
             "metadata to a different byte snapshot"
         )
+    split_audit = require_held_out_split(train_task.rows, val_task.rows, require_lineage=True)
+    task_data_identity["article_isolation"] = split_audit["article_isolation"]
     verifier_acceptance = None
     if args.process_reward_mode == "dense":
         try:
@@ -895,8 +897,6 @@ def main(resources):
             verifier_acceptance = load_verifier_acceptance(args.verifier_acceptance_report, binding)
         except ValueError as exc:
             parser.error(str(exc))
-    else:
-        require_held_out_split(train_task.rows, val_task.rows)
     user_config["verifier_acceptance"] = verifier_acceptance
 
     # Init model and tokenizer

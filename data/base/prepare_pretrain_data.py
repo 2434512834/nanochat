@@ -18,13 +18,15 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from data.raw_records import JSON_WRAPPERS, STRUCTURED_SUFFIXES, iter_structured_rows
+from data.raw_records import JSON_WRAPPERS, STRUCTURED_SUFFIXES, decode_csv_fields, iter_structured_rows
+from nanochat.data_quality.article_lineage import article_keys, record_metadata
 from nanochat.data_quality.text_cleaning import normalize_pretrain_text
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_loaders.dataset import (
@@ -431,13 +433,23 @@ def _json_wrapper(record, *, source, text_field):
 def iter_documents(
     path: Path, *, text_field: str, txt_mode: str, txt_chunk_chars=65536,
     expected_signature=None, digest=None, txt_document_max_bytes=DEFAULT_TXT_DOCUMENT_MAX_BYTES,
+    with_lineage=False,
 ):
     csv_column = path.suffix.lower() == ".csv"
 
     def extract(source, row):
-        return source, _extract_text(row, text_field, source=source, csv_column=csv_column)
+        text = _extract_text(row, text_field, source=source, csv_column=csv_column)
+        if with_lineage:
+            if csv_column:
+                decode_csv_fields(row, ("metadata", "source_group_ids", "parent_document_ids"), source=source)
+            metadata = record_metadata(row, source=source) if isinstance(row, dict) else {}
+            return source, text, metadata
+        return source, text
 
     signature = _source_signature(path) if expected_signature is None else expected_signature
+    is_txt = path.suffix.lower() == ".txt"
+    if with_lineage and is_txt and digest is None:
+        digest = hashlib.sha256()
     with _open_pinned_source(path, signature) as raw:
         if path.suffix.lower() == ".parquet":
             if digest is not None:
@@ -447,6 +459,9 @@ def iter_documents(
             for source, row in iter_structured_rows(path, raw=raw):
                 yield extract(source, row)
             return
+        if with_lineage and is_txt:
+            raw_hash, article_hash = _txt_article_identity(raw)
+            raw.seek(0)
         source_bytes = _SourceBytes(raw, digest)
         with io.BufferedReader(source_bytes) as handle:
             if path.suffix.lower() == ".txt":
@@ -460,7 +475,12 @@ def iter_documents(
                     for source, document in _iter_txt_documents(
                         text, path, txt_mode, txt_chunk_chars, signature[2],
                     ):
-                        yield source, document
+                        if with_lineage:
+                            yield source, document, {"source_article_sha256": article_hash}
+                        else:
+                            yield source, document
+                if with_lineage and digest.hexdigest() != raw_hash:
+                    raise RuntimeError(f"{path}: TXT article changed while reading")
             else:
                 rows = iter_structured_rows(
                     path, raw=handle, wrappers=JSON_WRAPPERS,
@@ -470,6 +490,16 @@ def iter_documents(
                     yield extract(source, row)
         if source_bytes.bytes_read != signature[2]:
             raise RuntimeError(f"source byte count changed while reading: {path}")
+
+
+def _txt_article_identity(raw):
+    """Hash one full TXT article with NFC and universal line endings."""
+    raw_hash = hashlib.sha256()
+    article_hash = hashlib.sha256()
+    with io.TextIOWrapper(io.BufferedReader(_SourceBytes(raw, raw_hash)), encoding="utf-8-sig") as stream:
+        for line in stream:
+            article_hash.update(unicodedata.normalize("NFC", line).encode("utf-8"))
+    return raw_hash.hexdigest(), article_hash.hexdigest()
 
 
 def _remove_line_ending(text):
@@ -517,6 +547,9 @@ class ExactDeduplicator:
             self.connection.execute("PRAGMA journal_mode=MEMORY")
             self.connection.execute("PRAGMA synchronous=OFF")
             self.connection.execute("CREATE TABLE seen (digest BLOB PRIMARY KEY) WITHOUT ROWID")
+            self.connection.execute(
+                "CREATE TABLE articles (identity TEXT PRIMARY KEY, split TEXT, source TEXT) WITHOUT ROWID"
+            )
             if track_splits:
                 self.connection.execute(
                     "CREATE TABLE placements (digest BLOB PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID"
@@ -533,6 +566,20 @@ class ExactDeduplicator:
             raise ValueError(
                 f"{source}: identical text appears in both training and validation inputs"
             )
+
+    def check_article(self, metadata, split, *, source):
+        keys = article_keys(metadata, source=source)
+        for identity in sorted(keys):
+            key = json.dumps(identity, ensure_ascii=False)
+            self.connection.execute("INSERT OR IGNORE INTO articles VALUES (?, ?, ?)", (key, split, source))
+            previous_split, previous_source = self.connection.execute(
+                "SELECT split, source FROM articles WHERE identity = ?", (key,)
+            ).fetchone()
+            if previous_split != split:
+                raise ValueError(
+                    f"article overlaps train and validation ({key}): {previous_source} and {source}"
+                )
+        return bool(keys)
 
     def admit(self, digest: bytes) -> bool:
         if not self.enabled:
@@ -567,6 +614,10 @@ class TextShardWriter:
         self.chars_per_shard = chars_per_shard
         self.compression_level = compression_level
         self.buffer = []
+        self.lineage_buffer = []
+        self.lineage_file = None
+        self.lineage_missing = 0
+        self.lineage_shards = []
         self.writer = None
         self.path = None
         self.next_train_index = 0
@@ -589,8 +640,12 @@ class TextShardWriter:
         self.next_train_index += 1
         return path
 
-    def add(self, text: str):
+    def add(self, text: str, *, source, metadata):
         self.buffer.append(text)
+        self.lineage_missing += not article_keys(metadata, source=source)
+        self.lineage_buffer.append({
+            "row": self.shard_documents, "split": self.split, "source": source, "metadata": metadata,
+        })
         self.shard_documents += 1
         self.shard_characters += len(text)
         self.total_documents += 1
@@ -613,12 +668,16 @@ class TextShardWriter:
                 use_dictionary=False,
                 write_statistics=False,
             )
+            self.lineage_file = self.path.with_suffix(".lineage.jsonl").open("w", encoding="utf-8", newline="\n")
         table = pa.Table.from_arrays(
             [pa.array(self.buffer, type=pa.string())],
             schema=TEXT_SCHEMA,
         )
         self.writer.write_table(table, row_group_size=self.row_group_size)
+        for row in self.lineage_buffer:
+            self.lineage_file.write(json.dumps(row, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n")
         self.buffer.clear()
+        self.lineage_buffer.clear()
 
     def _close_shard(self):
         self._flush_buffer()
@@ -629,6 +688,13 @@ class TextShardWriter:
         path = self.path
         if path is None:
             raise RuntimeError("Parquet writer closed without an active shard path")
+        self.lineage_file.close()
+        self.lineage_file = None
+        lineage_path = path.with_suffix(".lineage.jsonl")
+        self.lineage_shards.append({
+            "filename": lineage_path.name, "parquet": path.name, "split": self.split,
+            "rows": self.shard_documents, "sha256": sha256_file(lineage_path),
+        })
         parquet = pq.ParquetFile(path)
         self.shards.append(
             {
@@ -654,6 +720,10 @@ class TextShardWriter:
     def abort(self):
         """Close a partially written shard so staging cleanup is portable."""
         self.buffer.clear()
+        self.lineage_buffer.clear()
+        if self.lineage_file is not None:
+            self.lineage_file.close()
+            self.lineage_file = None
         if self.writer is not None:
             self.writer.close()
             self.writer = None
@@ -671,10 +741,11 @@ def _write_sources(
     source_signatures,
     source_digests,
     transform=None,
+    clean_text=True,
 ):
     for path in sources:
         file_digest = hashlib.sha256()
-        for source, text in iter_documents(
+        for source, text, metadata in iter_documents(
             path,
             text_field=args.text_field,
             txt_mode=args.txt_mode,
@@ -682,23 +753,23 @@ def _write_sources(
             expected_signature=source_signatures[path],
             digest=file_digest,
             txt_document_max_bytes=args.txt_document_max_bytes,
+            with_lineage=True,
         ):
             counters["source_documents"] += 1
-            if deduplicator is not None:
+            deduplicator.check_article(metadata, split, source=source)
+            if clean_text:
                 try:
                     text = normalize_pretrain_text(text)
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"{source}: {exc}") from exc
-            if deduplicator is not None or transform is not None:
-                digest = hashlib.sha256(text.encode("utf-8")).digest()
-            if deduplicator is not None:
-                deduplicator.check_split(digest, split, source=source)
-                if not deduplicator.admit(digest):
-                    counters["duplicates_removed"] += 1
-                    continue
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            deduplicator.check_split(digest, split, source=source)
+            if not deduplicator.admit(digest):
+                counters["duplicates_removed"] += 1
+                continue
             if transform is not None:
                 text = transform(text, split=split, source=source, digest=digest)
-            (val_writer if split == "val" else train_writer).add(text)
+            (val_writer if split == "val" else train_writer).add(text, source=source, metadata=metadata)
             counters[f"{split}_documents"] += 1
             if args.progress_every and counters["source_documents"] % args.progress_every == 0:
                 print(
@@ -765,6 +836,9 @@ def _write_catalog_sources(
 
                 counters["source_documents"] += 1
                 document_digest = hashlib.sha256(text.encode("utf-8")).digest()
+                metadata = record_metadata(row, source=source)
+                deduplicator.check_article(metadata, document["split"], source=source)
+                deduplicator.check_split(document_digest, document["split"], source=source)
                 admitted_by_converter = deduplicator.admit(document_digest)
                 admitted_by_catalog = document["admission"]["status"] == "admitted"
                 if admitted_by_converter != admitted_by_catalog:
@@ -778,7 +852,7 @@ def _write_catalog_sources(
                 split = document["split"]
                 if transform is not None:
                     text = transform(text, split=split, source=source, digest=document_digest)
-                (val_writer if split == "val" else train_writer).add(text)
+                (val_writer if split == "val" else train_writer).add(text, source=source, metadata=metadata)
                 counters[f"{split}_documents"] += 1
                 if args.progress_every and counters["source_documents"] % args.progress_every == 0:
                     print(
@@ -1004,9 +1078,7 @@ def convert(args, *, transform=None, transform_report=None):
     dedup_path = staging_dir / ".dedup.sqlite3"
     clean_text = catalog_context is not None or transform is not None
     deduplicate = clean_text and args.deduplicate is not False
-    deduplicator = (
-        ExactDeduplicator(dedup_path, deduplicate, track_splits=True) if clean_text else None
-    )
+    deduplicator = ExactDeduplicator(dedup_path, deduplicate, track_splits=True)
     train_writer = TextShardWriter(
         staging_dir,
         split="train",
@@ -1053,6 +1125,7 @@ def convert(args, *, transform=None, transform_report=None):
                 source_signatures=source_signatures,
                 source_digests=source_digests,
                 transform=transform,
+                clean_text=clean_text,
             )
         if catalog_context is None:
             _write_sources(
@@ -1066,6 +1139,7 @@ def convert(args, *, transform=None, transform_report=None):
                 source_signatures=source_signatures,
                 source_digests=source_digests,
                 transform=transform,
+                clean_text=clean_text,
             )
         train_writer.close()
         val_writer.close()
@@ -1113,6 +1187,11 @@ def convert(args, *, transform=None, transform_report=None):
             "data_fingerprint_files": output_entries,
             "data_fingerprint": output_fingerprint,
             "shards": shards,
+            "article_isolation": {
+                "schema": "nanochat.base_article_lineage.v1",
+                "missing_lineage": {"train": train_writer.lineage_missing, "val": val_writer.lineage_missing},
+                "sidecars": train_writer.lineage_shards + val_writer.lineage_shards,
+            },
         }
         if transform_report is not None:
             manifest.update(transform_report())

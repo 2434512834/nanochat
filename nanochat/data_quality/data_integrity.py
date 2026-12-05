@@ -12,6 +12,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nanochat.data_quality.article_lineage import article_isolation, article_keys, record_metadata
 from nanochat.data_quality.data_catalog import governance_catalog_binding
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_loaders.dataset import list_parquet_files, load_parquet_split_paths
@@ -58,6 +59,7 @@ _PRETRAIN_MANIFEST_FIELDS = {
     "reserved_token_strings_policy",
 }
 _PRETRAIN_OPTIONAL_MANIFEST_FIELDS = {
+    "article_isolation",
     "fim",
     "governance_catalog",
     "txt_chunk_chars",
@@ -284,7 +286,11 @@ def validate_pretrain_text_parquet_manifest(
         raise ValueError("custom pretrain manifest must declare both train and val shards")
     expected_names = {entry["relative_path"] for entry in manifest_entries}
     actual_directory_entries = {entry.name for entry in data_root.iterdir()}
-    if actual_directory_entries != {PRETRAIN_TEXT_PARQUET_MANIFEST, *expected_names}:
+    expected_sidecars = (
+        {Path(name).with_suffix(".lineage.jsonl").name for name in expected_names}
+        if "article_isolation" in manifest else set()
+    )
+    if actual_directory_entries != {PRETRAIN_TEXT_PARQUET_MANIFEST, *expected_names, *expected_sidecars}:
         raise ValueError("custom pretrain directory does not exactly match manifest file set")
 
     shards = manifest.get("shards")
@@ -360,11 +366,92 @@ def validate_pretrain_text_parquet_manifest(
         "reserved_token_strings_contract": "unverified" if raw_conversion else "manifest_attested",
         "fim": fim,
     }
+    if "article_isolation" in manifest:
+        identity["article_isolation"] = _verify_article_sidecars(
+            data_root, shard_by_name, manifest["article_isolation"]
+        )
     if governance_catalog is not None:
         identity["governance_catalog"] = governance_catalog
     if "txt_chunk_chars" in manifest:
         identity["txt_chunk_chars"] = manifest["txt_chunk_chars"]
     return identity
+
+
+def _verify_article_sidecars(data_root, shards, attestation):
+    if not isinstance(attestation, dict) or attestation.get("schema") != "nanochat.base_article_lineage.v1":
+        raise ValueError("invalid Base article lineage attestation")
+    sidecars = attestation.get("sidecars")
+    if not isinstance(sidecars, list) or len(sidecars) != len(shards):
+        raise ValueError("Base lineage sidecars must cover all Parquet shards")
+    by_shard = {}
+    for entry in sidecars:
+        if not isinstance(entry, dict) or set(entry) != {"filename", "parquet", "split", "rows", "sha256"}:
+            raise ValueError("invalid Base lineage sidecar entry")
+        name = entry["parquet"]
+        shard = shards.get(name)
+        if shard is None or name in by_shard:
+            raise ValueError("Base lineage sidecar has an unknown or repeated Parquet shard")
+        expected = Path(name).with_suffix(".lineage.jsonl").name
+        if entry["filename"] != expected or entry["split"] != shard["split"] or entry["rows"] != shard["documents"]:
+            raise ValueError(f"Base lineage sidecar does not match Parquet shard: {name}")
+        by_shard[name] = entry
+
+    def scan(split):
+        for entry in by_shard.values():
+            if entry["split"] != split:
+                continue
+            yield from _scan_article_sidecar(data_root, entry)
+
+    report = article_isolation(scan("train"), scan("val"))
+    if report["conflicts"]:
+        raise ValueError(f"Base article overlap: {report['conflicts'][:3]}")
+    if report["missing_lineage"] != attestation.get("missing_lineage"):
+        raise ValueError("Base lineage missing counts differ from the manifest")
+    return {
+        "formal_training_allowed": report["formal_training_allowed"],
+        "missing_lineage": report["missing_lineage"],
+        "lineage_fingerprints": report["lineage_fingerprints"],
+        "fingerprint": canonical_json_sha256(attestation, ensure_ascii=False),
+    }
+
+
+def _scan_article_sidecar(data_root, entry):
+    path = data_root / entry["filename"]
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing regular Base lineage sidecar: {path}")
+    digest = hashlib.sha256()
+    count = 0
+    with path.open("rb") as handle:
+        for raw in handle:
+            digest.update(raw)
+            row = strict_json_loads(raw, source=f"{path}:{count + 1}")
+            if (
+                not isinstance(row, dict) or type(row.get("row")) is not int or row["row"] != count
+                or row.get("split") != entry["split"] or not isinstance(row.get("source"), str)
+                or "metadata" not in row
+            ):
+                raise ValueError(f"{path}: invalid lineage row {count}")
+            source = row["source"]
+            count += 1
+            yield source, article_keys(record_metadata(row, source=source), source=source)
+    if count != entry["rows"] or digest.hexdigest() != entry["sha256"]:
+        raise ValueError(f"{path}: lineage sidecar row count or SHA256 mismatch")
+
+
+def iter_base_article_rows(data_dir, split):
+    """Read one explicitly assigned split from an authenticated Base export."""
+    data_root = Path(data_dir)
+    identity = validate_pretrain_text_parquet_manifest(data_root)
+    if identity is None or "article_isolation" not in identity:
+        raise ValueError(f"{data_root}: no authenticated article sidecars")
+    path = data_root / PRETRAIN_TEXT_PARQUET_MANIFEST
+    raw = path.read_bytes()
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != identity["manifest_sha256"]:
+        raise ValueError(f"{path}: manifest changed after verification")
+    manifest = strict_json_loads(raw, source=path)
+    for entry in manifest["article_isolation"]["sidecars"]:
+        if entry["split"] == split:
+            yield from _scan_article_sidecar(data_root, entry)
 
 
 def _manifest_float(payload: dict[str, Any], key: str, *, minimum=None, maximum=None) -> float:

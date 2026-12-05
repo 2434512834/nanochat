@@ -116,11 +116,11 @@ def test_pretrain_rejects_shared_train_and_validation_input(tmp_path):
     assert not output.exists()
 
 
-def test_pretrain_preserves_duplicates_within_and_across_explicit_inputs(tmp_path):
+def test_pretrain_preserves_raw_duplicates_within_explicit_input(tmp_path):
     train = tmp_path / "train.txt"
     val = tmp_path / "val.txt"
     train.write_text("train text\ncommon text\ncommon text\n", encoding="utf-8")
-    val.write_text("common text\n", encoding="utf-8")
+    val.write_text("different validation text\n", encoding="utf-8")
     output = tmp_path / "prepared"
     assert prepare_pretrain_data.main([
         "--train-input", str(train), "--val-input", str(val),
@@ -133,7 +133,7 @@ def test_pretrain_preserves_duplicates_within_and_across_explicit_inputs(tmp_pat
         shard["split"]: pq.read_table(output / shard["filename"])["text"].to_pylist()
         for shard in manifest["shards"]
     }
-    assert texts == {"train": ["train text", "common text", "common text"], "val": ["common text"]}
+    assert texts == {"train": ["train text", "common text", "common text"], "val": ["different validation text"]}
 
 
 def test_dialogue_csv_to_stage_records(tmp_path):

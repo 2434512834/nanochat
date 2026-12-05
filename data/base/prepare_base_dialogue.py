@@ -26,6 +26,7 @@ from data.raw_records import (
     open_jsonl,
     unique_json_wrapper,
 )
+from nanochat.data_quality.article_lineage import article_keys, record_metadata
 from nanochat.data_quality.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
@@ -53,7 +54,7 @@ def iter_records(path):
                 yield location, None, None, "unsupported_parquet_value"
             else:
                 if path.suffix.lower() == ".csv":
-                    fields = ["messages", "conversations", "conversation"]
+                    fields = ["messages", "conversations", "conversation", "metadata", "source_group_ids", "parent_document_ids"]
                     if "message_tree_id" in row:
                         fields.append("prompt")
                     try:
@@ -238,6 +239,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
     with TemporaryDirectory(prefix=".base-dialogue-", dir=output.parent) as workspace:
         stage = Path(workspace) / "published"
         stage.mkdir()
+        source_placements = {}
         with closing(sqlite3.connect(Path(workspace) / "dialogue.sqlite")) as database:
             diagnostics = DialogueDiagnostics(database)
             database.execute(
@@ -268,6 +270,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                         representative = None
                         if reason is None:
                             try:
+                                metadata = record_metadata(raw, source=location) if isinstance(raw, dict) else {}
                                 raw_messages = adapt_dialogue(raw, source_format)
                                 before.add(raw_messages)
                                 messages = normalize_messages(raw_messages, simplified)
@@ -277,6 +280,10 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                             except ValueError as exc:
                                 reason = str(exc)
                             else:
+                                for key in article_keys(metadata, source=location):
+                                    previous_split, previous_source = source_placements.setdefault(key, (split, location))
+                                    if previous_split != split:
+                                        raise ValueError(f"article overlaps train and validation: {previous_source} and {location}")
                                 digest = canonical_json_sha256(text)
                                 normalized = normalized_dialogue_key(messages)
                                 group = canonical_json_sha256([seed, first_prompt])
@@ -290,6 +297,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                                     "group_id": group, "turns": turns, "chars": len(text),
                                     "max_message_chars": max_message_chars,
                                     "review_flags": flags,
+                                    **({"metadata": metadata} if metadata else {}),
                                 }
                                 human_checks = human_verdicts.get(digest, {})
                                 pending_human.pop(digest, None)

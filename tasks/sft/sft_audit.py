@@ -22,6 +22,7 @@ from tasks.eval_artifacts import (
     ensure_distinct_paths,
     validate_output_target,
 )
+from nanochat.data_quality.article_lineage import article_isolation, article_keys
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from data.sft.records import iter_records, verify_validation_file_manifest
 from data.dialogue_quality import open_dialogue_diagnostics
@@ -46,7 +47,7 @@ def digest(text):
 
 
 def canonical_training_record(normalized):
-    """Keep only normalized fields that can affect SFT training semantics."""
+    """Keep normalized supervision and lineage for the training data contract."""
     record = {"task": "local_sft", "messages": normalized["messages"]}
     options = dict(normalized.get("sft_options", {}))
     # ``source`` is diagnostic provenance and often contains an absolute path;
@@ -54,6 +55,8 @@ def canonical_training_record(normalized):
     options.pop("source", None)
     if options:
         record["sft_options"] = options
+    if "metadata" in normalized:
+        record["metadata"] = normalized["metadata"]
     return record
 
 
@@ -284,6 +287,7 @@ def _audit_split(
             row = {
                 "source": source,
                 "task": task_type,
+                "metadata": normalized.get("metadata", {}),
                 "conversation_hash": conv_hash,
                 "prompt_hash": prompt_hash,
                 "supervised_context_hashes": [context_hash for context_hash, _ in contexts],
@@ -545,6 +549,12 @@ def build_audit_report_from_sources(
             "supervised_context_leaks": [],
         }
     )
+    def article_rows(report):
+        for row in report["_rows"] if report else ():
+            source = row["source"]
+            yield source, article_keys(row["metadata"], source=source)
+
+    isolation = article_isolation(article_rows(train_report), article_rows(val_report))
     # A normalized prompt appearing in both train and validation invalidates the
     # holdout. Exact conversation leaks are already counted above, so count
     # only the different-completion cases here to avoid reporting one row twice.
@@ -564,6 +574,7 @@ def build_audit_report_from_sources(
         + len(leakage["conversation_leaks"])
         + len(cross_split_prompt_leaks)
         + len(additional_context_leaks)
+        + len(isolation["conflicts"])
         + train_report["conflicting_answer_prompts"]
     )
     if val_report:
@@ -588,6 +599,7 @@ def build_audit_report_from_sources(
         "train": strip_private_rows(train_report),
         "val": strip_private_rows(val_report) if val_report else None,
         "leakage": leakage,
+        "article_isolation": isolation,
         "mixture": mixture_summary(mixture_config),
         "data_contract": build_data_contract(train_report, val_report),
         "validation_file_manifests": validation_files,
