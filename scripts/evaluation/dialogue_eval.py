@@ -1,6 +1,8 @@
 """Generate assistant turns using reference or model-generated dialogue history."""
 
 import argparse
+import re
+from collections import Counter
 from itertools import islice
 from pathlib import Path
 from unicodedata import normalize
@@ -9,6 +11,7 @@ import torch
 
 from chat.engine import Engine
 from data.sft.records import iter_records
+from scripts.evaluation.generation_metrics import GenerationMetrics
 from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.report_artifacts import (
@@ -20,6 +23,16 @@ from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_ste
 
 GREEDY_GENERATION = {"temperature": 0, "top_k": 1, "seed": 42}
 ASSISTANT_PREFILL_MODE = "direct"
+# Require three consecutive copies with at least four characters per copy.
+REPEATED_PHRASE = re.compile(r"(\S.{2,30}?\S)(?:\s*\1){2}")
+
+
+def count_turn_outcomes(counts: Counter, turn: dict) -> None:
+    """Count observable outcomes, including skipped turns in the coverage denominator."""
+    counts[turn.get("finish_reason", turn["status"])] += 1
+    for flag in ("empty_reply", "repeated_reply", "repeated_phrase"):
+        if turn.get(flag):
+            counts[flag] += 1
 
 
 def generate_dialogue(
@@ -34,6 +47,9 @@ def generate_dialogue(
 ):
     """Yield one result per reference assistant turn, with explicit skip reasons."""
     preceding = []
+    previous_replies = set()
+    stop_tokens = tokenizer.get_stop_token_ids()
+    eos_token = tokenizer.get_eos_token_id()
     blocked = False
     for index, message in enumerate(messages):
         if message["role"] != "assistant":
@@ -57,26 +73,42 @@ def generate_dialogue(
             preceding.append(message)
             continue
 
+        budget = min(capacity, max_new_tokens)
         sequences, _ = engine.generate_batch(
             prompt,
-            max_tokens=min(capacity, max_new_tokens),
+            max_tokens=budget,
             include_terminal_tokens=True,
             **GREEDY_GENERATION,
         )
         completion = sequences[0][len(prompt) :]
-        stopped = bool(completion and completion[-1] in tokenizer.get_stop_token_ids())
+        terminal_token = completion[-1] if completion and completion[-1] in stop_tokens else None
+        stopped = terminal_token is not None
         if stopped:
             completion = completion[:-1]
+            finish_reason = "eos" if terminal_token == eos_token else "stop_token"
+        elif len(completion) == budget:
+            finish_reason = "context_truncated" if capacity < max_new_tokens else "max_new_tokens"
+        else:
+            finish_reason = "unexpected_end"
         generation = tokenizer.decode(completion)
+        normalized = normalize("NFC", generation.strip())
+        repeated_phrase = REPEATED_PHRASE.search(normalized)
         yield {
             **row,
             "status": "generated",
             "generated_tokens": len(completion),
             "generation": generation,
+            "context": list(preceding),
             "stopped": stopped,
-            "exact_match": normalize("NFC", generation.strip())
-            == normalize("NFC", message["content"].strip()),
+            "finish_reason": finish_reason,
+            "terminal_token_id": terminal_token,
+            "empty_reply": not normalized,
+            "repeated_phrase": repeated_phrase.group(1) if repeated_phrase else None,
+            "repeated_reply": len(normalized) >= 8 and normalized in previous_replies,
+            "exact_match": normalized == normalize("NFC", message["content"].strip()),
         }
+        if len(normalized) >= 8:
+            previous_replies.add(normalized)
         preceding.append(
             {"role": "assistant", "content": generation} if history == "generated" else message
         )
@@ -109,6 +141,8 @@ def main(argv=None):
     engine = Engine(model, tokenizer)
     turns = DiskRows()
     generated = 0
+    outcomes = Counter()
+    metrics = GenerationMetrics()
     for location, raw in islice(iter_records(args.input), args.max_conversations):
         messages = normalize_record(raw, source=location)["messages"]
         for turn in generate_dialogue(
@@ -120,6 +154,8 @@ def main(argv=None):
             history=args.history,
         ):
             generated += turn["status"] == "generated"
+            count_turn_outcomes(outcomes, turn)
+            metrics.add(turn)
             turns.append({"source": location, **turn})
     turns.freeze()
     atomic_write_json_with_rows(
@@ -132,6 +168,8 @@ def main(argv=None):
             "checkpoint_step": metadata.get("step"),
             "generated_turns": generated,
             "skipped_turns": len(turns) - generated,
+            "turn_outcomes": dict(outcomes),
+            "generation_metrics": metrics.report(),
         },
         "turns",
         turns,

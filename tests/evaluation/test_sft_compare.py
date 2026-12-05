@@ -18,7 +18,10 @@ def test_generated_history_uses_model_output_and_never_reference_answer():
             return [1]
 
         def get_stop_token_ids(self):
-            return [3]
+            return [3, 4]
+
+        def get_eos_token_id(self):
+            return 3
 
         def decode(self, tokens):
             assert tokens == [2]
@@ -50,6 +53,31 @@ def test_generated_history_uses_model_output_and_never_reference_answer():
         assert tokenizer.histories[1][1]["content"] == expected
         assert [row["exact_match"] for row in results] == [False, True]
         assert all(row["stopped"] for row in results)
+        assert [row["finish_reason"] for row in results] == ["eos", "eos"]
+        assert [row["repeated_reply"] for row in results] == [False, True]
+
+    class OutcomeEngine:
+        def __init__(self, tokens):
+            self.tokens = tokens
+
+        def generate_batch(self, prompt, **kwargs):
+            return [prompt + self.tokens], None
+
+    tokenizer = Tokenizer()
+    tokenizer.decode = lambda tokens: "请耐心等候请耐心等候请耐心等候" if tokens else ""
+    for tokens, context_limit, budget, reason in (
+        ([4], 10, 5, "stop_token"),
+        ([2, 2], 10, 2, "max_new_tokens"),
+        ([2, 2], 3, 5, "context_truncated"),
+        ([2], 10, 5, "unexpected_end"),
+    ):
+        result = next(generate_dialogue(
+            OutcomeEngine(tokens), tokenizer, dialogue[:2], context_limit=context_limit,
+            max_new_tokens=budget, history="reference",
+        ))
+        assert result["finish_reason"] == reason
+        assert result["empty_reply"] == (tokens == [4])
+        assert result["repeated_phrase"] == (None if tokens == [4] else "请耐心等候")
 
 
 def test_hub_validation_prompts_are_checked_against_final_test(tmp_path, monkeypatch):
@@ -77,6 +105,7 @@ def test_hub_validation_prompts_are_checked_against_final_test(tmp_path, monkeyp
         "build_task",
         lambda entry: [
             {
+                "metadata": {"source_group_id": entry["split"]},
                 "messages": [
                     {
                         "role": "user",
@@ -89,7 +118,7 @@ def test_hub_validation_prompts_are_checked_against_final_test(tmp_path, monkeyp
     )
     test_input = tmp_path / "test.jsonl"
     test_input.write_text(
-        '{"prompt":"What is this?","completion":"Other answer"}\n', encoding="utf-8"
+        '{"prompt":"What is this?","completion":"Other answer","source_group_id":"test-article"}\n', encoding="utf-8"
     )
     test = audit_split("test", [test_input])
     with pytest.raises(ValueError, match="final test overlaps SFT val Hub source"):
@@ -125,3 +154,61 @@ def test_math_scoring_and_mixture_budget(monkeypatch):
     assert compare_mixtures(before, after)["summary"][0]["delta"] == 1.0
     with pytest.raises(ValueError, match="identical optimizer-step"):
         compare_mixtures(before, {**after, "sft_training_budget": {"optimizer_steps": 3}})
+
+
+def test_paired_score_separates_quality_from_coverage():
+    case = {
+        "group": "novel", "scoring": "exact", "source": "test",
+        "messages": [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}],
+    }
+    correct = {"status": "generated", "exact_match": True}
+    incorrect = {"status": "generated", "exact_match": False}
+    skipped = {"status": "context_limit"}
+    base = [incorrect, correct, correct, incorrect, skipped]
+    sft = [correct, incorrect, correct, incorrect, correct]
+
+    def keyed(turns):
+        return [([index, "reference", 1], turn) for index, turn in enumerate(turns)]
+
+    summary, _ = sft_compare.paired_report([case] * len(base), keyed(base), keyed(sft))
+    row = summary[0]
+    assert row["delta"] == 1 / 5
+    assert row["paired_generated"] == 4
+    assert row["paired_score"] == {
+        "both_correct": 1, "both_incorrect": 1, "improved": 1, "regressed": 1, "delta": 0,
+    }
+
+    summary, _ = sft_compare.paired_report([case], keyed([skipped]), keyed([correct]))
+    assert summary[0]["paired_score"]["delta"] is None
+
+
+def test_final_test_blocks_same_article_with_different_prompt():
+    from scripts.evaluation.sft_compare import audit_article_holdout
+
+    train = [{"source": "train.jsonl:1", "metadata": {"source_group_id": "article-1"}}]
+    test = {"_rows": [{"source": "test.jsonl:3", "metadata": {"parent_document_ids": ["article-1"]}}]}
+    with pytest.raises(ValueError, match="test article isolation failed.*train"):
+        audit_article_holdout("train", train, test)
+    test["_rows"][0]["metadata"] = {"source_group_id": "other"}
+    audit_article_holdout("train", train, test)
+    test["_rows"][0]["metadata"] = {}
+    with pytest.raises(ValueError, match="missing=.*val.*1"):
+        audit_article_holdout("train", train, test)
+
+
+def test_configured_verifier_checks_only_the_annotated_answer():
+    case = {
+        "messages": [{"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"}],
+        "metadata": {"evaluation_checks": {"1": {
+            "entity": {"type": "contains", "contains": ["Paris"]},
+            "instruction": {"type": "exact", "expected": "Paris"},
+            "number": {"type": "numeric_tokens", "expected": ["17"]},
+        }}},
+    }
+    from scripts.evaluation.sft_compare import case_verifiers
+
+    checks = case_verifiers(case)[1]
+    assert checks["entity_consistency"].verify("", "Paris and London").correct
+    assert not checks["verifiable_instruction"].verify("", "Paris and London").correct
+    assert checks["number_consistency"].verify("", "发了１７张").correct
+    assert not checks["number_consistency"].verify("", "发了117张").correct

@@ -1,0 +1,2 @@
+{"id": "zh-v1-paraphrase-01", "category": "不同表达方式", "messages": [{"role": "user", "content": "预约簿里写着周一归还蓝伞，周三归还黄伞。蓝伞哪天归还？只写星期，不用标点。"}, {"role": "assistant", "content": "周一"}], "metadata": {"source_group_id": "nanochat-authored-eval-v1:umbrella-appointment"}}
+{"id": "zh-v1-paraphrase-02", "category": "不同表达方式", "messages": [{"role": "user", "content": "若要按预约簿归还蓝伞，应选哪一天？簿上注明周一归还蓝伞、周三归还黄伞。用“周X”回答。"}, {"role": "assistant", "content": "周一"}], "metadata": {"source_group_id": "nanochat-authored-eval-v1:umbrella-appointment"}}

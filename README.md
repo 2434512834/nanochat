@@ -76,6 +76,12 @@ BASE、MID、预训练语料审计和分词器语料评测从 `--data-dir` 内�
 
 BASE 对话、SFT 和 RLVR 转换也使用共享读取层。CSV 中本应为对象或数组的字段用 JSON 表示，例如 `messages` 或 `verifier`。训练继续读取各阶段的标准产物。HF 仓库文件按已有哈希校验机制续传，工作簿采集器的直连 HTTP 下载凭强 ETag 和 Range 续传。
 
+正式训练要求 Train 和 Val 每条记录都能追溯到原始文章。对 JSONL 中来自同一原文的段落、对话和题目，填写相同的 `metadata.source_group_id`。多来源样本用 `metadata.source_group_ids`，可同时提供 `source_article_id`（配合 `source_dataset`）、完整原文的 `source_article_sha256` 和 `parent_document_ids`。分配集合时先按原文分组，再手工选择每组进入哪个集合。单篇原文 TXT 约定一文件一篇，分行或分块的所有记录继承同一文件的文章指纹。包含多篇文章的 TXT 应先按真实文章来源整理为独立文件或带来源字段的结构化记录。
+
+BASE 保留原有文本 Parquet，每个分片配有 Manifest 绑定的 `*.lineage.jsonl`，记录行号、集合和来源。SFT Parquet 新写入 `sft.v2` 并保留 `metadata`，旧版仍可读取。缺少文章来源的旧产物应补齐真实来源后重新转换和审计。Hub 或自定义插件用于正式 SFT 时，其样本也需要提供可审计的来源字段。
+
+用同一套文章归属准备多个阶段时，可运行 `python -m scripts.evaluation.article_isolation --base-dir /data/base/parquet --sft-train /data/sft/train.parquet --sft-val /data/sft/val.parquet --rl-train /data/rl/train.parquet --rl-val /data/rl/val.parquet`。该命令同时检查各阶段间的 Train/Val 交集，输出 JSON 报告，并在缺少来源或发现冲突时返回非零状态。
+
 顺序格式读取时同步计算源文件 SHA256。Parquet 通过固定的文件句柄顺序计算哈希，再分批解码。发布前复查文件元信息和输入文件集合。加 `--verify-source-hash` 可在发布前重新读取源文件并核对完整 SHA256。
 
 ```bash
@@ -941,3 +947,8 @@ Precision/Recall 默认用 0.5；空样本、分母为零或要求双类的指�
 相应指标输出 `null`。校准计算保留软标签，排序使用 0.5 划分目标类别。
 
 所有入口都可以先执行 `python -m <模块> --help` 做参数级检查。真正的训练、量化和部署验收仍需要对应的数据、已通过门禁的分词器、模型 checkpoint 与目标硬件。
+
+
+单轮与多轮 SFT 可分别运行 `data.sft.prepare_dialogue_sft --turn-mode single_turn` 和 `--turn-mode multi_turn`。每次都传入人工指定的训练与验证文件。两路产物分别审计，再用 `configs/sft_mixture.chinese_dialogue.example.json` 混合。示例中的等权只是一组固定预算实验的起点。
+
+生成质量盲评命令和 JSONL 评分格式见 [中文对话评测说明](data/evaluation/dialogue/v1/README.md)。

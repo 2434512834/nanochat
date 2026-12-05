@@ -1,14 +1,18 @@
 """Compare the best SFT checkpoint with its starting Base on a separate test set."""
 
 import argparse
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from itertools import zip_longest
 from pathlib import Path
+from unicodedata import normalize
 
 import torch
 
 from chat.engine import Engine
+from nanochat.data_quality.article_lineage import article_isolation, article_keys, record_metadata
+from scripts.evaluation.generation_metrics import GenerationMetrics
 from nanochat.data_loaders.disk_rows import DiskRows
 from data.dialogue_quality import open_dialogue_diagnostics
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
@@ -31,6 +35,7 @@ from nanochat.runtime.training_contract import validate_training_contract_integr
 from scripts.evaluation.dialogue_eval import (
     ASSISTANT_PREFILL_MODE,
     GREEDY_GENERATION,
+    count_turn_outcomes,
     generate_dialogue,
 )
 from tasks.common import collect_hub_dataset_contracts
@@ -44,7 +49,7 @@ from tasks.sft.sft_audit import (
     stable_json,
 )
 from tasks.sft_mixture_config import build_task, normalize_mixture_config
-from tasks.verifiers import MathAnswerVerifier
+from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY, MathAnswerVerifier, VerificationResult
 from nanochat.post_training.reasoning import extract_final_answer
 
 GROUPS = ("paraphrase", "novel", "multi_turn")
@@ -61,6 +66,20 @@ def audit_sources(name, sources, diagnostics=None):
         keep_messages=False,
         dialogue_diagnostics=diagnostics,
     )
+
+
+def audit_article_holdout(split, rows, test):
+    def articles(records):
+        for row in records:
+            yield row["source"], article_keys(row.get("metadata", {}), source=row["source"])
+
+    report = article_isolation(articles(rows), articles(test["_rows"]))
+    if not report["formal_training_allowed"]:
+        raise ValueError(
+            f"final test article isolation failed against SFT {split}: "
+            f"missing={report['missing_lineage']}, conflicts={report['conflicts'][:3]}"
+        )
+    return report
 
 
 def verify_hub_holdout(metadata, components, test, config_path):
@@ -90,16 +109,23 @@ def verify_hub_holdout(metadata, components, test, config_path):
         raise ValueError("the cached Hub datasets differ from the checkpoint")
     prompts = {row["prompt_hash"] for row in test["_rows"]}
     contexts = {key for row in test["_rows"] for key in row["supervised_context_hashes"]}
-    for split, sources in tasks.items():
+    def hub_rows(split, sources):
         for task in sources:
             for index in range(len(task)):
-                messages = task[index]["messages"]
+                row = task[index]
+                messages = row["messages"]
+                task_name = type(task).__name__
                 if digest(semantic_text_key(message_text(messages, role="user"))) in prompts or any(
                     key in contexts for key, _ in supervised_contexts(messages)
                 ):
-                    raise ValueError(
-                        f"final test overlaps SFT {split} Hub source {type(task).__name__}"
-                    )
+                    raise ValueError(f"final test overlaps SFT {split} Hub source {task_name}")
+                source = f"{split}:{task_name}:{index}"
+                yield {"source": source, "metadata": record_metadata(row, source=source)}
+
+    return {
+        f"hub_{split}": audit_article_holdout(f"{split} Hub sources", hub_rows(split, sources), test)
+        for split, sources in tasks.items() if sources
+    }
 
 
 def verify_holdout(metadata, audit, train, validation, test, config_path):
@@ -107,6 +133,7 @@ def verify_holdout(metadata, audit, train, validation, test, config_path):
     bound = components.get("normalized_data_audit")
     if "data_plugin" in components or not (bound or "builtin_hub_datasets" in components):
         raise ValueError("the checkpoint must bind auditable local or built-in Hub SFT data")
+    isolation = {}
     if bound:
         if audit is None:
             raise ValueError("--sft-audit is required for checkpoint-bound local data")
@@ -115,17 +142,19 @@ def verify_holdout(metadata, audit, train, validation, test, config_path):
             raise ValueError(
                 "the current train/validation data differs from the checkpoint-bound audit"
             )
-        for name, split in (("train", train), ("validation", validation)):
-            if split is None:
-                continue
+        local_splits = [(name, split) for name, split in (("train", train), ("validation", validation)) if split is not None]
+        for name, split in local_splits:
             leaks = leakage_between(split, test)
             counts = {key: len(values) for key, values in leaks.items() if values}
             if counts:
                 raise ValueError(f"final test overlaps SFT {name}: {counts}")
+        for name, split in local_splits:
+            isolation[f"local_{name}"] = audit_article_holdout(name, split["_rows"], test)
     elif audit is not None:
         raise ValueError("the checkpoint does not bind the supplied local SFT audit")
     if "builtin_hub_datasets" in components:
-        verify_hub_holdout(metadata, components, test, config_path)
+        isolation.update(verify_hub_holdout(metadata, components, test, config_path))
+    return isolation
 
 
 def require_checkpoint(metadata):
@@ -174,10 +203,63 @@ def load_parent(child, device, tokenizer_fingerprint):
         del model, tokenizer
 
 
+CHECK_DIMENSIONS = {
+    "entity": "entity_consistency",
+    "number": "number_consistency",
+    "instruction": "verifiable_instruction",
+}
+
+
+NUMBER_TOKEN = re.compile(r"[+-]?[0-9]+(?:[.,][0-9]+)*")
+
+
+class NumericTokenCheck:
+    """Check decimal token occurrences without matching digits inside other numbers."""
+
+    def __init__(self, expected):
+        if not isinstance(expected, list) or not expected or any(
+            not isinstance(token, str) or not NUMBER_TOKEN.fullmatch(token) for token in expected
+        ):
+            raise ValueError("numeric_tokens verifier requires a non-empty array of decimal strings")
+        self.expected = Counter(expected)
+
+    def verify(self, problem, answer):
+        actual = Counter(NUMBER_TOKEN.findall(normalize("NFKC", answer)))
+        correct = actual == self.expected
+        return VerificationResult(correct, "numeric_tokens", score=float(correct))
+
+
+def case_verifiers(case):
+    specs = case.get("metadata", {}).get("evaluation_checks", {})
+    if not isinstance(specs, dict):
+        raise ValueError("evaluation_checks must map assistant message indices to verifier definitions")
+    checks = {}
+    for raw_index, dimensions in specs.items():
+        if not isinstance(raw_index, str) or not raw_index.isascii() or not raw_index.isdigit():
+            raise ValueError("evaluation check indices must be decimal strings")
+        index = int(raw_index)
+        if str(index) != raw_index or index >= len(case["messages"]) or case["messages"][index]["role"] != "assistant":
+            raise ValueError(f"evaluation check index {raw_index} must refer to an assistant message")
+        if not isinstance(dimensions, dict) or not dimensions or set(dimensions) - CHECK_DIMENSIONS.keys():
+            raise ValueError(f"invalid evaluation check dimensions at message {index}")
+        bindings = {}
+        for name, spec in dimensions.items():
+            if name == "number" and isinstance(spec, dict) and spec.get("type") == "numeric_tokens":
+                verifier = NumericTokenCheck(spec.get("expected"))
+            else:
+                verifier = DEFAULT_VERIFIER_REGISTRY.build(spec, online_safe_only=True)
+            if verifier is None:
+                raise ValueError(f"missing verifier for {name} at message {index}")
+            bindings[CHECK_DIMENSIONS[name]] = verifier
+        checks[index] = bindings
+    return checks
+
+
 def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
     engine = Engine(model, tokenizer)
     turns = DiskRows()
     for index, case in enumerate(cases):
+        checks = case_verifiers(case)
         histories = HISTORIES if case["group"] == "multi_turn" else ("reference",)
         for history in histories:
             for turn in generate_dialogue(
@@ -195,6 +277,12 @@ def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
                     expected = extract_final_answer(turn["reference"])
                     answer = extract_final_answer(turn["generation"])
                     turn["verifier_correct"] = MathAnswerVerifier(expected).verify("", answer).correct
+                if turn["status"] == "generated" and turn["message_index"] in checks:
+                    prompt = turn["context"][-1]["content"]
+                    turn["verifiable_checks"] = {
+                        name: verifier.verify(prompt, turn["generation"]).correct
+                        for name, verifier in checks[turn["message_index"]].items()
+                    }
                 turns.append([[index, history, turn["message_index"]], turn])
     turns.flush()
     return turns
@@ -202,6 +290,9 @@ def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
 
 def paired_report(cases, base_turns, sft_turns):
     summaries = defaultdict(lambda: defaultdict(int))
+    outcomes = defaultdict(lambda: {"base": Counter(), "sft": Counter()})
+    paired_scores = defaultdict(Counter)
+    generation_metrics = defaultdict(lambda: {"base": GenerationMetrics(), "sft": GenerationMetrics()})
     rows = DiskRows()
     for left, right in zip_longest(base_turns, sft_turns):
         if left is None or right is None or left[0] != right[0]:
@@ -212,15 +303,24 @@ def paired_report(cases, base_turns, sft_turns):
         sft = right[1]
         is_followup = any(m["role"] == "assistant" for m in case["messages"][:message_index])
         bucket = "followup" if is_followup else "first"
-        counts = summaries[case["group"], history, case["scoring"], bucket]
+        stratum = (case["group"], history, case["scoring"], bucket)
+        counts = summaries[stratum]
+        count_turn_outcomes(outcomes[stratum]["base"], base)
+        count_turn_outcomes(outcomes[stratum]["sft"], sft)
+        generation_metrics[stratum]["base"].add(base)
+        generation_metrics[stratum]["sft"].add(sft)
         counts["turns"] += 1
-        counts["base_generated"] += base["status"] == "generated"
-        counts["sft_generated"] += sft["status"] == "generated"
-        counts["paired_generated"] += base["status"] == sft["status"] == "generated"
+        base_generated = base["status"] == "generated"
+        sft_generated = sft["status"] == "generated"
+        counts["base_generated"] += base_generated
+        counts["sft_generated"] += sft_generated
+        counts["paired_generated"] += base_generated and sft_generated
         if case["scoring"] != "review":
             metric = "exact_match" if case["scoring"] == "exact" else "verifier_correct"
             counts["base_matches"] += base.get(metric, False)
             counts["sft_matches"] += sft.get(metric, False)
+            if base_generated and sft_generated:
+                paired_scores[stratum][bool(base[metric]), bool(sft[metric])] += 1
         rows.append(
             {
                 "case": index + 1,
@@ -235,12 +335,29 @@ def paired_report(cases, base_turns, sft_turns):
         )
     summary = []
     for (group, history, scoring, bucket), counts in summaries.items():
-        row = {"group": group, "history": history, "scoring": scoring, "turn": bucket, **counts}
+        row = {
+            "group": group, "history": history, "scoring": scoring, "turn": bucket, **counts,
+            "turn_outcomes": outcomes[group, history, scoring, bucket],
+            "generation_metrics": {
+                name: metrics.report()
+                for name, metrics in generation_metrics[group, history, scoring, bucket].items()
+            },
+        }
         if scoring != "review":
             metric = "exact_match" if scoring == "exact" else "verifier_accuracy"
             row[f"base_{metric}"] = counts["base_matches"] / counts["turns"]
             row[f"sft_{metric}"] = counts["sft_matches"] / counts["turns"]
             row["delta"] = (counts["sft_matches"] - counts["base_matches"]) / counts["turns"]
+            pairs = paired_scores[group, history, scoring, bucket]
+            paired = counts["paired_generated"]
+            improved, regressed = pairs[False, True], pairs[True, False]
+            row["paired_score"] = {
+                "both_correct": pairs[True, True],
+                "both_incorrect": pairs[False, False],
+                "improved": improved,
+                "regressed": regressed,
+                "delta": (improved - regressed) / paired if paired else None,
+            }
         summary.append(row)
     rows.flush()
     return summary, rows
@@ -370,7 +487,7 @@ def main(argv=None):
                 )
             },
         }
-    verify_holdout(metadata, audit, train, validation, test, args.sft_mixture_config)
+    article_holdout = verify_holdout(metadata, audit, train, validation, test, args.sft_mixture_config)
     sft_context = model.config.sequence_len
     best_version = metadata.get(RESOLVED_BEST_VERSION_KEY)
     del model, tokenizer
@@ -403,6 +520,7 @@ def main(argv=None):
             "sft_training_budget": budget,
             "sft_supervised_training_tokens": metadata.get("loop_state", {}).get("supervised_training_tokens"),
             "test_fingerprint": test["content_fingerprint"],
+            "test_article_isolation": article_holdout,
             "test_text_profile": args.test_text_profile,
             **({"dialogue_quality": quality} if quality is not None else {}),
             "test_plan_fingerprint": digest(

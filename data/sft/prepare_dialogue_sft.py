@@ -16,6 +16,7 @@ from data.dialogue_formats import adapt_record
 from data.dialogue_quality import DialogueDiagnostics, load_human_verdicts
 from data.raw_records import open_jsonl
 from data.sft.records import iter_records, validation_file_manifest, validation_manifest_path
+from nanochat.data_quality.article_lineage import article_keys, record_metadata
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.data_quality.text_cleaning import semantic_text_key
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
@@ -81,7 +82,10 @@ def iter_raw(path):
 
 
 def normalize_dialogue(raw, source_format, source, counts):
+    metadata = record_metadata(raw, source=source) if isinstance(raw, dict) else {}
     raw = adapt_record(raw, source_format)
+    if metadata:
+        raw = {**raw, "metadata": metadata}
     try:
         return normalize_record(raw, source=source)
     except ValueError:
@@ -152,10 +156,13 @@ def write_split(database, stage, workbook, formats, split, validation, counts):
 
 def prepare(
     inputs, output, *, val_inputs, seed=42, source_format="auto", language_policy="mixed-zh-en",
+    turn_mode="any",
     human_semantic_audit=None,
 ):
     inputs = [Path(path).resolve() for path in inputs]
     val_inputs = [Path(path).resolve() for path in val_inputs]
+    if turn_mode not in {"any", "single_turn", "multi_turn"}:
+        raise ValueError(f"unknown turn mode: {turn_mode}")
     if not inputs or not val_inputs:
         raise ValueError("both training and validation inputs are required")
     if set(inputs) & set(val_inputs):
@@ -173,6 +180,7 @@ def prepare(
     with TemporaryDirectory(prefix=".dialogue-", dir=output.parent) as workspace:
         stage = Path(workspace) / "published"
         stage.mkdir()
+        source_placements = {}
         with closing(sqlite3.connect(Path(workspace) / "split.sqlite")) as database:
             diagnostics = DialogueDiagnostics(database)
             database.execute(
@@ -200,7 +208,11 @@ def prepare(
                                     for field in ("content", "reasoning_content")
                                     for finding in scan_text_safety(message.get(field, ""))
                                 ]
-                                if any(item.category in BLOCKING_CATEGORIES for item in findings):
+                                if (turn_mode == "single_turn" and len(users) != 1) or (
+                                    turn_mode == "multi_turn" and len(users) < 2
+                                ):
+                                    reason = "turn_mode_mismatch"
+                                elif any(item.category in BLOCKING_CATEGORIES for item in findings):
                                     reason = "personal_information"
                                 elif any(item.severity in BLOCKING_SEVERITIES for item in findings):
                                     reason = "high_risk_text"
@@ -209,6 +221,10 @@ def prepare(
                                         messages, simplified, language_policy=language_policy,
                                     )
                                 if reason is None:
+                                    for key in article_keys(row.get("metadata", {}), source=source):
+                                        previous_split, previous_source = source_placements.setdefault(key, (split, source))
+                                        if previous_split != split:
+                                            raise ValueError(f"article overlaps train and validation: {previous_source} and {source}")
                                     digest = canonical_json_sha256(messages)
                                     human_checks = human_verdicts.get(digest, {})
                                     pending_human.pop(digest, None)
@@ -306,6 +322,7 @@ def prepare(
             "inputs": [str(path.resolve()) for path in inputs],
             "source_format": source_format,
             "language_policy": LANGUAGE_POLICIES[language_policy],
+            "turn_mode": turn_mode,
             "counts": dict(counts),
             "split": {"method": "explicit", "validation_inputs": [str(path) for path in val_inputs]},
         }
@@ -324,6 +341,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--human-semantic-audit", type=Path, help="human verdicts; flagged dialogues are excluded")
+    parser.add_argument("--turn-mode", choices=("any", "single_turn", "multi_turn"), default="any")
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle-multiturn"), default="auto")
     parser.add_argument(
         "--language-policy", choices=tuple(LANGUAGE_POLICIES), default="mixed-zh-en",
@@ -334,7 +352,7 @@ def main(argv=None):
         parser.error("--input must be a file; repeat the flag for multiple files")
     print(json.dumps(prepare(
         args.train_input, args.output_dir, val_inputs=args.val_input, seed=args.seed,
-        source_format=args.source_format, language_policy=args.language_policy,
+        source_format=args.source_format, language_policy=args.language_policy, turn_mode=args.turn_mode,
         human_semantic_audit=args.human_semantic_audit,
     ), ensure_ascii=False))
 

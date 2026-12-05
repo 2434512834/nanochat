@@ -1,0 +1,13 @@
+{
+  "seed": 42,
+  "train_weight_unit": "effective_tokens",
+  "val_weight_unit": "examples",
+  "train": [
+    {"task": "local_sft", "path": "/data/sft/single/train.jsonl", "weight": 1},
+    {"task": "local_sft", "path": "/data/sft/multi/train.jsonl", "weight": 1}
+  ],
+  "val": [
+    {"task": "local_sft", "path": "/data/sft/single/val.jsonl"},
+    {"task": "local_sft", "path": "/data/sft/multi/val.jsonl"}
+  ]
+}

@@ -514,3 +514,30 @@ def test_hf_recovers_complete_partial_without_http(tmp_path, monkeypatch):
     assert downloader._download_one(record, tmp_path, {}, 1, "https://huggingface.co/{path}")[1] == "resumed"
     assert target.read_bytes() == body
     assert not partial.exists()
+
+
+@pytest.mark.parametrize("mode, expected_turns", [("single_turn", 1), ("multi_turn", 2)])
+def test_explicit_dialogue_turn_modes_keep_manual_splits(tmp_path, mode, expected_turns):
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    for path, single, multi in (
+        (train, "今天吃什么？", "它住在哪里？"),
+        (val, "今天穿什么？", "列车何时到站？"),
+    ):
+        records = [
+            {"prompt": single, "completion": "选择适合自己的即可。"},
+            {"conversations": [
+                {"from": "human", "value": multi},
+                {"from": "gpt", "value": "请查看手册。"},
+                {"from": "human", "value": f"能再解释一下吗？{multi}"},
+                {"from": "gpt", "value": "手册有完整说明。"},
+            ]},
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    output = tmp_path / "prepared"
+    report = prepare([train], output, val_inputs=[val], turn_mode=mode)
+    assert report["turn_mode"] == mode
+    assert report["counts"]["turn_mode_mismatch"] == 2
+    for split, expected_source in (("train", train), ("val", val)):
+        row = json.loads((output / f"{split}.jsonl").read_text())
+        assert row["source"].startswith(str(expected_source))
+        assert sum(message["role"] == "user" for message in row["messages"]) == expected_turns
