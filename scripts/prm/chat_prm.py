@@ -7,6 +7,7 @@ import os
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 import random
 import sys
+from tempfile import NamedTemporaryFile
 import time
 
 import torch
@@ -17,6 +18,7 @@ from nanochat.common import (
     compute_cleanup,
     compute_init,
     print0,
+    safe_torch_load,
 )
 from nanochat.data_quality.data_integrity import local_data_content_identity
 from nanochat.post_training.process_reward import (
@@ -35,6 +37,7 @@ from nanochat.runtime.checkpoint_manager import (
     serialize_gpt_config,
 )
 from nanochat.runtime.paths import get_base_dir
+from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_post_training_hardware_defaults,
@@ -44,6 +47,9 @@ from nanochat.runtime.training_runtime import (
 )
 from nanochat.runtime.training_validation import require_finite_nonnegative
 from tasks.prm.prm_eval import evaluate_process_reward_model
+
+
+PRM_TRAINING_STATE_SCHEMA = "nanochat.prm_training_state.v1"
 
 
 def batch_examples(dataset, indices, start, count):
@@ -70,7 +76,9 @@ def process_checkpoint_is_better(
     return val_loss < best_val_loss
 
 
-def save_process_reward_checkpoint(path, model, *, meta, step, metrics, config):
+def save_process_reward_checkpoint(
+    path, model, *, meta, step, metrics, config, optimizer, contract, training_state,
+):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     payload = {
         "schema": PRM_CHECKPOINT_SCHEMA,
@@ -80,13 +88,58 @@ def save_process_reward_checkpoint(path, model, *, meta, step, metrics, config):
         TOKENIZER_FINGERPRINT_KEY: meta.get(TOKENIZER_FINGERPRINT_KEY),
         "model_config": serialize_gpt_config(model.gpt.config),
         "training_config": dict(config),
+        "training_contract": contract,
+        "optimizer_state_dict": optimizer.state_dict(),
+        "training_state": training_state,
         "metrics": dict(metrics),
         "gpt_state_dict": model.gpt.state_dict(),
         "process_head_state_dict": model.process_head.state_dict(),
     }
-    tmp = path + ".tmp"
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
+    with NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as handle:
+        tmp = handle.name
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def restore_prm_training(path, model, optimizer, *, contract, rng, steps_per_epoch, count, batch, device):
+    payload = safe_torch_load(path, map_location="cpu")
+    if not isinstance(payload, dict) or payload.get("schema") != PRM_CHECKPOINT_SCHEMA:
+        raise ValueError(f"{path}: unsupported PRM checkpoint")
+    state = payload.get("training_state")
+    if not isinstance(state, dict) or state.get("schema") != PRM_TRAINING_STATE_SCHEMA:
+        raise ValueError(f"{path}: PRM checkpoint has no supported resume state")
+    validate_training_contract(payload.get("training_contract"), contract)
+    step = payload.get("step")
+    if type(step) is not int or not 1 <= step <= contract["configuration"]["total_steps"]:
+        raise ValueError("PRM resume optimizer step is invalid")
+    epoch, batch_index = divmod(step - 1, steps_per_epoch)
+    expected_cursor = min((batch_index + 1) * batch, count)
+    indices = state.get("indices")
+    if (
+        state.get("epoch") != epoch
+        or state.get("cursor") != expected_cursor
+        or not isinstance(indices, list)
+        or len(indices) != count
+        or any(type(index) is not int for index in indices)
+        or set(indices) != set(range(count))
+    ):
+        raise ValueError("PRM resume sampling cursor or permutation is invalid")
+
+    model.gpt.load_state_dict(payload["gpt_state_dict"], strict=True)
+    model.process_head.load_state_dict(payload["process_head_state_dict"], strict=True)
+    optimizer.load_state_dict(payload["optimizer_state_dict"])
+    rng.setstate(state["sampler_rng_state"])
+    random.setstate(state["python_rng_state"])
+    torch.set_rng_state(state["torch_rng_state"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["device_rng_state"], device=device)
+    elif device.type == "mps":
+        torch.mps.set_rng_state(state["device_rng_state"])
+    return step, state
 
 
 def main(argv=None):
@@ -151,6 +204,9 @@ def main(argv=None):
         "--eval-examples", type=int, default=0, help="Validation step cap; 0 evaluates the full set"
     )
     parser.add_argument("--save-every", type=int, default=0)
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument("--resume", action="store_true", help="resume from the output checkpoint")
+    resume_group.add_argument("--resume-from", help="resume from a numbered or best PRM checkpoint")
     args = parser.parse_args(argv)
     cli_tokens = sys.argv[1:] if argv is None else list(argv)
     cli_flags = {token.split("=", 1)[0] for token in cli_tokens if token.startswith("--")}
@@ -265,6 +321,25 @@ def main(argv=None):
     config["train_data_identity"] = data_identity_after_load["train"]
     config["val_data_identity"] = data_identity_after_load["val"]
 
+    contract = build_training_contract(
+        "chat_prm",
+        {
+            key: config[key]
+            for key in (
+                "seed", "examples_per_step", "device_batch_size", "max_seq_len",
+                "allow_response_truncation", "learning_rate", "weight_decay", "pos_weight",
+                "eval_every", "eval_examples", "total_steps", "compile", "compile_mode",
+                "fused_adamw", "train_data_identity", "val_data_identity",
+            )
+        },
+        runtime={
+            "source_checkpoint": meta.get(RESOLVED_CHECKPOINT_KEY),
+            "tokenizer_fingerprint": meta.get(TOKENIZER_FINGERPRINT_KEY),
+            "model_config": serialize_gpt_config(model.gpt.config),
+            "device_type": device_type,
+            "compute_dtype": str(COMPUTE_DTYPE),
+        },
+    )
     checkpoint_model = model
     if args.compile:
         compile_kwargs = {"dynamic": False}
@@ -281,9 +356,48 @@ def main(argv=None):
     global_step = 0
     rng = random.Random(args.seed)
     indices = list(range(len(train_data)))
+    cursor = len(indices)
+    epoch = -1
+    resume_path = args.resume_from or (output_path if args.resume else None)
+    if resume_path:
+        global_step, state = restore_prm_training(
+            resume_path, checkpoint_model, optimizer, contract=contract, rng=rng,
+            steps_per_epoch=total_epoch_steps, count=len(train_data),
+            batch=args.examples_per_step, device=device,
+        )
+        indices, cursor, epoch = state["indices"], state["cursor"], state["epoch"]
+        best_val_loss = state["best_val_loss"]
+        best_error_average_precision = state["best_error_average_precision"]
+        print0(f"Resuming PRM from optimizer step {global_step}: {resume_path}")
+
+    def save_training_checkpoint(path, metrics):
+        device_rng_state = None
+        if device.type == "cuda":
+            device_rng_state = torch.cuda.get_rng_state(device)
+        elif device.type == "mps":
+            device_rng_state = torch.mps.get_rng_state()
+        save_process_reward_checkpoint(
+            path, checkpoint_model, meta=meta, step=global_step, metrics=metrics, config=config,
+            optimizer=optimizer, contract=contract,
+            training_state={
+                "schema": PRM_TRAINING_STATE_SCHEMA,
+                "epoch": epoch,
+                "cursor": cursor,
+                "indices": indices,
+                "best_val_loss": best_val_loss,
+                "best_error_average_precision": best_error_average_precision,
+                "sampler_rng_state": rng.getstate(),
+                "python_rng_state": random.getstate(),
+                "torch_rng_state": torch.get_rng_state(),
+                "device_rng_state": device_rng_state,
+            },
+        )
+
     while global_step < total_steps:
-        rng.shuffle(indices)
-        cursor = 0
+        if cursor == len(indices):
+            epoch += 1
+            rng.shuffle(indices)
+            cursor = 0
         while cursor < len(indices) and global_step < total_steps:
             optimizer.zero_grad(set_to_none=True)
             step_losses = []
@@ -382,24 +496,10 @@ def main(argv=None):
                     best_error_average_precision = error_ap
                     best_val_loss = val_metrics["loss"]
                     best_path = os.path.splitext(output_path)[0] + "_best.pt"
-                    save_process_reward_checkpoint(
-                        best_path,
-                        checkpoint_model,
-                        meta=meta,
-                        step=global_step,
-                        metrics=latest_metrics,
-                        config=config,
-                    )
+                    save_training_checkpoint(best_path, latest_metrics)
             if args.save_every > 0 and global_step % args.save_every == 0:
                 numbered = os.path.splitext(output_path)[0] + f"_{global_step:06d}.pt"
-                save_process_reward_checkpoint(
-                    numbered,
-                    checkpoint_model,
-                    meta=meta,
-                    step=global_step,
-                    metrics=latest_metrics,
-                    config=config,
-                )
+                save_training_checkpoint(numbered, latest_metrics)
 
     final_metrics = {"train_steps": global_step}
     if val_data is not None:
@@ -414,14 +514,7 @@ def main(argv=None):
             device=device,
             pinned_host_transfer=args.pinned_host_transfer,
         )
-    save_process_reward_checkpoint(
-        output_path,
-        checkpoint_model,
-        meta=meta,
-        step=global_step,
-        metrics=final_metrics,
-        config=config,
-    )
+    save_training_checkpoint(output_path, final_metrics)
     print0(f"Wrote process reward model checkpoint to {output_path}")
     compute_cleanup()
 

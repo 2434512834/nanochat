@@ -50,6 +50,18 @@ class ReasoningTrace:
     valid: bool
 
 
+def rollout_assistant_prefill_mode(reasoning_mode):
+    return "thinking" if reasoning_mode else "direct"
+
+
+def decode_rollout_completion(tokenizer, generated_tokens, *, reasoning_mode, terminal_token_ids):
+    if generated_tokens and generated_tokens[-1] in terminal_token_ids:
+        generated_tokens = generated_tokens[:-1]
+    text = tokenizer.decode(generated_tokens)
+    # Only the opening marker and its newline belong to the assistant prefill.
+    return f"{THINK_OPEN}\n{text}" if reasoning_mode else text
+
+
 def parse_reasoning_trace(text, *, require_thinking=True):
     if not isinstance(text, str):
         return ReasoningTrace("", "", False)

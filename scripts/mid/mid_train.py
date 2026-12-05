@@ -112,6 +112,7 @@ from nanochat.runtime.training_validation import (
     validate_loss_regularization,
     validate_memory_preflight,
 )
+from tasks.p0_contract import load_verified_data_audit_snapshot
 
 
 def public_args_dict(args):
@@ -195,6 +196,11 @@ def parse_args():
         type=str,
         required=True,
         help="raw-text parquet directory for MID train/val",
+    )
+    audit_group = parser.add_mutually_exclusive_group(required=True)
+    audit_group.add_argument("--data-audit-report", help="P0 audit of the MID raw-text Parquet corpus")
+    audit_group.add_argument(
+        "--allow-unaudited-data", action="store_true", help="skip the content audit for a diagnostic run",
     )
     parser.add_argument("--num-iterations", type=int, default=1000)
     parser.add_argument(
@@ -411,6 +417,23 @@ def build_mid_raw_data_freeze(data_dir):
     return fingerprint, freeze
 
 
+def verify_mid_data(data_dir, report_path):
+    if report_path is None:
+        fingerprint, freeze = build_mid_raw_data_freeze(data_dir)
+        return fingerprint, freeze, None
+    report, report_identity = load_verified_data_audit_snapshot(report_path, require_p0=True)
+    if os.path.realpath(report["data_dir"]) != data_dir:
+        raise ValueError("--data-audit-report covers a different MID corpus directory")
+    fingerprint = report["data_fingerprint"]
+    freeze = pin_audited_raw_parquet_files(data_dir, report["data_fingerprint_files"], fingerprint)
+    evidence = {
+        "report_identity": report_identity,
+        "report_fingerprint": report["report_fingerprint"],
+        "tokenizer_fingerprint": report["tokenizer_fingerprint"],
+    }
+    return fingerprint, freeze, evidence
+
+
 def main():
     args = parse_args()
     hardware_defaults = args._hardware_defaults
@@ -459,11 +482,14 @@ def main():
     data_identity_payload: list[dict[str, Any] | None] = [None]
     if master_process:
         try:
-            data_fingerprint, raw_data_freeze = build_mid_raw_data_freeze(resolved_data_dir)
+            data_fingerprint, raw_data_freeze, audit_evidence = verify_mid_data(
+                resolved_data_dir, args.data_audit_report,
+            )
             data_identity_payload[0] = {
                 "ok": True,
                 "fingerprint": data_fingerprint,
                 "freeze": raw_data_freeze,
+                "audit": audit_evidence,
             }
         except Exception as exc:
             data_identity_payload[0] = {
@@ -474,10 +500,10 @@ def main():
         dist.broadcast_object_list(data_identity_payload, src=0)
     data_identity_result = data_identity_payload[0]
     if not isinstance(data_identity_result, dict):
-        raise RuntimeError("MID raw Parquet fingerprint returned no result")
+        raise RuntimeError("MID data admission returned no result")
     if data_identity_result.get("ok") is not True:
         raise RuntimeError(
-            "MID raw Parquet fingerprint failed: "
+            "MID data admission failed: "
             + str(data_identity_result.get("error", "unknown error"))
         )
     data_fingerprint = data_identity_result.get("fingerprint")
@@ -486,8 +512,10 @@ def main():
     raw_data_freeze = data_identity_result.get("freeze")
     if not isinstance(raw_data_freeze, dict):
         raise RuntimeError("MID raw Parquet freeze result is invalid")
+    audit_evidence = data_identity_result["audit"]
     user_config.update(
         {
+            "data_audit": audit_evidence,
             "data_dir_resolved": resolved_data_dir,
             "data_fingerprint": data_fingerprint,
         }
@@ -508,6 +536,14 @@ def main():
         model_tag=args.model_tag,
         step=args.model_step,
     )
+    if audit_evidence is not None:
+        mismatch = meta[TOKENIZER_FINGERPRINT_KEY] != audit_evidence["tokenizer_fingerprint"]
+        if is_ddp_initialized():
+            mismatch_count = torch.tensor(int(mismatch), device=device)
+            dist.all_reduce(mismatch_count, op=dist.ReduceOp.MAX)
+            mismatch = bool(mismatch_count.item())
+        if mismatch:
+            raise ValueError("--data-audit-report tokenizer fingerprint does not match the MID tokenizer")
     parent_checkpoint = dict(meta[RESOLVED_CHECKPOINT_KEY])
     source_model_tag = parent_checkpoint["model_tag"]
     output_dirname = resolve_training_output_model_tag(
@@ -679,7 +715,10 @@ def main():
     }
     mid_training_contract = build_training_contract(
         "mid_train",
-        vars(args),
+        {
+            key: value for key, value in public_args_dict(args).items()
+            if key not in {"data_audit_report", "allow_unaudited_data"}
+        },
         runtime={
             "compute_dtype": str(COMPUTE_DTYPE),
             "device_type": device_type,
@@ -1024,6 +1063,7 @@ def main():
             "train_loss_ema": last_train_loss_ema,
             "data_dir": resolved_data_dir,
             "data_fingerprint": data_fingerprint,
+            "data_audit": audit_evidence,
             "early_stop": {
                 "enabled": args.early_stop_patience >= 0,
                 "patience": args.early_stop_patience,
@@ -1355,11 +1395,13 @@ def main():
     compute_cleanup()
 
 
-if __name__ == "__main__":
-    main()
 COMPILE_MODES = (
     "default",
     "reduce-overhead",
     "max-autotune",
     "max-autotune-no-cudagraphs",
 )
+
+
+if __name__ == "__main__":
+    main()

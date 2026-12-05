@@ -30,6 +30,24 @@ def test_gqa_requires_kv_heads_to_divide_query_heads():
         _tiny_config(n_head=6, n_kv_head=4, n_embd=24).validate()
 
 
+def test_gqa_sdpa_matches_explicitly_repeated_kv_heads():
+    random = torch.Generator().manual_seed(7)
+    q = torch.randn(1, 5, 4, 8, generator=random)
+    k = torch.randn(1, 5, 2, 8, generator=random)
+    v = torch.randn(1, 5, 2, 8, generator=random)
+    actual = flash_attn.flash_attn_func(q, k, v, causal=True)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.repeat_interleave(2, dim=2).transpose(1, 2),
+        v.repeat_interleave(2, dim=2).transpose(1, 2),
+        is_causal=True,
+    ).transpose(1, 2)
+    torch.testing.assert_close(actual, expected)
+    gqa = GPT(_tiny_config(n_kv_head=1))
+    mha = GPT(_tiny_config(n_kv_head=2))
+    assert 2 * gqa.kv_bytes_per_token() == mha.kv_bytes_per_token()
+
+
 def test_gpt_dtype_conversion_keeps_rope_and_tied_weights_consistent():
     model = GPT(_tiny_config(tie_embedding=True))
     model.init_weights()

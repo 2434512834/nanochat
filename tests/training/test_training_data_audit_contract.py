@@ -45,3 +45,34 @@ def test_sft_audit_checks_partial_history_and_case_sensitive_answers(tmp_path):
     leakage = leakage_between(train_report, val_report)
     assert leakage["supervised_context_leaks"]
     assert not leakage["prompt_leaks"]
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\u202eb", "a\ufffdb"])
+def test_preference_formats_share_character_validation(bad):
+    from tasks.preference import normalize_preference_record
+
+    clean = {"prompt": "question", "chosen": "good", "rejected": "bad"}
+    user = {"role": "user", "content": "question"}
+    assistant = {"role": "assistant", "content": bad}
+    for record in (
+        {**clean, "prompt": bad},
+        {**clean, "chosen": bad},
+        {**clean, "chosen": [assistant]},
+        {**clean, "rejected": ["first", bad]},
+        {**clean, "messages": [{**user, "content": bad}]},
+        {"chosen": [user, assistant], "rejected": [user, {**assistant, "content": "bad"}]},
+    ):
+        with pytest.raises(ValueError):
+            normalize_preference_record(record)
+
+
+def test_preference_audit_counts_each_reversed_pair_once():
+    from tasks.preference import normalize_preference_record, preference_reversal_stats
+
+    rows = [
+        normalize_preference_record({"prompt": prompt, "chosen": chosen, "rejected": rejected})
+        for prompt, chosen, rejected in [
+            ("same", "A", "B"), ("same", "B", "A"), ("same", "A", "B"), ("other", "B", "A"),
+        ]
+    ]
+    assert preference_reversal_stats(rows) == {"unique_pairs": 3, "reversed_pairs": 1}

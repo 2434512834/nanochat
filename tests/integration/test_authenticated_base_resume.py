@@ -93,6 +93,41 @@ def _build_fixture(root):
     return data, audit
 
 
+def test_mid_admits_only_the_corpus_bound_to_its_p0_report(tmp_path):
+    from scripts.mid.mid_train import verify_mid_data
+
+    corpus, audit = _build_fixture(tmp_path)
+    fingerprint, freeze, evidence = verify_mid_data(str(corpus), str(audit))
+    assert fingerprint == json.loads(audit.read_bytes())["data_fingerprint"]
+    assert freeze["split_paths"]["train"]
+    assert freeze["split_paths"]["val"]
+    assert evidence["tokenizer_fingerprint"]
+    _run_base(tmp_path, corpus, audit, "gqa-source", gqa_group_size=2)
+    _, _, base_meta = load_checkpoint(tmp_path / "base_checkpoints" / "gqa-source", 3, "cpu")
+    geometry = base_meta["user_config"]["attention_geometry"]
+    assert geometry["n_head"] == 2 * geometry["n_kv_head"]
+    assert geometry["kv_cache_bytes_per_token"] == 2 * geometry["n_kv_head"] * geometry["head_dim"] * 4
+
+    _run_stage(tmp_path, ["-m", "scripts.mid.mid_train"], [
+        "--model-tag", "gqa-source", "--model-step", "3",
+        "--device-type", "cpu", "--no-compile", "--num-iterations", "1",
+        "--eval-every", "-1", "--data-dir", str(corpus), "--data-audit-report", str(audit),
+    ])
+    _, _, mid_meta = load_checkpoint(tmp_path / "mid_checkpoints" / "gqa-source", 1, "cpu")
+    assert mid_meta["data_fingerprint"] == fingerprint
+    assert mid_meta["data_audit"] == evidence
+    assert mid_meta["model_config"]["n_kv_head"] == geometry["n_kv_head"]
+
+    with pytest.raises(ValueError, match="different MID corpus"):
+        verify_mid_data(str(tmp_path / "other"), str(audit))
+
+    shard = Path(freeze["split_paths"]["train"][0])
+    with shard.open("ab") as handle:
+        handle.write(b"changed")
+    with pytest.raises((ValueError, RuntimeError)):
+        verify_mid_data(str(corpus), str(audit))
+
+
 def test_formal_base_gate_requires_current_unicode_policy(tmp_path):
     _, audit = _build_fixture(tmp_path)
     report, _ = load_verified_data_audit_snapshot(audit, require_p0=True)
@@ -104,7 +139,7 @@ def test_formal_base_gate_requires_current_unicode_policy(tmp_path):
         load_verified_data_audit_snapshot(stale_path, require_p0=True)
 
 
-def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8):
+def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8, gqa_group_size=None):
     args = [
         "--model-tag",
         name,
@@ -151,6 +186,8 @@ def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequen
         "--data-audit-report",
         str(audit),
     ]
+    if gqa_group_size is not None:
+        args.extend(["--gqa-group-size", str(gqa_group_size)])
     if restart:
         args.extend(["--resume-from-step", "1"])
     else:

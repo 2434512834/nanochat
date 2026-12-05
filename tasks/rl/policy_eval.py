@@ -3,7 +3,11 @@
 import torch
 import torch.distributed as dist
 
-from nanochat.post_training.reasoning import extract_final_answer, parse_reasoning_trace
+from nanochat.post_training.reasoning import (
+    decode_rollout_completion,
+    extract_final_answer,
+    parse_reasoning_trace,
+)
 
 
 def _run_task_eval(
@@ -29,6 +33,7 @@ def _run_task_eval(
     Because the evaluation can take a while, this function will yield records one by one.
     """
     max_examples = min(max_examples, len(task)) if max_examples is not None else len(task)
+    terminal_token_ids = set(tokenizer.get_stop_token_ids())
     for idx in range(ddp_rank, max_examples, ddp_world_size):
         conversation = task[idx]
         tokens = render_rollout_prompt(conversation)
@@ -66,7 +71,10 @@ def _run_task_eval(
         outcomes = []
         for sample_tokens in generated_token_sequences:
             generated_tokens = sample_tokens[prefix_length:]
-            generated_text = tokenizer.decode(generated_tokens)
+            generated_text = decode_rollout_completion(
+                tokenizer, generated_tokens,
+                reasoning_mode=args.reasoning_mode, terminal_token_ids=terminal_token_ids,
+            )
             detail = (
                 task.evaluate_detail(conversation, generated_text)
                 if hasattr(task, "evaluate_detail")

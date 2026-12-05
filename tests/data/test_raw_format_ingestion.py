@@ -58,6 +58,21 @@ def test_json_array_streams_and_rejects_duplicate_keys(tmp_path):
         next(rows)
 
 
+def test_txt_document_limit_requires_an_explicit_boundary_choice(tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("first document", encoding="utf-8")
+    reader_options = {"text_field": "text", "txt_document_max_bytes": 6}
+    with pytest.raises(ValueError, match="use --txt-mode chunk"):
+        list(prepare_pretrain_data.iter_documents(source, txt_mode="document", **reader_options))
+    chunks = prepare_pretrain_data.iter_documents(
+        source, txt_mode="chunk", txt_chunk_chars=6, **reader_options,
+    )
+    assert "".join(text for _, text in chunks) == "first document"
+    assert list(prepare_pretrain_data.iter_documents(
+        source, text_field="text", txt_mode="document", txt_document_max_bytes=14,
+    )) == [(str(source), "first document")]
+
+
 def test_txt_chunk_manifest_and_paragraph_boundaries(tmp_path):
     source = tmp_path / "train.txt"
     source.write_bytes("第一段\r\n换行\r\n \r\n第二段".encode())

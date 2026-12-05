@@ -23,6 +23,14 @@ from nanochat.report_artifacts import atomic_write_json
 from tasks.sft.sft_audit import supervised_contexts
 
 HAN = regex.compile(r"\p{Script=Han}")
+LANGUAGE_POLICIES = {
+    "mixed-zh-en": "simplified_chinese_mixed_english_v1",
+    "strict-zh": "simplified_chinese_only_v1",
+}
+UNSUPPORTED_MIXED_LETTER = regex.compile(
+    r"[\p{Alphabetic}--[\p{Script=Han}\p{Script=Latin}\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}]]",
+    regex.VERSION1,
+)
 NON_HAN_LETTER = regex.compile(r"[\p{Alphabetic}--\p{Script=Han}]", regex.VERSION1)
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_CELL_BYTES = 32_767 * 2
@@ -31,19 +39,26 @@ REVIEW_HEADERS = ("对话 ID", "数据集划分", "轮次", "角色", "正文", 
 REVIEW_ROLES = {"system": "系统", "user": "用户", "assistant": "助手"}
 
 
-def dialogue_language_rejection(messages, simplified):
+def dialogue_language_rejection(messages, simplified, *, language_policy="mixed-zh-en"):
+    if language_policy not in LANGUAGE_POLICIES:
+        raise ValueError(f"unknown dialogue language policy: {language_policy}")
+    strict = language_policy == "strict-zh"
+    disallowed_letters = NON_HAN_LETTER if strict else UNSUPPORTED_MIXED_LETTER
+    found_han = False
     for message in messages:
         for field in ("content", "reasoning_content"):
             text = message.get(field, "")
             if field == "reasoning_content" and not text.strip():
                 continue
-            if NON_HAN_LETTER.search(text):
-                return "non_chinese_letter"
-            if not HAN.search(text):
+            if disallowed_letters.search(text):
+                return "non_chinese_letter" if strict else "unsupported_letter"
+            has_han = bool(HAN.search(text))
+            if strict and not has_han:
                 return "no_han_text"
+            found_han |= has_han
             if simplified.convert(text) != text:
                 return "traditional_chinese"
-    return None
+    return None if found_han else "no_han_text"
 
 
 def iter_raw(path):
@@ -135,7 +150,11 @@ def write_split(database, stage, workbook, formats, split, validation, counts):
         finish_review_sheet(sheet, next_row)
 
 
-def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
+def prepare(
+    inputs, output, *, val_fraction, seed, source_format="auto", language_policy="mixed-zh-en",
+):
+    if language_policy not in LANGUAGE_POLICIES:
+        raise ValueError(f"unknown dialogue language policy: {language_policy}")
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output directory already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -178,7 +197,9 @@ def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
                                     elif any(item.severity in BLOCKING_SEVERITIES for item in findings):
                                         reason = "high_risk_text"
                                     else:
-                                        reason = dialogue_language_rejection(messages, simplified)
+                                        reason = dialogue_language_rejection(
+                                            messages, simplified, language_policy=language_policy,
+                                        )
                                 if reason is None:
                                     digest = canonical_json_sha256(messages)
                                     group_id = canonical_json_sha256(
@@ -241,7 +262,7 @@ def prepare(inputs, output, *, val_fraction, seed, source_format="auto"):
             "schema": "nanochat.dialogue_sft_preparation.v1",
             "inputs": [str(path.resolve()) for path in inputs],
             "source_format": source_format,
-            "language_policy": "simplified_chinese_only_v1",
+            "language_policy": LANGUAGE_POLICIES[language_policy],
             "counts": dict(counts),
             "split": {
                 "unit": "normalized_first_user_prompt", "seed": seed,
@@ -261,6 +282,10 @@ def main(argv=None):
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--source-format", choices=("auto", "lccc", "belle-multiturn"), default="auto")
+    parser.add_argument(
+        "--language-policy", choices=tuple(LANGUAGE_POLICIES), default="mixed-zh-en",
+        help="Allow English, code and formulas in Chinese dialogues, or require Han in every field.",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.val_fraction) or not 0 < args.val_fraction < 1:
         parser.error("--val-fraction must be between zero and one")
@@ -268,7 +293,7 @@ def main(argv=None):
         parser.error("--input must be a file; repeat the flag for multiple files")
     print(json.dumps(prepare(
         args.input, args.output_dir, val_fraction=args.val_fraction, seed=args.seed,
-        source_format=args.source_format,
+        source_format=args.source_format, language_policy=args.language_policy,
     ), ensure_ascii=False))
 
 

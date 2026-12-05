@@ -57,7 +57,7 @@ SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--loca
 
 `data.base.prepare_pretrain_data` 接受 UTF-8 TXT、CSV、JSON、JSONL、JSONL.GZ 和 Parquet。结构化输入用 `--text-field` 指定文本列或嵌套字段，默认是 `text`。CSV 需要表头。JSON 数组逐条读取，`data`、`train`、`examples`、`rows` 容器中的数组会暂存到临时文件，以处理容器字段之后的其他顶层字段。
 
-TXT 默认保持一文件一文档。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。转换完成规范化、精确去重、稳定训练/验证划分和流式 Parquet 分片，发布前校验输出。
+TXT 默认保持一文件一文档。整文件读取限制默认为 64 MiB，必须保持更大单篇文档的边界时可显式设置 `--txt-document-max-bytes`。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。转换完成规范化、精确去重、稳定训练/验证划分和流式 Parquet 分片，发布前校验输出。
 
 书籍、网页或长文切片可用 `--source-group-field source.book_id` 按来源组自动划分。为每条结构化记录填写非空字符串 ID，同一 ID 即使跨文件也会进入同一集合。自动划分需要至少两个来源组。只有一组时，请改用独立的 `--val-input`。如果相同正文的不同组 ID 会使它跨越训练集和验证集，转换会提示合并组 ID 或去除该重复记录。
 
@@ -271,9 +271,8 @@ JSONL 一行一段完整对话，自带对话 ID 和原始来源。Excel 一行�
 `python -m data.sft.prepare_sft_parquet --input /path/to/train.jsonl --output /path/to/train.parquet`，
 验证集同样转换一次。
 末尾没有参考回复的用户轮会单独计数并移除，完整的监督轮次继续参与清洗。
-所有保留轮次的正文和非空推理内容均按简体中文筛选。每段须含汉字，允许数字和标点，
-出现外语字母或 OpenCC 检出的繁体写法时隔离整条对话。外文术语、英文代码和纯数字回答
-也会被过滤。该规则无法可靠判定只含共用汉字的极短片段，正式训练前应抽查保留记录。
+默认使用 `--language-policy mixed-zh-en`，要求整段对话含有简体汉字，保留中英混合、代码、公式和纯数字回答。
+`--language-policy strict-zh` 保留原有的逐字段纯中文筛选。两种模式均检查繁体写法、隐私与字符安全。
 划分按规范化后的首轮用户提问分组，启动训练前再由 SFT 审计检查跨集重复和共享监督上下文。
 
 ```bash
@@ -352,9 +351,9 @@ python -m scripts.rl.chat_rl --help
 ```
 
 - `base_train`：基础预训练，读取原始文本 Parquet，并可绑定已审计的数据指纹。
-- `mid_train`：MID/继续预训练。
+- `mid_train`：MID/继续预训练。正式训练和续训使用 `--data-audit-report` 加载 P0 报告，并校验 Parquet 和分词器指纹。诊断运行可用 `--allow-unaudited-data`。
 - `chat_sft`：全参数监督微调；当前工作树不包含 LoRA adapter 入口。
-- `chat_dpo`：本地偏好对上的 DPO。
+- `chat_dpo`：本地偏好对上的 DPO。DPO 和 RM 启动时分别统计训练集和验证集的反向偏好对，供数据审核。
 - `chat_rl`：多域可验证任务上的 RLVR（`rlvr_reinforce_v1`，组内相对优势的 on-policy REINFORCE baseline），可选 KL 参考模型和步骤级过程奖励。
 
 新 BASE 必须显式选择输入 token embedding 与 `lm_head` 是否共享。当前兼容性基线是
@@ -578,7 +577,11 @@ python -m scripts.evaluation.sft_compare \
 
 `exact` 比较去除首尾空白并做 NFC 归一化后的完整回答。上下文放不下设定的生成预算时，该轮标为跳过并计入分母，报告另外标注生成覆盖率和是否正常遇到结束标记。`review` 输出配对回答供人工按正确性和约束遵守评分。多轮测试分别回填参考回复和模型自身回复，两种模式沿用相同的用户消息，首轮和后续轮分开统计。单独检查某个模型时，`scripts.evaluation.dialogue_eval --history generated` 也可以使用自生成历史。
 
-RLVR 的步骤奖励默认使用 `correct_only`。只有版本化 verifier 通过独立可靠性验收，并提供符合 `nanochat.verifier_acceptance.v1` 的报告后，才允许启用 `dense`：
+RLVR 的步骤奖励默认使用 `correct_only`。只有版本化 verifier 通过独立可靠性验收，并提供符合 `nanochat.verifier_acceptance.v2` 的报告后，才允许启用 `dense`：
+
+先用 `python -m tasks.rl.verifier_acceptance --task-train TRAIN --task-val VAL` 生成数据、verifier 和过程检查覆盖率绑定字段。
+用独立验收的实测指标和样本数补全报告，再用 `nanochat.fingerprints.canonical_report_fingerprint` 填入 `report_fingerprint`。
+固定门槛为 `step_precision >= 0.95` 和 `false_positive_rate <= 0.05`。训练、验证两集均须有过程检查，验收样本数至少覆盖验证集中含过程检查的记录数。
 
 ```bash
 python -m scripts.rl.chat_rl --process-reward-mode correct_only --profile-jsonl auto \
@@ -723,6 +726,8 @@ python -m scripts.checkpoint.checkpoint_materialize \
 转换默认拒绝碰触半套既有 `model_N.pt`/`meta_N.json`；仅在人工确认该单件是可丢弃的中断产物后，才使用 `--repair-partial`。
 
 仓库尚未实现可独立验收的 INT8/INT4 权重量化导出，因此不会把 checkpoint 打包工具描述成权重量化工具。推理服务和 benchmark 的生产入口只覆盖 compute-dtype KV。
+
+新建 BASE 训练时，用 `--gqa-group-size 2` 显式配置 GQA2，要求 Query 头数可被 2 整除。默认仍为 MHA，续训沿用 checkpoint 的 KV 头数。新 checkpoint 的 `user_config.attention_geometry` 记录头数、分组、后端和每 token 的 KV 字节数。
 
 GQA 和 tied embeddings 先逐项做低成本显存预估。只有通过预筛的候选才能写入训练 shortlist；shortlist schema 硬限制最多两个候选，避免执行 MHA/GQA、tied/untied 和 KV 模式的全组合矩阵。示例 shortlist 固定使用 untied，只改变 MHA/GQA，并把 GQA 节省的参数自动回投到 tensor-core 对齐的 SwiGLU hidden width。计划中的 `max_stored_parameter_delta_fraction` 会拒绝超出基线参数误差的伪“等参数”对照；训练时必须使用报告里的 `resolved_architecture.mlp_hidden_mult`，不能只打开 GQA：
 
@@ -910,6 +915,8 @@ GitHub Actions 在 PR 上运行离线基础门禁，夜间加入系统用例。C
 恢复测试使用 FP32/BF16 支持路径。BASE 测试先生成通过完整审计的微型语料，
 连续训练和中断后恢复沿用同一个总步数与 LR 计划。CUDA 的 FP16 单步验证与精确恢复分开，
 因为 BASE/SFT 尚未保存 GradScaler 状态，DPO/RM/RL 的 FP16 训练入口会拒绝。
+
+PRM 长跑用 `--save-every N` 保存可续训的编号 checkpoint，通过 `--resume-from PATH` 接续。`--resume` 从 `--output` 路径加载。续训沿用原始模型、分词器、训练数据和总步数。早期仅含权重的 PRM checkpoint 仍可用于推理。
 
 PRM 验证报告把等宽分箱 ECE 和 Brier 分数放在校准字段下。排序字段记录
 Average Precision（阶梯积分，按相同概率合并阈值）、Precision 和 Recall。

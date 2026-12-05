@@ -8,7 +8,11 @@ Each normalized row has this shape:
 import hashlib
 import json
 
-from data.text_cleaning import TEXT_PROFILE_CODE_MATH, normalize_text_content
+from data.text_cleaning import (
+    TEXT_PROFILE_CODE_MATH,
+    normalize_text_content,
+    validate_text_characters,
+)
 from tasks.common import Task
 from data.sft.records import (
     CONTENT_KEYS,
@@ -60,6 +64,23 @@ def require_disjoint_preference_prompts(train_rows, val_rows, *, subject):
             f"{subject} train/validation prompt leakage detected: "
             f"{len(overlap)} normalized prompts occur in both splits"
         )
+
+
+def preference_reversal_stats(rows):
+    directions = set()
+    for row in rows:
+        directions.add((
+            preference_prompt_fingerprint(row),
+            row["chosen"],
+            row["rejected"],
+        ))
+    reversed_directions = sum(
+        (prompt, rejected, chosen) in directions for prompt, chosen, rejected in directions
+    )
+    return {
+        "unique_pairs": len(directions),
+        "reversed_pairs": reversed_directions // 2,
+    }
 
 
 class LocalPreferenceDataset(Task):
@@ -178,13 +199,18 @@ def detect_preference_format(record):
     raise ValueError(f"Could not auto-detect preference record format. Keys: {sorted(record)}")
 
 
+def normalize_preference_text(text, *, source):
+    validate_text_characters(text, source=source, allow_initial_bom=True)
+    return normalize_text_content(text, profile=TEXT_PROFILE_CODE_MATH)
+
+
 def extract_candidate(record, keys, source="<record>"):
     value = first_present(record, keys)
     joined = "/".join(keys)
     if value is None:
         raise ValueError(f"{source}: missing candidate field {joined!r}")
     if isinstance(value, str):
-        text = normalize_text_content(value, profile=TEXT_PROFILE_CODE_MATH)
+        text = normalize_preference_text(value, source=f"{source}: {keys[0]}")
     elif isinstance(value, dict):
         text = extract_candidate_from_message(value, source=source)
     elif isinstance(value, list):
@@ -194,6 +220,7 @@ def extract_candidate(record, keys, source="<record>"):
             parts = []
             for item in value:
                 if isinstance(item, str):
+                    validate_text_characters(item, source=source, allow_initial_bom=True)
                     parts.append(item)
                 elif isinstance(item, dict):
                     parts.append(extract_candidate_from_message(item, source=source))
@@ -213,7 +240,12 @@ def extract_candidate_from_message(message, source="<record>"):
     content = first_present(message, CONTENT_KEYS)
     if not isinstance(content, str):
         raise ValueError(f"{source}: candidate message must contain string content/value/text")
-    return normalize_text_content(content, profile=TEXT_PROFILE_CODE_MATH)
+    if "reasoning_content" in message:
+        reasoning = message["reasoning_content"]
+        if not isinstance(reasoning, str):
+            raise ValueError(f"{source}: reasoning_content must be a string")
+        validate_text_characters(reasoning, source=source, allow_initial_bom=True)
+    return normalize_preference_text(content, source=source)
 
 
 def normalize_prompt(record, source="<record>"):
@@ -225,6 +257,9 @@ def normalize_prompt(record, source="<record>"):
             raise ValueError(f"{source}: preference instruction must be a string")
         if optional_input is not None and not isinstance(optional_input, str):
             raise ValueError(f"{source}: preference input must be a string when present")
+        validate_text_characters(instruction, source=source, allow_initial_bom=True)
+        if optional_input is not None:
+            validate_text_characters(optional_input, source=source, allow_initial_bom=True)
         prompt = instruction
         if optional_input and optional_input.strip():
             prompt = instruction.rstrip() + "\n\n" + optional_input.lstrip()
@@ -233,7 +268,7 @@ def normalize_prompt(record, source="<record>"):
     if not isinstance(prompt, str):
         raise ValueError(f"{source}: prompt preference record needs string prompt/question/input")
     return [
-        {"role": "user", "content": normalize_text_content(prompt, profile=TEXT_PROFILE_CODE_MATH)}
+        {"role": "user", "content": normalize_preference_text(prompt, source=source)}
     ]
 
 

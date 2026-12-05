@@ -41,6 +41,7 @@ from nanochat.runtime.training_runtime import nonfinite_grad_flag, resolve_adamw
 from nanochat.runtime.training_validation import require_finite_nonnegative
 from tasks.preference import (
     LocalPreferenceDataset,
+    preference_reversal_stats,
     require_disjoint_preference_prompts,
 )
 
@@ -298,6 +299,9 @@ def main(argv=None):
         if args.preference_val
         else None
     )
+    for split, dataset in (("train", train_data), ("val", val_data)):
+        if dataset is not None:
+            print0(f"Preference audit ({split}): {preference_reversal_stats(dataset.rows)}")
     if val_data is not None:
         require_disjoint_preference_prompts(
             train_data.rows,

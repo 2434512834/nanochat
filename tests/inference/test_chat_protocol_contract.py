@@ -1,5 +1,7 @@
 import copy
+import json
 import unittest
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,6 +49,83 @@ def test_isolated_sft_rows_pad_and_leave_the_next_conversation_queued():
         buffered, 8, row_has_conversation=False, isolate_conversations=True
     ) == 0
 
+
+def test_reasoning_rollout_scores_full_sft_continuation(tmp_path):
+    from nanochat.data_quality.multidomain import normalize_record, verify_completion
+    from nanochat.post_training.process_reward import split_process_steps
+    from nanochat.post_training.reasoning import (
+        decode_rollout_completion,
+        parse_reasoning_trace,
+        reasoning_reward,
+        rollout_assistant_prefill_mode,
+    )
+    from tasks.multidomain import MultiDomainTask
+    from tasks.rl.policy_eval import _run_task_eval
+
+    tokenizer = MergeAwareTokenizer()
+    record = normalize_record({
+        "id": "sum", "domain": "math", "prompt": "1+1?",
+        "verifier": {"type": "exact", "expected": "2"},
+        "process_checks": [{
+            "target": "thinking",
+            "verifier": {"type": "contains", "contains": ["one plus one"]},
+        }],
+    }, source="test")
+    conversation = {"messages": [
+        {"role": "user", "content": record["prompt"]},
+        {"role": "assistant", "content": "<answer>2</answer>",
+         "reasoning_content": "<step>one plus one</step>"},
+    ]}
+    sft_tokens, _ = tokenizer.render_conversation(conversation)
+    prefix = tokenizer.render_for_completion(
+        conversation, assistant_prefill_mode=rollout_assistant_prefill_mode(True),
+    )
+    assert sft_tokens[:len(prefix)] == prefix
+    terminal = tokenizer.encode_special("<|im_end|>")
+    completion = decode_rollout_completion(
+        tokenizer, sft_tokens[len(prefix):-1], reasoning_mode=True, terminal_token_ids={terminal},
+    )
+    trace = parse_reasoning_trace(completion)
+    assert trace.valid and trace.answer == "2"
+    assert split_process_steps(completion) == ["one plus one"]
+    detail = verify_completion(record, completion)
+    assert detail.correct and detail.process_score == 1.0
+    assert reasoning_reward(
+        completion, correct=detail.correct, process_score=detail.process_score,
+        format_bonus=0.125, process_bonus=0.25,
+    ) == 1.375
+    source = tmp_path / "reasoning.jsonl"
+    source.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    task = MultiDomainTask(source)
+
+    def generate(tokens, **kwargs):
+        assert tokens == prefix
+        return [sft_tokens[:-1]], None
+
+    results = list(_run_task_eval(
+        task, tokenizer, SimpleNamespace(generate_batch=generate),
+        args=SimpleNamespace(device_batch_size=1, seed=0, reasoning_mode=True),
+        ddp_rank=0, ddp_world_size=1,
+        render_rollout_prompt=lambda row: tokenizer.render_for_completion(
+            row, assistant_prefill_mode=rollout_assistant_prefill_mode(True),
+        ),
+        stable_seed=lambda *parts: 0,
+        max_examples=1, num_samples=1, max_completion_tokens=128, temperature=1.0, top_k=0,
+    ))
+    assert results[0]["outcomes"] == [{
+        "is_correct": True,
+        "process_score": 1.0,
+        "domain": "math",
+        "format_valid": True,
+        "thinking_chars": len(trace.thinking),
+    }]
+
+    assert rollout_assistant_prefill_mode(False) == "direct"
+    assert decode_rollout_completion(
+        tokenizer, [ord("2"), terminal], reasoning_mode=False, terminal_token_ids={terminal},
+    ) == "2"
+
+
 class MergeAwareTokenizer(ChatProtocolMixin):
     """Minimal BPE-like tokenizer where two newlines can merge."""
 
@@ -55,6 +134,14 @@ class MergeAwareTokenizer(ChatProtocolMixin):
 
     def encode_special(self, text):
         return self.special[text]
+
+    def get_stop_token_ids(self):
+        return {self.encode_special("<|im_end|>")}
+
+    def decode(self, tokens):
+        special = {value: key for key, value in self.special.items()}
+        special[999] = "\n\n"
+        return "".join(special.get(token, chr(token)) for token in tokens)
 
     def normalize_text(self, text):
         return text

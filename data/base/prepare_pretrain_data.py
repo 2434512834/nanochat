@@ -59,6 +59,9 @@ SUPPORTED_SUFFIXES = (".txt", *STRUCTURED_SUFFIXES)
 TEXT_SCHEMA = pa.schema([pa.field("text", pa.string(), nullable=False)])
 
 
+DEFAULT_TXT_DOCUMENT_MAX_BYTES = 64 * 1024 * 1024
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -102,6 +105,10 @@ def parse_args(argv=None):
         choices=("document", "line", "paragraph", "chunk"),
         default="document",
         help="TXT boundaries: whole file, nonempty line, blank-line paragraph, or character chunk",
+    )
+    parser.add_argument(
+        "--txt-document-max-bytes", type=int, default=DEFAULT_TXT_DOCUMENT_MAX_BYTES,
+        help="largest TXT file allowed in document mode (default 64 MiB)",
     )
     parser.add_argument("--txt-chunk-chars", type=int, default=65536, help="maximum characters in chunk mode")
     parser.add_argument("--chars-per-shard", type=int, default=250_000_000)
@@ -172,6 +179,8 @@ def parse_args(argv=None):
         parser.error("--val-ratio must be in (0, 1)")
     if args.progress_every < 0:
         parser.error("--progress-every must be non-negative")
+    if args.txt_document_max_bytes <= 0:
+        parser.error("--txt-document-max-bytes must be positive")
     if args.txt_chunk_chars <= 0:
         parser.error("--txt-chunk-chars must be positive")
     if not args.text_field or any(not part for part in args.text_field.split(".")):
@@ -476,11 +485,12 @@ def _json_wrapper(record, *, source, text_field):
 
 def iter_documents(
     path: Path, *, text_field: str, txt_mode: str, txt_chunk_chars=65536,
-    expected_signature=None, digest=None,
+    expected_signature=None, digest=None, txt_document_max_bytes=DEFAULT_TXT_DOCUMENT_MAX_BYTES,
 ):
     for source, text, _ in _iter_document_fields(
         path, text_field=text_field, txt_mode=txt_mode, txt_chunk_chars=txt_chunk_chars,
         expected_signature=expected_signature, digest=digest,
+        txt_document_max_bytes=txt_document_max_bytes,
     ):
         yield source, text
 
@@ -488,6 +498,7 @@ def iter_documents(
 def _iter_document_fields(
     path, *, text_field, txt_mode, txt_chunk_chars,
     expected_signature, digest, group_field=None,
+    txt_document_max_bytes=DEFAULT_TXT_DOCUMENT_MAX_BYTES,
 ):
     csv_column = path.suffix.lower() == ".csv"
 
@@ -517,8 +528,16 @@ def _iter_document_fields(
             if path.suffix.lower() == ".txt":
                 if group_field is not None:
                     raise ValueError(f"{path}: --source-group-field requires structured records")
+                if txt_mode == "document" and signature[2] > txt_document_max_bytes:
+                    raise ValueError(
+                        f"{path}: TXT document exceeds --txt-document-max-bytes "
+                        f"({signature[2]} > {txt_document_max_bytes}); use --txt-mode chunk "
+                        "or raise the limit explicitly to keep one document"
+                    )
                 with io.TextIOWrapper(handle, encoding="utf-8") as text:
-                    for source, document in _iter_txt_documents(text, path, txt_mode, txt_chunk_chars):
+                    for source, document in _iter_txt_documents(
+                        text, path, txt_mode, txt_chunk_chars, signature[2],
+                    ):
                         yield source, document, None
             else:
                 rows = iter_structured_rows(
@@ -531,9 +550,12 @@ def _iter_document_fields(
             raise RuntimeError(f"source byte count changed while reading: {path}")
 
 
-def _iter_txt_documents(handle, path, mode, chunk_chars):
+def _iter_txt_documents(handle, path, mode, chunk_chars, source_bytes):
     if mode == "document":
-        yield str(path), handle.read()
+        text = handle.read(source_bytes + 1)
+        if len(text) > source_bytes:
+            raise RuntimeError(f"{path}: TXT document exceeded the read limit")
+        yield str(path), text
     elif mode == "chunk":
         if chunk_chars <= 0:
             raise ValueError("TXT chunk size must be positive")
@@ -721,7 +743,7 @@ def _iter_normalized_documents(path, *, args, signature, file_digest=None):
         path, text_field=args.text_field, txt_mode=args.txt_mode,
         txt_chunk_chars=args.txt_chunk_chars,
         expected_signature=signature, digest=file_digest,
-        group_field=args.source_group_field,
+        group_field=args.source_group_field, txt_document_max_bytes=args.txt_document_max_bytes,
     ):
         try:
             text = normalize_pretrain_text(raw_text)

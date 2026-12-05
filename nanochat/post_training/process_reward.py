@@ -518,9 +518,11 @@ def score_process_completion(
 
 
 def load_process_reward_model_checkpoint(path, device):
-    payload = safe_torch_load(path, map_location=device)
+    payload = safe_torch_load(path, map_location="cpu")
     if not isinstance(payload, dict) or payload.get("schema") != PRM_CHECKPOINT_SCHEMA:
         raise ValueError(f"{path}: unsupported process reward model checkpoint")
+    payload.pop("optimizer_state_dict", None)
+    payload.pop("training_state", None)
     config_payload = payload.get("model_config")
     if not isinstance(config_payload, dict):
         raise ValueError(f"{path}: PRM checkpoint has no model_config")

@@ -1,6 +1,14 @@
 {
-  "schema": "nanochat.verifier_acceptance.v1",
-  "verifier_id": "replace-with-versioned-verifier-id",
+  "schema": "nanochat.verifier_acceptance.v2",
+  "verifier_id": "nanochat.multidomain.process_checks.v1",
+  "verifier_fingerprint": "sha256:<verifier fingerprint>",
+  "train_dataset_sha256": "sha256:<train dataset digest>",
+  "validation_dataset_sha256": "sha256:<validation dataset digest>",
+  "process_check_coverage": {
+    "train": {"records": 1000, "records_with_process_checks": 800, "process_checks": 1600},
+    "validation": {"records": 500, "records_with_process_checks": 500, "process_checks": 1000}
+  },
+  "report_fingerprint": "sha256:<canonical report fingerprint>",
   "status": "passed",
   "evaluated_examples": 500,
   "metrics": {

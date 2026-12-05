@@ -79,8 +79,10 @@ from nanochat.data_quality.multidomain import (
 from nanochat.model.optimizer_config import resolve_muon_compile, resolve_optimizer_selection
 from nanochat.runtime.paths import get_base_dir
 from nanochat.post_training.reasoning import (
+    decode_rollout_completion,
     extract_final_answer,
     reasoning_reward,
+    rollout_assistant_prefill_mode,
     with_reasoning_instruction,
 )
 from nanochat.post_training.reward_model import load_reward_model_checkpoint
@@ -128,7 +130,7 @@ from nanochat.runtime.training_validation import (
 )
 from nanochat.model.value_head import ValueHead
 from tasks.rl.policy_eval import evaluate_policy as evaluate_rl_policy
-from tasks.rl.verifier_acceptance import load_verifier_acceptance
+from tasks.rl.verifier_acceptance import load_verifier_acceptance, verifier_acceptance_binding
 from tasks.multidomain import MultiDomainTask
 
 RL_METHOD = "rlvr_reinforce_v1"
@@ -365,7 +367,7 @@ parser.add_argument(
 parser.add_argument(
     "--verifier-acceptance-report",
     default="",
-    help="audited nanochat.verifier_acceptance.v1 JSON required before enabling dense process reward",
+    help="audited nanochat.verifier_acceptance.v2 JSON required before enabling dense process reward",
 )
 parser.add_argument(
     "--reward-source",
@@ -809,18 +811,10 @@ def main(resources):
         parser.error("--fail-on-reward-overoptimization requires --reward-source=reward_model or hybrid")
     if args.reward_source == "reward_model" and args.process_reward_mode == "dense":
         parser.error("dense process rewards require --reward-source=verifier or hybrid")
-    if args.process_reward_mode == "dense":
-        if not args.verifier_acceptance_report:
-            parser.error("--process-reward-mode=dense requires --verifier-acceptance-report")
-        try:
-            verifier_acceptance = load_verifier_acceptance(args.verifier_acceptance_report)
-        except ValueError as exc:
-            parser.error(str(exc))
-    elif args.verifier_acceptance_report:
+    if args.process_reward_mode == "dense" and not args.verifier_acceptance_report:
+        parser.error("--process-reward-mode=dense requires --verifier-acceptance-report")
+    if args.process_reward_mode != "dense" and args.verifier_acceptance_report:
         parser.error("--verifier-acceptance-report is only valid with --process-reward-mode=dense")
-    else:
-        verifier_acceptance = None
-    user_config["verifier_acceptance"] = verifier_acceptance
     validate_args()
 
 
@@ -834,7 +828,6 @@ def main(resources):
         if args.task == "multidomain"
         else None
     )
-    task_data_identity = None
 
     # Init compute/precision
     device_type = provisional_device_type
@@ -857,6 +850,32 @@ def main(resources):
     examples_per_rank = args.examples_per_step // ddp_world_size
     if examples_per_rank <= 0:
         raise ValueError("Each rank must receive at least one example per step")
+
+    train_task = MultiDomainTask(args.task_train)
+    val_task = MultiDomainTask(args.task_val)
+    task_data_identity = {
+        "train": local_data_content_identity(task_train_path, allowed_suffixes=(".jsonl", ".parquet")),
+        "val": local_data_content_identity(task_val_path, allowed_suffixes=(".jsonl", ".parquet")),
+    }
+    if task_data_identity != task_data_identity_before_load:
+        raise RuntimeError(
+            "RL task data changed while loading; refusing to bind checkpoint "
+            "metadata to a different byte snapshot"
+        )
+    verifier_acceptance = None
+    if args.process_reward_mode == "dense":
+        try:
+            binding = verifier_acceptance_binding(
+                train_task.rows, val_task.rows,
+                train_sha256=train_task.data_identity["sha256"],
+                validation_sha256=val_task.data_identity["sha256"],
+            )
+            verifier_acceptance = load_verifier_acceptance(args.verifier_acceptance_report, binding)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        require_held_out_split(train_task.rows, val_task.rows)
+    user_config["verifier_acceptance"] = verifier_acceptance
 
     # Init model and tokenizer
     model, tokenizer, meta = load_model(
@@ -1058,27 +1077,16 @@ def main(resources):
     # -----------------------------------------------------------------------------
     # Rollout / sampling generator loop that yields batches of examples for training
 
-    train_task = MultiDomainTask(args.task_train)
-    val_task = MultiDomainTask(args.task_val)
-    task_data_identity = {
-        "train": local_data_content_identity(task_train_path, allowed_suffixes=(".jsonl", ".parquet")),
-        "val": local_data_content_identity(task_val_path, allowed_suffixes=(".jsonl", ".parquet")),
-    }
-    if task_data_identity != task_data_identity_before_load:
-        raise RuntimeError(
-            "RL task data changed while loading; refusing to bind checkpoint "
-            "metadata to a different byte snapshot"
-        )
-    require_held_out_split(train_task.rows, val_task.rows)
-
     def prepare_rollout_conversation(conversation):
         if args.reasoning_mode and args.inject_reasoning_instruction:
             return with_reasoning_instruction(conversation, process_steps=args.process_step_prompt)
         return conversation
 
+    assistant_prefill_mode = rollout_assistant_prefill_mode(args.reasoning_mode)
+
     def render_rollout_prompt(conversation):
         return tokenizer.render_for_completion(
-            prepare_rollout_conversation(conversation), assistant_prefill_mode="direct"
+            prepare_rollout_conversation(conversation), assistant_prefill_mode=assistant_prefill_mode
         )
 
     # Check both splits before evaluating or applying any optimizer updates.
@@ -1228,12 +1236,10 @@ def main(resources):
                 other_stop_count += 1
             # The sampled terminal action stays in policy targets but is protocol
             # control, so it must not reach the task verifier as answer text.
-            scoring_tokens = (
-                generated_tokens[:-1]
-                if generated_tokens and generated_tokens[-1] in terminal_token_ids
-                else generated_tokens
+            generated_text = decode_rollout_completion(
+                tokenizer, generated_tokens,
+                reasoning_mode=args.reasoning_mode, terminal_token_ids=terminal_token_ids,
             )
-            generated_text = tokenizer.decode(scoring_tokens)
             if prm is not None:
                 prm_result = score_process_completion(
                     prm, tokenizer, prm_conversation, generated_text,
@@ -1478,6 +1484,7 @@ def main(resources):
         rl_configuration,
         runtime={
             "rl_method": RL_METHOD,
+            **({"assistant_prefill_mode": assistant_prefill_mode} if args.reasoning_mode else {}),
             "reasoning_evidence_level": "experimental_format_reward_not_capability_evidence",
             "advantage_normalization": args.advantage_normalization,
             "reward_normalization": args.reward_normalization,

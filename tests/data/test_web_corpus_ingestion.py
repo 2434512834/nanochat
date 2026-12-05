@@ -48,7 +48,7 @@ def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
         ("\n".join(map(json.dumps, rows)) + "\n").encode() + b'{"text":"\xff"}\n'
     )
     output = tmp_path / "prepared"
-    report = prepare([source], output, val_fraction=0.5, seed=42)
+    report = prepare([source], output, val_fraction=0.5, seed=42, language_policy="strict-zh")
     splits = [list(LocalSFT(output / f"{name}.jsonl").rows) for name in ("train", "val")]
     assert report["counts"] == {
         "input": 10, "duplicate": 1, "single_turn": 1, "invalid_json": 1,
@@ -73,6 +73,35 @@ def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
     parquet = output / "train.parquet"
     convert_sft(["--input", str(output / "train.jsonl"), "--output", str(parquet)])
     assert LocalSFT(parquet).rows == splits[0]
+
+
+def test_mixed_sft_keeps_code_and_formulas_across_dialogue_turns(tmp_path):
+    rows = [
+        {"messages": [
+            {"role": "user", "content": "\u8bf7\u7528 Python \u8ba1\u7b97 x + y"},
+            {"role": "assistant", "content": "```python\nx + y\n```",
+             "reasoning_content": "x = 2; y = 3"},
+            {"role": "user", "content": "What is the result?"},
+            {"role": "assistant", "content": "\u7ed3\u679c\u662f 5\u3002"},
+        ]},
+        {"messages": [
+            {"role": "user", "content": "\u4ec0\u4e48\u662f CUDA\uff1f"},
+            {"role": "assistant", "content": "CUDA \u662f\u8ba1\u7b97\u5e73\u53f0\u3002"},
+            {"role": "user", "content": "\u8c01\u5f00\u53d1\u7684\uff1f"},
+            {"role": "assistant", "content": "NVIDIA"},
+        ]},
+    ]
+    source = tmp_path / "mixed.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    output = tmp_path / "prepared"
+    report = prepare([source], output, val_fraction=0.5, seed=42)
+    assert report["language_policy"] == "simplified_chinese_mixed_english_v1"
+    published = [row for split in ("train", "val") for row in LocalSFT(output / f"{split}.jsonl").rows]
+    assert sorted(row["messages"][1]["content"] for row in published) == sorted(
+        row["messages"][1]["content"] for row in rows
+    )
+    with_reasoning = next(row for row in published if "reasoning_content" in row["messages"][1])
+    assert with_reasoning["messages"][1]["reasoning_content"] == "x = 2; y = 3"
 
 
 def test_dialogue_source_adapters():

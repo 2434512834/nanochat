@@ -2366,9 +2366,19 @@ def main(resources):
                 "not provide sparse-window training speedups."
             )
     user_config["effective_attention_backend"] = effective_attention_backend
+    user_config["attention_geometry"] = {
+        "n_head": model_config.n_head,
+        "n_kv_head": model_config.n_kv_head,
+        "gqa_group_size": model_config.n_head // model_config.n_kv_head,
+        "head_dim": model_config.n_embd // model_config.n_head,
+        "backend": effective_attention_backend,
+        "kv_cache_dtype": str(model.compute_dtype),
+        "kv_cache_bytes_per_token": model.kv_bytes_per_token(),
+    }
     print0(
         f"Attention heads: {model_config.n_head} query / {model_config.n_kv_head} KV "
-        f"(group size {model_config.n_head // model_config.n_kv_head})"
+        f"(group size {model_config.n_head // model_config.n_kv_head}, "
+        f"{model.kv_bytes_per_token()} KV bytes/token)"
     )
     print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 
