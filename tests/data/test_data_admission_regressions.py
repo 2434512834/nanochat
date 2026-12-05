@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from nanochat.data_quality.data_poisoning import detect_semantic_poisoning
 from tasks.data_poisoning_audit import main as poisoning_audit
 from tasks.sft.sft_audit import build_audit_report_from_sources
 
@@ -28,6 +29,32 @@ def test_poisoning_status_controls_exit(tmp_path, text, options, status, exit_co
     else:
         assert poisoning_audit(args) is None
     assert json.loads(output.read_text(encoding="utf-8"))["status"] == status
+
+
+@pytest.mark.parametrize(
+    "sources, threshold, coverage, concentration, status",
+    [
+        ([None, "", " Unknown ", 7, None], 0.8, 0.0, None, "inconclusive"),
+        (["site"] * 3 + [None] * 2, 0.5, 0.6, 0.6, "inconclusive"),
+        (["site"] * 4 + [None], 0.8, 0.8, 0.8, "warning"),
+        (["site"] * 5, 0.8, 1.0, 1.0, "warning"),
+    ],
+)
+def test_poisoning_concentration_requires_known_source_coverage(
+    sources, threshold, coverage, concentration, status,
+):
+    report = detect_semantic_poisoning(
+        [{"text": "repeated claim", "source": source} for source in sources],
+        source_concentration_threshold=threshold,
+    )
+    assert report["status"] == status
+    assert report["high_risk_clusters"] == int(status == "warning")
+    cluster, = report["clusters"]
+    assert cluster["known_source_coverage"] == coverage
+    assert cluster["missing_source_records"] == len(sources) - sources.count("site")
+    assert cluster["source_counts"] == ({"site": sources.count("site")} if coverage else {})
+    assert cluster["source_concentration"] == concentration
+    assert "repeated_claim_cluster" in cluster["warnings"]
 
 
 def test_sft_audit_blocks_pii_and_disallowed_unicode(tmp_path):

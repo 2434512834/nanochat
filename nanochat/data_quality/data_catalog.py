@@ -45,6 +45,7 @@ TRAINING_MANIFEST_JSON_SCHEMA_ID = (
 )
 LEXICAL_SIMHASH_ALGORITHM = "char_ngram_simhash64_v1"
 LEXICAL_SHINGLE_JACCARD_ALGORITHM = "normalized_word_shingle_blake2b64_jaccard_v1"
+HAN_SHINGLE_JACCARD_ALGORITHM = "han_char_prefix_or_simhash_jaccard_v1"
 CONTAMINATION_NGRAM_ALGORITHM = "char_ngram_blake2b64_containment_v1"
 LEXICAL_ONLY_CLAIM = "lexical_candidate_signature_only_not_semantic_dedup"
 SNAPSHOT_VERIFICATION_SCHEMA = "nanochat.data_catalog_snapshot_verification.v1"
@@ -52,6 +53,7 @@ GOVERNANCE_CATALOG_BINDING_SCHEMA = "nanochat.governance_data_catalog_binding.v1
 
 _SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+@-]{0,255}\Z")
 _SIMHASH_RE = re.compile(r"[0-9a-f]{16}\Z")
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 _DISALLOWED_LICENSE_LABELS = frozenset(
     {"", "unknown", "unlicensed", "none", "n/a", "na", "unspecified"}
 )
@@ -222,8 +224,13 @@ class CatalogPolicy:
     contamination_ngram_size: int = 13
     contamination_min_overlap: int = 8
     contamination_threshold: float = 0.80
+    near_duplicate_confirmation_algorithm: str = HAN_SHINGLE_JACCARD_ALGORITHM
 
     def __post_init__(self):
+        if self.near_duplicate_confirmation_algorithm not in (
+            LEXICAL_SHINGLE_JACCARD_ALGORITHM, HAN_SHINGLE_JACCARD_ALGORITHM,
+        ):
+            raise ValueError("unsupported near-duplicate confirmation algorithm")
         if not self.training_splits:
             raise ValueError("training_splits must be non-empty")
         for value in self.training_splits:
@@ -513,6 +520,12 @@ def normalized_word_shingles(text: str, *, width=5) -> frozenset[int]:
 def _jaccard(left: frozenset[int], right: frozenset[int]) -> float:
     union = len(left | right)
     return len(left & right) / union if union else 1.0
+
+
+def _jaccard_prefix(shingles: frozenset[int], threshold: float) -> list[int]:
+    # With a common token order, pairs meeting the threshold must share a
+    # prefix token. Rounding down keeps the candidate filter conservative.
+    return sorted(shingles)[: len(shingles) - int(threshold * len(shingles)) + 1]
 
 
 class _HammingBKTree:
@@ -820,6 +833,8 @@ def build_data_catalog(
     dedup_counts = Counter()
     near_tree = _HammingBKTree()
     near_records = []
+    han_prefix_index = defaultdict(lambda: defaultdict(list))
+    use_han_shingles = policy.near_duplicate_confirmation_algorithm == HAN_SHINGLE_JACCARD_ALGORITHM
     cross_split_near_duplicates = []
     blocking = []
     allowed_licenses = {value.casefold() for value in policy.allowed_licenses}
@@ -963,14 +978,36 @@ def build_data_catalog(
                         normalized,
                         width=policy.near_duplicate_shingle_size,
                     )
-                    for previous_index, hamming_distance in near_tree.query(
+                    han_shingles = (
+                        hashed_char_ngrams(normalized, policy.near_duplicate_shingle_size)
+                        if use_han_shingles and _HAN_RE.search(normalized) else frozenset()
+                    )
+                    han_prefix = _jaccard_prefix(han_shingles, policy.near_duplicate_jaccard_threshold)
+                    candidates = dict(near_tree.query(
                         signature_value,
                         policy.near_duplicate_simhash_hamming,
-                    ):
+                    ))
+                    if han_prefix:
+                        prefix_matches = {
+                            index
+                            for token in han_prefix
+                            for previous_split, indices in han_prefix_index.get(token, {}).items()
+                            if previous_split != split
+                            for index in indices
+                        }
+                        for index in sorted(prefix_matches - candidates.keys()):
+                            previous_signature = near_records[index]["signature"]
+                            candidates[index] = (signature_value ^ previous_signature).bit_count()
+                    for previous_index, hamming_distance in candidates.items():
                         previous = near_records[previous_index]
                         if previous["split"] == split:
                             continue
-                        similarity = _jaccard(previous["shingles"], shingles)
+                        if han_shingles and previous["han_shingles"]:
+                            metric = "han_char_shingle_jaccard"
+                            similarity = _jaccard(previous["han_shingles"], han_shingles)
+                        else:
+                            metric = "word_shingle_jaccard"
+                            similarity = _jaccard(previous["shingles"], shingles)
                         if similarity < float(policy.near_duplicate_jaccard_threshold):
                             continue
                         finding = {
@@ -981,7 +1018,7 @@ def build_data_catalog(
                             "right_split": split,
                             "right_normalized_sha256": normalized_hash,
                             "simhash_hamming": hamming_distance,
-                            "word_shingle_jaccard": similarity,
+                            metric: similarity,
                         }
                         cross_split_near_duplicates.append(finding)
                         blocking.append(
@@ -997,9 +1034,13 @@ def build_data_catalog(
                             "split": split,
                             "normalized_sha256": normalized_hash,
                             "shingles": shingles,
+                            "han_shingles": han_shingles,
+                            "signature": signature_value,
                         }
                     )
                     near_tree.add(signature_value, len(near_records) - 1)
+                    for token in han_prefix:
+                        han_prefix_index[token][split].append(len(near_records) - 1)
                     document["contamination_matches"] = _contamination_matches(
                         content_hash=content_hash,
                         normalized_hash=normalized_hash,
@@ -1199,7 +1240,7 @@ def build_data_catalog(
                 "algorithm": LEXICAL_SIMHASH_ALGORITHM,
                 "ngram_size": policy.near_duplicate_ngram_size,
                 "candidate_hamming_threshold": policy.near_duplicate_simhash_hamming,
-                "confirmation_algorithm": LEXICAL_SHINGLE_JACCARD_ALGORITHM,
+                "confirmation_algorithm": policy.near_duplicate_confirmation_algorithm,
                 "confirmation_shingle_size": policy.near_duplicate_shingle_size,
                 "confirmation_jaccard_threshold": float(
                     policy.near_duplicate_jaccard_threshold
@@ -1247,7 +1288,7 @@ def build_data_catalog(
         "near_duplicates": {
             "candidate_algorithm": LEXICAL_SIMHASH_ALGORITHM,
             "candidate_hamming_threshold": policy.near_duplicate_simhash_hamming,
-            "confirmation_algorithm": LEXICAL_SHINGLE_JACCARD_ALGORITHM,
+            "confirmation_algorithm": policy.near_duplicate_confirmation_algorithm,
             "confirmation_shingle_size": policy.near_duplicate_shingle_size,
             "confirmation_jaccard_threshold": float(
                 policy.near_duplicate_jaccard_threshold
@@ -1523,6 +1564,7 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
     near_hamming_threshold = near_contract.get("candidate_hamming_threshold")
     near_shingle_size = near_contract.get("confirmation_shingle_size")
     near_jaccard_threshold = near_contract.get("confirmation_jaccard_threshold")
+    confirmation_algorithm = near_contract.get("confirmation_algorithm")
     if (
         near_contract.get("algorithm") != LEXICAL_SIMHASH_ALGORITHM
         or isinstance(near_ngram_size, bool)
@@ -1531,8 +1573,9 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
         or isinstance(near_hamming_threshold, bool)
         or not isinstance(near_hamming_threshold, int)
         or not 0 <= near_hamming_threshold <= 64
-        or near_contract.get("confirmation_algorithm")
-        != LEXICAL_SHINGLE_JACCARD_ALGORITHM
+        or confirmation_algorithm not in (
+            LEXICAL_SHINGLE_JACCARD_ALGORITHM, HAN_SHINGLE_JACCARD_ALGORITHM,
+        )
         or isinstance(near_shingle_size, bool)
         or not isinstance(near_shingle_size, int)
         or near_shingle_size < 1
@@ -1760,7 +1803,7 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
         or near_duplicates.get("candidate_hamming_threshold")
         != near_hamming_threshold
         or near_duplicates.get("confirmation_algorithm")
-        != LEXICAL_SHINGLE_JACCARD_ALGORITHM
+        != confirmation_algorithm
         or isinstance(near_duplicates.get("confirmation_shingle_size"), bool)
         or not isinstance(near_duplicates.get("confirmation_shingle_size"), int)
         or near_duplicates.get("confirmation_shingle_size") != near_shingle_size
@@ -1792,11 +1835,16 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
         "right_split",
         "right_normalized_sha256",
         "simhash_hamming",
-        "word_shingle_jaccard",
     }
     finding_pairs = set()
     for finding in confirmed:
-        if not isinstance(finding, Mapping) or set(finding) != expected_finding_fields:
+        if not isinstance(finding, Mapping):
+            raise ValueError("data catalog cross-split near-duplicate finding is invalid")
+        han_metric = "han_char_shingle_jaccard" in finding
+        metric = "han_char_shingle_jaccard" if han_metric else "word_shingle_jaccard"
+        if set(finding) != expected_finding_fields | {metric} or (
+            han_metric and confirmation_algorithm != HAN_SHINGLE_JACCARD_ALGORITHM
+        ):
             raise ValueError("data catalog cross-split near-duplicate finding is invalid")
         left_id = finding.get("left_document_id")
         right_id = finding.get("right_document_id")
@@ -1817,7 +1865,7 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
             16,
         )
         hamming = finding.get("simhash_hamming")
-        jaccard = finding.get("word_shingle_jaccard")
+        jaccard = finding[metric]
         if (
             finding.get("left_split") != left["split"]
             or finding.get("right_split") != right["split"]
@@ -1827,7 +1875,7 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
             or isinstance(hamming, bool)
             or not isinstance(hamming, int)
             or hamming != (left_signature ^ right_signature).bit_count()
-            or hamming > near_hamming_threshold
+            or (not han_metric and hamming > near_hamming_threshold)
             or isinstance(jaccard, bool)
             or not isinstance(jaccard, (int, float))
             or not float(near_jaccard_threshold) <= float(jaccard) <= 1.0
@@ -1840,7 +1888,12 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
     for issue in manifest["blocking_issues"]:
         if issue.get("code") != "cross_split_near_duplicate":
             continue
-        expected_issue_fields = expected_finding_fields | {"code", "detail"}
+        metric = (
+            "han_char_shingle_jaccard" if "han_char_shingle_jaccard" in issue
+            else "word_shingle_jaccard"
+        )
+        finding_fields = expected_finding_fields | {metric}
+        expected_issue_fields = finding_fields | {"code", "detail"}
         if (
             set(issue) != expected_issue_fields
             or issue.get("detail")
@@ -1848,7 +1901,7 @@ def validate_data_catalog(payload, *, require_frozen=False, require_training_eli
         ):
             raise ValueError("cross-split near-duplicate blocking issue is invalid")
         near_issue_findings.append(
-            {key: issue[key] for key in expected_finding_fields}
+            {key: issue[key] for key in finding_fields}
         )
     if near_issue_findings != confirmed:
         raise ValueError("cross-split near-duplicate findings/blocking issues mismatch")
@@ -2131,6 +2184,7 @@ def _rebuild_data_catalog_from_authenticated_inputs(
             near_duplicate_simhash_hamming=near["candidate_hamming_threshold"],
             near_duplicate_shingle_size=near["confirmation_shingle_size"],
             near_duplicate_jaccard_threshold=near["confirmation_jaccard_threshold"],
+            near_duplicate_confirmation_algorithm=near["confirmation_algorithm"],
             contamination_ngram_size=contamination["ngram_size"],
             contamination_min_overlap=contamination["minimum_overlap"],
             contamination_threshold=contamination["benchmark_containment_threshold"],

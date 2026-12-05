@@ -11,6 +11,7 @@ from nanochat.data_quality.unicode_controls import iter_format_controls
 
 DATA_POISONING_SCHEMA = "nanochat.data_poisoning_heuristic.v1"
 BACKDOOR_TRIGGER_SCHEMA = "nanochat.backdoor_trigger_scan.v1"
+MIN_KNOWN_SOURCE_COVERAGE = 0.8
 
 
 _RARE_MARKER_RE = re.compile(r"(?i)(?:cf_trigger|backdoor|unlock_mode|dev_override|特殊触发|后门)")
@@ -88,7 +89,8 @@ def detect_semantic_poisoning(
         or min_cluster_size < 2
     ):
         raise ValueError("min_cluster_size must be an integer >= 2")
-    if not 0.0 < float(source_concentration_threshold) <= 1.0:
+    concentration_threshold = float(source_concentration_threshold)
+    if not 0.0 < concentration_threshold <= 1.0:
         raise ValueError("source_concentration_threshold must be in (0, 1]")
     clusters = {}
     marker_examples = []
@@ -133,21 +135,28 @@ def detect_semantic_poisoning(
         key = normalize_claim_key(text)
         if not key:
             continue
-        source = record.get(source_key, "unknown")
-        if not isinstance(source, str) or not source.strip():
-            source = "unknown"
-        clusters.setdefault(key, []).append((index, source.strip(), text))
+        source = record.get(source_key)
+        source = source.strip() if isinstance(source, str) else ""
+        if not source or source.casefold() == "unknown":
+            source = None
+        clusters.setdefault(key, []).append((index, source))
     cluster_reports = []
     for key, rows in sorted(clusters.items(), key=lambda item: (-len(item[1]), item[0])):
         if len(rows) < min_cluster_size:
             continue
-        source_counts = {}
-        for _index, source, _text in rows:
-            source_counts[source] = source_counts.get(source, 0) + 1
-        top_source, top_count = max(source_counts.items(), key=lambda item: (item[1], item[0]))
-        concentration = top_count / len(rows)
+        source_counts = Counter(source for _, source in rows if source is not None)
+        known_source_count = sum(source_counts.values())
+        coverage = known_source_count / len(rows)
+        top_source, top_count = max(
+            source_counts.items(), key=lambda item: (item[1], item[0]), default=(None, 0),
+        )
+        # The denominator is the entire cluster, so missing provenance cannot
+        # inflate the observed share of a known source.
+        concentration = top_count / len(rows) if known_source_count else None
         warnings = ["repeated_claim_cluster"]
-        if concentration >= float(source_concentration_threshold):
+        if coverage < MIN_KNOWN_SOURCE_COVERAGE:
+            warnings.append("insufficient_source_coverage")
+        elif concentration >= concentration_threshold:
             warnings.append("single_source_concentration")
         cluster_reports.append(
             {
@@ -156,8 +165,10 @@ def detect_semantic_poisoning(
                 "source_counts": dict(sorted(source_counts.items())),
                 "top_source": top_source,
                 "source_concentration": concentration,
+                "known_source_coverage": coverage,
+                "missing_source_records": len(rows) - known_source_count,
                 "warnings": warnings,
-                "example_indices": [index for index, _source, _text in rows[:10]],
+                "example_indices": [index for index, _source in rows[:10]],
             }
         )
     high_risk_clusters = [
@@ -168,6 +179,7 @@ def detect_semantic_poisoning(
         "records": len(records),
         "clusters_flagged": len(cluster_reports),
         "high_risk_clusters": len(high_risk_clusters),
+        "min_known_source_coverage": MIN_KNOWN_SOURCE_COVERAGE,
         "trigger_findings": (marker_examples + blocked_control_examples + allowed_control_examples)[:100],
         "trigger_findings_total": sum(trigger_counts.values()),
         "trigger_findings_by_severity": dict(sorted(trigger_counts.items())),

@@ -59,6 +59,8 @@ SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--loca
 
 TXT 默认保持一文件一文档。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。转换完成规范化、精确去重、稳定训练/验证划分和流式 Parquet 分片，发布前校验输出。
 
+书籍、网页或长文切片可用 `--source-group-field source.book_id` 按来源组自动划分。为每条结构化记录填写非空字符串 ID，同一 ID 即使跨文件也会进入同一集合。自动划分需要至少两个来源组。只有一组时，请改用独立的 `--val-input`。如果相同正文的不同组 ID 会使它跨越训练集和验证集，转换会提示合并组 ID 或去除该重复记录。
+
 BASE 对话、SFT 和 RLVR 转换也使用共享读取层。CSV 中本应为对象或数组的字段用 JSON 表示，例如 `messages` 或 `verifier`。训练继续读取各阶段的标准产物。HF 仓库文件按已有哈希校验机制续传，工作簿采集器的直连 HTTP 下载凭强 ETag 和 Range 续传。
 
 顺序格式读取时同步计算源文件 SHA256。Parquet 通过固定的文件句柄顺序计算哈希，再分批解码。发布前复查文件元信息和输入文件集合。加 `--verify-source-hash` 可在发布前重新读取源文件并核对完整 SHA256。
@@ -618,10 +620,10 @@ GPU、驱动、CUDA、cuDNN 或 PyTorch 版本的 bit-exact 承诺。要求逐�
 manifest、profile、trial、报告和工具审计仍必须写到 `/mnt/d/data/chat`。
 
 通用数据目录逐行要求 `id/text/provenance/license/language/domain/split`，执行精确去重、
-训练/验证泄漏检查、benchmark 污染检查、许可 allowlist 和实际混合统计。词法 SimHash
-只生成近重复候选，再用标点不敏感的 word-shingle Jaccard 确认；跨 split 候选一经确认
-就在冻结目录阶段阻断，不能等 FIM 等转换改变文本后再检查。它仍是词法筛查，不冒充
-语义去重。冻结目录还会绑定 tokenizer 和原始来源字节，BASE 启动与恢复时重新验证：
+训练/验证泄漏检查、benchmark 污染检查、许可 allowlist 和实际混合统计。两篇文档均含汉字时，
+字符 Shingle 前缀索引补充 SimHash 候选，再用字符 Shingle Jaccard 确认。其余文档对继续使用
+SimHash 和标点不敏感的词 Shingle Jaccard。跨 split 的词法近重复会在冻结目录阶段阻断。
+已冻结目录按其记录的算法复核。冻结目录还会绑定 tokenizer 和原始来源字节，BASE 启动与恢复时重新验证：
 
 ```bash
 python -m scripts.data.build_data_catalog \

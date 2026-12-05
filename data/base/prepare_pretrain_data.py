@@ -94,6 +94,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("--text-field", default="text", help="text column or dotted object field")
     parser.add_argument(
+        "--source-group-field",
+        help="non-empty source group ID column or dotted field for automatic train/val splitting",
+    )
+    parser.add_argument(
         "--txt-mode",
         choices=("document", "line", "paragraph", "chunk"),
         default="document",
@@ -172,6 +176,11 @@ def parse_args(argv=None):
         parser.error("--txt-chunk-chars must be positive")
     if not args.text_field or any(not part for part in args.text_field.split(".")):
         parser.error("--text-field must be a non-empty dotted field path")
+    if args.source_group_field is not None:
+        if any(not part for part in args.source_group_field.split(".")):
+            parser.error("--source-group-field must be a non-empty dotted field path")
+        if args.val_input or args.data_catalog:
+            parser.error("--source-group-field is only used with automatic splitting")
     if bool(args.data_catalog) != bool(args.data_catalog_root):
         parser.error("--data-catalog and --data-catalog-root must be provided together")
     if args.data_catalog:
@@ -469,6 +478,30 @@ def iter_documents(
     path: Path, *, text_field: str, txt_mode: str, txt_chunk_chars=65536,
     expected_signature=None, digest=None,
 ):
+    for source, text, _ in _iter_document_fields(
+        path, text_field=text_field, txt_mode=txt_mode, txt_chunk_chars=txt_chunk_chars,
+        expected_signature=expected_signature, digest=digest,
+    ):
+        yield source, text
+
+
+def _iter_document_fields(
+    path, *, text_field, txt_mode, txt_chunk_chars,
+    expected_signature, digest, group_field=None,
+):
+    csv_column = path.suffix.lower() == ".csv"
+
+    def extract(source, row):
+        text = _extract_text(row, text_field, source=source, csv_column=csv_column)
+        group = None
+        if group_field is not None:
+            if not isinstance(row, dict):
+                raise ValueError(f"{source}: source groups require structured records")
+            group = _extract_text(row, group_field, source=source, csv_column=csv_column).strip()
+            if not group:
+                raise ValueError(f"{source}: source group field {group_field!r} is empty")
+        return source, text, group
+
     signature = _source_signature(path) if expected_signature is None else expected_signature
     with _open_pinned_source(path, signature) as raw:
         if path.suffix.lower() == ".parquet":
@@ -477,22 +510,23 @@ def iter_documents(
                     digest.update(chunk)
                 raw.seek(0)
             for source, row in iter_structured_rows(path, raw=raw):
-                yield source, _extract_text(row, text_field, source=source)
+                yield extract(source, row)
             return
         source_bytes = _SourceBytes(raw, digest)
         with io.BufferedReader(source_bytes) as handle:
             if path.suffix.lower() == ".txt":
+                if group_field is not None:
+                    raise ValueError(f"{path}: --source-group-field requires structured records")
                 with io.TextIOWrapper(handle, encoding="utf-8") as text:
-                    yield from _iter_txt_documents(text, path, txt_mode, txt_chunk_chars)
+                    for source, document in _iter_txt_documents(text, path, txt_mode, txt_chunk_chars):
+                        yield source, document, None
             else:
                 rows = iter_structured_rows(
                     path, raw=handle, wrappers=JSON_WRAPPERS,
                     select_wrapper=lambda row: _json_wrapper(row, source=path, text_field=text_field),
                 )
                 for source, row in rows:
-                    yield source, _extract_text(
-                        row, text_field, source=source, csv_column=path.suffix.lower() == ".csv",
-                    )
+                    yield extract(source, row)
         if source_bytes.bytes_read != signature[2]:
             raise RuntimeError(f"source byte count changed while reading: {path}")
 
@@ -524,14 +558,32 @@ def _iter_txt_documents(handle, path, mode, chunk_chars):
             yield f"{path}:{start}", "".join(paragraph).removesuffix("\n")
 
 class ExactDeduplicator:
-    def __init__(self, path: Path, enabled: bool):
+    def __init__(self, path: Path, enabled: bool, *, track_splits=False):
         self.enabled = enabled
+        self.track_splits = track_splits
         self.connection = None
-        if enabled:
+        if enabled or track_splits:
             self.connection = sqlite3.connect(path)
             self.connection.execute("PRAGMA journal_mode=MEMORY")
             self.connection.execute("PRAGMA synchronous=OFF")
             self.connection.execute("CREATE TABLE seen (digest BLOB PRIMARY KEY) WITHOUT ROWID")
+            if track_splits:
+                self.connection.execute(
+                    "CREATE TABLE placements (digest BLOB PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID"
+                )
+
+    def check_split(self, digest: bytes, split: str, *, source: str):
+        if not self.track_splits:
+            return
+        self.connection.execute("INSERT OR IGNORE INTO placements VALUES (?, ?)", (digest, split))
+        stored_split, = self.connection.execute(
+            "SELECT split FROM placements WHERE digest = ?", (digest,),
+        ).fetchone()
+        if stored_split != split:
+            raise ValueError(
+                f"{source}: identical text is assigned to both splits by its source groups; "
+                "use a shared source group ID or remove the cross-group duplicate"
+            )
 
     def admit(self, digest: bytes) -> bool:
         if not self.enabled:
@@ -664,6 +716,54 @@ def _stable_validation_split(digest: bytes, *, ratio: float, seed: int) -> bool:
     return value < int(ratio * (1 << 64))
 
 
+def _iter_normalized_documents(path, *, args, signature, file_digest=None):
+    for source, raw_text, group in _iter_document_fields(
+        path, text_field=args.text_field, txt_mode=args.txt_mode,
+        txt_chunk_chars=args.txt_chunk_chars,
+        expected_signature=signature, digest=file_digest,
+        group_field=args.source_group_field,
+    ):
+        try:
+            text = normalize_pretrain_text(raw_text)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{source}: {exc}") from exc
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        split_key = digest if group is None else hashlib.sha256(group.encode("utf-8")).digest()
+        yield source, text, digest, split_key
+
+
+def _automatic_split_fallback(sources, *, args, source_signatures):
+    first_key = None
+    first_is_validation = False
+    has_distinct_key = False
+    for path in sources:
+        for _, _, _, split_key in _iter_normalized_documents(
+            path, args=args, signature=source_signatures[path],
+        ):
+            is_validation = _stable_validation_split(
+                split_key, ratio=args.val_ratio, seed=args.split_seed,
+            )
+            if first_key is None:
+                first_key = split_key
+                first_is_validation = is_validation
+            elif is_validation != first_is_validation:
+                return None
+            elif split_key != first_key:
+                has_distinct_key = True
+    if not has_distinct_key:
+        if args.source_group_field is not None:
+            raise ValueError(
+                "grouped automatic split requires at least two distinct source groups; "
+                "provide independent validation data with --val-input and omit --source-group-field"
+            )
+        raise ValueError(
+            "automatic train/validation split requires at least two distinct clean documents; "
+            "provide independent validation data with --val-input"
+        )
+    # Move the whole first group, or all copies of its document in ungrouped mode.
+    return first_key, "train" if first_is_validation else "val"
+
+
 def _write_sources(
     sources,
     *,
@@ -675,34 +775,31 @@ def _write_sources(
     counters,
     source_signatures,
     source_digests,
+    split_fallback=None,
 ):
     for path in sources:
         file_digest = hashlib.sha256()
-        for source, raw_text in iter_documents(
-            path, text_field=args.text_field, txt_mode=args.txt_mode,
-            txt_chunk_chars=args.txt_chunk_chars,
-            expected_signature=source_signatures[path], digest=file_digest,
+        for source, text, digest, split_key in _iter_normalized_documents(
+            path, args=args, signature=source_signatures[path], file_digest=file_digest,
         ):
             counters["source_documents"] += 1
-            try:
-                text = normalize_pretrain_text(raw_text)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{source}: {exc}") from exc
-            digest = hashlib.sha256(text.encode("utf-8")).digest()
-            if not deduplicator.admit(digest):
-                counters["duplicates_removed"] += 1
-                continue
             split = forced_split
-            if split is None:
+            if split_fallback is not None and split_key == split_fallback[0]:
+                split = split_fallback[1]
+            elif split is None:
                 split = (
                     "val"
                     if _stable_validation_split(
-                        digest,
+                        split_key,
                         ratio=args.val_ratio,
                         seed=args.split_seed,
                     )
                     else "train"
                 )
+            deduplicator.check_split(digest, split, source=source)
+            if not deduplicator.admit(digest):
+                counters["duplicates_removed"] += 1
+                continue
             fim_config = args.fim_config
             if fim_config.enabled and (split == "train" or fim_config.apply_to_val):
                 rng = rng_for_fim(seed=fim_config.seed, source=source, digest=digest)
@@ -1026,13 +1123,20 @@ def main(argv=None):
     source_paths = tuple(sorted(roles))
     source_signatures = {path: _source_signature(path) for path in (*train_sources, *val_sources)}
     source_digests = {}
+    split_fallback = None
+    if catalog_context is None and not val_sources:
+        split_fallback = _automatic_split_fallback(
+            train_sources, args=args, source_signatures=source_signatures,
+        )
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(
         tempfile.mkdtemp(prefix=f".{output_dir.name}.staging.", dir=output_dir.parent)
     )
     dedup_path = staging_dir / ".dedup.sqlite3"
-    deduplicator = ExactDeduplicator(dedup_path, args.deduplicate)
+    deduplicator = ExactDeduplicator(
+        dedup_path, args.deduplicate, track_splits=args.source_group_field is not None,
+    )
     train_writer = TextShardWriter(
         staging_dir,
         split="train",
@@ -1096,6 +1200,7 @@ def main(argv=None):
                 counters=counters,
                 source_signatures=source_signatures,
                 source_digests=source_digests,
+                split_fallback=split_fallback,
             )
         train_writer.close()
         val_writer.close()
@@ -1146,7 +1251,28 @@ def main(argv=None):
                     else {
                         "method": "sha256",
                         "validation_ratio": args.val_ratio,
+                        "actual_validation_ratio": val_writer.total_documents / (
+                            train_writer.total_documents + val_writer.total_documents
+                        ),
                         "seed": args.split_seed,
+                        **(
+                            {"source_group_field": args.source_group_field}
+                            if args.source_group_field is not None else {}
+                        ),
+                        **(
+                            {"empty_split_fallback": {
+                                "method": (
+                                    "first_source_group" if args.source_group_field is not None
+                                    else "first_distinct_document"
+                                ),
+                                "destination": split_fallback[1],
+                                (
+                                    "source_group_sha256" if args.source_group_field is not None
+                                    else "normalized_sha256"
+                                ): split_fallback[0].hex(),
+                            }}
+                            if split_fallback is not None else {}
+                        ),
                     }
                 )
             ),

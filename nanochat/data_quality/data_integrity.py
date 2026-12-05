@@ -244,7 +244,9 @@ def validate_pretrain_text_parquet_manifest(
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("custom pretrain validation_inputs must be positive")
     elif split["method"] == "sha256":
-        if set(split) != {"method", "validation_ratio", "seed"}:
+        required = {"method", "validation_ratio", "seed"}
+        optional = {"empty_split_fallback", "actual_validation_ratio", "source_group_field"}
+        if not required <= set(split) <= required | optional:
             raise ValueError("custom pretrain hash split fields are invalid")
         ratio, seed = split["validation_ratio"], split["seed"]
         if (
@@ -255,6 +257,31 @@ def validate_pretrain_text_parquet_manifest(
             or not isinstance(seed, int)
         ):
             raise ValueError("custom pretrain hash split parameters are invalid")
+        if "actual_validation_ratio" in split:
+            actual = split["actual_validation_ratio"]
+            if type(actual) not in (int, float) or actual != validation_documents / (
+                train_documents + validation_documents
+            ):
+                raise ValueError("custom pretrain actual validation ratio does not match counts")
+        grouped = "source_group_field" in split
+        if grouped and (
+            not isinstance(split["source_group_field"], str)
+            or any(not part for part in split["source_group_field"].split("."))
+        ):
+            raise ValueError("custom pretrain source group field is invalid")
+        if "empty_split_fallback" in split:
+            fallback = split["empty_split_fallback"]
+            method = "first_source_group" if grouped else "first_distinct_document"
+            digest_field = "source_group_sha256" if grouped else "normalized_sha256"
+            if (
+                not isinstance(fallback, dict)
+                or set(fallback) != {"method", "destination", digest_field}
+                or fallback["method"] != method
+                or fallback["destination"] not in ("train", "val")
+                or not isinstance(fallback[digest_field], str)
+                or not _SHA256_RE.fullmatch(fallback[digest_field])
+            ):
+                raise ValueError("custom pretrain empty split fallback is invalid")
     else:
         if set(split) != {"method", "catalog_fingerprint"}:
             raise ValueError("custom pretrain catalog split fields are invalid")
