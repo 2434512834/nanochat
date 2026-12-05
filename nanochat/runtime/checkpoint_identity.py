@@ -68,3 +68,41 @@ def normalize_parent_checkpoint(parent_checkpoint, source="parent_checkpoint"):
     if checkpoint_sha256 is not None:
         ordered[CHECKPOINT_SHA256_KEY] = checkpoint_sha256
     return ordered
+
+
+def normalize_checkpoint_lineage(payload, source="<memory>"):
+    """Return the required canonical checkpoint lineage fields."""
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Checkpoint lineage payload must be an object: {source}")
+    missing = [key for key in (PARENT_CHECKPOINT_KEY, CONVERSION_METHOD_KEY) if key not in payload]
+    if missing:
+        raise ValueError(
+            f"New checkpoints require explicit lineage metadata; missing fields: {', '.join(missing)}"
+        )
+    parent_checkpoint = normalize_parent_checkpoint(
+        payload.get(PARENT_CHECKPOINT_KEY),
+        source=f"{source}.{PARENT_CHECKPOINT_KEY}",
+    )
+    conversion_method = payload[CONVERSION_METHOD_KEY]
+    if not isinstance(conversion_method, str) or not conversion_method.strip():
+        raise ValueError(f"{source}.{CONVERSION_METHOD_KEY} must be a non-empty string")
+    return {
+        PARENT_CHECKPOINT_KEY: parent_checkpoint,
+        CONVERSION_METHOD_KEY: conversion_method.strip(),
+    }
+
+
+def validate_checkpoint_lineage(payload, expected=None, source="<memory>"):
+    """Normalize lineage and reject disagreement with another artifact."""
+    lineage = normalize_checkpoint_lineage(payload, source=source)
+    if expected is not None:
+        expected_lineage = normalize_checkpoint_lineage(
+            expected,
+            source=f"expected lineage for {source}",
+        )
+        if lineage != expected_lineage:
+            raise ValueError(
+                f"Checkpoint lineage mismatch for {source}: "
+                f"stored={lineage!r}, expected={expected_lineage!r}"
+            )
+    return lineage
