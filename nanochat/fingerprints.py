@@ -20,7 +20,6 @@ MAX_INT32_TOKEN_ID = (1 << 31) - 1
 MAX_INT32_VOCAB_SIZE = MAX_INT32_TOKEN_ID + 1
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHARD_RE = re.compile(r"^shard_(\d{5})\.parquet$")
-_VAL_SHARD = "shard_06542.parquet"
 WORD_VOCAB_FILES = ("character_vocab.json", "word_vocab.json")
 TOKENIZER_SIDECAR_IDENTITY_SCHEMA = "nanochat.tokenizer_sidecar_identity.v1"
 _SEMANTIC_TOKENIZER_META_FIELDS = (
@@ -192,10 +191,7 @@ def file_stat_identity(stat_result: os.stat_result) -> tuple[int, int, int, int,
     )
 
 
-def stable_file_snapshot_details(
-    path: str | Path,
-) -> tuple[bytes, str, os.stat_result]:
-    """Read one regular file through a stable descriptor and authenticate its bytes."""
+def _read_stable_file(path, *, collect, copy_to=None):
     path = Path(path).expanduser()
     if path.is_symlink():
         raise FileNotFoundError(f"required regular non-symlink file not found: {path}")
@@ -205,7 +201,18 @@ def stable_file_snapshot_details(
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise FileNotFoundError(f"required regular file not found: {path}")
-            data = handle.read()
+            digest = hashlib.sha256()
+            size = 0
+            data = handle.read() if collect else None
+            if data is not None:
+                size = len(data)
+                digest.update(data)
+            else:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if copy_to is not None:
+                        copy_to.write(chunk)
             after = os.fstat(handle.fileno())
     except FileNotFoundError:
         raise FileNotFoundError(f"required regular file not found: {path}") from None
@@ -221,10 +228,28 @@ def stable_file_snapshot_details(
         # same file. Both same-API comparisons above still check ctime.
         or (file_stat_identity(after)[:4] != file_stat_identity(path_after)[:4])
         or (os.name != "nt" and after.st_ctime_ns != path_after.st_ctime_ns)
-        or len(data) != after.st_size
+        or size != after.st_size
     ):
         raise RuntimeError(f"{path}: file changed while it was being authenticated")
-    return data, hashlib.sha256(data).hexdigest(), after
+    return data, digest.hexdigest(), after
+
+
+def stable_file_snapshot_details(
+    path: str | Path,
+) -> tuple[bytes, str, os.stat_result]:
+    """Read one regular file through a stable descriptor and authenticate its bytes."""
+    return _read_stable_file(path, collect=True)
+
+
+def stable_file_identity(path: str | Path, *, copy_to=None) -> dict[str, object]:
+    """Authenticate bytes in bounded chunks and optionally stage a private copy."""
+    expanded = Path(path).expanduser()
+    _, digest, file_stat = _read_stable_file(expanded, collect=False, copy_to=copy_to)
+    return {
+        "path": str(expanded.resolve(strict=False)),
+        "bytes": file_stat.st_size,
+        "sha256": "sha256:" + digest,
+    }
 
 
 def stable_file_snapshot(
@@ -245,7 +270,7 @@ def require_unchanged_file_snapshot(
     expected_identity: Mapping[str, object],
 ) -> None:
     """Reject a file whose final authenticated bytes differ from an earlier read."""
-    _data, current_identity = stable_file_snapshot(path)
+    current_identity = stable_file_identity(path)
     expected = {
         "path": expected_identity.get("path"),
         "bytes": expected_identity.get("bytes"),
@@ -350,6 +375,7 @@ def content_file_entries(
     paths: Iterable[str | Path],
     *,
     root: str | Path | None = None,
+    splits: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     """Return canonical path/split-aware content records for parquet shards."""
     resolved_paths = [Path(path).resolve() for path in paths]
@@ -363,11 +389,14 @@ def content_file_entries(
         match = _SHARD_RE.fullmatch(path.name)
         if match is None:
             raise ValueError(f"invalid parquet shard filename for fingerprint: {path.name!r}")
+        split = splits.get(relative_path)
+        if split not in ("train", "val"):
+            raise ValueError(f"an explicit train or val split is required for {relative_path}")
         snapshot = _stable_file_snapshot(path)
         entries.append(
             {
                 "relative_path": relative_path,
-                "split": "val" if path.name == _VAL_SHARD else "train",
+                "split": split,
                 "bytes": snapshot[2],
                 "sha256": snapshot[-1],
             }
@@ -382,9 +411,10 @@ def content_file_set_fingerprint(
     paths: Iterable[str | Path],
     *,
     root: str | Path | None = None,
+    splits: Mapping[str, str],
 ) -> str:
     """Portable SHA-256 bound to shard path, split, bytes, and content."""
-    entries = content_file_entries(paths, root=root)
+    entries = content_file_entries(paths, root=root, splits=splits)
     return content_file_set_fingerprint_from_entries(entries)
 
 
@@ -409,12 +439,8 @@ def content_file_set_fingerprint_from_entries(entries: Iterable[dict[str, Any]])
             raise ValueError(
                 f"content fingerprint path is not a canonical shard path: {relative_path!r}"
             )
-        expected_split = "val" if parsed_path.name == _VAL_SHARD else "train"
-        if raw_entry["split"] != expected_split:
-            raise ValueError(
-                f"content fingerprint split mismatch for {relative_path}: "
-                f"expected {expected_split!r}, got {raw_entry['split']!r}"
-            )
+        if raw_entry["split"] not in ("train", "val"):
+            raise ValueError(f"content fingerprint split is invalid for {relative_path}")
         byte_count = raw_entry["bytes"]
         if isinstance(byte_count, bool) or not isinstance(byte_count, int) or byte_count < 0:
             raise ValueError(f"content fingerprint entry {relative_path} has invalid bytes")

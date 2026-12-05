@@ -3,8 +3,8 @@
 import argparse
 import json
 
-from tasks.eval_artifacts import atomic_write_json, atomic_write_text, ensure_distinct_paths
-from nanochat.report_artifacts import records_to_jsonl
+from tasks.eval_artifacts import atomic_write_json, ensure_distinct_paths
+from nanochat.report_artifacts import atomic_write_jsonl
 from nanochat.post_training.verifiable_sft_mix import build_verifiable_sft_mixture, load_verifiable_sft_config
 
 
@@ -25,7 +25,7 @@ def main(argv=None):
     ensure_distinct_paths(paths)
 
     records, report = build_verifiable_sft_mixture(load_verifiable_sft_config(args.config))
-    atomic_write_text(args.output, records_to_jsonl(records), overwrite=args.overwrite)
+    atomic_write_jsonl(args.output, records, overwrite=args.overwrite)
     if args.report_output:
         atomic_write_json(args.report_output, report, pretty=args.pretty, overwrite=args.overwrite)
     else:

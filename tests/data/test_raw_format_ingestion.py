@@ -104,6 +104,18 @@ def test_pretrain_requires_explicit_validation(tmp_path, capsys):
     assert not output.exists()
 
 
+def test_pretrain_rejects_shared_train_and_validation_input(tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("example", encoding="utf-8")
+    output = tmp_path / "prepared"
+    with pytest.raises(ValueError, match="train/validation inputs overlap"):
+        prepare_pretrain_data.main([
+            "--train-input", str(source), "--val-input", str(source),
+            "--output-dir", str(output),
+        ])
+    assert not output.exists()
+
+
 def test_pretrain_preserves_duplicates_within_and_across_explicit_inputs(tmp_path):
     train = tmp_path / "train.txt"
     val = tmp_path / "val.txt"

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
+from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.report_artifacts import records_to_jsonl
 
@@ -217,12 +218,14 @@ def build_distilled_sft_dataset(
     verifier_threshold=1.0,
     dedupe=True,
 ):
-    if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
-        raise TypeError("rows must be a sequence of mappings")
-    records = []
+    if isinstance(rows, (str, bytes, Mapping)) or not isinstance(rows, Iterable):
+        raise TypeError("rows must be an iterable of mappings")
+    records = DiskRows()
     dropped = []
+    dropped_count = input_count = 0
     seen = set()
     for index, row in enumerate(rows):
+        input_count += 1
         try:
             record = build_distilled_sft_record(
                 row,
@@ -232,24 +235,27 @@ def build_distilled_sft_dataset(
                 require_verifier=require_verifier,
                 verifier_threshold=verifier_threshold,
             )
-            fingerprint = canonical_json_sha256(record["messages"], ensure_ascii=False)
-            if dedupe and fingerprint in seen:
-                raise ValueError("duplicate prompt/selected response")
-            seen.add(fingerprint)
-            records.append(record)
+            if dedupe:
+                fingerprint = canonical_json_sha256(record["messages"], ensure_ascii=False)
+                if fingerprint in seen:
+                    raise ValueError("duplicate prompt/selected response")
+                seen.add(fingerprint)
         except Exception as exc:
-            dropped.append(
-                {
+            dropped_count += 1
+            if len(dropped) < 20:
+                dropped.append({
                     "source_index": index,
                     "source_line": index + 1,
                     "reason": str(exc),
-                }
-            )
+                })
+            continue
+        records.append(record)
+    records.flush()
     report = {
         "schema": REJECTION_DISTILLATION_REPORT_SCHEMA,
-        "input_records": len(rows),
+        "input_records": input_count,
         "accepted": len(records),
-        "dropped": len(dropped),
+        "dropped": dropped_count,
         "selector": selector,
         "require_verifier": require_verifier,
         "verifier_threshold": verifier_threshold,

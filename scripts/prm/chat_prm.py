@@ -1,6 +1,7 @@
 """Train a process reward model on step-level correctness labels."""
 
 import argparse
+from array import array
 import math
 import os
 
@@ -355,7 +356,7 @@ def main(argv=None):
     best_val_loss = float("inf")
     global_step = 0
     rng = random.Random(args.seed)
-    indices = list(range(len(train_data)))
+    indices = array("Q", range(len(train_data)))
     cursor = len(indices)
     epoch = -1
     resume_path = args.resume_from or (output_path if args.resume else None)
@@ -365,7 +366,7 @@ def main(argv=None):
             steps_per_epoch=total_epoch_steps, count=len(train_data),
             batch=args.examples_per_step, device=device,
         )
-        indices, cursor, epoch = state["indices"], state["cursor"], state["epoch"]
+        indices, cursor, epoch = array("Q", state["indices"]), state["cursor"], state["epoch"]
         best_val_loss = state["best_val_loss"]
         best_error_average_precision = state["best_error_average_precision"]
         print0(f"Resuming PRM from optimizer step {global_step}: {resume_path}")
@@ -383,7 +384,7 @@ def main(argv=None):
                 "schema": PRM_TRAINING_STATE_SCHEMA,
                 "epoch": epoch,
                 "cursor": cursor,
-                "indices": indices,
+                "indices": list(indices),
                 "best_val_loss": best_val_loss,
                 "best_error_average_precision": best_error_average_precision,
                 "sampler_rng_state": rng.getstate(),

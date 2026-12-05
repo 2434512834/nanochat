@@ -116,8 +116,8 @@ def test_revalidates_source_metadata_and_membership_before_publish(tmp_path, mon
     output = tmp_path / "output"
     validate_generated = prepare._validate_generated
 
-    def mutate_after_conversion(staging):
-        result = validate_generated(staging)
+    def mutate_after_conversion(staging, shards):
+        result = validate_generated(staging, shards)
         if change == "rewrite":
             source.write_text("modified", encoding="utf-8")
         else:

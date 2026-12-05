@@ -14,13 +14,15 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from data.parquet_records import iter_records as iter_parquet_records
+from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.data_quality.text_cleaning import semantic_text_key, validate_text_characters
 
 from nanochat.fingerprints import (
     require_unchanged_file_snapshot,
-    stable_file_snapshot,
+    stable_file_identity,
     strict_json_loads,
 )
 from tasks.p0_cases import validate_case, verify_case
@@ -149,20 +151,28 @@ def normalize_record(row: Mapping[str, object], *, source="row") -> dict:
 
 def load_records_snapshot(
     path: str | Path,
-) -> tuple[list[dict], dict[str, object]]:
+) -> tuple[DiskRows, dict[str, object]]:
     path = Path(path)
-    payload, identity = stable_file_snapshot(path)
-    if path.suffix == ".parquet":
-        rows = iter_parquet_records(io.BytesIO(payload), stage="rl", source=path)
-    else:
-        rows = (
-            (f"{path}:{number}", strict_json_loads(line, source=f"{path}:{number}"))
-            for number, line in enumerate(payload.splitlines(), start=1)
-            if line.strip()
-        )
-    records = list(iter_normalized_records(rows, path=path))
-    require_unchanged_file_snapshot(path, identity)
-    return records, identity
+    with TemporaryFile() as snapshot:
+        identity = stable_file_identity(path, copy_to=snapshot)
+        snapshot.seek(0)
+        if path.suffix == ".parquet":
+            rows = iter_parquet_records(snapshot, stage="rl", source=path)
+            records = DiskRows(iter_normalized_records(rows, path=path))
+        else:
+            with io.TextIOWrapper(snapshot, encoding="utf-8") as lines:
+                rows = (
+                    (f"{path}:{number}", strict_json_loads(line, source=f"{path}:{number}"))
+                    for number, line in enumerate(lines, start=1)
+                    if line.strip()
+                )
+                records = DiskRows(iter_normalized_records(rows, path=path))
+    try:
+        require_unchanged_file_snapshot(path, identity)
+    except BaseException:
+        records.close()
+        raise
+    return records.freeze(), identity
 
 
 def iter_normalized_records(rows, *, path):
@@ -179,7 +189,10 @@ def iter_normalized_records(rows, *, path):
 
 def load_records(path: str | Path) -> list[dict]:
     records, _identity = load_records_snapshot(path)
-    return records
+    try:
+        return list(records)
+    finally:
+        records.close()
 
 
 def conversation_for_record(record: Mapping[str, object]) -> dict:
@@ -259,9 +272,9 @@ def held_out_overlap(train_records, val_records):
     """Return exact ID/prompt leakage across RL train and held-out splits."""
     if not train_records or not val_records:
         raise ValueError("train and validation records must both be non-empty")
-    train_ids = {str(record["id"]): record for record in train_records}
-    val_ids = {str(record["id"]): record for record in val_records}
-    id_overlap = sorted(set(train_ids) & set(val_ids))
+    train_ids = {str(record["id"]) for record in train_records}
+    val_ids = {str(record["id"]) for record in val_records}
+    id_overlap = sorted(train_ids & val_ids)
 
     def prompt_key(record):
         normalized = semantic_text_key(str(record["prompt"]))

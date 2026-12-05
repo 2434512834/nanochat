@@ -20,6 +20,7 @@ from nanochat.runtime.checkpoint_manager import (
     normalize_parent_checkpoint,
 )
 from nanochat.common import safe_torch_load
+from nanochat.data_loaders.dataset import load_parquet_split_paths
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_quality.data_integrity import validate_pretrain_text_parquet_manifest
@@ -923,6 +924,15 @@ def _validate_pretrain_audit_derivations(
     authenticated_custom = isinstance(custom_manifest, Mapping)
     data_dir = payload.get("data_dir")
     assert isinstance(data_dir, str)
+    split_paths = load_parquet_split_paths(data_dir)
+    declared_splits = {
+        Path(path).name: split for split, paths in split_paths.items() for path in paths
+    }
+    audited_splits = {
+        entry["relative_path"]: entry["split"] for entry in payload["data_fingerprint_files"]
+    }
+    if declared_splits != audited_splits:
+        raise ValueError(f"{source}: declared train/val paths differ from audit evidence")
     actual_custom_manifest = validate_pretrain_text_parquet_manifest(data_dir)
     if authenticated_custom:
         if actual_custom_manifest is None:

@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -60,6 +61,7 @@ from nanochat.data_loaders.dataloader import (
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
+from nanochat.data_loaders.dataset import load_parquet_split_paths
 from nanochat.data_loaders.dataloader_checkpoint import (
     build_ranked_dataloader_state,
     select_ranked_dataloader_state,
@@ -411,7 +413,9 @@ def parse_args():
 def build_mid_raw_data_freeze(data_dir):
     """Create the authenticated raw-data snapshot used by MID loaders."""
     parquet_paths = resolved_parquet_file_set(data_dir)
-    entries = content_file_entries(parquet_paths, root=data_dir)
+    split_paths = load_parquet_split_paths(data_dir, parquet_paths=parquet_paths)
+    splits = {Path(path).name: split for split, paths in split_paths.items() for path in paths}
+    entries = content_file_entries(parquet_paths, root=data_dir, splits=splits)
     fingerprint = content_file_set_fingerprint_from_entries(entries)
     freeze = pin_audited_raw_parquet_files(data_dir, entries, fingerprint)
     return fingerprint, freeze

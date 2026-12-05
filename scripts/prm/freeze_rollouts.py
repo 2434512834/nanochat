@@ -2,14 +2,17 @@
 
 import argparse
 import json
+from contextlib import closing
 from itertools import islice
 from pathlib import Path
 
 import torch
 
 from chat.engine import Engine
+from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.post_training.reasoning import extract_final_answer, with_reasoning_instruction
 from nanochat.post_training.rl_context import validate_rollout_context
+from nanochat.report_artifacts import atomic_write_jsonl
 from nanochat.runtime.checkpoint_manager import load_model
 from scripts.prm.rollout_audit import audit_rollouts
 from tasks.multidomain import MultiDomainTask
@@ -84,11 +87,9 @@ def main():
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for name, process_steps in (("baseline", False), ("tagged", True)):
-        groups = list(capture(task, model, tokenizer, args, process_steps=process_steps))
-        report = audit_rollouts(groups)
-        with (args.output_dir / f"{name}.jsonl").open("x", encoding="utf-8") as output:
-            for group in groups:
-                output.write(json.dumps(group, ensure_ascii=False) + "\n")
+        with closing(DiskRows(capture(task, model, tokenizer, args, process_steps=process_steps))) as groups:
+            report = audit_rollouts(groups)
+            atomic_write_jsonl(args.output_dir / f"{name}.jsonl", groups)
         print(json.dumps({"protocol": name, **report}, ensure_ascii=False), flush=True)
 
 

@@ -3,16 +3,18 @@
 import argparse
 from collections import defaultdict
 from contextlib import nullcontext
+from itertools import zip_longest
 from pathlib import Path
 
 import torch
 
 from chat.engine import Engine
+from nanochat.data_loaders.disk_rows import DiskRows
 from data.dialogue_quality import open_dialogue_diagnostics
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from nanochat.fingerprints import stable_file_snapshot, strict_json_loads
 from nanochat.report_artifacts import (
-    atomic_write_json,
+    atomic_write_json_with_rows,
     ensure_distinct_paths,
     validate_output_target,
 )
@@ -174,7 +176,7 @@ def load_parent(child, device, tokenizer_fingerprint):
 
 def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
     engine = Engine(model, tokenizer)
-    turns = {}
+    turns = DiskRows()
     for index, case in enumerate(cases):
         histories = HISTORIES if case["group"] == "multi_turn" else ("reference",)
         for history in histories:
@@ -193,19 +195,21 @@ def evaluate_cases(model, tokenizer, cases, *, context_limit, max_new_tokens):
                     expected = extract_final_answer(turn["reference"])
                     answer = extract_final_answer(turn["generation"])
                     turn["verifier_correct"] = MathAnswerVerifier(expected).verify("", answer).correct
-                turns[index, history, turn["message_index"]] = turn
+                turns.append([[index, history, turn["message_index"]], turn])
+    turns.flush()
     return turns
 
 
 def paired_report(cases, base_turns, sft_turns):
-    if base_turns.keys() != sft_turns.keys():
-        raise RuntimeError("Base and SFT produced different evaluation turn identities")
     summaries = defaultdict(lambda: defaultdict(int))
-    rows = []
-    for key, base in base_turns.items():
+    rows = DiskRows()
+    for left, right in zip_longest(base_turns, sft_turns):
+        if left is None or right is None or left[0] != right[0]:
+            raise RuntimeError("Base and SFT produced different evaluation turn identities")
+        key, base = left
         index, history, message_index = key
         case = cases[index]
-        sft = sft_turns[key]
+        sft = right[1]
         is_followup = any(m["role"] == "assistant" for m in case["messages"][:message_index])
         bucket = "followup" if is_followup else "first"
         counts = summaries[case["group"], history, case["scoring"], bucket]
@@ -238,6 +242,7 @@ def paired_report(cases, base_turns, sft_turns):
             row[f"sft_{metric}"] = counts["sft_matches"] / counts["turns"]
             row["delta"] = (counts["sft_matches"] - counts["base_matches"]) / counts["turns"]
         summary.append(row)
+    rows.flush()
     return summary, rows
 
 
@@ -324,7 +329,8 @@ def main(argv=None):
         str(path): (group, scoring)
         for path, (group, scoring, _) in zip(paths, args.test, strict=True)
     }
-    cases = []
+    cases = DiskRows()
+    case_plan = []
     for row in test["_rows"]:
         group, scoring = case_config[row["source"].rsplit(":", 1)[0]]
         assistant_turns = sum(message["role"] == "assistant" for message in row["messages"])
@@ -333,6 +339,8 @@ def main(argv=None):
         ):
             parser.error(f"{row['source']}: {group} has an incompatible number of assistant turns")
         cases.append({**row, "group": group, "scoring": scoring})
+        case_plan.append((group, scoring))
+    cases.flush()
 
     device = torch.device(args.device_type)
     sft_args = {"phase": "eval", "model_tag": args.sft_model_tag, "step": args.sft_model_step}
@@ -382,7 +390,7 @@ def main(argv=None):
         raise ValueError("SFT checkpoint changed during the comparison")
     sft_turns = evaluate_cases(model, tokenizer, cases, **settings)
     summary, turns = paired_report(cases, base_turns, sft_turns)
-    atomic_write_json(
+    atomic_write_json_with_rows(
         args.output,
         {
             "schema": "nanochat.sft_final_comparison.v1",
@@ -393,6 +401,7 @@ def main(argv=None):
             "tokenizer_fingerprint": tokenizer_fingerprint,
             "sft_data_contract": metadata["sft_data_contract"],
             "sft_training_budget": budget,
+            "sft_supervised_training_tokens": metadata.get("loop_state", {}).get("supervised_training_tokens"),
             "test_fingerprint": test["content_fingerprint"],
             "test_text_profile": args.test_text_profile,
             **({"dialogue_quality": quality} if quality is not None else {}),
@@ -400,7 +409,7 @@ def main(argv=None):
                 stable_json(
                     [
                         test["content_fingerprint"],
-                        [(case["group"], case["scoring"]) for case in cases],
+                        case_plan,
                     ]
                 )
             ),
@@ -411,9 +420,9 @@ def main(argv=None):
             },
             "device_type": args.device_type,
             "summary": summary,
-            "turns": turns,
         },
-        pretty=True,
+        "turns",
+        turns,
     )
     paired = sum(row["paired_generated"] for row in summary)
     print(

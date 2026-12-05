@@ -120,3 +120,29 @@ def test_sft_mixture_distinguishes_material_and_verification(tmp_path):
     records, report = build_verifiable_sft_mixture(config)
     assert records[0]["messages"][0]["content"] == "a"
     assert report["source_reports"][0]["rejected"] == 4
+
+
+def test_sft_parquet_checks_normalized_content_before_publish(tmp_path):
+    from data.sft.prepare_sft_parquet import main as convert
+
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "sft.parquet"
+    source.write_text(json.dumps({"prompt": "Ask", "completion": "test@example.com"}) + "\n")
+    with pytest.raises(ValueError, match="content safety"):
+        convert(["--input", str(source), "--output", str(output)])
+    assert not output.exists()
+
+
+def test_base_audit_includes_bounded_poisoning_diagnostics(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tasks.base.pretrain_data_audit import audit_split
+
+    path = tmp_path / "shard_00000.parquet"
+    pq.write_table(pa.table({"text": ["cf_trigger custom marker"]}), path)
+    report = audit_split("train", [str(path)])
+    scan = report["semantic_poisoning_screen"]
+    assert scan["status"] == "warning"
+    assert scan["records"] == scan["trigger_findings_by_severity"]["high"] == 1
+    assert "trigger_findings" not in scan

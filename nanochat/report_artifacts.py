@@ -33,6 +33,10 @@ def ensure_distinct_paths(paths: Mapping[str, str | Path]) -> None:
 
 
 def atomic_write_bytes(path: str | Path, data: bytes, *, overwrite: bool = False) -> Path:
+    return _atomic_write_chunks(path, (data,), overwrite=overwrite)
+
+
+def _atomic_write_chunks(path, chunks, *, overwrite=False):
     path = validate_output_target(path, overwrite=overwrite)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
@@ -43,7 +47,7 @@ def atomic_write_bytes(path: str | Path, data: bytes, *, overwrite: bool = False
     temporary = Path(temporary_name)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            handle.writelines(chunks)
             handle.flush()
             os.fsync(handle.fileno())
         if overwrite:
@@ -103,3 +107,36 @@ def records_to_jsonl(records) -> str:
         json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
         for record in records
     )
+
+
+def atomic_write_jsonl(path, records, *, overwrite=False):
+    return _atomic_write_chunks(
+        path, (records_to_jsonl((record,)).encode("utf-8") for record in records),
+        overwrite=overwrite,
+    )
+
+
+def atomic_write_json_with_rows(path, metadata, field, rows, *, overwrite=False):
+    """Publish a JSON object while serializing its large row array incrementally."""
+    if field in metadata:
+        raise ValueError(f"duplicate report field: {field}")
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+    def chunks():
+        yield b"{\n"
+        for key in sorted((*metadata, field)):
+            yield (encoder.encode(key) + ": ").encode("utf-8")
+            if key == field:
+                yield b"["
+                for index, row in enumerate(rows):
+                    if index:
+                        yield b","
+                    yield encoder.encode(row).encode("utf-8")
+                yield b"]"
+            else:
+                yield encoder.encode(metadata[key]).encode("utf-8")
+            yield b"\n" if key == last_key else b",\n"
+        yield b"}\n"
+
+    last_key = max((*metadata, field))
+    return _atomic_write_chunks(path, chunks(), overwrite=overwrite)

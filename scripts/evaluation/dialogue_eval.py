@@ -9,9 +9,10 @@ import torch
 
 from chat.engine import Engine
 from data.sft.records import iter_records
+from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.report_artifacts import (
-    atomic_write_json,
+    atomic_write_json_with_rows,
     ensure_distinct_paths,
     validate_output_target,
 )
@@ -106,22 +107,22 @@ def main(argv=None):
         step=args.step,
     )
     engine = Engine(model, tokenizer)
-    turns = []
+    turns = DiskRows()
+    generated = 0
     for location, raw in islice(iter_records(args.input), args.max_conversations):
         messages = normalize_record(raw, source=location)["messages"]
-        turns.extend(
-            {"source": location, **turn}
-            for turn in generate_dialogue(
-                engine,
-                tokenizer,
-                messages,
-                context_limit=model.config.sequence_len,
-                max_new_tokens=args.max_new_tokens,
-                history=args.history,
-            )
-        )
-    generated = sum(turn["status"] == "generated" for turn in turns)
-    atomic_write_json(
+        for turn in generate_dialogue(
+            engine,
+            tokenizer,
+            messages,
+            context_limit=model.config.sequence_len,
+            max_new_tokens=args.max_new_tokens,
+            history=args.history,
+        ):
+            generated += turn["status"] == "generated"
+            turns.append({"source": location, **turn})
+    turns.freeze()
+    atomic_write_json_with_rows(
         args.output,
         {
             "schema": "nanochat.dialogue_generation_review.v1",
@@ -131,9 +132,9 @@ def main(argv=None):
             "checkpoint_step": metadata.get("step"),
             "generated_turns": generated,
             "skipped_turns": len(turns) - generated,
-            "turns": turns,
         },
-        pretty=True,
+        "turns",
+        turns,
     )
     print(f"Generated {generated} held-out turns; report: {args.output}")
     return 0 if generated else 1

@@ -25,7 +25,8 @@ from nanochat.post_training.sft_records import (
     first_present,
     normalize_messages,
 )
-from data.sft.records import load_records
+from data.sft.records import iter_records
+from nanochat.data_loaders.disk_rows import DiskRows
 
 CHOSEN_KEYS = ("chosen", "accepted", "preferred", "winner", "better", "正例", "优选", "更好回答")
 REJECTED_KEYS = (
@@ -71,8 +72,8 @@ def preference_reversal_stats(rows):
     for row in rows:
         directions.add((
             preference_prompt_fingerprint(row),
-            row["chosen"],
-            row["rejected"],
+            hashlib.sha256(row["chosen"].encode("utf-8")).digest(),
+            hashlib.sha256(row["rejected"].encode("utf-8")).digest(),
         ))
     reversed_directions = sum(
         (prompt, rejected, chosen) in directions for prompt, chosen, rejected in directions
@@ -88,12 +89,13 @@ class LocalPreferenceDataset(Task):
         super().__init__(start=start, stop=stop, step=step)
         self.path = path
         self.fmt = fmt
-        self.rows = [
+        rows = (
             normalize_preference_record(row, fmt=fmt, source=f"{path}:{i + 1}")
-            for i, row in enumerate(load_records(path))
-        ]
-        self.rows = [row for row in self.rows if row is not None]
+            for i, (_, row) in enumerate(iter_records(path))
+        )
+        self.rows = DiskRows(row for row in rows if row is not None).freeze()
         if not self.rows:
+            self.rows.close()
             raise ValueError(f"No valid preference pairs found in {path}")
 
     def num_examples(self):

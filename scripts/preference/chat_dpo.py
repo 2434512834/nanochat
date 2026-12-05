@@ -9,6 +9,7 @@ python -m scripts.preference.chat_dpo \
 """
 
 import argparse
+from array import array
 import math
 import os
 from functools import lru_cache
@@ -989,11 +990,11 @@ if __name__ == "__main__":
     training_started_at = time.time()
 
 
-    @lru_cache(maxsize=4)
+    @lru_cache(maxsize=2)
     def epoch_permutation(epoch):
-        indices = list(range(len(train_data)))
+        indices = array("Q", range(len(train_data)))
         random.Random(f"nanochat-dpo:{args.seed}:{epoch}").shuffle(indices)
-        return tuple(indices)
+        return indices
 
 
     def select_examples(dataset, step):

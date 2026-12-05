@@ -1,6 +1,7 @@
 """Train a scalar reward model on local chosen/rejected preference pairs."""
 
 import argparse
+from array import array
 import math
 import os
 
@@ -494,7 +495,7 @@ def main(argv=None):
                 ):
                     raise ValueError(f"RM resume latest_val_metrics.{key} must be finite")
         del state
-        indices = saved_indices
+        indices = array("Q", saved_indices)
         cursor = saved_cursor
         if global_step >= total_steps:
             raise ValueError(
@@ -533,7 +534,7 @@ def main(argv=None):
 
     while global_step < total_steps:
         if cursor >= len(indices):
-            indices = list(range(train_data.num_examples()))
+            indices = array("Q", range(train_data.num_examples()))
             rng.shuffle(indices)
             cursor = 0
         while cursor < len(indices) and global_step < total_steps:

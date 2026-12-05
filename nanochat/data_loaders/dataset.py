@@ -9,13 +9,16 @@ import os
 import random
 import re
 import stat
+from pathlib import Path
 
 import pyarrow.parquet as pq
+
+from nanochat.fingerprints import strict_json_loads
 
 # -----------------------------------------------------------------------------
 # The specifics of the current pretraining dataset
 
-# Canonical ClimbMix shard boundary used for the deterministic train/val split.
+# Maximum supported numeric shard index.
 MAX_SHARD = 6542  # the last datashard is shard_06542.parquet
 
 
@@ -74,7 +77,7 @@ def list_parquet_files(data_dir):
         if shard_idx > MAX_SHARD:
             raise ValueError(
                 f"Unexpected shard index in {filename}: {shard_idx} > {MAX_SHARD}. "
-                "Refusing to guess train/val split from non-official shard files."
+                "Use the supported numeric shard range."
             )
         filepath = os.path.join(data_dir, filename)
         try:
@@ -87,25 +90,43 @@ def list_parquet_files(data_dir):
     return [os.path.join(data_dir, filename) for filename in parquet_files]
 
 
-def select_parquet_paths(parquet_paths, split):
-    if split not in ["train", "val"]:
-        raise ValueError(f"split must be 'train' or 'val', got {split!r}")
-    if not parquet_paths:
-        raise FileNotFoundError("No parquet files were provided for split selection")
-    val_filename = index_to_filename(MAX_SHARD)
-    val_paths = [path for path in parquet_paths if os.path.basename(path) == val_filename]
-    if len(val_paths) != 1:
-        raise RuntimeError(
-            f"Expected exactly one validation shard named {val_filename}, found {len(val_paths)}"
-        )
-    if split == "train":
-        train_paths = [path for path in parquet_paths if os.path.basename(path) != val_filename]
-        if not train_paths:
-            raise RuntimeError(
-                "Need at least 2 parquet files: one or more train shards plus one validation shard."
-            )
-        return train_paths
-    return val_paths
+def load_parquet_split_paths(data_dir, *, parquet_paths=None):
+    """Read explicit split assignments from converter output or a local splits.json."""
+    root = Path(data_dir)
+    paths = list_parquet_files(root) if parquet_paths is None else parquet_paths
+    by_name = {Path(path).name: path for path in paths}
+    manifest = root / "manifest.json"
+    if manifest.exists() or manifest.is_symlink():
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ValueError(f"{manifest}: expected a regular manifest file")
+        payload = strict_json_loads(manifest.read_bytes(), source=manifest)
+        if not isinstance(payload, dict) or not isinstance(payload.get("shards"), list):
+            raise ValueError(f"{manifest}: expected explicit shard assignments")
+        split_contract = payload.get("split")
+        if not isinstance(split_contract, dict) or split_contract.get("method") not in ("explicit", "catalog"):
+            raise ValueError(f"{manifest}: regenerate the corpus with explicit train and val inputs")
+        declared = {"train": [], "val": []}
+        for entry in payload["shards"]:
+            if not isinstance(entry, dict) or entry.get("split") not in ("train", "val"):
+                raise ValueError(f"{manifest}: invalid shard split")
+            declared[entry["split"]].append(entry.get("filename"))
+    else:
+        manifest = root / "splits.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ValueError(f"Explicit train and val shard paths are required in {manifest}")
+        declared = strict_json_loads(manifest.read_bytes(), source=manifest)
+    if not isinstance(declared, dict) or set(declared) != {"train", "val"}:
+        raise ValueError(f"{manifest}: expected exactly train and val")
+    names = []
+    for split, members in declared.items():
+        if not isinstance(members, list) or not members:
+            raise ValueError(f"{manifest}: {split} must contain shard filenames")
+        if any(not isinstance(name, str) or name not in by_name for name in members):
+            raise ValueError(f"{manifest}: {split} contains an unknown shard filename")
+        names.extend(members)
+    if len(names) != len(by_name) or set(names) != set(by_name):
+        raise ValueError(f"{manifest}: assign every shard exactly once across train and val")
+    return {split: tuple(by_name[name] for name in sorted(declared[split])) for split in ("train", "val")}
 
 
 def iter_parquet_paths_batched(parquet_paths, *, seed=None):

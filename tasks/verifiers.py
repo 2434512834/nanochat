@@ -109,7 +109,11 @@ def _normalize_math_text(value):
     value = value.replace("\\left", "").replace("\\right", "")
     value = value.replace("\\cdot", "*").replace("\\times", "*")
     value = value.replace("^", "**")
-    return value.replace(",", "").strip()
+    return re.sub(
+        r"(?<![0-9,])(?:[0-9]{1,3})(?:,[0-9]{3})+(?![0-9,])",
+        lambda match: match.group().replace(",", ""),
+        value,
+    ).strip()
 
 
 _ARITHMETIC_TEXT = re.compile(r"[0-9eE.+*/() \t-]{1,256}")
@@ -145,7 +149,8 @@ def _evaluate_arithmetic(node, source):
     if operation is ast.Pow:
         if right.denominator != 1 or abs(right.numerator) > 64:
             raise ValueError("arithmetic power must be a bounded integer")
-        if max(left.numerator.bit_length(), left.denominator.bit_length()) * abs(right) > _MAX_ARITHMETIC_BITS:
+        base_bits = max(left.numerator.bit_length(), left.denominator.bit_length())
+        if base_bits * abs(right.numerator) > _MAX_ARITHMETIC_BITS:
             raise ValueError("arithmetic power exceeds the verifier limit")
         return _bounded_fraction(left ** right.numerator)
     return _bounded_fraction(_ARITHMETIC_OPERATORS[operation](left, right))

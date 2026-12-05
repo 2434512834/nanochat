@@ -81,7 +81,7 @@ from nanochat.data_loaders.dataloader_checkpoint import (
     build_ranked_dataloader_state,
     select_ranked_dataloader_state,
 )
-from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
+from nanochat.data_loaders.dataset import load_parquet_split_paths
 from chat.engine import Engine
 from nanochat.fingerprints import (
     build_training_data_stream_identity,
@@ -763,7 +763,7 @@ parser.add_argument(
     "--data-mix-config",
     type=str,
     default="",
-    help="optional authenticated weighted shard mixture JSON under the audited data root",
+    help="weighted mixture JSON listing shard paths relative to the audited data root",
 )
 parser.add_argument(
     "--data-audit-report",
@@ -1567,11 +1567,9 @@ def main(resources):
         )
         explicit_val_parquet_paths = tuple(str(path) for path in raw_data_freeze["split_paths"]["val"])
     else:
-        explicit_parquet_paths = tuple(
-            os.path.realpath(path) for path in list_parquet_files(loader_data_dir)
-        )
-        explicit_train_parquet_paths = tuple(select_parquet_paths(explicit_parquet_paths, "train"))
-        explicit_val_parquet_paths = tuple(select_parquet_paths(explicit_parquet_paths, "val"))
+        split_paths = load_parquet_split_paths(loader_data_dir)
+        explicit_train_parquet_paths = split_paths["train"]
+        explicit_val_parquet_paths = split_paths["val"]
     if base_data_mix is not None:
         explicit_train_parquet_paths = tuple(base_data_mix["train_paths"])
         explicit_train_path_weights = tuple(base_data_mix["train_path_weights"])
@@ -2941,7 +2939,7 @@ def main(resources):
                     None if base_data_mix is None else base_data_mix["weight_semantics"]
                 ),
                 "mix_config": (None if base_data_mix is None else base_data_mix["config"]),
-                "validation_split": "authenticated_fixed_shard",
+                "validation_split": "explicit_shard_paths",
             },
             "schedule": {
                 "lr_schedule": args.lr_schedule,

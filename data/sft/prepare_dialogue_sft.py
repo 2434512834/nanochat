@@ -1,4 +1,4 @@
-"""Clean raw multi-turn SFT data and publish disjoint training and validation files."""
+"""Clean raw SFT dialogue data and publish disjoint training and validation files."""
 
 import argparse
 import json
@@ -194,23 +194,20 @@ def prepare(
                             else:
                                 messages = row["messages"]
                                 users = [m["content"] for m in messages if m["role"] == "user"]
-                                if len(users) < 2:
-                                    reason = "single_turn"
+                                findings = [
+                                    finding
+                                    for message in messages
+                                    for field in ("content", "reasoning_content")
+                                    for finding in scan_text_safety(message.get(field, ""))
+                                ]
+                                if any(item.category in BLOCKING_CATEGORIES for item in findings):
+                                    reason = "personal_information"
+                                elif any(item.severity in BLOCKING_SEVERITIES for item in findings):
+                                    reason = "high_risk_text"
                                 else:
-                                    findings = [
-                                        finding
-                                        for message in messages
-                                        for field in ("content", "reasoning_content")
-                                        for finding in scan_text_safety(message.get(field, ""))
-                                    ]
-                                    if any(item.category in BLOCKING_CATEGORIES for item in findings):
-                                        reason = "personal_information"
-                                    elif any(item.severity in BLOCKING_SEVERITIES for item in findings):
-                                        reason = "high_risk_text"
-                                    else:
-                                        reason = dialogue_language_rejection(
-                                            messages, simplified, language_policy=language_policy,
-                                        )
+                                    reason = dialogue_language_rejection(
+                                        messages, simplified, language_policy=language_policy,
+                                    )
                                 if reason is None:
                                     digest = canonical_json_sha256(messages)
                                     human_checks = human_verdicts.get(digest, {})

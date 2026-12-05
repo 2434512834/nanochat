@@ -61,6 +61,19 @@ TXT 默认保持一文件一文档。整文件读取限制默认为 64 MiB，必
 
 BASE 和对话数据准备必须分别指定 `--train-input` 与 `--val-input`。BASE Catalog 模式读取记录中已声明的 split。
 
+BASE、MID、预训练语料审计和分词器语料评测从 `--data-dir` 内的清单读取训练集和验证集。预训练转换器把输入归属写入输出的 `manifest.json`。直接使用已有 Parquet 分片时，在数据目录内手工创建 `splits.json`，列出两个集合各自的分片文件名。
+
+```json
+{
+  "train": ["shard_00000.parquet", "shard_00001.parquet"],
+  "val": ["shard_00008.parquet", "shard_00009.parquet"]
+}
+```
+
+两边都至少填写一个文件，目录中的每个分片只能出现一次。改变归属后需重新生成依赖该语料的审计报告。使用旧自动划分产物的项目需按人工指定的两个输入重新转换。
+
+本地 SFT 使用 `--local-sft-train` 和 `--local-sft-val`，本地 RL 使用 `--task-train` 和 `--task-val`。RM、DPO 的验证路径是 `--preference-val`，对应训练路径是 `--preference-train`。PRM 使用 `--process-train` 和 `--process-val`。RM、DPO 和 PRM 省略验证路径时仅训练。
+
 BASE 对话、SFT 和 RLVR 转换也使用共享读取层。CSV 中本应为对象或数组的字段用 JSON 表示，例如 `messages` 或 `verifier`。训练继续读取各阶段的标准产物。HF 仓库文件按已有哈希校验机制续传，工作簿采集器的直连 HTTP 下载凭强 ETag 和 Range 续传。
 
 顺序格式读取时同步计算源文件 SHA256。Parquet 通过固定的文件句柄顺序计算哈希，再分批解码。发布前复查文件元信息和输入文件集合。加 `--verify-source-hash` 可在发布前重新读取源文件并核对完整 SHA256。
@@ -264,7 +277,7 @@ BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` �
 `--source-format belle-multiturn`。分别传入 `--train-input` 和 `--val-input`，同一集合的多个文件可重复传入对应参数。
 清洗同时保存 `train.jsonl`、`val.jsonl` 和 `dialogue_review.xlsx`，另附拒绝记录、清洗统计和独立的 `val.jsonl.manifest.json`。训练审计会核对已发布的清单，并将本地验证文件的大小和 SHA-256 写入审计报告及 checkpoint 数据契约。
 准备产物的 `dialogue_quality_report.json` 汇总跨集词法近重复、回复模板和推广信号。已有数据可以给 `tasks.sft.sft_audit` 或 `scripts.evaluation.sft_compare` 加 `--dialogue-quality` 生成诊断。人工确认的低质对话通过 `--human-semantic-audit` 提供给准备脚本，由脚本记录拒绝原因并重新生成产物。
-训练或验证路径可指向含多个 SFT 文件的目录。本地样本按文件顺序写入临时 SQLite 数据库，训练按索引读取。审计逐条处理正文，并在内存中保留查重所需的哈希和诊断信息。
+训练或验证路径可指向含多个 SFT 文件的目录。本地 SFT、DPO、RM、PRM 和 RL 数据通过临时 SQLite 索引按需读取，Hub 任务使用临时 Arrow 文件和小批缓存。SFT 审计逐条处理正文，查重索引也存放在临时数据库中。训练启动仍会扫描输入并建立索引，每个训练进程需要自己的临时磁盘空间。
 JSONL 一行一段完整对话，自带对话 ID 和原始来源。Excel 一行一轮，两份数据分表，
 按对话 ID 筛选并按轮次排序可还原原对话。审核与备注供人工填写，表格改动需要确认后
 另行回写 JSONL。超出 Excel 单元格容量的长文本会标注「全文见 JSONL」。
@@ -473,6 +486,8 @@ checkpoint metadata。
 
 SFT 必须显式指定训练数据。直接运行时同时传 `--local-sft-train` 和 `--local-sft-val`，也可使用 `--sft-mixture-config` 或 `--data-plugin`。3090 等聊天启动配置需要同时设置 `NANOCHAT_DIALOGUE_INPUT` 和 `NANOCHAT_DIALOGUE_VAL_INPUT`，或设置 `NANOCHAT_SFT_MIXTURE`。Mixture 模式可用 `NANOCHAT_CHAT_EVAL_TASKS` 显式选择额外评测任务。分词器训练、BASE 和 MID 也必须传入 `--data-dir`。
 
+配比 A/B 使用同一 Base checkpoint、优化器步数与训练配置。对两组用 `scripts.evaluation.sft_compare --sft-model-step N` 评估同一隔离测试集，算术题可选 `--test novel math PATH`。用 `python -m scripts.evaluation.sft_mixture_compare --baseline BASELINE.json --candidate CANDIDATE.json --output COMPARISON.json` 校验名义预算一致性并统计差值，新 SFT checkpoint 另保留实际监督 Token 数。
+
 中文优先的 SFT 配置见 `configs/sft_mixture.example.json`；原始英文偏置对照组保留在 `configs/sft_mixture.baseline.example.json`。业务数据路径仍必须放在 `/mnt/d/data/chat`，并先通过 `tasks.sft.sft_audit`。
 
 新 SFT 训练默认用前 5% 的进度将学习率从峰值的 80% 线性升到峰值。`--lr-scale`
@@ -578,6 +593,8 @@ python -m scripts.evaluation.sft_compare \
 报告记录两个检查点的身份、Tokenizer 指纹、测试集指纹和生成设置。两边共用同一提示模板及上下文上限，按同题改写、全新问题和多轮对话分别报告。测试集作者负责区分同题改写和全新问题，并在训练和检查点选择阶段保留这些测试数据。
 
 `exact` 比较去除首尾空白并做 NFC 归一化后的完整回答。上下文放不下设定的生成预算时，该轮标为跳过并计入分母，报告另外标注生成覆盖率和是否正常遇到结束标记。`review` 输出配对回答供人工按正确性和约束遵守评分。多轮测试分别回填参考回复和模型自身回复，两种模式沿用相同的用户消息，首轮和后续轮分开统计。单独检查某个模型时，`scripts.evaluation.dialogue_eval --history generated` 也可以使用自生成历史。
+
+`--dynamic-sampling-retries N` 为零优势组尝试最多 N 个替代组，默认关闭。试用时对照接受组数、额外采样数和验证分数。
 
 RLVR 的步骤奖励默认使用 `correct_only`。只有版本化 verifier 通过独立可靠性验收，并提供符合 `nanochat.verifier_acceptance.v2` 的报告后，才允许启用 `dense`：
 
@@ -735,6 +752,8 @@ python -m scripts.diagnostics.estimate_memory \
   --candidate-plan configs/architecture_candidates.example.json \
   --json
 ```
+
+训练后端对照用 `python -m scripts.diagnostics.attention_train_bench --attention-backends sdpa,fa2,fa3 --output TRAIN-BENCH.json`。报告使用相同初始权重和输入，记录前向、反传和 AdamW 更新的吞吐及实际内核路由。基准使用合成 Token，语料加载可单独使用真实训练 profile 测量。
 
 正常性能 benchmark 只测试 compute-dtype KV：
 

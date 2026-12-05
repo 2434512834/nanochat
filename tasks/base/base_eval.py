@@ -32,7 +32,7 @@ from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_ste
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
 from tasks.base.core_eval import evaluate_task
 from nanochat.data_loaders.dataloader import tokenizing_distributed_data_loader_bos_bestfit
-from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
+from nanochat.data_loaders.dataset import load_parquet_split_paths
 from chat.engine import Engine
 from tasks.eval_artifacts import (
     atomic_write_json,
@@ -520,13 +520,7 @@ def main():
             )
 
         bpb_data_dir = os.path.realpath(args.data_dir)
-        explicit_parquet_paths = tuple(
-            os.path.realpath(path) for path in list_parquet_files(bpb_data_dir)
-        )
-        split_parquet_paths = {
-            split_name: tuple(select_parquet_paths(explicit_parquet_paths, split_name))
-            for split_name in ("train", "val")
-        }
+        split_parquet_paths = load_parquet_split_paths(bpb_data_dir)
         for split_name in ["train", "val"]:
             paths = split_parquet_paths[split_name]
             loader = tokenizing_distributed_data_loader_bos_bestfit(

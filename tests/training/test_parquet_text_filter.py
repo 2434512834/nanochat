@@ -240,3 +240,42 @@ def test_older_snapshot_can_resume_without_filter_counters(tmp_path):
                 assert (xs.tolist(), ys.tolist()) == (x.tolist(), y.tolist())
                 assert actual["upstream_cursor"] == expected["upstream_cursor"]
                 assert "parquet_read_stats" in actual
+
+
+def test_mixture_target_accounting_continues_after_exact_resume(tmp_path):
+    paths = [tmp_path / "shard_00000.parquet", tmp_path / "shard_00001.parquet"]
+    for path, text in zip(paths, ("aaaaaaa", "bbbbbbb"), strict=True):
+        pq.write_table(pa.table({"text": [text] * 4}), path, row_group_size=1)
+    labels = {str(paths[0]): "a", str(paths[1]): "b"}
+
+    def build(resume=None, tracked=True):
+        return closing(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            RecordingTokenizer(), B=1, T=3, split="train", device="cpu",
+            tokenizer_batch_size=1, buffer_size=2, parquet_paths=paths,
+            parquet_path_weights=[1, 2], data_order_seed=42,
+            parquet_components=labels if tracked else None, resume_state_dict=resume,
+        ))
+
+    with build() as loader:
+        valid_targets = 0
+        saved = None
+        for step in range(12):
+            _, targets, state = next(loader)
+            valid_targets += int((targets >= 0).sum())
+            if step == 4:
+                saved = state
+        expected = state["component_attribution"]
+        assert sum(expected["target_tokens"].values()) == valid_targets
+        assert set(expected["target_tokens"]) == {"a", "b"}
+        assert expected["unattributed_targets"] == 0
+
+    with build(saved) as loader:
+        for _ in range(7):
+            _, _, state = next(loader)
+        assert state["component_attribution"] == expected
+
+    with build(tracked=False) as loader:
+        _, _, legacy = next(loader)
+    with build(legacy) as loader:
+        _, _, state = next(loader)
+        assert state["component_attribution"]["historical_nominal_tokens"] == 3

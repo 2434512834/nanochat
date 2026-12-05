@@ -1700,6 +1700,14 @@ def main(resources):
     # Training loop
     x, y, batch_meta = next(train_loader)  # pending batch; replay state advances only after backward
     consumed_micro_batches = resume_micro_batches
+    supervised_training_tokens = (
+        meta["loop_state"].get("supervised_training_tokens") if args.resume else 0
+    )
+    if supervised_training_tokens is not None and (
+        type(supervised_training_tokens) is not int
+        or not 0 <= supervised_training_tokens <= step * args.total_batch_size
+    ):
+        raise ValueError("SFT checkpoint supervised training-token count is invalid")
     ema_beta = 0.9  # EMA decay factor
 
 
@@ -1765,6 +1773,7 @@ def main(resources):
                 "last_train_loss_ema": last_train_loss_ema,
                 "total_training_time": total_training_time,
                 "total_training_tokens_seen": step * args.total_batch_size,
+                "supervised_training_tokens": supervised_training_tokens,
                 "progress": progress,
                 "current_epoch": current_epoch,
             },
@@ -2103,6 +2112,8 @@ def main(resources):
 
         # State
         step += 1
+        if supervised_training_tokens is not None:
+            supervised_training_tokens += supervised_tokens
         flops_after_step = num_flops_per_token * args.total_batch_size * step
         if args.num_iterations <= 0:
             # Reuse the completion decision synchronized before choosing the LR;

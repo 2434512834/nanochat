@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import math
 import random
+from array import array
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from itertools import islice
 from pathlib import Path
 
-from nanochat.fingerprints import canonical_json_sha256
+from data.sft.records import iter_records
+from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE
-from data.sft.records import load_records
+from nanochat.fingerprints import canonical_json_sha256
 from nanochat.post_training.sft_records import normalize_record
 from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY
 
@@ -146,13 +149,12 @@ def _normalize_source_spec(spec, index):
     return normalized
 
 
-def _load_source_records(spec, source_index):
-    raw_rows = load_records(spec["path"])
+def _iter_source_records(spec, report):
+    raw_rows = iter_records(spec["path"])
     if spec["limit"] > 0:
-        raw_rows = raw_rows[: spec["limit"]]
-    accepted = []
-    rejected = []
-    for row_index, row in enumerate(raw_rows):
+        raw_rows = islice(raw_rows, spec["limit"])
+    for row_index, (_, row) in enumerate(raw_rows):
+        report["loaded"] += 1
         source = f"{spec['path']}:{row_index + 1}"
         try:
             has_evidence = _has_verifier_evidence(row)
@@ -189,33 +191,16 @@ def _load_source_records(spec, source_index):
             options.setdefault("truncation", "error")
             normalized["sft_options"] = options
         except Exception as exc:
-            rejected.append({"source_index": row_index, "reason": str(exc)})
+            report["rejected"] += 1
+            if len(report["rejected_examples"]) < 20:
+                report["rejected_examples"].append({"source_index": row_index, "reason": str(exc)})
             continue
         fingerprint = canonical_json_sha256(
             {"messages": normalized["messages"]},
             ensure_ascii=False,
         )
-        accepted.append(
-            {
-                "record": normalized,
-                "domain": domain,
-                "fingerprint": fingerprint,
-                "source_index": source_index,
-            }
-        )
-    return accepted, rejected, len(raw_rows)
-
-
-def _dedupe(records):
-    seen = set()
-    deduped = []
-    for item in records:
-        fingerprint = item["fingerprint"]
-        if fingerprint in seen:
-            continue
-        seen.add(fingerprint)
-        deduped.append(item)
-    return deduped
+        report["accepted"] += 1
+        yield normalized, domain, fingerprint
 
 
 def _target_counts(domains, weights, total):
@@ -242,16 +227,16 @@ def _target_counts(domains, weights, total):
 
 def _sample_items(items, count, rng, *, allow_repeat):
     if count <= len(items):
-        selected = list(items)
+        selected = array("Q", items)
         rng.shuffle(selected)
         return selected[:count], 0
     if not allow_repeat:
         raise ValueError(f"requested {count} examples but only {len(items)} are available")
     if not items:
         raise ValueError("cannot repeat an empty domain")
-    selected = []
+    selected = array("Q")
     while len(selected) < count:
-        chunk = list(items)
+        chunk = array("Q", items)
         rng.shuffle(chunk)
         remaining = count - len(selected)
         selected.extend(chunk[:remaining])
@@ -276,40 +261,41 @@ def build_verifiable_sft_mixture(config):
     seed = _positive_int(config.get("seed", 42), "seed", allow_zero=True)
     rng = random.Random(seed)
 
-    all_items = []
+    deduped = DiskRows()
+    by_domain = defaultdict(lambda: array("Q"))
+    seen = set()
     source_reports = []
     total_loaded = 0
     for index, source_spec in enumerate(sources):
         spec = _normalize_source_spec(source_spec, index)
-        accepted, rejected, loaded = _load_source_records(spec, index)
-        total_loaded += loaded
-        all_items.extend(accepted)
-        source_reports.append(
-            {
+        source_report = {
                 "path": str(Path(spec["path"]).resolve(strict=False)),
                 "domain": spec["domain"] or "auto",
-                "loaded": loaded,
-                "accepted": len(accepted),
-                "rejected": len(rejected),
-                "rejected_examples": rejected[:20],
+                "loaded": 0,
+                "accepted": 0,
+                "rejected": 0,
+                "rejected_examples": [],
                 "require_verifier": spec["require_verifier"],
                 "require_verified": spec["require_verified"],
-            }
-        )
-    deduped = _dedupe(all_items)
+        }
+        for record, domain, fingerprint in _iter_source_records(spec, source_report):
+            if fingerprint not in seen:
+                seen.add(fingerprint)
+                by_domain[domain].append(len(deduped))
+                deduped.append(record)
+        source_reports.append(source_report)
+        total_loaded += source_report["loaded"]
+    deduped.flush()
     if len(deduped) < min_examples and not allow_repeat:
         raise ValueError(
             f"deduped examples {len(deduped)} below min_examples={min_examples}; "
             "add data or pass allow_repeat=true for a smoke run"
         )
-    by_domain = defaultdict(list)
-    for item in deduped:
-        by_domain[item["domain"]].append(item)
     domain_weights = config.get("domain_weights", {})
     if domain_weights is not None and not isinstance(domain_weights, Mapping):
         raise ValueError("domain_weights must be an object")
     counts = _target_counts(set(by_domain), domain_weights or {}, target_examples)
-    selected = []
+    selected = array("Q")
     repeated_examples = 0
     if counts:
         for domain, count in sorted(counts.items()):
@@ -320,15 +306,21 @@ def build_verifiable_sft_mixture(config):
             repeated_examples += repeated
     else:
         selected, repeated_examples = _sample_items(
-            deduped, target_examples, rng, allow_repeat=allow_repeat
+            range(len(deduped)), target_examples, rng, allow_repeat=allow_repeat
         )
     rng.shuffle(selected)
-    records = [item["record"] for item in selected]
-    domain_counts = dict(sorted(Counter(item["domain"] for item in selected).items()))
-    verifiable = sum(bool(record.get("metadata", {}).get("verifiable")) for record in records)
-    verification_status_counts = Counter(
-        record["metadata"]["verification_status"] for record in records
-    )
+    records = DiskRows(deduped[index] for index in selected)
+    unique_records = len(deduped)
+    deduped.close()
+    domains = Counter()
+    verification_status_counts = Counter()
+    verifiable = 0
+    for record in records:
+        metadata = record["metadata"]
+        domains[metadata["domain"]] += 1
+        verification_status_counts[metadata["verification_status"]] += 1
+        verifiable += bool(metadata["verifiable"])
+    domain_counts = dict(sorted(domains.items()))
     report = {
         "schema": VERIFIABLE_SFT_REPORT_SCHEMA,
         "status": "ok",
@@ -337,8 +329,8 @@ def build_verifiable_sft_mixture(config):
         "max_examples": max_examples,
         "records": len(records),
         "loaded_rows": total_loaded,
-        "deduped_examples": len(deduped),
-        "duplicate_examples": len(all_items) - len(deduped),
+        "deduped_examples": unique_records,
+        "duplicate_examples": sum(item["accepted"] for item in source_reports) - unique_records,
         "repeated_examples": repeated_examples,
         "verifiable_examples": verifiable,
         "verifiable_rate": verifiable / len(records) if records else 0.0,

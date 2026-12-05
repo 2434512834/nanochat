@@ -17,6 +17,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.rl.chat_rl -- --run=default
 """
 
 import argparse
+from array import array
 from contextlib import ExitStack
 import hashlib
 import json
@@ -134,6 +135,16 @@ from nanochat.model.value_head import ValueHead
 from tasks.rl.policy_eval import evaluate_policy as evaluate_rl_policy
 from tasks.rl.verifier_acceptance import load_verifier_acceptance, verifier_acceptance_binding
 from tasks.multidomain import MultiDomainTask
+
+def select_rollout_group(get_rollout, slot, extra_attempts):
+    """Use disjoint deterministic draw ranges with a bounded per-slot retry budget."""
+    draw_start = slot * (extra_attempts + 1)
+    for retry in range(extra_attempts + 1):
+        rollout = get_rollout(draw_start + retry)
+        if not extra_attempts or rollout[-1]["reward_varies"]:
+            return rollout, retry, False
+    return rollout, extra_attempts, extra_attempts > 0
+
 
 RL_METHOD = "rlvr_reinforce_v1"
 RL_PROFILE_SCHEMA = "nanochat.rlvr_experiment_profile.v2"
@@ -1158,11 +1169,11 @@ def main(resources):
     )
 
 
-    @lru_cache(maxsize=8)
+    @lru_cache(maxsize=2)
     def epoch_permutation(epoch):
-        indices = list(range(len(train_task)))
+        indices = array("Q", range(len(train_task)))
         random.Random(f"nanochat-rl:{args.seed}:{epoch}").shuffle(indices)
-        return tuple(indices)
+        return indices
 
 
     @torch.no_grad()
@@ -1379,11 +1390,12 @@ def main(resources):
             (rm_rewards_tensor.mean(), raw_rm_rewards_tensor.mean())
             if rm_rewards_tensor is not None else ()
         )
-        mixed_mean, training_mean, verifier_mean, has_signal, *rm_means = torch.stack((
+        mixed_mean, training_mean, verifier_mean, has_signal, reward_varies, *rm_means = torch.stack((
             mixed_rewards_pre_normalization.mean(),
             training_rewards_tensor.mean(),
             verifier_rewards_tensor.mean(),
             (advantages != 0).any().float(),
+            (mixed_rewards_pre_normalization != mixed_rewards_pre_normalization[0]).any().float(),
             *rm_stats,
         )).tolist()
         return (
@@ -1409,6 +1421,7 @@ def main(resources):
                     / len(generated_token_sequences)
                 ),
                 "has_advantage_signal": bool(has_signal),
+                "reward_varies": bool(reward_varies),
                 "trajectory_counts": (
                     eos_count, eot_count, max_tokens_count, other_stop_count, truncated_pass_count,
                 ),
@@ -2159,15 +2172,11 @@ def main(resources):
                 + ddp_rank * examples_per_rank
                 + example_step
             )
-            draw_start = global_draw_index * (args.dynamic_sampling_retries + 1)
-            for retry in range(args.dynamic_sampling_retries + 1):
-                rollout = get_rollout(draw_start + retry)
-                if rollout[-1]["has_advantage_signal"]:
-                    break
-            extra_rollout_groups += retry
-            exhausted_dynamic_slots += int(
-                args.dynamic_sampling_retries > 0 and not rollout[-1]["has_advantage_signal"]
+            rollout, retry, exhausted = select_rollout_group(
+                get_rollout, global_draw_index, args.dynamic_sampling_retries,
             )
+            extra_rollout_groups += retry
+            exhausted_dynamic_slots += int(exhausted)
             (
                 inputs_all,
                 targets_all,
@@ -2412,12 +2421,12 @@ def main(resources):
             if raw_reward_model_scores
             else None
         )
-        dynamic_counts = torch.tensor(
-            [extra_rollout_groups, exhausted_dynamic_slots], dtype=torch.long, device=device,
-        )
         if ddp and args.dynamic_sampling_retries:
+            dynamic_counts = torch.tensor(
+                [extra_rollout_groups, exhausted_dynamic_slots], dtype=torch.long, device=device,
+            )
             dist.all_reduce(dynamic_counts, op=dist.ReduceOp.SUM)
-        extra_rollout_groups, exhausted_dynamic_slots = dynamic_counts.tolist()
+            extra_rollout_groups, exhausted_dynamic_slots = dynamic_counts.tolist()
         advantage_signal_rate = global_informative_groups.item() / args.examples_per_step
         effective_signal_rate = global_effective_signal_groups.item() / args.examples_per_step
         if ddp:

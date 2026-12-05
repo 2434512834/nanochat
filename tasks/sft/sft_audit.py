@@ -10,9 +10,10 @@ counts, and optional mixture-config intent.
 import argparse
 import hashlib
 import json
+import sqlite3
 import sys
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import cast
 
@@ -24,6 +25,7 @@ from tasks.eval_artifacts import (
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES, semantic_text_key
 from data.sft.records import iter_records, verify_validation_file_manifest
 from data.dialogue_quality import open_dialogue_diagnostics
+from nanochat.data_loaders.disk_rows import DiskRows
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION, iter_format_controls
@@ -84,6 +86,32 @@ def _iter_audit_records(path, task_type, errors):
         })
 
 
+class _AuditIndex:
+    def __init__(self):
+        self.db = sqlite3.connect("")
+        self.db.execute("PRAGMA temp_store = FILE")
+        self.db.execute(
+            "CREATE TABLE keys (kind TEXT, key TEXT, item TEXT, PRIMARY KEY (kind, key)) "
+            "WITHOUT ROWID"
+        )
+
+    def close(self):
+        self.db.close()
+
+    def get(self, kind, key):
+        row = self.db.execute(
+            "SELECT item FROM keys WHERE kind = ? AND key = ?", (kind, key),
+        ).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    def set(self, kind, key, item):
+        self.db.execute(
+            "INSERT INTO keys VALUES (?, ?, ?) ON CONFLICT(kind, key) "
+            "DO UPDATE SET item = excluded.item",
+            (kind, key, json.dumps(item, ensure_ascii=False)),
+        )
+
+
 def build_data_contract(train_report, val_report):
     identity = {
         "fingerprint_schema": FINGERPRINT_SCHEMA,
@@ -124,10 +152,21 @@ def audit_split(
     keep_messages=True,
     dialogue_diagnostics=None,
 ):
+    with closing(_AuditIndex()) as index:
+        return _audit_split(
+            name, paths, fmt, max_chars, formats, task_types, text_profiles,
+            keep_messages, dialogue_diagnostics, index,
+        )
+
+
+def _audit_split(
+    name, paths, fmt, max_chars, formats, task_types, text_profiles,
+    keep_messages, dialogue_diagnostics, lookup,
+):
     if max_chars < 1:
         raise ValueError("max_chars must be positive")
     errors = []
-    rows = []
+    rows = DiskRows()
     fingerprint = hashlib.sha256()
     role_counts = Counter()
     turn_counts = Counter()
@@ -137,11 +176,9 @@ def audit_split(
     would_block_by_source = Counter()
     overlong = []
     duplicate_conversations = []
-    seen_conversations = {}
-    seen_prompts = {}
     duplicate_prompts = []
     total_raw = 0
-    answer_hashes_by_prompt = {}
+    conflicting_answer_prompts = 0
     reasoning_chars = 0
     assistant_content_chars = 0
 
@@ -238,7 +275,12 @@ def audit_split(
             prompt_hash = digest(semantic_text_key(message_text(messages, role="user")))
             contexts = list(supervised_contexts(messages))
             for context_hash, answer_hash in contexts:
-                answer_hashes_by_prompt.setdefault(context_hash, set()).add(answer_hash)
+                first_answer = lookup.get("answer", context_hash)
+                if first_answer is None:
+                    lookup.set("answer", context_hash, answer_hash)
+                elif first_answer and first_answer != answer_hash:
+                    conflicting_answer_prompts += 1
+                    lookup.set("answer", context_hash, False)
             row = {
                 "source": source,
                 "task": task_type,
@@ -263,8 +305,8 @@ def audit_split(
                         "max_chars": max_chars,
                     }
                 )
-            if conv_hash in seen_conversations:
-                first = seen_conversations[conv_hash]
+            first = lookup.get("conversation", conv_hash)
+            if first is not None:
                 duplicate_conversations.append(
                     {
                         "source": source,
@@ -275,9 +317,9 @@ def audit_split(
                     }
                 )
             else:
-                seen_conversations[conv_hash] = row
-            if prompt_hash in seen_prompts:
-                first = seen_prompts[prompt_hash]
+                lookup.set("conversation", conv_hash, {"source": source, "task": task_type})
+            first = lookup.get("prompt", prompt_hash)
+            if first is not None:
                 duplicate_prompts.append(
                     {
                         "source": source,
@@ -289,13 +331,12 @@ def audit_split(
                     }
                 )
             else:
-                seen_prompts[prompt_hash] = row
+                lookup.set("prompt", prompt_hash, {
+                    "source": source, "task": task_type, "conversation_hash": conv_hash,
+                })
             rows.append(row)
 
-    conflicting_answer_prompts = sum(
-        len(answer_hashes) > 1 for answer_hashes in answer_hashes_by_prompt.values()
-    )
-
+    rows.flush()
     content_fingerprint = fingerprint.hexdigest()
     return {
         "name": name,
@@ -350,26 +391,34 @@ def audit_split(
 
 
 def leakage_between(train_report, val_report):
-    train_by_conv = {row["conversation_hash"]: row for row in train_report["_rows"]}
-    train_by_prompt = {row["prompt_hash"]: row for row in train_report["_rows"]}
-    train_by_context = {
-        context: row
-        for row in train_report["_rows"]
-        for context in row["supervised_context_hashes"]
-    }
+    with closing(_AuditIndex()) as lookup:
+        for row in train_report["_rows"]:
+            source = row["source"]
+            task = row["task"]
+            conversation = row["conversation_hash"]
+            lookup.set("conversation", conversation, {"source": source, "task": task})
+            lookup.set("prompt", row["prompt_hash"], {
+                "source": source, "task": task, "conversation_hash": conversation,
+            })
+            for context in row["supervised_context_hashes"]:
+                lookup.set("context", context, source)
+        return _report_leaks(lookup, val_report)
+
+
+def _report_leaks(lookup, val_report):
     supervised_context_leaks = []
     conversation_leaks = []
     prompt_leaks = []
     for row in val_report["_rows"]:
         for context in row["supervised_context_hashes"]:
-            train_context = train_by_context.get(context)
+            train_context = lookup.get("context", context)
             if train_context is not None:
                 supervised_context_leaks.append({
                     "context_hash": context,
-                    "train_source": train_context["source"],
+                    "train_source": train_context,
                     "val_source": row["source"],
                 })
-        train_row = train_by_conv.get(row["conversation_hash"])
+        train_row = lookup.get("conversation", row["conversation_hash"])
         if train_row:
             conversation_leaks.append(
                 {
@@ -380,7 +429,7 @@ def leakage_between(train_report, val_report):
                     "conversation_hash": row["conversation_hash"],
                 }
             )
-        train_prompt = train_by_prompt.get(row["prompt_hash"])
+        train_prompt = lookup.get("prompt", row["prompt_hash"])
         if train_prompt:
             prompt_leaks.append(
                 {

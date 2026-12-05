@@ -5,18 +5,29 @@ import pyarrow.parquet as pq
 import pytest
 
 from nanochat import fingerprints
+from nanochat.data_quality.data_integrity import pin_audited_raw_parquet_files
 from tasks.base.pretrain_data_audit import audit_split, build_audit_report, fingerprint_parquet_files
 from tasks.p0_contract import load_verified_data_audit_snapshot
 
 
-def test_full_unicode_audit_blocks_existing_parquet_and_rejects_old_policy(tmp_path):
+@pytest.fixture
+def declared_corpus(tmp_path):
+    (tmp_path / "splits.json").write_text(json.dumps({
+        "train": ["shard_00000.parquet"],
+        "val": ["shard_00001.parquet"],
+    }), encoding="utf-8")
+    return tmp_path
+
+
+def test_full_unicode_audit_blocks_existing_parquet_and_rejects_old_policy(declared_corpus):
+    tmp_path = declared_corpus
     pq.write_table(
         pa.table({"text": ["中文" + "\u200b" * 100, "a\u202e", "👩\u200d💻"]}),
         tmp_path / "shard_00000.parquet",
     )
     pq.write_table(
         pa.table({"text": ["Validation with independent text."]}),
-        tmp_path / "shard_06542.parquet",
+        tmp_path / "shard_00001.parquet",
     )
     report = build_audit_report(
         tmp_path, max_train_shards=0, max_row_groups_per_shard=0,
@@ -41,12 +52,13 @@ def test_full_unicode_audit_blocks_existing_parquet_and_rejects_old_policy(tmp_p
         load_verified_data_audit_snapshot(path, require_p0=True)
 
 
-def test_parquet_audit_blocks_medium_pii(tmp_path):
+def test_parquet_audit_blocks_medium_pii(declared_corpus):
+    tmp_path = declared_corpus
     path = tmp_path / "shard_00000.parquet"
     pq.write_table(pa.table({"text": ["Contact test@example.com", "Independent clean text."]}), path)
     pq.write_table(
         pa.table({"text": ["Validation with independent text."]}),
-        tmp_path / "shard_06542.parquet",
+        tmp_path / "shard_00001.parquet",
     )
     report = build_audit_report(
         tmp_path, max_train_shards=0, max_row_groups_per_shard=0,
@@ -58,9 +70,10 @@ def test_parquet_audit_blocks_medium_pii(tmp_path):
     assert split["quality_gate"]["content_safety_additional_pii_docs"] == 1
 
 
-def test_old_unicode_policy_rejected_even_with_a_valid_report_fingerprint(tmp_path):
+def test_old_unicode_policy_rejected_even_with_a_valid_report_fingerprint(declared_corpus):
+    tmp_path = declared_corpus
     pq.write_table(pa.table({"text": ["明天出发去图书馆。"]}), tmp_path / "shard_00000.parquet")
-    pq.write_table(pa.table({"text": ["Validation with independent text."]}), tmp_path / "shard_06542.parquet")
+    pq.write_table(pa.table({"text": ["Validation with independent text."]}), tmp_path / "shard_00001.parquet")
     report = build_audit_report(
         tmp_path, max_train_shards=0, max_row_groups_per_shard=0,
         max_docs_per_split=0, max_similarity_docs_per_split=0, allow_partial_corpus=True,
@@ -81,7 +94,8 @@ def test_old_unicode_policy_rejected_even_with_a_valid_report_fingerprint(tmp_pa
 def test_parquet_fingerprint_reads_each_file_once(tmp_path, monkeypatch):
     path = tmp_path / "shard_00000.parquet"
     pq.write_table(pa.table({"text": ["one"]}), path)
-    expected = fingerprints.content_file_set_fingerprint([path], root=tmp_path)
+    splits = {path.name: "train"}
+    expected = fingerprints.content_file_set_fingerprint([path], root=tmp_path, splits=splits)
     original = fingerprints._stable_file_snapshot
     reads = []
 
@@ -90,11 +104,30 @@ def test_parquet_fingerprint_reads_each_file_once(tmp_path, monkeypatch):
         return original(file)
 
     monkeypatch.setattr(fingerprints, "_stable_file_snapshot", tracked_hash)
-    actual, entries = fingerprint_parquet_files([path], root=tmp_path)
+    actual, entries = fingerprint_parquet_files([path], root=tmp_path, splits=splits)
     assert actual == expected
     assert len(entries) == len(reads) == 1
     pq.write_table(pa.table({"text": ["two"]}), path)
-    assert fingerprint_parquet_files([path], root=tmp_path)[0] != actual
+    assert fingerprint_parquet_files([path], root=tmp_path, splits=splits)[0] != actual
+
+
+def test_pinned_corpus_requires_explicit_paths_and_rejects_reassignment(tmp_path):
+    train = tmp_path / "shard_06542.parquet"
+    val = tmp_path / "shard_00000.parquet"
+    for path in (train, val):
+        pq.write_table(pa.table({"text": [path.stem]}), path)
+    fingerprint, entries = fingerprint_parquet_files(
+        [train, val], root=tmp_path, splits={train.name: "train", val.name: "val"},
+    )
+    with pytest.raises(ValueError, match="Explicit train and val shard paths"):
+        pin_audited_raw_parquet_files(tmp_path, entries, fingerprint)
+    split_file = tmp_path / "splits.json"
+    split_file.write_text(json.dumps({"train": [train.name], "val": [val.name]}), encoding="utf-8")
+    frozen = pin_audited_raw_parquet_files(tmp_path, entries, fingerprint)
+    assert frozen["split_paths"] == {"train": (str(train),), "val": (str(val),)}
+    split_file.write_text(json.dumps({"train": [val.name], "val": [train.name]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="paths differ from the P0 data audit"):
+        pin_audited_raw_parquet_files(tmp_path, entries, fingerprint)
 
 
 def test_normalized_duplicate_check_preserves_code_string_whitespace(tmp_path):

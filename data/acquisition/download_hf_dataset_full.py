@@ -16,17 +16,23 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 from nanochat.report_artifacts import atomic_write_json, validate_output_target
 
 DEFAULT_HUB_HOST = "https://huggingface.co"
+FULL_MANIFEST = ".download-manifest.json"
 DEFAULT_USER_AGENT = "nanochat-dataset-downloader/1.0"
 
 
@@ -265,7 +271,7 @@ def _normalize_lfs_sha256(value, rel_path):
     return digest
 
 
-def _collect_target_records(dataset_info, pattern_text):
+def _collect_target_records(dataset_info, pattern_text, file_filter=None):
     pattern = re.compile(pattern_text)
     siblings = dataset_info.get("siblings", [])
     if not isinstance(siblings, list):
@@ -277,7 +283,7 @@ def _collect_target_records(dataset_info, pattern_text):
         path = item.get("rfilename", "")
         if not isinstance(path, str):
             continue
-        if pattern.search(path):
+        if pattern.search(path) and (file_filter is None or file_filter(path, item.get("size"))):
             # Validate every selected path before it can reach any filesystem
             # operation. This also rejects a malicious or malformed Hub listing.
             _remote_path_parts(path)
@@ -385,7 +391,7 @@ def _need_download(
     return git_blob_sha1 is not None and _file_digest(path, git_blob=True) != git_blob_sha1
 
 
-def _local_completeness_report(output_root, records):
+def _local_completeness_report(output_root, records, *, already_checked=False):
     missing = []
     size_mismatch = []
     hash_mismatch = []
@@ -430,7 +436,7 @@ def _local_completeness_report(output_root, records):
             )
             continue
         if expected_sha256 is not None:
-            actual_sha256 = _file_digest(target)
+            actual_sha256 = expected_sha256 if already_checked else _file_digest(target)
             hash_verified_count += 1
             if actual_sha256 != expected_sha256:
                 hash_mismatch.append(
@@ -442,7 +448,7 @@ def _local_completeness_report(output_root, records):
                 )
                 continue
         if git_blob_sha1 is not None:
-            actual_blob = _file_digest(target, git_blob=True)
+            actual_blob = git_blob_sha1 if already_checked else _file_digest(target, git_blob=True)
             hash_verified_count += 1
             if actual_blob != git_blob_sha1:
                 hash_mismatch.append(
@@ -524,6 +530,50 @@ def _download_source(resolve_base, rel_path):
     return resolve_base.format(path=urllib.parse.quote(rel_path)) + "?download=1"
 
 
+class _InterruptedDownload(OSError):
+    pass
+
+
+def _retry(operation):
+    for attempt in range(5):
+        try:
+            return operation()
+        except (URLError, TimeoutError, ConnectionError, HTTPException, _InterruptedDownload) as exc:
+            retry_after = None
+            if isinstance(exc, HTTPError):
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                exc.close()
+                if exc.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+            if attempt == 4:
+                raise
+            delay = 2 ** attempt + random.uniform(0, 1)
+            if retry_after:
+                try:
+                    seconds = (
+                        int(retry_after) if retry_after.isdecimal()
+                        else parsedate_to_datetime(retry_after).timestamp() - time.time()
+                    )
+                    delay = max(delay, min(seconds, 120))
+                except (ValueError, OverflowError):
+                    pass
+            time.sleep(delay)
+
+
+@contextmanager
+def _locked_output(output_root):
+    # Lock the same directory inode for both HF and workbook HTTP downloads.
+    import fcntl
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    directory = os.open(output_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
+
+
 def _download_one(record, output_root, headers, timeout, resolve_base):
     rel_path = record["path"]
     source = _download_source(resolve_base, rel_path)
@@ -531,20 +581,25 @@ def _download_one(record, output_root, headers, timeout, resolve_base):
     target.parent.mkdir(parents=True, exist_ok=True)
 
     expected_size = record.get("size")
-    if expected_size is None and record.get("sha256") is None and record.get("git_blob_sha1") is None:
-        expected_size = _remote_size_for_download(source, headers, timeout)
     expected_sha256 = record.get("sha256")
     git_blob_sha1 = record.get("git_blob_sha1")
-    if not _need_download(target, expected_size, expected_sha256, git_blob_sha1):
-        return rel_path, "skip"
-
+    authenticated = expected_sha256 is not None or git_blob_sha1 is not None
     temp = _partial_output_path(target)
     if temp.is_symlink():
         raise ValueError(f"partial download path must not be a symbolic link: {temp}")
+    if authenticated and not _need_download(target, expected_size, expected_sha256, git_blob_sha1):
+        temp.unlink(missing_ok=True)
+        return rel_path, "skip"
+
     resume_from = 0
-    if temp.exists() and (expected_sha256 is not None or git_blob_sha1 is not None):
+    if temp.exists() and authenticated:
         resume_from = temp.stat().st_size
         if expected_size is not None and resume_from >= expected_size:
+            if resume_from == expected_size and not _need_download(
+                temp, expected_size, expected_sha256, git_blob_sha1,
+            ):
+                temp.replace(target)
+                return rel_path, "resumed"
             temp.unlink()
             resume_from = 0
 
@@ -556,15 +611,15 @@ def _download_one(record, output_root, headers, timeout, resolve_base):
         mode = "ab"
         status = "resumed"
     digest = hashlib.sha256() if expected_sha256 is not None else None
-    if digest is not None and resume_from:
-        with temp.open("rb") as existing:
-            for chunk in iter(lambda: existing.read(1024 * 1024), b""):
-                digest.update(chunk)
     try:
         response = _open_url(source, request_headers, timeout=timeout, method="GET")
     except (URLError, TimeoutError) as exc:
-        if isinstance(exc, HTTPError) and exc.code < 500:
+        if isinstance(exc, HTTPError) and (
+            exc.code < 500 or (exc.headers and exc.headers.get("Retry-After"))
+        ):
             raise
+        if isinstance(exc, HTTPError):
+            exc.close()
         # Both URLs resolve the same pinned file. A CDN may cache a stale redirect
         # for the forced-attachment URL independently of the inline URL.
         inline_source = resolve_base.format(path=urllib.parse.quote(rel_path))
@@ -577,8 +632,6 @@ def _download_one(record, output_root, headers, timeout, resolve_base):
         if resume_from and response.status == 200:
             # Some servers ignore Range. Use their full response from byte zero.
             resume_from, mode, status = 0, "wb", "done"
-            if digest is not None:
-                digest = hashlib.sha256()
         if resume_from:
             match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
             valid_range = response.status == 206 and match is not None
@@ -601,15 +654,34 @@ def _download_one(record, output_root, headers, timeout, resolve_base):
                 raise RuntimeError(f"Size mismatch for {rel_path}: {response_size} != {expected_size}")
         if expected_size is None and digest is None and git_blob_sha1 is None:
             raise RuntimeError(f"Cannot verify download size or hash for {rel_path}")
+        git_digest = None
+        if git_blob_sha1 is not None and expected_size is not None:
+            git_digest = hashlib.sha1(usedforsecurity=False)
+            git_digest.update(f"blob {expected_size}\0".encode("ascii"))
+        digests = [hasher for hasher in (digest, git_digest) if hasher is not None]
+        if resume_from and digests:
+            with temp.open("rb") as existing:
+                for chunk in iter(lambda: existing.read(1024 * 1024), b""):
+                    for hasher in digests:
+                        hasher.update(chunk)
+
         downloaded = resume_from
         with temp.open(mode) as f:
-            while chunk := response.read(1024 * 1024):
+            while True:
+                try:
+                    chunk = response.read(1024 * 1024)
+                except (OSError, HTTPException) as exc:
+                    raise _InterruptedDownload(str(exc)) from exc
+                if not chunk:
+                    break
                 f.write(chunk)
-                if digest is not None:
-                    digest.update(chunk)
+                for hasher in digests:
+                    hasher.update(chunk)
                 downloaded += len(chunk)
 
-    if expected_size is not None and downloaded != expected_size:
+    if expected_size is not None and downloaded < expected_size:
+        raise _InterruptedDownload(f"Size mismatch for {rel_path}: {downloaded} != {expected_size}")
+    if expected_size is not None and downloaded > expected_size:
         temp.unlink(missing_ok=True)
         raise RuntimeError(f"Size mismatch for {rel_path}: {downloaded} != {expected_size}")
     if digest is not None:
@@ -619,32 +691,46 @@ def _download_one(record, output_root, headers, timeout, resolve_base):
             raise RuntimeError(
                 f"SHA256 mismatch for {rel_path}: {actual_sha256} != {expected_sha256}"
             )
-    if git_blob_sha1 is not None and _file_digest(temp, git_blob=True) != git_blob_sha1:
-        temp.unlink(missing_ok=True)
-        raise RuntimeError(f"Git blob hash mismatch for {rel_path}")
+    if git_blob_sha1 is not None:
+        actual_blob = git_digest.hexdigest() if git_digest is not None else _file_digest(temp, git_blob=True)
+        if actual_blob != git_blob_sha1:
+            temp.unlink(missing_ok=True)
+            raise RuntimeError(f"Git blob hash mismatch for {rel_path}")
 
     temp.replace(target)
+    if record.get("size") is None:
+        record["size"] = expected_size
     return rel_path, status
 
 
 def main(argv=None):
     args = parse_args(argv)
-    token = os.environ.get(args.token_env, "").strip()
+    return run_download(args, os.environ.get(args.token_env, ""))
+
+
+def run_download(args, token, *, file_filter=None, source_pattern=None):
+    token = (token or "").strip()
     try:
         _validate_token_transport(args.hub_host, token)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    headers = _headers(token)
-
     output_root = Path(args.output_dir).resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with _locked_output(output_root):
+            return _run_locked(args, output_root, _headers(token), file_filter, source_pattern)
+    except (OSError, HTTPException, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def _run_locked(args, output_root, headers, file_filter, source_pattern):
     print(f"output_dir={output_root}")
 
     try:
-        info = _fetch_dataset_info(
+        info = _retry(lambda: _fetch_dataset_info(
             args.repo_id, headers, args.timeout, args.hub_host, args.revision
-        )
+        ))
         revision = info.get("sha") if isinstance(info, dict) else None
         if not isinstance(revision, str) or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
             raise ValueError("dataset metadata did not provide a valid commit SHA")
@@ -652,7 +738,7 @@ def main(argv=None):
             raise ValueError("dataset metadata returned a different commit SHA")
         _, resolve_base = _build_hub_urls(args.repo_id, args.hub_host, revision)
         records = sorted(
-            _collect_target_records(info, args.pattern),
+            _collect_target_records(info, args.pattern, file_filter),
             key=lambda record: record["path"],
         )
         requested_indices = _parse_indices(args.indices)
@@ -671,16 +757,21 @@ def main(argv=None):
             file=sys.stderr,
         )
         return 2
-    try:
-        report_path = args.check_json if args.check_only else None
-        _validate_unique_download_paths(output_root, records, report_path)
-        if report_path:
-            validate_output_target(report_path)
-    except (OSError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    targets = [record["path"] for record in records]
-    print(f"repo={args.repo_id} revision={revision} targets={len(targets)} pattern={args.pattern}")
+    report_path = args.check_json if args.check_only else output_root / FULL_MANIFEST
+    _validate_unique_download_paths(output_root, records, report_path)
+    if report_path:
+        validate_output_target(report_path, overwrite=not args.check_only)
+    selection = {
+        "pattern": args.pattern, "indices": args.indices, "start_index": args.start_index,
+        "end_index": args.end_index, "max_files": args.max_files,
+    }
+    if source_pattern is not None:
+        selection["workbook_source_pattern"] = source_pattern
+    provenance = {
+        "repo_id": args.repo_id, "requested_revision": args.revision,
+        "revision": revision, "selection": selection,
+    }
+    print(f"repo={args.repo_id} revision={revision} targets={len(records)} pattern={args.pattern}")
 
     if args.check_only:
         for record in records:
@@ -688,37 +779,27 @@ def main(argv=None):
                 source = _download_source(resolve_base, record["path"])
                 record["size"] = _remote_size_for_download(source, headers, args.timeout)
         report = _local_completeness_report(output_root, records)
-        report.update(repo_id=args.repo_id, requested_revision=args.revision, revision=revision)
-        report["selection"] = {
-            "pattern": args.pattern, "indices": args.indices, "start_index": args.start_index,
-            "end_index": args.end_index, "max_files": args.max_files,
-        }
+        report.update(provenance)
         _print_check_report(report)
         if args.check_json:
             _write_json_report(args.check_json, report)
             print(f"check_report={Path(args.check_json).resolve()}")
         return 0 if report["complete"] else 1
 
+    report_path.unlink(missing_ok=True)
+    statuses = {}
+    started = time.monotonic()
     done_count = 0
     resumed_count = 0
     skip_count = 0
     fail_count = 0
     processed_count = 0
 
+    def download(record):
+        return _retry(lambda: _download_one(record, output_root, headers, args.timeout, resolve_base))
+
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        future_to_rel = {}
-        for record in records:
-            rel = record["path"]
-            future_to_rel[
-                ex.submit(
-                    _download_one,
-                    record,
-                    output_root,
-                    headers,
-                    args.timeout,
-                    resolve_base,
-                )
-            ] = rel
+        future_to_rel = {ex.submit(download, record): record["path"] for record in records}
 
         for fut in as_completed(future_to_rel):
             rel_path = future_to_rel[fut]
@@ -729,26 +810,35 @@ def main(argv=None):
                 processed_count += 1
                 print(f"failed: {rel_path} -> {e}")
                 continue
+            statuses[rel_path] = status
             if status == "skip":
                 skip_count += 1
             elif status == "resumed":
                 resumed_count += 1
-                done_count += 1
             else:
                 done_count += 1
             processed_count += 1
             if processed_count % 20 == 0:
                 print(
-                    f"downloaded {done_count}, resumed {resumed_count}, "
+                    f"fresh_downloaded {done_count}, resumed {resumed_count}, "
                     f"skipped {skip_count}, failed {fail_count}, latest={rel_path}"
                 )
 
-    total = len(targets)
+    total = len(records)
     print(
-        f"finished: downloaded={done_count}, resumed={resumed_count}, "
+        f"finished: fresh_downloaded={done_count}, resumed={resumed_count}, "
         f"skipped={skip_count}, failed={fail_count}, total={total}"
     )
-    return 1 if fail_count else 0
+    if fail_count:
+        return 1
+    report = _local_completeness_report(output_root, records, already_checked=True)
+    report.update(provenance, elapsed_seconds=round(time.monotonic() - started, 3))
+    for item in report["verified_files"]:
+        item["download_status"] = statuses[item["path"]]
+        item["upstream_hash_verified"] = bool(item["sha256"] or item["git_blob_sha1"])
+    _write_json_report(report_path, report)
+    print(f"download_manifest={report_path}")
+    return 0 if report["complete"] else 1
 
 
 if __name__ == "__main__":

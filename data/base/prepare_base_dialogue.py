@@ -1,4 +1,4 @@
-"""Clean multi-turn dialogue into text JSONL for BASE Parquet preparation."""
+"""Clean dialogue into text JSONL for BASE Parquet preparation."""
 
 import argparse
 import hashlib
@@ -32,6 +32,7 @@ from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_jso
 from nanochat.report_artifacts import atomic_write_json
 
 RULE_VERSION = "nanochat.base_dialogue.v3"
+MIN_COMPLETE_TURNS = 1
 ROLE_LABELS = {"system": "系统", "user": "用户", "assistant": "助手"}
 HAN = regex.compile(r"\p{Script=Han}")
 KANA = regex.compile(r"[\p{Script=Hiragana}\p{Script=Katakana}]")
@@ -158,7 +159,9 @@ def structure_rejections(blocks, min_complete_turns, require_han):
         yield "no_chinese_text"
 
 
-def render_dialogue(messages, review_message_chars, *, min_complete_turns=2, require_han=True, observed=None):
+def render_dialogue(
+    messages, review_message_chars, *, min_complete_turns=MIN_COMPLETE_TURNS, require_han=True, observed=None,
+):
     # Count adjacent messages of the same role as one block for validation.
     # Rendering still emits each original message separately.
     blocks = [

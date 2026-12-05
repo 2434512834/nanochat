@@ -11,6 +11,12 @@ import tiktoken
 import torch
 
 from data.base.prepare_pretrain_data import main as prepare_data
+from nanochat.data_quality.data_catalog import (
+    BenchmarkSource,
+    CatalogPolicy,
+    CatalogSource,
+    build_data_catalog,
+)
 from nanochat.fingerprints import canonical_report_fingerprint
 from nanochat.runtime.checkpoint_manager import load_checkpoint
 from nanochat.tokenizer.tokenizer import (
@@ -28,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def _build_fixture(root):
     train = root / "train.txt"
     valid = root / "valid.txt"
-    benchmark = root / "benchmark.txt"
+    benchmark = root / "benchmark.jsonl"
     train.write_text(
         "Botanists study the leaves of maple trees during the autumn season.\n"
         "A steam locomotive carries passengers through a valley before dawn.\n"
@@ -40,23 +46,9 @@ def _build_fixture(root):
         "Children practice a melody on their violins before the school concert.\n",
         encoding="utf-8",
     )
-    benchmark.write_text(
-        "Question: Which instrument measures atmospheric pressure?\n", encoding="utf-8"
-    )
+    _write_jsonl(benchmark, [{"text": "Question: Which instrument measures atmospheric pressure?"}])
     data = root / "corpus"
     audit = root / "audit.json"
-    prepare_data(
-        [
-            "--train-input",
-            str(train),
-            "--val-input",
-            str(valid),
-            "--output-dir",
-            str(data),
-            "--txt-mode",
-            "line",
-        ]
-    )
     ranks = {bytes([i]): i for i in range(256)}
     ranks[b"th"] = 256
     tokenizer = RustBPETokenizer(
@@ -69,6 +61,32 @@ def _build_fixture(root):
     )
     tokenizer_dir = root / "tokenizer"
     write_tokenizer_artifacts(tokenizer, build_token_bytes(tokenizer), tokenizer_dir, {})
+    catalog_source = root / "catalog-source.jsonl"
+    _write_jsonl(catalog_source, [
+        {
+            "id": f"{split}-{idx}", "split": split, "text": text,
+            "license": "CC0-1.0", "provenance": "authored integration fixture",
+            "language": "en", "domain": "prose",
+        }
+        for split, path in (("train", train), ("val", valid))
+        for idx, text in enumerate(path.read_text(encoding="utf-8").splitlines())
+    ])
+    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+    catalog = build_data_catalog(
+        [CatalogSource(catalog_source, catalog_source.name)],
+        benchmark_sources=[BenchmarkSource("fixture", benchmark, benchmark.name)],
+        policy=CatalogPolicy(allowed_licenses=("CC0-1.0",), required_languages=("en",), required_domains=("prose",)),
+        token_counter=lambda text: len(tokenizer.encode_ordinary(text)),
+        tokenizer_fingerprint=tokenizer.semantic_fingerprint,
+        frozen=True,
+    )
+    catalog_path = root / "catalog.json"
+    assert catalog["training_manifest"]["formal_training_allowed"], catalog["training_manifest"]["blocking_issues"]
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    assert prepare_data([
+        "--train-input", str(catalog_source), "--data-catalog", str(catalog_path), "--data-catalog-root", str(root),
+        "--tokenizer-dir", str(tokenizer_dir), "--output-dir", str(data),
+    ]) == 0
     assert (
         audit_data(
             [
@@ -185,6 +203,10 @@ def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequen
         str(data),
         "--data-audit-report",
         str(audit),
+        "--data-catalog",
+        str(root / "catalog.json"),
+        "--data-catalog-root",
+        str(root),
     ]
     if gqa_group_size is not None:
         args.extend(["--gqa-group-size", str(gqa_group_size)])

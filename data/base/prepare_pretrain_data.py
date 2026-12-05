@@ -31,7 +31,6 @@ from nanochat.data_loaders.dataset import (
     MAX_SHARD,
     index_to_filename,
     list_parquet_files,
-    select_parquet_paths,
 )
 from nanochat.data_quality.data_catalog import (
     governance_catalog_binding,
@@ -818,17 +817,18 @@ def _write_catalog_sources(
         raise ValueError(f"catalog-bound conversion omitted governed source rows: {missing}")
 
 
-def _validate_generated(staging_dir: Path):
+def _validate_generated(staging_dir: Path, shards):
     parquet_paths = list_parquet_files(str(staging_dir))
-    select_parquet_paths(parquet_paths, "train")
-    select_parquet_paths(parquet_paths, "val")
+    splits = {shard["filename"]: shard["split"] for shard in shards}
+    if set(splits.values()) != {"train", "val"}:
+        raise ValueError("generated corpus must contain both train and val shards")
     for path in parquet_paths:
         parquet = pq.ParquetFile(path)
         if parquet.schema_arrow != TEXT_SCHEMA:
             raise ValueError(f"generated shard has unexpected schema: {path}")
         if parquet.metadata.num_rows <= 0:
             raise ValueError(f"generated shard has no rows: {path}")
-    entries = content_file_entries(parquet_paths, root=staging_dir)
+    entries = content_file_entries(parquet_paths, root=staging_dir, splits=splits)
     return entries, content_file_set_fingerprint_from_entries(entries)
 
 
@@ -978,7 +978,7 @@ def convert(args, *, transform=None, transform_report=None):
             )
         train_sources = expected_sources
     overlap = set(train_sources) & set(val_sources)
-    if overlap and (catalog_context is not None or transform is not None):
+    if overlap:
         raise ValueError(f"train/validation inputs overlap: {sorted(map(str, overlap))}")
 
     roles = {}
@@ -1074,7 +1074,8 @@ def convert(args, *, transform=None, transform_report=None):
         if dedup_path.exists():
             dedup_path.unlink()
 
-        output_entries, output_fingerprint = _validate_generated(staging_dir)
+        shards = train_writer.shards + val_writer.shards
+        output_entries, output_fingerprint = _validate_generated(staging_dir, shards)
         manifest = {
             "schema": SCHEMA,
             "source_files": _source_records(source_paths, roles, source_signatures, source_digests),
@@ -1111,7 +1112,7 @@ def convert(args, *, transform=None, transform_report=None):
             "data_fingerprint_algorithm": "sha256-relative-path-split-content-v2",
             "data_fingerprint_files": output_entries,
             "data_fingerprint": output_fingerprint,
-            "shards": train_writer.shards + val_writer.shards,
+            "shards": shards,
         }
         if transform_report is not None:
             manifest.update(transform_report())

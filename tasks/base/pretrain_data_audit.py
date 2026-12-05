@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import sys
@@ -34,7 +35,7 @@ from nanochat.data_quality.data_value import document_value_signals
 from nanochat.data_loaders.dataset import (
     MAX_SHARD,
     list_parquet_files,
-    select_parquet_paths,
+    load_parquet_split_paths,
 )
 from tasks.eval_artifacts import (
     atomic_write_json,
@@ -117,9 +118,9 @@ def digest_text(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def fingerprint_parquet_files(paths, *, root=None):
+def fingerprint_parquet_files(paths, *, root=None, splits):
     """Address every shard by relative path, declared split, and content."""
-    entries = content_file_entries(paths, root=root)
+    entries = content_file_entries(paths, root=root, splits=splits)
     return content_file_set_fingerprint_from_entries(entries), entries
 
 
@@ -768,6 +769,7 @@ def audit_split(
     unicode_documents = unicode_blocked_documents = 0
     content_safety_examples = []
     poisoning_prefixes = []
+    poisoning_rng = random.Random(0)
     poisoning_prefix_limit = 2048
     poisoning_max_chars = 4096
     content_safety_doc_count = 0
@@ -961,6 +963,10 @@ def audit_split(
                     sampled_docs += 1
                     if len(poisoning_prefixes) < poisoning_prefix_limit:
                         poisoning_prefixes.append({"text": text[:poisoning_max_chars]})
+                    else:
+                        replace_index = poisoning_rng.randrange(sampled_docs)
+                        if replace_index < poisoning_prefix_limit:
+                            poisoning_prefixes[replace_index] = {"text": text[:poisoning_max_chars]}
                     char_count = len(text)
                     lengths.add(char_count)
                     if not text.strip():
@@ -1331,7 +1337,8 @@ def audit_split(
             "examples": content_safety_examples,
         },
         "semantic_poisoning_screen": {
-            "sampling": "first_audited_document_prefixes",
+            "sampling": "seeded_reservoir_of_audited_document_prefixes",
+            "seed": 0,
             "max_documents": poisoning_prefix_limit,
             "max_chars_per_document": poisoning_max_chars,
             **{
@@ -1583,10 +1590,13 @@ def build_audit_report(
     ):
         raise ValueError("row_batch_size must be a positive integer")
     parquet_paths = list_parquet_files(data_dir=data_dir)
+    split_paths = load_parquet_split_paths(data_dir, parquet_paths=parquet_paths)
+    splits = {Path(path).name: split for split, paths in split_paths.items() for path in paths}
     fingerprint_root = data_dir
     data_fingerprint, fingerprint_entries = fingerprint_parquet_files(
         parquet_paths,
         root=fingerprint_root,
+        splits=splits,
     )
     custom_corpus_identity = validate_pretrain_text_parquet_manifest(
         fingerprint_root,
@@ -1608,8 +1618,8 @@ def build_audit_report(
         benchmark_simhash_index,
         benchmark_reference_count,
     ) = load_benchmark_references(benchmark_snapshots)
-    train_paths = select_parquet_paths(parquet_paths, "train")
-    val_paths = select_parquet_paths(parquet_paths, "val")
+    train_paths = split_paths["train"]
+    val_paths = split_paths["val"]
     actual_shard_indices = sorted(
         int(Path(path).stem.removeprefix("shard_")) for path in parquet_paths
     )
@@ -1625,9 +1635,7 @@ def build_audit_report(
     production_corpus_authenticated = is_production_authenticated_custom_corpus(
         custom_corpus_identity
     )
-    # Both splits receive the same similarity cap.  Dividing the fixed memory
-    # budget evenly prevents the validation shard from failing solely because
-    # the historical 95/5 split assumed its index would always be tiny.
+    # Both explicitly declared splits receive the same similarity cap and memory budget.
     train_memory_budget = max(1, max_audit_memory_bytes // 2)
     val_memory_budget = max(1, max_audit_memory_bytes - train_memory_budget)
     exact_index = ExactHashIndex(exact_index_dir)
@@ -1854,9 +1862,12 @@ def build_audit_report(
         "leakage": leakage,
     }
     final_parquet_paths = list_parquet_files(data_dir=data_dir)
+    if load_parquet_split_paths(data_dir, parquet_paths=final_parquet_paths) != split_paths:
+        raise RuntimeError("pretrain train/val paths changed during audit; refusing report")
     final_data_fingerprint, final_fingerprint_entries = fingerprint_parquet_files(
         final_parquet_paths,
         root=fingerprint_root,
+        splits=splits,
     )
     if (
         final_data_fingerprint != data_fingerprint

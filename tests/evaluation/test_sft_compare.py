@@ -94,3 +94,34 @@ def test_hub_validation_prompts_are_checked_against_final_test(tmp_path, monkeyp
     test = audit_split("test", [test_input])
     with pytest.raises(ValueError, match="final test overlaps SFT val Hub source"):
         sft_compare.verify_hub_holdout({}, components, test, configuration)
+
+
+def test_math_scoring_and_mixture_budget(monkeypatch):
+    from scripts.evaluation.sft_mixture_compare import compare_mixtures
+
+    case = {
+        "group": "novel", "scoring": "math", "source": "test",
+        "messages": [{"role": "user", "content": "Compute"}, {"role": "assistant", "content": "7"}],
+    }
+    monkeypatch.setattr(sft_compare, "Engine", lambda model, tokenizer: model)
+    monkeypatch.setattr(sft_compare, "generate_dialogue", lambda model, *args, **kwargs: iter([{
+        "status": "generated", "generation": model, "reference": "7", "message_index": 1,
+        "exact_match": False,
+    }]))
+    def score(answer):
+        return sft_compare.evaluate_cases(answer, None, [case], context_limit=64, max_new_tokens=8)
+
+    base, baseline, candidate = score("4"), score("6"), score("1+2*3")
+    first, _ = sft_compare.paired_report([case], base, baseline)
+    second, _ = sft_compare.paired_report([case], base, candidate)
+    common = {
+        "schema": "nanochat.sft_final_comparison.v1",
+        "base_checkpoint": {"step": 10}, "tokenizer_fingerprint": "tokenizer",
+        "test_plan_fingerprint": "test", "generation": {"max_new_tokens": 8}, "device_type": "cpu",
+        "sft_training_budget": {"optimizer_steps": 2, "nominal_training_tokens": 128},
+    }
+    before = {**common, "summary": first, "sft_data_contract": {"mix": "baseline"}, "sft_checkpoint": {"tag": "a"}}
+    after = {**common, "summary": second, "sft_data_contract": {"mix": "candidate"}, "sft_checkpoint": {"tag": "b"}}
+    assert compare_mixtures(before, after)["summary"][0]["delta"] == 1.0
+    with pytest.raises(ValueError, match="identical optimizer-step"):
+        compare_mixtures(before, {**after, "sft_training_budget": {"optimizer_steps": 3}})

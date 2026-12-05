@@ -5,7 +5,7 @@ from collections import Counter
 import json
 
 from data.base.prepare_base_dialogue import (
-    RULE_VERSION, normalize_messages, normalized_dialogue_key, render_dialogue,
+    MIN_COMPLETE_TURNS, RULE_VERSION, normalize_messages, normalized_dialogue_key, render_dialogue,
 )
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.fingerprints import strict_json_loads
@@ -15,7 +15,7 @@ TEXT_RULES = frozenset(("high_risk_text", "personal_information", "traditional_o
                        "japanese_kana", "hangul_without_han"))
 
 def load_policy(path):
-    policy = {"ignore_text_rules": [], "min_complete_turns": 2, "require_han": True,
+    policy = {"ignore_text_rules": [], "min_complete_turns": MIN_COMPLETE_TURNS, "require_han": True,
               "exact_dedup": True, "normalized_dedup": True, "review_sample_seed": 0}
     if path:
         overrides = strict_json_loads(path.read_bytes(), source=path)

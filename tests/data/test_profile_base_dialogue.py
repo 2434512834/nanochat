@@ -387,7 +387,7 @@ def test_chinese_corpus_signals_and_cleaning_trial_match_production(tmp_path):
     val.write_text(json.dumps(["现在去哪里？", "去图书馆。", "什么时候回来？", "晚上回来。"]), encoding="utf-8")
     expected = prepare([source], tmp_path / "production", source_format="auto", val_inputs=[val], seed=0)["counts"]
     simulation = profile["cleaning_simulation"]
-    assert simulation["counts"] == {"input": 5, "retained": expected["train"], "rejected": 4}
+    assert simulation["counts"] == {"input": 5, "retained": expected["train"], "rejected": 3}
     assert {reason: row["records"] for reason, row in simulation["first_rejection"].items()} == {
         key: count for key, count in expected.items() if key not in ("input", "train", "val")
     }
@@ -575,28 +575,28 @@ def test_custom_simulation_policy_and_comparison(tmp_path):
 
     source = tmp_path / "raw.jsonl"
     accepted = ["可以给一个例子吗？", "可以。", "再给一个呢？", "再给你一个例子。"]
-    rows = [accepted, accepted, ["請閱讀。”", "好的"]]
+    single_turn = ["请读一遍。", "好的。"]
+    rows = [accepted, accepted, single_turn, ["請閱讀。”", "好的"]]
     source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     cleaned = tmp_path / "actual"
     val = tmp_path / "validation.jsonl"
     val.write_text(json.dumps(["现在去哪里？", "去图书馆。", "什么时候回来？", "晚上回来。"]), encoding="utf-8")
-    prepare([source], cleaned, source_format="auto", val_inputs=[val], seed=42)
+    report = prepare([source], cleaned, source_format="auto", val_inputs=[val], seed=42)
+    assert report["counts"]["train"] == 2
     default = tmp_path / "comparison"
     profiler.main(["--input", str(source), "--input", str(val), "--compare-cleaning-report", str(cleaned / "cleaning_report.json"),
                    "--output-dir", str(default)])
     baseline = json.loads((default / "profile.json").read_bytes())["cleaning_simulation"]
     assert baseline["actual_comparison"]["simulated_minus_actual"] == {"input": 0, "retained": 0, "rejected": 0}
-    assert any("incomplete_multi_turn" in group and "traditional_or_mixed_chinese" in group
-               for group in baseline["evaluable_rule_overlaps"])
 
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"ignore_text_rules": ["traditional_or_mixed_chinese"],
-                                  "min_complete_turns": 1, "exact_dedup": False, "normalized_dedup": False}),
+                                  "min_complete_turns": 2, "exact_dedup": False, "normalized_dedup": False}),
                       encoding="utf-8")
     custom = tmp_path / "custom"
     profiler.main(["--input", str(source), "--simulation-policy", str(policy), "--output-dir", str(custom)])
     simulation = json.loads((custom / "profile.json").read_bytes())["cleaning_simulation"]
-    assert simulation["counts"] == {"input": 3, "retained": 3, "rejected": 0}
+    assert simulation["counts"] == {"input": 4, "retained": 2, "rejected": 2}
 
 
 def test_offline_classification_metrics_and_language_threshold(tmp_path):

@@ -10,12 +10,15 @@ import hashlib
 import json
 import random
 import re
+from array import array
+from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 
 import numpy as np
-import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nanochat.data_loaders.arrow_rows import ArrowRows
 from nanochat.fingerprints import canonical_json_bytes
 from nanochat.runtime.paths import get_base_dir
 
@@ -196,7 +199,7 @@ def _directory_identity(path):
     )
 
 
-def _inspect_hub_dataset_snapshot(repo_id, subset, split, *, read_tables, data_dir=None):
+def _inspect_hub_dataset_snapshot(repo_id, subset, split, *, snapshot=None, data_dir=None):
     repo_id = _safe_task_repo_id(repo_id)
     canonical_dir = hub_task_data_directory(repo_id, subset, split)
     raw_shards_dir = canonical_dir if data_dir is None else Path(data_dir)
@@ -249,7 +252,6 @@ def _inspect_hub_dataset_snapshot(repo_id, subset, split, *, read_tables, data_d
         )
 
     before = []
-    tables = []
     rows = 0
     for filename, declared in manifest_entries:
         shard_path = shards_dir / filename
@@ -257,20 +259,12 @@ def _inspect_hub_dataset_snapshot(repo_id, subset, split, *, read_tables, data_d
         if declared is not None and contract != declared:
             raise ValueError(f"{manifest_path}: declared content identity differs for {filename}")
         before.append((contract, identity))
-        if read_tables:
-            table = pq.read_table(shard_path)
-            if table.num_rows <= 0 or table.num_columns <= 0:
+        with pq.ParquetFile(shard_path) as parquet:
+            if parquet.metadata.num_rows <= 0 or parquet.metadata.num_columns <= 0:
                 raise ValueError(f"task parquet shard must be non-empty: {shard_path}")
-            tables.append(table)
-            rows += table.num_rows
-        else:
-            parquet = pq.ParquetFile(shard_path)
-            try:
-                if parquet.metadata.num_rows <= 0 or parquet.metadata.num_columns <= 0:
-                    raise ValueError(f"task parquet shard must be non-empty: {shard_path}")
-                rows += parquet.metadata.num_rows
-            finally:
-                parquet.close()
+            rows += parquet.metadata.num_rows
+            if snapshot is not None:
+                snapshot.add_parquet(parquet)
     after = [_stable_file_contract(shards_dir / filename)[:2] for filename in filenames]
     if before != after:
         raise RuntimeError(f"task parquet corpus changed while loading: {shards_dir}")
@@ -305,8 +299,7 @@ def _inspect_hub_dataset_snapshot(repo_id, subset, split, *, read_tables, data_d
     identity["fingerprint"] = hashlib.sha256(
         canonical_json_bytes(identity, ensure_ascii=False)
     ).hexdigest()
-    table = pa.concat_tables(tables) if read_tables else None
-    return table, identity
+    return identity
 
 
 def validate_hub_task_data_directory(
@@ -317,24 +310,30 @@ def validate_hub_task_data_directory(
     split="train",
 ):
     """Authenticate a local Hub task cache without materializing all rows."""
-    _table, identity = _inspect_hub_dataset_snapshot(
+    return _inspect_hub_dataset_snapshot(
         repo_id,
         subset,
         split,
-        read_tables=False,
         data_dir=data_dir,
     )
-    return identity
 
 
 def _load_hub_dataset_snapshot(repo_id, subset, split):
-    return _inspect_hub_dataset_snapshot(repo_id, subset, split, read_tables=True)
+    snapshot = ArrowRows()
+    try:
+        identity = _inspect_hub_dataset_snapshot(repo_id, subset, split, snapshot=snapshot)
+        if len(snapshot) != identity["rows"]:
+            raise RuntimeError("task Parquet row count changed while building the snapshot")
+        snapshot.seal()
+        return snapshot, identity
+    except BaseException:
+        snapshot.close()
+        raise
 
 
 class HubDataset:
     """
-    Minimal stand-in for a HuggingFace datasets Dataset: wraps a pyarrow
-    Table and offers lazy row access and a seeded shuffle.
+    Minimal stand-in for a HuggingFace dataset with indexed Arrow snapshots.
     """
 
     def __init__(self, table, permutation=None, content_contract=None):
@@ -343,7 +342,7 @@ class HubDataset:
         self.content_contract = content_contract
 
     def __len__(self):
-        return self.table.num_rows
+        return len(self.table)
 
     def shuffle(self, seed):
         # matches datasets.Dataset.shuffle(seed=seed) exactly, row order comes out identical
@@ -352,9 +351,7 @@ class HubDataset:
 
     def __getitem__(self, index):
         physical_index = index if self.permutation is None else int(self.permutation[index])
-        return {
-            column: self.table[column][physical_index].as_py() for column in self.table.column_names
-        }
+        return self.table[physical_index]
 
 
 def load_hub_dataset(repo_id, subset="default", split="train"):
@@ -563,15 +560,11 @@ class TaskMixture(Task):
         self.tasks = tasks
         self.lengths = [len(task) for task in self.tasks]
         self.num_conversations = sum(self.lengths)
-        # Build list of all (task_idx, local_idx) pairs
-        self.index_map = []
-        for task_idx, task_length in enumerate(self.lengths):
-            for local_idx in range(task_length):
-                self.index_map.append((task_idx, local_idx))
-        # Deterministically shuffle to mix tasks throughout training
+        # Flat offsets preserve the original tuple shuffle order in compact storage.
+        self.ends = list(accumulate(self.lengths))
+        self.index_map = array("Q", range(self.num_conversations))
         rng = random.Random(42)
         rng.shuffle(self.index_map)
-        # Note: this is not the most elegant or best solution, but it's ok for now
 
     def num_examples(self):
         return self.num_conversations
@@ -585,7 +578,9 @@ class TaskMixture(Task):
             raise IndexError(
                 f"index {index} out of range for mixture with {self.num_conversations} conversations"
             )
-        task_idx, local_idx = self.index_map[index]
+        flat = self.index_map[index]
+        task_idx = bisect_right(self.ends, flat)
+        local_idx = flat - (self.ends[task_idx - 1] if task_idx else 0)
         return self.tasks[task_idx][local_idx]
 
 

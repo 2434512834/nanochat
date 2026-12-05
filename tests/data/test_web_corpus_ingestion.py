@@ -56,13 +56,12 @@ def test_multiturn_preparation_preserves_history_and_groups(tmp_path):
     report = prepare([source], output, val_inputs=[val], language_policy="strict-zh")
     splits = [list(LocalSFT(output / f"{name}.jsonl").rows) for name in ("train", "val")]
     assert report["counts"] == {
-        "input": 10, "duplicate": 1, "single_turn": 1, "invalid_json": 1,
+        "input": 10, "duplicate": 1, "invalid_json": 1,
         "traditional_chinese": 1, "non_chinese_letter": 2, "no_han_text": 1,
         "train": len(splits[0]), "val": len(splits[1]), "trimmed_unanswered_user": 1,
-        "excel_turns": 12, "excel_truncated_turns": 0,
+        "excel_turns": 14, "excel_truncated_turns": 0,
     }
-    grouped = next(split for split in splits if len(split) == 2)
-    assert [row["messages"] for row in grouped] == [first, related]
+    assert [row["messages"] for row in splits[0]] == [first, related, first[:2]]
     assert not list(output.glob("*.parquet"))
     namespace = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with ZipFile(output / "dialogue_review.xlsx") as workbook:
@@ -430,13 +429,88 @@ def test_download_retry_resumes_only_with_authenticated_digest(tmp_path, monkeyp
 
     monkeypatch.setattr(downloader, "_open_url", open_fixture)
     resolve = "https://huggingface.co/{path}"
-    with pytest.raises(OSError, match="simulated connection loss"):
-        downloader._download_one(record, tmp_path, {}, 1, resolve)
-    assert not (tmp_path / record["path"]).exists()
-    assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == (
+    delays = []
+    monkeypatch.setattr(downloader.time, "sleep", delays.append)
+    assert downloader._retry(
+        lambda: downloader._download_one(record, tmp_path, {}, 1, resolve)
+    )[1] == (
         "done" if digest_kind == "size" else "resumed"
     )
+    assert len(delays) == 1
     assert requests == [None, None if digest_kind == "size" else "bytes=3-"]
     assert (tmp_path / record["path"]).read_bytes() == body
-    assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == "skip"
-    assert len(requests) == 2
+    if digest_kind == "size":
+        (tmp_path / record["path"]).write_bytes(b"bad-data")
+        assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == "done"
+        assert (tmp_path / record["path"]).read_bytes() == body
+        assert requests == [None, None, None]
+    else:
+        assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == "skip"
+        assert len(requests) == 2
+
+
+def test_hf_workbook_retries_and_replaces_manifest(tmp_path, monkeypatch):
+    body = b"abcdefgh"
+    digest = hashlib.sha256(body).hexdigest()
+    commit = "a" * 40
+    metadata_calls = []
+    file_calls = []
+    delays = []
+
+    def metadata(repo, headers, timeout, host, revision):
+        metadata_calls.append((host, headers.get("Authorization"), revision))
+        return {"sha": commit, "siblings": [
+            {"rfilename": "data/train.parquet", "lfs": {"size": len(body), "sha256": digest}},
+            {"rfilename": "data/test.parquet", "size": len(body)},
+        ]}
+
+    def open_file(url, headers, timeout, method):
+        file_calls.append(url)
+        if len(file_calls) == 1:
+            raise HTTPError(url, 429, "rate limited", {"Retry-After": "3"}, None)
+        response = io.BytesIO(body)
+        response.status = 200
+        response.headers = {"Content-Length": str(len(body))}
+        return response
+
+    monkeypatch.delenv("HF_MIRROR_HOST", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(downloader, "_fetch_dataset_info", metadata)
+    monkeypatch.setattr(downloader, "_open_url", open_file)
+    monkeypatch.setattr(downloader.time, "sleep", delays.append)
+    source = {"kind": "hf", "id": "org/repo", "pattern": "train", "revision": "release"}
+    manifest = tmp_path / downloader.FULL_MANIFEST
+
+    assert workbook.download_full(source, tmp_path, 1, "explicit", 1) == 0
+    assert metadata_calls == [(downloader.DEFAULT_HUB_HOST, "Bearer explicit", "release")]
+    assert len(file_calls) == 2
+    assert all(f"/resolve/{commit}/data/train.parquet" in url for url in file_calls)
+    assert delays == [3]
+    report = json.loads(manifest.read_bytes())
+    assert report["complete"]
+    assert report["revision"] == commit
+    assert report["requested_revision"] == "release"
+    assert report["verified_files"][0]["download_status"] == "done"
+
+    monkeypatch.setenv("HF_MIRROR_HOST", "https://mirror.invalid")
+    assert workbook.download_full(source, tmp_path, 1, None, 1) == 0
+    assert metadata_calls[-1] == ("https://mirror.invalid", None, "release")
+    assert len(metadata_calls) == 2
+    assert len(file_calls) == 2
+    assert json.loads(manifest.read_bytes())["verified_files"][0]["download_status"] == "skip"
+
+
+def test_hf_recovers_complete_partial_without_http(tmp_path, monkeypatch):
+    body = b"already downloaded"
+    record = {"path": "test.jsonl", "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+    target = tmp_path / record["path"]
+    partial = downloader._partial_output_path(target)
+    partial.write_bytes(body)
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("complete verified partial should be published without HTTP")
+
+    monkeypatch.setattr(downloader, "_open_url", unexpected_request)
+    assert downloader._download_one(record, tmp_path, {}, 1, "https://huggingface.co/{path}")[1] == "resumed"
+    assert target.read_bytes() == body
+    assert not partial.exists()

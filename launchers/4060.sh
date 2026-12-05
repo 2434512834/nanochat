@@ -346,6 +346,7 @@ summary_path = Path(os.environ["NANOCHAT_4060_SUMMARY_PATH"]).resolve()
 doc_cap = int(os.environ["NANOCHAT_4060_TOKENIZER_DOC_CAP"])
 
 summary = {"schema": "nanochat.4060_conversion.v1", "splits": {}}
+base_splits = {}
 base_data_dir.mkdir(parents=True, exist_ok=True)
 for stale_path in base_data_dir.glob("*.parquet"):
     stale_path.unlink()
@@ -374,11 +375,8 @@ for split in ("train", "val"):
         pa.table({"text": pa.array(docs, type=pa.string())}),
         output_path,
     )
-    base_shard_name = (
-        "shard_00000.parquet"
-        if split == "train"
-        else "shard_06542.parquet"
-    )
+    base_shard_name = f"shard_{len(base_splits):05d}.parquet"
+    base_splits[split] = [base_shard_name]
     pq.write_table(
         pa.table({"text": pa.array(source_docs, type=pa.string())}),
         base_data_dir / base_shard_name,
@@ -396,6 +394,9 @@ for split in ("train", "val"):
         "tokenizer_characters": effective_chars,
     }
 
+(base_data_dir / "splits.json").write_text(
+    json.dumps(base_splits, indent=2) + "\n", encoding="utf-8",
+)
 train_stats = summary["splits"]["train"]
 manifest = {
     "schema": "chat.corpus_manifest.v1",

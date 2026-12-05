@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 
 from nanochat.data_quality.data_catalog import governance_catalog_binding
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
-from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
+from nanochat.data_loaders.dataset import list_parquet_files, load_parquet_split_paths
 from nanochat.fingerprints import (
     canonical_json_sha256,
     content_file_entries,
@@ -94,9 +94,8 @@ def validate_pretrain_text_parquet_manifest(
 ) -> dict[str, Any] | None:
     """Authenticate a converter-produced custom pretraining corpus.
 
-    Absence of ``manifest.json`` means the caller must apply the official
-    6,543-shard rule.  Presence is fail-closed: a malformed, stale, partial, or
-    byte-mismatched v1 manifest is never treated as an unauthenticated fixture.
+    Raw corpora declare their paths separately in ``splits.json``. A present
+    converter manifest must authenticate both the shard bytes and assignments.
     """
     data_root = Path(data_dir).resolve()
     manifest_path = data_root / PRETRAIN_TEXT_PARQUET_MANIFEST
@@ -236,7 +235,6 @@ def validate_pretrain_text_parquet_manifest(
     split = manifest.get("split")
     if not isinstance(split, dict) or split.get("method") not in {
         "explicit",
-        "sha256",
         "catalog",
     }:
         raise ValueError("custom pretrain manifest split contract is invalid")
@@ -246,45 +244,6 @@ def validate_pretrain_text_parquet_manifest(
         value = split["validation_inputs"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("custom pretrain validation_inputs must be positive")
-    elif split["method"] == "sha256":
-        required = {"method", "validation_ratio", "seed"}
-        optional = {"empty_split_fallback", "actual_validation_ratio", "source_group_field"}
-        if not required <= set(split) <= required | optional:
-            raise ValueError("custom pretrain hash split fields are invalid")
-        ratio, seed = split["validation_ratio"], split["seed"]
-        if (
-            isinstance(ratio, bool)
-            or not isinstance(ratio, (int, float))
-            or not 0.0 < float(ratio) < 1.0
-            or isinstance(seed, bool)
-            or not isinstance(seed, int)
-        ):
-            raise ValueError("custom pretrain hash split parameters are invalid")
-        if "actual_validation_ratio" in split:
-            actual = split["actual_validation_ratio"]
-            if type(actual) not in (int, float) or actual != validation_documents / (
-                train_documents + validation_documents
-            ):
-                raise ValueError("custom pretrain actual validation ratio does not match counts")
-        grouped = "source_group_field" in split
-        if grouped and (
-            not isinstance(split["source_group_field"], str)
-            or any(not part for part in split["source_group_field"].split("."))
-        ):
-            raise ValueError("custom pretrain source group field is invalid")
-        if "empty_split_fallback" in split:
-            fallback = split["empty_split_fallback"]
-            method = "first_source_group" if grouped else "first_distinct_document"
-            digest_field = "source_group_sha256" if grouped else "normalized_sha256"
-            if (
-                not isinstance(fallback, dict)
-                or set(fallback) != {"method", "destination", digest_field}
-                or fallback["method"] != method
-                or fallback["destination"] not in ("train", "val")
-                or not isinstance(fallback[digest_field], str)
-                or not _SHA256_RE.fullmatch(fallback[digest_field])
-            ):
-                raise ValueError("custom pretrain empty split fallback is invalid")
     else:
         if set(split) != {"method", "catalog_fingerprint"}:
             raise ValueError("custom pretrain catalog split fields are invalid")
@@ -311,16 +270,18 @@ def validate_pretrain_text_parquet_manifest(
         if parquet_paths is not None
         else resolved_parquet_file_set(data_root)
     )
-    select_parquet_paths(paths, "train")
+    splits = {entry["relative_path"]: entry["split"] for entry in manifest_entries}
     actual_entries = (
         list(fingerprint_entries)
         if fingerprint_entries is not None
-        else content_file_entries(paths, root=data_root)
+        else content_file_entries(paths, root=data_root, splits=splits)
     )
     if content_file_set_fingerprint_from_entries(actual_entries) != manifest_fingerprint:
         raise ValueError("custom pretrain parquet bytes differ from manifest fingerprint")
     if actual_entries != manifest_entries:
         raise ValueError("custom pretrain parquet file records differ from manifest")
+    if set(splits.values()) != {"train", "val"}:
+        raise ValueError("custom pretrain manifest must declare both train and val shards")
     expected_names = {entry["relative_path"] for entry in manifest_entries}
     actual_directory_entries = {entry.name for entry in data_root.iterdir()}
     if actual_directory_entries != {PRETRAIN_TEXT_PARQUET_MANIFEST, *expected_names}:
@@ -663,19 +624,25 @@ def pin_audited_raw_parquet_files(
     if len(expected_paths) != len(set(expected_paths)):
         raise ValueError("P0 data audit contains duplicate raw parquet paths")
     assert_exact_parquet_file_set(data_root, expected_paths)
+    split_paths = load_parquet_split_paths(data_root, parquet_paths=expected_paths)
+    audited_splits = {entry["relative_path"]: entry["split"] for entry in audit_entries}
+    declared_splits = {
+        Path(path).name: split for split, paths in split_paths.items() for path in paths
+    }
+    if declared_splits != audited_splits:
+        raise ValueError("Declared train/val paths differ from the P0 data audit")
     verified_signatures = {}
     for filepath in expected_paths:
         verify_file_contract(filepath, contracts[filepath], verified_signatures)
         contracts[filepath]["signature"] = verified_signatures[filepath]
     assert_exact_parquet_file_set(data_root, expected_paths)
+    if load_parquet_split_paths(data_root, parquet_paths=expected_paths) != split_paths:
+        raise RuntimeError("Declared train/val paths changed while pinning the corpus")
     directory_signature = stat_signature(os.stat(data_root))
     return {
         "data_root": str(data_root),
         "parquet_paths": tuple(expected_paths),
-        "split_paths": {
-            "train": tuple(select_parquet_paths(expected_paths, "train")),
-            "val": tuple(select_parquet_paths(expected_paths, "val")),
-        },
+        "split_paths": split_paths,
         "file_contracts": contracts,
         "directory_contract": {
             "data_root": str(data_root),

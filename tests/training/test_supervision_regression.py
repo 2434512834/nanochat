@@ -243,3 +243,23 @@ def test_rm_restores_backbone_reward_head_and_optimizer_before_next_update(tmp_p
     torch.testing.assert_close(
         resumed_optimizer.state_dict()["state"], optimizer.state_dict()["state"], rtol=0, atol=0
     )
+
+
+def test_dynamic_sampling_draw_ranges_are_bounded_and_replayable():
+    from scripts.rl.chat_rl import select_rollout_group
+
+    attempts = []
+
+    def rollout(draw):
+        attempts.append(draw)
+        return draw, {"reward_varies": draw == 7}
+
+    chosen, extra, exhausted = select_rollout_group(rollout, 2, 2)
+    assert attempts == [6, 7]
+    assert (chosen[0], extra, exhausted) == (7, 1, False)
+    attempts.clear()
+    chosen, extra, exhausted = select_rollout_group(rollout, 3, 2)
+    assert attempts == [9, 10, 11]
+    assert (chosen[0], extra, exhausted) == (11, 2, True)
+    chosen, extra, exhausted = select_rollout_group(rollout, 4, 0)
+    assert (chosen[0], extra, exhausted) == (4, 0, False)

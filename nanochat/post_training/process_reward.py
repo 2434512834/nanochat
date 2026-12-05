@@ -165,8 +165,8 @@ def _append_process_step(prefix, text):
     return f"{prefix.rstrip()}\n{text}" if prefix else text
 
 
-def normalize_process_records(path):
-    examples = []
+def iter_process_records(path):
+    found = False
     with open(path, encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
             if not line.strip():
@@ -200,22 +200,26 @@ def normalize_process_records(path):
                 example_id = str(
                     row.get("id", row.get("problem_id", f"{Path(path).stem}-{line_number}"))
                 )
-                examples.append(
-                    {
-                        "id": f"{example_id}:step{step_index}",
-                        "messages": messages,
-                        "response": response,
-                        "label": label,
-                        "audit_label": step.get("audit_label"),
-                        "trajectory": line_number,
-                        "has_prior_unverifiable_step": has_prior_unverifiable_step,
-                    }
-                )
+                found = True
+                yield {
+                    "id": f"{example_id}:step{step_index}",
+                    "messages": messages,
+                    "response": response,
+                    "label": label,
+                    "audit_label": step.get("audit_label"),
+                    "trajectory": line_number,
+                    "has_prior_unverifiable_step": has_prior_unverifiable_step,
+                }
                 if step.get("audit_label") is None:
                     has_prior_unverifiable_step = True
-    if not examples:
+    if not found:
         raise ValueError(f"{path}: no process reward examples")
-    return examples
+
+
+def normalize_process_records(path):
+    from nanochat.data_loaders.disk_rows import DiskRows
+
+    return DiskRows(iter_process_records(path)).freeze()
 
 
 def process_prompt_fingerprint(example):

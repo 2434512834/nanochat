@@ -10,7 +10,7 @@ from pathlib import Path
 from nanochat.data_loaders.dataset import (
     iter_parquet_paths_batched,
     list_parquet_files,
-    select_parquet_paths,
+    load_parquet_split_paths,
 )
 from nanochat.fingerprints import (
     canonical_json_sha256,
@@ -267,15 +267,15 @@ def _sample_split_documents(paths, *, seed):
 
 
 def dataset_eval_texts(data_dir):
-    paths = list_parquet_files(data_dir)
+    paths = load_parquet_split_paths(data_dir)
     # Cover deterministically shuffled row groups across the corpus instead of
     # labelling the first train/val row groups as representative held-out data.
     train_docs = _sample_split_documents(
-        select_parquet_paths(paths, "train"),
+        paths["train"],
         seed=0x544F4B,
     )
     val_docs = _sample_split_documents(
-        select_parquet_paths(paths, "val"),
+        paths["val"],
         seed=0x56414C,
     )
     texts = []

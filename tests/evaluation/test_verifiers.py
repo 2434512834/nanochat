@@ -55,3 +55,18 @@ def test_registry_enforces_online_safe_rules():
         DEFAULT_VERIFIER_REGISTRY.build(
             {"type": "regex", "pattern": "hello"}, online_safe_only=True
         )
+
+
+@pytest.mark.parametrize("candidate, expected", [
+    ("1+2*3", "7"), ("2^3", "8"), ("(1+2)*3", "9"), ("0.1 + 0.2", "3/10"),
+    ("-2^2", "-4"), ("(1/2)^-2", "4"), ("1.2e-3 + 0.0018", "0.003"), ("1,000 + 2", "1002"),
+])
+def test_math_answer_compares_bounded_arithmetic(candidate, expected):
+    binding = DEFAULT_VERIFIER_REGISTRY.build({"type": "math_answer", "expected": expected})
+    assert binding.verify("Compute", candidate).correct
+
+
+@pytest.mark.parametrize("candidate", ["1/0", "9**1000000000", "1e99999999", "sqrt(4)", "2//1", "2^0.5", "0,2"])
+def test_math_answer_rejects_unsupported_or_unbounded_arithmetic(candidate):
+    binding = DEFAULT_VERIFIER_REGISTRY.build({"type": "math_answer", "expected": "2"})
+    assert not binding.verify("Compute", candidate).correct
