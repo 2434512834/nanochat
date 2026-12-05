@@ -15,6 +15,8 @@ from data.parquet_records import iter_records
 from data.raw_records import iter_structured_rows
 from data.rl import prepare_rl_parquet
 from data.sft import prepare_sft_parquet
+from tasks.local_sft import LocalSFT
+from tasks.sft.sft_audit import ordered_records_fingerprint
 
 
 @pytest.mark.parametrize("suffix", [".csv", ".parquet", ".jsonl.gz", ".json"])
@@ -85,17 +87,62 @@ def test_dialogue_csv_to_stage_records(tmp_path):
     assert next(iter_records(output, stage="sft", source=output))[1] == {"messages": messages}
 
 
+def test_sft_fingerprint_matches_across_nested_json_csv_and_parquet(tmp_path):
+    messages = [
+        {"role": "user", "content": "计算\n1 + 2"},
+        {"role": "assistant", "content": "3", "reasoning_content": "  1 + 2 = 3"},
+    ]
+    options = {"truncation": "error"}
+    wrapped = tmp_path / "source.json"
+    row = {"messages": messages, "sft_options": options}
+    wrapped.write_text(json.dumps({"data": [row]}), encoding="utf-8")
+    direct = tmp_path / "direct.json"
+    direct.write_text(json.dumps(dict(row, data=[])), encoding="utf-8")
+    csv_path = tmp_path / "source.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerows([
+            ["messages", "sft_options"],
+            [json.dumps(messages), json.dumps(options)],
+        ])
+    expected = LocalSFT(wrapped).rows
+    for source in (wrapped, direct, csv_path):
+        output = source.with_suffix(f"{source.suffix}.parquet")
+        prepare_sft_parquet.main(["--input", str(source), "--output", str(output)])
+        actual = LocalSFT(output).rows
+        assert actual == expected
+        assert ordered_records_fingerprint(actual) == ordered_records_fingerprint(expected)
+
+
+@pytest.mark.parametrize(("converter", "row"), [
+    (prepare_sft_parquet, {"messages": [
+        {"role": "user", "content": "问题"}, {"role": "assistant", "content": "答案"},
+    ]}),
+    (prepare_rl_parquet, {"id": "math-1", "domain": "math", "prompt": "1 + 2 = ?",
+                          "verifier": {"type": "math_answer", "expected": "3"}}),
+])
+def test_ambiguous_json_wrappers_fail_before_publishing(tmp_path, converter, row):
+    source = tmp_path / "ambiguous.json"
+    source.write_text(json.dumps({"data": [], "train": [row]}), encoding="utf-8")
+    output = tmp_path / "output.parquet"
+    with pytest.raises(ValueError, match=r"ambiguous\.json: ambiguous JSON dataset wrappers"):
+        converter.main(["--input", str(source), "--output", str(output)])
+    assert not output.exists()
+
+
 def test_rl_csv_to_versioned_parquet(tmp_path):
     source = tmp_path / "tasks.csv"
     verifier = {"type": "math_answer", "expected": "3"}
+    process_checks = [{"target": "answer", "verifier": verifier}]
     with source.open("w", encoding="utf-8", newline="") as handle:
         csv.writer(handle).writerows([
-            ["id", "domain", "prompt", "verifier"],
-            ["math-1", "math", "1 + 2 = ?", json.dumps(verifier)],
+            ["id", "domain", "prompt", "verifier", "process_checks"],
+            ["math-1", "math", "1 + 2 = ?", json.dumps(verifier), json.dumps(process_checks)],
         ])
     output = tmp_path / "rl.parquet"
     prepare_rl_parquet.main(["--input", str(source), "--output", str(output)])
-    assert next(iter_records(output, stage="rl", source=output))[1]["verifier"] == verifier
+    row = next(iter_records(output, stage="rl", source=output))[1]
+    assert row["verifier"] == verifier
+    assert row["process_checks"] == process_checks
 
 
 @pytest.mark.parametrize("resume", [True, False])

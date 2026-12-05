@@ -9,8 +9,8 @@ from data.raw_records import (
     JSON_WRAPPERS,
     STRUCTURED_SUFFIXES,
     decode_csv_fields,
-    first_json_wrapper,
     iter_structured_rows,
+    unique_json_wrapper,
 )
 from data.text_cleaning import (
     DEFAULT_SFT_TEXT_PROFILE,
@@ -89,11 +89,11 @@ def iter_records(path, *, exclude_path=None, allow_raw_parquet=False):
 
 
 def _sft_json_wrapper(row, path):
-    key = first_json_wrapper(row)
-    if key is not None:
-        return key
     if has_any_key(row, MESSAGE_LIST_KEYS) or has_any_key(row, OUTPUT_KEYS):
         return None
+    key = unique_json_wrapper(row, source=path)
+    if key is not None:
+        return key
     raise ValueError(f"JSON file must contain an SFT record, list, or data/train/examples/rows: {path}")
 
 

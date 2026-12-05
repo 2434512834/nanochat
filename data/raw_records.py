@@ -16,8 +16,11 @@ _SPACE = b" \t\r\n"
 _MARKS = re.compile(rb'["\\{}\[\],:]')
 
 
-def first_json_wrapper(record):
-    return next((key for key in JSON_WRAPPERS if isinstance(record.get(key), list)), None)
+def unique_json_wrapper(record, *, source):
+    keys = [key for key in JSON_WRAPPERS if isinstance(record.get(key), list)]
+    if len(keys) > 1:
+        raise ValueError(f"{source}: ambiguous JSON dataset wrappers {keys}; keep exactly one wrapper field")
+    return keys[0] if keys else None
 
 
 def iter_parquet_rows(parquet):

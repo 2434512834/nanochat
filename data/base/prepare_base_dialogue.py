@@ -20,10 +20,10 @@ from data.raw_records import (
     JSON_WRAPPERS,
     STRUCTURED_SUFFIXES,
     decode_csv_fields,
-    first_json_wrapper,
     iter_json_rows,
     iter_table_rows,
     open_jsonl,
+    unique_json_wrapper,
 )
 from data.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
 from nanochat.data_quality.data_safety import scan_text_safety
@@ -82,7 +82,7 @@ def iter_records(path):
             handle, path, group_strings=True, wrappers=JSON_WRAPPERS,
             select_wrapper=lambda row: (
                 None if {"messages", "conversation", "instruction", "prompt"} & row.keys()
-                else first_json_wrapper(row)
+                else unique_json_wrapper(row, source=path)
             ),
         )
         for index, raw in enumerate(rows, 1):

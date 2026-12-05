@@ -9,8 +9,8 @@ from data.parquet_records import write_records
 from data.raw_records import (
     JSON_WRAPPERS,
     decode_csv_fields,
-    first_json_wrapper,
     iter_structured_rows,
+    unique_json_wrapper,
 )
 from nanochat.fingerprints import file_stat_identity
 from nanochat.report_artifacts import ensure_distinct_paths
@@ -27,7 +27,7 @@ def iter_input(path):
         else:
             for source, row in iter_structured_rows(
                 path, raw=raw, wrappers=JSON_WRAPPERS,
-                select_wrapper=lambda row: first_json_wrapper(row) if "domain" not in row else None,
+                select_wrapper=lambda row: unique_json_wrapper(row, source=path) if "domain" not in row else None,
             ):
                 if suffix == ".csv":
                     decode_csv_fields(row, ("verifier", "process_checks", "metadata"), source=source)
