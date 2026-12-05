@@ -595,6 +595,20 @@ parser.add_argument(
     action="store_true",
     help="resume loop/optimizer state from --model-source=rl --model-step",
 )
+def summarize_sampling_logprob_audit(diff_sum, diff_max, nonfinite, token_count, *, ddp):
+    if ddp:
+        dist.all_reduce(diff_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(diff_max, op=dist.ReduceOp.MAX)
+        dist.all_reduce(nonfinite, op=dist.ReduceOp.SUM)
+    nonfinite_count = int(nonfinite.item())
+    return {
+        "sampling_logprob_max_abs_diff": None if nonfinite_count else diff_max.item(),
+        "sampling_logprob_mean_abs_diff": None if nonfinite_count else diff_sum.item() / token_count,
+        "sampling_logprob_count": token_count,
+        "sampling_logprob_nonfinite_count": nonfinite_count,
+    }
+
+
 def main(resources):
     args = parser.parse_args()
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
@@ -1112,6 +1126,7 @@ def main(resources):
         prefix_length = len(tokens)
         generated_token_sequences = []
         masks = []
+        sampled_logprobs = []
         sampling_step = 0
         remaining_samples = args.num_samples
         while remaining_samples > 0:
@@ -1132,13 +1147,15 @@ def main(resources):
                 "top_k": args.top_k,
                 "seed": seed,
             }
-            generated_batch, masks_batch = engine.generate_batch(
+            generated_batch, masks_batch, logprobs_batch = engine.generate_batch(
                 tokens,
                 include_terminal_tokens=True,
+                return_logprobs=True,
                 **generation_kwargs,
             )
             generated_token_sequences.extend(generated_batch)
             masks.extend(masks_batch)
+            sampled_logprobs.extend(logprobs_batch)
             remaining_samples -= current_batch_size
             sampling_step += 1
 
@@ -1228,6 +1245,17 @@ def main(resources):
         inputs = ids[:, :-1]
         targets = ids[:, 1:].clone()
         targets[~mask_ids[:, 1:]] = -1
+        padded_logprobs = [
+            row + [0.0] * (max_length - len(row)) for row in sampled_logprobs
+        ]
+        sampling_logprobs = host_to_device_tensor(
+            padded_logprobs,
+            dtype=torch.float32,
+            device=device,
+            pin_memory=args.pinned_host_transfer,
+            non_blocking=args.pinned_host_transfer,
+        )[:, 1:]
+        sampling_logprobs.masked_fill_(~mask_ids[:, 1:], 0.0)
         verifier_rewards_tensor = host_to_device_tensor(
             verifier_rewards,
             dtype=torch.float,
@@ -1278,6 +1306,7 @@ def main(resources):
             targets,
             training_rewards_tensor,
             advantages,
+            sampling_logprobs,
             {
                 "mean_mixed_reward_pre_normalization": mixed_mean,
                 "mean_training_reward": training_mean,
@@ -2040,6 +2069,7 @@ def main(resources):
                 targets_all,
                 rewards_all,
                 advantages_all,
+                sampling_logprobs_all,
                 rollout_quality,
             ) = get_rollout(global_draw_index)
             valid_mask_all = targets_all >= 0
@@ -2061,6 +2091,7 @@ def main(resources):
                     advantages=advantages_all,
                     valid_mask=valid_mask_all,
                     returns=returns_all.detach(),
+                    sampling_logprobs=sampling_logprobs_all,
                 )
             )
             local_valid_tokens += valid_mask_all.sum().detach()
@@ -2099,20 +2130,24 @@ def main(resources):
         if ddp:
             dist.all_reduce(global_valid_tokens, op=dist.ReduceOp.SUM)
             dist.all_reduce(global_replay_sequences, op=dist.ReduceOp.SUM)
-        if global_valid_tokens.item() <= 0:
+        global_valid_token_count = int(global_valid_tokens.item())
+        if global_valid_token_count <= 0:
             raise RuntimeError("RL rollout has no supervised response tokens")
         if global_replay_sequences.item() <= 0:
             raise RuntimeError("RL rollout buffer has no replay sequences")
         # Pre-normalize the token-level policy and sequence-level critic objectives
         # by their own global denominators. Both replicated policy backends and the
         # separate critic then share one explicit cross-rank gradient average.
-        policy_gradient_scale = ddp_world_size / int(global_valid_tokens.item())
+        policy_gradient_scale = ddp_world_size / global_valid_token_count
         critic_gradient_scale = ddp_world_size / int(global_replay_sequences.item())
         replay_minibatch_size = args.rollout_minibatch_size or args.device_batch_size
         model.train()
         if value_head is not None:
             value_head.train()
         local_policy_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        logprob_diff_sum = torch.zeros((), device=device, dtype=torch.float32)
+        logprob_diff_max = torch.zeros_like(logprob_diff_sum)
+        nonfinite_logprobs = torch.zeros((), device=device, dtype=torch.long)
         for batch in rollout_buffer.minibatches(replay_minibatch_size):
             logp = -model(
                 batch.inputs,
@@ -2121,6 +2156,12 @@ def main(resources):
                 loss_impl=args.loss_impl,
                 loss_chunk_size=args.loss_chunk_size,
             ).view_as(batch.inputs)
+            abs_diff = (logp.detach().float() - batch.sampling_logprobs).abs()
+            finite = torch.isfinite(abs_diff)
+            nonfinite_logprobs += (batch.valid_mask & ~finite).sum()
+            abs_diff.masked_fill_(~(batch.valid_mask & finite), 0.0)
+            logprob_diff_sum += abs_diff.sum()
+            logprob_diff_max = torch.maximum(logprob_diff_max, abs_diff.amax())
             sampled_log_ratio = None
             approximate_kl = None
             effective_advantages = batch.advantages
@@ -2170,6 +2211,27 @@ def main(resources):
             loss.backward()
             local_policy_loss_sum -= pg_obj.detach().float()
 
+        audit_metrics = summarize_sampling_logprob_audit(
+            logprob_diff_sum, logprob_diff_max, nonfinite_logprobs, global_valid_token_count, ddp=ddp
+        )
+        nonfinite_count = audit_metrics["sampling_logprob_nonfinite_count"]
+        profile.write(
+            "sampling_logprob_audit",
+            step=update_index,
+            rollout_batch=rollout_batch_index,
+            **audit_metrics,
+        )
+        if nonfinite_count:
+            wandb_log({"step": update_index, "rollout_batch": rollout_batch_index, **audit_metrics})
+            raise RuntimeError(
+                f"RL sampling log probability audit found {nonfinite_count} non-finite token positions"
+            )
+        audit_summary = (
+            f" | Sampling logprob diff max={audit_metrics['sampling_logprob_max_abs_diff']:.3g}"
+            f" mean={audit_metrics['sampling_logprob_mean_abs_diff']:.3g}"
+            f" tokens={global_valid_token_count}"
+        )
+
         global_replay_valid_tokens = local_replay_valid_tokens.clone()
         global_informative_groups = torch.tensor(informative_groups, dtype=torch.long, device=device)
         global_effective_signal_groups = torch.tensor(
@@ -2192,7 +2254,6 @@ def main(resources):
             dist.all_reduce(global_value_loss_count, op=dist.ReduceOp.SUM)
             dist.all_reduce(local_policy_loss_sum, op=dist.ReduceOp.SUM)
 
-        global_valid_token_count = int(global_valid_tokens.item())
         rollout_batches_consumed += 1
         total_sampled_response_tokens_seen += global_valid_token_count
         if all_ranks_nonfinite(has_nonfinite_grad(), device=device, distributed=ddp):
@@ -2209,7 +2270,7 @@ def main(resources):
         global_replay_valid_token_count = int(global_replay_valid_tokens.item())
         if global_replay_valid_token_count <= 0:
             raise RuntimeError("RL update produced no replay tokens")
-        if global_replay_valid_token_count != int(global_valid_tokens.item()):
+        if global_replay_valid_token_count != global_valid_token_count:
             raise RuntimeError("one-pass update token count differs from the sampled rollout")
         mean_policy_loss = (local_policy_loss_sum / global_replay_valid_tokens).item()
         mean_kl = (
@@ -2310,6 +2371,7 @@ def main(resources):
                     "step": update_index,
                     "rollout_batch": rollout_batch_index,
                     **trajectory_metrics,
+                    **audit_metrics,
                     "zero_signal_batch_skipped": 1,
                     "consecutive_zero_signal_batches": consecutive_zero_signal_batches,
                     "reward": mean_mixed_reward_pre_normalization,
@@ -2340,6 +2402,7 @@ def main(resources):
                 f"Skipped rollout batch {rollout_batch_index}: no policy/KL/critic gradient "
                 f"signal ({consecutive_zero_signal_batches}/"
                 f"{args.max_consecutive_zero_signal_batches} consecutive); optimizer unchanged"
+                f"{audit_summary}"
             )
             if args.adaptive_kl and mean_kl is not None:
                 previous_kl_coef = current_kl_coef
@@ -2435,10 +2498,11 @@ def main(resources):
             f"| Advantage signal: {advantage_signal_rate:.4f} "
             f"| Effective signal: {effective_signal_rate:.4f} "
             f"| Average completion length: {mean_completion_length:.2f}"
-            f"{kl_summary}{value_summary}{hacking_summary}{trend_summary}"
+            f"{kl_summary}{value_summary}{hacking_summary}{trend_summary}{audit_summary}"
         )
         log_payload = {
             **trajectory_metrics,
+            **audit_metrics,
             "step": update_index,
             "rollout_batch": rollout_batch_index,
             # ``reward`` is retained as a compatibility alias for existing profile

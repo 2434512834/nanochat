@@ -13,6 +13,7 @@ class RolloutBatch:
     advantages: torch.Tensor
     valid_mask: torch.Tensor
     returns: torch.Tensor | None = None
+    sampling_logprobs: torch.Tensor | None = None
 
     def __post_init__(self):
         if self.inputs.ndim != 2 or self.targets.shape != self.inputs.shape:
@@ -41,6 +42,12 @@ class RolloutBatch:
             raise ValueError("returns must be floating point")
         if self.returns is not None and not torch.isfinite(self.returns).all():
             raise ValueError("returns must contain only finite values")
+        # RL checks finiteness collectively before stepping the optimizer.
+        if self.sampling_logprobs is not None and (
+            self.sampling_logprobs.shape != self.targets.shape
+            or not self.sampling_logprobs.is_floating_point()
+        ):
+            raise ValueError("sampling_logprobs must be floating point and match targets shape")
         tensors = {
             "inputs": self.inputs,
             "targets": self.targets,
@@ -48,6 +55,7 @@ class RolloutBatch:
             "advantages": self.advantages,
             "valid_mask": self.valid_mask,
             "returns": self.returns,
+            "sampling_logprobs": self.sampling_logprobs,
         }
         devices = {value.device for value in tensors.values() if value is not None}
         if len(devices) != 1:
@@ -70,6 +78,9 @@ class RolloutBatch:
             advantages=self.advantages[start:stop],
             valid_mask=self.valid_mask[start:stop],
             returns=None if self.returns is None else self.returns[start:stop],
+            sampling_logprobs=(
+                None if self.sampling_logprobs is None else self.sampling_logprobs[start:stop]
+            ),
         )
 
 
@@ -89,6 +100,7 @@ class RolloutBuffer:
                 "advantages",
                 "valid_mask",
                 "returns",
+                "sampling_logprobs",
             ):
                 reference_value = getattr(reference, name)
                 value = getattr(batch, name)
@@ -142,6 +154,11 @@ class RolloutBuffer:
             valid_mask=torch.cat(
                 [right_pad(batch.valid_mask, False) for batch in self._batches],
                 dim=0,
+            ),
+            sampling_logprobs=(
+                None
+                if self._batches[0].sampling_logprobs is None
+                else torch.cat([right_pad(batch.sampling_logprobs, 0.0) for batch in self._batches])
             ),
             returns=(
                 None

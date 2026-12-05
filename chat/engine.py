@@ -268,8 +268,10 @@ def sample_next_token(
     exempt_token_ids=None,
     token_counts=None,
     logits_softcap=0.0,
+    *,
+    return_logprobs=False,
 ):
-    """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
+    """Sample next tokens of shape (B, 1), optionally with log probabilities."""
     if (
         not isinstance(temperature, (int, float))
         or isinstance(temperature, bool)
@@ -307,7 +309,19 @@ def sample_next_token(
     )
     logits = apply_logits_softcap(logits, logits_softcap=logits_softcap)
     if temperature == 0.0:
+        if return_logprobs:
+            raise ValueError("return_logprobs requires a positive temperature")
         return torch.argmax(logits, dim=-1, keepdim=True)
+    def sample(probs, token_ids=None):
+        indices = torch.multinomial(probs, num_samples=1, generator=rng)
+        tokens = indices if token_ids is None else token_ids.gather(-1, indices)
+        if return_logprobs:
+            # multinomial normalizes its weights, including softmax rounding.
+            chosen = probs.gather(-1, indices).float()
+            total = probs.sum(dim=-1, keepdim=True, dtype=torch.float32)
+            return tokens, chosen.log() - total.log()
+        return tokens
+
     # Fast sampling path: compute on top-k candidate set first, then apply
     # optional top-p filtering inside that subset.
     top_k_count = None if top_k is None else min(int(top_k), logits.size(-1))
@@ -316,8 +330,7 @@ def sample_next_token(
         if top_p is None or top_p == 1.0:
             local_scores = topk_scores / temperature
             probs = F.softmax(local_scores, dim=-1)
-            local_samples = torch.multinomial(probs, num_samples=1, generator=rng)
-            return topk_indices.gather(-1, local_samples)
+            return sample(probs, topk_indices)
 
         # Apply nucleus filtering on the top-k subset, then sample only inside it.
         local_scores = topk_scores / temperature
@@ -333,11 +346,10 @@ def sample_next_token(
         )
         local_scores = local_scores.masked_fill(remove_local, float("-inf"))
         local_probs = F.softmax(local_scores, dim=-1)
-        local_samples = torch.multinomial(local_probs, num_samples=1, generator=rng)
-        return topk_indices.gather(-1, local_samples)
+        return sample(local_probs, topk_indices)
     logits = filter_logits(logits / temperature, top_k=top_k, top_p=top_p)
     probs = F.softmax(logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1, generator=rng)
+    return sample(probs)
 
 
 # -----------------------------------------------------------------------------
@@ -445,13 +457,18 @@ class Engine:
         stop_token_ids=None,
         seed=42,
         prefill_chunk_size=None,
+        *,
+        return_logprobs=False,
     ):
         """Stream fixed-width token columns after one shared prompt prefill.
 
         Once one row completes, later columns retain its terminal token with a
         zero mask as a shape-preserving placeholder; no new token is sampled or
-        appended for that row.
+        appended for that row. With return_logprobs, a third column contains
+        sampled log probabilities and zeroes for placeholders.
         """
+        if return_logprobs and temperature == 0.0:
+            raise ValueError("return_logprobs requires a positive temperature")
         if (
             not isinstance(tokens, list)
             or not tokens
@@ -569,7 +586,7 @@ class Engine:
             # Sample only rows which have not reached a terminal token. logits
             # and kv_cache_decode are compacted to this same active-row order.
             active_states = [row_states[row] for row in active_rows]
-            next_ids = sample_next_token(
+            sampled = sample_next_token(
                 logits,
                 rng,
                 temperature=temperature,
@@ -581,8 +598,16 @@ class Engine:
                 logits_softcap=logits_softcap,
                 exempt_token_ids=penalty_exempt_tokens,
                 token_counts=[state.token_counts for state in active_states],
+                **({"return_logprobs": True} if return_logprobs else {}),
             )  # (num_active_rows, 1)
-            sampled_tokens = next_ids[:, 0].tolist()
+            if return_logprobs:
+                next_ids, logprobs = sampled
+                # Float64 preserves both token IDs and float32 logprobs in one host transfer.
+                sampled_rows = torch.cat((next_ids.double(), logprobs.double()), dim=1).tolist()
+                sampled_tokens = [int(token) for token, _ in sampled_rows]
+                logprob_column = [0.0] * num_samples
+            else:
+                sampled_tokens = sampled[:, 0].tolist()
 
             # Preserve the public fixed-width stream shape. Rows which already
             # completed repeat their terminal token with mask=0 as a placeholder;
@@ -600,6 +625,8 @@ class Engine:
                 token_masks[row] = 1
                 next_token = sampled_tokens[active_index]
                 token_column[row] = next_token
+                if return_logprobs:
+                    logprob_column[row] = sampled_rows[active_index][1]
                 # Update the incremental sampling-penalty state.
                 state.token_counts[next_token] += 1
                 # Terminal ids end the row and remain visible to the streaming
@@ -614,7 +641,10 @@ class Engine:
             if any(token is None for token in token_column):
                 raise RuntimeError("generation row state did not produce a stream token")
             # Yield the token column
-            yield token_column, token_masks
+            if return_logprobs:
+                yield token_column, token_masks, logprob_column
+            else:
+                yield token_column, token_masks
             num_generated += 1
 
             # The last sampled token is already the requested output. Do not
@@ -639,12 +669,13 @@ class Engine:
         num_samples=1,
         *,
         include_terminal_tokens=False,
+        return_logprobs=False,
         stop_token_ids=None,
         **kwargs,
     ):
         """
         Non-streaming batch generation that just returns the final token sequences.
-        Returns a list of token sequences (list of lists of ints).
+        Returns token sequences and masks, optionally with aligned log probabilities.
         Terminal tokens are omitted by default for user-facing text. Policy
         training can request them so the sampled stop action retains its
         log-probability in the objective.
@@ -657,23 +688,28 @@ class Engine:
         results = [tokens.copy() for _ in range(num_samples)]
         masks = [[0] * len(tokens) for _ in range(num_samples)]
         completed = [False] * num_samples
-        for token_column, token_masks in self.generate(
+        sampled_logprobs = [[0.0] * len(tokens) for _ in range(num_samples)] if return_logprobs else None
+        for column in self.generate(
             tokens,
             num_samples,
             stop_token_ids=stop_token_ids,
+            **({"return_logprobs": True} if return_logprobs else {}),
             **kwargs,
         ):
+            token_column, token_masks = column[:2]
             for i, (token, mask) in enumerate(zip(token_column, token_masks, strict=False)):
                 if not completed[i]:
                     if token in terminal_tokens:
                         completed[i] = True
-                        if include_terminal_tokens:
-                            results[i].append(token)
-                            masks[i].append(mask)
-                    else:
-                        results[i].append(token)
-                        masks[i].append(mask)
+                        if not include_terminal_tokens:
+                            continue
+                    results[i].append(token)
+                    masks[i].append(mask)
+                    if sampled_logprobs is not None:
+                        sampled_logprobs[i].append(column[2][i])
             # Stop if all rows are completed
             if all(completed):
                 break
+        if sampled_logprobs is not None:
+            return results, masks, sampled_logprobs
         return results, masks
