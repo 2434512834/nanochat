@@ -287,3 +287,50 @@ def test_rl_parquet_preserves_verifier_and_task_data(tmp_path):
     assert task.rows == MultiDomainTask(source).rows
     assert task.evaluate(task[0], "3")
     assert not task.evaluate(task[0], "4")
+
+@pytest.mark.parametrize("digest_kind", ["sha256", "git_blob_sha1", "size"])
+def test_download_retry_resumes_only_with_authenticated_digest(tmp_path, monkeypatch, digest_kind):
+    body = b"abcdefgh"
+    record = {"path": "fixture.jsonl", "size": len(body)}
+    if digest_kind == "sha256":
+        record["sha256"] = hashlib.sha256(body).hexdigest()
+    elif digest_kind == "git_blob_sha1":
+        record["git_blob_sha1"] = hashlib.sha1(b"blob 8\0" + body, usedforsecurity=False).hexdigest()
+
+    class Interrupted(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": "8"}
+
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError("simulated connection loss")
+            return super().read(3)
+
+    requests = []
+
+    def open_fixture(url, headers, timeout, method):
+        requests.append(headers.get("Range"))
+        if len(requests) == 1:
+            return Interrupted(body)
+        if digest_kind == "size":
+            response = io.BytesIO(body)
+            response.status = 200
+            response.headers = {"Content-Length": "8"}
+        else:
+            response = io.BytesIO(body[3:])
+            response.status = 206
+            response.headers = {"Content-Range": "bytes 3-7/8", "Content-Length": "5"}
+        return response
+
+    monkeypatch.setattr(downloader, "_open_url", open_fixture)
+    resolve = "https://huggingface.co/{path}"
+    with pytest.raises(OSError, match="simulated connection loss"):
+        downloader._download_one(record, tmp_path, {}, 1, resolve)
+    assert not (tmp_path / record["path"]).exists()
+    assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == (
+        "done" if digest_kind == "size" else "resumed"
+    )
+    assert requests == [None, None if digest_kind == "size" else "bytes=3-"]
+    assert (tmp_path / record["path"]).read_bytes() == body
+    assert downloader._download_one(record, tmp_path, {}, 1, resolve)[1] == "skip"
+    assert len(requests) == 2

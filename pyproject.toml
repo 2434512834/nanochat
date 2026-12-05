@@ -119,7 +119,17 @@ exclude = ["nanochat.tokenizer.rustbpe*"]
 namespaces = true
 
 [tool.pytest.ini_options]
+addopts = "--strict-markers"
+testpaths = ["tests"]
 pythonpath = ["tests"]
+markers = [
+    "unit: isolated behavior and numerical checks",
+    "integration: exercises multiple repository components",
+    "system: runs service or download integration against local fixtures",
+    "gpu: requires real CUDA execution",
+    "slow: excluded from the pull-request smoke gate",
+    "network: explicitly allows external network access",
+]
 
 [tool.setuptools.package-data]
 "data.acquisition" = ["workbook_datasets.json"]

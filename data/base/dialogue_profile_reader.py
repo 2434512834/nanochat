@@ -15,6 +15,7 @@ def array_items(handle, chunk):
     item = bytearray()
     in_string = escaped = closed = had_item = False
     depth = 0
+    previous = -1
     chunk = chunk or handle.read(65536)
     while chunk:
         start = 0

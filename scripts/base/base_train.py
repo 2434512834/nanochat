@@ -876,6 +876,11 @@ def main(resources):
     if resume_selectors > 1:
         parser.error("--resume-from-step, --resume-latest, and --resume-best are mutually exclusive")
     resuming = resume_selectors == 1
+    if resuming and COMPUTE_DTYPE == torch.float16:
+        parser.error(
+            "BASE state/cursor resume is unavailable for fp16 because GradScaler state "
+            "is not checkpointed; use bf16/fp32 or start a new lineage"
+        )
     optimizer_impl_explicit = cli_option_was_provided("--optimizer-impl")
     adamw_lr_explicit = cli_option_was_provided("--adamw-lr")
     adamw_fused_explicit = cli_option_was_provided("--adamw-fused")
@@ -2528,11 +2533,6 @@ def main(resources):
     # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
     scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
     if scaler is not None:
-        if resuming:
-            raise ValueError(
-                "BASE state/cursor resume is unavailable for fp16 because GradScaler state "
-                "is not checkpointed; use bf16/fp32 or start a new lineage"
-            )
         print0("GradScaler enabled for fp16 training")
 
     # -----------------------------------------------------------------------------

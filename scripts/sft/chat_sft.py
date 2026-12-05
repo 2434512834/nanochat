@@ -142,6 +142,19 @@ def validate_sft_resume_contract(saved, current):
     validate_training_contract(saved, current, ignored_paths=("configuration.load_optimizer",))
 
 
+def reduce_sft_supervised_loss(local_loss_sum, local_valid_tokens, *, distributed):
+    """Reduce an accumulation window by its global supervised-token count."""
+    global_loss_sum = local_loss_sum.clone()
+    global_valid_tokens = local_valid_tokens.clone()
+    if distributed:
+        dist.all_reduce(global_loss_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(global_valid_tokens, op=dist.ReduceOp.SUM)
+    supervised_tokens = int(global_valid_tokens.item())
+    if supervised_tokens <= 0:
+        raise RuntimeError("SFT accumulation window contains no supervised assistant tokens")
+    return global_loss_sum / global_valid_tokens, global_valid_tokens, supervised_tokens
+
+
 def select_sft_conversation(buffer, remaining, *, row_has_conversation, isolate_conversations):
     """Select a whole conversation, or return -1 and let the loader pad the row."""
     if isolate_conversations:
@@ -553,6 +566,11 @@ def main(resources):
         parser.error("--num-iterations must be -1 or positive")
     if args.resume and (args.model_source != "sft" or not args.load_optimizer):
         parser.error("--resume requires --model-source=sft and --load-optimizer=1")
+    if args.resume and COMPUTE_DTYPE == torch.float16:
+        parser.error(
+            "exact SFT resume is unavailable for fp16 because GradScaler state "
+            "is not checkpointed; use bf16/fp32 or start a new lineage"
+        )
     if args.chatcore_max_cat == 0 or args.chatcore_max_cat < -1:
         parser.error("--chatcore-max-cat must be -1 or positive")
     if args.loss_impl == "liger_fused":
@@ -1064,11 +1082,6 @@ def main(resources):
     # GradScaler for fp16 training (bf16/fp32 don't need it)
     scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
     if scaler is not None:
-        if args.resume:
-            raise ValueError(
-                "exact SFT resume is unavailable for fp16 because GradScaler state "
-                "is not checkpointed; use bf16/fp32 or start a new lineage"
-            )
         print0("GradScaler enabled for fp16 training")
 
     # SFT data mixture and DataLoader
@@ -2055,15 +2068,9 @@ def main(resources):
             synchronized_progress = progress_tensor.item()
         progress = max(progress, synchronized_progress)
         batch_fingerprint = "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
-        global_loss_sum = local_loss_sum.clone()
-        global_valid_tokens = local_valid_tokens.clone()
-        if is_ddp_initialized():
-            dist.all_reduce(global_loss_sum, op=dist.ReduceOp.SUM)
-            dist.all_reduce(global_valid_tokens, op=dist.ReduceOp.SUM)
-        supervised_tokens = int(global_valid_tokens.item())
-        if supervised_tokens <= 0:
-            raise RuntimeError("SFT accumulation window contains no supervised assistant tokens")
-        train_loss = global_loss_sum / global_valid_tokens
+        train_loss, global_valid_tokens, supervised_tokens = reduce_sft_supervised_loss(
+            local_loss_sum, local_valid_tokens, distributed=is_ddp_initialized()
+        )
         # step the optimizer
         lrm = get_lr_multiplier(
             progress,

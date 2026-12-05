@@ -19,7 +19,12 @@ import torch
 from chat.continuous_batching import ContinuousBatchingEngine
 from chat.engine import Engine
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, print0
-from nanochat.model.flash_attention import attention_backend, available_attention_backends
+from nanochat.model.flash_attention import (
+    attention_backend,
+    available_attention_backends,
+    can_use_fa3_for,
+    trace_attention_dispatch,
+)
 from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
 from nanochat.runtime.paths import get_base_dir
 from tasks.eval_artifacts import (
@@ -424,31 +429,28 @@ def main(argv=None):
     try:
         available_backends = set(available_attention_backends())
         for backend in attention_backends:
+            unavailable = None
             if backend == "triton":
-                print0(
-                    "Attention backend triton: unavailable (no Triton attention kernel is shipped)"
+                unavailable = "no Triton attention kernel is shipped"
+            elif backend == "fa2":
+                unavailable = "this generation sweep requires a KV-cache kernel; FA2 only supports full attention here"
+            elif backend != "auto" and backend not in available_backends:
+                unavailable = f"backend is not available; available={sorted(available_backends)}"
+            elif backend == "fa3" and (
+                getattr(model.config, "global_attention_tokens", 0)
+                or not can_use_fa3_for(
+                    device=device, dtype=model.compute_dtype,
+                    head_dim=model.config.n_embd // model.config.n_head,
                 )
-                for batch_size in batch_sizes:
-                    sweep.append(
-                        {
-                            "attention_backend": backend,
-                            "status": "unavailable",
-                            "reason": "no Triton attention kernel is shipped",
-                            "batch_size": batch_size,
-                        }
-                    )
-                continue
-            if backend != "auto" and backend not in available_backends:
-                print0(f"Attention backend {backend}: unavailable on this runtime")
-                for batch_size in batch_sizes:
-                    sweep.append(
-                        {
-                            "attention_backend": backend,
-                            "status": "unavailable",
-                            "reason": f"backend is not available; available={sorted(available_backends)}",
-                            "batch_size": batch_size,
-                        }
-                    )
+                or (args.continuous_batching and args.kv_page_size % 256)
+            ):
+                unavailable = "the device, dtype, attention mask or KV page size is ineligible for FA3"
+            if unavailable:
+                print0(f"Attention backend {backend}: unavailable ({unavailable})")
+                sweep.extend(
+                    dict(attention_backend=backend, status="unavailable", reason=unavailable, batch_size=size)
+                    for size in batch_sizes
+                )
                 continue
             with attention_backend(backend):
                 for batch_size in batch_sizes:
@@ -457,20 +459,21 @@ def main(argv=None):
                         f"Benchmark backend={backend} batch={batch_size} | continuous={args.continuous_batching} "
                         f"| kv=compute | prompt_tokens={len(prompt_tokens)}"
                     )
-                    row = benchmark_variant(
-                        active_engine,
-                        prompt_tokens,
-                        batch_size=batch_size,
-                        args=args,
-                        device=device,
-                    )
-                    row["attention_backend"] = backend
-                    row["status"] = "measured"
-                    if backend == "fa2":
-                        row["attention_backend_note"] = (
-                            "FA2 is used for eligible full-context calls; the current KV-cache "
-                            "adapter remains on the SDPA correctness path."
+                    with trace_attention_dispatch() as routes:
+                        row = benchmark_variant(
+                            active_engine,
+                            prompt_tokens,
+                            batch_size=batch_size,
+                            args=args,
+                            device=device,
                         )
+                    row["attention_backend"] = backend
+                    row["attention_routes"] = sorted(routes)
+                    used_sdpa = any(route.endswith("_sdpa") for route in routes)
+                    row["attention_sdpa_fallback"] = backend == "auto" and used_sdpa
+                    row["status"] = "measured" if routes else "unavailable"
+                    if not routes:
+                        row["reason"] = "no attention calls were observed"
                     row["kv_cache_dtype"] = "compute"
                     row["continuous_batching"] = args.continuous_batching
                     sweep.append(row)

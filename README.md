@@ -866,26 +866,33 @@ oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybri
 - `tasks.runtime_bench`：在真实 checkpoint/硬件上比较 compute KV 的 batch/backend 性能。报告默认写入 `/mnt/d/data/chat/benchmarks`。
 - `configs/*.example.json`：中文优先 SFT 数据混合、基线对照、最多两个架构候选的 shortlist，以及 P0 清单 schema 示例；业务配置复制到 `/mnt/d/data/chat` 使用。P0 实际清单应由 `tasks.p0_manifest_cli freeze` 生成，不能把空示例直接用于评测。
 
-项目测试位于 `/mnt/d/data/chat/tests`，包含 `unittest.TestCase` 与 pytest 风格
-函数，统一由 pytest 收集，避免 `unittest discover` 漏掉顶层 `test_*` 函数。
-源码仓库不保存测试缓存、临时目录或虚拟环境。首次安装测试依赖可使用
-`uv sync --extra cpu --extra dev`（GPU 环境把 `cpu` 改为 `gpu`）：
+仓库内置回归位于 `tests/`。从仓库根目录安装锁定依赖后运行，测试语料与 checkpoint 均由测试在临时目录生成。
 
 ```bash
-cd /mnt/d/data/chat/tests && sha256sum -c SUITE.sha256
-cd /mnt/d/Python/chat/nanochat
+uv sync --locked --extra cpu --extra dev --extra eval
+uv run --no-sync python -m pytest -q tests -m "not (gpu or network)"
+uv run --no-sync python -m pytest -q tests -m unit
+uv run --no-sync python -m pytest -q tests -m integration
+uv run --no-sync python -m pytest -q tests -m system
+uv run --no-sync ruff check --select E9,F63,F7,F82
 
-NANOCHAT_REPO_ROOT=/mnt/d/Python/chat/nanochat \
-PYTHONPATH=/mnt/d/Python/chat/nanochat \
-PYTHONPYCACHEPREFIX=/mnt/d/data/chat/pycache \
-uv run --extra cpu --extra dev python -m pytest -q \
-  --rootdir=/mnt/d/data/chat \
-  -o cache_dir=/mnt/d/data/chat/.pytest_cache \
-  --basetemp=/mnt/d/data/chat/pytest-tmp \
-  /mnt/d/data/chat/tests
-
-uv run --extra dev ruff format --check nanochat scripts tasks
-uv run --extra dev ruff check nanochat scripts tasks
+# 在实际 CUDA 环境运行；没有任何通过的 CUDA 测试会使门禁失败
+uv sync --locked --extra gpu --extra dev --extra eval
+uv run --no-sync python -m pytest -q tests -m gpu --require-gpu -rs
 ```
+
+用 `--junitxml=reports/cpu.xml --gate-report=reports/cpu.json` 输出逐用例结果、提交号和运行环境。
+GitHub Actions 在 PR 上运行离线基础门禁，夜间加入系统用例。CUDA 门禁通过 `workflow_dispatch`
+的 `run_gpu` 选项派到已配置的自托管 CUDA runner。未执行的 CUDA 门禁和不可用的原生 Attention
+分别通过工作流摘要和 pytest 跳过原因标出。
+
+恢复测试使用 FP32/BF16 支持路径。BASE 测试先生成通过完整审计的微型语料，
+连续训练和中断后恢复沿用同一个总步数与 LR 计划。CUDA 的 FP16 单步验证与精确恢复分开，
+因为 BASE/SFT 尚未保存 GradScaler 状态，DPO/RM/RL 的 FP16 训练入口会拒绝。
+
+PRM 验证报告把等宽分箱 ECE 和 Brier 分数放在校准字段下。排序字段记录
+Average Precision（阶梯积分，按相同概率合并阈值）、Precision 和 Recall。
+Precision/Recall 默认用 0.5；空样本、分母为零或要求双类的指标缺少类别时，
+相应指标输出 `null`。校准计算保留软标签，排序使用 0.5 划分目标类别。
 
 所有入口都可以先执行 `python -m <模块> --help` 做参数级检查。真正的训练、量化和部署验收仍需要对应的数据、已通过门禁的分词器、模型 checkpoint 与目标硬件。

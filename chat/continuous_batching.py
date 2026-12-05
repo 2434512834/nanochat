@@ -479,7 +479,9 @@ class ContinuousBatchingEngine:
         barrier.set()
         return released_at
 
-    def generate(self, tokens, **kwargs):
+    def generate(self, tokens, num_samples=1, **kwargs):
+        if type(num_samples) is not int or num_samples != 1:
+            raise ValueError("continuous streaming requires num_samples=1; use generate_batch for multiple samples")
         handle = self.submit(tokens, **kwargs)
         try:
             yield from handle

@@ -720,15 +720,21 @@ class ChatSession:
             "stop_token_ids": stop_token_ids,
         }
         stop_tokens = self._resolved_stop_tokens(stop_token_ids)
-        for token_column, _token_masks in self.engine.generate(prompt_tokens, **generate_kwargs):
-            raw_token = token_column[0]
-            is_terminal = raw_token in stop_tokens
-            token = self.assistant_end if is_terminal else raw_token
-            response_tokens.append(token)
-            token_text = stream_decoder.finish() if is_terminal else stream_decoder.push(token)
-            yield token, token_text
-            if is_terminal:
-                break
+        generation = self.engine.generate(prompt_tokens, **generate_kwargs)
+        try:
+            for token_column, _token_masks in generation:
+                raw_token = token_column[0]
+                is_terminal = raw_token in stop_tokens
+                token = self.assistant_end if is_terminal else raw_token
+                response_tokens.append(token)
+                token_text = stream_decoder.finish() if is_terminal else stream_decoder.push(token)
+                yield token, token_text
+                if is_terminal:
+                    break
+        finally:
+            close_generation = getattr(generation, "close", None)
+            if callable(close_generation):
+                close_generation()
 
         if not response_tokens or response_tokens[-1] != self.assistant_end:
             yield self.assistant_end, stream_decoder.finish()

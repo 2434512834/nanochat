@@ -105,6 +105,29 @@ _override_impl = None
 _ATTENTION_BACKENDS = frozenset({"auto", "fa2", "fa3", "sdpa"})
 
 
+_dispatch_trace = None
+
+
+@contextmanager
+def trace_attention_dispatch():
+    """Capture actual wrapper routes for an isolated benchmark, including worker calls."""
+    global _dispatch_trace
+    if _dispatch_trace is not None:
+        raise RuntimeError("attention dispatch tracing is already active")
+    routes = set()
+    _dispatch_trace = routes
+    try:
+        yield routes
+    finally:
+        _dispatch_trace = None
+
+
+def _record_attention_dispatch(route):
+    trace = _dispatch_trace
+    if trace is not None:
+        trace.add(route)
+
+
 def _normalise_attention_backend(backend):
     if backend is None:
         return "auto"
@@ -573,9 +596,11 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), global_tokens=0
         )
     if global_tokens == 0 and _can_use_fa3(q, k, v):
         assert _fa3 is not None
+        _record_attention_dispatch("full_fa3")
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
     if global_tokens == 0 and _can_use_fa2(q, k, v):
         assert _fa2 is not None
+        _record_attention_dispatch("full_fa2")
         return _fa2.flash_attn_func(
             q,
             k,
@@ -587,6 +612,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), global_tokens=0
     if global_tokens == 0:
         _raise_if_forced_full_attention_is_ineligible(q, k, v)
 
+    _record_attention_dispatch("full_sdpa")
     # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
     q = q.transpose(1, 2)
     k = k.transpose(1, 2)
@@ -824,10 +850,12 @@ def flash_attn_with_kvcache(
         )
         if page_table is not None:
             kwargs["page_table"] = page_table
+        _record_attention_dispatch("paged_fa3" if page_table is not None else "dense_fa3")
         return _fa3.flash_attn_with_kvcache(q, k_cache, v_cache, **kwargs)
 
     # SDPA fallback: manually manage KV cache
     if page_table is not None:
+        _record_attention_dispatch("paged_sdpa" if full_width_queries else "ragged_paged_sdpa")
         appending = k is not None
         if cache_seqlens is None:
             raise ValueError("paged KV cache requires cache_seqlens")
@@ -969,6 +997,7 @@ def flash_attn_with_kvcache(
         # explicitly zero across SDPA backends.
         return y.masked_fill(~visible_queries[:, :, None, None], 0)
 
+    _record_attention_dispatch("dense_sdpa")
     if k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("dense KV cache must have shape (batch, tokens, heads, dim)")
     if k_cache.size(0) != B:
