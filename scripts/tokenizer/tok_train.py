@@ -14,6 +14,7 @@ import random
 import shutil
 import tempfile
 import time
+from collections import OrderedDict
 from fractions import Fraction
 from pathlib import Path
 
@@ -26,7 +27,6 @@ from nanochat.fingerprints import (
     stable_file_snapshot,
     strict_json_loads,
 )
-from tasks.p0_contract import load_verified_data_audit_snapshot
 from nanochat.runtime.paths import get_base_dir
 from nanochat.tokenizer.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import (
@@ -34,9 +34,9 @@ from nanochat.tokenizer.tokenizer import (
     SUPPORTED_PRETOKENIZERS,
     TOKEN_BYTES_FILE,
     RustBPETokenizer,
+    load_tokenizer_from_dir,
     require_tokenizer_type,
     tokenizer_slot,
-    load_tokenizer_from_dir,
     validate_token_bytes,
     write_token_bytes_file,
 )
@@ -45,6 +45,7 @@ from scripts.tokenizer.tok_train_validation import (
     tokenizer_training_resource_preflight,
     validate_args,
 )
+from tasks.p0_contract import load_verified_data_audit_snapshot
 
 CORPUS_MANIFEST_SCHEMA = "chat.corpus_manifest.v1"
 GIB = 1024**3
@@ -131,7 +132,10 @@ def parse_args(argv=None):
         "--memory-preflight-gib",
         type=float,
         default=None,
-        help="Estimated RAM budget for Parquet input and RustBPE; omitted uses available RAM, 0 only reports",
+        help=(
+            "Estimated RAM budget for Parquet input and RustBPE. The container limit "
+            "still applies with 0, which disables the host RAM budget."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -462,8 +466,11 @@ def _read_parquet_probe(path, *, doc_cap, min_docs, min_chars, memory_limit_byte
                         raise ValueError(f"{path} row_group={row_group} contains non-string text")
                     if not text.strip():
                         continue
+                    window = tokenizer_document_window(text, doc_cap)
+                    if not window:
+                        continue
                     docs += 1
-                    chars += len(tokenizer_document_window(text, doc_cap))
+                    chars += len(window)
                     if docs >= min_docs and chars >= min_chars:
                         return docs, chars
                 del texts
@@ -546,20 +553,31 @@ def iter_shuffled_parquet_batches(parquet_paths, rng, *, memory_limit_bytes=None
         with pq.ParquetFile(path) as parquet:
             row_groups.extend((path, index) for index in range(parquet.num_row_groups))
     rng.shuffle(row_groups)
-    for path, row_group in row_groups:
-        with pq.ParquetFile(
-            path, read_dictionary=["text"] if memory_limit_bytes is not None else None
-        ) as parquet:
-            texts = _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes)
-        for index, text in enumerate(texts):
-            if not isinstance(text, str):
-                raise ValueError(
-                    f"{path} row_group={row_group} text[{index}] must be str, "
-                    f"got {type(text).__name__}"
+    readers = OrderedDict()
+    try:
+        for path, row_group in row_groups:
+            if path in readers:
+                readers.move_to_end(path)
+            else:
+                if len(readers) == 8:
+                    readers.popitem(last=False)[1].close()
+                readers[path] = pq.ParquetFile(
+                    path, read_dictionary=["text"] if memory_limit_bytes is not None else None
                 )
-        rng.shuffle(texts)
-        yield texts
-        del texts
+            parquet = readers[path]
+            texts = _read_parquet_text_group(parquet, path, row_group, memory_limit_bytes)
+            for index, text in enumerate(texts):
+                if not isinstance(text, str):
+                    raise ValueError(
+                        f"{path} row_group={row_group} text[{index}] must be str, "
+                        f"got {type(text).__name__}"
+                    )
+            rng.shuffle(texts)
+            yield texts
+            del texts
+    finally:
+        for reader in readers.values():
+            reader.close()
 
 
 def iter_training_texts(
@@ -608,7 +626,7 @@ def iter_training_texts(
                 update_stats()
                 continue
             remaining = max_chars - nchars
-            accepted = doc_text[:remaining]
+            accepted = tokenizer_document_window(doc_text, remaining)
             if accepted:
                 nchars += len(accepted)
                 ndocs += 1
@@ -1085,9 +1103,9 @@ def main(argv=None):
             }
             for record in train_file_records
         ],
-        "data_order": "sequential",
+        "data_order": "shuffled_row_groups_and_rows_within_dataset",
         "data_layout": "corpus_manifest",
-        "shard_order": "manifest_glob_sorted",
+        "shard_order": "manifest_glob_sorted_before_row_group_shuffle",
         "source_data_layout": "corpus_manifest_relative_globs_sizes_and_mtimes",
         "split_pattern_name": tokenizer.pretokenizer,
         "train_time_seconds": train_time,

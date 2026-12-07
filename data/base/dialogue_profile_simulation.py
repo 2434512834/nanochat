@@ -4,19 +4,22 @@ from bisect import insort
 from collections import Counter
 import json
 
-from data.base.prepare_base_dialogue import (
-    RULE_VERSION, normalize_messages, normalized_dialogue_key, render_dialogue,
+from data.base.dialogue_cleaner import (
+    RULE_VERSION, DialogueCleaner, DialogueDedup, dialogue_group_id, language_filter_options,
 )
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.fingerprints import strict_json_loads
 from pathlib import Path
 
-TEXT_RULES = frozenset(("high_risk_text", "personal_information", "traditional_or_mixed_chinese",
-                       "japanese_kana", "hangul_without_han"))
+from nanochat.data_quality.text_validation import LANGUAGE_RULES, SAFETY_RULES
+
+SIMULATION_STATE_VERSION = 2
+TEXT_RULES = frozenset((*SAFETY_RULES, *LANGUAGE_RULES))
 
 def load_policy(path):
-    policy = {"ignore_text_rules": [], "min_complete_turns": 2, "require_han": True,
-              "exact_dedup": True, "normalized_dedup": True, "review_sample_seed": 0}
+    policy = {"language_policy": "all", "ignore_text_rules": [], "min_complete_turns": 2, "require_han": False,
+              "exact_dedup": True, "normalized_dedup": True, "review_sample_seed": 0, "split_seed": 42}
+    overrides = {}
     if path:
         overrides = strict_json_loads(path.read_bytes(), source=path)
         if not isinstance(overrides, dict) or overrides.keys() - policy.keys():
@@ -26,12 +29,26 @@ def load_policy(path):
     if (not isinstance(ignored, list) or any(not isinstance(rule, str) or rule not in TEXT_RULES for rule in ignored)
             or type(policy["min_complete_turns"]) is not int or policy["min_complete_turns"] < 1
             or type(policy["review_sample_seed"]) is not int
+            or type(policy["split_seed"]) is not int
             or any(type(policy[key]) is not bool for key in ("require_han", "exact_dedup", "normalized_dedup"))):
         raise ValueError("invalid cleaning simulation policy values")
+    language_ignored, require_han = language_filter_options(policy["language_policy"])
+    policy["ignore_text_rules"] = sorted(set(ignored) | set(language_ignored))
+    policy["require_han"] = overrides.get("require_han", require_han)
     return policy
 
 
-def assess(messages, reason, signals, delta, findings, policy):
+def simulation_cleaner(signals, policy):
+    return DialogueCleaner(
+        simplified=signals.to_simplified, ignored_rules=policy["ignore_text_rules"],
+        min_complete_turns=policy["min_complete_turns"], require_han=policy["require_han"],
+        review_message_chars=signals.long_message, observe=True,
+        classify_script=signals.classify_script, training_window=signals.window,
+        count_rendered_tokens=(lambda text: len(signals.encode(text, ordinary=True))) if signals.tokenizer else None,
+    )
+
+
+def assess(messages, reason, signals, delta, findings, cleaner):
     raw_tokens = sum(
         length * count for (section, length), count in delta.items() if section == "message_tokens"
     ) if signals.tokenizer and reason is None else None
@@ -43,37 +60,23 @@ def assess(messages, reason, signals, delta, findings, policy):
             "pii", "secret", "marketing_phrase", "traffic_prompt", "ends_with_user", "private_use",
         )}),
     }
-    observed = set()
     if reason is None:
-        render_options = {"min_complete_turns": policy["min_complete_turns"], "require_han": policy["require_han"]}
-        # Evaluate text gates independently of each other where a message can
-        # be normalized. Ordered rejection is evaluated separately below.
-        try:
-            independent = normalize_messages(messages, signals.to_simplified, ignored_rules=TEXT_RULES,
-                                             observed=observed)
-            render_dialogue(independent, signals.long_message, observed=observed, **render_options)
-        except ValueError as exc:
-            observed.add(str(exc))
-        try:
-            cleaned = normalize_messages(messages, signals.to_simplified, ignored_rules=policy["ignore_text_rules"])
-            rendered_result = render_dialogue(cleaned, signals.long_message, **render_options)
-        except ValueError as exc:
-            record["reason"] = str(exc)
-        else:
-            rendered, _, turns, _, _ = rendered_result
-            record.update(digest=canonical_json_sha256(rendered), normalized=normalized_dialogue_key(cleaned),
-                          after_script=signals.classify_script([text for _, text in cleaned])[0], after_turns=turns,
-                          rendered_tokens=len(signals.encode(rendered, ordinary=True)) if signals.tokenizer else None)
-    record["observed_rules"] = sorted(observed | ({record["reason"]} if record["reason"] else set()))
+        result = cleaner.clean_messages(messages, before_script=record["before_script"],
+                                        before_turns=record["before_turns"])
+        record.update(reason=result.reason, observed_rules=sorted(result.observed_rules))
+        if result.accepted:
+            record.update(digest=result.dialogue_id, normalized=result.normalized_id,
+                          group_prompt=result.group_prompt, after_script=result.after_script,
+                          after_turns=result.turns, rendered_tokens=result.rendered_tokens)
+    else:
+        record["observed_rules"] = [reason]
     return json.dumps(record, ensure_ascii=True)
 
 
 def report(db, inputs, has_tokenizer, policy):
-    db.executescript("""
-        CREATE TEMP TABLE simulated_dialogues (digest TEXT, normalized TEXT);
-        CREATE INDEX simulated_exact ON simulated_dialogues(digest);
-        CREATE INDEX simulated_normalized ON simulated_dialogues(normalized);
-    """)
+    dedup = DialogueDedup(db, exact=policy["exact_dedup"], normalized=policy["normalized_dedup"],
+                          observe=True, temporary=True)
+    cross_split = 0
     counts = Counter()
     rule_rows = {}
     source_rows = {}
@@ -96,21 +99,15 @@ def report(db, inputs, has_tokenizer, policy):
         reason = row["reason"]
         observed = set(row["observed_rules"])
         if reason is None:
-            exact, normalized = db.execute(
-                "SELECT EXISTS(SELECT 1 FROM simulated_dialogues WHERE digest = ?), "
-                "EXISTS(SELECT 1 FROM simulated_dialogues WHERE normalized = ?)",
-                (row["digest"], row["normalized"]),
-            ).fetchone()
-            if exact:
-                observed.add("duplicate")
-            if normalized:
-                observed.add("normalized_duplicate")
-            if exact and policy["exact_dedup"]:
-                reason = "duplicate"
-            elif normalized and policy["normalized_dedup"]:
-                reason = "normalized_duplicate"
-            else:
-                db.execute("INSERT INTO simulated_dialogues VALUES (?, ?)", (row["digest"], row["normalized"]))
+            split = inputs[file_id].get("split")
+            split = "val" if split in ("val", "validation") else "train"
+            decision = dedup.add(row["digest"], row["normalized"],
+                                 dialogue_group_id(policy["split_seed"], row["group_prompt"]), split)
+            reason = decision.reason
+            observed.update(decision.observed_rules)
+            if decision.cross_split:
+                cross_split += 1
+                reason = "cross_split_duplicate"
         raw_tokens = row["raw_tokens"]
         if raw_tokens is not None:
             tokenized += 1
@@ -138,6 +135,9 @@ def report(db, inputs, has_tokenizer, policy):
             priority = canonical_json_sha256([policy["review_sample_seed"], file_id, line, record, digest,
                                               inputs[file_id]["sha256"]])
             example = {"file": inputs[file_id]["path"], "line": line, "record": record, "raw_sha256": digest}
+            if reason == "cross_split_duplicate":
+                example.update(duplicate_reason=decision.reason,
+                               representative_dialogue_id=decision.representative)
             insort(examples, (priority, counts["input"], example))
             if len(examples) > 10:
                 examples.pop()
@@ -147,6 +147,7 @@ def report(db, inputs, has_tokenizer, policy):
                 dropped_total += raw_tokens
     return {
         "cleaner_rules": RULE_VERSION,
+        "split_leakage": {"duplicate_conflicts": cross_split, "cross_split_matches": dedup.leak_counts()},
         "policy": policy,
         "independent_evaluable_rule_hits": dict(independent_hits),
         "evaluable_rule_overlaps": dict(formal_overlaps),
@@ -184,8 +185,15 @@ def compare_cleaning(simulation, actual, inputs, source_format, tokenizer_finger
     retained = counts.get("train", 0) + counts.get("val", 0)
     rejected = counts["input"] - retained
     simulated = simulation["counts"]
+    actual_policy = actual.get("cleaning_policy")
+    if not isinstance(actual_policy, dict) or canonical_json_sha256(actual_policy) != actual.get("cleaning_policy_sha256"):
+        raise ValueError("cleaning report policy fingerprint does not match")
+    simulation_policy = {key: simulation["policy"].get(key) for key in actual_policy}
+    simulation_policy["ignore_text_rules"] = sorted(simulation_policy["ignore_text_rules"])
+    actual_policy = {**actual_policy, "ignore_text_rules": sorted(actual_policy["ignore_text_rules"])}
     comparison = {
         "input_identity": "ordered paths, SHA256 and cleaner rule version",
+        "policy_matches": simulation_policy == actual_policy,
         "actual": {"input": counts["input"], "retained": retained, "rejected": rejected},
         "simulated_minus_actual": {"input": simulated["input"] - counts["input"],
                                   "retained": simulated["retained"] - retained,

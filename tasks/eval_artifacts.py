@@ -54,7 +54,7 @@ def report_identity_fields(
     }
 
 
-def create_report_attestation(path: str | Path) -> dict:
+def load_report_with_attestation(path: str | Path) -> tuple[dict, dict]:
     path = Path(path)
     data, digest, _stat = stable_file_snapshot_details(path)
     report = strict_json_loads(data, source=path)
@@ -69,13 +69,17 @@ def create_report_attestation(path: str | Path) -> dict:
         raise ValueError(f"{path}: evaluation suite must have a SHA-256 fingerprint")
     if not isinstance(inference_config, dict):
         raise ValueError(f"{path}: evaluation inference config must be an object")
-    return {
+    return report, {
         RESOLVED_CHECKPOINT_KEY: resolved_checkpoint_from_meta(report),
         "seed": seed,
         "eval_suite_fingerprint": suite_fingerprint,
         "inference_config": inference_config,
         "report_file_sha256": "sha256:" + digest,
     }
+
+
+def create_report_attestation(path: str | Path) -> dict:
+    return load_report_with_attestation(path)[1]
 
 
 def verify_report_attestation(path: str | Path, attestation: Mapping) -> None:

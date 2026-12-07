@@ -4,7 +4,6 @@ from collections import Counter
 from math import sqrt
 import re
 
-from nanochat.data_quality.data_safety import scan_text_safety
 from nanochat.data_quality.text_cleaning import normalize_nfc_whitespace_key
 
 STRUCTURE_HISTOGRAMS = ("lines_per_message", "paragraphs_per_message", "sentences_per_message",
@@ -60,8 +59,6 @@ def text_structure(text, paragraphs):
     }
 
 
-def safety_labels(text):
-    return sorted({(item.category, item.severity, item.label) for item in scan_text_safety(text)})
 
 
 def binned_rank_correlation(groups):

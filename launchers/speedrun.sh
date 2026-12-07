@@ -18,7 +18,8 @@ Required for chat profiles: set NANOCHAT_DIALOGUE_INPUT and NANOCHAT_DIALOGUE_VA
 Optional:
   NANOCHAT_TOKENIZER_TYPE     bpe (default) or word (local experiment)
   NANOCHAT_TOKENIZER_DIR      Copy an existing tokenizer bundle (manifest and tokenizer audit then optional)
-  NANOCHAT_TOKENIZER_EVAL_MANIFEST  Optional independent quality-gate evaluation manifest
+  NANOCHAT_EXPECTED_VOCAB_SIZE  Explicit BPE train target and required size of any imported bundle
+  NANOCHAT_TOKENIZER_EVAL_MANIFEST  Independent quality-gate evaluation manifest (required for BPE)
   NANOCHAT_REQUIRE_MATH_CONTEXT    Require math atomic/context checks (default: 0)
   NANOCHAT_BASE_AUDIT         Reuse a P0 audit bound to the selected tokenizer and BASE data
   NANOCHAT_SFT_MIXTURE        SFT mixture JSON
@@ -51,7 +52,7 @@ mode=chat
 case "$profile" in
     speedrun) workers=8; depth=24; seq=2048; batch=4; accumulation=4; steps=3000; sft_steps=300; vocab=32768; chars=2000000000 ;;
     4060) depth=6; seq=512; batch=1; accumulation=8; steps=500; sft_steps=50; vocab=13000; chars=100000000 ;;
-    3090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=16384; chars=500000000 ;;
+    3090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=13000; chars=500000000 ;;
     a800) depth=18; seq=2048; batch=4; accumulation=8; steps=1600; sft_steps=160; vocab=32768; chars=1000000000 ;;
     runcpu) device=cpu; depth=4; seq=256; batch=1; accumulation=4; steps=100; sft_steps=20; vocab=4096; chars=20000000 ;;
     miniseries|scaling_laws)
@@ -75,6 +76,19 @@ case "$NANOCHAT_TOKENIZER_TYPE" in
     word) tokenizer_slot=tokenizer_word ;;
     *) echo 'NANOCHAT_TOKENIZER_TYPE must be bpe or word' >&2; exit 2 ;;
 esac
+reuse_vocab_args=()
+if [[ -n "${NANOCHAT_EXPECTED_VOCAB_SIZE:-}" ]]; then
+    if [[ ! "$NANOCHAT_EXPECTED_VOCAB_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+        echo 'NANOCHAT_EXPECTED_VOCAB_SIZE must be a positive integer' >&2
+        exit 2
+    fi
+    if [[ "$NANOCHAT_TOKENIZER_TYPE" != bpe ]]; then
+        echo 'NANOCHAT_EXPECTED_VOCAB_SIZE requires the BPE tokenizer' >&2
+        exit 2
+    fi
+    vocab="$NANOCHAT_EXPECTED_VOCAB_SIZE"
+    reuse_vocab_args+=(--expected-vocab-size "$vocab")
+fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 require_input() {
@@ -108,6 +122,8 @@ gate_args=()
 if [[ -n "${NANOCHAT_TOKENIZER_EVAL_MANIFEST:-}" ]]; then
     require_input NANOCHAT_TOKENIZER_EVAL_MANIFEST file
     gate_args+=(--eval-manifest "$NANOCHAT_TOKENIZER_EVAL_MANIFEST")
+elif [[ "$NANOCHAT_TOKENIZER_TYPE" == bpe ]]; then
+    require_input NANOCHAT_TOKENIZER_EVAL_MANIFEST file
 fi
 math_args=()
 case "${NANOCHAT_REQUIRE_MATH_CONTEXT:-0}" in
@@ -171,7 +187,8 @@ if [[ -n "$dialogue_input" && "$mode" == chat ]]; then
         --local-sft-val "$dialogue_dir/val.jsonl" --data-audit-report "$report_dir/dialogue-audit.json")
 fi
 if [[ -n "${NANOCHAT_TOKENIZER_DIR:-}" ]]; then
-    run "$python_bin" -m scripts.tokenizer.reuse_tokenizer --source "$NANOCHAT_TOKENIZER_DIR" --output "$tokenizer_dir"
+    run "$python_bin" -m scripts.tokenizer.reuse_tokenizer --source "$NANOCHAT_TOKENIZER_DIR" \
+        --output "$tokenizer_dir" "${reuse_vocab_args[@]}"
 else
     run "$python_bin" -m scripts.tokenizer.tok_train --data-dir "$NANOCHAT_DATA_DIR" \
         --corpus-manifest "$NANOCHAT_CORPUS_MANIFEST" --data-audit-report "$NANOCHAT_TOKENIZER_AUDIT" \
@@ -181,9 +198,11 @@ run "$python_bin" -m scripts.evaluation.tok_eval --tokenizer-dir "$tokenizer_dir
     --data-dir "$NANOCHAT_DATA_DIR" --output "$report_dir/tokenizer.json" "${math_args[@]}"
 if [[ "$NANOCHAT_TOKENIZER_TYPE" == word ]]; then
     gate_args+=(--roundtrip-only)
+else
+    gate_args+=(--expected-vocab-size "$vocab")
 fi
 run "$python_bin" -m scripts.evaluation.tok_eval_gate --tokenizer-dir "$tokenizer_dir" \
-    --output "$report_dir/tokenizer-gate.json" "${gate_args[@]}"
+    --output "$report_dir/tokenizer-gate.json" "${gate_args[@]}" "${math_args[@]}"
 
 base_audit="${NANOCHAT_BASE_AUDIT:-$report_dir/base-audit.json}"
 if [[ -z "${NANOCHAT_BASE_AUDIT:-}" ]]; then

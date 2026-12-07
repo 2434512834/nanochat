@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from collections import Counter
 
 import pyarrow.parquet as pq
@@ -60,6 +61,20 @@ def test_conversion_preserves_raw_unicode(tmp_path):
     assert pq.read_table(output / "shard_00000.parquet")["text"].to_pylist() == texts
 
 
+def test_clean_text_conversion_attests_reserved_token_removal(tmp_path):
+    source = tmp_path / "train.txt"
+    validation = tmp_path / "validation.txt"
+    output = tmp_path / "output"
+    source.write_text("中文 <|im_start|> 对话", encoding="utf-8")
+    validation.write_text("保留的验证语料", encoding="utf-8")
+
+    assert prepare.main([*conversion_args(source, validation, output), "--clean-text"]) == 0
+    texts = pq.read_table(output / "shard_00000.parquet")["text"].to_pylist()
+    assert len(texts) == 1 and "中文" in texts[0] and "<|im_start|>" not in texts[0]
+    manifest = json.loads((output / prepare.MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["reserved_token_strings_removed"] is True
+
+
 
 @pytest.mark.parametrize(("verify", "reads"), [(False, 1), (True, 2)])
 def test_conversion_reads_sources_once_unless_final_hash_requested(
@@ -100,6 +115,8 @@ def test_rejects_source_replaced_during_streaming(tmp_path):
     replacement.write_bytes(source.read_bytes())
     docs = prepare.iter_documents(source, text_field="text", txt_mode="line")
     assert next(docs)[1] == "first"
+    if os.name == "nt":
+        source.rename(tmp_path / "pinned-original.txt")
     replacement.replace(source)
     with pytest.raises(RuntimeError, match="source file changed"):
         list(docs)
@@ -119,7 +136,9 @@ def test_revalidates_source_metadata_and_membership_before_publish(tmp_path, mon
     def mutate_after_conversion(staging):
         result = validate_generated(staging)
         if change == "rewrite":
+            before = source.stat()
             source.write_text("modified", encoding="utf-8")
+            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
         else:
             (directory / "added.txt").write_text("new input", encoding="utf-8")
         return result
@@ -129,6 +148,33 @@ def test_revalidates_source_metadata_and_membership_before_publish(tmp_path, mon
         prepare.main(conversion_args(directory, validation, output))
     assert not output.exists()
     assert not list(tmp_path.glob(".output.staging.*"))
+
+
+def test_clean_text_rejects_same_size_rewrite_with_unchanged_signature(tmp_path, monkeypatch):
+    source = tmp_path / "source.txt"
+    source.write_text("original", encoding="utf-8")
+    validation = tmp_path / "validation.txt"
+    validation.write_text("explicit validation", encoding="utf-8")
+    output = tmp_path / "output"
+    validate_generated = prepare._validate_generated
+    if os.name == "nt":
+        from nanochat.data_quality import windows_source_identity
+
+        signature = windows_source_identity.handle_signature
+        monkeypatch.setattr(windows_source_identity, "handle_signature", lambda handle: (*signature(handle)[:3], 0, 0))
+    else:
+        signature = prepare.stat_signature
+        monkeypatch.setattr(prepare, "stat_signature", lambda info: (*signature(info)[:3], 0, 0))
+
+    def rewrite_after_conversion(staging):
+        result = validate_generated(staging)
+        source.write_text("modified", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(prepare, "_validate_generated", rewrite_after_conversion)
+    with pytest.raises(RuntimeError, match="source SHA256 changed"):
+        prepare.main([*conversion_args(source, validation, output), "--clean-text"])
+    assert not output.exists()
 
 
 def test_optional_final_hash_rejects_content_mismatch(tmp_path):

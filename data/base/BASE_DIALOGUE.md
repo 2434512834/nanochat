@@ -1,5 +1,9 @@
 # BASE 多轮对话统计与清洗
 
+BASE 清洗和画像模拟默认采用 `language_policy=all`。完整对话的语言、繁体字或假名不会改变语言准入，隐私和高风险内容规则仍适用。需要旧版简体中文限制时使用 `--language-policy zh_only`，画像模拟配置写入同名字段。`zh_preferred` 与 `all` 使用相同语言准入，中文比例由语料配比控制。清洗报告记录实际策略与 SHA256，画像对比报告会标记策略是否一致。
+
+ShareGPT 可以通过 `--source-format sharegpt` 或自动识别 `conversations`，每条消息使用 `from`、`value`，并按显式角色表转换。含未知角色或工具结果的 ShareGPT 记录需要走支持相应协议的输入路径。
+
 支持本地 JSON、JSONL、JSONL.GZ 和对话 Parquet。除 `messages`、LCCC 和 BELLE，还能识别 WildChat 的 `conversation` 和 OASST 的嵌套 `prompt.replies`。OASST 对话级统计每树选一条路径，每个分叉优先取最小 rank，同 rank 或缺 rank 时按原始顺序，另报告整树节点数、叶子数和未纳入路径的节点数。平铺 OASST 消息需先重建树。Parquet 指纹保留普通 JSON 行的旧算法，日期、时间、二进制、Decimal 等非 JSON 原生类型使用带类型的编码。画像入口逐条读取 JSON 数组，清洗入口的 JSON 输入仍限 32 MiB。
 
 ```powershell
@@ -8,6 +12,8 @@ python -m data.base.profile_base_dialogue --verify out/profile
 python -m data.base.prepare_base_dialogue --train-input raw/train.jsonl --val-input raw/val.jsonl --output-dir out/clean --config data/base/dialogue_config.example.json
 python -m data.base.prepare_pretrain_data --train-input out/clean/train.jsonl --val-input out/clean/val.jsonl --output-dir out/parquet
 ```
+
+省略 `--output-dir` 时，清洗结果默认写入当前工作目录下的 `artifacts/base_dialogue/cleaned/<UTC时间>-<随机标识>/`。每次运行使用新目录，目录包含 `train.jsonl`、`val.jsonl` 和审核报告。可用 `--output-root` 或配置中的 `output_root` 修改自动生成目录的上级路径，也可用 `--output-dir` 或配置中的 `output_dir` 指定完整的新目录。命令行选项覆盖 JSON 配置中的同名设置。原始输入按只读方式处理，发布前复核输入 SHA256，已存在的输出目录会被拒绝。
 
 画像接受重复的 `--input` 或 `--source 名称=文件`。同名来源的多文件会汇总，文件级计数和指纹仍保留。输出包括 `profile.json`、六份带筛选的 Excel、带原始位置和指纹的 `abnormal_samples.jsonl`，以及可用 `--verify` 检查的 `manifest.json`。JSONL 指纹按原始行字节计算，JSON 数组按原始元素字节计算，Parquet 使用规范化行 JSON 的指纹。跨格式比较可使用规范化对话和消息指纹。
 

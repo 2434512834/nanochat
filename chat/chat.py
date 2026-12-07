@@ -413,8 +413,8 @@ class ChatSession:
             )
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a non-empty list")
-        if not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
-            raise ValueError("messages must end with user")
+        if not isinstance(messages[-1], dict) or messages[-1].get("role") not in {"user", "tool"}:
+            raise ValueError("messages must end with user or tool")
         completion_conversation = {
             "messages": list(messages) + [{"role": "assistant", "content": ""}],
         }

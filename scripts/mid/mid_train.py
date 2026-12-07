@@ -55,6 +55,7 @@ from nanochat.data_quality.data_integrity import (
     pin_audited_raw_parquet_files,
     resolved_parquet_file_set,
 )
+from nanochat.data_loaders.base_data_mix import load_base_data_mix
 from nanochat.data_loaders.dataloader import (
     maybe_async_prefetch,
     tokenizing_distributed_data_loader_bos_bestfit,
@@ -347,7 +348,13 @@ def parse_args():
     )
     parser.add_argument("--memory-activation-multiplier", type=float, default=12.0)
     parser.add_argument("--memory-runtime-overhead-gib", type=float, default=1.0)
+    parser.add_argument(
+        "--data-mix-config",
+        help="weighted training shard manifest for domain adaptation or corpus replay",
+    )
     args = parser.parse_args()
+    if args.data_mix_config and (not args.data_audit_report or args.allow_unaudited_data):
+        parser.error("--data-mix-config requires an authenticated --data-audit-report")
     if not args.data_dir:
         parser.error("--data-dir must be non-empty")
     cli_flags = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("--")}
@@ -485,11 +492,19 @@ def main():
             data_fingerprint, raw_data_freeze, audit_evidence = verify_mid_data(
                 resolved_data_dir, args.data_audit_report,
             )
+            data_mix = None
+            if args.data_mix_config:
+                data_mix = load_base_data_mix(
+                    args.data_mix_config,
+                    data_root=resolved_data_dir,
+                    allowed_train_paths=raw_data_freeze["split_paths"]["train"],
+                )
             data_identity_payload[0] = {
                 "ok": True,
                 "fingerprint": data_fingerprint,
                 "freeze": raw_data_freeze,
                 "audit": audit_evidence,
+                "mix": data_mix,
             }
         except Exception as exc:
             data_identity_payload[0] = {
@@ -513,6 +528,19 @@ def main():
     if not isinstance(raw_data_freeze, dict):
         raise RuntimeError("MID raw Parquet freeze result is invalid")
     audit_evidence = data_identity_result["audit"]
+    data_mix = data_identity_result["mix"]
+    train_parquet_paths = raw_data_freeze["split_paths"]["train"]
+    train_path_weights = (1,) * len(train_parquet_paths)
+    mix_metadata = {}
+    if data_mix is not None:
+        train_parquet_paths = data_mix["train_paths"]
+        train_path_weights = data_mix["train_path_weights"]
+        mix_metadata = {
+            "data_mix_fingerprint": data_mix["fingerprint"],
+            "data_mix_weight_semantics": data_mix["weight_semantics"],
+            "data_mix_config": data_mix["config"],
+        }
+        user_config.update(mix_metadata)
     user_config.update(
         {
             "data_audit": audit_evidence,
@@ -717,7 +745,7 @@ def main():
         "mid_train",
         {
             key: value for key, value in public_args_dict(args).items()
-            if key not in {"data_audit_report", "allow_unaudited_data"}
+            if key not in {"data_audit_report", "allow_unaudited_data", "data_mix_config"}
         },
         runtime={
             "compute_dtype": str(COMPUTE_DTYPE),
@@ -725,6 +753,7 @@ def main():
             "world_size": ddp_world_size,
             "grad_accum_steps": grad_accum_steps,
             "data_fingerprint": data_fingerprint,
+            **mix_metadata,
             "tokenizer_fingerprint": meta[TOKENIZER_FINGERPRINT_KEY],
             "sequence_len": model.config.sequence_len,
             "counter_schema": "nanochat.mid_training_counters.v1",
@@ -984,8 +1013,8 @@ def main():
         split="train",
         device=device,
         data_dir=resolved_data_dir,
-        parquet_paths=raw_data_freeze["split_paths"]["train"],
-        parquet_path_weights=((1,) * len(raw_data_freeze["split_paths"]["train"])),
+        parquet_paths=train_parquet_paths,
+        parquet_path_weights=train_path_weights,
         file_contracts=raw_data_freeze["file_contracts"],
         directory_contract=raw_data_freeze["directory_contract"],
         resume_state_dict=dataloader_resume_state,
@@ -1064,6 +1093,7 @@ def main():
             "data_dir": resolved_data_dir,
             "data_fingerprint": data_fingerprint,
             "data_audit": audit_evidence,
+            **mix_metadata,
             "early_stop": {
                 "enabled": args.early_stop_patience >= 0,
                 "patience": args.early_stop_patience,

@@ -4,11 +4,13 @@ Evaluate tokenizer compression and roundtrip behavior on fixed probes and data s
 
 import argparse
 import hashlib
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from nanochat.data_loaders.dataset import (
-    iter_parquet_paths_batched,
     list_parquet_files,
     select_parquet_paths,
 )
@@ -251,25 +253,56 @@ def parse_args(argv=None):
     return args
 
 
-def _sample_split_documents(paths, *, seed):
+def iter_evaluation_documents(path):
+    path = Path(path)
+    if path.suffix in {".txt", ".text"}:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                yield line.rstrip("\r\n")
+    elif path.suffix == ".parquet":
+        with pq.ParquetFile(path) as reader:
+            if "text" not in reader.schema_arrow.names:
+                raise ValueError(f"{path} must contain a text column")
+            for batch in reader.iter_batches(batch_size=64, columns=["text"]):
+                yield from batch.column(0).to_pylist()
+    else:
+        raise ValueError(f"{path} must be .parquet, .txt, or .text")
+
+
+def sample_evaluation_documents(paths, *, seed, max_chars):
+    """Sample nonblank documents across all sources using a bounded reservoir."""
+    rng = random.Random(seed)
+    sampled = []
+    seen = 0
+    for path in sorted(map(Path, paths)):
+        for text in iter_evaluation_documents(path):
+            if not isinstance(text, str):
+                raise ValueError(f"{path} contains non-string evaluation text")
+            if not text or text.isspace():
+                continue
+            seen += 1
+            index = rng.randrange(seen)
+            if len(sampled) < MAX_DATASET_EVAL_DOCUMENTS:
+                sampled.append(text[:min(8192, max_chars)])
+            elif index < MAX_DATASET_EVAL_DOCUMENTS:
+                sampled[index] = text[:min(8192, max_chars)]
+    rng.shuffle(sampled)
     documents = []
-    chars = 0
-    for batch in iter_parquet_paths_batched(paths, seed=seed):
-        for text in batch:
-            if len(documents) >= MAX_DATASET_EVAL_DOCUMENTS or chars >= MAX_DATASET_EVAL_CHARS:
-                return documents
-            remaining = MAX_DATASET_EVAL_CHARS - chars
-            sampled = text[:remaining]
-            if sampled:
-                documents.append(sampled)
-                chars += len(sampled)
+    remaining = max_chars
+    for text in sampled:
+        if remaining == 0:
+            break
+        documents.append(text[:remaining])
+        remaining -= len(documents[-1])
     return documents
+
+
+def _sample_split_documents(paths, *, seed):
+    return sample_evaluation_documents(paths, seed=seed, max_chars=MAX_DATASET_EVAL_CHARS)
 
 
 def dataset_eval_texts(data_dir):
     paths = list_parquet_files(data_dir)
-    # Cover deterministically shuffled row groups across the corpus instead of
-    # labelling the first train/val row groups as representative held-out data.
     train_docs = _sample_split_documents(
         select_parquet_paths(paths, "train"),
         seed=0x544F4B,
@@ -278,14 +311,14 @@ def dataset_eval_texts(data_dir):
         select_parquet_paths(paths, "val"),
         seed=0x56414C,
     )
-    texts = []
-    train_text = "\n".join(train_docs)
-    if train_text:
-        texts.append(EvalText("climbmix-train", "train_data", train_text))
-    val_text = "\n".join(val_docs)
-    if val_text:
-        texts.append(EvalText("climbmix-val", "validation_data", val_text))
-    return texts
+    return [
+        EvalText(f"climbmix-{split}:{index}", group, text)
+        for split, group, documents in (
+            ("train", "train_data", train_docs),
+            ("val", "validation_data", val_docs),
+        )
+        for index, text in enumerate(documents, 1)
+    ]
 
 
 def _text_sha256(text: str) -> str:
@@ -517,6 +550,9 @@ def main(argv=None):
     payload = {
         "schema": REPORT_SCHEMA,
         "ok": all(checks.values()),
+        "evaluation_completed": True,
+        "roundtrip_passed": True,
+        "quality_gate_passed": None,
         "checks": checks,
         "invariants": {
             "roundtrip": "fail_fast",

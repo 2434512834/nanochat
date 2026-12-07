@@ -22,9 +22,20 @@ RUBRIC = {
                           "unless the conversation explains a change?",
 }
 STRATUM_FIELDS = ("source", "split", "script", "turn_bucket", "length_bucket")
+AVAILABLE_STRATUM_FIELDS = (*STRATUM_FIELDS, "language")
 
 
-def build_sample(db, inputs, snapshot, per_stratum, seed, status, source_format):
+def build_sample(db, inputs, snapshot, per_stratum, seed, status, source_format, *, max_samples=None,
+                 strata_fields=STRATUM_FIELDS):
+    if (not strata_fields or len(set(strata_fields)) != len(strata_fields)
+            or any(field not in AVAILABLE_STRATUM_FIELDS for field in strata_fields)):
+        raise ValueError("invalid sampling stratum fields")
+    fields = ", ".join(strata_fields)
+    language = "'unknown'"  # v8 databases remain usable for non-language sampling.
+    if "language" in strata_fields:
+        if not any(row[1] == "semantic_language" for row in db.execute("PRAGMA table_info(record_index)")):
+            raise ValueError("language sampling requires a v9 dialogue profile")
+        language = "COALESCE(semantic_language, 'unknown')"
     def source_at(index):
         return inputs[index]["source"]
 
@@ -38,41 +49,44 @@ def build_sample(db, inputs, snapshot, per_stratum, seed, status, source_format)
     db.create_function("semantic_split", 1, split_at, deterministic=True)
     db.create_function("semantic_id", 3, sample_id, deterministic=True)
     db.create_function("semantic_rank", 1, lambda key: canonical_json_sha256([seed, key]), deterministic=True)
-    rows = db.execute("""
+    rows = db.execute(f"""
         WITH eligible AS (
-            SELECT file, cursor, line, record, raw_sha256, semantic_script,
-                   semantic_source(file) AS source, semantic_split(file) AS split,
+            SELECT file, cursor, line, record, raw_sha256, semantic_script AS script,
+                   semantic_source(file) AS source, semantic_split(file) AS split, {language} AS language,
                    CASE WHEN semantic_turns = 0 THEN '0'
                         WHEN semantic_turns = 1 THEN '1'
-                        WHEN semantic_turns <= 3 THEN '2-3' ELSE '4+' END AS turns,
+                        WHEN semantic_turns <= 3 THEN '2-3' ELSE '4+' END AS turn_bucket,
                    CASE WHEN semantic_characters < 128 THEN '<128'
                         WHEN semantic_characters < 512 THEN '128-511'
-                        WHEN semantic_characters < 2048 THEN '512-2047' ELSE '2048+' END AS length,
+                        WHEN semantic_characters < 2048 THEN '512-2047' ELSE '2048+' END AS length_bucket,
                    semantic_id(file, cursor, raw_sha256) AS sample_id
             FROM record_index WHERE semantic_script IS NOT NULL
         ), ranked AS (
             SELECT *, COUNT(*) OVER strata AS population,
                    ROW_NUMBER() OVER (
-                       PARTITION BY source, split, semantic_script, turns, length
+                       PARTITION BY {fields}
                        ORDER BY semantic_rank(sample_id), file, cursor
                    ) AS rank
             FROM eligible
-            WINDOW strata AS (PARTITION BY source, split, semantic_script, turns, length)
+            WINDOW strata AS (PARTITION BY {fields})
         )
-        SELECT file, line, record, raw_sha256, source, split, semantic_script, turns, length,
+        SELECT file, line, record, raw_sha256, {fields},
                sample_id, population FROM ranked WHERE rank <= ?
-        ORDER BY source, split, semantic_script, turns, length, rank
+        ORDER BY {fields}, rank
     """, (per_stratum,))
     samples = []
     strata = {}
     for file, line, record, fingerprint, *rest in rows:
-        key = tuple(rest[:5])
-        identifier, population = rest[5:]
+        if max_samples is not None and len(samples) >= max_samples:
+            raise ValueError("sampling budget cannot cover the configured per-stratum selections")
+        key = tuple(rest[:-2])
+        identifier, population = rest[-2:]
         if key not in strata:
             strata[key] = {"population": population, "selected": 0}
         strata[key]["selected"] += 1
         samples.append({
-            "sample_id": identifier, "stratum": dict(zip(STRATUM_FIELDS, key, strict=True)),
+            "sample_id": identifier, "stratum": dict(zip(strata_fields, key, strict=True)),
+            "source": inputs[file]["source"],
             "file": inputs[file]["path"], "file_sha256": inputs[file]["sha256"], "raw_sha256": fingerprint,
             "line": line, "record": record,
         })
@@ -81,7 +95,7 @@ def build_sample(db, inputs, snapshot, per_stratum, seed, status, source_format)
         "profile_status": status, "source_format": source_format,
         "method": "lowest seeded hashes within source, split, script, turn and character buckets",
         "rubric": RUBRIC, "allowed_verdicts": list(VERDICTS),
-        "strata": [{**dict(zip(STRATUM_FIELDS, key, strict=True)), **counts} for key, counts in strata.items()],
+        "strata": [{**dict(zip(strata_fields, key, strict=True)), **counts} for key, counts in strata.items()],
         "samples": samples,
     }
     report["report_fingerprint"] = canonical_report_fingerprint(report)
@@ -144,11 +158,11 @@ def review_summary(sample_ids, reviewers, min_reviews):
     return report
 
 
-def agreement(reviewers):
+def agreement(reviewers, dimensions=CHECKS):
     pairs = []
     for (first, a), (second, b) in combinations(reviewers.items(), 2):
         checks = {}
-        for name in CHECKS:
+        for name in dimensions:
             paired = [(a[key][name], b[key][name]) for key in a.keys() & b.keys()
                       if name in a[key] and name in b[key]]
             n = len(paired)

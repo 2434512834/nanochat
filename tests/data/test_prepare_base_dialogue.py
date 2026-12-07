@@ -1,9 +1,10 @@
 import json
+import hashlib
 
 from opencc import OpenCC
 import pytest
 
-from data.base.prepare_base_dialogue import clean_dialogue, prepare
+from data.base.prepare_base_dialogue import clean_dialogue, main, prepare
 from data.base.dialogue_profile import DialogueProfile
 
 
@@ -36,7 +37,25 @@ def test_dialogue_preserves_split_messages_and_flags_long_messages():
 ])
 def test_dialogue_rejects_invalid_language(prompt, reason):
     with pytest.raises(ValueError, match=reason):
-        clean_dialogue(dialogue(prompt), "auto", simplified=OpenCC("t2s.json"))
+        clean_dialogue(dialogue(prompt), "auto", simplified=OpenCC("t2s.json"), language_policy="zh_only")
+
+
+@pytest.mark.parametrize("messages", [
+    ["What is Python?", "A language.", "Can it sort data?", "Yes, use sorted."],
+    ["請問如何排序？", "使用排序函式。", "可以降冪嗎？", "可以指定反向排序。"],
+    ["これは何ですか？", "これは辞書です。", "使えますか？", "はい、使えます。"],
+    ["무엇인가요?", "사전입니다.", "쓸 수 있나요?", "네, 쓸 수 있어요."],
+    ["Comment trier ?", "Utilisez une fonction.", "Et en sens inverse ?", "Inversez le résultat."],
+])
+def test_multilingual_sharegpt_defaults_to_preserving_text(messages):
+    raw = {"conversations": [{"from": role, "value": message}
+                             for role, message in zip(("human", "gpt", "human", "model"), messages)]}
+    text, _, turns, _, _ = clean_dialogue(raw, "auto", simplified=OpenCC("t2s.json"))
+    assert turns == 2
+    assert all(message in text for message in messages)
+    raw["conversations"][-1]["from"] = "tool"
+    with pytest.raises(ValueError, match="invalid_source_format"):
+        clean_dialogue(raw, "auto", simplified=OpenCC("t2s.json"))
 
 
 def test_split_groups_punctuation_variants_and_exports_review(tmp_path):
@@ -114,3 +133,42 @@ def test_dialogue_preparation_requires_validation_path(module_name, tmp_path, ca
     assert error.value.code == 2
     assert "--val-input" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_default_configured_and_explicit_outputs_keep_original_inputs(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    train = tmp_path / "raw-train.jsonl"
+    val = tmp_path / "raw-val.jsonl"
+    train.write_text(json.dumps(dialogue("什么是列表？")), encoding="utf-8")
+    val.write_text(json.dumps(dialogue("怎么排序？")), encoding="utf-8")
+    inputs = [train, val]
+    before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs]
+    args = ["--train-input", str(train), "--val-input", str(val)]
+
+    main(args)
+    main(args)
+    root = tmp_path / "artifacts" / "base_dialogue" / "cleaned"
+    runs = sorted(root.iterdir())
+    assert len(runs) == 2
+    for output in runs:
+        assert (output / "train.jsonl").is_file()
+        assert (output / "val.jsonl").is_file()
+        report = json.loads((output / "cleaning_report.json").read_bytes())
+        assert report["output_dir"] == str(output)
+        assert report["input_sha256"] == [f"sha256:{digest}" for digest in before]
+    assert str(runs[0]) in capsys.readouterr().err
+
+    config = tmp_path / "clean.json"
+    config.write_text(json.dumps({"output_root": "configured", "seed": 11}), encoding="utf-8")
+    main([*args, "--config", str(config)])
+    assert len(list((tmp_path / "configured").glob("*/train.jsonl"))) == 1
+
+    config.write_text(json.dumps({"output_dir": "configured-run"}), encoding="utf-8")
+    main([*args, "--config", str(config)])
+    assert (tmp_path / "configured-run" / "train.jsonl").is_file()
+    main([*args, "--config", str(config), "--output-dir", "explicit-run"])
+    with pytest.raises(FileExistsError):
+        main([*args, "--output-dir", "explicit-run"])
+    with pytest.raises(FileExistsError):
+        main([*args, "--output-dir", str(train)])
+    assert [hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs] == before

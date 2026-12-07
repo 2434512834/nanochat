@@ -15,11 +15,14 @@ from scripts.prm.rollout_audit import audit_rollouts
 from tasks.multidomain import MultiDomainTask
 
 
-def capture(task, model, tokenizer, args, *, process_steps):
+def capture(task, model, tokenizer, args, *, process_steps, add_reasoning_instruction=True):
     engine = Engine(model, tokenizer)
     terminal = set(tokenizer.get_stop_token_ids())
     for index, original in enumerate(islice(task, args.examples)):
-        conversation = with_reasoning_instruction(original, process_steps=process_steps)
+        conversation = (
+            with_reasoning_instruction(original, process_steps=process_steps)
+            if add_reasoning_instruction else original
+        )
         tokens = tokenizer.render_for_completion(conversation, assistant_prefill_mode="direct")
         validate_rollout_context(
             len(tokens),

@@ -387,7 +387,8 @@ def test_chinese_corpus_signals_and_cleaning_trial_match_production(tmp_path):
     val.write_text(json.dumps(["现在去哪里？", "去图书馆。", "什么时候回来？", "晚上回来。"]), encoding="utf-8")
     expected = prepare([source], tmp_path / "production", source_format="auto", val_inputs=[val], seed=0)["counts"]
     simulation = profile["cleaning_simulation"]
-    assert simulation["counts"] == {"input": 5, "retained": expected["train"], "rejected": 4}
+    assert simulation["counts"] == {"input": 5, "retained": 2, "rejected": 3}
+    assert simulation["counts"]["retained"] == expected["train"]
     assert {reason: row["records"] for reason, row in simulation["first_rejection"].items()} == {
         key: count for key, count in expected.items() if key not in ("input", "train", "val")
     }
@@ -558,6 +559,7 @@ def test_custom_simulation_policy_and_comparison(tmp_path):
     profiler.main(["--input", str(source), "--input", str(val), "--compare-cleaning-report", str(cleaned / "cleaning_report.json"),
                    "--output-dir", str(default)])
     baseline = json.loads((default / "profile.json").read_bytes())["cleaning_simulation"]
+    assert baseline["actual_comparison"]["policy_matches"] is True
     assert baseline["actual_comparison"]["simulated_minus_actual"] == {"input": 0, "retained": 0, "rejected": 0}
     assert any("incomplete_multi_turn" in group and "traditional_or_mixed_chinese" in group
                for group in baseline["evaluable_rule_overlaps"])

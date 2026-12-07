@@ -1,4 +1,7 @@
 {
+  "output_root": "artifacts/base_dialogue/cleaned",
+  "source_format": "auto",
+  "language_policy": "all",
   "seed": 42,
   "review_message_chars": 4096
 }

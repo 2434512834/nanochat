@@ -4,7 +4,9 @@ import copy
 from collections.abc import Callable, Collection
 from typing import cast
 
-ALLOWED_ROLES = frozenset({"system", "user", "assistant"})
+from nanochat.protocol.tool_calls import parse_tool_call, parse_tool_result
+
+ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool"})
 _ASSISTANT_PREFILL_MODES = frozenset({"direct", "thinking", "bare"})
 DIRECT_ASSISTANT_PREFILL_CONTRACT = "chatml.direct.empty_thinking_two_segments.v1"
 
@@ -33,7 +35,7 @@ class ChatProtocolMixin:
         if role not in ALLOWED_ROLES:
             raise ValueError(
                 f"Message {message_index} has unsupported role {role!r}; "
-                "expected system, user, or assistant"
+                "expected system, user, assistant, or tool"
             )
         unsupported = sorted(set(message) - {"role", "content", "reasoning_content"})
         if unsupported:
@@ -61,8 +63,12 @@ class ChatProtocolMixin:
     @staticmethod
     def _validate_chat_message_sequence(messages):
         previous_role = None
+        pending_call = None
+        call_ids = set()
         for index, message in enumerate(messages):
             role = message["role"]
+            if pending_call is not None and role != "tool":
+                raise ValueError(f"Message {index} must supply the pending tool result")
             if role == "system":
                 if index != 0:
                     raise ValueError("system message is only allowed at index 0")
@@ -70,10 +76,20 @@ class ChatProtocolMixin:
                 if previous_role not in {None, "system", "assistant"}:
                     raise ValueError(f"Message {index} user cannot follow role {previous_role!r}")
             elif role == "assistant":
-                if previous_role != "user":
+                if previous_role not in {"user", "tool"}:
                     raise ValueError(
                         f"Message {index} assistant cannot follow role {previous_role!r}"
                     )
+                call = parse_tool_call(message["content"])
+                if call is not None:
+                    pending_call = call["id"]
+                    if pending_call in call_ids:
+                        raise ValueError(f"Message {index} repeats a tool call ID")
+                    call_ids.add(pending_call)
+            elif role == "tool":
+                if pending_call is None or parse_tool_result(message["content"])["id"] != pending_call:
+                    raise ValueError(f"Message {index} has no matching tool call")
+                pending_call = None
             previous_role = role
         if not any(message["role"] == "user" for message in messages):
             raise ValueError("Conversation must contain at least one user message")
@@ -133,8 +149,8 @@ class ChatProtocolMixin:
 
         for message in messages:
             role = message["role"]
-            add_control("<|im_start|>", 0 if role in {"system", "user"} else 1)
-            add_ordinary(f"{role}\n", 0 if role in {"system", "user"} else 1)
+            add_control("<|im_start|>", int(role == "assistant"))
+            add_ordinary(f"{role}\n", int(role == "assistant"))
             if role == "assistant":
                 content = message["content"]
                 reasoning_content = message.get("reasoning_content")
@@ -285,14 +301,14 @@ class ChatProtocolMixin:
             raise ValueError("Last message must be a dict")
         if messages[-1].get("role") == "assistant":
             messages.pop()
-        elif messages[-1].get("role") != "user":
-            raise ValueError("Completion messages must end with user or assistant ground truth")
+        elif messages[-1].get("role") not in {"user", "tool"}:
+            raise ValueError("Completion messages must end with user, tool, or assistant ground truth")
         if (
             not messages
             or not isinstance(messages[-1], dict)
-            or messages[-1].get("role") != "user"
+            or messages[-1].get("role") not in {"user", "tool"}
         ):
-            raise ValueError("Completion prompt must end with a retained user message")
+            raise ValueError("Completion prompt must end with a retained user or tool message")
         segments = self._render_chat_segments(
             conversation,
             add_generation_prompt=True,

@@ -1,0 +1,15 @@
+{
+  "schema": "nanochat.base_data_mix.v1",
+  "components": [
+    {
+      "name": "general_zh",
+      "weight": 1,
+      "train_shards": ["shard_00000.parquet"]
+    },
+    {
+      "name": "domain",
+      "weight": 2,
+      "train_shards": ["shard_00001.parquet"]
+    }
+  ]
+}

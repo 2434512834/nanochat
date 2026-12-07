@@ -18,6 +18,9 @@ from urllib.parse import urlparse
 import regex as timeout_regex
 
 from nanochat.fingerprints import strict_json_loads
+from nanochat.protocol.text_operations import copy_span
+
+STRICT_TEXT_VERIFIERS = frozenset({"exact_text", "exact_bytes", "span_copy", "poetry_exact"})
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,16 @@ class ExactMatchVerifier:
         return VerificationResult(
             ok, self.name, 1.0 if ok else 0.0, evidence={"expected": expected}
         )
+
+
+class ExactTextVerifier:
+    def __init__(self, name):
+        self.name = name
+
+    def verify(self, problem, answer, *, context=None):
+        expected = (context or {}).get("expected")
+        matches = isinstance(answer, str) and isinstance(expected, str) and answer == expected
+        return VerificationResult(matches, self.name, float(matches))
 
 
 _ANS_RE = re.compile(r"(?:^|\b)ANS\s*=\s*(?P<answer>[^\n\r<]+)", re.IGNORECASE)
@@ -559,6 +572,26 @@ def _exact_binding(spec):
     return VerifierBinding(ExactMatchVerifier(), {"expected": expected}, "exact_match")
 
 
+def _strict_text_binding(spec):
+    kind = spec["type"]
+    if kind == "span_copy":
+        expected = copy_span(spec.get("source"), spec.get("start"), spec.get("end"))
+    elif kind == "exact_bytes":
+        encoded = spec.get("expected_utf8_hex")
+        if not isinstance(encoded, str):
+            raise ValueError("exact_bytes requires expected_utf8_hex")
+        try:
+            expected = bytes.fromhex(encoded).decode("utf-8", errors="strict")
+        except ValueError as exc:
+            raise ValueError("expected_utf8_hex must encode valid UTF-8") from exc
+    else:
+        expected = spec.get("expected")
+    if not isinstance(expected, str):
+        raise ValueError(f"{kind} requires string expected text")
+    expected.encode("utf-8", errors="strict")
+    return VerifierBinding(ExactTextVerifier(kind), {"expected": expected}, kind)
+
+
 def _math_answer_binding(spec):
     return VerifierBinding(
         MathAnswerVerifier(
@@ -626,6 +659,8 @@ def _state_machine_binding(spec):
 
 DEFAULT_VERIFIER_REGISTRY = VerifierRegistry()
 DEFAULT_VERIFIER_REGISTRY.register("exact", _exact_binding, online_safe=True)
+for _kind in sorted(STRICT_TEXT_VERIFIERS):
+    DEFAULT_VERIFIER_REGISTRY.register(_kind, _strict_text_binding, online_safe=True)
 DEFAULT_VERIFIER_REGISTRY.register("math_answer", _math_answer_binding, online_safe=True)
 DEFAULT_VERIFIER_REGISTRY.register("json_object", _json_binding, online_safe=True)
 DEFAULT_VERIFIER_REGISTRY.register("contains", _contains_binding, online_safe=True)

@@ -219,6 +219,7 @@ def resolve_task_plan(
     include_university_gate,
     max_problems,
     chinese_smoke_problems,
+    require_complete=False,
 ):
     if task_name is not None:
         task_names = [name.strip() for name in task_name.split("|")]
@@ -230,7 +231,8 @@ def resolve_task_plan(
     )
     # Keep historical full-suite metric definitions intact. An incomplete suite
     # cannot produce ChatCORE or university-gate scores.
-    task_names = [name for name in task_names if name not in UNAVAILABLE_CODE_TASKS]
+    if not require_complete:
+        task_names = [name for name in task_names if name not in UNAVAILABLE_CODE_TASKS]
     limits = dict.fromkeys(task_names, max_problems)
     if eval_profile == "development" and max_problems is None:
         for name in CHINESE_GATE_TASKS:
@@ -802,6 +804,7 @@ def main():
         include_university_gate=args.include_university_gate,
         max_problems=args.max_problems,
         chinese_smoke_problems=args.chinese_smoke_problems,
+        require_complete=bool(args.p0_manifest),
     )
     unavailable_tasks = [name for name in task_names if name in UNAVAILABLE_CODE_TASKS]
     if unavailable_tasks:
@@ -812,8 +815,6 @@ def main():
     if args.p0_manifest:
         if args.response_mode != "direct":
             parser.error("formal manifest-bound evaluation requires --response-mode=direct")
-        if UNAVAILABLE_CODE_TASKS.intersection(DEFAULT_CHAT_TASKS):
-            parser.error("formal manifest-bound ChatCORE is unavailable without an isolated code-evaluation runner")
         if args.eval_profile != "release":
             parser.error("formal manifest-bound evaluation requires --eval-profile=release")
         if args.num_samples != 1:

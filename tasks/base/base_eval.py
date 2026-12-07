@@ -33,6 +33,7 @@ from nanochat.common import autodetect_device_type, compute_cleanup, compute_ini
 from tasks.base.core_eval import evaluate_task
 from nanochat.data_loaders.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
+from nanochat.fingerprints import content_file_entries, content_file_set_fingerprint_from_entries
 from chat.engine import Engine
 from tasks.eval_artifacts import (
     atomic_write_json,
@@ -219,6 +220,7 @@ def build_base_eval_report(
     *,
     device_type,
     manifest_info=None,
+    heldout_bpb=None,
 ):
     metrics = {}
     if core_results is not None:
@@ -275,6 +277,10 @@ def build_base_eval_report(
             "seed": args.seed,
         },
     }
+    if heldout_bpb is not None:
+        suite_config["bpb"].update(
+            {"splits": ["heldout"], "data_dir": None, **heldout_bpb}
+        )
     identity = report_identity_fields(
         meta,
         seed=args.seed,
@@ -308,6 +314,8 @@ def build_base_eval_report(
     }
     if manifest_info is not None:
         report["manifest"] = manifest_info
+    if heldout_bpb is not None:
+        report["heldout_bpb"] = heldout_bpb
     return report
 
 
@@ -382,6 +390,10 @@ def main():
         default="",
         help="Write machine-readable JSON report to this path; use 'auto' for NANOCHAT_BASE_DIR/base_eval",
     )
+    parser.add_argument(
+        "--heldout-bpb-label",
+        help="evaluate only the validation-named shard in a separate held-out corpus",
+    )
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON report")
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing JSON/CSV output"
@@ -404,6 +416,10 @@ def main():
 
     # Parse evaluation modes
     eval_modes = {mode.strip() for mode in args.eval.split(",")}
+    if args.heldout_bpb_label is not None and (
+        eval_modes != {"bpb"} or not args.heldout_bpb_label.strip() or args.p0_manifest
+    ):
+        parser.error("--heldout-bpb-label requires --eval bpb and a non-empty label, without --p0-manifest")
     if "bpb" in eval_modes and not args.data_dir:
         parser.error("--eval bpb requires --data-dir")
     valid_modes = {"core", "bpb", "sample"}
@@ -505,6 +521,7 @@ def main():
                 print0(sample_str)
                 unconditioned_samples.append(sample_str)
 
+    heldout_bpb = None
     # --- BPB evaluation ---
     if "bpb" in eval_modes:
         print0("\n" + "=" * 80)
@@ -523,11 +540,23 @@ def main():
         explicit_parquet_paths = tuple(
             os.path.realpath(path) for path in list_parquet_files(bpb_data_dir)
         )
+        bpb_splits = ("val",) if args.heldout_bpb_label is not None else ("train", "val")
         split_parquet_paths = {
             split_name: tuple(select_parquet_paths(explicit_parquet_paths, split_name))
-            for split_name in ("train", "val")
+            for split_name in bpb_splits
         }
-        for split_name in ["train", "val"]:
+        file_contracts = None
+        if args.heldout_bpb_label is not None:
+            (heldout_path,) = split_parquet_paths["val"]
+            entries = content_file_entries([heldout_path], root=bpb_data_dir)
+            (entry,) = entries
+            file_contracts = {heldout_path: {"bytes": entry["bytes"], "sha256": entry["sha256"]}}
+            heldout_bpb = {
+                "label": args.heldout_bpb_label,
+                "data_fingerprint": content_file_set_fingerprint_from_entries(entries),
+                "evaluated_token_slots": evaluated_tokens,
+            }
+        for split_name in bpb_splits:
             paths = split_parquet_paths[split_name]
             loader = tokenizing_distributed_data_loader_bos_bestfit(
                 tokenizer,
@@ -538,11 +567,13 @@ def main():
                 data_dir=bpb_data_dir,
                 parquet_paths=paths,
                 parquet_path_weights=(1,) * len(paths),
+                file_contracts=file_contracts,
                 data_order_seed=args.seed,
             )
             bpb = evaluate_bpb(model, loader, steps, token_bytes)
-            bpb_results[split_name] = bpb
-            print0(f"{split_name} bpb: {bpb:.6f}")
+            metric_split = "heldout" if heldout_bpb is not None else split_name
+            bpb_results[metric_split] = bpb
+            print0(f"{metric_split} bpb: {bpb:.6f}")
 
     # --- CORE evaluation ---
     if "core" in eval_modes:
@@ -596,6 +627,7 @@ def main():
             unconditioned_samples,
             device_type=device_type,
             manifest_info=manifest_info,
+            heldout_bpb=heldout_bpb,
         )
         atomic_write_json(
             output_path,

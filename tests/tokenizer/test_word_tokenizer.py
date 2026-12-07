@@ -9,6 +9,22 @@ from scripts.tokenizer.reuse_tokenizer import reuse_tokenizer
 from scripts.tokenizer.tok_train import build_token_bytes, write_tokenizer_artifacts
 
 
+@pytest.mark.parametrize(
+    ("texts", "vocab_size", "memory_limit_bytes", "error"),
+    [
+        ("中文", 512, None, "iterable of documents"),
+        ([b"invalid"], 512, None, "documents must be str"),
+        (["中文"], 512.0, None, "vocab_size"),
+        (["中文"], 2**32, None, "vocab_size"),
+        (["中文"], 512, True, "memory_limit_bytes"),
+        (["中文"], 512, 0, "memory_limit_bytes"),
+    ],
+)
+def test_word_training_rejects_invalid_inputs(texts, vocab_size, memory_limit_bytes, error):
+    with pytest.raises(ValueError, match=error):
+        WordTokenizer.train_from_iterator(texts, vocab_size, memory_limit_bytes=memory_limit_bytes)
+
+
 @pytest.fixture
 def tokenizer():
     return WordTokenizer.train_from_iterator(

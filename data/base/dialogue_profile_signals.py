@@ -9,27 +9,18 @@ from time import perf_counter
 import unicodedata
 
 import regex
-from opencc import OpenCC
 
-from data.base.prepare_base_dialogue import CODE_SPANS, REPETITION, ROLE_LABELS, normalized_dialogue_key
+from data.base.dialogue_cleaner import REPETITION, ROLE_LABELS, normalized_dialogue_key
+from data.base.dialogue_script import DialogueScript, character_counts
+from nanochat.data_quality.text_validation import language_prose, safety_labels
 from data.base.dialogue_profile_quality import (
-    ngram_counts, repeat_ratio_bucket, safety_labels, text_structure,
+    ngram_counts, repeat_ratio_bucket, text_structure,
 )
 from data.base.dialogue_profile_corpus import corpus_signals, is_generic_answer
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.data_quality.text_cleaning import escape_tokenizer_reserved_strings, normalize_nfc_whitespace_key, normalize_pretrain_text
 
 
-CHARACTERS = regex.compile(
-    r"(?P<han>\p{Han}+)|(?P<hiragana>\p{Hiragana}+)|(?P<katakana>\p{Katakana}+)|(?P<hangul>\p{Hangul}+)|"
-    r"(?P<cyrillic>\p{Cyrillic}+)|(?P<arabic_letters>[\p{Arabic}&&\p{L}]+)|"
-    r"(?P<latin>\p{Latin}+)|(?P<digits>\p{Nd}+)|(?P<whitespace>\s+)|"
-    r"(?P<emoji>\p{Extended_Pictographic}+)|(?P<math_symbols>\p{Sm}+)|"
-    r"(?P<cjk_punctuation>[，。！？；：、（）《》「」『』【】…]+)|"
-    r"""(?P<ascii_punctuation>[!"#$%'&()*,\-./:;?@\[\]^`_{\\}]+)|"""
-    r"(?P<other_numbers>\p{N})|(?P<combining_marks>\p{M})|(?P<other_letters>\p{L})|(?P<other>[\s\S])",
-    regex.V1,
-)
 PATTERNS = {
     "repeated_punctuation": regex.compile(r"(\p{P})\1{3,}"),
     "url": re.compile(r"https?://\S+", re.I),
@@ -44,13 +35,6 @@ PATTERNS = {
 def paragraphs(text):
     return [key for part in re.split(r"\n[ \t]*\n", text)
             if (key := normalize_nfc_whitespace_key(part))]
-
-
-def character_counts(text):
-    counts = Counter()
-    for match in CHARACTERS.finditer(text):
-        counts[match.lastgroup] += match.end() - match.start()
-    return counts
 
 
 def histogram(counter):
@@ -72,9 +56,10 @@ def histogram(counter):
     return result
 
 
-class Signals:
+class Signals(DialogueScript):
     def __init__(self, tokenizer, sequence_length, long_message, long_dialogue, *,
                  detect_language=None, token_frequencies=False, lexical_count=None, language_mix_min_share=0.15):
+        super().__init__()
         self.tokenizer = tokenizer
         self.window = sequence_length
         self.long_message = long_message
@@ -84,61 +69,7 @@ class Signals:
         self.token_frequencies = token_frequencies
         self.lexical_count = lexical_count
         self.tokenizer_seconds = 0.0
-        self.to_simplified = OpenCC("t2s.json")
-        self.to_traditional = OpenCC("s2t.json")
-        self.cached_character_counts = lru_cache(maxsize=4096)(character_counts)
-        self.cached_script_evidence = lru_cache(maxsize=4096)(self.script_evidence)
         self.cached_message = lru_cache(maxsize=4096)(self.message_features)
-
-    def script_evidence(self, text):
-        prose = CODE_SPANS.sub(" ", text)
-        measure = self.cached_character_counts if len(prose) <= 512 else character_counts
-        counts = measure(prose)
-        script = set()
-        if counts["han"] and not (counts["hiragana"] or counts["katakana"] or counts["hangul"]):
-            if self.to_simplified.convert(prose) != prose:
-                script.add("traditional")
-            if self.to_traditional.convert(prose) != prose:
-                script.add("simplified")
-        return counts, script, bool(prose.strip())
-
-    def classify_script(self, texts):
-        evidence = Counter()
-        script = set()
-        digits = symbols = False
-        for text in texts:
-            measure = self.cached_script_evidence if len(text) <= 512 else self.script_evidence
-            counts, directions, nonempty = measure(text)
-            evidence.update(counts)
-            script.update(directions)
-            digits |= bool(counts["digits"])
-            symbols |= nonempty
-        if len(script) == 2:
-            han_style = "mixed"
-        else:
-            han_style = next(iter(script), "unknown")
-        families = {
-            "kana_evidence": evidence["hiragana"] + evidence["katakana"],
-            "hangul_evidence": evidence["hangul"],
-            "latin_evidence": evidence["latin"],
-            "other_letters": evidence["other_letters"],
-            "han_evidence": evidence["han"],
-            "cyrillic_evidence": evidence["cyrillic"],
-            "arabic_script_evidence": evidence["arabic_letters"],
-        }
-        ranked = sorted(((-count, name) for name, count in families.items() if count))
-        primary = ranked[0][1] if ranked else "unknown"
-        if len(ranked) > 1:
-            labels = {name for _, name in ranked}
-            label = "han_latin_mixed" if labels == {"han_evidence", "latin_evidence"} else "+".join(sorted(labels))
-        elif ranked:
-            label = primary
-        elif digits and not any(evidence[k] for k in ("emoji", "math_symbols", "other",
-                                                      "cjk_punctuation", "ascii_punctuation")):
-            label = "digits_only"
-        else:
-            label = "symbols_only" if symbols else "unknown"
-        return label, primary, [name for _, name in ranked[1:]], han_style
 
     def message_features(self, content):
         measure = self.cached_character_counts if len(content) <= 512 else character_counts
@@ -195,7 +126,7 @@ class Signals:
             flags.add(f"safety:{category}:{severity}:{label}")
         languages = Counter()
         if self.detect_language:
-            prose = CODE_SPANS.sub(" ", content)
+            prose = language_prose(content)
             predictions = {}
             paragraph_characters = Counter()
             for scope, pieces in (("message", [prose]), ("paragraph", paragraphs(prose))):

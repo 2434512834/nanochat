@@ -20,6 +20,8 @@ def main(argv=None):
     parser.add_argument("--input", required=True, help="JSONL with prompt/messages and candidates")
     parser.add_argument("--output", required=True, help="distilled SFT JSONL")
     parser.add_argument("--report-output", default="", help="optional JSON report")
+    parser.add_argument("--source-kind", choices=["teacher", "student"])
+    parser.add_argument("--source-model", help="immutable teacher revision or student checkpoint ID")
     parser.add_argument(
         "--selector",
         choices=["majority", "confidence", "verifier", "prm", "hybrid"],
@@ -27,11 +29,14 @@ def main(argv=None):
     )
     parser.add_argument("--length-penalty", type=float, default=0.0)
     parser.add_argument("--require-verifier", action="store_true")
+    parser.add_argument("--verify-candidates", action="store_true", help="execute each row's declared verifier")
     parser.add_argument("--verifier-threshold", type=float, default=1.0)
     parser.add_argument("--no-dedupe", action="store_true")
     parser.add_argument("--pretty", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
+    if bool(args.source_kind) != bool(args.source_model and args.source_model.strip()):
+        parser.error("--source-kind and --source-model must be supplied together")
 
     paths = {"input": args.input, "output": args.output}
     if args.report_output:
@@ -51,7 +56,12 @@ def main(argv=None):
         length_penalty=args.length_penalty,
         require_verifier=args.require_verifier,
         verifier_threshold=args.verifier_threshold,
+        verify_candidates=args.verify_candidates,
         dedupe=not args.no_dedupe,
+        generation_source=(
+            {"kind": args.source_kind, "model": args.source_model.strip()}
+            if args.source_kind else None
+        ),
     )
     report["input"] = identity
     atomic_write_text(args.output, records_to_jsonl(records), overwrite=args.overwrite)

@@ -60,6 +60,7 @@ _PRETRAIN_MANIFEST_FIELDS = {
 _PRETRAIN_OPTIONAL_MANIFEST_FIELDS = {
     "fim",
     "governance_catalog",
+    "text_validation",
     "txt_chunk_chars",
 }
 
@@ -126,6 +127,13 @@ def validate_pretrain_text_parquet_manifest(
     validate_report_fingerprint(manifest)
     unicode_policy = manifest["unicode_format_control_policy"]
     raw_conversion = manifest.get("normalization") == "none"
+    if "text_validation" in manifest:
+        from nanochat.data_quality.text_policy import PRETRAIN_POLICIES
+        from nanochat.data_quality.text_validation import text_validation_identity
+
+        attestation = manifest["text_validation"]
+        if raw_conversion or attestation not in [text_validation_identity(policy) for policy in PRETRAIN_POLICIES.values()]:
+            raise ValueError("custom pretrain manifest has an invalid text validation attestation")
     if raw_conversion and unicode_policy is not None:
         raise ValueError("raw conversion cannot attest to a Unicode cleaning policy")
     if not raw_conversion and (
@@ -403,6 +411,8 @@ def validate_pretrain_text_parquet_manifest(
         identity["governance_catalog"] = governance_catalog
     if "txt_chunk_chars" in manifest:
         identity["txt_chunk_chars"] = manifest["txt_chunk_chars"]
+    if "text_validation" in manifest:
+        identity["text_validation"] = manifest["text_validation"]
     return identity
 
 

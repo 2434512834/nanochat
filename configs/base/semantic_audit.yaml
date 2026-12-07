@@ -1,0 +1,30 @@
+version: 1
+profile_dir: ../../artifacts/base_dialogue/profile
+output_dir: ../../artifacts/semantic_audit/review-01
+reviewers:
+  ai: [ai_01, ai_02]
+  human: [human_01, human_02]
+  adjudicator: [adjudicator_01]
+sampling:
+  seed: 42
+  per_stratum: 30
+  max_samples: 3000
+  strata_fields: [source, split, script, turn_bucket, length_bucket]
+ai_execution:
+  offline: true
+  timeout_seconds: 60
+  retries: 2
+  models: {}
+review:
+  dimensions: [coherence, relevance, entity_consistency, factual_consistency]
+  min_ai: 2
+  min_human: 2
+  require_all_dimensions: true
+quality_gate:
+  min_coverage: 1.0
+  min_ai_agreement: 0.8
+  min_human_agreement: 0.8
+  min_cross_agreement: 0.8
+  max_flag_ratio: 0.1
+  max_uncertain_ratio: 0.1
+  require_adjudication: true

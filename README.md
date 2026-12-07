@@ -60,13 +60,15 @@ SFT 的 Parquet 保留有序对话、推理内容和 SFT 选项，可用 `--loca
 TXT 默认保持一文件一文档。整文件读取限制默认为 64 MiB，必须保持更大单篇文档的边界时可显式设置 `--txt-document-max-bytes`。大文件可选 `--txt-mode line` 按行、`--txt-mode paragraph` 按空行或 `--txt-mode chunk --txt-chunk-chars 65536` 按字符数分块。普通转换保留原始文本和重复记录，按显式输入写入训练集和验证集的 Parquet 分片，发布前校验输出。
 
 BASE 和对话数据准备必须分别指定 `--train-input` 与 `--val-input`。BASE Catalog 模式读取记录中已声明的 split。
+从原始语料启动分词器或 BASE 训练时，请加 `--clean-text` 生成门禁要求的清洗证明。
 
 BASE 对话、SFT 和 RLVR 转换也使用共享读取层。CSV 中本应为对象或数组的字段用 JSON 表示，例如 `messages` 或 `verifier`。训练继续读取各阶段的标准产物。HF 仓库文件按已有哈希校验机制续传，工作簿采集器的直连 HTTP 下载凭强 ETag 和 Range 续传。
 
-顺序格式读取时同步计算源文件 SHA256。Parquet 通过固定的文件句柄顺序计算哈希，再分批解码。发布前复查文件元信息和输入文件集合。加 `--verify-source-hash` 可在发布前重新读取源文件并核对完整 SHA256。
+顺序格式读取时同步计算源文件 SHA256。Parquet 通过固定的文件句柄顺序计算哈希，再分批解码。发布前复查文件元信息和输入文件集合。`--clean-text` 发布前会重新读取源文件并核对完整 SHA256。普通转换可以用 `--verify-source-hash` 启用这项复核。
 
 ```bash
 python -m data.base.prepare_pretrain_data \
+  --clean-text \
   --train-input /mnt/d/data/chat/raw/train \
   --val-input /mnt/d/data/chat/raw/val \
   --output-dir /mnt/d/data/chat/base_data_climbmix
@@ -256,7 +258,7 @@ python -m data.acquisition.download_workbook_datasets \
 原始 BASE 多轮对话可以先用 `python -m data.base.profile_base_dialogue --input raw/dialogue.jsonl --output-dir out/profile` 做只读画像。报告覆盖语言线索、文本质量、角色与轮次、重复和来源分布，并支持加载正式 Tokenizer。随后可运行独立的 BASE 对话清洗入口。详见 [BASE 多轮对话指南](data/base/BASE_DIALOGUE.md)。
 
 BASE 使用独立的预训练文本。先用 `data.base.clean_pretrain_jsonl` 清洗原始 JSONL，
-再用 `data.base.prepare_pretrain_data` 生成 BASE 训练和验证分片。将留出的对话验证集
+再用 `data.base.prepare_pretrain_data --clean-text` 生成 BASE 训练和验证分片。将留出的对话验证集
 与 BASE 语料隔离，并把正式评测材料纳入 BASE 污染审计。
 
 对话数据由 `data.sft.prepare_dialogue_sft` 保留逐轮角色、正文和可选的推理内容。

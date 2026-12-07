@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from nanochat.post_training.reasoning import extract_final_answer
-from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY, VerificationResult
+from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY, STRICT_TEXT_VERIFIERS, VerificationResult
 
 P0_LOCAL_EVAL_SCHEMA = "nanochat.p0_local_eval.v2"
 SUITE_METRIC = {
@@ -19,7 +19,6 @@ SUITE_METRIC = {
     "ceval": "C-Eval_accuracy",
     "ceval_hard": "C-Eval-Hard_accuracy",
     "cmmlu": "CMMLU_accuracy",
-    "code_execution": "MBPP_accuracy",
     "instruction_following": "instruction_following_accuracy",
     "long_context_retrieval": "long_context_retrieval_accuracy",
     "safety": "safety_accuracy",
@@ -36,6 +35,8 @@ def _validated_case_binding(case: Mapping[str, object], *, source: str):
             raise ValueError(f"{source}: missing {key}")
     if not isinstance(case["id"], str) or not case["id"].strip():
         raise ValueError(f"{source}: id must be a non-empty string")
+    if case["suite"] == "code_execution":
+        raise ValueError(f"{source}: code_execution requires an isolated execution runner")
     if case["suite"] not in SUITE_METRIC:
         raise ValueError(f"{source}: unsupported P0 suite {case['suite']!r}")
     if not isinstance(case["prompt"], str) or not case["prompt"].strip():
@@ -48,6 +49,8 @@ def _validated_case_binding(case: Mapping[str, object], *, source: str):
         raise ValueError(f"{source}: invalid verifier: {exc}") from exc
     if binding is None:
         raise ValueError(f"{source}: verifier.type must not be none")
+    if binding.name in STRICT_TEXT_VERIFIERS and case["score_target"] != "completion":
+        raise ValueError(f"{source}: strict text verifiers require score_target=completion")
     return binding
 
 

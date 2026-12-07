@@ -8,12 +8,17 @@ from nanochat.fingerprints import stable_file_snapshot, require_unchanged_file_s
 from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir, resolve_tokenizer_dir
 
 
-def reuse_tokenizer(source, output):
+def reuse_tokenizer(source, output, *, expected_vocab_size=None):
     source = Path(resolve_tokenizer_dir(source))
     output = Path(output).absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Tokenizer destination already exists: {output}")
     original, _ = load_tokenizer_from_dir(source)
+    actual_vocab_size = original.get_vocab_size()
+    if expected_vocab_size is not None and actual_vocab_size != expected_vocab_size:
+        raise ValueError(
+            f"Tokenizer vocabulary size mismatch: expected {expected_vocab_size}, found {actual_vocab_size}"
+        )
     identities = original.sidecar_identity["files"]
     with tempfile.TemporaryDirectory(prefix=".tokenizer-import-", dir=output.parent) as temp:
         staging = Path(temp) / "tokenizer"
@@ -38,8 +43,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--expected-vocab-size", type=int)
     args = parser.parse_args()
-    print(f"Imported tokenizer: {reuse_tokenizer(args.source, args.output)}")
+    if args.expected_vocab_size is not None and args.expected_vocab_size < 1:
+        parser.error("--expected-vocab-size must be positive")
+    fingerprint = reuse_tokenizer(args.source, args.output, expected_vocab_size=args.expected_vocab_size)
+    print(f"Imported tokenizer: {fingerprint}")
 
 
 if __name__ == "__main__":

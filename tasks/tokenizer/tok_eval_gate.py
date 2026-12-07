@@ -12,6 +12,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,12 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import tiktoken
 
-from nanochat.fingerprints import canonical_report_fingerprint, strict_json_loads
+from nanochat.fingerprints import (
+    canonical_json_sha256,
+    canonical_report_fingerprint,
+    stable_file_snapshot,
+    strict_json_loads,
+)
 from nanochat.report_artifacts import (
     atomic_write_bytes,
     atomic_write_json,
@@ -33,6 +39,7 @@ from nanochat.tokenizer.tokenizer import (
     RustBPETokenizer,
     load_tokenizer_from_dir,
     count_han_chars,
+    math_context_report,
     resolve_tokenizer_dir,
 )
 from tasks.tokenizer.tok_eval import (
@@ -40,11 +47,13 @@ from tasks.tokenizer.tok_eval import (
     EvalText,
     evaluate_text_with_ids,
     evaluation_data_fingerprint,
+    iter_evaluation_documents,
+    sample_evaluation_documents,
     summarize,
     token_fragment_diagnostics,
 )
 
-REPORT_SCHEMA = "nanochat.tokenizer_eval_gate.v5"
+REPORT_SCHEMA = "nanochat.tokenizer_eval_gate.v6"
 MANIFEST_SCHEMA = "chat.tokenizer_eval_manifest.v1"
 MIN_ZH_HAN_RATIO = 0.20
 DEFAULT_MAX_BASE_BYTE_TOKEN_RATE = 0.65
@@ -127,14 +136,20 @@ def parse_args(argv=None):
         "--eval-manifest",
         default="",
         help=(
-            "optional JSON manifest with schema chat.tokenizer_eval_manifest.v1. "
+            "independent evaluation manifest required for the corpus quality gate. "
             "Each set may point to a .parquet text file or a .txt file."
         ),
     )
     parser.add_argument("--output", default="", help="optional machine-readable JSON report")
     parser.add_argument("--overwrite", action="store_true", help="replace an existing report")
     parser.add_argument("--max-chars-per-set", type=int, default=1_000_000)
-    parser.add_argument("--min-zh-chars-per-token", type=float, default=1.0)
+    parser.add_argument("--min-zh-han-chars-per-token", "--min-zh-chars-per-token",
+                        dest="min_zh_chars_per_token", type=float, default=1.0)
+    parser.add_argument("--min-zh-documents", type=int, default=100)
+    parser.add_argument("--min-zh-han-chars", type=int, default=1000)
+    parser.add_argument("--eval-seed", type=int, default=42)
+    parser.add_argument("--expected-vocab-size", type=int)
+    parser.add_argument("--require-math-context", action="store_true")
     parser.add_argument("--min-en-chars-per-token", type=float, default=1.0)
     parser.add_argument("--min-code-chars-per-token", type=float, default=1.0)
     parser.add_argument("--min-math-chars-per-token", type=float, default=1.0)
@@ -179,6 +194,12 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.max_chars_per_set <= 0:
         parser.error("--max-chars-per-set must be > 0")
+    if not args.roundtrip_only and not args.eval_manifest:
+        parser.error("--eval-manifest is required unless --roundtrip-only is specified")
+    if min(args.min_zh_documents, args.min_zh_han_chars) <= 0:
+        parser.error("Chinese corpus minimums must be positive")
+    if args.expected_vocab_size is not None and args.expected_vocab_size <= 0:
+        parser.error("--expected-vocab-size must be positive")
     if args.comparison_sample_size <= 0:
         parser.error("--comparison-sample-size must be > 0")
     if args.comparison_csv and not args.eval_manifest:
@@ -191,9 +212,12 @@ def parse_args(argv=None):
         "min_code_chars_per_token",
         "min_math_chars_per_token",
     ):
-        if getattr(args, name) <= 0:
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be > 0")
-    if args.min_qwen3_relative_compression is not None and args.min_qwen3_relative_compression <= 0:
+    if args.min_qwen3_relative_compression is not None and (
+        not math.isfinite(args.min_qwen3_relative_compression)
+        or args.min_qwen3_relative_compression <= 0
+    ):
         parser.error("--min-qwen3-relative-compression must be > 0")
     if args.min_qwen3_relative_compression is not None and not args.qwen3_tokenizer_json:
         parser.error("--min-qwen3-relative-compression requires --qwen3-tokenizer-json")
@@ -207,32 +231,6 @@ def parse_args(argv=None):
     ):
         parser.error("--max-zh-utf8-fragment-token-rate must be in [0, 1]")
     return args
-
-
-def _read_parquet_text(path: Path, *, max_chars: int) -> str:
-    with pq.ParquetFile(path) as reader:
-        if "text" not in reader.schema_arrow.names:
-            raise ValueError(f"{path} must contain a text column")
-        chunks = []
-        chars = 0
-        for row_group in range(reader.num_row_groups):
-            texts = reader.read_row_group(row_group, columns=["text"]).column("text").to_pylist()
-            for text in texts:
-                if not isinstance(text, str):
-                    raise ValueError(f"{path} row_group={row_group} contains non-string text")
-                if not text:
-                    continue
-                remaining = max_chars - chars
-                if remaining <= 0:
-                    return "\n".join(chunks)
-                chunks.append(text[:remaining])
-                chars += min(len(text), remaining)
-        return "\n".join(chunks)
-
-
-def _read_text_file(path: Path, *, max_chars: int) -> str:
-    with path.open("r", encoding="utf-8") as handle:
-        return handle.read(max_chars)
 
 
 def _load_manifest_payload(path: Path) -> dict:
@@ -251,6 +249,7 @@ def _load_manifest_eval_texts_and_paths(
     manifest_path: str,
     *,
     max_chars_per_set: int,
+    seed: int = 42,
 ) -> tuple[list[EvalText], list[Path]]:
     if (
         isinstance(max_chars_per_set, bool)
@@ -276,12 +275,12 @@ def _load_manifest_eval_texts_and_paths(
         if not isinstance(item, dict):
             raise ValueError(f"{path} sets[{index}] must be an object")
         name = item.get("name")
-        group = item.get("group", name)
+        group = item.get("group")
         source = item.get("path")
         if not isinstance(name, str) or not name:
             raise ValueError(f"{path} sets[{index}].name must be a non-empty string")
-        if not isinstance(group, str) or not group:
-            raise ValueError(f"{path} sets[{index}].group must be a non-empty string")
+        if group not in tuple(item.group for item in FIXED_EVAL_TEXTS):
+            raise ValueError(f"{path} sets[{index}].group must be an explicit supported evaluation group")
         if not isinstance(source, str) or not source:
             raise ValueError(f"{path} sets[{index}].path must be a non-empty string")
         if name in seen_names:
@@ -295,26 +294,24 @@ def _load_manifest_eval_texts_and_paths(
             raise ValueError(f"{path} repeats evaluation source {source_path}")
         seen_paths.add(source_path)
         input_paths.append(source_path)
-        if source_path.suffix == ".parquet":
-            text = _read_parquet_text(source_path, max_chars=max_chars_per_set)
-        elif source_path.suffix in {".txt", ".text"}:
-            text = _read_text_file(source_path, max_chars=max_chars_per_set)
-        else:
-            raise ValueError(f"{source_path} must be .parquet, .txt, or .text")
-        if not text:
+        documents = sample_evaluation_documents([source_path], seed=seed, max_chars=max_chars_per_set)
+        if not documents:
             raise ValueError(f"{source_path} produced no evaluation text")
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        texts = sorted(set(documents))
+        digest = canonical_json_sha256(texts)
         if digest in seen_text_digests:
             raise ValueError(f"{source_path} duplicates another evaluation sample")
         seen_text_digests.add(digest)
         if group == "zh":
+            text = "".join(texts)
             non_space_chars = sum(not char.isspace() for char in text)
             if count_han_chars(text) < max(1, MIN_ZH_HAN_RATIO * non_space_chars):
                 raise ValueError(
                     f"{source_path}: zh evaluation requires at least {MIN_ZH_HAN_RATIO:.0%} "
                     "Han characters among non-whitespace characters"
                 )
-        eval_texts.append(EvalText(name=name, group=group, text=text))
+        eval_texts.extend(EvalText(name=f"{name}:{index}", group=group, text=text)
+                          for index, text in enumerate(texts, 1))
     return eval_texts, input_paths
 
 
@@ -361,14 +358,11 @@ def sample_comparison_documents(
                 "row_group_counts": row_group_counts,
             }
         elif path.suffix in {".txt", ".text"}:
-            with path.open("r", encoding="utf-8") as handle:
-                lines = tuple(line.rstrip("\r\n") for line in handle)
-            row_count = len(lines)
+            row_count = sum(1 for _ in iter_evaluation_documents(path))
             source = {
                 "path": path,
                 "kind": "text",
                 "row_count": row_count,
-                "lines": lines,
             }
         else:
             raise ValueError(f"{path} must be .parquet, .txt, or .text")
@@ -407,47 +401,15 @@ def sample_comparison_documents(
         selected = sorted(selected_by_source[path])
         if not selected:
             continue
-        if source["kind"] == "text":
-            for local_row, selection_rank in selected:
-                text = source["lines"][local_row]
-                if isinstance(text, str) and text:
-                    sampled_by_rank[selection_rank] = ComparisonSample(
-                        text=text,
-                        source_path=path,
-                        source_row_number=local_row + 1,
-                    )
-            continue
-
-        with pq.ParquetFile(path) as reader:
-            if "text" not in reader.schema_arrow.names:
-                raise ValueError(f"{path} must contain a text column")
-            selected_cursor = 0
-            row_group_start = 0
-            for row_group, row_group_count in enumerate(source["row_group_counts"]):
-                row_group_end = row_group_start + row_group_count
-                group_start_cursor = selected_cursor
-                while (
-                    selected_cursor < len(selected) and selected[selected_cursor][0] < row_group_end
-                ):
-                    selected_cursor += 1
-                if group_start_cursor < selected_cursor:
-                    texts = (
-                        reader.read_row_group(
-                            row_group,
-                            columns=["text"],
-                        )
-                        .column("text")
-                        .to_pylist()
-                    )
-                    for local_row, selection_rank in selected[group_start_cursor:selected_cursor]:
-                        text = texts[local_row - row_group_start]
-                        if isinstance(text, str) and text:
-                            sampled_by_rank[selection_rank] = ComparisonSample(
-                                text=text,
-                                source_path=path,
-                                source_row_number=local_row + 1,
-                            )
-                row_group_start = row_group_end
+        cursor = 0
+        for local_row, text in enumerate(iter_evaluation_documents(path)):
+            if local_row != selected[cursor][0]:
+                continue
+            if isinstance(text, str) and text and not text.isspace():
+                sampled_by_rank[selected[cursor][1]] = ComparisonSample(text, path, local_row + 1)
+            cursor += 1
+            if cursor == len(selected):
+                break
 
     samples = [sampled_by_rank[selection_rank] for selection_rank in sorted(sampled_by_rank)][
         :sample_size
@@ -600,8 +562,13 @@ def _byte_level_reverse_alphabet():
 
 
 def load_qwen3_reference(tokenizer_json: str):
+    return _load_qwen3_reference_with_identity(tokenizer_json)[0]
+
+
+def _load_qwen3_reference_with_identity(tokenizer_json: str):
     path = Path(tokenizer_json).expanduser().resolve()
-    payload = strict_json_loads(path.read_bytes(), source=path)
+    data, identity = stable_file_snapshot(path)
+    payload = strict_json_loads(data, source=path)
     if not isinstance(payload, dict):
         raise ValueError(f"{path} must contain a JSON object")
     pretokenizer = payload.get("pre_tokenizer", {}).get("pretokenizers", [])
@@ -673,7 +640,7 @@ def load_qwen3_reference(tokenizer_json: str):
         mergeable_ranks=mergeable_ranks,
         special_tokens=added_tokens,
     )
-    return RustBPETokenizer(encoding)
+    return RustBPETokenizer(encoding), identity["sha256"]
 
 
 def evaluate_tokenizer_instance(
@@ -756,15 +723,15 @@ def build_checks(candidate_report, thresholds: GateThresholds):
         "math": thresholds.min_math_chars_per_token,
     }
     for group, minimum in group_thresholds.items():
-        key = f"{group}_chars_per_token_min"
-        checks[key] = group in group_summary and group_summary[group]["chars_per_token"] >= minimum
+        metric = "han_chars_per_token" if group == "zh" else "chars_per_token"
+        checks[f"{group}_{metric}_min"] = group in group_summary and group_summary[group][metric] >= minimum
 
     return checks
 
 
 def build_threshold_enforcement(thresholds: GateThresholds):
     return {
-        "zh_chars_per_token_min": True,
+        "zh_han_chars_per_token_min": True,
         "en_chars_per_token_min": True,
         "code_chars_per_token_min": True,
         "math_chars_per_token_min": True,
@@ -785,14 +752,17 @@ def main(argv=None):
     )
     tokenizer_dir = str(Path(tokenizer_dir).resolve())
 
-    eval_texts = list(FIXED_EVAL_TEXTS)
+    manifest_eval_texts = []
     manifest_input_paths = []
     if args.eval_manifest:
         manifest_eval_texts, manifest_input_paths = _load_manifest_eval_texts_and_paths(
             args.eval_manifest,
             max_chars_per_set=args.max_chars_per_set,
+            seed=args.eval_seed,
         )
-        eval_texts.extend(manifest_eval_texts)
+    corpus_groups = {item.group for item in manifest_eval_texts}
+    eval_texts = [item for item in FIXED_EVAL_TEXTS if item.group not in corpus_groups]
+    eval_texts.extend(manifest_eval_texts)
 
     if args.output or args.comparison_csv:
         paths: dict[str, str | Path] = {
@@ -817,7 +787,17 @@ def main(argv=None):
         if args.comparison_csv:
             validate_output_target(args.comparison_csv, overwrite=args.overwrite)
 
-    candidate_report = evaluate_tokenizer(tokenizer_dir, eval_texts)
+    tokenizer, _ = load_tokenizer_from_dir(tokenizer_dir)
+    candidate_report = evaluate_tokenizer_instance(tokenizer, tokenizer_dir, eval_texts, check_pollution=True)
+    candidate_report.update(
+        tokenizer_fingerprint=tokenizer.semantic_fingerprint,
+        tokenizer_type=tokenizer.tokenizer_type,
+        tokenizer_metadata_fingerprint=tokenizer.sidecar_identity["files"]["tokenizer_meta.json"]["sha256"],
+    )
+    fixed_report = (
+        evaluate_tokenizer_instance(tokenizer, tokenizer_dir, list(FIXED_EVAL_TEXTS), check_pollution=True)
+        if manifest_eval_texts else candidate_report
+    )
 
     thresholds = GateThresholds(
         min_zh_chars_per_token=args.min_zh_chars_per_token,
@@ -834,12 +814,24 @@ def main(argv=None):
     if args.roundtrip_only:
         checks = {"reserved_token_pollution": checks["reserved_token_pollution"]}
         threshold_enforcement = dict.fromkeys(threshold_enforcement, False)
+    chinese_documents = {item.text for item in manifest_eval_texts if item.group == "zh"}
+    chinese_han_chars = sum(map(count_han_chars, chinese_documents))
+    if not args.roundtrip_only:
+        checks["independent_zh_documents_min"] = len(chinese_documents) >= args.min_zh_documents
+        checks["independent_zh_han_chars_min"] = chinese_han_chars >= args.min_zh_han_chars
+    if args.expected_vocab_size is not None:
+        checks["expected_vocab_size"] = candidate_report["vocab_size"] == args.expected_vocab_size
+    math_context = math_context_report(tokenizer) if args.require_math_context else None
+    if math_context is not None:
+        checks["math_context"] = math_context["ok"]
     qwen3_report = None
     qwen3_comparison = []
     qwen3 = None
+    qwen3_source_fingerprint = None
     if args.qwen3_tokenizer_json:
-        qwen3 = load_qwen3_reference(args.qwen3_tokenizer_json)
+        qwen3, qwen3_source_fingerprint = _load_qwen3_reference_with_identity(args.qwen3_tokenizer_json)
         qwen3_report = evaluate_tokenizer_instance(qwen3, args.qwen3_tokenizer_json, eval_texts)
+        qwen3_report["source_fingerprint"] = qwen3_source_fingerprint
         qwen3_comparison = compression_comparison(
             candidate_report["summary"], qwen3_report["summary"]
         )
@@ -857,18 +849,40 @@ def main(argv=None):
             sample_size=args.comparison_sample_size,
             seed=args.comparison_seed,
         )
-        candidate_tokenizer = load_tokenizer_from_dir(tokenizer_dir)[0]
         comparison_csv = write_comparison_csv(
             args.comparison_csv,
             comparison_samples,
-            candidate_tokenizer=candidate_tokenizer,
+            candidate_tokenizer=tokenizer,
             qwen3_tokenizer=qwen3,
             sample_seed=args.comparison_seed,
             overwrite=args.overwrite,
         )
+    evaluation_config = {
+        "mode": "roundtrip_only" if args.roundtrip_only else "corpus_gate",
+        "eval_seed": args.eval_seed,
+        "max_chars_per_set": args.max_chars_per_set,
+        "min_zh_documents": args.min_zh_documents,
+        "min_zh_han_chars": args.min_zh_han_chars,
+        "expected_vocab_size": args.expected_vocab_size,
+        "require_math_context": args.require_math_context,
+        "qwen3_source_fingerprint": qwen3_source_fingerprint,
+        "comparison_sampling": (
+            {"seed": args.comparison_seed, "documents": args.comparison_sample_size}
+            if args.comparison_csv else None
+        ),
+        "thresholds": thresholds.__dict__,
+    }
     report = {
         "schema": REPORT_SCHEMA,
         "ok": all(checks.values()),
+        "fixed_probe_pass": fixed_report["reserved_token_pollution"]["ok"],
+        "corpus_gate_pass": None if args.roundtrip_only else all(checks.values()),
+        "evaluation_config": evaluation_config,
+        "evaluation_config_fingerprint": canonical_json_sha256(evaluation_config),
+        "independent_corpus": {"groups": sorted(corpus_groups), "zh_documents": len(chinese_documents),
+                               "zh_han_chars": chinese_han_chars},
+        "fixed_probe_summary": fixed_report["summary"],
+        "math_context": math_context,
         "checks": checks,
         "thresholds": thresholds.__dict__,
         "threshold_enforcement": threshold_enforcement,

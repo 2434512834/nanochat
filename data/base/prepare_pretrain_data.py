@@ -26,6 +26,8 @@ import pyarrow.parquet as pq
 
 from data.raw_records import JSON_WRAPPERS, STRUCTURED_SUFFIXES, iter_structured_rows
 from nanochat.data_quality.text_cleaning import normalize_pretrain_text
+from nanochat.data_quality.text_policy import PRETRAIN_POLICIES
+from nanochat.data_quality.text_validation import text_validation_identity, validate_and_normalize_text
 from nanochat.data_quality.unicode_controls import UNICODE_POLICY_VERSION
 from nanochat.data_loaders.dataset import (
     MAX_SHARD,
@@ -110,22 +112,39 @@ def _argument_parser(description):
     parser.add_argument("--row-group-size", type=int, default=1024)
     parser.add_argument("--compression-level", type=int, default=3)
     parser.add_argument(
+        "--clean-text",
+        action="store_true",
+        help="normalize and validate raw text for tokenizer and BASE training admission",
+    )
+    policy_options = parser.add_mutually_exclusive_group()
+    policy_options.add_argument("--text-policy", choices=tuple(PRETRAIN_POLICIES),
+                                help="apply a versioned safety and language policy while cleaning")
+    policy_options.add_argument("--text-policy-config", type=Path,
+                                help="JSON object containing the text policy name under 'policy'")
+    parser.add_argument(
         "--deduplicate",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="exact deduplication for catalog-bound or augmented data",
+        help="exact deduplication for cleaned or catalog-bound data",
     )
     parser.add_argument("--progress-every", type=int, default=100_000)
     parser.add_argument(
         "--verify-source-hash",
         action="store_true",
-        help="Re-read each source to verify its streaming SHA256 before publishing.",
+        help="Re-read each source to verify its streaming SHA256 before publishing (implied by --clean-text).",
     )
     parser.add_argument("--overwrite", action="store_true")
     return parser
 
 
 def _validate_args(parser, args):
+    if getattr(args, "text_policy_config", None) is not None:
+        config = strict_json_loads(args.text_policy_config.read_bytes(), source=args.text_policy_config)
+        if not isinstance(config, dict) or set(config) != {"policy"} or config["policy"] not in tuple(PRETRAIN_POLICIES):
+            parser.error("text policy configuration must name a known policy")
+        args.text_policy = config["policy"]
+    if getattr(args, "text_policy", None) is not None and (not args.clean_text or args.data_catalog):
+        parser.error("a text policy requires --clean-text on non-catalog inputs")
     if args.chars_per_shard < 1 or args.row_group_size < 1:
         parser.error("--chars-per-shard and --row-group-size must be positive")
     if not 1 <= args.compression_level <= 22:
@@ -159,8 +178,8 @@ def parse_args(argv=None):
     parser = _argument_parser(__doc__)
     args = parser.parse_args(argv)
     _validate_args(parser, args)
-    if args.deduplicate and not args.data_catalog:
-        parser.error("--deduplicate requires --data-catalog")
+    if args.deduplicate and not (args.data_catalog or args.clean_text):
+        parser.error("--deduplicate requires --data-catalog or --clean-text")
     return args
 
 
@@ -226,6 +245,11 @@ def _resolve_output_dir(raw_path: str) -> Path:
 
 def _source_signature(path):
     try:
+        if os.name == "nt":
+            from nanochat.data_quality.windows_source_identity import handle_signature, open_source
+
+            with open_source(path) as handle:
+                return handle_signature(handle)
         info = path.stat(follow_symlinks=False)
     except FileNotFoundError as exc:
         raise RuntimeError(f"source file disappeared during conversion: {path}") from exc
@@ -242,12 +266,21 @@ def _verify_source_signature(path, expected):
 @contextmanager
 def _open_pinned_source(path, expected_signature):
     _verify_source_signature(path, expected_signature)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as handle:
-        if stat_signature(os.fstat(handle.fileno())) != expected_signature:
+    if os.name == "nt":
+        from nanochat.data_quality.windows_source_identity import handle_signature, open_source
+    else:
+        def handle_signature(handle):
+            return stat_signature(os.fstat(handle.fileno()))
+
+        def open_source(path):
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            return os.fdopen(os.open(path, flags), "rb")
+
+    with open_source(path) as handle:
+        if handle_signature(handle) != expected_signature:
             raise RuntimeError(f"source file changed before reading: {path}")
         yield handle
-        if stat_signature(os.fstat(handle.fileno())) != expected_signature:
+        if handle_signature(handle) != expected_signature:
             raise RuntimeError(f"source file changed while reading: {path}")
         _verify_source_signature(path, expected_signature)
 
@@ -673,6 +706,8 @@ def _write_sources(
     source_digests,
     transform=None,
 ):
+    policy_name = getattr(args, "text_policy", None)
+    policy = PRETRAIN_POLICIES[policy_name] if policy_name else None
     for path in sources:
         file_digest = hashlib.sha256()
         for source, text in iter_documents(
@@ -685,7 +720,12 @@ def _write_sources(
             txt_document_max_bytes=args.txt_document_max_bytes,
         ):
             counters["source_documents"] += 1
-            if deduplicator is not None:
+            if policy is not None:
+                result = validate_and_normalize_text(text, policy=policy)
+                if not result.accepted:
+                    raise ValueError(f"{source}: text policy {policy.name} rejected: {', '.join(result.rejection_reasons)}")
+                text = result.normalized_text
+            elif deduplicator is not None:
                 try:
                     text = normalize_pretrain_text(text)
                 except (TypeError, ValueError) as exc:
@@ -1002,7 +1042,7 @@ def convert(args, *, transform=None, transform_report=None):
         tempfile.mkdtemp(prefix=f".{output_dir.name}.staging.", dir=output_dir.parent)
     )
     dedup_path = staging_dir / ".dedup.sqlite3"
-    clean_text = catalog_context is not None or transform is not None
+    clean_text = args.clean_text or catalog_context is not None or transform is not None
     deduplicate = clean_text and args.deduplicate is not False
     deduplicator = (
         ExactDeduplicator(dedup_path, deduplicate, track_splits=True) if clean_text else None
@@ -1117,6 +1157,9 @@ def convert(args, *, transform=None, transform_report=None):
             manifest.update(transform_report())
         if catalog_context is not None:
             manifest["governance_catalog"] = catalog_context["binding"]
+        policy_name = getattr(args, "text_policy", None)
+        if policy_name is not None:
+            manifest["text_validation"] = text_validation_identity(PRETRAIN_POLICIES[policy_name])
         manifest["report_fingerprint"] = canonical_report_fingerprint(manifest)
         manifest_path = staging_dir / MANIFEST_FILENAME
         manifest_path.write_text(
@@ -1126,7 +1169,7 @@ def convert(args, *, transform=None, transform_report=None):
         staged_identity = validate_pretrain_text_parquet_manifest(staging_dir)
         if staged_identity is None:
             raise RuntimeError("generated custom pretrain manifest was not authenticated")
-        if args.verify_source_hash:
+        if args.verify_source_hash or args.clean_text:
             _rehash_source_snapshots(source_signatures, source_digests)
         # Re-discover directory roots to catch files added or removed while the
         # conversion was running, not just modifications to frozen paths.

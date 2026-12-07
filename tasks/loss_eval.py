@@ -51,40 +51,27 @@ def evaluate_bpb(
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     if counts is not None:
         input_slots = 0
-        supervised_counts = torch.zeros(2, dtype=torch.int64, device=model.get_device())
+        batch_counts = torch.zeros(3, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
+        # Compare in int32 for MPS, which lacks this int64 comparison.
+        valid_targets = (y.int() if y.device.type == "mps" else y) >= 0
         if counts is not None:
-            valid_targets = y >= 0
             input_slots += x.numel()
-            supervised_counts[0] += valid_targets.sum()
-            supervised_counts[1] += valid_targets.reshape(y.shape[0], -1).any(dim=1).sum()
+            batch_counts[1] += valid_targets.sum()
+            batch_counts[2] += valid_targets.any(dim=1).sum()
         loss2d = model(
             x,
             y,
             loss_reduction="none",
             loss_impl=loss_impl,
             loss_chunk_size=loss_chunk_size,
-        )  # (B, T)
-        loss2d = loss2d.view(-1)  # flatten
-        y = y.view(-1)  # flatten
-        if (y.int() < 0).any():  # mps does not currently have kernel for < 0 for int64, only int32
-            # slightly more complex code path if some target tokens are ignore_index (e.g. -1)
-            # any target token < 0 is to be ignored: do NOT index token_bytes with negatives
-            valid = y >= 0
-            y_safe = torch.where(valid, y, torch.zeros_like(y))
-            # map valid targets to their byte length; ignored targets contribute 0 bytes
-            num_bytes2d = torch.where(
-                valid, token_bytes[y_safe], torch.zeros_like(y, dtype=token_bytes.dtype)
-            )
-            total_nats += (loss2d * (num_bytes2d > 0)).sum()
-            total_bytes += num_bytes2d.sum()
-        else:
-            # fast path: no ignored targets, safe to index directly
-            num_bytes2d = token_bytes[y]
-            total_nats += (loss2d * (num_bytes2d > 0)).sum()
-            total_bytes += num_bytes2d.sum()
+        ).reshape(y.shape)
+        safe_targets = y.masked_fill(~valid_targets, 0)
+        target_bytes = token_bytes[safe_targets].masked_fill(~valid_targets, 0)
+        total_nats += loss2d.masked_fill(target_bytes == 0, 0).sum()
+        total_bytes += target_bytes.sum()
     # sum reduce across all ranks
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     if world_size > 1:
@@ -99,11 +86,12 @@ def evaluate_bpb(
             "budget, target masks, and token byte table"
         )
     if counts is not None:
+        batch_counts[0] = input_slots
         if world_size > 1:
-            dist.all_reduce(supervised_counts, op=dist.ReduceOp.SUM)
-        supervised_tokens, supervised_rows = supervised_counts.tolist()
+            dist.all_reduce(batch_counts, op=dist.ReduceOp.SUM)
+        input_slots, supervised_tokens, supervised_rows = batch_counts.tolist()
         counts.update(
-            input_token_slots=input_slots * world_size,
+            input_token_slots=input_slots,
             supervised_tokens=supervised_tokens,
             supervised_rows=supervised_rows,
         )

@@ -8,8 +8,8 @@ import unicodedata
 
 import regex
 
-from data.base.prepare_base_dialogue import CODE_SPANS
 from nanochat.data_quality.text_cleaning import normalize_nfc_whitespace_key
+from nanochat.data_quality.text_validation import CODE_SPANS
 
 
 HAN = regex.compile(r"\p{Script=Han}")

@@ -18,7 +18,7 @@ def test_native_training_exports_identical_tiktoken_ids():
         mergeable_ranks=ranks,
         special_tokens={},
     )
-    for text in (*corpus, "岚涵，OpenAI 358", "你好🙂\r\n", "e\u0301", "𠮷野家"):
+    for text in (*corpus, "岚涵，OpenAI 358", "你好🙂\r\n", "e\u0301", "𠮷野家", "展\U00032E3D+"):
         ids = native.encode(text)
         assert runtime.encode_ordinary(text) == ids, repr(text)
         assert runtime.decode_bytes(ids) == text.encode("utf-8")

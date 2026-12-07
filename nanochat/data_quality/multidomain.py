@@ -75,7 +75,7 @@ def _case(prompt, verifier):
     # scoring method, and this dummy suite only selects the common grammar.
     return {
         "id": "multidomain",
-        "suite": "code_execution",
+        "suite": "instruction_following",
         "prompt": prompt,
         "verifier": verifier,
         "score_target": "final_answer",

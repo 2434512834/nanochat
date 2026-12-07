@@ -17,6 +17,7 @@ from scripts.tokenizer.tok_train import (
     _allocate_char_budgets,
     dry_run_corpus_manifest,
     iter_manifest_training_texts,
+    iter_training_texts,
     parse_args,
 )
 
@@ -118,7 +119,10 @@ def test_reuse_tokenizer_resolves_parent_and_copies_independent_bundle(tmp_path)
                                             tok_train.build_token_bytes(tokenizer))
     output = tmp_path / "new-run" / "tokenizer"
     output.parent.mkdir()
-    fingerprint = reuse_tokenizer(source.parent, output)
+    with pytest.raises(ValueError, match="vocabulary size mismatch"):
+        reuse_tokenizer(source.parent, output, expected_vocab_size=13_000)
+    assert not output.exists()
+    fingerprint = reuse_tokenizer(source.parent, output, expected_vocab_size=tokenizer.get_vocab_size())
     assert not output.is_symlink()
     (source / "mergeable_ranks.json").write_text("[]", encoding="utf-8")
     copied, _ = tokenizer_module.load_tokenizer_from_dir(output)
@@ -211,6 +215,21 @@ def test_eval_manifest_rejects_duplicate_and_mislabeled_inputs(tmp_path, entries
 
 
 class TokenizerBudgetTests(unittest.TestCase):
+    def test_document_window_keeps_complete_graphemes(self):
+        class FixedStart:
+            def randrange(self, stop):
+                return 1
+
+        self.assertEqual(tokenizer_document_window("e\u0301中文", 2, rng=FixedStart()), "中")
+        self.assertEqual(tokenizer_document_window("👨‍💻中文", 2), "")
+        self.assertEqual(tokenizer_document_window("a\r\nb", 2), "a")
+
+    def test_character_budget_continues_after_partial_grapheme(self):
+        stats = {}
+        texts = iter_training_texts([["中e\u0301", "文"]], 2, 8, stats)
+        self.assertEqual(list(texts), ["中", "文"])
+        self.assertEqual(stats["effective_chars"], 2)
+
     def test_document_cap_preserves_original_unicode(self):
         documents = ["e\u0301", "abcdefgh", "中文"]
         windows = [tokenizer_document_window(document, 3) for document in documents]

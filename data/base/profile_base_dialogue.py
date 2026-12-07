@@ -17,10 +17,11 @@ import zlib
 from data.raw_records import STRUCTURED_SUFFIXES
 from data.base.dialogue_profile_reader import iter_profile_records
 from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank_correlation, language_detector
+from nanochat.data_quality.text_validation import TEXT_RULE_VERSIONS, TEXT_VALIDATION_VERSION
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
 
 
-SCHEMA = "nanochat.base_dialogue_profile.v8"
+SCHEMA = "nanochat.base_dialogue_profile.v9"
 NOTICE = {
     "script_detection": "Unicode script evidence. Latin characters can be terms in text written in any language.",
     "language_identification": "Optional whole-message and paragraph predictions with confidence; no script fallback.",
@@ -77,7 +78,7 @@ def parse_args(argv):
     parser.add_argument("--source-metadata", type=Path)
     parser.add_argument("--benchmark-jsonl", type=Path, action="append", default=[])
     parser.add_argument("--output-dir", type=Path, default=Path("base_dialogue_profile"))
-    parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
+    parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst", "sharegpt"), default="auto")
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--tokenizer-fingerprint")
     parser.add_argument("--token-frequencies", action="store_true", help="count body Token IDs by role")
@@ -213,7 +214,7 @@ def open_state(db, signature):
             simulation TEXT,
             near_simhash TEXT, near_shingles BLOB,
             semantic_script TEXT, semantic_turns INTEGER, semantic_characters INTEGER,
-            han_growth_chars TEXT,
+            han_growth_chars TEXT, semantic_language TEXT,
             PRIMARY KEY (file, cursor)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS fingerprints (
@@ -240,7 +241,7 @@ def save_batch(db, file_id, cursor, complete, metrics, keys, observations, recor
             ON CONFLICT DO UPDATE SET count = count + excluded.count
         """, ((level, key, detail, file_id, count) for (level, key, detail), count in keys.items()))
         db.executemany("INSERT INTO observations VALUES (?, ?, ?)", observations)
-        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", records)
+        db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", records)
         db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?, ?)", (file_id, cursor, complete))
     metrics.clear()
     keys.clear()
@@ -274,8 +275,9 @@ def profile_declared_metadata(raw, metrics):
         metrics["upstream_" + flag, label] += 1
 
 
-def collect(db, file_id, entry, identity, args, signals):
-    from data.base.prepare_base_dialogue import adapt_dialogue
+def collect(db, file_id, entry, identity, args, signals, cleaner=None):
+    from data.base.dialogue_cleaner import adapt_dialogue
+    from data.base.prepare_base_dialogue import iter_records
     from data.base.dialogue_profile_simulation import assess
     if args.near_duplicates:
         from data.base.dialogue_profile_near import signature as near_signature
@@ -304,7 +306,8 @@ def collect(db, file_id, entry, identity, args, signals):
             raise ValueError(f"input changed during profiling: {path}")
         save_batch(db, file_id, cursor, complete, metrics, keys, observations, records)
 
-    for cursor, (location, fingerprint, raw, reason) in enumerate(read_records(path), 1):
+    records_from_input = iter_records(path) if cleaner is not None else read_records(path)
+    for cursor, (location, fingerprint, raw, reason) in enumerate(records_from_input, 1):
         if cursor <= resume:
             if reason == "file_read_error":
                 raise OSError(f"{path}: cannot replay the checkpoint prefix")
@@ -388,18 +391,21 @@ def collect(db, file_id, entry, identity, args, signals):
                     keys.update(record_keys)
             else:
                 metrics["counts", "parse_failed"] += 1
-            simulation = (assess(messages, reason, signals, delta, findings, args.cleaning_policy)
+            simulation = (assess(messages, reason, signals, delta, findings, cleaner)
                           if args.simulate_cleaning else None)
             semantic = (None, None, None)
+            semantic_language = None
             if (args.semantic_sample_per_stratum and normalized_sha is not None
                     and any(message["content"].strip() for message in messages)):
                 values = {section: label for section, label in delta
                           if section in ("dialogue_script", "turns", "dialogue_characters")}
                 semantic = values["dialogue_script"], values["turns"], values["dialogue_characters"]
+                semantic_language = next((label for section, label in delta
+                                          if section == "dialogue_detected_language_groups"), "unknown")
             records.append((file_id, cursor, location.get("line"), location.get("record"),
                             fingerprint, normalized_sha, simulation, *near, *semantic,
                             "".join(sorted(label for section, label in delta if section == "han_frequency"))
-                            if args.han_growth and reason is None else None))
+                            if args.han_growth and reason is None else None, semantic_language))
         if reason:
             flag(reason, "input")
         if findings:
@@ -709,6 +715,8 @@ def build_report(db, inputs, args, download=None):
         "schema": SCHEMA, "definitions": NOTICE, "dataset": metrics(), "sources": by_source,
         "duplication": {**duplicates(db), **duplicate_relationships(db, sources)},
     }
+    report["text_validation"] = {"version": TEXT_VALIDATION_VERSION, "rules": TEXT_RULE_VERSIONS,
+                                 "mode": "observation"}
     report["duplication"]["cross_split"] = split_overlap(db, inputs)
     if args.han_growth:
         from data.base.dialogue_profile_inputs import han_coverage_growth
@@ -791,7 +799,7 @@ def main(argv=None):
         return
     from data.base.dialogue_profile_signals import Signals
     from data.base.dialogue_profile_inputs import benchmark_screen, source_metadata
-    from data.base.dialogue_profile_simulation import load_policy
+    from data.base.dialogue_profile_simulation import SIMULATION_STATE_VERSION, load_policy, simulation_cleaner
     from nanochat.fingerprints import strict_json_loads
 
     download = None
@@ -802,6 +810,11 @@ def main(argv=None):
         inputs, identities = downloaded_inputs(download)
     else:
         inputs, identities = inputs_for(args)
+    if args.simulate_cleaning:
+        ordered = sorted(zip(inputs, identities, strict=True),
+                         key=lambda pair: pair[0].get("split") in ("val", "validation"))
+        inputs = [entry for entry, _ in ordered]
+        identities = [identity for _, identity in ordered]
     output = args.output_dir.absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"report already exists: {output}")
@@ -852,6 +865,7 @@ def main(argv=None):
         from data.base.prepare_base_dialogue import RULE_VERSION
 
         settings["cleaner_rules"] = RULE_VERSION
+        settings["simulation_state_version"] = SIMULATION_STATE_VERSION
     args.common_han = None
     if args.common_han_file:
         from data.base.dialogue_profile_corpus import HAN
@@ -889,9 +903,10 @@ def main(argv=None):
             signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue,
                               detect_language=detector, token_frequencies=args.token_frequencies,
                               lexical_count=lexical_count, language_mix_min_share=args.language_mix_min_share)
+            cleaner = simulation_cleaner(signals, args.cleaning_policy) if args.simulate_cleaning else None
             scanning = perf_counter()
             for file_id, (entry, identity) in enumerate(zip(inputs, identities, strict=True)):
-                collect(db, file_id, entry, identity, args, signals)
+                collect(db, file_id, entry, identity, args, signals, cleaner)
             analyzed = perf_counter()
             for entry, identity in zip(inputs, identities, strict=True):
                 if input_fingerprint(entry["path"]) != (entry["size"], entry["sha256"], identity):

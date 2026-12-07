@@ -29,11 +29,11 @@ SCRIPTS = {
 
 
 class DialogueProfile:
-    def __init__(self, tokenizer=None, window=None):
+    def __init__(self, tokenizer=None, window=None, *, simplified=None, traditional=None):
         self.tokenizer = tokenizer
         self.window = window
-        self.to_simplified = OpenCC("t2s.json")
-        self.to_traditional = OpenCC("s2t.json")
+        self.to_simplified = simplified if simplified is not None else OpenCC("t2s.json")
+        self.to_traditional = traditional if traditional is not None else OpenCC("s2t.json")
         self.counts = Counter()
         self.roles = Counter()
         self.languages = Counter()
@@ -44,7 +44,7 @@ class DialogueProfile:
         self.language_tokens = Counter()
         self.turns = Counter()
 
-    def add(self, messages, *, text=None):
+    def add(self, messages, *, text=None, rendered_tokens=None):
         self.counts["dialogues"] += 1
         roles = []
         contents = []
@@ -80,7 +80,9 @@ class DialogueProfile:
         completed = sum(a == "user" and b == "assistant" for a, b in zip(roles, roles[1:]))
         self.turns[completed] += 1
         if self.tokenizer is not None:
-            self.lengths[len(self.tokenizer.encode_ordinary(text if text is not None else "\n\n".join(contents)))] += 1
+            if rendered_tokens is None:
+                rendered_tokens = len(self.tokenizer.encode_ordinary(text if text is not None else "\n\n".join(contents)))
+            self.lengths[rendered_tokens] += 1
 
     def classify(self, text, counts):
         if counts["kana"]:

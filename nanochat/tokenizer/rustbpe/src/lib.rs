@@ -1,5 +1,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap as StdHashMap};
+use std::time::Instant;
 
 use dary_heap::OctonaryHeap;
 use fancy_regex::Regex;
@@ -46,6 +47,9 @@ struct TrainingStats {
     memory_limit_bytes: u64,
     merges_requested: u64,
     merges_completed: u64,
+    rayon_threads: u64,
+    pair_count_ns: u64,
+    merge_loop_ns: u64,
 }
 
 impl TrainingStats {
@@ -69,6 +73,9 @@ impl TrainingStats {
             ("memory_limit_bytes".to_string(), self.memory_limit_bytes),
             ("merges_requested".to_string(), self.merges_requested),
             ("merges_completed".to_string(), self.merges_completed),
+            ("rayon_threads".to_string(), self.rayon_threads),
+            ("pair_count_ns".to_string(), self.pair_count_ns),
+            ("merge_loop_ns".to_string(), self.merge_loop_ns),
         ])
     }
 }
@@ -374,24 +381,22 @@ fn count_pairs_parallel(
     words
         .par_iter()
         .enumerate()
-        .map(|(i, w)| -> Result<_, TrainingError> {
-            let mut local_pc: AHashMap<Pair, u64> = AHashMap::new();
-            let mut local_wtu: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
-            if w.ids.len() >= 2 && counts[i] != 0 {
-                for (a, b) in w.pairs() {
-                    checked_add_count(
-                        local_pc.entry((a, b)).or_default(),
-                        counts[i],
-                        "counting adjacent pairs",
-                    )?;
-                    local_wtu
-                        .entry((a, b))
-                        .or_default()
-                        .insert(index_offset + i);
+        .try_fold(
+            || (AHashMap::<Pair, u64>::new(), AHashMap::<Pair, AHashSet<usize>>::new()),
+            |(mut local_pc, mut local_wtu), (i, word)| -> Result<_, TrainingError> {
+                if counts[i] != 0 {
+                    for pair in word.pairs() {
+                        checked_add_count(
+                            local_pc.entry(pair).or_default(),
+                            counts[i],
+                            "counting adjacent pairs",
+                        )?;
+                        local_wtu.entry(pair).or_default().insert(index_offset + i);
+                    }
                 }
-            }
-            Ok((local_pc, local_wtu))
-        })
+                Ok((local_pc, local_wtu))
+            },
+        )
         .try_reduce(
             || (AHashMap::new(), AHashMap::new()),
             |(mut acc_pc, mut acc_wtu), (pc, wtu)| -> Result<_, TrainingError> {
@@ -637,10 +642,12 @@ impl Tokenizer {
         )?;
 
         // ---- Initial pair counts and authoritative pair-to-word positions ----
+        self.last_training_stats.rayon_threads = rayon::current_num_threads() as u64;
         log::info!(
             "Computing initial pair counts from {} unique sequences",
             words.len()
         );
+        let pair_count_start = Instant::now();
         let mut pair_counts: AHashMap<Pair, u64> = AHashMap::new();
         let mut pair_positions: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
         for start in (0..words.len()).step_by(PAIR_COUNT_CHUNK_SIZE) {
@@ -664,6 +671,8 @@ impl Tokenizer {
             }
             check_signals()?;
         }
+        self.last_training_stats.pair_count_ns =
+            pair_count_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
         let mut initial_pair_positions = 0u64;
         for positions in pair_positions.values() {
@@ -702,6 +711,7 @@ impl Tokenizer {
 
         // ---- Merge loop ----
         log::info!("Starting merge loop");
+        let merge_start = Instant::now();
         let mut merges_done = 0u32;
         let mut last_log_percent = 0u32;
         let mut heap_pops_since_signal_check = 0u64;
@@ -873,6 +883,8 @@ impl Tokenizer {
                 256 + merges_done
             )));
         }
+        self.last_training_stats.merge_loop_ns =
+            merge_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         if !final_merges.is_empty() {
             let mut byte_lengths = vec![1usize; 256 + merges_done as usize];
             let mut ordered_pairs = vec![(0, 0); merges_done as usize];

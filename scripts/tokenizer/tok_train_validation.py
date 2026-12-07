@@ -1,5 +1,7 @@
 import math
 import os
+import re
+from pathlib import Path, PurePosixPath
 
 from nanochat.fingerprints import MAX_INT32_VOCAB_SIZE
 from nanochat.tokenizer.tokenizer import BYTE_VOCAB_SIZE, MAX_U64, TOKENIZER_ADDED_TOKENS
@@ -63,8 +65,76 @@ def validate_args(args):
     )
 
 
+def _cgroup_memory_headroom(proc_self=Path("/proc/self")):
+    """Return the tightest remaining RAM across visible Linux memory cgroups."""
+    try:
+        membership = (proc_self / "cgroup").read_text().splitlines()
+        mounts = (proc_self / "mountinfo").read_text().splitlines()
+    except FileNotFoundError:
+        return None
+
+    groups = {}
+    for row in membership:
+        _, _, fields = row.partition(":")
+        controllers, separator, group = fields.partition(":")
+        if separator and group.startswith("/"):
+            if not controllers:
+                groups["cgroup2"] = PurePosixPath(group)
+            elif "memory" in controllers.split(","):
+                groups["cgroup"] = PurePosixPath(group)
+
+    headroom = None
+    for row in mounts:
+        before, separator, after = row.partition(" - ")
+        mount_fields = before.split()
+        fs_fields = after.split()
+        if not separator or len(mount_fields) < 5 or len(fs_fields) < 3:
+            continue
+        family = fs_fields[0]
+        group = groups.get(family)
+        if group is None or (family == "cgroup" and "memory" not in fs_fields[2].split(",")):
+            continue
+        root, mount = (
+            re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+            for field in mount_fields[3:5]
+        )
+        mount = Path(mount)
+        try:
+            relative = group.relative_to(PurePosixPath(root))
+        except ValueError:
+            if group != PurePosixPath("/"):
+                continue
+            relative = PurePosixPath(".")  # cgroup namespace rooted at this mount
+        location = mount.joinpath(*relative.parts)
+        if family == "cgroup2":
+            limit_name, usage_name = "memory.max", "memory.current"
+        else:
+            limit_name, usage_name = "memory.limit_in_bytes", "memory.usage_in_bytes"
+        for directory in (location, *location.parents):
+            try:
+                raw_limit = (directory / limit_name).read_text().strip()
+            except FileNotFoundError:
+                raw_limit = "max"
+            if raw_limit != "max":
+                try:
+                    limit = int(raw_limit)
+                    if limit < 0:
+                        raise ValueError
+                    if family == "cgroup2" or limit < 2**60:
+                        used = int((directory / usage_name).read_text().strip())
+                        if used < 0:
+                            raise ValueError
+                        remaining = max(0, limit - used)
+                        headroom = remaining if headroom is None else min(headroom, remaining)
+                except (ValueError, OSError) as exc:
+                    raise ValueError(f"Unable to determine cgroup memory headroom at {directory}") from exc
+            if directory == mount:
+                break
+    return headroom
+
+
 def tokenizer_training_resource_preflight(*, memory_budget_gib=None):
-    """Resolve the host-memory budget enforced by RustBPE."""
+    """Resolve the strictest host, container and user memory budget."""
     memory_budget_gib = _validate_memory_budget_gib(
         memory_budget_gib,
         option_name="memory_budget_gib",
@@ -87,21 +157,24 @@ def tokenizer_training_resource_preflight(*, memory_budget_gib=None):
             available_pages = 0
         available_bytes = max(0, int(page_size) * int(available_pages))
         free_swap_bytes = 0
-    if memory_budget_gib is None:
-        budget_bytes = available_bytes
-        budget_source = "available_ram"
-    else:
-        budget_bytes = int(memory_budget_gib * GIB)
-        budget_source = "user"
+    cgroup_bytes = _cgroup_memory_headroom()
+    budgets = {"available_ram": available_bytes} if memory_budget_gib != 0 else {}
+    if memory_budget_gib:
+        budgets["user"] = int(memory_budget_gib * GIB)
+    if cgroup_bytes is not None:
+        budgets["cgroup"] = cgroup_bytes
+    budget_source = min(budgets, key=budgets.get) if budgets else "user"
+    budget_bytes = budgets.get(budget_source, 0)
 
     safe_budget_bytes = budget_bytes * 9 // 10
-    if safe_budget_bytes == 0 and memory_budget_gib != 0:
+    if safe_budget_bytes == 0 and budgets:
         raise ValueError("Available RAM is too small to provide a positive RustBPE memory limit")
     return {
         "safe_budget_bytes": safe_budget_bytes,
         "budget_bytes": budget_bytes,
         "budget_source": budget_source,
         "available_ram_bytes": available_bytes,
+        "cgroup_available_bytes": cgroup_bytes,
         "free_swap_bytes": free_swap_bytes,
     }
 

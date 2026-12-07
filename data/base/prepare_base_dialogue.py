@@ -3,19 +3,21 @@
 import argparse
 import hashlib
 import json
-import re
 import sqlite3
 from collections import Counter
 from contextlib import ExitStack, closing
-from itertools import groupby
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
-
-import regex
-from opencc import OpenCC
+from uuid import uuid4
 
 from data.base.dialogue_profile import DialogueProfile
-from data.dialogue_formats import adapt_record
+from data.base.dialogue_cleaner import (
+    LANGUAGE_POLICIES, RULE_VERSION, DialogueCleaner, DialogueDedup,
+    adapt_dialogue, clean_dialogue, dialogue_group_id, language_filter_options,
+)
 from data.raw_records import (
     JSON_WRAPPERS,
     STRUCTURED_SUFFIXES,
@@ -25,18 +27,18 @@ from data.raw_records import (
     open_jsonl,
     unique_json_wrapper,
 )
-from nanochat.data_quality.text_cleaning import normalize_nfc_whitespace_key, normalize_pretrain_text
-from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
+from nanochat.data_quality.text_policy import BASE_DIALOGUE_POLICY
+from nanochat.data_quality.text_validation import text_validation_identity
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
 
-RULE_VERSION = "nanochat.base_dialogue.v3"
-ROLE_LABELS = {"system": "系统", "user": "用户", "assistant": "助手"}
-HAN = regex.compile(r"\p{Script=Han}")
-KANA = regex.compile(r"[\p{Script=Hiragana}\p{Script=Katakana}]")
-HANGUL = regex.compile(r"\p{Script=Hangul}")
-REPETITION = re.compile(r"(.)(?:\1){19,}")
-CODE_SPANS = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`")
+DEFAULT_OUTPUT_ROOT = Path("artifacts/base_dialogue/cleaned")
+SOURCE_FORMATS = ("auto", "lccc", "belle", "wildchat", "oasst", "sharegpt")
+
+
+def default_output_dir(root=DEFAULT_OUTPUT_ROOT):
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return Path(root) / f"{timestamp}-{uuid4().hex[:12]}"
 
 
 def iter_records(path):
@@ -81,7 +83,7 @@ def iter_records(path):
         rows = iter_json_rows(
             handle, path, group_strings=True, wrappers=JSON_WRAPPERS,
             select_wrapper=lambda row: (
-                None if {"messages", "conversation", "instruction", "prompt"} & row.keys()
+                None if {"messages", "conversations", "conversation", "instruction", "prompt"} & row.keys()
                 else unique_json_wrapper(row, source=path)
             ),
         )
@@ -89,129 +91,17 @@ def iter_records(path):
             yield {"file": str(path), "record": index}, canonical_json_sha256(raw), raw, None
 
 
-def adapt_dialogue(raw, source_format):
-    if source_format == "auto" and isinstance(raw, dict):
-        if "messages" not in raw:
-            if "conversation" in raw:
-                source_format = "wildchat"
-            elif "prompt" in raw and "message_tree_id" in raw:
-                source_format = "oasst"
-            elif "instruction" in raw:
-                source_format = "belle"
-    try:
-        raw = adapt_record(raw, source_format)
-    except ValueError:
-        raise ValueError("invalid_source_format") from None
-    if not isinstance(raw, dict) or not isinstance(raw.get("messages"), list):
-        raise ValueError("invalid_structure")
-    return raw["messages"]
-
-
-def text_rejections(content, simplified):
-    findings = scan_text_safety(content)
-    if any(item.severity in BLOCKING_SEVERITIES and item.category not in BLOCKING_CATEGORIES for item in findings):
-        yield "high_risk_text"
-    if any(item.category in BLOCKING_CATEGORIES for item in findings):
-        yield "personal_information"
-    prose = CODE_SPANS.sub(" ", content)
-    if simplified.convert(prose) != prose:
-        yield "traditional_or_mixed_chinese"
-    if KANA.search(prose):
-        yield "japanese_kana"
-    if HANGUL.search(prose) and not HAN.search(prose):
-        yield "hangul_without_han"
-
-
-def normalize_messages(raw_messages, simplified, *, ignored_rules=(), observed=None):
-    messages = []
-    for index, message in enumerate(raw_messages):
-        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-            raise ValueError("invalid_message")
-        role = message.get("role")
-        if role not in ("user", "assistant") and not (index == 0 and role == "system"):
-            raise ValueError("invalid_role_order")
-        try:
-            content = normalize_pretrain_text(message["content"])
-        except ValueError:
-            raise ValueError("invalid_text") from None
-        for reason in text_rejections(content, simplified):
-            if observed is not None:
-                observed.add(reason)
-            if reason not in ignored_rules:
-                raise ValueError(reason)
-        messages.append((role, content))
-    return messages
-
-
-def clean_dialogue(raw, source_format, *, simplified, review_message_chars=4096):
-    messages = normalize_messages(adapt_dialogue(raw, source_format), simplified)
-    return render_dialogue(messages, review_message_chars)
-
-
-def structure_rejections(blocks, min_complete_turns, require_han):
-    if blocks and blocks[0][0] != "user":
-        yield "invalid_role_order"
-    if len(blocks) < 2 * min_complete_turns or len(blocks) % 2:
-        yield "incomplete_multi_turn"
-    if require_han and not any(HAN.search(CODE_SPANS.sub(" ", text)) for _, block in blocks for text in block):
-        yield "no_chinese_text"
-
-
-def render_dialogue(messages, review_message_chars, *, min_complete_turns=2, require_han=True, observed=None):
-    # Count adjacent messages of the same role as one block for validation.
-    # Rendering still emits each original message separately.
-    blocks = [
-        (role, tuple(text for _, text in block))
-        for role, block in groupby(messages, key=lambda message: message[0])
-        if role != "system"
-    ]
-    failures = structure_rejections(blocks, min_complete_turns, require_han)
-    first_failure = next(failures, None)
-    if first_failure is not None:
-        if observed is not None:
-            observed.add(first_failure)
-            observed.update(failures)
-        raise ValueError(first_failure)
-
-    turns = [(question, answer) for (_, question), (_, answer) in zip(blocks[::2], blocks[1::2])]
-    turn_keys = [
-        tuple(normalize_nfc_whitespace_key("\n".join(block)) for block in turn)
-        for turn in turns
-    ]
-    flags = []
-    if len(set(turn_keys)) < len(turn_keys):
-        flags.append("repeated_turn")
-    if any(question == answer for question, answer in turn_keys):
-        flags.append("echoed_question")
-    if any(REPETITION.search(content) for _, content in messages):
-        flags.append("repeated_characters")
-    if any(HANGUL.search(content) for _, content in messages):
-        flags.append("contains_hangul")
-    max_message_chars = max(len(content) for _, content in messages)
-    if max_message_chars > review_message_chars:
-        flags.append("long_message")
-
-    text = "\n\n".join(f"{ROLE_LABELS[role]}：\n{content}" for role, content in messages)
-    first_prompt = turn_keys[0][0]
-    group_prompt = first_prompt.rstrip(" 。！!？?") or first_prompt
-    return text, group_prompt, len(turns), max_message_chars, flags
-
-
-def normalized_dialogue_key(messages):
-    # Keep multiline code, indentation, and markup significant.
-    return canonical_json_sha256([
-        (role, content if any(marker in content for marker in ("\n", "\t", "`", "$", "<"))
-         or content.startswith(" ") else normalize_nfc_whitespace_key(content))
-        for role, content in messages
-    ])
-
-
 def write_row(handle, row):
     handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_message_chars=4096,
-            tokenizer=None, training_window=None, semantic_audit=None):
+            tokenizer=None, training_window=None, semantic_audit=None, language_policy="all"):
+    output = Path(output).expanduser().absolute()
+    ignored_rules, require_han = language_filter_options(language_policy)
+    cleaning_policy = {"language_policy": language_policy, "ignore_text_rules": list(ignored_rules),
+                       "require_han": require_han, "min_complete_turns": 2,
+                       "exact_dedup": True, "normalized_dedup": True}
     inputs = [Path(path).resolve() for path in inputs]
     val_inputs = [Path(path).resolve() for path in val_inputs]
     if not inputs or not val_inputs:
@@ -225,18 +115,20 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
     review_flags = Counter()
-    simplified = OpenCC("t2s.json")
+    cleaner = DialogueCleaner(ignored_rules=ignored_rules, require_han=require_han,
+                              review_message_chars=review_message_chars, training_window=training_window,
+                              count_rendered_tokens=(lambda text: len(tokenizer.encode_ordinary(text)))
+                              if tokenizer is not None else None)
     input_hashes = ["sha256:" + sha256_file(path) for path in inputs + val_inputs]
-    before = DialogueProfile(tokenizer, training_window)
-    after = DialogueProfile(tokenizer, training_window)
+    before = DialogueProfile(tokenizer, training_window, simplified=cleaner.simplified,
+                             traditional=cleaner.script.to_traditional)
+    after = DialogueProfile(tokenizer, training_window, simplified=cleaner.simplified,
+                            traditional=before.to_traditional)
     with TemporaryDirectory(prefix=".base-dialogue-", dir=output.parent) as workspace:
         stage = Path(workspace) / "published"
         stage.mkdir()
         with closing(sqlite3.connect(Path(workspace) / "dialogue.sqlite")) as database:
-            database.execute(
-                "CREATE TABLE documents (digest TEXT PRIMARY KEY, normalized TEXT UNIQUE, "
-                "group_id TEXT, split TEXT, row TEXT)"
-            )
+            dedup = DialogueDedup(database)
             database.execute("CREATE TABLE semantic_review (digest TEXT PRIMARY KEY, checks TEXT)")
             if semantic_audit is not None:
                 for _, _, item, error in iter_records(semantic_audit):
@@ -263,43 +155,30 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                             try:
                                 raw_messages = adapt_dialogue(raw, source_format)
                                 before.add(raw_messages)
-                                messages = normalize_messages(raw_messages, simplified)
-                                text, first_prompt, turns, max_message_chars, flags = render_dialogue(
-                                    messages, review_message_chars,
-                                )
+                                result = cleaner.clean_messages(raw_messages)
                             except ValueError as exc:
                                 reason = str(exc)
                             else:
-                                digest = canonical_json_sha256(text)
-                                normalized = normalized_dialogue_key(messages)
-                                group = canonical_json_sha256([seed, first_prompt])
-                                if (
-                                    training_window is not None
-                                    and len(tokenizer.encode_ordinary(text)) > training_window
-                                ):
-                                    flags.append("over_training_window")
+                                reason = result.reason
+                            if reason is None:
+                                text = result.rendered_text
+                                flags = list(result.review_flags)
+                                group = dialogue_group_id(seed, result.group_prompt)
                                 row = {
-                                    **provenance, "text": text, "dialogue_id": digest,
-                                    "group_id": group, "turns": turns, "chars": len(text),
-                                    "max_message_chars": max_message_chars,
-                                    "review_flags": flags,
+                                    **provenance, "text": text, "dialogue_id": result.dialogue_id,
+                                    "group_id": group, "turns": result.turns, "chars": len(text),
+                                    "max_message_chars": result.max_message_chars, "review_flags": flags,
                                 }
-                                inserted = database.execute(
-                                    "INSERT INTO documents VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                                    (digest, normalized, group, split, json.dumps(row, ensure_ascii=False)),
-                                )
-                                if inserted.rowcount:
+                                decision = dedup.add(result.dialogue_id, result.normalized_id, group, split,
+                                                     json.dumps(row, ensure_ascii=False))
+                                if decision.cross_split:
+                                    raise ValueError(f"{location}: duplicate dialogue across train and validation")
+                                reason = decision.reason
+                                representative = decision.representative
+                                if reason is None:
                                     review_flags.update(flags)
-                                    after.add([{"role": role, "content": content} for role, content in messages],
-                                              text=text)
-                                else:
-                                    representative, existing_split = database.execute(
-                                        "SELECT digest, split FROM documents WHERE digest = ? OR normalized = ?",
-                                        (digest, normalized),
-                                    ).fetchone()
-                                    if existing_split != split:
-                                        raise ValueError(f"{location}: duplicate dialogue across train and validation")
-                                    reason = "duplicate" if representative == digest else "normalized_duplicate"
+                                    after.add([{"role": role, "content": content} for role, content in result.messages],
+                                              text=text, rendered_tokens=result.rendered_tokens)
                         if reason is not None:
                             counts[reason] += 1
                             write_row(rejected, {
@@ -329,13 +208,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
                         write_row(review, {**document, "split": split, "rule_version": RULE_VERSION,
                                            "semantic_checks": checks})
 
-            leak_counts = {}
-            for key in ("digest", "normalized", "group_id"):
-                leak_counts[key] = database.execute(
-                    f"SELECT COUNT(*) FROM (SELECT {key} FROM documents GROUP BY {key} "
-                    "HAVING MIN(split) "
-                    "< MAX(split))"
-                ).fetchone()[0]
+            leak_counts = dedup.leak_counts()
             if any(leak_counts.values()):
                 raise RuntimeError("BASE dialogue split leakage detected")
 
@@ -345,8 +218,12 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
             "schema": RULE_VERSION,
             "inputs": [str(path) for path in inputs + val_inputs],
             "input_sha256": input_hashes,
+            "output_dir": str(output),
             "source_format": source_format,
-            "language_policy": "han_required_opencc_t2s_unchanged_no_kana",
+            "language_policy": language_policy,
+            "cleaning_policy": cleaning_policy,
+            "cleaning_policy_sha256": canonical_json_sha256(cleaning_policy),
+            "text_validation": text_validation_identity(replace(BASE_DIALOGUE_POLICY, strict_chinese=require_han)),
             "review_message_chars": review_message_chars,
             "counts": dict(counts),
             "review_flags": dict(review_flags),
@@ -374,6 +251,8 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
             "cross_split_matches": leak_counts,
             "near_duplicates_checked": False,
         }, pretty=True)
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(f"output directory already exists: {output}")
         stage.rename(output)
     return report
 
@@ -389,17 +268,23 @@ def main(argv=None):
             config_parser.error("--config must contain a JSON object")
         expected_types = {
             "seed": (int,), "review_message_chars": (int,),
-            "training_window": (int,),
+            "training_window": (int,), "language_policy": (str,),
+            "source_format": (str,), "output_dir": (str,), "output_root": (str,),
         }
         for key, value in defaults.items():
             if key not in expected_types or type(value) not in expected_types[key]:
                 config_parser.error(f"unsupported or invalid config option: {key}")
+            if key in {"output_dir", "output_root"} and not value.strip():
+                config_parser.error(f"{key} must be a non-empty path")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="JSON defaults, overridden by explicit CLI options")
     parser.add_argument("--val-input", type=Path, action="append", required=True)
     parser.add_argument("--train-input", "--input", dest="input", type=Path, action="append", required=True, help="JSON, JSONL, JSONL.GZ or Parquet")
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--source-format", choices=("auto", "lccc", "belle", "wildchat", "oasst"), default="auto")
+    parser.add_argument("--output-dir", type=Path, help="new directory for this run; defaults to a unique directory under --output-root")
+    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT,
+                        help=f"parent for automatically named output directories (default: {DEFAULT_OUTPUT_ROOT})")
+    parser.add_argument("--source-format", choices=SOURCE_FORMATS, default="auto")
+    parser.add_argument("--language-policy", choices=LANGUAGE_POLICIES, default="all")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--review-message-chars", type=int, default=4096)
     parser.add_argument("--tokenizer-dir", type=Path)
@@ -407,6 +292,10 @@ def main(argv=None):
     parser.add_argument("--semantic-audit", type=Path, help="offline dialogue verdicts in JSONL")
     parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
+    if args.language_policy not in LANGUAGE_POLICIES:
+        parser.error("invalid language_policy in configuration")
+    if args.source_format not in SOURCE_FORMATS:
+        parser.error("invalid source_format in configuration")
     if args.review_message_chars <= 0:
         parser.error("--review-message-chars must be positive")
     if args.training_window is not None and (args.training_window <= 0 or not args.tokenizer_dir):
@@ -422,12 +311,14 @@ def main(argv=None):
             parser.error(f"expected an existing JSON, JSONL, JSONL.GZ, CSV or Parquet file: {path}")
     if args.semantic_audit and args.semantic_audit.suffix != ".jsonl":
         parser.error("--semantic-audit requires a JSONL file")
+    output = args.output_dir if args.output_dir is not None else default_output_dir(args.output_root)
     report = prepare(
-        inputs, args.output_dir.absolute(), source_format=args.source_format,
+        inputs, output, source_format=args.source_format,
         val_inputs=args.val_input, seed=args.seed, review_message_chars=args.review_message_chars,
         tokenizer=tokenizer, training_window=args.training_window,
-        semantic_audit=args.semantic_audit,
+        semantic_audit=args.semantic_audit, language_policy=args.language_policy,
     )
+    print(f"清洗结果已保存至 {report['output_dir']}", file=sys.stderr)
     print(json.dumps(report["counts"], ensure_ascii=False))
 
 

@@ -12,6 +12,8 @@ import regex
 from nanochat.fingerprints import WORD_VOCAB_FILES, snapshot_tokenizer_sidecars
 from nanochat.tokenizer.tokenizer import (
     BYTE_VOCAB_SIZE,
+    MAX_U32,
+    MAX_U64,
     TOKENIZER_ADDED_TOKENS,
     TokenizerRuntime,
     _require_sidecar_identity_unchanged,
@@ -128,12 +130,26 @@ class WordTokenizer(TokenizerRuntime):
 
     @classmethod
     def train_from_iterator(cls, texts, vocab_size, *, memory_limit_bytes=None):
+        if isinstance(texts, (str, bytes, bytearray)):
+            raise ValueError("texts must be an iterable of documents")
+        if isinstance(vocab_size, bool) or not isinstance(vocab_size, int):
+            raise ValueError("vocab_size must be an integer")
+        if vocab_size > MAX_U32:
+            raise ValueError(f"vocab_size must be <= {MAX_U32}, got {vocab_size}")
+        if memory_limit_bytes is not None and (
+            isinstance(memory_limit_bytes, bool)
+            or not isinstance(memory_limit_bytes, int)
+            or not 1 <= memory_limit_bytes <= MAX_U64
+        ):
+            raise ValueError(f"memory_limit_bytes must be an integer in [1, {MAX_U64}] or None")
         capacity = vocab_size - BYTE_VOCAB_SIZE - len(TOKENIZER_ADDED_TOKENS)
         if capacity < 0:
             raise ValueError("word vocabulary must fit all byte and protocol tokens")
         counts = Counter()
         estimated_bytes = 0
         for text in texts:
+            if not isinstance(text, str):
+                raise ValueError(f"Tokenizer training documents must be str, got {type(text).__name__}")
             for piece in _pieces(text):
                 bare = piece.removeprefix(" ") or piece
                 if bare.isspace():

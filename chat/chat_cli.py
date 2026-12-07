@@ -5,6 +5,7 @@ import math
 import sys
 
 from chat.chat import load_chat_session
+from chat.tool_runtime import run_tool_turn
 from nanochat.runtime.checkpoint_manager import parse_checkpoint_step
 
 
@@ -30,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frequency-penalty", type=float, default=0.0)
     parser.add_argument("-m", "--max-tokens", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--tools", action="store_true", help="enable local calculator, units and date/time")
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"))
     return parser
 
@@ -65,9 +67,7 @@ def run_chat_turn(
 ):
     """Run the exact production dispatch for one non-command user turn."""
 
-    emit("\nAssistant: ", end="", flush=True)
-    for _token, token_text in session.stream_reply(
-        user_input,
+    generation = dict(
         max_tokens=args.max_tokens,
         temperature=args.temperature,
         top_k=args.top_k,
@@ -77,7 +77,15 @@ def run_chat_turn(
         presence_penalty=args.presence_penalty,
         frequency_penalty=args.frequency_penalty,
         seed=args.seed,
-    ):
+    )
+    emit("\nAssistant: ", end="", flush=True)
+    if getattr(args, "tools", False):
+        messages = session.conversation_messages + [{"role": "user", "content": user_input}]
+        reply, messages = run_tool_turn(session, messages, **generation)
+        session.conversation_messages = messages
+        emit(reply.text)
+        return "model"
+    for _token, token_text in session.stream_reply(user_input, **generation):
         emit(token_text, end="", flush=True)
     emit()
     return "model"

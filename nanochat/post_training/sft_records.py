@@ -1,5 +1,7 @@
 """Normalize and validate SFT examples independently of their storage format."""
 
+from nanochat.protocol.chatml import ChatProtocolMixin
+from nanochat.protocol.tool_calls import parse_tool_call, parse_tool_result
 from nanochat.data_quality.text_cleaning import (
     DEFAULT_SFT_TEXT_PROFILE,
     normalize_text_content,
@@ -15,6 +17,7 @@ ROLE_ALIASES = {
     "assistant": "assistant",
     "bot": "assistant",
     "system": "system",
+    "tool": "tool",
     "developer": "developer",
     "用户": "user",
     "人类": "user",
@@ -176,9 +179,12 @@ def normalize_messages(raw_messages, source="<record>", text_profile=DEFAULT_SFT
             raise ValueError(f"{source}: missing content/value at message {i}")
         if not isinstance(raw_content, str):
             raise ValueError(f"{source}: message content must be a string at message {i}")
+        is_tool_envelope = (
+            role == "tool" and parse_tool_result(raw_content) is not None
+        ) or (role == "assistant" and parse_tool_call(raw_content) is not None)
         normalized_message = {
             "role": role,
-            "content": _normalize_sft_text(
+            "content": raw_content if is_tool_envelope else _normalize_sft_text(
                 raw_content, source=f"{source}: message {i}", profile=text_profile
             ),
         }
@@ -256,6 +262,16 @@ def drop_empty_messages(messages):
 
 
 def validate_turns(messages, source="<record>"):
+    if any(
+        message["role"] == "tool"
+        or (message["role"] == "assistant" and parse_tool_call(message["content"]) is not None)
+        for message in messages
+    ):
+        ChatProtocolMixin._validate_chat_message_sequence(messages)
+        if messages[-1]["role"] != "assistant" or parse_tool_call(messages[-1]["content"]):
+            raise ValueError(f"{source}: tool conversations must end with an assistant answer")
+        return
+
     first_turn_index = 0
     while (
         first_turn_index < len(messages) and messages[first_turn_index]["role"] in INSTRUCTION_ROLES

@@ -3,6 +3,9 @@
 import re
 
 BELLE_TURN = re.compile(r"^(Human|Assistant):", re.MULTILINE)
+SHAREGPT_ROLES = {"human": "user", "user": "user", "gpt": "assistant",
+                  "assistant": "assistant", "model": "assistant", "bot": "assistant",
+                  "system": "system"}
 
 
 def oasst_tree(raw):
@@ -34,9 +37,24 @@ def oasst_tree(raw):
 
 def adapt_record(raw, source_format):
     if source_format == "auto":
-        if not isinstance(raw, list):
+        if isinstance(raw, dict) and "conversations" in raw and "messages" not in raw:
+            source_format = "sharegpt"
+        elif isinstance(raw, list):
+            source_format = "lccc"
+        else:
             return raw
-        source_format = "lccc"
+    if source_format == "sharegpt":
+        if not isinstance(raw, dict) or not isinstance(raw.get("conversations"), list):
+            raise ValueError("ShareGPT record requires a conversations list")
+        messages = []
+        for item in raw["conversations"]:
+            if not isinstance(item, dict) or not isinstance(item.get("from"), str) or not isinstance(item.get("value"), str):
+                raise ValueError("ShareGPT messages require string from and value fields")
+            role = SHAREGPT_ROLES.get(item["from"])
+            if role is None:
+                raise ValueError("unsupported ShareGPT role")
+            messages.append({"role": role, "content": item["value"]})
+        return {"messages": messages}
     if source_format == "wildchat":
         if not isinstance(raw, dict) or not isinstance(raw.get("conversation"), list):
             raise ValueError("WildChat record requires a conversation list")
@@ -52,6 +70,8 @@ def adapt_record(raw, source_format):
             for index, text in enumerate(raw)
         ]}
 
+    if source_format not in ("belle", "belle-multiturn"):
+        raise ValueError(f"unsupported dialogue format: {source_format}")
     if not isinstance(raw, dict) or raw.get("input") not in (None, ""):
         raise ValueError("BELLE multi-turn records require an empty input field")
     instruction, output = raw.get("instruction"), raw.get("output")

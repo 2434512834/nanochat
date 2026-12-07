@@ -47,6 +47,7 @@ def _build_fixture(root):
     audit = root / "audit.json"
     prepare_data(
         [
+            "--clean-text",
             "--train-input",
             str(train),
             "--val-input",
