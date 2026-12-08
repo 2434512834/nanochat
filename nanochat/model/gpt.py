@@ -749,11 +749,6 @@ class GPT(nn.Module):
             False,
         )
         _, T = idx.size()
-        if T > self.config.sequence_len:
-            raise ValueError(
-                f"input requires {T} positions but configured context is "
-                f"{self.config.sequence_len}; call set_context_length() before forwarding"
-            )
         self._ensure_rotary_capacity(T, idx.device)
         if idx.device != self.cos.device:
             raise RuntimeError(

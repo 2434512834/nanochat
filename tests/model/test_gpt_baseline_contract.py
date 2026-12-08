@@ -25,6 +25,26 @@ def _tiny_config(**overrides):
     return GPTConfig(**values)
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param("cuda", marks=pytest.mark.skipif(
+            not torch.cuda.is_available(), reason="requires real CUDA"
+        )),
+    ],
+)
+@torch.no_grad()
+def test_explicit_positions_do_not_bypass_token_context_limit(device):
+    model = GPT(_tiny_config(sequence_len=2)).to(device)
+    model.init_weights()
+    tokens = torch.ones((1, 3), dtype=torch.long, device=device)
+    positions = torch.tensor([[0, 1, 1]], device=device)
+    with pytest.raises(ValueError, match="3 tokens but configured context is 2"):
+        model(tokens, position_ids=positions)
+    assert model(tokens[:, :2], position_ids=positions[:, :2]).shape == (1, 2, 32)
+
+
 def test_gqa_requires_kv_heads_to_divide_query_heads():
     with pytest.raises(ValueError, match="n_kv_head must divide n_head"):
         _tiny_config(n_head=6, n_kv_head=4, n_embd=24).validate()

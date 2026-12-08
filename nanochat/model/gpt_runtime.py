@@ -28,6 +28,11 @@ def validate_forward_inputs(
     batch_size, num_tokens = idx.shape
     if batch_size <= 0 or num_tokens <= 0:
         raise ValueError("idx batch and token dimensions must be positive")
+    if num_tokens > config.sequence_len:
+        raise ValueError(
+            f"input has {num_tokens} tokens but configured context is "
+            f"{config.sequence_len}; call set_context_length() before forwarding"
+        )
     idx_in_bounds = torch.all((idx >= 0) & (idx < config.vocab_size))
     if idx.device.type == "cuda":
         torch._assert_async(

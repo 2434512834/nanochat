@@ -32,7 +32,9 @@ from scripts.tokenizer.tok_train import build_token_bytes, write_tokenizer_artif
 
 @pytest.fixture
 def checkpoint(tmp_path, request):
-    heads, fused, tied, tokenizer_type = getattr(request, "param", (4, True, True, WordTokenizer))
+    heads, fused, tied, tokenizer_type, context = getattr(
+        request, "param", (4, True, True, WordTokenizer, 32)
+    )
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     if tokenizer_type is RustBPETokenizer:
@@ -47,7 +49,7 @@ def checkpoint(tmp_path, request):
     write_tokenizer_artifacts(tokenizer, build_token_bytes(tokenizer), inbox / "tokenizer", {})
     tokenizer, _ = load_tokenizer_from_dir(inbox / "tokenizer")
     config = GPTConfig(
-        n_layer=1, sequence_len=32, vocab_size=tokenizer.get_vocab_size(),
+        n_layer=1, sequence_len=context, vocab_size=tokenizer.get_vocab_size(),
         n_embd=512, n_head=heads, n_kv_head=2, qkv_fusion=fused, tie_embedding=tied,
     )
     model = GPT(config)
@@ -69,7 +71,7 @@ def checkpoint(tmp_path, request):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires real CUDA")
 @pytest.mark.parametrize(
     "checkpoint",
-    [(4, True, True, RustBPETokenizer), (8, False, False, WordTokenizer)],
+    [(4, True, True, RustBPETokenizer, 32), (8, False, False, WordTokenizer, 32)],
     indirect=True,
     ids=["gqa4-fused-tied-bpe", "gqa8-unfused-untied-word"],
 )
@@ -147,6 +149,19 @@ def test_export_and_explicit_cuda_load(checkpoint, tmp_path, record_property):
         handle.write(b"corruption")
     with pytest.raises(ValueError, match="integrity mismatch"):
         inspect_package(output)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires real CUDA")
+@pytest.mark.parametrize(
+    "checkpoint", [(4, True, True, RustBPETokenizer, 1)], indirect=True
+)
+def test_export_validates_a_single_position_context(checkpoint, tmp_path):
+    inbox, _, _, _ = checkpoint
+    output = tmp_path / "single-position-package"
+    export_int8(inbox, output)
+    manifest, _ = inspect_package(output)
+    assert manifest["model_config"]["sequence_len"] == 1
 
 
 @pytest.mark.parametrize(

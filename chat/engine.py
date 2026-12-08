@@ -242,16 +242,15 @@ def apply_logits_softcap(logits, logits_softcap=0.0):
 
 @torch.inference_mode()
 def filter_logits(logits, top_k=None, top_p=1.0):
-    if top_k is not None and top_k > 0:
-        k = min(int(top_k), logits.size(-1))
-        threshold = torch.topk(logits, k, dim=-1).values[:, [-1]]
-        logits = logits.masked_fill(logits < threshold, -float("inf"))
+    if top_k is not None and 0 < top_k < logits.size(-1):
+        values, indices = torch.topk(logits, top_k, dim=-1)
+        logits = torch.full_like(logits, float("-inf")).scatter(-1, indices, values)
 
     if top_p is not None and top_p < 1.0:
         sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
         sorted_probs = F.softmax(sorted_logits, dim=-1)
         cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-        remove_sorted = cumulative_probs > top_p
+        remove_sorted = cumulative_probs >= top_p
         remove_sorted[:, 1:] = remove_sorted[:, :-1].clone()
         remove_sorted[:, 0] = False
         remove = torch.zeros_like(remove_sorted, dtype=torch.bool).scatter(
@@ -319,44 +318,36 @@ def sample_next_token(
         if return_logprobs:
             raise ValueError("return_logprobs requires a positive temperature")
         return torch.argmax(logits, dim=-1, keepdim=True)
-    def sample(probs, token_ids=None):
-        indices = torch.multinomial(probs, num_samples=1, generator=rng)
-        tokens = indices if token_ids is None else token_ids.gather(-1, indices)
-        if return_logprobs:
-            # multinomial normalizes its weights, including softmax rounding.
-            chosen = probs.gather(-1, indices).float()
-            total = probs.sum(dim=-1, keepdim=True, dtype=torch.float32)
-            return tokens, chosen.log() - total.log()
-        return tokens
 
-    # Fast sampling path: compute on top-k candidate set first, then apply
-    # optional top-p filtering inside that subset.
-    top_k_count = None if top_k is None else min(int(top_k), logits.size(-1))
-    if top_k_count is not None and top_k_count > 1 and top_k_count < logits.size(-1):
-        topk_scores, topk_indices = torch.topk(logits, k=top_k_count, dim=-1)
-        if top_p is None or top_p == 1.0:
-            local_scores = topk_scores / temperature
-            probs = F.softmax(local_scores, dim=-1)
-            return sample(probs, topk_indices)
+    token_ids = None
+    if top_k is not None and 0 < top_k < logits.size(-1):
+        logits, token_ids = torch.topk(logits, top_k, dim=-1)
 
-        # Apply nucleus filtering on the top-k subset, then sample only inside it.
-        local_scores = topk_scores / temperature
-        sorted_scores, sorted_local_indices = torch.sort(local_scores, descending=True, dim=-1)
-        sorted_probs = F.softmax(sorted_scores, dim=-1)
-        remove_sorted = torch.cumsum(sorted_probs, dim=-1) > top_p
-        remove_sorted[:, 1:] = remove_sorted[:, :-1].clone()
-        remove_sorted[:, 0] = False
-        remove_local = torch.zeros_like(remove_sorted, dtype=torch.bool).scatter(
-            1,
-            sorted_local_indices,
-            remove_sorted,
-        )
-        local_scores = local_scores.masked_fill(remove_local, float("-inf"))
-        local_probs = F.softmax(local_scores, dim=-1)
-        return sample(local_probs, topk_indices)
-    logits = filter_logits(logits / temperature, top_k=top_k, top_p=top_p)
-    probs = F.softmax(logits, dim=-1)
-    return sample(probs)
+    # Widen reduced-precision logits and center before sharpening so the
+    # maximum stays at zero instead of overflowing to +inf.
+    float32 = torch.finfo(torch.float32)
+    if temperature < float32.tiny or temperature > float32.max:
+        logits = logits.double()
+    elif logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+    if temperature < 1.0:
+        centered = logits - logits.amax(dim=-1, keepdim=True)
+        logits = centered / temperature
+        if temperature < torch.finfo(logits.dtype).tiny:
+            # A subnormal divisor may overflow the reciprocal used by a kernel.
+            logits = logits.masked_fill(centered == 0, 0)
+    elif temperature != 1.0:
+        logits = logits / temperature
+
+    probs = F.softmax(filter_logits(logits, top_p=top_p), dim=-1)
+    indices = torch.multinomial(probs, num_samples=1, generator=rng)
+    tokens = indices if token_ids is None else token_ids.gather(-1, indices)
+    if return_logprobs:
+        # multinomial normalizes its weights, including softmax rounding.
+        chosen = probs.gather(-1, indices)
+        total = probs.sum(dim=-1, keepdim=True)
+        return tokens, (chosen.log() - total.log()).float()
+    return tokens
 
 
 # -----------------------------------------------------------------------------

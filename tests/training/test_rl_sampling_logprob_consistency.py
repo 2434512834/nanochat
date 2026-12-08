@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 import torch
 
-from chat.engine import Engine, sample_next_token
+from chat.engine import Engine, filter_logits, sample_next_token
 from nanochat.model.flash_attention import attention_backend
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_config import GPTConfig
@@ -56,6 +56,30 @@ def test_sampling_logprobs_use_multinomial_weights_without_changing_rng(monkeypa
 def test_greedy_logprobs_are_rejected():
     with pytest.raises(ValueError, match="positive temperature"):
         sample_next_token(torch.zeros(1, 3), None, temperature=0, return_logprobs=True)
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+])
+def test_sampling_boundary_distributions(device):
+    tied = torch.zeros((64, 4), device=device)
+    for options in ({"top_k": 1}, {"top_p": 0.25}, {"top_k": 2, "top_p": 0.5}):
+        token, logprob = sample_next_token(
+            tied, torch.Generator(device=device).manual_seed(42), **options, return_logprobs=True,
+        )
+        assert token.unique().numel() == 1
+        torch.testing.assert_close(logprob, torch.zeros_like(logprob))
+
+    stable = torch.tensor([[2.0, 1.0, float("-inf")]], device=device, dtype=torch.bfloat16)
+    for temperature in (1e-40, 5e-324):
+        for top_k in (None, 2):
+            token, logprob = sample_next_token(
+                stable, None, temperature=temperature, top_k=top_k, return_logprobs=True,
+            )
+            assert token.item() == 0
+            assert logprob.item() == 0
+    assert filter_logits(tied, top_k=2).isfinite().sum(dim=-1).eq(2).all()
 
 
 class Tokenizer:

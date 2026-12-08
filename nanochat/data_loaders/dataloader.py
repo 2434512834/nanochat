@@ -307,10 +307,20 @@ class AsyncPrefetchIterator:
             # Establish a device-side dependency instead of blocking the CPU
             # producer with Event.synchronize(). This keeps the queued clone
             # correct even if the consumer selected a different CUDA stream.
+            streams = {}
             for device, ready in item.ready_events:
                 with torch.cuda.device(device):
-                    torch.cuda.current_stream(device).wait_event(ready)
+                    stream = torch.cuda.current_stream(device)
+                    stream.wait_event(ready)
+                    streams[device] = stream
             item = item.value
+            if streams:
+                values = item if isinstance(item, (tuple, list)) else (item,)
+                for value in values:
+                    if isinstance(value, torch.Tensor) and value.device in streams:
+                        # Waiting orders the producer's writes. Recording also
+                        # prevents allocator reuse while consumer kernels read.
+                        value.record_stream(streams[value.device])
         self.consumed_count += 1
         return item
 
@@ -870,6 +880,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     )  # for building rows without creating Python lists
     cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda)  # staging area (CPU)
     gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device)  # on-device buffer
+    copy_finished = torch.cuda.Event() if use_cuda else None
     cpu_inputs = cpu_buffer[: B * T].view(
         B, T
     )  # a few views into these buffers just for convenience
@@ -941,6 +952,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     pos += remaining
 
         # Copy to pinned CPU buffer, then single HtoD transfer
+        if copy_finished is not None:
+            # CPU stores are not ordered by the CUDA stream. Finish the
+            # previous DMA from this pinned buffer before overwriting it.
+            copy_finished.synchronize()
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
         for row_idx, target_idx in masked_targets:
@@ -986,6 +1001,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
+        if copy_finished is not None:
+            copy_finished.record(torch.cuda.current_stream(gpu_buffer.device))
         yield inputs, targets, state_dict
 
 

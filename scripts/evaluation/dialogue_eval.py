@@ -9,6 +9,7 @@ import torch
 
 from chat.engine import Engine
 from data.sft.records import iter_records
+from nanochat.fingerprints import canonical_json_sha256
 from nanochat.post_training.sft_records import normalize_record
 from nanochat.report_artifacts import (
     atomic_write_json,
@@ -16,6 +17,7 @@ from nanochat.report_artifacts import (
     validate_output_target,
 )
 from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from tasks.eval_artifacts import report_identity_fields
 
 GREEDY_GENERATION = {"temperature": 0, "top_k": 1, "seed": 42}
 ASSISTANT_PREFILL_MODE = "direct"
@@ -49,7 +51,8 @@ def generate_dialogue(
             assistant_prefill_mode=ASSISTANT_PREFILL_MODE,
         )
         row["prompt_tokens"] = len(prompt)
-        capacity = context_limit - len(prompt)
+        # The last sampled token is returned from logits and takes no KV slot.
+        capacity = context_limit - len(prompt) + 1
         if capacity < (max_new_tokens if require_full_budget else 1):
             yield {**row, "status": "context_limit"}
             blocked = history == "generated"
@@ -101,6 +104,8 @@ def main(argv=None):
     if args.max_conversations < 1 or args.max_new_tokens < 1:
         parser.error("evaluation limits must be positive")
     ensure_distinct_paths({"input": args.input, "output": args.output})
+    if args.input.is_dir() and args.output.resolve().is_relative_to(args.input.resolve()):
+        parser.error("output must be outside the input directory")
     validate_output_target(args.output)
 
     model, tokenizer, metadata = load_model(
@@ -112,8 +117,10 @@ def main(argv=None):
     )
     engine = Engine(model, tokenizer)
     turns = []
+    inputs = []
     for location, raw in islice(iter_records(args.input), args.max_conversations):
         messages = normalize_record(raw, source=location)["messages"]
+        inputs.append(messages)
         turns.extend(
             {"source": location, **turn}
             for turn in generate_dialogue(
@@ -130,6 +137,21 @@ def main(argv=None):
         args.output,
         {
             "schema": "nanochat.dialogue_generation_review.v1",
+            **report_identity_fields(
+                metadata,
+                seed=GREEDY_GENERATION["seed"],
+                suite_config={
+                    "input_fingerprint": canonical_json_sha256(inputs),
+                    "conversations": len(inputs),
+                    "history": args.history,
+                },
+                inference_config={
+                    **GREEDY_GENERATION,
+                    "max_new_tokens": args.max_new_tokens,
+                    "context_limit": model.config.sequence_len,
+                    "assistant_prefill_mode": ASSISTANT_PREFILL_MODE,
+                },
+            ),
             "history": args.history,
             "model_source": args.source,
             "model_tag": args.model_tag,
