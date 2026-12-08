@@ -23,3 +23,13 @@
 云端旧版针对新增场景出现 4 个失败，修复版定向测试 19 项通过。使用 32 条 Train、完整 20,000 条 Valid 和 10,000 条 Test 重建并复扫候选。3 条 Valid 多轮记录各有 2 个监督目标，仅 1 个与高优先级集合重叠，均完整保留并进入复核。跨集合完整对话重复为 0，另有 169 组 Valid/Test 异答，发布维持 `BLOCKED`。
 
 云端证据位于 `/hy-tmp/lccc-whole-coverage-validation/`。全量 Train 和生产 Token 级等价性尚未验收。
+
+## 人工裁决与候选重建
+
+`python -m data.sft.dialogue_adjudication export --candidate-dir <候选目录> --output-dir <审核目录>` 导出隐去集合标签的 `review.jsonl`、用于决策归属的 `private_index.jsonl` 和汇总。每个案例绑定候选 Manifest SHA256、问题类型及成员的原始位置与指纹。给首轮审核者提供 `review.jsonl` 即可。
+
+审批行使用 `nanochat.dialogue_adjudication.v1`，填写 `case_id`、`candidate_manifest_sha256`、`decision`、`reviewer`、`reason` 和 `review_status: approved`。异答可用 `keep_test_only` 或 `keep_valid_only` 并附 `option_id`，也可用 `exclude_group`。部分重叠可用 `quarantine`，Valid 可用 `derive_valid` 并附 `derived_record` 和 `recovery_evidence`。多参考答案仍需评测器支持。
+
+`python -m data.sft.dialogue_adjudication apply --candidate-dir <候选目录> --approvals <审批文件> --output-dir <新候选目录>` 验证完整审批、原始输入哈希和现有保留代表，输出逐条变更记录并独立复扫全部重建候选。若裁决移除了既有去重代表，当前入口拒绝应用，需要从原始输入重新规划该组。输出仍受正式发布门禁约束。
+
+云端定向回归 24 项通过，覆盖审批后重建、原始文件不变及过期、重复、缺失和不支持的审批。真实样本候选已导出到 `/hy-tmp/lccc-adjudication-real-review/`，覆盖 169 组异答和 3 条部分重叠。真实审批尚未提交。
