@@ -45,6 +45,7 @@ def test_cross_split_repair_requires_usable_test_copy(tmp_path, isolate_test):
         assert [(row["split"], row["reason"]) for row in quarantined] == [("test", "ineligible:content_safety")]
     else:
         assert [(row["split"], row["reason"]) for row in quarantined] == [("train", "cross_split_supervision")]
+        assert quarantined[0]["retained_record_id"] is not None
     assert report["remaining_cross_supervision_contexts"] == 0
     assert before == [source.path.read_bytes() for source in sources]
 
@@ -67,3 +68,57 @@ def test_quarantined_validation_row_does_not_remove_train():
             (2, "cross_split_supervision"),
         ]
         assert retained_findings(db) == (0, 0)
+
+
+@pytest.mark.parametrize("eligible_eval", [False, True])
+def test_supervision_conflicts_require_eligible_evidence(eligible_eval):
+    with closing(sqlite3.connect(":memory:")) as db:
+        initialize(db)
+        db.executemany("INSERT INTO record(id,priority,status,payload) VALUES (?,?,?,?)", [
+            (1, 0, "eligible" if eligible_eval else "content_safety", "{}" if eligible_eval else None),
+            (2, 2, "eligible", "{}"),
+        ])
+        db.executemany("INSERT INTO target VALUES(?,?,?,?,?,?)", [
+            (b"context", b"eval", 1, 2, 0, 1),
+            (b"context", b"train", 2, 2, 2, 1),
+        ])
+        assert diagnose(db)["supervision_conflicts"] == 1
+        repair(db)
+        expected = [(2, "supervision_conflict")] if eligible_eval else [(1, "ineligible:content_safety")]
+        assert db.execute("SELECT id,reason FROM action").fetchall() == expected
+
+
+def test_single_turn_representative_survives_full_dialogue_dedup():
+    with closing(sqlite3.connect(":memory:")) as db:
+        initialize(db)
+        db.executemany("INSERT INTO record(id,priority,status,identity,payload) VALUES (?,2,'eligible',?,'{}')",
+                       [(1, b"multi"), (2, b"multi"), (3, b"single")])
+        db.executemany("INSERT INTO target VALUES(?,?,?,?,?,?)", [
+            (b"context", b"answer", 1, 2, 2, 2),
+            (b"context", b"answer", 2, 2, 2, 2),
+            (b"context", b"answer", 3, 2, 2, 1),
+        ])
+        diagnose(db)
+        repair(db)
+        assert db.execute("SELECT id,reason,representative FROM action ORDER BY id").fetchall() == [
+            (2, "duplicate_dialogue", 1),
+            (3, "single_turn_covered_by_multiturn", 1),
+        ]
+
+
+def test_quarantined_evaluation_conflict_is_not_training_evidence():
+    with closing(sqlite3.connect(":memory:")) as db:
+        initialize(db)
+        db.executemany("INSERT INTO record(id,priority,status,payload) VALUES (?,?,'eligible','{}')",
+                       [(1, 1), (2, 1), (3, 2)])
+        db.executemany("INSERT INTO target VALUES(?,?,?,?,?,?)", [
+            (b"context", b"val-first", 1, 2, 1, 1),
+            (b"context", b"val-second", 2, 2, 1, 1),
+            (b"context", b"train", 3, 2, 2, 1),
+        ])
+        diagnose(db)
+        repair(db)
+        assert db.execute("SELECT id,reason FROM action ORDER BY id").fetchall() == [
+            (1, "supervision_conflict"),
+            (2, "supervision_conflict"),
+        ]

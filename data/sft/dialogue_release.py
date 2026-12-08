@@ -202,41 +202,45 @@ def diagnose(db):
 
 
 def repair(db):
-    # An evaluation conflict is kept visible even if another rule would remove
-    # that evaluation row. A conflicting training row is always quarantined.
+    # Raw observations remain in issue/shared. Only publishable rows can
+    # establish a conflict that changes the candidate.
     db.executescript("""
+        CREATE TEMP TABLE decision_issue AS
+            SELECT t.context, MIN(t.answer)!=MAX(t.answer) AS conflict,
+                   MIN(CASE WHEN t.priority<2 THEN t.answer END)!=
+                   MAX(CASE WHEN t.priority<2 THEN t.answer END) AS eval_conflict,
+                   MIN(CASE WHEN t.priority<2 THEN t.priority END)!=
+                   MAX(CASE WHEN t.priority<2 THEN t.priority END) AS eval_crosses
+            FROM issue i JOIN target t USING(context) JOIN record r ON r.id=t.id
+            WHERE r.payload IS NOT NULL
+            GROUP BY t.context HAVING MIN(t.answer)!=MAX(t.answer);
+        CREATE UNIQUE INDEX decision_context ON decision_issue(context);
         CREATE TEMP TABLE protected(id INTEGER PRIMARY KEY);
         INSERT OR IGNORE INTO protected
-            SELECT t.id FROM issue i JOIN target t USING(context)
-            WHERE i.eval_conflict AND i.eval_crosses AND t.priority<2;
+            SELECT t.id FROM decision_issue i JOIN target t USING(context) JOIN record r ON r.id=t.id
+            WHERE i.eval_conflict AND i.eval_crosses AND t.priority<2 AND r.payload IS NOT NULL;
         INSERT OR IGNORE INTO action
             SELECT id,'ineligible:'||status,raw,NULL FROM record WHERE payload IS NULL;
         INSERT OR IGNORE INTO action
             SELECT t.id,'supervision_conflict',MIN(t.context),NULL
-            FROM issue i JOIN target t USING(context) LEFT JOIN protected p USING(id)
-            WHERE i.conflict AND p.id IS NULL AND
-                (t.priority=2 OR (i.eval_conflict AND NOT i.eval_crosses))
+            FROM decision_issue i JOIN target t USING(context) LEFT JOIN protected p USING(id)
+            WHERE p.id IS NULL AND t.priority<2 AND i.eval_conflict AND NOT i.eval_crosses
             GROUP BY t.id;
     """)
-    # Settle validation before training so a quarantined validation record
-    # cannot serve as evidence for removing a training record.
-    for priority in (PRIORITY["val"], PRIORITY["train"]):
-        db.execute("""
-            INSERT OR IGNORE INTO action
-                SELECT t.id,'cross_split_supervision',MIN(t.context),NULL
-                FROM shared s JOIN target t USING(context,answer)
-                LEFT JOIN protected p USING(id)
-                WHERE s.crosses AND t.priority=? AND p.id IS NULL
-                    AND NOT EXISTS(SELECT 1 FROM action a WHERE a.id=t.id)
-                    AND EXISTS(
-                        SELECT 1 FROM target higher
-                        JOIN record r ON r.id=higher.id
-                        LEFT JOIN action a ON a.id=higher.id
-                        WHERE higher.context=t.context AND higher.answer=t.answer
-                            AND higher.priority<t.priority AND r.payload IS NOT NULL AND a.id IS NULL
-                    )
-                GROUP BY t.id
-        """, (priority,))
+    _plan_cross_split(db, PRIORITY["val"])
+    # Validation decisions are final enough to determine which answers can
+    # participate in training conflict decisions.
+    db.execute("""
+        WITH conflicts AS (
+            SELECT t.context FROM decision_issue i JOIN target t USING(context)
+            LEFT JOIN action a USING(id) WHERE a.id IS NULL
+            GROUP BY t.context HAVING MIN(t.answer)!=MAX(t.answer)
+        )
+        INSERT OR IGNORE INTO action
+            SELECT t.id,'supervision_conflict',MIN(t.context),NULL
+            FROM conflicts JOIN target t USING(context) WHERE t.priority=2 GROUP BY t.id
+    """)
+    _plan_cross_split(db, PRIORITY["train"])
     db.executescript("""
         INSERT OR IGNORE INTO action
             SELECT t.id,'single_turn_covered_by_multiturn',MIN(t.context),NULL
@@ -258,6 +262,61 @@ def repair(db):
             SELECT ranked.id,'duplicate_dialogue',identity,keep FROM ranked
             LEFT JOIN protected p USING(id) WHERE keep!=ranked.id AND p.id IS NULL;
     """)
+    _finalize_representatives(db)
+
+
+def _plan_cross_split(db, priority):
+    db.execute("""
+        INSERT OR IGNORE INTO action
+            SELECT t.id,'cross_split_supervision',MIN(t.context),NULL
+            FROM shared s JOIN target t USING(context,answer)
+            LEFT JOIN protected p USING(id)
+            WHERE s.crosses AND t.priority=? AND p.id IS NULL
+                AND NOT EXISTS(SELECT 1 FROM action a WHERE a.id=t.id)
+                AND EXISTS(
+                    SELECT 1 FROM target higher
+                    JOIN record r ON r.id=higher.id
+                    LEFT JOIN action a ON a.id=higher.id
+                    WHERE higher.context=t.context AND higher.answer=t.answer
+                        AND higher.priority<t.priority AND r.payload IS NOT NULL AND a.id IS NULL
+                )
+            GROUP BY t.id
+    """, (priority,))
+
+
+def _finalize_representatives(db):
+    # Full-dialogue dedup runs last and can replace an earlier witness.
+    # Resolve against final survivors and restore any unsupported removal.
+    db.executescript("""
+        CREATE INDEX target_record_context ON target(id,context,answer);
+        UPDATE action AS a SET representative = (
+            SELECT witness.id
+            FROM target removed JOIN target witness USING(context,answer)
+            JOIN record r ON r.id=witness.id LEFT JOIN action dropped ON dropped.id=witness.id
+            WHERE removed.id=a.id AND removed.context=a.evidence
+              AND r.payload IS NOT NULL AND dropped.id IS NULL AND (
+                  (a.reason='cross_split_supervision' AND witness.priority<removed.priority)
+                  OR (a.reason='single_turn_covered_by_multiturn'
+                      AND witness.priority=removed.priority AND witness.kind>1)
+              )
+            ORDER BY witness.priority,witness.id LIMIT 1
+        ) WHERE a.reason IN ('cross_split_supervision','single_turn_covered_by_multiturn');
+        DELETE FROM action WHERE representative IS NULL
+            AND reason IN ('cross_split_supervision','single_turn_covered_by_multiturn');
+    """)
+
+
+def _validate_representatives(db):
+    invalid = db.execute("""
+        SELECT a.id FROM action a
+        LEFT JOIN record r ON r.id=a.representative
+        LEFT JOIN action dropped ON dropped.id=a.representative
+        WHERE a.reason IN ('cross_split_supervision','single_turn_covered_by_multiturn','duplicate_dialogue')
+          AND (a.representative IS NULL OR r.payload IS NULL OR dropped.id IS NOT NULL)
+        LIMIT 1
+    """).fetchone()
+    if invalid is not None:
+        raise RuntimeError(f"deduplication record {invalid[0]} has no retained representative")
 
 
 def _write(handle, row):
@@ -265,6 +324,7 @@ def _write(handle, row):
 
 
 def export_candidate(db, sources, inventory, root):
+    _validate_representatives(db)
     counts = {source.split: Counter() for source in sources}
     with ExitStack() as files:
         audit = root / "audit"
@@ -303,9 +363,11 @@ def export_candidate(db, sources, inventory, root):
                 item["candidate_line"] = counts[split]["retained"]
             _write(evidence, item)
         for context, conflict, protected, seq, answer, turn, flagged in db.execute("""
-            SELECT i.context,i.conflict,i.eval_conflict AND i.eval_crosses,t.id,t.answer,t.turn,
+            SELECT i.context,i.conflict,
+                   COALESCE(d.eval_conflict AND d.eval_crosses,0),t.id,t.answer,t.turn,
                    p.id IS NOT NULL
-            FROM issue i JOIN target t USING(context) LEFT JOIN protected p USING(id)
+            FROM issue i JOIN target t USING(context)
+            LEFT JOIN decision_issue d USING(context) LEFT JOIN protected p USING(id)
             ORDER BY i.context,t.id,t.turn
         """):
             item = dict(context=_hex(context), target=_hex(answer), record_id=seq,
