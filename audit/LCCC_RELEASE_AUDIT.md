@@ -15,3 +15,11 @@
 云端旧版复现两项误删，新版定向用例共通过 18 项。使用 32 条 LCCC-base Train、完整 20,000 条 Valid 和 10,000 条 Test 重建了独立候选，再全量复扫该候选。复查中跨集合相同监督样本为 0，仍有 169 组受保护的 Valid/Test 异答上下文。Manifest 和 LocalSFT 抽样读取通过。正式发布仍为 BLOCKED，全量 Train、中文近似重复和人工裁决未纳入此次修复验证。
 
 云端证据位于 /hy-tmp/lccc-retained-dedup.InfrB4XU/，包括 old-tests.log、fixed-tests.log、rebuild.log、verify.log 及独立候选目录。原始文件保持只读。
+
+## 多轮监督完整覆盖
+
+自动隔离要求一条最终留存的对话覆盖待移除记录的全部监督目标，并使用相同的截断策略。跨集合部分重叠保留完整对话，另写入 `repair/partial_overlap_review.jsonl`，记录来源、原始位置、指纹、完整 payload、监督目标和匹配证据。
+
+云端旧版针对新增场景出现 4 个失败，修复版定向测试 19 项通过。使用 32 条 Train、完整 20,000 条 Valid 和 10,000 条 Test 重建并复扫候选。3 条 Valid 多轮记录各有 2 个监督目标，仅 1 个与高优先级集合重叠，均完整保留并进入复核。跨集合完整对话重复为 0，另有 169 组 Valid/Test 异答，发布维持 `BLOCKED`。
+
+云端证据位于 `/hy-tmp/lccc-whole-coverage-validation/`。全量 Train 和生产 Token 级等价性尚未验收。

@@ -25,6 +25,20 @@ SCHEMA = "nanochat.dialogue_release_candidate.v1"
 EXPECTED_LCCC = {"train": 6820506, "val": 20000, "test": 10000}
 PRIORITY = {"test": 0, "val": 1, "train": 2}
 
+# Both aliases are target rows belonging to the respective records.
+_COVERS_ALL_TARGETS = """
+    NOT EXISTS (
+        SELECT 1 FROM target required WHERE required.id=t.id AND NOT EXISTS (
+            SELECT 1 FROM target covered WHERE covered.id=witness.id
+              AND covered.context=required.context AND covered.answer=required.answer
+        )
+    )
+"""
+_SAME_TRUNCATION = """
+    COALESCE(json_extract(source.payload,'$.sft_options.truncation'),'truncate') =
+    COALESCE(json_extract(r.payload,'$.sft_options.truncation'),'truncate')
+"""
+
 
 def _nfc(text):
     return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
@@ -205,6 +219,7 @@ def repair(db):
     # Raw observations remain in issue/shared. Only publishable rows can
     # establish a conflict that changes the candidate.
     db.executescript("""
+        CREATE INDEX target_record_context ON target(id,context,answer);
         CREATE TEMP TABLE decision_issue AS
             SELECT t.context, MIN(t.answer)!=MAX(t.answer) AS conflict,
                    MIN(CASE WHEN t.priority<2 THEN t.answer END)!=
@@ -241,16 +256,18 @@ def repair(db):
             FROM conflicts JOIN target t USING(context) WHERE t.priority=2 GROUP BY t.id
     """)
     _plan_cross_split(db, PRIORITY["train"])
-    db.executescript("""
+    db.executescript(f"""
         INSERT OR IGNORE INTO action
             SELECT t.id,'single_turn_covered_by_multiturn',MIN(t.context),NULL
             FROM shared s JOIN target t USING(context,answer)
             LEFT JOIN protected p USING(id)
             WHERE t.priority=2 AND t.kind=1 AND s.cross_turn AND p.id IS NULL
-                AND EXISTS(SELECT 1 FROM target m JOIN record r ON r.id=m.id
-                           LEFT JOIN action a ON a.id=m.id
-                           WHERE m.context=t.context AND m.answer=t.answer AND m.priority=2
-                               AND m.kind>1 AND r.payload IS NOT NULL AND a.id IS NULL)
+                AND EXISTS(SELECT 1 FROM target witness JOIN record r ON r.id=witness.id
+                           JOIN record source ON source.id=t.id
+                           LEFT JOIN action a ON a.id=witness.id
+                           WHERE witness.context=t.context AND witness.answer=t.answer AND witness.priority=2
+                               AND witness.kind>1 AND r.payload IS NOT NULL AND a.id IS NULL
+                               AND {_SAME_TRUNCATION} AND {_COVERS_ALL_TARGETS})
             GROUP BY t.id;
         WITH ranked AS (
             SELECT r.id,r.identity,FIRST_VALUE(r.id) OVER by_dialogue AS keep
@@ -266,7 +283,7 @@ def repair(db):
 
 
 def _plan_cross_split(db, priority):
-    db.execute("""
+    db.execute(f"""
         INSERT OR IGNORE INTO action
             SELECT t.id,'cross_split_supervision',MIN(t.context),NULL
             FROM shared s JOIN target t USING(context,answer)
@@ -274,11 +291,12 @@ def _plan_cross_split(db, priority):
             WHERE s.crosses AND t.priority=? AND p.id IS NULL
                 AND NOT EXISTS(SELECT 1 FROM action a WHERE a.id=t.id)
                 AND EXISTS(
-                    SELECT 1 FROM target higher
-                    JOIN record r ON r.id=higher.id
-                    LEFT JOIN action a ON a.id=higher.id
-                    WHERE higher.context=t.context AND higher.answer=t.answer
-                        AND higher.priority<t.priority AND r.payload IS NOT NULL AND a.id IS NULL
+                    SELECT 1 FROM target witness
+                    JOIN record r ON r.id=witness.id JOIN record source ON source.id=t.id
+                    LEFT JOIN action a ON a.id=witness.id
+                    WHERE witness.context=t.context AND witness.answer=t.answer
+                        AND witness.priority<t.priority AND r.payload IS NOT NULL AND a.id IS NULL
+                        AND {_SAME_TRUNCATION} AND {_COVERS_ALL_TARGETS}
                 )
             GROUP BY t.id
     """, (priority,))
@@ -287,17 +305,18 @@ def _plan_cross_split(db, priority):
 def _finalize_representatives(db):
     # Full-dialogue dedup runs last and can replace an earlier witness.
     # Resolve against final survivors and restore any unsupported removal.
-    db.executescript("""
-        CREATE INDEX target_record_context ON target(id,context,answer);
+    db.executescript(f"""
         UPDATE action AS a SET representative = (
             SELECT witness.id
-            FROM target removed JOIN target witness USING(context,answer)
+            FROM target t JOIN target witness USING(context,answer)
             JOIN record r ON r.id=witness.id LEFT JOIN action dropped ON dropped.id=witness.id
-            WHERE removed.id=a.id AND removed.context=a.evidence
+            JOIN record source ON source.id=t.id
+            WHERE t.id=a.id AND t.context=a.evidence
+              AND {_SAME_TRUNCATION} AND {_COVERS_ALL_TARGETS}
               AND r.payload IS NOT NULL AND dropped.id IS NULL AND (
-                  (a.reason='cross_split_supervision' AND witness.priority<removed.priority)
+                  (a.reason='cross_split_supervision' AND witness.priority<t.priority)
                   OR (a.reason='single_turn_covered_by_multiturn'
-                      AND witness.priority=removed.priority AND witness.kind>1)
+                      AND witness.priority=t.priority AND witness.kind>1)
               )
             ORDER BY witness.priority,witness.id LIMIT 1
         ) WHERE a.reason IN ('cross_split_supervision','single_turn_covered_by_multiturn');
@@ -325,6 +344,21 @@ def _write(handle, row):
 
 def export_candidate(db, sources, inventory, root):
     _validate_representatives(db)
+    db.execute("""
+        CREATE TEMP TABLE overlap_review AS
+            SELECT t.id, t.context, t.answer, (
+                SELECT witness.id FROM target witness LEFT JOIN action dropped ON dropped.id=witness.id
+                WHERE witness.context=t.context AND witness.answer=t.answer
+                  AND witness.priority<t.priority AND dropped.id IS NULL
+                ORDER BY witness.priority,witness.id LIMIT 1
+            ) AS matching_id
+            FROM shared s JOIN target t USING(context,answer)
+            LEFT JOIN action removed ON removed.id=t.id
+            WHERE s.crosses AND t.priority>0 AND removed.id IS NULL
+            GROUP BY t.id,t.context,t.answer
+    """)
+    db.execute("DELETE FROM overlap_review WHERE matching_id IS NULL")
+    db.execute("CREATE INDEX overlap_review_record ON overlap_review(id,context,answer)")
     counts = {source.split: Counter() for source in sources}
     with ExitStack() as files:
         audit = root / "audit"
@@ -335,6 +369,7 @@ def export_candidate(db, sources, inventory, root):
         evidence = files.enter_context(gzip.open(audit / "records.jsonl.gz", "wt", encoding="utf-8"))
         findings = files.enter_context(gzip.open(audit / "findings.jsonl.gz", "wt", encoding="utf-8"))
         manual = files.enter_context((repair_dir / "manual_review.jsonl").open("w", encoding="utf-8"))
+        overlaps = files.enter_context((repair_dir / "partial_overlap_review.jsonl").open("w", encoding="utf-8"))
         quarantine = files.enter_context(gzip.open(repair_dir / "quarantine.jsonl.gz", "wt", encoding="utf-8"))
         handles = {split: files.enter_context((cleaned / f"{split}.jsonl").open("w", encoding="utf-8"))
                    for split in PRIORITY}
@@ -361,6 +396,17 @@ def export_candidate(db, sources, inventory, root):
                 handles[split].write(payload + "\n")
                 counts[split]["retained"] += 1
                 item["candidate_line"] = counts[split]["retained"]
+                matches = db.execute("""
+                    SELECT context,answer,matching_id FROM overlap_review WHERE id=? ORDER BY context,answer
+                """, (rid,)).fetchall()
+                if matches:
+                    targets = db.execute("""
+                        SELECT context,answer FROM target WHERE id=? GROUP BY context,answer ORDER BY context,answer
+                    """, (rid,))
+                    _write(overlaps, {**item, "payload": json.loads(payload),
+                                      "supervision_targets": [[_hex(c), _hex(a)] for c, a in targets],
+                                      "matches": [[_hex(c), _hex(a), w] for c, a, w in matches]})
+                    counts[split]["overlap_review"] += 1
             _write(evidence, item)
         for context, conflict, protected, seq, answer, turn, flagged in db.execute("""
             SELECT i.context,i.conflict,

@@ -50,7 +50,7 @@ def test_cross_split_repair_requires_usable_test_copy(tmp_path, isolate_test):
     assert before == [source.path.read_bytes() for source in sources]
 
 
-def test_quarantined_validation_row_does_not_remove_train():
+def test_partially_overlapping_validation_remains_a_valid_witness_for_train():
     with closing(sqlite3.connect(":memory:")) as db:
         initialize(db)
         for row, priority in enumerate((0, 1, 2), 1):
@@ -64,10 +64,10 @@ def test_quarantined_validation_row_does_not_remove_train():
         ])
         assert diagnose(db)["cross_supervision_pairs"] == 2
         repair(db)
-        assert db.execute("SELECT id,reason FROM action ORDER BY id").fetchall() == [
-            (2, "cross_split_supervision"),
+        assert db.execute("SELECT id,reason,representative FROM action ORDER BY id").fetchall() == [
+            (3, "cross_split_supervision", 2),
         ]
-        assert retained_findings(db) == (0, 0)
+        assert retained_findings(db) == (1, 0)
 
 
 @pytest.mark.parametrize("eligible_eval", [False, True])
@@ -122,3 +122,52 @@ def test_quarantined_evaluation_conflict_is_not_training_evidence():
             (1, "supervision_conflict"),
             (2, "supervision_conflict"),
         ]
+
+
+@pytest.mark.parametrize("coverage", ["partial", "complete", "different_truncation"])
+def test_cross_split_multiturn_requires_whole_record_coverage(tmp_path, coverage):
+    first = dialogue("你的名字是什么？", "我叫小明。")
+    second = dialogue("你喜欢什么水果？", "我喜欢苹果。")
+    train = {"messages": first["messages"] + second["messages"]}
+    test = first if coverage == "partial" else train
+    if coverage == "different_truncation":
+        test = {**train, "sft_options": {"truncation": "error"}}
+    data = {
+        "train": [train, dialogue("训练备用问题？", "训练备用回答。")],
+        "val": [dialogue("今天会下雨吗？", "今天晴天。")],
+        "test": [test],
+    }
+    sources = []
+    for split, rows in data.items():
+        path = tmp_path / f"{split}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        sources.append(Source("test-case", split, path))
+    output = tmp_path / "candidate"
+    report = rebuild(sources, output)
+    assert (train in LocalSFT(output / "cleaned/train.jsonl").rows) == (coverage != "complete")
+    review = [json.loads(line) for line in
+              (output / "repair/partial_overlap_review.jsonl").read_text(encoding="utf-8").splitlines()]
+    if coverage == "complete":
+        assert not review
+        assert report["remaining_cross_supervision_contexts"] == 0
+    else:
+        assert len(review) == 1
+        assert review[0]["payload"] == train
+        assert review[0]["position"] == "1"
+        assert len(review[0]["supervision_targets"]) == 2
+        assert len(review[0]["matches"]) == (1 if coverage == "partial" else 2)
+        assert report["gates"]["cross_split_leakage_gate"] == "BLOCKED"
+
+
+def test_disjoint_witnesses_cannot_jointly_cover_training_record():
+    with closing(sqlite3.connect(":memory:")) as db:
+        initialize(db)
+        db.executemany("INSERT INTO record(id,priority,status,identity,payload) VALUES (?,?,'eligible',?,'{}')",
+                       [(1, 0, b"first"), (2, 1, b"second"), (3, 2, b"train")])
+        db.executemany("INSERT INTO target VALUES(?,?,?,?,?,?)", [
+            (b"first", b"a", 1, 2, 0, 1), (b"second", b"b", 2, 2, 1, 1),
+            (b"first", b"a", 3, 2, 2, 2), (b"second", b"b", 3, 4, 2, 2),
+        ])
+        diagnose(db)
+        repair(db)
+        assert db.execute("SELECT id FROM action").fetchall() == []
