@@ -217,10 +217,27 @@ def repair(db):
             WHERE i.conflict AND p.id IS NULL AND
                 (t.priority=2 OR (i.eval_conflict AND NOT i.eval_crosses))
             GROUP BY t.id;
-        INSERT OR IGNORE INTO action
-            SELECT t.id,'cross_split_supervision',MIN(t.context),NULL
-            FROM shared s JOIN target t USING(context,answer) LEFT JOIN protected p USING(id)
-            WHERE s.crosses AND t.priority>s.best AND p.id IS NULL GROUP BY t.id;
+    """)
+    # Settle validation before training so a quarantined validation record
+    # cannot serve as evidence for removing a training record.
+    for priority in (PRIORITY["val"], PRIORITY["train"]):
+        db.execute("""
+            INSERT OR IGNORE INTO action
+                SELECT t.id,'cross_split_supervision',MIN(t.context),NULL
+                FROM shared s JOIN target t USING(context,answer)
+                LEFT JOIN protected p USING(id)
+                WHERE s.crosses AND t.priority=? AND p.id IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM action a WHERE a.id=t.id)
+                    AND EXISTS(
+                        SELECT 1 FROM target higher
+                        JOIN record r ON r.id=higher.id
+                        LEFT JOIN action a ON a.id=higher.id
+                        WHERE higher.context=t.context AND higher.answer=t.answer
+                            AND higher.priority<t.priority AND r.payload IS NOT NULL AND a.id IS NULL
+                    )
+                GROUP BY t.id
+        """, (priority,))
+    db.executescript("""
         INSERT OR IGNORE INTO action
             SELECT t.id,'single_turn_covered_by_multiturn',MIN(t.context),NULL
             FROM shared s JOIN target t USING(context,answer)
