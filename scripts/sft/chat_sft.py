@@ -1696,6 +1696,7 @@ def main(resources):
 
 
     def build_checkpoint_meta(checkpoint_step, checkpoint_kind):
+        checkpoint_min_val_bpb = min_val_bpb if best_step is not None else None
         return {
             "step": checkpoint_step,
             "completed_updates": checkpoint_step,
@@ -1703,7 +1704,7 @@ def main(resources):
             "checkpoint_kind": checkpoint_kind,
             "compute_dtype": str(COMPUTE_DTYPE),
             "val_bpb": val_bpb,  # loss at last validation check
-            "min_val_bpb": min_val_bpb,
+            "min_val_bpb": checkpoint_min_val_bpb,
             "best_step": best_step,
             "best_checkpoint_bpb": best_checkpoint_bpb,
             "train_loss_ema": last_train_loss_ema,
@@ -1748,7 +1749,7 @@ def main(resources):
             },
             "loop_state": {
                 "completed_updates": step,
-                "min_val_bpb": min_val_bpb,
+                "min_val_bpb": checkpoint_min_val_bpb,
                 "best_step": best_step,
                 "early_stop_bad_evals": early_stop_bad_evals,
                 "early_stop_triggered": early_stop_triggered,

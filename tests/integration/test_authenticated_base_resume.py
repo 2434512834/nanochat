@@ -296,6 +296,59 @@ def _run_stage(root, command, args, **environment):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_sft_checkpoint_before_first_validation_can_resume(tmp_path):
+    data, audit = _build_fixture(tmp_path)
+    _run_base(tmp_path, data, audit, "sft-parent", sequence_len=64)
+    train = tmp_path / "sft-resume-train.jsonl"
+    val = tmp_path / "sft-resume-val.jsonl"
+    _write_jsonl(train, [
+        {"prompt": "Name a fruit.", "completion": "Pear."},
+        {"prompt": "Name a flower.", "completion": "Rose."},
+    ])
+    _write_jsonl(val, [{"prompt": "Name a metal.", "completion": "Iron."}])
+    common = [
+        "--device-type", "cpu", "--hardware-preset", "off", "--no-compile",
+        "--max-seq-len", "64", "--device-batch-size", "1", "--total-batch-size", "64",
+        "--num-iterations", "-1", "--save-every", "1", "--eval-every", "-1",
+        "--eval-tokens", "64", "--chatcore-every", "-1",
+        "--local-sft-train", str(train), "--local-sft-val", str(val),
+    ]
+    interrupt = """
+from contextlib import ExitStack
+import os
+from scripts.sft import chat_sft
+save = chat_sft.save_checkpoint
+def stop(directory, step, *args, **kwargs):
+    result = save(directory, step, *args, **kwargs)
+    if step == 1:
+        os._exit(0)
+    return result
+chat_sft.save_checkpoint = stop
+with ExitStack() as resources:
+    chat_sft.main(resources)
+"""
+    _run_stage(tmp_path, ["-c", interrupt], [
+        *common, "--model-source", "base", "--model-tag", "sft-parent", "--model-step", "3",
+        "--output-model-tag", "sft-interrupted", "--load-optimizer", "0",
+    ])
+    directory = tmp_path / "chatsft_checkpoints" / "sft-interrupted"
+    _, _, first = load_checkpoint(directory, 1, "cpu")
+    assert first["val_bpb"] is None
+    assert first["min_val_bpb"] is None
+    assert first["loop_state"]["min_val_bpb"] is None
+    assert first["best_step"] is None
+    assert not (directory / "meta_000002.json").exists()
+
+    _run_stage(tmp_path, ["-m", "scripts.sft.chat_sft"], [
+        *common, "--model-source", "sft", "--model-tag", "sft-interrupted",
+        "--model-step", "1", "--load-optimizer", "1", "--resume",
+    ])
+    _, _, final = load_checkpoint(directory, 2, "cpu")
+    assert final["completed_updates"] == 2
+    assert final["val_bpb"] is not None
+    assert final["best_step"] == 2
+
+
 def _write_jsonl(path, rows):
     path.write_text(
         "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"

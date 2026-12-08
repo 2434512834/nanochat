@@ -19,6 +19,7 @@ require_finite_float = _training_validation.require_finite_float
 require_int = _training_validation.require_int
 
 GRADIENT_SYNC_MODES = ("per_param", "bucketed")
+_LOW_PRECISION_GRAD_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def require_mapping(value, source):
@@ -101,12 +102,23 @@ def reduce_mean_and_any(
     return mean, bool(payload[1].item() != 0.0)
 
 
+def _average_gradient_tensor_(tensor, world_size):
+    if tensor.dtype in _LOW_PRECISION_GRAD_DTYPES:
+        # Widen and divide before the sum. BF16 has the same exponent range
+        # as FP32, so widening alone cannot protect a representable mean.
+        mean = tensor.float().div_(world_size)
+        dist.all_reduce(mean, op=dist.ReduceOp.SUM)
+        tensor.copy_(mean)
+    else:
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+        tensor.div_(world_size)
+
+
 def _all_reduce_gradient_bucket(bucket, *, world_size):
     if not bucket:
         return
     flat = torch.cat([grad.reshape(-1) for grad in bucket])
-    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
-    flat.div_(world_size)
+    _average_gradient_tensor_(flat, world_size)
     offset = 0
     for grad in bucket:
         numel = grad.numel()
@@ -122,7 +134,7 @@ def average_gradients(
     strategy="per_param",
     bucket_size_mb=25.0,
 ):
-    """Average replicated gradients exactly once before global-norm clipping."""
+    """Average gradients of the same ordered replica parameters on every rank."""
     if not isinstance(enabled, bool):
         raise TypeError("enabled must be a bool")
     if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
@@ -138,30 +150,48 @@ def average_gradients(
         or float(bucket_size_mb) <= 0.0
     ):
         raise ValueError("gradient sync bucket size must be a positive finite number")
+    parameters = tuple(parameters)
+    if not parameters:
+        return True
+
+    gradients = [parameter.grad for parameter in parameters]
+    gradients = [grad.to_local() if hasattr(grad, "to_local") else grad for grad in gradients]
+    # The mask is indexed by replica parameter order. Checking the number of
+    # gradients would miss ranks entering a collective for different tensors.
+    sparse_bucket = strategy == "bucketed" and any(
+        grad is not None and grad.is_sparse for grad in gradients
+    )
+    presence = torch.tensor(
+        [*(grad is not None for grad in gradients), sparse_bucket],
+        dtype=torch.int32,
+        device=parameters[0].device,
+    )
+    dist.all_reduce(presence, op=dist.ReduceOp.SUM)
+    counts = presence[:-1]
+    mismatched = (counts != 0) & (counts != world_size)
+    if bool(mismatched.any() | (presence[-1] != 0)):
+        if bool(mismatched.any()):
+            slots = mismatched.nonzero().flatten().tolist()
+            raise RuntimeError(f"gradient presence differs across ranks for parameter indices {slots}")
+        raise ValueError("bucketed gradient sync does not support sparse gradients")
+
     if strategy == "per_param":
-        for parameter in parameters:
-            grad = parameter.grad
-            if grad is None:
-                continue
-            if hasattr(grad, "to_local"):
-                grad = grad.to_local()
-            dist.all_reduce(grad, op=dist.ReduceOp.SUM)
-            grad.div_(world_size)
+        for grad in gradients:
+            if grad is not None:
+                _average_gradient_tensor_(grad, world_size)
         return True
 
     max_bytes = int(float(bucket_size_mb) * 1024 * 1024)
     buckets = {}
-    for parameter in parameters:
-        grad = parameter.grad
+    for grad in gradients:
         if grad is None:
             continue
-        if hasattr(grad, "to_local"):
-            grad = grad.to_local()
-        if grad.is_sparse:
-            raise ValueError("bucketed gradient sync does not support sparse gradients")
         key = (grad.device, grad.dtype)
         bucket, bucket_bytes = buckets.get(key, ([], 0))
-        grad_bytes = grad.numel() * grad.element_size()
+        element_bytes = grad.element_size()
+        if grad.dtype in _LOW_PRECISION_GRAD_DTYPES:
+            element_bytes += torch.float32.itemsize
+        grad_bytes = grad.numel() * element_bytes
         if bucket and bucket_bytes + grad_bytes > max_bytes:
             _all_reduce_gradient_bucket(bucket, world_size=world_size)
             buckets.pop(key, None)
