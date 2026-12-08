@@ -1,7 +1,17 @@
 import json
+import pytest
 
 from data.base.sample_lccc import main, prompt_key
 from nanochat.data_quality.article_lineage import article_keys
+
+
+def test_lccc_missing_source_does_not_reserve_publication_directory(tmp_path):
+    destination = tmp_path / "output"
+    args = ["--input-dir", str(tmp_path / "missing"), "--output-dir", str(destination)]
+    for _ in range(2):
+        with pytest.raises(FileNotFoundError, match="LCCC-base_train.json"):
+            main(args)
+        assert not destination.exists()
 
 
 def test_lccc_sampling_is_reproducible_and_keeps_heldout_prompts_out_of_training(tmp_path):

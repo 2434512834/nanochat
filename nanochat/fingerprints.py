@@ -254,18 +254,23 @@ def stable_file_snapshot(
     }
 
 
+def file_snapshot_identity(path: str | Path) -> dict[str, object]:
+    """Authenticate a regular file without retaining its bytes in memory."""
+    expanded = Path(path).expanduser()
+    _, digest, stat_result = _read_stable_file(expanded, collect=False)
+    return {
+        "path": str(expanded.resolve(strict=False)),
+        "bytes": stat_result.st_size,
+        "sha256": "sha256:" + digest,
+    }
+
+
 def require_unchanged_file_snapshot(
     path: str | Path,
     expected_identity: Mapping[str, object],
 ) -> None:
     """Reject a file whose final authenticated bytes differ from an earlier read."""
-    expanded = Path(path).expanduser()
-    _, digest, stat_result = _read_stable_file(expanded, collect=False)
-    current_identity = {
-        "path": str(expanded.resolve(strict=False)),
-        "bytes": stat_result.st_size,
-        "sha256": "sha256:" + digest,
-    }
+    current_identity = file_snapshot_identity(path)
     expected = {
         "path": expected_identity.get("path"),
         "bytes": expected_identity.get("bytes"),

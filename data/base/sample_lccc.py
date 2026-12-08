@@ -6,11 +6,13 @@ import json
 import random
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from data.base.dialogue_profile_reader import iter_profile_records
 from data.dialogue_formats import adapt_record
 from nanochat.data_quality.text_cleaning import semantic_text_key
 from nanochat.fingerprints import sha256_file
+from nanochat.report_artifacts import publish_new_directory
 
 
 def source_paths(directory):
@@ -64,15 +66,27 @@ def main(argv=None):
     if min(args.base_rows, args.sft_rows, args.val_rows, args.test_rows) < 1:
         parser.error("sample sizes must be positive")
 
-    args.output_dir.mkdir()
-    rng = random.Random(args.seed)
+    output = args.output_dir
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
     paths = source_paths(args.input_dir)
-    counts = {split: Counter() for split in paths}
     digests = {split: sha256_file(path) for split, path in paths.items()}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as workspace:
+        staged = Path(workspace) / "publish"
+        staged.mkdir()
+        report = sample(args, paths, digests, staged)
+        publish_new_directory(staged, output)
+    print(json.dumps(report), flush=True)
+
+
+def sample(args, paths, digests, staged):
+    rng = random.Random(args.seed)
+    counts = {split: Counter() for split in paths}
     samples = {name: [] for name in ("base_train", "sft_train", "base_val", "sft_val", "test")}
     reserved = set()
 
-    with (args.output_dir / "benchmark.jsonl").open("x", encoding="utf-8") as reference:
+    with (staged / "benchmark.jsonl").open("x", encoding="utf-8") as reference:
         test_counts = counts["test"]
         for key, row, fingerprint, record in candidates(paths["test"], test_counts):
             reserved.add(key)
@@ -112,7 +126,7 @@ def main(argv=None):
             raise ValueError(f"LCCC sample is empty: {name}")
         split = {"train": "train", "val": "valid", "test": "test"}[name.rsplit("_", 1)[-1]]
         rng.shuffle(rows)
-        with (args.output_dir / f"{name}.jsonl").open("x", encoding="utf-8") as output:
+        with (staged / f"{name}.jsonl").open("x", encoding="utf-8") as output:
             for dialogue, key, fingerprint, record in rows:
                 row = adapt_record(dialogue, "lccc")
                 row["metadata"] = {
@@ -133,12 +147,12 @@ def main(argv=None):
         "counts": counts,
         "sample_rows": {name: len(rows) for name, rows in samples.items()},
         "output_sha256": {
-            name: sha256_file(args.output_dir / name)
+            name: sha256_file(staged / name)
             for name in ["benchmark.jsonl", *(f"{split}.jsonl" for split in samples)]
         },
     }
-    (args.output_dir / "sampling.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(report), flush=True)
+    (staged / "sampling.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 if __name__ == "__main__":

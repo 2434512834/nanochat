@@ -145,10 +145,10 @@ def _unreduced_loss(logits, targets, options):
         # NaN * 0, this prevents an ignored row with non-finite logits from
         # leaking NaN gradients through cross-entropy internals.
         valid_z = valid_logits.float().logsumexp(dim=-1)
-        valid_z_losses = _bounded_z_loss(valid_z, float(options.z_loss_clamp)).to(
-            valid_losses.dtype
-        )
-        valid_losses = valid_losses + float(options.z_loss_coeff) * valid_z_losses
+        valid_z_losses = _bounded_z_loss(
+            valid_z, float(options.z_loss_clamp), float(options.z_loss_coeff),
+        ).to(valid_losses.dtype)
+        valid_losses = valid_losses + valid_z_losses
         losses = valid_losses.new_zeros(targets.shape)
         losses[valid] = valid_losses
         return losses
@@ -163,14 +163,22 @@ def _unreduced_loss(logits, targets, options):
     return losses
 
 
-def _bounded_z_loss(log_z, clamp):
-    """Smoothly bound z-loss while keeping nonzero gradients past the threshold."""
+def _bounded_z_loss(log_z, clamp, coefficient):
+    """Compute the coefficient-weighted quadratic with a linear tail."""
+    limits = torch.finfo(log_z.dtype)
+    if log_z.device.type != "mps" and not all(
+        limits.tiny <= scale <= limits.max
+        for scale in (clamp, coefficient, clamp * coefficient)
+    ):
+        # Unusual regularization settings can underflow the scaled clamp
+        # even though the weighted loss itself is large enough to represent.
+        log_z = log_z.double()
     abs_z = log_z.abs()
-    return torch.where(
-        abs_z <= clamp,
-        log_z.square(),
-        2.0 * clamp * abs_z - clamp * clamp,
-    )
+    bounded = abs_z.clamp_max(clamp)
+    # Apply the coefficient before products with large logits, and only
+    # square the bounded part to keep inactive-branch gradients finite.
+    scaled = coefficient * bounded
+    return scaled * bounded + 2.0 * (scaled * (abs_z - bounded))
 
 
 def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, valid, flat_weights):

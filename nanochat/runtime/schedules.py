@@ -245,21 +245,21 @@ def token_clock_muon_momentum(step, total_steps, warmup_steps, warmdown_steps, s
     return 0.97
 
 
-def steps_for_token_budget(token_budget, schedule, default):
-    """Return the positive step count closest to an exact token budget.
+def steps_for_token_budget(token_budget, schedule, default, *, hard_limit=False):
+    """Resolve the number of whole optimizer updates for a token budget.
 
     This is the inverse of :func:`scheduled_value_sum`. It keeps BASE horizon
     resolution scale-aware even when a staged global-token batch schedule is
-    active. Ties prefer the smaller horizon so a default budget is never
-    exceeded merely because of rounding.
+    active. The default chooses the closest positive horizon, breaking ties
+    toward fewer steps. A hard limit returns the longest prefix within budget,
+    including zero if the first update cannot fit.
     """
     if isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget < 1:
         raise ValueError("token_budget must be a positive integer")
     if isinstance(default, bool) or not isinstance(default, int) or default < 1:
         raise ValueError("default must be a positive integer")
 
-    initial = max(1, round(token_budget / default))
-    high = initial
+    high = max(1, token_budget // default)
     while scheduled_value_sum(schedule, high, default) < token_budget:
         high *= 2
     low = 1
@@ -269,6 +269,8 @@ def steps_for_token_budget(token_budget, schedule, default):
             low = middle + 1
         else:
             high = middle
+    if hard_limit:
+        return low if scheduled_value_sum(schedule, low, default) == token_budget else low - 1
     candidates = {low, max(1, low - 1)}
     return min(
         candidates,

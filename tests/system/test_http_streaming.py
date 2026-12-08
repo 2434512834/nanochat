@@ -118,6 +118,46 @@ def _events(response):
             yield json.loads(value)
 
 
+def test_package_digest_is_exposed_in_health(running_server):
+    server, _ = running_server
+    server.deployment_artifact_sha256 = "sha256:" + "a" * 64
+    connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read())["deployment_artifact_sha256"] == server.deployment_artifact_sha256
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(("generated", "expected_status"), [("{}", 200), ("xx", 422)])
+def test_structured_completion_validates_before_writing(running_server, monkeypatch, generated, expected_status):
+    server, engine = running_server
+    values = iter(generated.encode())
+
+    def sample(logits, *args, **kwargs):
+        return torch.tensor([[next(values)]], device=logits.device)
+
+    monkeypatch.setattr(continuous_batching, "sample_next_token", sample)
+    connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+    try:
+        connection.request("POST", "/v1/chat/completions", json.dumps({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 2, "response_format": {"type": "json_object"},
+        }), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        assert response.status == expected_status
+        if expected_status == 200:
+            assert result["choices"][0]["message"]["content"] == generated
+        else:
+            assert result == {"error": "model output failed structured response validation"}
+        assert engine.pool.allocated_pages == 0
+    finally:
+        connection.close()
+
+
 def test_sse_merges_utf8_tokens_and_emits_finish_before_done(running_server, monkeypatch):
     server, engine = running_server
     values = iter("你".encode())

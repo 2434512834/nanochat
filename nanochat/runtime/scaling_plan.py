@@ -651,7 +651,10 @@ def _normalize_training(value: object) -> dict[str, Any]:
         raise ValueError("training.extra_args must be a list of non-empty strings")
     for arg in extra_args:
         flag = arg.split("=", 1)[0]
-        if flag in _BOUND_EXTRA_FLAGS:
+        if flag == "--" or (
+            flag.startswith("--")
+            and any(bound.startswith(flag) for bound in _BOUND_EXTRA_FLAGS)
+        ):
             raise ValueError(f"training.extra_args may not override bound option {flag}")
     normalized["extra_args"] = list(extra_args)
     return normalized
@@ -2044,6 +2047,21 @@ def _same_number(actual: object, expected: float) -> bool:
     )
 
 
+def _completed_profile_step(end: Mapping[str, Any], schedule: Mapping[str, Any]) -> int:
+    final_step = _nonnegative_int(end.get("final_step"), "profile run_end.final_step")
+    horizon = _positive_int(
+        schedule.get("training_horizon_steps"),
+        "profile training contract schedule.training_horizon_steps",
+    )
+    if end.get("early_stop_triggered") is not False or final_step != horizon:
+        raise ValueError(
+            "scaling profile did not complete its training horizon: "
+            f"final_step={final_step}, expected={horizon}, "
+            f"early_stop_triggered={end.get('early_stop_triggered')!r}"
+        )
+    return final_step
+
+
 def scaling_result_from_profile(
     plan: Mapping[str, object],
     *,
@@ -2262,7 +2280,7 @@ def scaling_result_from_profile(
     fit_metric = plan["fit_contract"]["metric"]
     if fit_metric != "validation_bpb":
         raise ValueError(
-            "record-profile can derive only validation_bpb from run_end.min_val_bpb; "
+            "collect-profile can derive only validation_bpb from run_end.min_val_bpb; "
             f"the plan requests {fit_metric!r}"
         )
     parameter_count = _positive_int(end.get("parameter_count"), "profile run_end.parameter_count")
@@ -2275,7 +2293,7 @@ def scaling_result_from_profile(
         "profile run_end.total_training_flops_seen",
     )
     validation_bpb = _positive_float(end.get("min_val_bpb"), "profile run_end.min_val_bpb")
-    final_step = _nonnegative_int(end.get("final_step"), "profile run_end.final_step")
+    final_step = _completed_profile_step(end, contract_schedule)
     if parameter_count != model["actual_parameters"]:
         raise ValueError(
             "profile run_end parameter_count does not match the planned architecture: "

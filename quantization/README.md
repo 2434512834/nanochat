@@ -43,7 +43,15 @@ WSL 的 RTX 4060 Ti 已通过 PyTorch 2.9.1+cu128 和 TorchAO 0.15.0 的 CUDA �
 - NanoChat 的自定义 Linear 保留 INT8 权重，输入和输出为 BF16。Profiler 捕获到 dtype 拷贝和矩阵乘，需用真实模型测量临时显存和延迟。
 - 单层 GPT 的融合与非融合 QKV 均通过保存、恢复、Prefill 和 KV Cache Decode 探测。单个 Linear 已通过新进程的 `weights_only=True` 加载。
 - 恢复 TorchAO 张量时须使用带索引的设备，例如 `cuda:0`。直接使用 `map_location="cuda"` 已实测导致 `assign=True` 失败。
-- 完整 SFT 模型、离线部署包、HTTP 连续批处理和 BF16 对照仍待验收。
+
+## HTTP 部署
+
+```bash
+python -m chat.serve_http --model-package /data/nanochat/packages/int8-release \
+  --device-type cuda --host 127.0.0.1 --port 8000 --continuous-batching
+```
+
+使用包时省略 `--source`、`--model-tag` 和 `--step`。导出包独立提供 tokenizer 与权重。服务启动时会重新核验清单和包文件，`/health` 中的 `checkpoint_sha256` 表示源模型，`deployment_artifact_sha256` 表示实际 INT8 包，并参与缓存与采样身份绑定。
 
 ## 压缩统计与 CUDA 回归
 

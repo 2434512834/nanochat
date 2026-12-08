@@ -56,6 +56,11 @@ def _distributed_worker(rank, rendezvous):
         y = torch.tensor([[1, 1]]) if rank == 0 else torch.tensor([[2]])
         value = evaluate_bpb(TokenLossModel(), [(x, y)], 1, torch.tensor([0, 2, 3]))
         assert value == pytest.approx((2 + 4 + 9) / (7 * math.log(2)))
+
+        x = torch.tensor([[3e38]])
+        y = torch.ones_like(x, dtype=torch.long)
+        value = evaluate_bpb(TokenLossModel(), [(x, y)], 1, torch.tensor([0, 1]))
+        assert value == pytest.approx(x.item() / math.log(2))
     finally:
         dist.destroy_process_group()
 
@@ -71,6 +76,24 @@ def test_evaluate_bpb_excludes_nonfinite_losses_at_zero_byte_targets():
     assert evaluate_bpb(
         TokenLossModel(), [(x, y)], 1, torch.tensor([0, 2]),
     ) == pytest.approx(1 / math.log(2))
+
+
+@pytest.mark.parametrize("device", [
+    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="requires CUDA"
+    )),
+])
+def test_evaluate_bpb_sums_large_finite_token_losses(device):
+    class DeviceLossModel(TokenLossModel):
+        def get_device(self):
+            return device
+
+    x = torch.full((1, 2), 3e38, device=device)
+    y = torch.ones_like(x, dtype=torch.long)
+    value = evaluate_bpb(
+        DeviceLossModel(), [(x, y)], 1, torch.tensor([0, 1], device=device),
+    )
+    assert value == pytest.approx(x[0, 0].item() / math.log(2))
 
 
 @pytest.mark.parametrize("loss", [float("nan"), float("inf")])

@@ -208,6 +208,20 @@ def resolve_output_path(path, resolved_checkpoint):
     return os.path.join(base_dir, "base_eval", filename)
 
 
+def bpb_input_contract(split_paths, data_dir, *, heldout=False):
+    fingerprints = {}
+    file_contracts = {}
+    for split_name, paths in split_paths.items():
+        entries = content_file_entries(paths, root=data_dir)
+        metric_split = "heldout" if heldout else split_name
+        fingerprints[metric_split] = content_file_set_fingerprint_from_entries(entries)
+        for entry in entries:
+            file_contracts[os.path.join(data_dir, entry["relative_path"])] = {
+                "bytes": entry["bytes"], "sha256": entry["sha256"],
+            }
+    return fingerprints, file_contracts
+
+
 def build_base_eval_report(
     args,
     meta,
@@ -222,6 +236,8 @@ def build_base_eval_report(
     manifest_info=None,
     heldout_bpb=None,
     bpb_counts=None,
+    bpb_data_fingerprints=None,
+    bpb_runtime=None,
 ):
     metrics = {}
     if core_results is not None:
@@ -239,10 +255,8 @@ def build_base_eval_report(
     if bpb_results:
         for split_name, bpb in bpb_results.items():
             metrics[f"{split_name}_bpb"] = bpb
-        if "val" in bpb_results:
-            metrics["val_bpb"] = bpb_results["val"]
-        if "train" in bpb_results:
-            metrics["train_bpb"] = bpb_results["train"]
+        if "train" in bpb_results and "val" in bpb_results:
+            metrics["generalization_gap_bpb"] = bpb_results["val"] - bpb_results["train"]
     if samples:
         metrics["conditioned_sample_count"] = len(samples)
     if unconditioned_samples:
@@ -284,6 +298,12 @@ def build_base_eval_report(
         suite_config["bpb"].update(
             {"splits": ["heldout"], "data_dir": None, **heldout_bpb}
         )
+    if bpb_data_fingerprints is not None:
+        suite_config["bpb"].update({
+            "data_dir": None,
+            "data_fingerprints": bpb_data_fingerprints,
+        })
+        inference_config["bpb"] = bpb_runtime
     identity = report_identity_fields(
         meta,
         seed=args.seed,
@@ -530,6 +550,7 @@ def main():
 
     heldout_bpb = None
     bpb_counts = {}
+    bpb_data_fingerprints = None
     # --- BPB evaluation ---
     if "bpb" in eval_modes:
         print0("\n" + "=" * 80)
@@ -553,15 +574,19 @@ def main():
             split_name: tuple(select_parquet_paths(explicit_parquet_paths, split_name))
             for split_name in bpb_splits
         }
-        file_contracts = None
+        ensure_distinct_paths({
+            **output_targets,
+            **{f"BPB input {index}": path for index, path in enumerate(explicit_parquet_paths)},
+        })
+        file_contracts = {}
+        if args.output or args.heldout_bpb_label is not None:
+            bpb_data_fingerprints, file_contracts = bpb_input_contract(
+                split_parquet_paths, bpb_data_dir, heldout=args.heldout_bpb_label is not None,
+            )
         if args.heldout_bpb_label is not None:
-            (heldout_path,) = split_parquet_paths["val"]
-            entries = content_file_entries([heldout_path], root=bpb_data_dir)
-            (entry,) = entries
-            file_contracts = {heldout_path: {"bytes": entry["bytes"], "sha256": entry["sha256"]}}
             heldout_bpb = {
                 "label": args.heldout_bpb_label,
-                "data_fingerprint": content_file_set_fingerprint_from_entries(entries),
+                "data_fingerprint": bpb_data_fingerprints["heldout"],
             }
         for split_name in bpb_splits:
             paths = split_parquet_paths[split_name]
@@ -640,6 +665,13 @@ def main():
             manifest_info=manifest_info,
             heldout_bpb=heldout_bpb,
             bpb_counts=bpb_counts,
+            bpb_data_fingerprints=bpb_data_fingerprints,
+            bpb_runtime={
+                "tokenizer_fingerprint": tokenizer.semantic_fingerprint,
+                "device_type": device_type,
+                "compute_dtype": str(model.compute_dtype),
+                "world_size": ddp_world_size,
+            } if bpb_data_fingerprints is not None else None,
         )
         atomic_write_json(
             output_path,

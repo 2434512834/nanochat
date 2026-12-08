@@ -39,8 +39,11 @@ from chat.chat import (
 )
 from chat.continuous_batching import ContinuousBatchingCapacityError
 from chat.sampling_audit import build_sampling_identity
+from chat.structured_output import (
+    InvalidStructuredCompletion, prepare_response_format, validate_structured_completion,
+)
 from nanochat.common import COMPUTE_DTYPE
-from nanochat.fingerprints import is_sha256_fingerprint
+from nanochat.fingerprints import is_sha256_fingerprint, strict_json_loads
 from nanochat.model.flash_attention import can_use_fa3_for
 from nanochat.runtime.checkpoint_manager import (
     CHECKPOINT_SHA256_KEY,
@@ -72,10 +75,41 @@ def serving_identity_from_meta(meta):
     tokenizer_fingerprint = meta.get(TOKENIZER_FINGERPRINT_KEY)
     if not is_sha256_fingerprint(tokenizer_fingerprint):
         raise ValueError("loaded checkpoint metadata has no valid tokenizer_fingerprint")
-    return {
+    identity = {
         **resolved,
         TOKENIZER_FINGERPRINT_KEY: tokenizer_fingerprint,
     }
+    if "deployment_artifact_sha256" in meta:
+        digest = meta["deployment_artifact_sha256"]
+        if not is_sha256_fingerprint(digest):
+            raise ValueError("loaded package has no valid deployment artifact digest")
+        identity["deployment_artifact_sha256"] = digest
+    return identity
+
+
+def load_serving_session(args):
+    if args.model_package is None:
+        return load_chat_session(
+            source=args.source or "sft", model_tag=args.model_tag,
+            step=args.step, device_type=args.device_type,
+        )
+    from chat.engine import Engine
+    from quantization.deployment import load_quantized_deployment
+
+    model, tokenizer, package_meta = load_quantized_deployment(args.model_package, "cuda")
+    digest = package_meta["deployment_artifact_sha256"]
+    resolved = {
+        "source": "int8",
+        "model_tag": "int8-" + digest.removeprefix("sha256:"),
+        "step": package_meta["resolved_step"],
+        CHECKPOINT_SHA256_KEY: package_meta[CHECKPOINT_SHA256_KEY],
+    }
+    meta = {**package_meta, RESOLVED_CHECKPOINT_KEY: resolved}
+    return ChatSession(Engine(model, tokenizer), tokenizer), meta
+
+
+def package_identity(digest):
+    return {"deployment_artifact_sha256": digest} if digest is not None else {}
 
 
 class ClientDisconnected(ConnectionError):
@@ -462,7 +496,7 @@ def validate_loaded_batching_runtime(bootstrap_session, args, parser):
     config = model.config
     uses_fa3_paged_kv = can_use_fa3_for(
         device=model.get_device(),
-        dtype=COMPUTE_DTYPE,
+        dtype=getattr(model, "compute_dtype", COMPUTE_DTYPE),
         head_dim=config.n_embd // config.n_head,
     )
     if uses_fa3_paged_kv and args.kv_page_size % 256 != 0:
@@ -679,17 +713,13 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             )
         if length == 0:
             return {}
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError(f"incomplete request body: expected {length} bytes, received {len(raw)}")
         try:
-            raw = self.rfile.read(length)
-            if len(raw) != length:
-                raise ValueError(
-                    f"incomplete request body: expected {length} bytes, received {len(raw)}"
-                )
-            payload = json.loads(raw.decode("utf-8"))
-        except UnicodeDecodeError as exc:
-            raise ValueError("request body must be valid UTF-8") from exc
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON body: {exc}") from exc
+            payload = strict_json_loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("request body must be valid UTF-8 JSON with unique keys and finite numbers") from exc
         if not isinstance(payload, dict):
             raise ValueError("JSON request body must be an object")
         return payload
@@ -733,6 +763,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                 "step": self.nanochat_server.step,
                 CHECKPOINT_SHA256_KEY: self.nanochat_server.checkpoint_sha256,
                 TOKENIZER_FINGERPRINT_KEY: self.nanochat_server.tokenizer_fingerprint,
+                **package_identity(getattr(self.nanochat_server, "deployment_artifact_sha256", None)),
                 "sessions": session_count,
                 "max_context_tokens": self.nanochat_server.max_context_tokens,
                 "continuous_batching": batching_health(
@@ -757,6 +788,8 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                 self._handle_clear(payload)
             else:
                 self._send_json(404, {"error": "not found"})
+        except InvalidStructuredCompletion as exc:
+            self._send_post_error(422, {"error": str(exc)})
         except ValueError as exc:
             self._send_post_error(400, {"error": str(exc)})
         except OverflowError as exc:
@@ -1144,7 +1177,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
         allowed_fields = {
             "model", "messages", "max_completion_tokens", "max_tokens", "temperature",
             "top_k", "top_p", "logits_softcap", "repetition_penalty", "presence_penalty",
-            "frequency_penalty", "seed", "stop", "stream", "n", "session_id",
+            "frequency_penalty", "seed", "stop", "stream", "n", "session_id", "response_format",
         }
         unsupported = sorted(payload.keys() - allowed_fields)
         if unsupported:
@@ -1212,9 +1245,17 @@ class NanoChatHandler(BaseHTTPRequestHandler):
         )
         if stream and n != 1:
             raise ValueError("stream=true currently requires n=1")
+        structured = prepare_response_format(payload["response_format"]) if "response_format" in payload else None
+        if structured is not None and stream:
+            raise ValueError("structured response_format currently requires stream=false")
         problem = messages[-1].get("content") if messages[-1].get("role") == "user" else None
         if not isinstance(problem, str) or not problem.strip():
             raise ValueError("messages must end with a non-empty user message")
+        if structured is not None:
+            instruction, _ = structured
+            if sum(len(message["content"]) for message in messages) + len(instruction) > self.nanochat_server.max_prompt_chars:
+                raise ValueError("messages and response_format exceed the prompt character limit")
+            messages[-1]["content"] += instruction
         _session_id, session, session_lock = self._get_openai_session_entry(
             payload.get("session_id"),
             lease=True,
@@ -1287,6 +1328,8 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                 max_new_tokens=max_tokens,
                 summary_compression_tokens=self.nanochat_server.summary_compression_tokens,
             )
+            if structured is not None and (prompt_fit.truncated_tokens or prompt_fit.compressed_tokens):
+                raise ValueError("structured request exceeds the model context budget")
             if n == 1:
                 responses = [
                     session.generate_messages_reply(
@@ -1305,6 +1348,8 @@ class NanoChatHandler(BaseHTTPRequestHandler):
         choices = []
         completion_tokens = 0
         for index, item in enumerate(responses):
+            if structured is not None:
+                validate_structured_completion(item.text, structured[1])
             token_count_with_turn_end = len(item.token_ids)
             item_tokens, finish_reason = _openai_completion_accounting(
                 token_count_with_turn_end,
@@ -1365,6 +1410,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                     if getattr(self.nanochat_server, "continuous_batching", False)
                     else "legacy"
                 ),
+                adapter=package_identity(getattr(self.nanochat_server, "deployment_artifact_sha256", None)) or None,
                 policy_version=None,
                 request_id=request_id,
             ),
@@ -1403,13 +1449,14 @@ class NanoChatHandler(BaseHTTPRequestHandler):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Serve nanochat over a small JSON HTTP API")
-    parser.add_argument(
+    model_source = parser.add_mutually_exclusive_group()
+    model_source.add_argument(
         "--source",
         type=str,
-        default="sft",
         choices=["base", "mid", "sft", "dpo", "rl"],
-        help="checkpoint family to load",
+        help="checkpoint family to load (default: sft)",
     )
+    model_source.add_argument("--model-package", help="authenticated TorchAO INT8 package directory")
     parser.add_argument("--model-tag", type=str, default=None, help="checkpoint model tag")
     parser.add_argument(
         "--step", type=parse_checkpoint_step, default=None, help="checkpoint step (or 'best')"
@@ -1544,6 +1591,11 @@ def main(argv=None):
     )
     parser.add_argument("--quiet", action="store_true", help="suppress per-request access logs")
     args = parser.parse_args(argv)
+    if args.model_package is not None:
+        if args.model_tag is not None or args.step is not None:
+            parser.error("--model-package cannot be combined with --model-tag or --step")
+        if args.device_type not in {"", "cuda"}:
+            parser.error("--model-package requires CUDA")
     cli_flags = {
         token.split("=", 1)[0]
         for token in (sys.argv[1:] if argv is None else argv)
@@ -1608,12 +1660,7 @@ def main(argv=None):
             f"non-loopback --host requires a bearer token in environment variable {args.api_key_env}"
         )
 
-    bootstrap_session, meta = load_chat_session(
-        source=args.source,
-        model_tag=args.model_tag,
-        step=args.step,
-        device_type=args.device_type,
-    )
+    bootstrap_session, meta = load_serving_session(args)
     try:
         serving_identity = serving_identity_from_meta(meta)
     except (TypeError, ValueError) as exc:
@@ -1631,6 +1678,7 @@ def main(argv=None):
         "max_context_tokens": effective_max_context_tokens,
         "kv_cache_dtype": getattr(args, "kv_cache_dtype", "compute"),
         "policy_version": "serve_http.v1",
+        **package_identity(serving_identity.get("deployment_artifact_sha256")),
     }
     serving_engine = build_serving_engine(bootstrap_session, args)
     server = None
@@ -1649,6 +1697,7 @@ def main(argv=None):
         server.step = serving_identity["step"]
         server.checkpoint_sha256 = serving_identity[CHECKPOINT_SHA256_KEY]
         server.tokenizer_fingerprint = serving_identity[TOKENIZER_FINGERPRINT_KEY]
+        server.deployment_artifact_sha256 = serving_identity.get("deployment_artifact_sha256")
         server.max_tokens = args.max_tokens
         server.max_client_max_tokens = args.max_client_max_tokens
         server.max_body_bytes = args.max_body_bytes

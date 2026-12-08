@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import re
@@ -17,6 +16,7 @@ import torch
 
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_components import Linear
+from nanochat.report_artifacts import publish_new_directory
 from nanochat.model.gpt_config import GPTConfig
 from nanochat.runtime.checkpoint_identity import (
     CHECKPOINT_ARTIFACTS_KEY,
@@ -256,16 +256,6 @@ def _write_json(path, payload):
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _publish(staged, output):
-    # Linux renameat2 makes the no-overwrite requirement atomic even for parallel exports.
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    rename.restype = ctypes.c_int
-    if rename(-100, os.fsencode(staged), -100, os.fsencode(output), 1) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), os.fspath(output))
-
-
 @torch.no_grad()
 def export_int8(input_dir, output_dir, device="cuda"):
     device = resolve_explicit_device(device)
@@ -383,5 +373,5 @@ def export_int8(input_dir, output_dir, device="cuda"):
             )
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"Fresh-process deployment validation failed (exit {exc.returncode})") from exc
-        _publish(staged, output)
+        publish_new_directory(staged, output)
     return output

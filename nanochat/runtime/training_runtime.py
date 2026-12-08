@@ -99,7 +99,7 @@ def reduce_mean_and_any(
     if distributed:
         dist.all_reduce(payload, op=dist.ReduceOp.SUM)
     mean = payload[0] / world_size
-    return mean, bool(payload[1].item() != 0.0)
+    return mean, bool(((payload[1] != 0.0) | ~torch.isfinite(mean)).item())
 
 
 def _average_gradient_tensor_(tensor, world_size):

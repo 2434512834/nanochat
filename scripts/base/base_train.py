@@ -355,6 +355,12 @@ parser.add_argument(
         "assumed because this does not establish a compute-optimal or quality-optimal horizon"
     ),
 )
+parser.add_argument(
+    "--max-train-tokens",
+    type=int,
+    default=None,
+    help="hard cap on global training token slots; run only complete optimizer updates",
+)
 # Optimization
 parser.add_argument(
     "--device-batch-size",
@@ -983,21 +989,25 @@ def main(resources):
             parser.error(f"{option} must be positive")
     explicit_horizon_flags = [
         flag
-        for flag in ("--num-iterations", "--target-flops", "--target-tokens-per-param")
+        for flag in (
+            "--num-iterations", "--target-flops", "--target-tokens-per-param", "--max-train-tokens"
+        )
         if cli_option_was_provided(flag)
     ]
     if resuming and explicit_horizon_flags:
         parser.error(
             "exact BASE resume inherits the checkpoint training horizon; remove "
-            "--num-iterations, --target-flops, and --target-tokens-per-param, or start a new lineage"
+            "the explicit horizon options or start a new lineage"
         )
     if not resuming and len(explicit_horizon_flags) != 1:
         parser.error(
             "choose exactly one explicit training horizon: --num-iterations, "
-            "--target-flops, or --target-tokens-per-param"
+            "--target-flops, --target-tokens-per-param, or --max-train-tokens"
         )
     if args.num_iterations != -1 and args.num_iterations <= 0:
         parser.error("--num-iterations must be -1 (auto) or positive")
+    if args.max_train_tokens is not None and args.max_train_tokens < 1:
+        parser.error("--max-train-tokens must be positive")
     if args.target_flops != -1.0 and (not math.isfinite(args.target_flops) or args.target_flops <= 0):
         parser.error("--target-flops must be -1 (disabled) or positive and finite")
     if args.target_tokens_per_param is not None and (
@@ -2104,12 +2114,13 @@ def main(resources):
             "explicit_steps",
             "target_flops",
             "tokens_per_matmul_param",
+            "max_train_tokens",
         }:
             raise SystemExit(
                 "Cannot resume: checkpoint training_horizon_source is missing or unsupported"
             )
         saved_target_training_tokens = meta_data.get("target_training_tokens")
-        if inherited_training_horizon_source == "tokens_per_matmul_param":
+        if inherited_training_horizon_source in {"tokens_per_matmul_param", "max_train_tokens"}:
             try:
                 inherited_target_training_tokens = require_resume_counter_int(
                     saved_target_training_tokens,
@@ -2121,7 +2132,7 @@ def main(resources):
         elif saved_target_training_tokens is not None:
             raise SystemExit(
                 "Cannot resume: checkpoint target_training_tokens is only valid for a "
-                "tokens_per_matmul_param horizon"
+                "tokens_per_matmul_param or max_train_tokens horizon"
             )
         args.num_iterations = checkpoint_training_horizon
         args.target_flops = -1.0
@@ -2705,6 +2716,13 @@ def main(resources):
                 "Inherited resolved training horizon from checkpoint: "
                 f"{num_iterations:,} steps ({training_horizon_source})"
             )
+    elif args.max_train_tokens is not None:
+        target_training_tokens = args.max_train_tokens
+        num_iterations = steps_for_token_budget(
+            target_training_tokens, batch_size_schedule, total_batch_size, hard_limit=True
+        )
+        training_horizon_source = "max_train_tokens"
+        print0(f"Resolved hard training token budget: {target_training_tokens:,} slots")
     else:
         if args.target_tokens_per_param is None:
             raise ValueError(
@@ -2730,6 +2748,12 @@ def main(resources):
     total_tokens = scheduled_value_sum(
         batch_size_schedule, num_iterations, total_batch_size
     )  # the actual number of tokens we will train for
+    if training_horizon_source == "max_train_tokens" and (
+        total_tokens > target_training_tokens
+        or total_tokens + schedule_value_at(batch_size_schedule, num_iterations, total_batch_size)
+        <= target_training_tokens
+    ):
+        raise ValueError("training horizon does not match the hard token budget and batch schedule")
     total_flops = estimate_training_flops_for_steps(num_iterations)
     print0(f"Total number of training tokens: {total_tokens:,}")
     training_matmul_parameters = orig_model.num_training_matmul_params()

@@ -1245,7 +1245,6 @@ def main():
 
         synchronize()
         t0 = time.time()
-        found_nonfinite = False
         data_wait_time = 0.0
         train_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
         batch_digest = hashlib.sha256() if args.profile_batch_fingerprint else None
@@ -1265,7 +1264,6 @@ def main():
             )
             train_loss = loss.detach()
             train_loss_sum += train_loss.float()
-            found_nonfinite = found_nonfinite or not torch.isfinite(train_loss)
             loss = loss / grad_accum_steps
             if scaler is not None:
                 scaler.scale(loss).backward()
@@ -1282,6 +1280,9 @@ def main():
         if is_ddp_initialized():
             dist.all_reduce(train_loss, op=dist.ReduceOp.SUM)
             train_loss.div_(ddp_world_size)
+        # Non-finite microbatch losses propagate through these unmasked sums.
+        # Checking the final mean also catches overflow during accumulation.
+        loss_nonfinite = ~torch.isfinite(train_loss)
 
         lrm = lr_multiplier(step)
         for group in optimizer.param_groups:
@@ -1298,7 +1299,7 @@ def main():
             if args.grad_clip_norm > 0:
                 _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
             found_nonfinite = all_ranks_nonfinite(
-                found_nonfinite or bad_grad,
+                loss_nonfinite | bad_grad,
                 device=device,
                 distributed=is_ddp_initialized(),
             )
@@ -1340,7 +1341,7 @@ def main():
             else:
                 bad_grad = nonfinite_grad_flag(model.parameters(), device=device)
             found_nonfinite = all_ranks_nonfinite(
-                found_nonfinite or bad_grad,
+                loss_nonfinite | bad_grad,
                 device=device,
                 distributed=is_ddp_initialized(),
             )

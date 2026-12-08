@@ -68,6 +68,7 @@ def main(argv=None):
 
     report = {
         "schema": "nanochat.behavior_eval.v1",
+        "tokenizer_fingerprint": session.tokenizer.semantic_fingerprint,
         **report_identity_fields(
             meta, seed=args.seed,
             suite_config={"sha256": identity["sha256"], "schema": "nanochat.behavior_eval.v1"},

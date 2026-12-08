@@ -7,6 +7,7 @@ from nanochat.runtime.schedules import (
     fractional_warmup_warmdown_multiplier,
     linear_warmup_warmdown_multiplier,
     scheduled_token_span,
+    steps_for_token_budget,
     token_clock_muon_momentum,
     token_clock_warmup_warmdown_multiplier,
     warmdown_steps_for_horizon,
@@ -15,6 +16,15 @@ from nanochat.runtime.schedules import (
 
 
 class TrainingScheduleTests(unittest.TestCase):
+    def test_hard_token_budget_stops_before_an_unaffordable_update(self):
+        schedule = [(0, 32), (1, 64)]
+        for budget, expected in ((31, 0), (32, 1), (95, 1), (96, 2), (159, 2), (160, 3)):
+            with self.subTest(budget=budget):
+                self.assertEqual(
+                    steps_for_token_budget(budget, schedule, 32, hard_limit=True), expected
+                )
+        self.assertEqual(steps_for_token_budget(159, schedule, 32), 3)
+
     def test_base_four_step_regression(self):
         steps = 4
         warmdown = warmdown_steps_for_horizon(steps, 0.65)

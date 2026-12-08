@@ -47,11 +47,15 @@ def evaluate_bpb(
         raise ValueError("steps must be a positive integer")
 
     # record the losses
-    total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
-    total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
+    device = torch.device(model.get_device())
+    # Accumulate in the wider type before either the local sum or the global
+    # reduction can overflow on individually finite token losses.
+    nats_dtype = torch.float32 if device.type == "mps" else torch.float64
+    total_nats = torch.zeros((), dtype=nats_dtype, device=device)
+    total_bytes = torch.zeros((), dtype=torch.int64, device=device)
     if counts is not None:
         input_slots = 0
-        batch_counts = torch.zeros(5, dtype=torch.int64, device=model.get_device())
+        batch_counts = torch.zeros(5, dtype=torch.int64, device=device)
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
@@ -74,7 +78,7 @@ def evaluate_bpb(
         if counts is not None:
             batch_counts[3] += scored_targets.sum()
             batch_counts[4] += scored_targets.any(dim=1).sum()
-        total_nats += loss2d.masked_fill(~scored_targets, 0).sum()
+        total_nats += loss2d.masked_fill(~scored_targets, 0).sum(dtype=nats_dtype)
         total_bytes += target_bytes.sum()
     # sum reduce across all ranks
     world_size = dist.get_world_size() if dist.is_initialized() else 1

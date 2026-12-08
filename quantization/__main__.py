@@ -4,34 +4,13 @@ import argparse
 import json
 from pathlib import Path
 
-import torch
-
+from chat.deployment_probe import validate_prefill_decode
 from quantization.deployment import export_int8, inspect_package, load_quantized_deployment
 
 
 def _validate(package, device):
-    from chat.engine import KVCache
-
     model, tokenizer, _ = load_quantized_deployment(package, device)
-    config = model.config
-    device = model.get_device()
-    can_decode = config.sequence_len > 1
-    prefill_limit = min(16, config.sequence_len - int(can_decode))
-    tokens = [tokenizer.get_bos_token_id(), *tokenizer.encode("NanoChat")][:prefill_limit]
-    expected_pos = len(tokens) + int(can_decode)
-    inputs = torch.tensor([tokens], device=device)
-    cache = KVCache(
-        1, config.n_kv_head, expected_pos, config.n_embd // config.n_head,
-        config.n_layer, device, model.compute_dtype,
-    )
-    with torch.inference_mode():
-        logits = model(inputs, kv_cache=cache)
-        if not bool(logits.isfinite().all()) or cache.get_pos() != len(tokens):
-            raise RuntimeError("Deployment prefill validation failed")
-        if can_decode:
-            decoded = model(logits[:, -1:].argmax(dim=-1), kv_cache=cache)
-            if not bool(decoded.isfinite().all()) or cache.get_pos() != expected_pos:
-                raise RuntimeError("Deployment cached decode validation failed")
+    validate_prefill_decode(model, tokenizer)
 
 
 def main():

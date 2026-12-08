@@ -142,7 +142,7 @@ def test_formal_base_gate_requires_current_unicode_policy(tmp_path):
 
 def _run_base(
     root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8,
-    gqa_group_size=None, extra_args=(), expected_error=None,
+    gqa_group_size=None, extra_args=(), expected_error=None, max_train_tokens=None,
 ):
     args = [
         "--model-tag",
@@ -194,6 +194,8 @@ def _run_base(
         args.extend(["--gqa-group-size", str(gqa_group_size)])
     if restart:
         args.extend(["--resume-from-step", "1"])
+    elif max_train_tokens is not None:
+        args.extend(["--max-train-tokens", str(max_train_tokens)])
     else:
         args.extend(["--num-iterations", "3"])
     if interrupt:
@@ -232,25 +234,36 @@ def _run_base(
     return result
 
 
-def test_base_entrypoint_resumes_an_authenticated_corpus_without_changing_schedule(tmp_path):
+@pytest.mark.parametrize("cap", [None, 159], ids=["explicit-steps", "hard-token-cap"])
+def test_base_entrypoint_resumes_an_authenticated_corpus_without_changing_schedule(tmp_path, cap):
     data, audit = _build_fixture(tmp_path)
-    _run_base(tmp_path, data, audit, "continuous")
-    _run_base(tmp_path, data, audit, "interrupted", interrupt=True)
+    schedule = () if cap is None else ("--batch-size-schedule", "0:32,1:64")
+    _run_base(tmp_path, data, audit, "continuous", max_train_tokens=cap, extra_args=schedule)
+    _run_base(
+        tmp_path, data, audit, "interrupted", interrupt=True,
+        max_train_tokens=cap, extra_args=schedule,
+    )
     split = tmp_path / "base_checkpoints" / "interrupted"
     assert (split / "meta_000001.json").is_file()
     assert not (split / "meta_000002.json").exists()
     _run_base(tmp_path, data, audit, "interrupted", restart=True)
     continuous = tmp_path / "base_checkpoints" / "continuous"
+    final_step = 3 if cap is None else 2
     expected, expected_optim, expected_meta = load_checkpoint(
-        continuous, 3, "cpu", load_optimizer=True
+        continuous, final_step, "cpu", load_optimizer=True
     )
-    actual, actual_optim, actual_meta = load_checkpoint(split, 3, "cpu", load_optimizer=True)
+    actual, actual_optim, actual_meta = load_checkpoint(split, final_step, "cpu", load_optimizer=True)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual_optim["param_groups"] == expected_optim["param_groups"]
     torch.testing.assert_close(actual_optim["state"], expected_optim["state"], rtol=0, atol=0)
     for key in ("dataloader_state_by_rank", "training_data_stream", "training_contract"):
         assert key in actual_meta
         assert actual_meta[key] == expected_meta[key]
+    if cap is not None:
+        assert actual_meta["training_horizon_source"] == "max_train_tokens"
+        assert actual_meta["target_training_tokens"] == cap
+        assert actual_meta["loop_state"]["total_training_tokens_seen"] == 96
+        assert not (split / "meta_000003.json").exists()
 
 
 def test_base_does_not_advance_with_zero_global_supervision(tmp_path):

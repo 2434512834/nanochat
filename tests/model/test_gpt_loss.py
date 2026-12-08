@@ -265,6 +265,48 @@ def test_bounded_z_loss_keeps_extreme_logit_gradient():
     assert weight.grad[0].abs().sum() > 0
 
 
+@pytest.mark.parametrize("device", [
+    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="requires CUDA"
+    )),
+])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_weighted_z_loss_avoids_overflow_before_applying_coefficient(device, dtype):
+    hidden = torch.ones((1, 1, 1), device=device, dtype=dtype, requires_grad=True)
+    weight = torch.tensor([[3e38], [0.0]], device=device, requires_grad=True)
+    bias = torch.zeros(2, device=device, requires_grad=True)
+    targets = torch.zeros((1, 1), device=device, dtype=torch.long)
+    coefficient, clamp = 0.001, 32.0
+
+    def project(x, *, upcast):
+        return F.linear(x, weight.to(dtype), bias.to(dtype)).float()
+
+    loss = compute_language_model_loss(
+        project, hidden, targets,
+        LossOptions(z_loss_coeff=coefficient, z_loss_clamp=clamp),
+        training=True,
+    )
+    loss.backward()
+    high_logit = weight.detach().to(dtype)[0, 0].item()
+    slope = 2 * coefficient * clamp
+    assert loss.item() == pytest.approx(coefficient * clamp * (2 * high_logit - clamp), rel=1e-6)
+    assert hidden.grad.item() == pytest.approx(slope * high_logit, rel=0.01)
+    assert weight.grad[:, 0].tolist() == pytest.approx([slope, 0.0], rel=0.01)
+    assert bias.grad.tolist() == pytest.approx([slope, 0.0], rel=0.01)
+
+
+def test_weighted_z_loss_preserves_a_representable_tail_with_tiny_scales():
+    hidden = torch.tensor([[[3e38, 0.0]]])
+    targets = torch.zeros((1, 1), dtype=torch.long)
+    clamp, coefficient = 1e-20, 1e-30
+    loss = compute_language_model_loss(
+        lambda x, *, upcast: x, hidden, targets,
+        LossOptions(z_loss_coeff=coefficient, z_loss_clamp=clamp), training=False,
+    )
+    expected = coefficient * clamp * (2 * hidden[0, 0, 0].item() - clamp)
+    assert loss.item() == pytest.approx(expected, rel=1e-6, abs=0)
+
+
 def test_sum_reduction_supports_global_token_normalization():
     hidden = torch.randn(1, 4, 2)
     weight = torch.randn(2, 6)

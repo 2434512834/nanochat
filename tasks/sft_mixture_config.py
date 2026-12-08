@@ -60,6 +60,11 @@ def normalize_mixture_config(config, source="<config>"):
             )
             for i, entry in enumerate(entries)
         ]
+        if any("weight" in entry for entry in normalized[split]):
+            _checked_weight_sum(
+                [float(entry.get("weight", entry["repeat"])) for entry in normalized[split]],
+                f"{source}: {split} target mixture weights",
+            )
     if not normalized["train"]:
         raise ValueError(f"{source}: train mixture cannot be empty")
     validate_hub_train_val_disjoint(normalized, source=source)
@@ -221,6 +226,30 @@ def describe_entry(entry):
     return f"{entry['task']} x{entry['repeat']}" + (f" ({detail})" if detail else "")
 
 
+def _checked_weight_sum(weights, label):
+    if any(not math.isfinite(weight) or weight <= 0 for weight in weights):
+        raise ValueError(f"{label} must be positive and finite")
+    total = sum(weights)
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError(f"{label} sum must be positive and finite; rescale the weights")
+    return total
+
+
+def _sampling_distribution(weights):
+    total = _checked_weight_sum(weights, "sampling weights")
+    cumulative = []
+    running = 0.0
+    for weight in weights:
+        next_boundary = running + weight
+        if not math.isfinite(next_boundary) or next_boundary <= running:
+            raise ValueError("sampling weights do not give every source a distinct finite sampling interval")
+        cumulative.append(next_boundary)
+        running = next_boundary
+    if len(cumulative) > 1 and total <= cumulative[-2]:
+        raise ValueError("sampling weights do not give the final source a non-empty sampling interval")
+    return total, cumulative
+
+
 class WeightedTaskMixture:
     """
     Deterministic weighted sampling over task objects.
@@ -238,8 +267,7 @@ class WeightedTaskMixture:
             raise ValueError("tasks and weights must have the same length")
         self.tasks = tasks
         self.weights = [float(weight) for weight in weights]
-        if any(weight <= 0 for weight in self.weights):
-            raise ValueError("all weights must be > 0")
+        self.total_weight, self.cumulative = _sampling_distribution(self.weights)
         self.lengths = [len(task) for task in tasks]
         if any(length <= 0 for length in self.lengths):
             raise ValueError("all weighted tasks must be non-empty")
@@ -247,13 +275,6 @@ class WeightedTaskMixture:
         if self.epoch_size < 1:
             raise ValueError("epoch_size must be >= 1")
         self.seed = int(seed)
-        self.total_weight = sum(self.weights)
-        cumulative = []
-        running = 0.0
-        for weight in self.weights:
-            running += weight
-            cumulative.append(running)
-        self.cumulative = cumulative
         self.mixture_report: dict[str, object] | None = None
 
     def __len__(self):
@@ -270,7 +291,7 @@ class WeightedTaskMixture:
         rng = random.Random(self.seed + index)
         draw = rng.random() * self.total_weight
         task_idx = 0
-        while draw >= self.cumulative[task_idx]:
+        while task_idx < len(self.cumulative) - 1 and draw >= self.cumulative[task_idx]:
             task_idx += 1
         local_idx = rng.randrange(self.lengths[task_idx])
         return self.tasks[task_idx][local_idx]
@@ -350,7 +371,7 @@ def estimate_mean_effective_tokens(task, counter, max_samples, seed):
             )
         counts.append(float(count))
     return {
-        "mean": sum(counts) / len(counts),
+        "mean": _checked_weight_sum(counts, "effective token counts") / len(counts),
         "min": min(counts),
         "max": max(counts),
         "sample_count": len(counts),
@@ -378,8 +399,7 @@ def resolve_weighted_mixture_plan(
     if len(entries) != len(tasks) or not entries:
         raise ValueError("entries and tasks must have the same non-zero length")
     target_weights = [float(entry.get("weight", entry["repeat"])) for entry in entries]
-    if any(not math.isfinite(weight) or weight <= 0 for weight in target_weights):
-        raise ValueError("all target mixture weights must be positive and finite")
+    target_total = _checked_weight_sum(target_weights, "target mixture weights")
     estimates = None
     if weight_unit == "effective_tokens":
         if effective_token_counter is None:
@@ -400,8 +420,7 @@ def resolve_weighted_mixture_plan(
     else:
         sampling_weights = list(target_weights)
 
-    sampling_total = sum(sampling_weights)
-    target_total = sum(target_weights)
+    sampling_total, _ = _sampling_distribution(sampling_weights)
     expected_token_masses = None
     expected_token_total = None
     if estimates is not None:
@@ -409,7 +428,7 @@ def resolve_weighted_mixture_plan(
             sampling_weight * estimate["mean"]
             for sampling_weight, estimate in zip(sampling_weights, estimates, strict=False)
         ]
-        expected_token_total = sum(expected_token_masses)
+        expected_token_total = _checked_weight_sum(expected_token_masses, "expected effective token masses")
     sources = []
     for index, (entry, target_weight, sampling_weight) in enumerate(
         zip(entries, target_weights, sampling_weights, strict=False)

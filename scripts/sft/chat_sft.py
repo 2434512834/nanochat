@@ -85,6 +85,7 @@ from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profil
 from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
     average_gradients,
+    clip_grad_norm_and_check_,
     nonfinite_grad_flag,
     require_mapping,
     require_matching,
@@ -2064,18 +2065,20 @@ def main(resources):
             world_size=ddp_world_size,
         )
         gradients_are_synchronized = sync_replicated_gradients()
+        grad_norm = None
+        if args.grad_clip_norm > 0:
+            grad_norm, bad_grad = clip_grad_norm_and_check_(
+                orig_model.parameters(), args.grad_clip_norm,
+            )
+        else:
+            bad_grad = nonfinite_grad_flag(orig_model.parameters(), device=device)
         found_nonfinite = all_ranks_nonfinite(
-            loss_nonfinite | nonfinite_grad_flag(orig_model.parameters(), device=device),
+            loss_nonfinite | ~torch.isfinite(train_loss) | bad_grad.to(device=device),
             device=device,
             distributed=is_ddp_initialized(),
         )
         if found_nonfinite:
             raise FloatingPointError(f"non-finite SFT loss/gradient synchronized at step {step}")
-        grad_norm = None
-        if args.grad_clip_norm > 0:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                orig_model.parameters(), args.grad_clip_norm, error_if_nonfinite=True,
-            )
         step_kwargs = (
             {"gradients_are_synchronized": True}
             if gradients_are_synchronized and args.optimizer_impl == "muon" else {}

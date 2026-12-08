@@ -29,7 +29,7 @@ Optional:
   NANOCHAT_DIALOGUE_VAL_INPUT  Raw validation file for local SFT
   NANOCHAT_DIALOGUE_FORMAT   auto (default), lccc, or belle-multiturn
   NANOCHAT_PYTHON             Python executable (default: python from your active environment)
-  NANOCHAT_NPROC_PER_NODE     GPU count for speedrun and the two sweeps (default: 8)
+  NANOCHAT_NPROC_PER_NODE     GPU count (scaling_laws defaults to 1; speedrun/miniseries to 8)
 
 --dry-run prints commands without requiring data files or starting training.
 Use a fresh artifact directory for each run.
@@ -60,7 +60,8 @@ case "$profile" in
     *) echo "Unknown launcher profile: $profile" >&2; exit 2 ;;
 esac
 case "$profile" in
-    speedrun|miniseries|scaling_laws) workers="${NANOCHAT_NPROC_PER_NODE:-8}" ;;
+    scaling_laws) workers="${NANOCHAT_NPROC_PER_NODE:-1}" ;;
+    speedrun|miniseries) workers="${NANOCHAT_NPROC_PER_NODE:-8}" ;;
 esac
 if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
     echo "NANOCHAT_NPROC_PER_NODE must be a positive integer" >&2

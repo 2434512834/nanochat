@@ -676,7 +676,33 @@ python -m scripts.base.base_train \
 token、内容风险和无效记录等放行原语，再与报告逐字段比较。这样能阻断“修改计数后重算
 报告自哈希”，代价是每次正式 eligibility 检查都要重新扫描语料，成本为 O(语料字节数)。
 
-`nanochat.runtime.scaling_plan` 保留规模规划研究 API，但当前仓库没有独立命令行入口。
+可用 `scripts.base.scaling_plan` 规划 BASE 规模对照实验。配置使用
+`nanochat.scaling_law_config.v1`，应包含不同的参数规模、至少两个种子、固定 Token
+与固定 FLOPs 两种预算，以及经过验证的数据审计报告、冻结数据目录清单和对应 tokenizer。
+参数规模至少三档。以 [配置示例](configs/scaling_law.example.json) 为起点，填写实际路径，
+根据词表和算力调整尺寸及预算，并保存为 `experiment.json`。示例数值仅用于演示参数关系。
+在训练所在系统生成计划和启动脚本。实验计划与训练结果分别保存。
+
+```bash
+python -m scripts.base.scaling_plan build --config experiment.json --output plan.json
+python -m scripts.base.scaling_plan launcher --plan plan.json --output run-scaling.sh
+bash run-scaling.sh
+```
+
+生成的启动脚本默认打印命令。核对预算与数据后，使用
+`SCALING_EXECUTE=1 bash run-scaling.sh` 开始训练。按计划中的 `run_id` 和
+`profile_path` 逐次收集，再将每次的单行结果合并为 `results.jsonl`。
+
+```bash
+python -m scripts.base.scaling_plan collect-profile --plan plan.json \
+  --run-id "$RUN_ID" --profile "$PROFILE_PATH" --output "$RESULT_PATH"
+python -m scripts.base.scaling_plan aggregate --plan plan.json \
+  --results results.jsonl --output scaling-report.json
+```
+
+从 BASE profile 提取的 `validation_bpb` 是训练期间记录的最低验证 BPB。提前停止、
+训练步数未达计划或预算不匹配的 profile 无法生成完成结果。汇总发现缺失或无效运行时，
+写出诊断报告并返回退出码 1。四个子命令均要求输出文件尚不存在。
 
 部署层只保留普通文本生成：`/chat`、`/v1/chat/completions` 和 `chat.chat_cli`
 均不提供结构化输出、动态推理预算或候选自动选择入口。
@@ -728,7 +754,7 @@ python -m scripts.checkpoint.checkpoint_materialize \
 
 转换默认拒绝碰触半套既有 `model_N.pt`/`meta_N.json`；仅在人工确认该单件是可丢弃的中断产物后，才使用 `--repair-partial`。
 
-仓库尚未实现可独立验收的 INT8/INT4 权重量化导出，因此不会把 checkpoint 打包工具描述成权重量化工具。推理服务和 benchmark 的生产入口只覆盖 compute-dtype KV。
+仓库提供 TorchAO INT8 Weight-only 导出和独立加载校验，HTTP 可用 `--model-package` 加载已校验的 INT8 包。当前量化范围是 Transformer 投影层，Embedding、LM Head 和 KV Cache 沿用现有精度。INT4 导出待实现。运行环境和命令见 [INT8 部署说明](quantization/README.md)。
 
 新建 BASE 训练时，用 `--gqa-group-size 2` 显式配置 GQA2，要求 Query 头数可被 2 整除。默认仍为 MHA，续训沿用 checkpoint 的 KV 头数。新 checkpoint 的 `user_config.attention_geometry` 记录头数、分组、后端和每 token 的 KV 字节数。
 
