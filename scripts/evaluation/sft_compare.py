@@ -29,6 +29,7 @@ from scripts.evaluation.dialogue_eval import (
     GREEDY_GENERATION,
     generate_dialogue,
 )
+from scripts.evaluation.generation_metrics import GenerationMetrics
 from tasks.common import collect_hub_dataset_contracts
 from tasks.sft.sft_audit import (
     AUDIT_SCHEMA,
@@ -197,6 +198,7 @@ def paired_report(cases, base_turns, sft_turns):
     if base_turns.keys() != sft_turns.keys():
         raise RuntimeError("Base and SFT produced different evaluation turn identities")
     summaries = defaultdict(lambda: defaultdict(int))
+    paired_metrics = defaultdict(lambda: (GenerationMetrics(), GenerationMetrics()))
     rows = []
     for key, base in base_turns.items():
         index, history, message_index = key
@@ -204,11 +206,16 @@ def paired_report(cases, base_turns, sft_turns):
         sft = sft_turns[key]
         is_followup = any(m["role"] == "assistant" for m in case["messages"][:message_index])
         bucket = "followup" if is_followup else "first"
-        counts = summaries[case["group"], history, case["scoring"], bucket]
+        summary_key = (case["group"], history, case["scoring"], bucket)
+        counts = summaries[summary_key]
         counts["turns"] += 1
         counts["base_generated"] += base["status"] == "generated"
         counts["sft_generated"] += sft["status"] == "generated"
         counts["paired_generated"] += base["status"] == sft["status"] == "generated"
+        if base["status"] == sft["status"] == "generated":
+            base_metrics, sft_metrics = paired_metrics[summary_key]
+            base_metrics.add(base)
+            sft_metrics.add(sft)
         if case["scoring"] != "review":
             metric = "exact_match" if case["scoring"] == "exact" else "verifier_correct"
             counts["base_matches"] += base.get(metric, False)
@@ -228,6 +235,9 @@ def paired_report(cases, base_turns, sft_turns):
     summary = []
     for (group, history, scoring, bucket), counts in summaries.items():
         row = {"group": group, "history": history, "scoring": scoring, "turn": bucket, **counts}
+        base_metrics, sft_metrics = paired_metrics[group, history, scoring, bucket]
+        row["base_paired_generation"] = base_metrics.report()
+        row["sft_paired_generation"] = sft_metrics.report()
         if scoring != "review":
             metric = "exact_match" if scoring == "exact" else "verifier_accuracy"
             row[f"base_{metric}"] = counts["base_matches"] / counts["turns"]

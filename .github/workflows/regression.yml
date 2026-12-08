@@ -69,7 +69,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
-      - run: uv sync --locked --extra gpu --extra dev --extra eval
+      - run: uv sync --locked --extra gpu --extra quantization --extra dev --extra eval
       - run: >-
           uv run --no-sync python -m pytest -q tests -m gpu --require-gpu
           --junitxml=reports/gpu.xml --gate-report=reports/gpu.json

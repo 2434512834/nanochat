@@ -222,6 +222,18 @@ def can_use_fa3_for(*, device, dtype, head_dim):
     return _is_fa3_capability_supported(capability)
 
 
+def _fa2_device_ineligibility(device):
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except (AssertionError, RuntimeError, ValueError):
+        return f"could not query the CUDA capability for {device}"
+    # The NVIDIA FA2 C++ entrypoint rejects pre-Ampere devices, even if the
+    # wheel imports successfully and the activation dtype is FP16.
+    if major < 8:
+        return f"GPU sm{major}{minor} is unsupported; FA2 requires Ampere (sm80) or newer"
+    return None
+
+
 def can_use_fa2_for(*, device, dtype, head_dim):
     """Return whether the optional FA2 full-context kernel is eligible."""
     if _override_impl in {"sdpa", "fa3"} or not HAS_FA2:
@@ -233,11 +245,17 @@ def can_use_fa2_for(*, device, dtype, head_dim):
         return False
     if isinstance(head_dim, bool) or not isinstance(head_dim, int):
         return False
-    return 0 < head_dim <= 256 and head_dim % 8 == 0
+    return (
+        0 < head_dim <= 256 and head_dim % 8 == 0
+        and _fa2_device_ineligibility(device) is None
+    )
 
 
-def explain_attention_backend(*, device, dtype, head_dim):
+def explain_attention_backend(*, device, dtype, head_dim, global_tokens=0):
     """Return ``(backend, reason)`` for runtime selection diagnostics."""
+    if _normalise_global_tokens(global_tokens):
+        _require_global_token_sdpa()
+        return "torch_sdpa", "global-token attention uses an explicit dense mask"
     if can_use_fa3_for(device=device, dtype=dtype, head_dim=head_dim):
         return "flash_attention_3", "FA3 is installed and runtime-compatible"
     if can_use_fa2_for(device=device, dtype=dtype, head_dim=head_dim):
@@ -261,15 +279,20 @@ def explain_attention_backend(*, device, dtype, head_dim):
         unavailable.append(f"FA3 unavailable: {_FA3_UNAVAILABLE_REASON or 'reason unavailable'}")
     if not HAS_FA2:
         unavailable.append(f"FA2 unavailable: {_FA2_UNAVAILABLE_REASON or 'reason unavailable'}")
+    elif _override_impl != "fa3":
+        device_reason = _fa2_device_ineligibility(runtime_device)
+        if device_reason is not None:
+            unavailable.append(f"FA2 unavailable: {device_reason}")
     return "torch_sdpa", "; ".join(unavailable) or "no compatible FlashAttention backend"
 
 
-def resolve_attention_backend(*, device, dtype, head_dim):
+def resolve_attention_backend(*, device, dtype, head_dim, global_tokens=0):
     """Return the full-context backend selected for a runtime tensor shape."""
     backend, _reason = explain_attention_backend(
         device=device,
         dtype=dtype,
         head_dim=head_dim,
+        global_tokens=global_tokens,
     )
     return backend
 
@@ -515,6 +538,14 @@ def _normalise_global_tokens(global_tokens):
     return global_tokens
 
 
+def _require_global_token_sdpa():
+    if _override_impl in {"fa2", "fa3"}:
+        raise RuntimeError(
+            "forced FlashAttention cannot execute global-token attention; "
+            "the global-token mask requires the SDPA reference path"
+        )
+
+
 def _window_mask(query_positions, key_positions, *, causal, window_size, global_tokens=0):
     """Return a broadcastable boolean mask for possibly local attention."""
     global_tokens = _normalise_global_tokens(global_tokens)
@@ -589,11 +620,8 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), global_tokens=0
     """
     window_size = _normalise_window_size(window_size)
     global_tokens = _normalise_global_tokens(global_tokens)
-    if global_tokens and _override_impl in {"fa2", "fa3"}:
-        raise RuntimeError(
-            "forced FlashAttention cannot execute global-token attention; "
-            "the global-token mask requires the SDPA reference path"
-        )
+    if global_tokens:
+        _require_global_token_sdpa()
     if global_tokens == 0 and _can_use_fa3(q, k, v):
         assert _fa3 is not None
         _record_attention_dispatch("full_fa3")
@@ -963,18 +991,19 @@ def flash_attn_with_kvcache(
         )
         key_positions = logical_positions.view(1, 1, -1)
         safe_physical = physical.clamp(0, k_cache.size(0) - 1)
-        k_full = k_cache[safe_physical, logical_offset]
-        v_full = v_cache[safe_physical, logical_offset]
+        valid_keys = valid_pages & required_keys
+        invalid_slots = ~valid_keys[:, :, None, None]
+        # An attention mask cannot prevent non-finite K/V padding from
+        # entering the matmuls. Clear only the gathered copies of dead slots.
+        k_full = k_cache[safe_physical, logical_offset].masked_fill_(invalid_slots, 0)
+        v_full = v_cache[safe_physical, logical_offset].masked_fill_(invalid_slots, 0)
 
         q_sdpa = q.transpose(1, 2)
         k_sdpa = k_full.transpose(1, 2)
         v_sdpa = v_full.transpose(1, 2)
+        mask = valid_keys[:, None, :] & valid_queries[:, :, None]
         if causal:
-            key_mask = key_positions <= query_positions[:, :, None]
-        else:
-            end_positions = required_ends.view(B, 1, 1)
-            key_mask = key_positions < end_positions
-        mask = valid_pages[:, None, :] & key_mask & valid_queries[:, :, None]
+            mask &= key_positions <= query_positions[:, :, None]
         mask &= _window_mask(
             query_positions,
             key_positions,
@@ -1080,20 +1109,19 @@ def flash_attn_with_kvcache(
     max_end = max(end_positions_host)
     if max_end == 0:
         return torch.zeros_like(q)
-    k_full = k_cache[:, :max_end]
-    v_full = v_cache[:, :max_end]
+    key_positions = torch.arange(max_end, device=q.device)
+    end_positions = torch.tensor(end_positions_host, device=q.device)
+    valid_keys = key_positions < end_positions[:, None]
+    invalid_slots = ~valid_keys[:, :, None, None]
+    k_full = k_cache[:, :max_end].masked_fill(invalid_slots, 0)
+    v_full = v_cache[:, :max_end].masked_fill(invalid_slots, 0)
     q_sdpa = q.transpose(1, 2)
     k_sdpa = k_full.transpose(1, 2)
     v_sdpa = v_full.transpose(1, 2)
-    key_positions = torch.arange(max_end, device=q.device).view(1, 1, -1)
-    end_positions = torch.tensor(end_positions_host, device=q.device).view(B, 1, 1)
-    mask = key_positions < end_positions
-    if causal:
-        mask = mask & (key_positions <= query_positions[:, :, None])
-    mask &= _window_mask(
+    mask = valid_keys[:, None, :] & _window_mask(
         query_positions,
         key_positions,
-        causal=False,
+        causal=causal,
         window_size=window_size,
         global_tokens=global_tokens,
     )

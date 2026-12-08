@@ -73,6 +73,11 @@ def generate_dialogue(
             "generated_tokens": len(completion),
             "generation": generation,
             "stopped": stopped,
+            "finish_reason": (
+                "stop_token" if stopped else
+                "context_truncated" if capacity < max_new_tokens else
+                "max_new_tokens"
+            ),
             "exact_match": normalize("NFC", generation.strip())
             == normalize("NFC", message["content"].strip()),
         }

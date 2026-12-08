@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 import struct
 from collections import Counter
 from collections.abc import Collection
@@ -78,6 +79,35 @@ if set(TOKENIZER_ADDED_TOKEN_ROLES) != set(TOKENIZER_ADDED_TOKENS):
 QWEN3_SPLIT_PATTERN = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
 SPLIT_PATTERN = QWEN3_SPLIT_PATTERN
 
+# Differences measured against the locked Rust trainer and tiktoken 0.11.0
+# with regex 2026.7.10. These exclusions apply only to the Python audit path.
+_PYTHON_ONLY_LETTERS = (
+    (2191, 2191), (3164, 3164), (3292, 3292), (42958, 42959),
+    (42962, 42962), (42964, 42964), (42993, 42993), (67904, 67929),
+    (69317, 69319), (73136, 73179), (93856, 93880), (93883, 93907),
+    (94194, 94195), (100344, 100351), (101641, 101662), (101760, 101874),
+    (124608, 124638), (124640, 124642), (124644, 124645), (124647, 124653),
+    (124656, 124660), (124670, 124671), (177978, 177983),
+    (183970, 183981), (205744, 210041),
+)
+_PYTHON_ONLY_NUMBERS = ((73184, 73193), (94196, 94198))
+
+
+def _python_compatible_property(property_pattern, exclusions):
+    ranges = "".join(
+        chr(start) if start == end else f"{chr(start)}-{chr(end)}"
+        for start, end in exclusions
+    )
+    return f"[{property_pattern}--[{ranges}]]"
+
+
+_PYTHON_LETTER = _python_compatible_property(r"\p{L}", _PYTHON_ONLY_LETTERS)
+_PYTHON_NUMBER = _python_compatible_property(r"\p{N}", _PYTHON_ONLY_NUMBERS)
+_PYTHON_SPLIT_REGEX = unicode_regex.compile(
+    "(?V1)(?-f)" + QWEN3_SPLIT_PATTERN.replace(r"\p{L}", _PYTHON_LETTER)
+    .replace(r"\p{N}", _PYTHON_NUMBER)
+)
+
 QWEN3_PRETOKENIZER = "qwen3"
 SUPPORTED_PRETOKENIZERS = frozenset((QWEN3_PRETOKENIZER,))
 BYTE_VOCAB_SIZE = 256
@@ -87,6 +117,18 @@ TOKEN_BYTES_FILE = "token_bytes.i32le"
 TOKEN_BYTES_FORMAT = "little_endian_int32_v1"
 TOKENIZER_METADATA_SCHEMA = "nanochat.tokenizer.v5"
 TOKENIZER_DEFAULT_SLOT = "tokenizer"
+_SURROGATE_CODEPOINT_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _validate_utf8_codepoints(text):
+    # tiktoken can replace surrogates or turn a pair into a different scalar.
+    # Reject such input before either its scalar or threaded batch entry point.
+    if not text.isascii():
+        invalid = _SURROGATE_CODEPOINT_RE.search(text)
+        if invalid is not None:
+            raise UnicodeEncodeError(
+                "utf-8", text, invalid.start(), invalid.end(), "surrogates not allowed"
+            )
 
 
 def _require_sidecar_identity_unchanged(sidecar_identity):
@@ -150,10 +192,10 @@ def expected_pretokenizer_contract(pretokenizer):
 
 
 def validate_text_tokenizer_contract(split_pattern, pretokenizer):
-    expected = split_pattern_for_pretokenizer(pretokenizer)
+    expected = expected_pretokenizer_contract(pretokenizer)["regex_pattern"]
     if split_pattern != expected:
         raise ValueError(
-            f"Qwen3 text tokenizer contract mismatch: split_pattern={split_pattern!r}, "
+            f"{pretokenizer} text tokenizer contract mismatch: split_pattern={split_pattern!r}, "
             f"expected {expected!r}"
         )
 
@@ -166,7 +208,7 @@ def text_pretokenize(text):
     change from silently dropping input characters.
     """
     pieces = tuple(
-        match.group(0) for match in unicode_regex.finditer(QWEN3_SPLIT_PATTERN, text)
+        match.group(0) for match in _PYTHON_SPLIT_REGEX.finditer(text)
     )
     reconstructed = "".join(pieces)
     if reconstructed != text:
@@ -592,6 +634,7 @@ class TokenizerRuntime(ChatProtocolMixin):
         return self._encode_ordinary_text(text)
 
     def _encode_ordinary_text(self, text):
+        _validate_utf8_codepoints(text)
         return self.enc.encode_ordinary(text)
 
     def _normalize_allowed_special(self, allowed_special):
@@ -625,7 +668,8 @@ class TokenizerRuntime(ChatProtocolMixin):
 
     def _encode_text(self, text, allowed_special):
         if not allowed_special:
-            return self.enc.encode_ordinary(text)
+            return self._encode_ordinary_text(text)
+        _validate_utf8_codepoints(text)
         return self.enc.encode(
             text,
             allowed_special=set(allowed_special),
@@ -646,6 +690,7 @@ class TokenizerRuntime(ChatProtocolMixin):
         Qwen3 AddedToken rows are extracted atomically before ordinary BPE.
         Callers encoding untrusted payload text can pass ``allowed_special=None``
         or use the internal ordinary-text path used by the chat renderer.
+        Text must be representable as UTF-8 without replacing surrogate code points.
         """
         allowed_special = self._normalize_allowed_special(allowed_special)
         prepend_id = None
@@ -666,6 +711,8 @@ class TokenizerRuntime(ChatProtocolMixin):
         elif isinstance(text, list):
             if any(not isinstance(row, str) for row in text):
                 raise ValueError("Tokenizer batch documents must be str")
+            for row in text:
+                _validate_utf8_codepoints(row)
             if (
                 isinstance(num_threads, bool)
                 or not isinstance(num_threads, int)

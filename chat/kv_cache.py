@@ -147,8 +147,11 @@ class KVPagePool:
         self.clear_on_allocate = clear_on_allocate
         self.compute_dtype = dtype
         shape = (num_layers, num_pages, page_size, num_kv_heads, head_dim)
-        self.k_blocks = torch.empty(shape, device=device, dtype=dtype)
-        self.v_blocks = torch.empty(shape, device=device, dtype=dtype)
+        # Scheduler threads can mutate this storage outside the caller's
+        # thread-local inference mode, including when they clear reused pages.
+        with torch.inference_mode(False):
+            self.k_blocks = torch.empty(shape, device=device, dtype=dtype)
+            self.v_blocks = torch.empty(shape, device=device, dtype=dtype)
         self._refcounts = [0] * num_pages
         # Reversed so that the first allocation is page 0 and diagnostics are stable.
         self._free_pages = list(range(num_pages - 1, -1, -1))
@@ -772,21 +775,26 @@ class PagedKVBatchView:
         """Return per-row absolute positions shaped ``(batch, num_tokens)``."""
         _require_positive_int("num_tokens", num_tokens)
         device = self.pool.device if device is None else torch.device(device)
-        starts = self.cache_seqlens.to(device=device, non_blocking=True).unsqueeze(1)
-        offsets = torch.arange(num_tokens, dtype=torch.int64, device=device).unsqueeze(0)
-        if self.query_lengths_tensor is None:
-            return starts.to(torch.int64) + offsets
-        if num_tokens != self._prepared_tokens:
+        if self.query_lengths_tensor is not None and num_tokens != self._prepared_tokens:
             raise ValueError(
                 f"position width {num_tokens} does not match prepared padded width {self._prepared_tokens}"
             )
+        starts = self.cache_seqlens.to(
+            device=device, dtype=torch.int64, non_blocking=True,
+        ).unsqueeze(1)
+        if num_tokens == 1:
+            # Every active row has one valid position at its committed length.
+            return starts
+        offsets = torch.arange(num_tokens, dtype=torch.int64, device=device).unsqueeze(0)
+        if self.query_lengths_tensor is None:
+            return starts + offsets
         lengths = self.query_lengths_tensor.to(device=device, dtype=torch.int64, non_blocking=True)
         # Padded query slots repeat the final valid position.  This keeps RoPE
         # indexing inside the reservation; attention later masks those slots
         # and zeroes their outputs, so padding can never create cache writes or
         # extend the effective context.
         safe_offsets = torch.minimum(offsets, (lengths - 1).unsqueeze(1))
-        return starts.to(torch.int64) + safe_offsets
+        return starts + safe_offsets
 
     def get_max_position(self):
         """Return the largest committed position as a host integer."""

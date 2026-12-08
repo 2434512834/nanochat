@@ -5,6 +5,36 @@ import torch.nn.functional as F
 from nanochat.model.gpt_loss import LossOptions, compute_language_model_loss
 
 
+@pytest.mark.parametrize("implementation", ["full", "chunked", "valid_only", "chunked_valid_only"])
+@pytest.mark.parametrize("z_loss_coeff", [0.0, 0.01])
+@pytest.mark.parametrize("zero_weight", [False, True])
+def test_ignored_nonfinite_hidden_does_not_contaminate_lm_head_gradients(
+    implementation, z_loss_coeff, zero_weight,
+):
+    hidden = torch.tensor([[[1., -2.], [float("nan"), float("inf")], [.5, 1.]]], requires_grad=True)
+    weight = torch.tensor([[.2, -.1], [.5, .6], [-.2, .4]], requires_grad=True)
+    targets = torch.tensor([[0, 1 if zero_weight else -1, 2]])
+    weights = torch.tensor([[1., 0., 1.]]) if zero_weight else None
+    options = LossOptions(implementation=implementation, chunk_size=2, z_loss_coeff=z_loss_coeff)
+
+    def project(activations, *, upcast):
+        return torch.nn.functional.linear(activations, weight)
+
+    actual = compute_language_model_loss(
+        project, hidden, targets, options, training=True, token_weights=weights,
+    )
+    reference = compute_language_model_loss(
+        project, hidden[:, [0, 2]], targets[:, [0, 2]], options, training=True,
+    )
+    torch.testing.assert_close(actual, reference)
+    for gradient, expected in zip(
+        torch.autograd.grad(actual, (hidden, weight)),
+        torch.autograd.grad(reference, (hidden, weight)),
+        strict=True,
+    ):
+        torch.testing.assert_close(gradient, expected)
+
+
 class ToyProjector:
     def __init__(self, weight):
         self.weight = weight
@@ -18,7 +48,7 @@ def test_full_and_chunked_loss_match_with_mask_and_weights():
     torch.manual_seed(123)
     hidden = torch.randn(2, 4, 3)
     weight = torch.randn(3, 7)
-    targets = torch.tensor([[1, 2, -1, 3], [4, 5, 6, 0]])
+    targets = torch.tensor([[1, -100, -1, 3], [4, 5, -100, 0]])
     loss_mask = torch.tensor([[True, False, True, True], [True, True, False, True]])
     token_weights = torch.tensor([[1.0, 9.0, 1.0, 0.5], [2.0, 1.5, 3.0, 1.0]])
     projector = ToyProjector(weight)
@@ -68,6 +98,23 @@ def test_empty_chunked_valid_only_loss_remains_differentiable():
         ToyProjector(weight), hidden, torch.full((1, 2), -1, dtype=torch.long),
         LossOptions(implementation="chunked_valid_only"), training=True,
     )
+    loss.backward()
+    torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
+    torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+
+def test_empty_liger_loss_remains_differentiable():
+    hidden = torch.ones(1, 2, 2, requires_grad=True)
+    weight = torch.ones(3, 2, requires_grad=True)
+    loss = compute_language_model_loss(
+        None,
+        hidden,
+        torch.full((1, 2), -1, dtype=torch.long),
+        LossOptions(implementation="liger_fused"),
+        training=True,
+        linear_weight=weight,
+    )
+    torch.testing.assert_close(loss, torch.tensor(0.0))
     loss.backward()
     torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
     torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
@@ -261,3 +308,30 @@ def test_sum_reduction_applies_token_weights():
     per_token = F.cross_entropy(logits, targets.reshape(-1), reduction="none")
     expected = (per_token * token_weights.reshape(-1)).sum()
     torch.testing.assert_close(loss_sum, expected)
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+def test_compiled_full_loss_keeps_fixed_shape_with_varying_supervision(reduction):
+    options = LossOptions(reduction=reduction, label_smoothing=0.1)
+    targets = torch.tensor([[0, -1, 1, 2]])
+    inputs = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2) / 4
+    initial_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3) / 3
+
+    def loss(hidden, weight, mask):
+        return compute_language_model_loss(
+            ToyProjector(weight), hidden, targets, options, training=True, loss_mask=mask,
+        )
+
+    compiled = torch.compile(loss, backend="eager", fullgraph=True)
+    for mask in (torch.tensor([[True, True, False, True]]), torch.zeros_like(targets, dtype=torch.bool)):
+        eager_hidden = inputs.clone().requires_grad_()
+        eager_weight = initial_weight.clone().requires_grad_()
+        compiled_hidden = inputs.clone().requires_grad_()
+        compiled_weight = initial_weight.clone().requires_grad_()
+        expected = loss(eager_hidden, eager_weight, mask)
+        actual = compiled(compiled_hidden, compiled_weight, mask)
+        expected.sum().backward()
+        actual.sum().backward()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(compiled_hidden.grad, eager_hidden.grad)
+        torch.testing.assert_close(compiled_weight.grad, eager_weight.grad)

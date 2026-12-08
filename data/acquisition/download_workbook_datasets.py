@@ -36,7 +36,7 @@ NON_DATA = re.compile(
     r"license|许可协议", re.I
 )
 MAX_SAMPLE_BYTES = 2 * 1024 * 1024
-FULL_MANIFEST = ".download-manifest.json"
+FULL_MANIFEST = hub.FULL_MANIFEST
 
 
 class RemoteFile(NamedTuple):
@@ -97,11 +97,13 @@ def source_files(source, timeout, hf_token, *, full=False):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ValueError("invalid repository ID")
     if kind == "hf":
+        host = os.environ.get("HF_MIRROR_HOST", hub.DEFAULT_HUB_HOST)
+        hub._validate_token_transport(host, hf_token)
         info = hub._fetch_dataset_info(
-            repo, hub._headers(hf_token), timeout, hub.DEFAULT_HUB_HOST, revision
+            repo, hub._headers(hf_token), timeout, host, revision
         )
         revision = info.get("sha", revision)
-        _, resolve = hub._build_hub_urls(repo, hub.DEFAULT_HUB_HOST, revision)
+        _, resolve = hub._build_hub_urls(repo, host, revision)
         files = [
             RemoteFile(item["rfilename"], item.get("size"), resolve.format(path=quote(item["rfilename"])))
             for item in info.get("siblings", [])
@@ -136,15 +138,23 @@ def source_files(source, timeout, hf_token, *, full=False):
     else:
         raise ValueError(f"unknown source type: {kind}")
 
-    pattern = re.compile(source.get("pattern", ""), re.I)
-    files = [
-        file for file in files
-        if DATA_FILES.search(file.path) and not NON_DATA.search(file.path)
-        and pattern.search(file.path) and file.size != 0
-    ]
+    accepts_file = _file_filter(source)
+    files = [file for file in files if accepts_file(file.path, file.size)]
     if not files:
         raise ValueError("no matching data files found")
     return revision, files
+
+
+def _file_filter(source):
+    pattern = re.compile(source.get("pattern", ""), re.I)
+
+    def accepts_file(path, size):
+        return bool(
+            DATA_FILES.search(path) and not NON_DATA.search(path)
+            and pattern.search(path) and size != 0
+        )
+
+    return accepts_file
 
 
 def describe_payload(data, path, content_type, complete):
@@ -294,24 +304,19 @@ def probe(row, output, timeout, token, limit):
 
 def download_full(source, output, timeout, token, workers):
     if source["kind"] != "hf":
-        # Serialize discovery, partial files and manifest updates for this output.
-        import fcntl
-
-        output.mkdir(parents=True, exist_ok=True)
-        directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX)
+        with hub._locked_output(output):
             return download_http_source(source, output, timeout, token)
-        finally:
-            os.close(directory)
 
-    revision, files = source_files(source, timeout, token, full=True)
-    pattern = r"\A(?:" + "|".join(re.escape(file.path) for file in files) + r")\Z"
-    return hub.main([
-        "--repo-id", source["id"], "--revision", revision, "--hub-host", hub.DEFAULT_HUB_HOST,
-        "--pattern", pattern, "--output-dir", str(output), "--timeout", str(timeout),
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", source["id"]):
+        raise ValueError("invalid repository ID")
+    args = hub.parse_args([
+        "--repo-id", source["id"], "--revision", source.get("revision", "main"),
+        "--pattern", ".*", "--output-dir", str(output), "--timeout", str(timeout),
         "--workers", str(workers),
     ])
+    return hub.run_download(
+        args, token, file_filter=_file_filter(source), source_pattern=source.get("pattern", ""),
+    )
 
 
 def download_http_source(source, output, timeout, token):

@@ -192,10 +192,7 @@ def file_stat_identity(stat_result: os.stat_result) -> tuple[int, int, int, int,
     )
 
 
-def stable_file_snapshot_details(
-    path: str | Path,
-) -> tuple[bytes, str, os.stat_result]:
-    """Read one regular file through a stable descriptor and authenticate its bytes."""
+def _read_stable_file(path, *, collect):
     path = Path(path).expanduser()
     if path.is_symlink():
         raise FileNotFoundError(f"required regular non-symlink file not found: {path}")
@@ -205,7 +202,17 @@ def stable_file_snapshot_details(
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise FileNotFoundError(f"required regular file not found: {path}")
-            data = handle.read()
+            digest = hashlib.sha256()
+            if collect:
+                data = handle.read()
+                size = len(data)
+                digest.update(data)
+            else:
+                data = None
+                size = 0
+                while chunk := handle.read(1024 * 1024):
+                    size += len(chunk)
+                    digest.update(chunk)
             after = os.fstat(handle.fileno())
     except FileNotFoundError:
         raise FileNotFoundError(f"required regular file not found: {path}") from None
@@ -221,10 +228,17 @@ def stable_file_snapshot_details(
         # same file. Both same-API comparisons above still check ctime.
         or (file_stat_identity(after)[:4] != file_stat_identity(path_after)[:4])
         or (os.name != "nt" and after.st_ctime_ns != path_after.st_ctime_ns)
-        or len(data) != after.st_size
+        or size != after.st_size
     ):
         raise RuntimeError(f"{path}: file changed while it was being authenticated")
-    return data, hashlib.sha256(data).hexdigest(), after
+    return data, digest.hexdigest(), after
+
+
+def stable_file_snapshot_details(
+    path: str | Path,
+) -> tuple[bytes, str, os.stat_result]:
+    """Read one regular file through a stable descriptor and authenticate its bytes."""
+    return _read_stable_file(path, collect=True)
 
 
 def stable_file_snapshot(
@@ -245,7 +259,13 @@ def require_unchanged_file_snapshot(
     expected_identity: Mapping[str, object],
 ) -> None:
     """Reject a file whose final authenticated bytes differ from an earlier read."""
-    _data, current_identity = stable_file_snapshot(path)
+    expanded = Path(path).expanduser()
+    _, digest, stat_result = _read_stable_file(expanded, collect=False)
+    current_identity = {
+        "path": str(expanded.resolve(strict=False)),
+        "bytes": stat_result.st_size,
+        "sha256": "sha256:" + digest,
+    }
     expected = {
         "path": expected_identity.get("path"),
         "bytes": expected_identity.get("bytes"),
@@ -257,7 +277,7 @@ def require_unchanged_file_snapshot(
 
 def _stable_file_snapshot(path: Path) -> tuple[int, int, int, int, int, str]:
     """Compatibility record used by content-file fingerprint construction."""
-    _data, digest, stat_result = stable_file_snapshot_details(path)
+    _, digest, stat_result = _read_stable_file(path, collect=False)
     return (*file_stat_identity(stat_result), digest)
 
 

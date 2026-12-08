@@ -162,15 +162,14 @@ def kl_regularized_advantages(advantages, logp, reference_logp, valid_mask, kl_c
         raise ValueError("logp must have shape (batch, time) matching advantages")
     if kl_coef < 0:
         raise ValueError("kl_coef must be non-negative")
+    if valid_mask.dtype != torch.bool:
+        raise TypeError("valid_mask must be boolean")
 
-    mask = valid_mask.to(dtype=logp.dtype)
-    valid_per_sequence = mask.sum(dim=-1).clamp(min=1)
-    sequence_log_ratio = ((logp.detach() - reference_logp.detach()) * mask).sum(
-        dim=-1
-    ) / valid_per_sequence
+    log_ratio = (logp.detach() - reference_logp.detach()).masked_fill(~valid_mask, 0)
+    valid_per_sequence = valid_mask.sum(dim=-1)
+    sequence_log_ratio = log_ratio.sum(dim=-1) / valid_per_sequence.clamp(min=1)
     regularized = advantages - kl_coef * sequence_log_ratio
-    total_valid = mask.sum().clamp(min=1)
-    sampled_token_log_ratio = ((logp.detach() - reference_logp.detach()) * mask).sum() / total_valid
+    sampled_token_log_ratio = log_ratio.sum() / valid_per_sequence.sum().clamp(min=1)
     return regularized, sampled_token_log_ratio
 
 
@@ -187,14 +186,12 @@ def token_level_approximate_kl(logp, reference_logp, valid_mask):
         raise ValueError("logp must have shape (batch, time)")
     if valid_mask.dtype != torch.bool:
         raise TypeError("valid_mask must be boolean")
-    log_ratio = logp.detach().float() - reference_logp.detach().float()
-    mask = valid_mask.to(dtype=log_ratio.dtype)
+    log_ratio = (logp.detach().float() - reference_logp.detach().float()).masked_fill(~valid_mask, 0)
     per_token = torch.expm1(-log_ratio) + log_ratio
     # Roundoff near equality can produce tiny negative values even though the
     # estimator is mathematically non-negative.
     per_token = per_token.clamp_min(0.0)
-    total_valid = mask.sum().clamp(min=1)
-    return (per_token * mask).sum() / total_valid
+    return per_token.sum() / valid_mask.sum().clamp(min=1)
 
 
 def token_level_policy_gradient_sum(logp, advantages, valid_mask):
@@ -213,8 +210,10 @@ def token_level_policy_gradient_sum(logp, advantages, valid_mask):
         raise ValueError("valid_mask must match logp shape")
     if valid_mask.dtype != torch.bool:
         raise TypeError("valid_mask must be boolean")
-    mask = valid_mask.to(dtype=logp.dtype)
-    objective_sum = (logp * advantages.unsqueeze(-1) * mask).sum()
+    invalid = ~valid_mask
+    safe_logp = logp.masked_fill(invalid, 0)
+    safe_advantages = advantages.unsqueeze(-1).masked_fill(invalid, 0)
+    objective_sum = (safe_logp * safe_advantages).sum()
     return objective_sum, valid_mask.sum()
 
 

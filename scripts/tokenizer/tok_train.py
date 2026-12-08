@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import time
 from collections import OrderedDict
+from contextlib import ExitStack, closing
 from fractions import Fraction
 from pathlib import Path
 
@@ -576,8 +577,9 @@ def iter_shuffled_parquet_batches(parquet_paths, rng, *, memory_limit_bytes=None
             yield texts
             del texts
     finally:
-        for reader in readers.values():
-            reader.close()
+        with ExitStack() as cleanup:
+            for reader in readers.values():
+                cleanup.callback(reader.close)
 
 
 def iter_training_texts(
@@ -665,15 +667,17 @@ def iter_manifest_training_texts(
     window_rng = random.Random(f"document_window:{sampling_seed}")
     for dataset in manifest["datasets"]:
         dataset_stats = {}
-        yield from iter_training_texts(
-            iter_shuffled_parquet_batches(
-                dataset["paths"], rng, memory_limit_bytes=memory_limit_bytes
-            ),
-            max_chars=dataset["char_budget"],
-            doc_cap=doc_cap,
-            stats=dataset_stats,
-            window_rng=window_rng,
+        batches = iter_shuffled_parquet_batches(
+            dataset["paths"], rng, memory_limit_bytes=memory_limit_bytes
         )
+        with closing(batches):
+            yield from iter_training_texts(
+                batches,
+                max_chars=dataset["char_budget"],
+                doc_cap=doc_cap,
+                stats=dataset_stats,
+                window_rng=window_rng,
+            )
         dataset_report = {
             "name": dataset["name"],
             "domain": dataset["domain"],

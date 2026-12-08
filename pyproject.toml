@@ -44,6 +44,7 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [project.optional-dependencies]
+quantization = ["torchao==0.15.0"]
 dev = [
     "pytest>=9.0,<10",
     "ruff>=0.16,<0.17",
@@ -114,7 +115,7 @@ requires-dist = ["torch", "einops"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["nanochat*", "scripts*", "tasks*", "chat", "chat.*", "data", "data.*"]
+include = ["nanochat*", "scripts*", "tasks*", "chat", "chat.*", "data", "data.*", "quantization"]
 exclude = ["nanochat.tokenizer.rustbpe*"]
 namespaces = true
 
