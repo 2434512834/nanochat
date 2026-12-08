@@ -1,6 +1,7 @@
 """Fixed-input checkpoint baselines for storage and metadata refactors."""
 
 import copy
+import errno
 import json
 from pathlib import Path
 
@@ -52,6 +53,37 @@ def _metadata(model, step, **fields):
 
 def _assert_identical(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failing_artifact", ["optimizer", "metadata"])
+def test_numeric_checkpoint_retries_after_handled_write_failure(tmp_path, monkeypatch, failing_artifact):
+    model = _tiny_model()
+    state = model.state_dict()
+    checkpoints.save_checkpoint(tmp_path, 1, state, {}, _metadata(model, 1))
+
+    with monkeypatch.context() as failure:
+        write_weights = checkpoints.atomic_torch_save
+
+        def disk_full(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "injected disk-full error")
+
+        def fail_optimizer(payload, path, **kwargs):
+            if Path(path).name.startswith("optim_"):
+                disk_full()
+            return write_weights(payload, path, **kwargs)
+
+        if failing_artifact == "optimizer":
+            failure.setattr(checkpoints, "atomic_torch_save", fail_optimizer)
+        else:
+            failure.setattr(checkpoints, "atomic_json_dump", disk_full)
+        with pytest.raises(RuntimeError, match="disk-full"):
+            checkpoints.save_checkpoint(tmp_path, 2, state, {}, _metadata(model, 2))
+
+    assert checkpoints.find_last_step(tmp_path) == 1
+    assert not list(tmp_path.glob("*000002*"))
+    checkpoints.save_checkpoint(tmp_path, 2, state, {}, _metadata(model, 2))
+    restored, _, _ = checkpoints.load_checkpoint(tmp_path, 2, "cpu", load_optimizer=True)
+    _assert_identical(restored, state)
 
 
 def test_numeric_checkpoint_resume_matches_fixed_input_training(tmp_path):

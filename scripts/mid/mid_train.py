@@ -94,6 +94,7 @@ from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profil
 from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
     average_gradients,
+    clip_grad_norm_and_check_,
     nonfinite_grad_flag,
     require_mapping,
 )
@@ -1293,10 +1294,11 @@ def main():
                 and (args.grad_clip_norm > 0 or args.optimizer_impl == "adamw")
                 else False
             )
+            bad_grad = False
             if args.grad_clip_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm)
+                _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
             found_nonfinite = all_ranks_nonfinite(
-                found_nonfinite,
+                found_nonfinite or bad_grad,
                 device=device,
                 distributed=is_ddp_initialized(),
             )
@@ -1334,9 +1336,11 @@ def main():
                 else False
             )
             if args.grad_clip_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm)
+                _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
+            else:
+                bad_grad = nonfinite_grad_flag(model.parameters(), device=device)
             found_nonfinite = all_ranks_nonfinite(
-                found_nonfinite or nonfinite_grad_flag(model.parameters()),
+                found_nonfinite or bad_grad,
                 device=device,
                 distributed=is_ddp_initialized(),
             )

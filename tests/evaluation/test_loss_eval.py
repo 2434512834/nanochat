@@ -47,7 +47,10 @@ def _distributed_worker(rank, rendezvous):
         counts = {}
         value = evaluate_bpb(TokenLossModel(), [(x, y)], 1, torch.tensor([0, 2, 3]), counts=counts)
         assert value == pytest.approx(2 / (5 * math.log(2)))
-        assert counts == {"input_token_slots": 9, "supervised_tokens": 3, "supervised_rows": 2}
+        assert counts == {
+            "input_token_slots": 9, "supervised_tokens": 3, "supervised_rows": 2,
+            "scored_tokens": 2, "scored_rows": 1, "scored_bytes": 5,
+        }
 
         x = torch.tensor([[2.0, 4.0]]) if rank == 0 else torch.tensor([[9.0]])
         y = torch.tensor([[1, 1]]) if rank == 0 else torch.tensor([[2]])
@@ -68,3 +71,11 @@ def test_evaluate_bpb_excludes_nonfinite_losses_at_zero_byte_targets():
     assert evaluate_bpb(
         TokenLossModel(), [(x, y)], 1, torch.tensor([0, 2]),
     ) == pytest.approx(1 / math.log(2))
+
+
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_evaluate_bpb_rejects_nonfinite_scored_loss(loss):
+    x = torch.tensor([[loss]])
+    y = torch.tensor([[1]])
+    with pytest.raises(FloatingPointError, match="non-finite loss on scored targets"):
+        evaluate_bpb(TokenLossModel(), [(x, y)], 1, torch.tensor([0, 2]))

@@ -498,14 +498,9 @@ class GPT(nn.Module):
         token_weights=None,
     ):
         """Apply the configured CE implementation through the shared LM head."""
-        loss_hidden = (
-            self.final_norm(hidden)
-            if loss_options.implementation == "liger_fused"
-            else hidden
-        )
         return compute_language_model_loss(
             self._loss_projector,
-            loss_hidden,
+            hidden,
             targets,
             loss_options,
             training=self.training,
@@ -517,6 +512,7 @@ class GPT(nn.Module):
             ),
             loss_mask=loss_mask,
             token_weights=token_weights,
+            fused_preproject=self.final_norm if loss_options.implementation == "liger_fused" else None,
         )
 
     def configure_activation_checkpointing(

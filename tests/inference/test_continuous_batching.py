@@ -91,6 +91,23 @@ def test_budget_cannot_be_smaller_than_decode_capacity():
         ContinuousBatchingEngine(None, None, max_batch_size=3, batch_token_budget=2)
 
 
+def test_slow_stream_blocks_scheduler_until_reader_drains(monkeypatch):
+    with ContinuousBatchingEngine(make_tiny_model(), TestTokenizer(), prefix_cache_entries=0) as engine:
+        waiting = Event()
+        wait = engine._wake_worker.wait
+
+        def observe_wait():
+            waiting.set()
+            return wait()
+
+        monkeypatch.setattr(engine._wake_worker, "wait", observe_wait)
+        handle = engine.submit([1, 2, 3], max_tokens=6, temperature=0)
+        assert waiting.wait(timeout=5)
+        assert handle._request.output.qsize() == 2
+        assert len(list(handle)) == 6
+        assert handle.wait(timeout=5)
+
+
 def test_budget_limits_real_prefill_forwards_and_benchmark_reports_stream_timings(monkeypatch):
     model = make_tiny_model()
     forward = model.forward
@@ -126,6 +143,8 @@ def test_budget_limits_real_prefill_forwards_and_benchmark_reports_stream_timing
         assert row["ttft_p95_sec"] > 0
         assert row["itl_p95_sec"] > 0
         assert row["stream_request_latency_p95_sec"] >= row["ttft_p95_sec"]
+        assert row["batch_latency_p95_sec"] >= 0
+        assert "request_latency_p95_sec" not in row
         assert row["runtime_stats"]["prefill_tokens"] == 14
         assert row["runtime_stats"]["batch_token_budget"] == 3
 

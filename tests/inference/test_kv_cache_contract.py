@@ -64,6 +64,33 @@ def test_prefix_cache_default_namespace_is_explicit():
     assert ("default:", (5,)) in cache.namespaced_keys
 
 
+@pytest.mark.parametrize("commit", [False, True])
+def test_append_owns_displaced_page_until_finish(commit):
+    pool = KVPagePool(num_layers=1, num_pages=2, page_size=4, num_kv_heads=1, head_dim=2)
+    key = torch.full((1, 1, 1, 2), 3.0, dtype=pool.dtype)
+    with pool.new_request() as handle, PrefixKVCache(pool, max_entries=1) as cache:
+        _append_all_layers(handle, key, key)
+        old_page, = handle.page_ids
+        cache.store([1], handle)
+        handle.prepare_append(1)
+        cache.evict_lru()
+        assert pool.available_pages == 0
+        assert pool.page_refcount(old_page) == 1
+        if commit:
+            handle.write_layer(0, key[0], key[0])
+            handle.commit_append()
+            assert handle.length == 2
+            assert pool.page_refcount(old_page) == 0
+        else:
+            handle.abort_append()
+            assert handle.length == 1
+            assert handle.page_ids == (old_page,)
+            restored, _ = materialize_paged_kv(handle, 0)
+            torch.testing.assert_close(restored, key[0])
+        assert pool.available_pages == 1
+    assert pool.available_pages == 2
+
+
 def test_page_pool_requires_boolean_clear_on_allocate():
     with pytest.raises(TypeError, match="clear_on_allocate must be a bool"):
         KVPagePool(

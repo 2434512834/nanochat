@@ -310,6 +310,64 @@ def test_sum_reduction_applies_token_weights():
     torch.testing.assert_close(loss_sum, expected)
 
 
+@pytest.mark.parametrize("implementation", ["full", "chunked", "valid_only", "chunked_valid_only", "liger_fused"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_weighted_loss_and_gradients_match_native_cross_entropy(implementation, dtype):
+    hidden = torch.tensor([[[1., 2.], [.5, -3.], [-1., 2.], [2., .5]]], dtype=dtype)
+    weight = torch.tensor([[80., -10.], [-20., 5.], [.25, .5]], dtype=dtype)
+    bias = torch.tensor([.5, -.25, 1.], dtype=dtype)
+    targets = torch.tensor([[2, -1, 0, 1]])
+    weights = torch.tensor([[.125, 2., 0., 3.]])
+
+    def run(reference):
+        h, w, b = [tensor.clone().requires_grad_() for tensor in (hidden, weight, bias)]
+        if reference:
+            logits = F.linear(h[0, [0, 3]], w, b).float()
+            cross_entropy = F.cross_entropy(logits, targets[0, [0, 3]], reduction="none")
+            valid_weights = weights[0, [0, 3]]
+            loss = (cross_entropy * valid_weights).sum() / valid_weights.sum()
+        else:
+            def project(values, *, upcast):
+                return F.linear(values, w, b).float()
+
+            loss = compute_language_model_loss(
+                project, h, targets, LossOptions(implementation=implementation, chunk_size=2),
+                training=True, token_weights=weights,
+            )
+        return (loss, *torch.autograd.grad(loss, (h, w, b)))
+
+    actual = run(False)
+    for tensor in actual:
+        assert torch.isfinite(tensor).all()
+    torch.testing.assert_close(actual, run(True))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_liger_loss_matches_native_cuda_gradients(reduction, weighted):
+    pytest.importorskip("liger_kernel")
+    torch.manual_seed(42)
+    hidden = torch.randn(1, 4, 16, device="cuda")
+    weight = torch.randn(32, 16, device="cuda")
+    targets = torch.tensor([[0, 1, -1, 2]], device="cuda")
+    weights = torch.tensor([[0.125, 2., 0., 3.]], device="cuda")
+
+    def run(implementation):
+        h = hidden.clone().requires_grad_()
+        w = weight.clone().requires_grad_()
+        loss = compute_language_model_loss(
+            lambda value, *, upcast: F.linear(value, w), h, targets,
+            LossOptions(implementation=implementation, reduction=reduction, chunk_size=2),
+            training=True, linear_weight=w, token_weights=weights if weighted else None,
+        )
+        objective = (loss * weights.flatten()).sum() if reduction == "none" else loss
+        return loss, *torch.autograd.grad(objective, (h, w))
+
+    torch.testing.assert_close(run("liger_fused"), run("full"), atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
 def test_compiled_full_loss_keeps_fixed_shape_with_varying_supervision(reduction):
     options = LossOptions(reduction=reduction, label_smoothing=0.1)

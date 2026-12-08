@@ -22,6 +22,13 @@ import torch.nn.functional as F
 from nanochat.common import COMPUTE_DTYPE
 
 
+def fit_bos_sample(tokens, context_limit, requested_tokens):
+    """Fit a diagnostic sample, keeping BOS and the most recent prompt tokens."""
+    if len(tokens) > context_limit:
+        tokens = tokens[:1] + tokens[len(tokens) - context_limit + 1:]
+    return tokens, min(requested_tokens, context_limit - len(tokens) + 1)
+
+
 # -----------------------------------------------------------------------------
 class KVCache:
     """

@@ -235,8 +235,8 @@ def _resolve_output_dir(raw_path: str) -> Path:
     path = Path(raw_path).expanduser()
     if path.is_symlink():
         raise ValueError(f"refusing to publish through symlink output directory: {path}")
-    lexical = path.absolute()
-    resolved = lexical.resolve()
+    lexical = Path(os.path.abspath(path))
+    resolved = path.resolve()
     repo_root = Path(__file__).resolve().parents[2]
     if _is_within(lexical, repo_root) or _is_within(resolved, repo_root):
         raise ValueError("prepared Parquet data must be written outside the source repository")

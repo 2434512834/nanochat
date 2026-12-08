@@ -47,7 +47,7 @@ def runtime_engine_stats(engine):
     return stats()
 
 
-SCHEMA = "nanochat.runtime_bench.v2"
+SCHEMA = "nanochat.runtime_bench.v3"
 SUPPORTED_BENCHMARK_BACKENDS = frozenset({"auto", "fa2", "fa3", "sdpa", "triton"})
 
 
@@ -235,9 +235,9 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
         "iterations": args.iterations,
         "prompt_tokens": len(prompt_tokens),
         "max_new_tokens": args.max_new_tokens,
-        "mean_latency_sec": statistics.fmean(samples),
-        "request_latency_p50_sec": percentile(samples, 0.50),
-        "request_latency_p95_sec": percentile(samples, 0.95),
+        "batch_latency_mean_sec": statistics.fmean(samples),
+        "batch_latency_p50_sec": percentile(samples, 0.50),
+        "batch_latency_p95_sec": percentile(samples, 0.95),
         "generated_tokens": total_generated,
         "tok_per_sec": total_generated / total_time if total_time > 0 else 0.0,
         "peak_vram_bytes": peak_memory_bytes(device),
@@ -479,8 +479,8 @@ def main(argv=None):
                     sweep.append(row)
                     print0(
                         f"  {row['tok_per_sec']:.2f} generated tok/s | "
-                        f"p50={row['request_latency_p50_sec']:.4f}s | "
-                        f"p95={row['request_latency_p95_sec']:.4f}s"
+                        f"batch_p50={row['batch_latency_p50_sec']:.4f}s | "
+                        f"batch_p95={row['batch_latency_p95_sec']:.4f}s"
                     )
                     close_runtime_engine(active_engine)
                     active_engine = None

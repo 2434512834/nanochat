@@ -51,7 +51,7 @@ def evaluate_bpb(
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     if counts is not None:
         input_slots = 0
-        batch_counts = torch.zeros(3, dtype=torch.int64, device=model.get_device())
+        batch_counts = torch.zeros(5, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
@@ -70,7 +70,11 @@ def evaluate_bpb(
         ).reshape(y.shape)
         safe_targets = y.masked_fill(~valid_targets, 0)
         target_bytes = token_bytes[safe_targets].masked_fill(~valid_targets, 0)
-        total_nats += loss2d.masked_fill(target_bytes == 0, 0).sum()
+        scored_targets = target_bytes > 0
+        if counts is not None:
+            batch_counts[3] += scored_targets.sum()
+            batch_counts[4] += scored_targets.any(dim=1).sum()
+        total_nats += loss2d.masked_fill(~scored_targets, 0).sum()
         total_bytes += target_bytes.sum()
     # sum reduce across all ranks
     world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -80,6 +84,8 @@ def evaluate_bpb(
     # move both to cpu, calculate bpb and return
     total_nats = total_nats.item()
     total_bytes = total_bytes.item()
+    if not math.isfinite(total_nats):
+        raise FloatingPointError("BPB evaluation measured non-finite loss on scored targets")
     if total_bytes == 0:
         raise RuntimeError(
             "BPB evaluation measured zero target bytes; check the evaluation "
@@ -89,10 +95,13 @@ def evaluate_bpb(
         batch_counts[0] = input_slots
         if world_size > 1:
             dist.all_reduce(batch_counts, op=dist.ReduceOp.SUM)
-        input_slots, supervised_tokens, supervised_rows = batch_counts.tolist()
+        input_slots, supervised_tokens, supervised_rows, scored_tokens, scored_rows = batch_counts.tolist()
         counts.update(
             input_token_slots=input_slots,
             supervised_tokens=supervised_tokens,
             supervised_rows=supervised_rows,
+            scored_tokens=scored_tokens,
+            scored_rows=scored_rows,
+            scored_bytes=total_bytes,
         )
     return total_nats / (math.log(2) * total_bytes)

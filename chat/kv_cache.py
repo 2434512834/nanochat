@@ -85,6 +85,8 @@ class AppendReservation:
 class _PendingAppend:
     reservation: AppendReservation
     old_page_ids: tuple[int, ...]
+    acquired_pages: tuple[int, ...]
+    replaced_page: int | None
     written_layers: set[int] = field(default_factory=set)
 
 
@@ -344,7 +346,6 @@ class PagedKVHandle:
 
         candidate_page_ids = list(old_page_ids)
         acquired_pages = []
-        released_shared_page = None
         try:
             if needs_cow:
                 shared_page = candidate_page_ids[-1]
@@ -356,20 +357,16 @@ class PagedKVHandle:
                 acquired_pages.append(page_id)
                 candidate_page_ids.append(page_id)
 
-            # Publish ownership only after every allocation succeeds. Until
-            # this point the handle still owns its original shared page, so a
-            # mid-allocation failure can release candidates without rebuilding
-            # externally visible state.
-            if needs_cow:
-                released_shared_page = old_page_ids[-1]
-                self.pool.release_page(released_shared_page)
-            self._page_ids = candidate_page_ids
             reservation = AppendReservation(start_pos=self.length, num_tokens=num_tokens)
-            self._pending = _PendingAppend(reservation=reservation, old_page_ids=old_page_ids)
+            # Keep ownership of the displaced page until commit. The prefix
+            # cache can evict its reference while the append is still pending.
+            self._pending = _PendingAppend(
+                reservation, old_page_ids, tuple(acquired_pages),
+                old_page_ids[-1] if needs_cow else None,
+            )
+            self._page_ids = candidate_page_ids
             return reservation
         except Exception:
-            if released_shared_page is not None:
-                self.pool.retain_page(released_shared_page)
             for page_id in reversed(acquired_pages):
                 self.pool.release_page(page_id)
             self._page_ids = list(old_page_ids)
@@ -460,6 +457,8 @@ class PagedKVHandle:
 
     def _commit_append_prevalidated(self, next_length):
         """Publish a commit after every fallible batch operation has finished."""
+        if self._pending.replaced_page is not None:
+            self.pool.release_page(self._pending.replaced_page)
         self.length = next_length
         self._pending = None
         return self.length
@@ -473,15 +472,9 @@ class PagedKVHandle:
         self._ensure_open()
         if self._pending is None:
             return
-        old_page_ids = self._pending.old_page_ids
-        current_page_ids = tuple(self._page_ids)
-        # Restore ownership before releasing current pages so a COW source page
-        # cannot transiently become free.
-        for page_id in old_page_ids:
-            self.pool.retain_page(page_id)
-        for page_id in current_page_ids:
+        for page_id in self._pending.acquired_pages:
             self.pool.release_page(page_id)
-        self._page_ids = list(old_page_ids)
+        self._page_ids = list(self._pending.old_page_ids)
         self._pending = None
 
     def _normalise_all_layers(self, tensor, name):

@@ -82,7 +82,7 @@ from nanochat.data_loaders.dataloader_checkpoint import (
     select_ranked_dataloader_state,
 )
 from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
-from chat.engine import Engine
+from chat.engine import Engine, fit_bos_sample
 from nanochat.fingerprints import (
     build_training_data_stream_identity,
     validate_training_data_stream_identity,
@@ -143,6 +143,7 @@ from nanochat.runtime.training_profile import (
 from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
     average_gradients,
+    clip_grad_norm_and_check_,
     nonfinite_grad_flag,
     optional_finite_float,
     reduce_mean_and_any,
@@ -2446,7 +2447,7 @@ def main(resources):
             f"{args.loss_chunk_size} token rows/chunk (not a Triton fused kernel)"
         )
     elif args.loss_impl == "liger_fused":
-        print0("Liger fused linear cross entropy: enabled")
+        print0("Liger fused linear cross entropy for unweighted scalar loss; native chunked CE for token weights")
     if args.bf16_linear_autocast:
         if args.loss_impl != "full" or args.activation_checkpointing:
             raise SystemExit(
@@ -3728,7 +3729,10 @@ def main(resources):
             engine = Engine(orig_model, tokenizer)  # use orig_model to avoid recompilation
             for prompt in prompts:
                 tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
-                sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
+                tokens, sample_budget = fit_bos_sample(tokens, orig_model.config.sequence_len, 16)
+                sample, _ = engine.generate_batch(
+                    tokens, num_samples=1, max_tokens=sample_budget, temperature=0,
+                )
                 print0(tokenizer.decode(sample[0]))
             model.train()
 
@@ -3929,14 +3933,17 @@ def main(resources):
             # Convert rank-averaged gradients to the global weighted token mean
             # before gradient clipping and the optimizer update.
             mean_weight_sum = all_ranks_mean_tensor(loss_weight_sum)
-            denominator = torch.where(mean_weight_sum > 0, mean_weight_sum, 1.0)
-            gradient_scale = nominal_local_tokens / denominator
+            if not bool(torch.isfinite(mean_weight_sum) & (mean_weight_sum > 0)):
+                raise FloatingPointError(
+                    f"BASE update at step {step} requires positive, finite global supervision weight"
+                )
+            gradient_scale = nominal_local_tokens / mean_weight_sum
             with torch.no_grad():
                 for parameter in model.parameters():
                     grad = parameter.grad
                     if grad is not None:
                         (grad.to_local() if fsdp2_enabled else grad).mul_(gradient_scale)
-            train_loss = train_loss_sum / denominator
+            train_loss = train_loss_sum / mean_weight_sum
         else:
             train_loss = train_loss_sum / nominal_local_tokens
         if loss_spike_threshold is not None:
@@ -3997,11 +4004,13 @@ def main(resources):
             gradients_are_synchronized = (
                 synchronize_legacy_gradients_for_clipping() if args.grad_clip_norm > 0 else False
             )
+            local_nonfinite = loss_nonfinite
             if args.grad_clip_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm)
+                _, bad_norm = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
+                local_nonfinite = local_nonfinite | bad_norm.to(device=device)
             train_loss, found_nonfinite = reduce_mean_and_any(
                 train_loss,
-                loss_nonfinite,
+                local_nonfinite,
                 world_size=ddp_world_size,
                 distributed=is_ddp_initialized(),
             )
@@ -4037,11 +4046,10 @@ def main(resources):
                 synchronize_legacy_gradients_for_clipping() if args.grad_clip_norm > 0 else False
             )
             if args.grad_clip_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm)
-            local_nonfinite = torch.logical_or(
-                loss_nonfinite,
-                nonfinite_grad_flag(model.parameters(), device=device),
-            )
+                _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
+            else:
+                bad_grad = nonfinite_grad_flag(model.parameters(), device=device)
+            local_nonfinite = loss_nonfinite | bad_grad.to(device=device)
             train_loss, found_nonfinite = reduce_mean_and_any(
                 train_loss,
                 local_nonfinite,

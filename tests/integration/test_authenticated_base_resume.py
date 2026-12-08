@@ -140,7 +140,10 @@ def test_formal_base_gate_requires_current_unicode_policy(tmp_path):
         load_verified_data_audit_snapshot(stale_path, require_p0=True)
 
 
-def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8, gqa_group_size=None):
+def _run_base(
+    root, data, audit, name, *, restart=False, interrupt=False, sequence_len=8,
+    gqa_group_size=None, extra_args=(), expected_error=None,
+):
     args = [
         "--model-tag",
         name,
@@ -209,7 +212,7 @@ def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequen
     else:
         command = [sys.executable, "-m", "scripts.base.base_train"]
     result = subprocess.run(
-        command + args,
+        command + args + list(extra_args),
         cwd=ROOT,
         env={
             **os.environ,
@@ -222,7 +225,11 @@ def _run_base(root, data, audit, name, *, restart=False, interrupt=False, sequen
         text=True,
         timeout=90,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    if expected_error is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert result.returncode != 0 and expected_error in result.stderr, result.stdout + result.stderr
+    return result
 
 
 def test_base_entrypoint_resumes_an_authenticated_corpus_without_changing_schedule(tmp_path):
@@ -244,6 +251,30 @@ def test_base_entrypoint_resumes_an_authenticated_corpus_without_changing_schedu
     for key in ("dataloader_state_by_rank", "training_data_stream", "training_contract"):
         assert key in actual_meta
         assert actual_meta[key] == expected_meta[key]
+
+
+def test_base_does_not_advance_with_zero_global_supervision(tmp_path):
+    data, audit = _build_fixture(tmp_path)
+    _run_base(
+        tmp_path, data, audit, "zero-supervision",
+        extra_args=("--early-position-loss-weight", "0", "--early-position-loss-fraction", "1"),
+        expected_error="requires positive, finite global supervision weight",
+    )
+    output = tmp_path / "base_checkpoints" / "zero-supervision"
+    assert not list(output.glob("meta_*.json"))
+
+
+def test_base_early_stop_commits_the_last_update_and_does_not_advance(tmp_path):
+    data, audit = _build_fixture(tmp_path)
+    _run_base(
+        tmp_path, data, audit, "early-stop",
+        extra_args=("--eval-every", "1", "--early-stop-patience", "1", "--early-stop-min-delta", "100"),
+    )
+    output = tmp_path / "base_checkpoints" / "early-stop"
+    metadata = json.loads((output / "meta_000002.json").read_text(encoding="utf-8"))
+    assert metadata["early_stop"]["triggered"]
+    assert metadata["early_stop"]["bad_evals"] == 1
+    assert not (output / "meta_000003.json").exists()
 
 
 def _run_stage(root, command, args, **environment):

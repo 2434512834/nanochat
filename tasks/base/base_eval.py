@@ -34,7 +34,7 @@ from tasks.base.core_eval import evaluate_task
 from nanochat.data_loaders.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.data_loaders.dataset import list_parquet_files, select_parquet_paths
 from nanochat.fingerprints import content_file_entries, content_file_set_fingerprint_from_entries
-from chat.engine import Engine
+from chat.engine import Engine, fit_bos_sample
 from tasks.eval_artifacts import (
     atomic_write_json,
     atomic_write_text,
@@ -221,6 +221,7 @@ def build_base_eval_report(
     device_type,
     manifest_info=None,
     heldout_bpb=None,
+    bpb_counts=None,
 ):
     metrics = {}
     if core_results is not None:
@@ -267,12 +268,14 @@ def build_base_eval_report(
         "conditioned_sampling": {
             "temperature": 0.0,
             "max_new_tokens": 16,
+            "context_policy": "keep_bos_and_prompt_suffix_then_cap_generation",
             "num_samples": 1,
             "seed_strategy": "base_seed_plus_prompt_index",
         },
         "unconditioned_sampling": {
             "temperature": 1.0,
             "max_new_tokens": 128,
+            "context_policy": "cap_generation_to_model_context",
             "num_samples": 8,
             "seed": args.seed,
         },
@@ -316,6 +319,8 @@ def build_base_eval_report(
         report["manifest"] = manifest_info
     if heldout_bpb is not None:
         report["heldout_bpb"] = heldout_bpb
+    if bpb_counts:
+        report["bpb_counts"] = bpb_counts
     return report
 
 
@@ -494,10 +499,11 @@ def main():
             print0("\nConditioned samples:")
             for prompt_index, prompt in enumerate(prompts):
                 tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
+                tokens, sample_budget = fit_bos_sample(tokens, sequence_len, 16)
                 sample, _ = engine.generate_batch(
                     tokens,
                     num_samples=1,
-                    max_tokens=16,
+                    max_tokens=sample_budget,
                     temperature=0,
                     seed=args.seed + prompt_index,
                 )
@@ -508,10 +514,11 @@ def main():
 
             print0("\nUnconditioned samples:")
             tokens = tokenizer("", prepend=tokenizer.get_bos_token_id())
+            tokens, sample_budget = fit_bos_sample(tokens, sequence_len, 128)
             uncond, _ = engine.generate_batch(
                 tokens,
                 num_samples=8,
-                max_tokens=128,
+                max_tokens=sample_budget,
                 temperature=1.0,
                 seed=args.seed,
             )
@@ -522,6 +529,7 @@ def main():
                 unconditioned_samples.append(sample_str)
 
     heldout_bpb = None
+    bpb_counts = {}
     # --- BPB evaluation ---
     if "bpb" in eval_modes:
         print0("\n" + "=" * 80)
@@ -554,7 +562,6 @@ def main():
             heldout_bpb = {
                 "label": args.heldout_bpb_label,
                 "data_fingerprint": content_file_set_fingerprint_from_entries(entries),
-                "evaluated_token_slots": evaluated_tokens,
             }
         for split_name in bpb_splits:
             paths = split_parquet_paths[split_name]
@@ -570,9 +577,13 @@ def main():
                 file_contracts=file_contracts,
                 data_order_seed=args.seed,
             )
-            bpb = evaluate_bpb(model, loader, steps, token_bytes)
+            counts = {}
+            bpb = evaluate_bpb(model, loader, steps, token_bytes, counts=counts)
             metric_split = "heldout" if heldout_bpb is not None else split_name
             bpb_results[metric_split] = bpb
+            bpb_counts[metric_split] = counts
+            if heldout_bpb is not None:
+                heldout_bpb["evaluated_token_slots"] = counts["input_token_slots"]
             print0(f"{metric_split} bpb: {bpb:.6f}")
 
     # --- CORE evaluation ---
@@ -628,6 +639,7 @@ def main():
             device_type=device_type,
             manifest_info=manifest_info,
             heldout_bpb=heldout_bpb,
+            bpb_counts=bpb_counts,
         )
         atomic_write_json(
             output_path,

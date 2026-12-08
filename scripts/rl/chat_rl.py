@@ -119,6 +119,7 @@ from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
     average_gradients,
     host_to_device_tensor,
+    clip_grad_norm_and_check_,
     nonfinite_grad_flag,
     require_mapping,
     require_matching,
@@ -2703,13 +2704,17 @@ def main(resources):
             if value_optimizer is not None
             else None
         )
+        grad_norm = None
         if args.grad_clip_norm > 0:
-            grad_norm = torch.nn.utils.clip_grad_norm_(trainable_parameters(), args.grad_clip_norm)
-            wandb_log({"step": update_index, "grad_norm": grad_norm.item()})
-        if all_ranks_nonfinite(has_nonfinite_grad(), device=device, distributed=ddp):
+            grad_norm, bad_grad = clip_grad_norm_and_check_(trainable_parameters(), args.grad_clip_norm)
+        else:
+            bad_grad = has_nonfinite_grad()
+        if all_ranks_nonfinite(bad_grad, device=device, distributed=ddp):
             raise FloatingPointError(
                 f"non-finite RL loss/gradient synchronized at update {update_index}"
             )
+        if grad_norm is not None:
+            wandb_log({"step": update_index, "grad_norm": grad_norm.item()})
         if args.optimizer_impl == "adamw":
             optimizer.step()
         else:

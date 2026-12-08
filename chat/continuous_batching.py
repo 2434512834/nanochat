@@ -75,8 +75,9 @@ class _Request:
 class GenerationHandle:
     """Cancelable stream returned by ``ContinuousBatchingEngine.submit``."""
 
-    def __init__(self, request):
+    def __init__(self, request, wake_worker):
         self._request = request
+        self._wake_worker = wake_worker
         self._last_emitted_at = None
         self._exhausted = False
 
@@ -98,6 +99,7 @@ class GenerationHandle:
 
     def cancel(self):
         self._request.cancelled.set()
+        self._wake_worker.set()
 
     def wait(self, timeout=None):
         return self._request.done.wait(timeout)
@@ -109,6 +111,7 @@ class GenerationHandle:
         if self._exhausted:
             raise StopIteration
         message = self._request.output.get()
+        self._wake_worker.set()
         if message is _DONE:
             self._exhausted = True
             raise StopIteration
@@ -193,6 +196,7 @@ class ContinuousBatchingEngine:
         self.prefix_cache = PrefixKVCache(self.pool, max_entries=prefix_cache_entries)
         self._pending = Queue(maxsize=max_pending_requests)
         self._stop = Event()
+        self._wake_worker = Event()
         # Linearizes request admission against shutdown. Without this lock a
         # submitter can observe ``_closed == False``, lose the race to close(),
         # and enqueue behind the stop sentinel after the worker's final drain.
@@ -422,7 +426,8 @@ class ContinuousBatchingEngine:
                     "continuous batching pending queue is full"
                 ) from exc
             self._bump("submitted")
-        return GenerationHandle(request)
+            self._wake_worker.set()
+        return GenerationHandle(request, self._wake_worker)
 
     def submit_batch(self, token_rows, *, seed=42, defer_release=False, **kwargs):
         """Admit independently seeded requests behind one release barrier.
@@ -458,6 +463,7 @@ class ContinuousBatchingEngine:
             handle._request.submitted_at = batch_started
         if not defer_release:
             barrier.set()
+            self._wake_worker.set()
         return handles
 
     @staticmethod
@@ -477,6 +483,7 @@ class ContinuousBatchingEngine:
         for handle in handles:
             handle._request.submitted_at = released_at
         barrier.set()
+        handles[0]._wake_worker.set()
         return released_at
 
     def generate(self, tokens, num_samples=1, **kwargs):
@@ -529,6 +536,7 @@ class ContinuousBatchingEngine:
         terminal_seen = set()
 
         def consume(index, message):
+            self._wake_worker.set()
             handle = handles[index]
             if message is _DONE:
                 pending.discard(index)
@@ -944,6 +952,8 @@ class ContinuousBatchingEngine:
             for request in snapshot
             if request.phase == "prefill" and not request.cancelled.is_set()
         ]
+        if not decode_ready and not prefill_ready:
+            return False
         prefill = None
         if prefill_ready:
             index = self._prefill_cursor % len(prefill_ready)
@@ -959,12 +969,12 @@ class ContinuousBatchingEngine:
         ):
             try:
                 if self._try_hybrid_batch(decode_ready, prefill):
-                    return
+                    return True
             except Exception as exc:
                 # Once the mixed forward commits, replaying would append KV twice.
                 for request in [*decode_ready, prefill]:
                     self._finish(request, error=exc)
-                return
+                return True
 
         try:
             self._decode_with_page_backpressure(decode_ready)
@@ -977,12 +987,16 @@ class ContinuousBatchingEngine:
                 self._prefill_one_chunk(prefill, self.batch_token_budget - len(decode_ready))
             except Exception as exc:
                 self._finish(prefill, error=exc)
+        return True
 
     def _worker_main(self):
         with self._stats_lock:
             self._stats["worker_thread_id"] = get_ident()
         try:
             while not self._stop.is_set():
+                # Clear before testing readiness so concurrent notifications
+                # remain visible when the worker decides it needs to wait.
+                self._wake_worker.clear()
                 if not self._active_snapshot():
                     try:
                         first = self._pending.get(timeout=0.05)
@@ -1010,19 +1024,8 @@ class ContinuousBatchingEngine:
                         self._finish(request, cancelled=True)
 
                 snapshot = self._active_snapshot()
-                if snapshot and all(
-                    request.phase == "pending"
-                    and request.admission_barrier is not None
-                    and not request.admission_barrier.is_set()
-                    for request in snapshot
-                ):
-                    # Deferred admission is normally only a few microseconds,
-                    # but it must not turn a caller-controlled delay into a
-                    # full-core scheduler spin.
-                    snapshot[0].admission_barrier.wait(timeout=0.001)
-                    continue
-
-                self._run_scheduled_batches(snapshot)
+                if snapshot and not self._run_scheduled_batches(snapshot):
+                    self._wake_worker.wait()
         finally:
             for request in self._active_snapshot():
                 self._finish(request, cancelled=True)
@@ -1039,6 +1042,7 @@ class ContinuousBatchingEngine:
             if not self._closed:
                 self._closed = True
                 self._stop.set()
+                self._wake_worker.set()
                 # The worker's bounded queue read wakes every 50ms. The stop
                 # event is sufficient, and unlike a sentinel it cannot block
                 # shutdown while this lifecycle lock is held and the queue is

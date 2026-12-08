@@ -132,6 +132,24 @@ def test_local_sft_loads_single_json_dialogue(tmp_path, record):
     ]
 
 
+@pytest.mark.parametrize(
+    "field,aliases",
+    [
+        ("prompt", {"question": "A different question"}),
+        ("completion", {"answer": "A different answer"}),
+        ("instruction", {"instruction": "One", "任务": "Two"}),
+        ("input", {"input": "One", "context": "Two"}),
+    ],
+)
+def test_flat_sft_rejects_conflicting_aliases(field, aliases):
+    from nanochat.post_training.sft_records import normalize_record
+
+    record = {"prompt": "Question", "completion": "Answer"}
+    with pytest.raises(ValueError, match=f"conflicting aliases for {field}"):
+        normalize_record({**record, **aliases})
+    assert normalize_record({**record, "question": "Question", "answer": "Answer"}) == normalize_record(record)
+
+
 def test_local_sft_rejects_empty_turns_and_conflicting_aliases():
     messages = [
         {"role": "user", "content": "question"},

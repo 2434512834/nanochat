@@ -9,6 +9,17 @@ import pytest
 from data.base import prepare_pretrain_data as prepare
 
 
+def test_relative_parquet_output_can_leave_repository(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(prepare, "__file__", str(repo / "data" / "base" / "prepare_pretrain_data.py"))
+
+    assert prepare._resolve_output_dir("../parquet") == tmp_path / "parquet"
+    with pytest.raises(ValueError, match="outside the source repository"):
+        prepare._resolve_output_dir("../repo/parquet")
+
+
 @pytest.mark.parametrize(
     ("suffix", "raw", "mode", "expected"),
     [

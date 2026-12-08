@@ -1,7 +1,7 @@
 """Loss configuration and memory-aware language-model loss implementations."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
@@ -258,6 +258,7 @@ def compute_language_model_loss(
     linear_bias=None,
     loss_mask=None,
     token_weights=None,
+    fused_preproject=None,
 ):
     """Compute configured CE loss using ``project`` as the vocabulary head."""
     if targets.dtype != torch.long:
@@ -289,16 +290,18 @@ def compute_language_model_loss(
     )
 
     if options.implementation == "liger_fused":
-        return _liger_fused_linear_cross_entropy(
-            project,
-            hidden,
-            targets,
-            options,
-            valid,
-            linear_weight=linear_weight,
-            linear_bias=linear_bias,
-            weights=flat_weights,
-        )
+        # Liger 0.8.0 computes a single LM-head weight gradient in forward.
+        # Its unreduced backward cannot apply distinct upstream token weights
+        # to that aggregate. Use native chunked CE whenever that is required.
+        if flat_weights is not None or options.reduction == "none":
+            options = replace(options, implementation="chunked_valid_only")
+        else:
+            return _liger_fused_linear_cross_entropy(
+                hidden, targets, options, valid,
+                linear_weight=linear_weight,
+                linear_bias=linear_bias,
+                preproject=fused_preproject,
+            )
 
     if flat_loss_mask is not None or flat_weights is not None:
         flat_targets = flat_targets.masked_fill(~valid, options.ignore_index)
@@ -323,9 +326,9 @@ def compute_language_model_loss(
         # NaN/Inf activations in the LM-head weight gradient.
         logits = project(flat_hidden.masked_fill(~valid[:, None], 0), upcast=True)
         all_losses = _unreduced_loss(logits, flat_targets, options)
-        if torch.compiler.is_compiling() and flat_weights is None and not options.z_loss_coeff:
-            # Cross-entropy has already zeroed ignored rows. Keep the token
-            # dimension static so the compiled reduction avoids aten.nonzero.
+        if flat_weights is None and not options.z_loss_coeff:
+            # Cross-entropy has already zeroed ignored rows. Reduce directly
+            # without compacting valid rows or scattering the result back.
             if options.reduction == "none":
                 return all_losses.float()
             return _reduce(all_losses, valid, options.reduction)
@@ -335,7 +338,6 @@ def compute_language_model_loss(
 
 
 def _liger_fused_linear_cross_entropy(
-    project,
     hidden,
     targets,
     options,
@@ -343,11 +345,10 @@ def _liger_fused_linear_cross_entropy(
     *,
     linear_weight=None,
     linear_bias=None,
-    weights=None,
+    preproject=None,
 ):
     if float(options.label_smoothing) != 0.0 or float(options.z_loss_coeff) != 0.0:
         raise ValueError("liger_fused does not support label_smoothing or z_loss_coeff")
-    del project
     if linear_weight is None:
         raise ValueError("liger_fused requires the LM-head weight")
     if linear_bias is not None:
@@ -356,16 +357,17 @@ def _liger_fused_linear_cross_entropy(
     flat_targets = targets.reshape(-1)
     loss_hidden = flat_hidden[valid]
     loss_targets = flat_targets[valid]
+    if preproject is not None:
+        loss_hidden = preproject(loss_hidden)
     loss_weight = (
         linear_weight
         if linear_weight.dtype == loss_hidden.dtype
         else linear_weight.to(dtype=loss_hidden.dtype)
     )
-    valid_weights = None if weights is None else weights[valid]
     if loss_targets.numel() == 0:
         # Keep zero gradients connected to both the hidden states and LM head.
         empty = F.linear(loss_hidden, loss_weight).float().sum(dim=-1)
-        return _reduce(empty, valid, options.reduction, valid_weights)
+        return _reduce(empty, valid, options.reduction)
     try:
         from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
     except ImportError as exc:
@@ -374,22 +376,12 @@ def _liger_fused_linear_cross_entropy(
         ) from exc
     loss_fn = LigerFusedLinearCrossEntropyLoss(
         ignore_index=options.ignore_index,
-        reduction="none",
+        reduction=options.reduction,
     )
     # liger-kernel==0.8.0 defines forward(lin_weight, _input, target, bias=None).
     # Do not retry on a broad TypeError: a TypeError raised inside the Triton
     # implementation is a real kernel failure and must remain visible.
-    token_losses = loss_fn(loss_weight, loss_hidden, loss_targets)
-    if token_losses.ndim == 0:
-        raise RuntimeError("Liger fused CE returned a scalar despite reduction='none'")
-    if token_losses.numel() != loss_targets.numel():
-        raise RuntimeError(
-            "Liger fused CE token count mismatch: "
-            f"got {token_losses.numel()} losses for {loss_targets.numel()} targets"
-        )
-    # Keep the public loss contract aligned with the ordinary upcast
-    # projection path. Some Liger/kernel versions return token losses in the
-    # activation dtype, which makes BF16 reduction needlessly lossy and changes
-    # the scalar dtype based on the available accelerator.
-    token_losses = token_losses.float()
-    return _reduce(token_losses, valid, options.reduction, valid_weights)
+    loss = loss_fn(loss_weight, loss_hidden, loss_targets)
+    if loss.ndim != 0:
+        raise RuntimeError("Liger fused CE did not return a scalar for the requested reduction")
+    return loss.float()

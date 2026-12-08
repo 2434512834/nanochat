@@ -229,9 +229,9 @@ def normalize_messages(raw_messages, source="<record>", text_profile=DEFAULT_SFT
 
 def normalize_prompt_completion(record, source="<record>", text_profile=DEFAULT_SFT_TEXT_PROFILE):
     text_profile = validate_text_profile(text_profile)
-    prompt = first_present(record, PROMPT_KEYS)
-    instruction = first_present(record, INSTRUCTION_KEYS)
-    optional_input = first_present(record, INPUT_KEYS)
+    prompt = _unambiguous_value(record, PROMPT_KEYS, source=source, field="prompt")
+    instruction = _unambiguous_value(record, INSTRUCTION_KEYS, source=source, field="instruction")
+    optional_input = _unambiguous_value(record, INPUT_KEYS, source=source, field="input")
     body = ""
     if prompt is None and instruction is not None:
         if not isinstance(instruction, str):
@@ -242,8 +242,8 @@ def normalize_prompt_completion(record, source="<record>", text_profile=DEFAULT_
         if optional_input:
             body = _normalize_sft_text(optional_input, source=f"{source}: input", profile=text_profile)
     elif prompt is None:
-        prompt = first_present(record, INPUT_KEYS)
-    completion = first_present(record, OUTPUT_KEYS)
+        prompt = optional_input
+    completion = _unambiguous_value(record, OUTPUT_KEYS, source=source, field="completion")
     if not isinstance(prompt, str):
         raise ValueError(f"{source}: prompt_completion record needs string prompt/question/input")
     if not isinstance(completion, str):

@@ -62,6 +62,34 @@ def test_gpt_optimizers_exclude_frozen_parameters():
         assert {id(p) for group in optimizer.param_groups for p in group["params"]} == expected
 
 
+def test_adamw_weighted_large_batch_matches_accumulated_microbatches():
+    torch.manual_seed(42)
+    model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=1, n_head=2, n_kv_head=1, n_embd=16))
+    model.init_weights(embedding_dtype=torch.float32)
+    model.compute_dtype = torch.float32
+    x = torch.randint(32, (3, 8))
+    y = torch.randint(32, (3, 8))
+    y[0, 1:] = -1
+    y[2, 3:] = -1
+    weights = torch.arange(1, 25, dtype=torch.float32).reshape(3, 8) / 4
+    denominator = weights.masked_fill(y == -1, 0).sum()
+
+    def train(slices):
+        candidate = copy.deepcopy(model)
+        optimizer = build_adamw_optimizer(candidate, lr=0.001)
+        for rows in slices:
+            loss = candidate(x[rows], y[rows], loss_reduction="sum", token_weights=weights[rows])
+            (loss / denominator).backward()
+        gradients = [parameter.grad.clone() for parameter in candidate.parameters()]
+        optimizer.step()
+        return gradients, candidate.state_dict()
+
+    expected_gradients, expected_weights = train([slice(0, 3)])
+    actual_gradients, actual_weights = train([slice(0, 1), slice(1, 3)])
+    torch.testing.assert_close(actual_gradients, expected_gradients, atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(actual_weights, expected_weights, atol=2e-6, rtol=1e-5)
+
+
 def test_muon_resume_preserves_fp32_adamw_moments_on_bf16_parameter():
     param = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
     optimizer = MuonAdamW([{"params": [param], "kind": "adamw"}], compile_step=False)

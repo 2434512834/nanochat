@@ -18,7 +18,7 @@ Required for chat profiles: set NANOCHAT_DIALOGUE_INPUT and NANOCHAT_DIALOGUE_VA
 Optional:
   NANOCHAT_TOKENIZER_TYPE     bpe (default) or word (local experiment)
   NANOCHAT_TOKENIZER_DIR      Copy an existing tokenizer bundle (manifest and tokenizer audit then optional)
-  NANOCHAT_EXPECTED_VOCAB_SIZE  Explicit BPE train target and required size of any imported bundle
+  NANOCHAT_EXPECTED_VOCAB_SIZE  BPE vocabulary size (CUDA profiles require 13000; CPU smoke may override)
   NANOCHAT_TOKENIZER_EVAL_MANIFEST  Independent quality-gate evaluation manifest (required for BPE)
   NANOCHAT_REQUIRE_MATH_CONTEXT    Require math atomic/context checks (default: 0)
   NANOCHAT_BASE_AUDIT         Reuse a P0 audit bound to the selected tokenizer and BASE data
@@ -50,13 +50,13 @@ device=cuda
 workers=1
 mode=chat
 case "$profile" in
-    speedrun) workers=8; depth=24; seq=2048; batch=4; accumulation=4; steps=3000; sft_steps=300; vocab=32768; chars=2000000000 ;;
+    speedrun) workers=8; depth=24; seq=2048; batch=4; accumulation=4; steps=3000; sft_steps=300; vocab=13000; chars=2000000000 ;;
     4060) depth=6; seq=512; batch=1; accumulation=8; steps=500; sft_steps=50; vocab=13000; chars=100000000 ;;
     3090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=13000; chars=500000000 ;;
-    a800) depth=18; seq=2048; batch=4; accumulation=8; steps=1600; sft_steps=160; vocab=32768; chars=1000000000 ;;
+    a800) depth=18; seq=2048; batch=4; accumulation=8; steps=1600; sft_steps=160; vocab=13000; chars=1000000000 ;;
     runcpu) device=cpu; depth=4; seq=256; batch=1; accumulation=4; steps=100; sft_steps=20; vocab=4096; chars=20000000 ;;
     miniseries|scaling_laws)
-        mode="$profile"; workers=8; seq=2048; batch=2; accumulation=4; vocab=32768; chars=2000000000 ;;
+        mode="$profile"; workers=8; seq=2048; batch=2; accumulation=4; vocab=13000; chars=2000000000 ;;
     *) echo "Unknown launcher profile: $profile" >&2; exit 2 ;;
 esac
 case "$profile" in
@@ -86,7 +86,13 @@ if [[ -n "${NANOCHAT_EXPECTED_VOCAB_SIZE:-}" ]]; then
         echo 'NANOCHAT_EXPECTED_VOCAB_SIZE requires the BPE tokenizer' >&2
         exit 2
     fi
+    if [[ "$device" == cuda && "$NANOCHAT_EXPECTED_VOCAB_SIZE" != 13000 ]]; then
+        echo 'CUDA BPE profiles require a vocabulary of 13000' >&2
+        exit 2
+    fi
     vocab="$NANOCHAT_EXPECTED_VOCAB_SIZE"
+fi
+if [[ "$NANOCHAT_TOKENIZER_TYPE" == bpe ]]; then
     reuse_vocab_args+=(--expected-vocab-size "$vocab")
 fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"

@@ -58,6 +58,14 @@ def nonfinite_grad_flag(parameters, *, device=None):
     return torch.zeros((), dtype=torch.bool, device=device)
 
 
+def clip_grad_norm_and_check_(parameters, max_norm):
+    """Return the pre-clip norm and a device flag for the rank-wide update guard."""
+    norm = torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+    if hasattr(norm, "to_local"):
+        norm = norm.to_local()
+    return norm, ~torch.isfinite(norm)
+
+
 def reduce_mean_and_any(
     value,
     local_bad,

@@ -70,6 +70,7 @@ from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
     average_gradients,
     host_to_device_tensor,
+    clip_grad_norm_and_check_,
     nonfinite_grad_flag,
     optional_finite_float,
     require_mapping,
@@ -1320,22 +1321,25 @@ if __name__ == "__main__":
             metrics = train_microbatch(micro, micro_valid, micro_indices, loss_scale=scale)
             micro_metrics.append(metrics)
 
-        found_nonfinite = all_ranks_nonfinite(
-            any(not math.isfinite(item["loss"]) for item in micro_metrics) or has_nonfinite_grad(),
-            device=device,
-            distributed=ddp,
-        )
-        if found_nonfinite:
-            raise FloatingPointError(f"non-finite DPO loss/gradient synchronized at step {step}")
-
         gradients_are_synchronized = ddp and (args.grad_clip_norm > 0 or args.optimizer_impl == "adamw")
         if gradients_are_synchronized:
             sync_gradients_for_clipping()
         grad_norm = None
         if args.grad_clip_norm > 0:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
+            grad_norm, bad_grad = clip_grad_norm_and_check_(
                 policy_model.parameters(), args.grad_clip_norm
-            ).item()
+            )
+        else:
+            bad_grad = has_nonfinite_grad()
+        found_nonfinite = all_ranks_nonfinite(
+            any(not math.isfinite(item["loss"]) for item in micro_metrics) or bad_grad,
+            device=device,
+            distributed=ddp,
+        )
+        if found_nonfinite:
+            raise FloatingPointError(f"non-finite DPO loss/gradient synchronized at step {step}")
+        if grad_norm is not None:
+            grad_norm = grad_norm.item()
         if args.optimizer_impl == "adamw":
             optimizer.step()
         else:

@@ -1955,12 +1955,32 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
 def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
     if step == "best":
         return _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, rank)
+    suffix = _checkpoint_suffix(step)
+    marker = os.path.join(checkpoint_dir, f"meta_{suffix}.json")
+    published = {}
+    try:
+        return _save_numeric_checkpoint(
+            checkpoint_dir, step, model_data, optimizer_data, meta_data, rank, suffix, published,
+        )
+    except BaseException:
+        # A handled failure can leave individually published tensors behind.
+        # Remove only files this attempt wrote and only before metadata commit.
+        if not os.path.lexists(marker):
+            for path, identity in published.items():
+                try:
+                    if lstat_checkpoint_file_identity(path, "uncommitted checkpoint artifact") == identity:
+                        os.unlink(path)
+                except (OSError, ValueError) as exc:
+                    logger.warning("Could not clean up uncommitted checkpoint artifact %s: %s", path, exc)
+        raise
+
+
+def _save_numeric_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank, suffix, published):
     if not isinstance(meta_data, Mapping) or meta_data.get("step") != step:
         raise ValueError(
             "numeric checkpoint metadata step must exactly match the path selector: "
             f"metadata={getattr(meta_data, 'get', lambda *_: None)('step')!r}, path={step!r}"
         )
-    suffix = _checkpoint_suffix(step)
     distributed, world_size = _checkpoint_collective_context()
     actual_rank = _checkpoint_rank(distributed)
     rank_error = None
@@ -2043,6 +2063,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
             os.makedirs(checkpoint_dir, exist_ok=True)
             model_path = os.path.join(checkpoint_dir, f"model_{suffix}.pt")
             atomic_torch_save(model_data, model_path, allow_replace=False)
+            published[model_path] = lstat_checkpoint_file_identity(model_path, "new model artifact")
             logger.info(f"Saved model parameters to: {model_path}")
         except BaseException as exc:
             model_error = f"{type(exc).__name__}: {exc}"
@@ -2059,6 +2080,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
             os.makedirs(checkpoint_dir, exist_ok=True)
             optimizer_path = os.path.join(checkpoint_dir, f"optim_{suffix}_rank{rank:d}.pt")
             atomic_torch_save(optimizer_data, optimizer_path, allow_replace=False)
+            published[optimizer_path] = lstat_checkpoint_file_identity(optimizer_path, "new optimizer artifact")
             logger.info(f"Saved optimizer state to: {optimizer_path}")
         except BaseException as exc:
             optimizer_error = f"rank {rank}: {type(exc).__name__}: {exc}"
