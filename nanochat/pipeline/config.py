@@ -58,7 +58,7 @@ def output_path(value):
     if not isinstance(value, str) or "\\" in value or ":" in value:
         raise ValueError(f"invalid relative artifact path {value!r}")
     path = Path(value)
-    if path.is_absolute() or not path.parts or ".." in path.parts or path.parts[0] != "work":
+    if path.is_absolute() or len(path.parts) < 2 or ".." in path.parts or path.parts[0] != "work":
         raise ValueError(f"artifact path must be inside work/: {value!r}")
     return path
 
@@ -130,4 +130,8 @@ def validate(config):
                 if role not in (outputs if prefix.startswith("output") else inputs):
                     raise ValueError(f"{stage_id}: unknown argument reference {arg}")
         graph[stage_id] = sorted(dependencies)
+    for path in produced:
+        for parent in path.parents:
+            if parent in produced:
+                raise ValueError(f"artifact paths overlap: {parent} and {path}")
     return config, list(TopologicalSorter(graph).static_order())

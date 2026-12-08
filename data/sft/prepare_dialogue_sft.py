@@ -19,7 +19,7 @@ from nanochat.post_training.sft_records import normalize_record
 from nanochat.data_quality.text_cleaning import semantic_text_key
 from nanochat.data_quality.data_safety import BLOCKING_CATEGORIES, BLOCKING_SEVERITIES, scan_text_safety
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
-from nanochat.report_artifacts import atomic_write_json
+from nanochat.report_artifacts import atomic_write_json, publish_new_directory
 from nanochat.post_training.sft_contexts import supervised_contexts
 
 HAN = regex.compile(r"\p{Script=Han}")
@@ -278,7 +278,7 @@ def prepare(
             "split": {"method": "explicit", "validation_inputs": [str(path) for path in val_inputs]},
         }
         atomic_write_json(stage / "preparation.json", report, pretty=True)
-        stage.rename(output)
+        publish_new_directory(stage, output)
     return report
 
 

@@ -30,7 +30,7 @@ from data.raw_records import (
 from nanochat.data_quality.text_policy import BASE_DIALOGUE_POLICY
 from nanochat.data_quality.text_validation import text_validation_identity
 from nanochat.fingerprints import canonical_json_sha256, sha256_file, strict_json_loads
-from nanochat.report_artifacts import atomic_write_json
+from nanochat.report_artifacts import atomic_write_json, publish_new_directory
 
 DEFAULT_OUTPUT_ROOT = Path("artifacts/base_dialogue/cleaned")
 SOURCE_FORMATS = ("auto", "lccc", "belle", "wildchat", "oasst", "sharegpt")
@@ -253,7 +253,7 @@ def prepare(inputs, output, *, source_format, val_inputs, seed=42, review_messag
         }, pretty=True)
         if output.exists() or output.is_symlink():
             raise FileExistsError(f"output directory already exists: {output}")
-        stage.rename(output)
+        publish_new_directory(stage, output)
     return report
 
 

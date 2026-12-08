@@ -358,20 +358,70 @@ def run(sources, report_dir, *, output=None, approved_report=None, tokenizer=Non
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "dry-run", "apply"))
-    parser.add_argument("--source", nargs=3, action="append", required=True,
+    parser.add_argument("mode", choices=("audit", "dry-run", "apply", "rebuild", "verify", "release-check", "near"))
+    parser.add_argument("--source", nargs=3, action="append",
                         metavar=("NAMESPACE", "SPLIT", "PATH"))
-    parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--report-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--approved-report", type=Path)
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--context", type=int, default=512)
     parser.add_argument("--language-policy", choices=tuple(LANGUAGE_POLICIES), default="mixed-zh-en")
+    parser.add_argument("--full", action="store_true", help="check LCCC-base counts or re-scan the candidate")
+    parser.add_argument("--workers", type=int, default=1, help="bounded CPU scan workers for rebuild")
+    parser.add_argument("--candidate-dir", type=Path, help="existing candidate to verify")
+    parser.add_argument("--loader-sample", type=int, default=128)
     args = parser.parse_args(argv)
+    if not 1 <= args.workers <= 32:
+        parser.error("--workers must be in [1, 32]")
+    if args.mode == "near":
+        from data.sft.dialogue_near import candidate_rows, raw_rows, review
+
+        if not args.report_dir or bool(args.source) == bool(args.candidate_dir):
+            parser.error("near requires --report-dir and exactly one of --source or --candidate-dir")
+        if args.candidate_dir:
+            files = [args.candidate_dir / "cleaned" / f"{split}.jsonl" for split in ("train", "val", "test")]
+            rows = candidate_rows(args.candidate_dir)
+            scope = "cleaned_candidate"
+        else:
+            inputs = [Source(namespace, split, Path(path)) for namespace, split, path in args.source]
+            files = [source.path for source in inputs]
+            rows = raw_rows(inputs, workers=args.workers)
+            scope = "supplied_raw_sources"
+        print(json.dumps(review(rows, args.report_dir, input_paths=files, scope=scope),
+                         ensure_ascii=False, sort_keys=True))
+        return 1
+    if args.mode in {"verify", "release-check"}:
+        from data.sft.dialogue_release import verify_candidate
+
+        if not args.candidate_dir or args.loader_sample < 1:
+            parser.error("--candidate-dir and a positive --loader-sample are required")
+        verified = verify_candidate(args.candidate_dir, loader_sample=args.loader_sample,
+                                    full=args.full, workers=args.workers)
+        if args.report_dir:
+            atomic_write_json(args.report_dir / "verification.json", verified, pretty=True)
+        print(json.dumps(verified, ensure_ascii=False, sort_keys=True))
+        return int(args.mode == "release-check" and verified["overall_release_gate"] != "PASS")
+    if not args.source:
+        parser.error("provide at least one --source")
+    sources = [Source(namespace, split, Path(path)) for namespace, split, path in args.source]
+    if args.mode == "rebuild":
+        from data.sft.dialogue_release import EXPECTED_LCCC, rebuild
+
+        if not args.output_dir:
+            parser.error("rebuild requires --output-dir for the versioned candidate")
+        try:
+            report = rebuild(sources, args.output_dir, workers=args.workers,
+                             expected=EXPECTED_LCCC if args.full else None)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report["gates"], ensure_ascii=False, sort_keys=True))
+        return int(report["gates"]["overall_release_gate"] != "PASS")
+    if not args.report_dir or args.full or args.workers != 1:
+        parser.error("legacy modes require --report-dir; --full/--workers are for rebuild")
     if (args.mode == "apply") != (args.output_dir is not None):
         parser.error("--output-dir is required only for apply")
     tokenizer = load_tokenizer_from_dir(args.tokenizer_dir)[0] if args.tokenizer_dir else None
-    sources = [Source(namespace, split, Path(path)) for namespace, split, path in args.source]
     report = run(sources, args.report_dir, output=args.output_dir, approved_report=args.approved_report,
                  tokenizer=tokenizer, context=args.context, language_policy=args.language_policy,
                  preview_repairs=args.mode == "dry-run")

@@ -46,6 +46,14 @@ class PipelineTests(unittest.TestCase):
                                    "--root", str(root), "--run-id", "smoke"]), 0)
         self.assertFalse(root.exists())
 
+    def test_graph_rejects_artifact_directories_used_as_files(self):
+        second = stage()
+        for path, message in (("work", "inside work/"), ("work/result/child", "artifact paths overlap")):
+            with self.subTest(path=path):
+                second["outputs"]["result"] = path
+                with self.assertRaisesRegex(ValueError, message):
+                    validate(self.config({"first": stage(), "second": second}))
+
     @unittest.skipUnless(os.name == "posix", "executor uses a POSIX process-group lease")
     def test_real_process_dag_and_committed_output_verification(self):
         fixture = self.root / "pipeline_fixture.py"

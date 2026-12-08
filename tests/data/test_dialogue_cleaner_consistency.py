@@ -2,9 +2,10 @@ import json
 
 import pytest
 
-from data.base import profile_base_dialogue
+from data.base import prepare_base_dialogue, profile_base_dialogue
 from data.base.dialogue_cleaner import DialogueCleaner
 from data.base.prepare_base_dialogue import prepare
+from data.sft import prepare_dialogue_sft
 
 
 def dialogue(prompt, answer="可以，先看说明。", followup="下一步呢？"):
@@ -18,6 +19,36 @@ def dialogue(prompt, answer="可以，先看说明。", followup="下一步呢�
 
 def write_records(path, records):
     path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+
+@pytest.mark.parametrize("module", [prepare_base_dialogue, prepare_dialogue_sft])
+def test_dialogue_publication_refuses_directory_created_during_finalization(tmp_path, monkeypatch, module):
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    write_records(train, [dialogue("训练问题")])
+    write_records(val, [dialogue("验证问题")])
+    output = tmp_path / "published"
+    write_json = module.atomic_write_json
+
+    def create_destination(path, data, **kwargs):
+        result = write_json(path, data, **kwargs)
+        if not output.exists():
+            output.mkdir()
+        return result
+
+    monkeypatch.setattr(module, "atomic_write_json", create_destination)
+    with pytest.raises(FileExistsError):
+        module.prepare([train], output, source_format="auto", val_inputs=[val])
+    assert output.is_dir() and not list(output.iterdir())
+
+
+def test_sft_reports_non_string_truncation_as_invalid_row(tmp_path):
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    bad = {**dialogue("错误选项"), "sft_options": {"truncation": []}}
+    write_records(train, [bad, dialogue("训练问题")])
+    write_records(val, [dialogue("验证问题")])
+    report = prepare_dialogue_sft.prepare([train], tmp_path / "published", val_inputs=[val])
+    assert report["counts"]["invalid_conversation"] == 1
+    assert report["counts"]["train"] == 1
 
 
 def simulate(train, val, output, policy=None):

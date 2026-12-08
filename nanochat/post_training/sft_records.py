@@ -91,7 +91,7 @@ def normalize_sft_options(options, source="<record>"):
     if unsupported:
         raise ValueError(f"{source}: unsupported sft_options fields: {', '.join(unsupported)}")
     truncation = options.get("truncation", "truncate")
-    if truncation not in {"truncate", "error"}:
+    if not isinstance(truncation, str) or truncation not in {"truncate", "error"}:
         raise ValueError(f"{source}: sft_options.truncation must be 'truncate' or 'error'")
     normalized = {"truncation": truncation}
     if "source" in options:

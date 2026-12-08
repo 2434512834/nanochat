@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 from nanochat.fingerprints import stable_file_snapshot, require_unchanged_file_snapshot
+from nanochat.report_artifacts import publish_new_directory
 from nanochat.tokenizer.tokenizer import load_tokenizer_from_dir, resolve_tokenizer_dir
 
 
@@ -33,9 +34,7 @@ def reuse_tokenizer(source, output, *, expected_vocab_size=None):
             raise RuntimeError("Copied tokenizer fingerprint differs from source")
         for name, expected in identities.items():
             require_unchanged_file_snapshot(source / name, expected)
-        if output.exists() or output.is_symlink():
-            raise FileExistsError(f"Tokenizer destination already exists: {output}")
-        staging.rename(output)
+        publish_new_directory(staging, output)
     return original.semantic_fingerprint
 
 

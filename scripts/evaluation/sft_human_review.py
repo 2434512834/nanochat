@@ -10,7 +10,7 @@ from statistics import mean
 from tempfile import TemporaryDirectory
 
 from nanochat.fingerprints import canonical_json_sha256, strict_json_loads
-from nanochat.report_artifacts import atomic_write_json
+from nanochat.report_artifacts import atomic_write_json, publish_new_directory
 from scripts.evaluation.review_statistics import correlations, grouped_interval, kappa, ordinal_alpha
 
 DIMENSIONS = {
@@ -102,7 +102,7 @@ def export_pairs(report_path, output, seed):
         stage.mkdir()
         atomic_write_json(stage / "review.json", bundle)
         atomic_write_json(stage / "private-key.json", private)
-        stage.rename(output)
+        publish_new_directory(stage, output)
 
 
 def _load_reviews(files, private):
