@@ -16,6 +16,7 @@ WORKBOOKS = {
     "duplication_analysis.xlsx", "source_distribution.xlsx", "tokenizer_statistics.xlsx",
 }
 REPORT_FILES = WORKBOOKS | {"profile.json", "abnormal_samples.jsonl"}
+EXCEL_MAX_ROWS = 1_048_576
 
 
 def workbook(path, tables):
@@ -49,7 +50,7 @@ def workbook(path, tables):
             sheet = sheet_for(part)
             index = 1
             for row in rows:
-                if index == 1_048_576:
+                if index == EXCEL_MAX_ROWS:
                     finish_sheet(sheet, index - 1)
                     part += 1
                     sheet = sheet_for(part)

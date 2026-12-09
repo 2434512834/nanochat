@@ -11,6 +11,7 @@ from data.base import profile_base_dialogue as profiler
 from data.base.dialogue_language_composition import LANGUAGE_COLUMNS, LanguageComposition
 from data.base.dialogue_profile_quality import language_detector
 from data.base.dialogue_profile_reader import array_items, iter_profile_records
+from data.base import dialogue_profile_report
 from data.base.dialogue_profile_signals import Signals
 from nanochat.fingerprints import sha256_file
 
@@ -167,6 +168,13 @@ def language_composition():
     ("Please explain this model.\n\nОчень длинное предложение о хорошей погоде.", "english other_language multilingual", "ru"),
     ("Bonjour, je voudrais réserver une table. Очень длинное предложение о хорошей погоде.",
      "other_language multilingual", "fr ru"),
+    ("Der Unterricht beginnt heute etwas später, weil der Lehrer krank ist.", "other_language", "de"),
+    ("Me gustaría saber cuándo empieza la próxima clase.", "other_language", "es"),
+    ("Gostaria de saber quando começa a próxima aula.", "other_language", "pt"),
+    ("أريد أن أعرف متى يبدأ الدرس التالي في المدرسة.", "other_language", "ar"),
+    ("Vorrei sapere quando comincia la prossima lezione.", "other_language", "it"),
+    ("De bibliotheek sluit vanavond om acht uur, dus we moeten onze boeken op tijd terugbrengen.",
+     "other_language", "nl"),
     ("xqz", "unknown_language", ""),
 ])
 def test_language_composition_labels(language_composition, text, labels, codes):
@@ -309,6 +317,21 @@ def test_legacy_checkpoint_forces_new_output_directory(tmp_path):
     with sqlite3.connect(state / "state.sqlite") as db:
         assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("identity",)]
     assert not out.exists()
+
+
+def test_language_workbook_rolls_over_without_losing_rows(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+
+    monkeypatch.setattr(dialogue_profile_report, "EXCEL_MAX_ROWS", 4)
+    path = tmp_path / "language.xlsx"
+    name = "Dialogue Language Mix"
+    dialogue_profile_report.workbook(path, [(name, ("line",), ((line,) for line in range(1, 9)))])
+    book = load_workbook(path, read_only=True)
+    try:
+        assert book.sheetnames == [name, f"{name}_2", f"{name}_3"]
+        assert [row[0] for sheet in book for row in list(sheet.values)[1:]] == list(range(1, 9))
+    finally:
+        book.close()
 
 
 def test_real_tokenizer_bundle_and_rendered_lengths(tmp_path):

@@ -147,7 +147,7 @@ uv run --no-sync python -m data.base.profile_base_dialogue --verify out/base-lan
 - `Language Mix by Role` 为各汇总范围列出 `user`、`assistant` 和单独的 `system`。
 - `Other Language Codes` 列出其他语言的代码、名称、消息数和覆盖率。
 
-`profile.json` 的 `dataset`、来源 `metrics`、split `metrics`、文件 `metrics` 各含 `language_composition`，其中也包含 `by_role` 与 `other_language_codes`。顶层 `language_composition_settings` 记录识别器和 OpenCC 版本、语言识别开关、种子、阈值与分母定义。v10 逐对话语言构成和进度同批入库。v9 或更早的断点需要使用新的输出目录重新扫描。
+`profile.json` 的 `dataset`、来源 `metrics`、split `metrics`、文件 `metrics` 各含 `language_composition`，其中也包含 `by_role` 与 `other_language_codes`。顶层 `language_composition_settings` 记录识别器和 OpenCC 版本、语言识别开关、种子、阈值与分母定义。v10 逐对话语言构成和进度同批入库。v9 或更早的断点需要使用新的输出目录重新扫描。重新扫描会生成新的画像快照，语义抽样的样本 ID 和抽中记录可能随快照变化。
 
 ## 报告示例
 
