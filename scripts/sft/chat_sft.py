@@ -56,7 +56,10 @@ from nanochat.common import (
 from nanochat.data_quality.data_sharding import padded_distributed_indices
 from nanochat.data_loaders.dataloader import maybe_async_prefetch
 from nanochat.fingerprints import stable_file_snapshot, strict_json_loads
-from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
+from nanochat.model.gpt_optimizer import (
+    adamw_decay_overrides, add_adamw_decay_arguments,
+    build_adamw_optimizer, build_muon_optimizer, inherit_adamw_decay_overrides,
+)
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     add_training_attention_argument,
@@ -420,6 +423,7 @@ parser.add_argument(
     default=None,
     help="global AdamW LR; required or inherited when --optimizer-impl=adamw",
 )
+add_adamw_decay_arguments(parser)
 parser.add_argument(
     "--adamw-fused",
     choices=["off", "on", "auto"],
@@ -995,6 +999,8 @@ def main(resources):
     args.optimizer_impl = optimizer_selection["optimizer_impl"]
     args.adamw_lr = optimizer_selection["adamw_lr"]
     args.adamw_fused = optimizer_selection["adamw_fused"]
+    if args.resume:
+        inherit_adamw_decay_overrides(args, pretrain_user_config)
     apply_post_training_optimizer_defaults(
         args,
         hardware_defaults,
@@ -1114,10 +1120,12 @@ def main(resources):
 
     # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
     # SFT uses zero decay for Muon and its companion AdamW groups.
+    adamw_group_decay = adamw_decay_overrides(args)
     if args.optimizer_impl == "adamw":
         optimizer = build_adamw_optimizer(
             orig_model,
             lr=args.adamw_lr,
+            group_weight_decay=adamw_group_decay,
             fused=args.adamw_fused,
             weight_decay=args.weight_decay,
         )

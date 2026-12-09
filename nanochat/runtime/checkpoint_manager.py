@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 import uuid
 from collections.abc import Mapping, MutableMapping
 
@@ -30,6 +31,7 @@ from nanochat.runtime.checkpoint_identity import (
     CHECKPOINT_SHA256_KEY,
     RESOLVED_BEST_VERSION_KEY,
     RESOLVED_CHECKPOINT_KEY,
+    RESOLVED_CHECKPOINT_PATH_KEY,
     RESOLVED_CHECKPOINT_STEP_KEY,
     TOKENIZER_FINGERPRINT_KEY,
     normalize_parent_checkpoint,
@@ -41,6 +43,7 @@ from nanochat.runtime.checkpoint_storage import (
     load_authenticated_torch_artifact,
     load_strict_json_object,
     lstat_checkpoint_file_identity,
+    numeric_checkpoint_lock,
     stable_file_sha256,
 )
 from nanochat.runtime.paths import get_base_dir
@@ -693,6 +696,8 @@ def _commit_distributed_checkpoint(
                 committed_meta,
                 os.path.join(temporary_path, DISTRIBUTED_CHECKPOINT_META_FILENAME),
             )
+            if os.path.lexists(final_path):
+                raise FileExistsError(f"Distributed checkpoint already exists: {final_path}")
             os.rename(temporary_path, final_path)
         except BaseException as exc:
             commit_error = f"Distributed checkpoint commit failed: {type(exc).__name__}: {exc}"
@@ -756,11 +761,11 @@ def save_distributed_checkpoint(
 ):
     """Collectively save model/optimizer state with torch.distributed.checkpoint.
 
-    This is an opt-in directory-based format. The legacy .pt checkpoint path is
-    intentionally unchanged. A deterministic temporary directory is renamed
-    only after DCP and metadata have completed, so the final path is a commit
-    marker and existing artifacts are never overwritten. The default remains
-    synchronous. ``async_mode=True`` requires an ``AsyncCheckpointManager``;
+    This is an opt-in directory-based format. Every attempt writes to a unique
+    staging directory and publishes only after DCP and metadata have completed.
+    The final path is a commit marker and existing artifacts are never
+    overwritten. The default remains synchronous. ``async_mode=True`` requires
+    an ``AsyncCheckpointManager``.
     DCP first makes a blocking CPU snapshot, then uploads that frozen state in
     the background. Calling the next save, ``join()``, or ``close()`` reports
     any deferred error before another checkpoint can start.
@@ -831,27 +836,27 @@ def save_distributed_checkpoint(
     if not isinstance(prepared_meta, dict):
         raise RuntimeError("distributed checkpoint metadata broadcast returned no object")
     final_path = distributed_checkpoint_path(checkpoint_dir, step)
-    temporary_path = f"{final_path}.tmp"
+    temporary_path = None
     preflight_error = None
     if rank == 0:
         try:
             os.makedirs(checkpoint_dir, exist_ok=True)
-            if os.path.exists(final_path):
+            if os.path.lexists(final_path):
                 preflight_error = f"Distributed checkpoint already exists: {final_path}"
-            elif os.path.exists(temporary_path):
-                preflight_error = (
-                    "Incomplete distributed checkpoint staging directory exists: " + temporary_path
+            else:
+                temporary_path = tempfile.mkdtemp(
+                    prefix=f".{os.path.basename(final_path)}.tmp-", dir=os.path.abspath(checkpoint_dir),
                 )
         except OSError as exc:
             preflight_error = f"Cannot prepare distributed checkpoint directory: {exc}"
-    preflight_error = _broadcast_rank0_object(
-        preflight_error,
+    temporary_path, preflight_error = _broadcast_rank0_object(
+        (temporary_path, preflight_error),
         distributed,
         rank,
         process_group,
     )
     if preflight_error is not None:
-        if "already exists" in preflight_error or "staging directory exists" in preflight_error:
+        if "already exists" in preflight_error:
             raise FileExistsError(preflight_error)
         raise OSError(preflight_error)
 
@@ -1814,27 +1819,6 @@ def load_best_legacy_pointer(checkpoint_dir, *, optimizer_rank=None):
 def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, rank):
     """Publish immutable best artifacts, then atomically replace one pointer."""
     distributed, world_size = _checkpoint_collective_context()
-    actual_rank = _checkpoint_rank(distributed)
-    rank_error = None
-    if rank != actual_rank:
-        rank_error = f"rank argument {rank} does not match process-group rank {actual_rank}"
-    rank_errors = _collect_checkpoint_errors(
-        rank_error,
-        distributed=distributed,
-        world_size=world_size,
-    )
-    if rank_errors:
-        raise ValueError("best checkpoint rank mismatch: " + "; ".join(rank_errors))
-    if distributed:
-        _validate_distributed_descriptor_consensus(
-            {
-                "checkpoint_dir": os.path.abspath(os.fspath(checkpoint_dir)),
-                "step": meta_data.get("step") if isinstance(meta_data, Mapping) else None,
-                "optimizer_required": optimizer_data is not None,
-                "world_size": world_size,
-            },
-            world_size,
-        )
     stage = None
     stage_error = None
     if rank == 0:
@@ -1952,57 +1936,143 @@ def _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, 
     return stage
 
 
+def _preflight_legacy_checkpoint(checkpoint_dir, step, optimizer_data, meta_data, rank, distributed, world_size):
+    """Agree on the destination before any rank takes a lock or writes files."""
+    error = None
+    descriptor = None
+    try:
+        actual_rank = _checkpoint_rank(distributed)
+        if rank != actual_rank:
+            raise ValueError(f"rank argument {rank} does not match process-group rank {actual_rank}")
+        suffix = _checkpoint_suffix(step)
+        directory = os.fspath(checkpoint_dir)
+        if not isinstance(directory, str):
+            raise TypeError("checkpoint directory must be a text path")
+        metadata_step = meta_data.get("step") if isinstance(meta_data, Mapping) else None
+        if suffix == "best":
+            if isinstance(metadata_step, bool) or not isinstance(metadata_step, int) or metadata_step < 0:
+                raise ValueError("best checkpoint metadata step must be a non-negative integer")
+        else:
+            step_type = int if isinstance(step, int) else str
+            if isinstance(metadata_step, bool) or not isinstance(metadata_step, step_type) or metadata_step != step:
+                raise ValueError(
+                    "numeric checkpoint metadata step must exactly match the path selector: "
+                    f"metadata={metadata_step!r}, path={step!r}"
+                )
+        descriptor = (os.path.abspath(directory), step, metadata_step, optimizer_data is not None)
+    except (OSError, TypeError, ValueError) as exc:
+        if not distributed:
+            raise
+        error = f"{type(exc).__name__}: {exc}"
+
+    if distributed:
+        gathered = [None] * world_size
+        torch.distributed.all_gather_object(gathered, (descriptor, error))
+        errors = [f"rank {index}: {failure}" for index, (_, failure) in enumerate(gathered) if failure]
+        if errors:
+            raise ValueError("Checkpoint preflight failed: " + "; ".join(errors))
+        if any(item != gathered[0] for item in gathered[1:]):
+            raise ValueError("Distributed checkpoint descriptor mismatch across ranks: " + repr(gathered))
+    return suffix
+
+
 def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
-    if step == "best":
+    distributed, world_size = _checkpoint_collective_context()
+    suffix = _preflight_legacy_checkpoint(
+        checkpoint_dir, step, optimizer_data, meta_data, rank, distributed, world_size,
+    )
+    if suffix == "best":
         return _save_versioned_best(checkpoint_dir, model_data, optimizer_data, meta_data, rank)
-    suffix = _checkpoint_suffix(step)
     marker = os.path.join(checkpoint_dir, f"meta_{suffix}.json")
     published = {}
-    try:
-        return _save_numeric_checkpoint(
-            checkpoint_dir, step, model_data, optimizer_data, meta_data, rank, suffix, published,
-        )
-    except BaseException:
-        # A handled failure can leave individually published tensors behind.
-        # Remove only files this attempt wrote and only before metadata commit.
-        if not os.path.lexists(marker):
-            for path, identity in published.items():
-                try:
-                    if lstat_checkpoint_file_identity(path, "uncommitted checkpoint artifact") == identity:
-                        os.unlink(path)
-                except (OSError, ValueError) as exc:
-                    logger.warning("Could not clean up uncommitted checkpoint artifact %s: %s", path, exc)
-        raise
+    with contextlib.ExitStack() as locks:
+        lock_error = None
+        if _checkpoint_rank(distributed) == 0:
+            try:
+                locks.enter_context(numeric_checkpoint_lock(checkpoint_dir, suffix))
+            except OSError as exc:
+                lock_error = str(exc)
+        lock_error = _broadcast_checkpoint_object(lock_error, distributed=distributed)
+        if lock_error is not None:
+            raise RuntimeError("could not acquire numeric checkpoint lock: " + lock_error)
+        try:
+            return _save_numeric_checkpoint(
+                checkpoint_dir, step, model_data, optimizer_data, meta_data, rank, suffix, published,
+            )
+        except BaseException:
+            # Remove only files this attempt wrote and only before the commit.
+            if not os.path.lexists(marker):
+                for path, identity in published.items():
+                    try:
+                        if lstat_checkpoint_file_identity(path, "uncommitted checkpoint artifact") == identity:
+                            os.unlink(path)
+                    except (OSError, ValueError) as exc:
+                        logger.warning("Could not clean up uncommitted checkpoint artifact %s: %s", path, exc)
+            raise
+
+
+def _existing_numeric_commit(checkpoint_dir, suffix):
+    """Find the committed marker or quarantine abandoned files under the writer lock."""
+    filename = f"meta_{suffix}.json"
+    marker = os.path.join(checkpoint_dir, filename)
+    paths = []
+    if os.path.lexists(marker):
+        if os.path.islink(marker) or not os.path.isfile(marker) or os.path.getsize(marker):
+            return load_strict_json_object(marker, "checkpoint metadata")
+        # Older writers reserved a zero-byte marker before the final replace.
+        paths.append(filename)
+    tensor_name = re.compile(rf"(?:model_{suffix}|optim_{suffix}_rank[0-9]+)\.pt")
+    paths.extend(name for name in os.listdir(checkpoint_dir) if tensor_name.fullmatch(name))
+    if paths:
+        for name in paths:
+            lstat_checkpoint_file_identity(os.path.join(checkpoint_dir, name), "abandoned checkpoint artifact")
+        quarantine = os.path.join(checkpoint_dir, ".numeric-orphans", f"{suffix}-{uuid.uuid4().hex}")
+        os.makedirs(quarantine)
+        for name in paths:
+            os.rename(os.path.join(checkpoint_dir, name), os.path.join(quarantine, name))
+        logger.info("Quarantined uncommitted checkpoint artifacts in %s", quarantine)
+    return None
+
+
+def _same_checkpoint_state(saved, current):
+    if isinstance(saved, torch.Tensor) and isinstance(current, torch.Tensor):
+        if saved.dtype != current.dtype or saved.shape != current.shape or saved.layout != current.layout:
+            return False
+        if saved.layout == torch.strided:
+            def tensor_bytes(tensor):
+                return tensor.detach().cpu().resolve_conj().resolve_neg().reshape(-1).contiguous().view(torch.uint8)
+            return torch.equal(tensor_bytes(saved), tensor_bytes(current))
+        return torch.equal(saved, current.detach().cpu())
+    if isinstance(saved, Mapping) and isinstance(current, Mapping):
+        return saved.keys() == current.keys() and all(_same_checkpoint_state(saved[key], current[key]) for key in saved)
+    if isinstance(saved, (list, tuple)) and type(current) is type(saved):
+        return len(saved) == len(current) and all(_same_checkpoint_state(a, b) for a, b in zip(saved, current))
+    return type(saved) is type(current) and bool(saved == current)
+
+
+def _verify_repeated_numeric_commit(checkpoint_dir, suffix, saved, prepared, model, optimizer, rank):
+    artifact_keys = {CHECKPOINT_ARTIFACTS_KEY, CHECKPOINT_SHA256_KEY}
+    strip_artifacts = lambda meta: {key: value for key, value in meta.items() if key not in artifact_keys}
+    if canonical_json_bytes(strip_artifacts(saved)) != canonical_json_bytes(strip_artifacts(prepared)):
+        raise ValueError("checkpoint metadata differs")
+    artifacts = _require_numeric_artifact_contract(
+        saved, suffix=suffix, optimizer_contract=prepared["optimizer_shards"], source=checkpoint_dir,
+    )
+
+    def verify(record, state):
+        path = os.path.join(checkpoint_dir, record["filename"])
+        restored = load_authenticated_torch_artifact(path, record["sha256"], map_location="cpu")
+        if not _same_checkpoint_state(restored, state):
+            raise ValueError(f"checkpoint contents differ: {path}")
+
+    if rank == 0:
+        verify(artifacts["model"], model)
+    if optimizer is not None:
+        verify(artifacts["optimizers"][rank], optimizer)
 
 
 def _save_numeric_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank, suffix, published):
-    if not isinstance(meta_data, Mapping) or meta_data.get("step") != step:
-        raise ValueError(
-            "numeric checkpoint metadata step must exactly match the path selector: "
-            f"metadata={getattr(meta_data, 'get', lambda *_: None)('step')!r}, path={step!r}"
-        )
     distributed, world_size = _checkpoint_collective_context()
-    actual_rank = _checkpoint_rank(distributed)
-    rank_error = None
-    if rank != actual_rank:
-        rank_error = f"rank argument {rank} does not match process-group rank {actual_rank}"
-    rank_errors = _collect_checkpoint_errors(
-        rank_error,
-        distributed=distributed,
-        world_size=world_size,
-    )
-    if rank_errors:
-        raise ValueError("checkpoint rank mismatch: " + "; ".join(rank_errors))
-    if distributed:
-        _validate_distributed_descriptor_consensus(
-            {
-                "checkpoint_dir": os.path.abspath(os.fspath(checkpoint_dir)),
-                "step": step,
-                "optimizer_required": optimizer_data is not None,
-                "world_size": world_size,
-            },
-            world_size,
-        )
 
     prepared_meta = None
     prepare_error = None
@@ -2031,30 +2101,27 @@ def _save_numeric_checkpoint(checkpoint_dir, step, model_data, optimizer_data, m
     if not isinstance(prepared_meta, dict):
         raise RuntimeError("checkpoint metadata broadcast returned no object")
 
-    target_paths = []
+    existing, recovery_error = None, None
     if rank == 0:
-        target_paths.extend(
-            (
-                os.path.join(checkpoint_dir, f"model_{suffix}.pt"),
-                os.path.join(checkpoint_dir, f"meta_{suffix}.json"),
+        try:
+            existing = _existing_numeric_commit(checkpoint_dir, suffix)
+        except (OSError, ValueError, TypeError) as exc:
+            recovery_error = str(exc)
+    existing, recovery_error = _broadcast_checkpoint_object((existing, recovery_error), distributed=distributed)
+    if recovery_error is not None:
+        raise RuntimeError("numeric checkpoint recovery failed: " + recovery_error)
+    if existing is not None:
+        difference = None
+        try:
+            _verify_repeated_numeric_commit(
+                checkpoint_dir, suffix, existing, prepared_meta, model_data, optimizer_data, rank,
             )
-        )
-    if optimizer_data is not None:
-        target_paths.append(os.path.join(checkpoint_dir, f"optim_{suffix}_rank{rank:d}.pt"))
-    existing = [path for path in target_paths if os.path.lexists(path)]
-    preflight_error = None
-    if existing:
-        preflight_error = f"rank {rank}: " + ", ".join(existing)
-    preflight_errors = _collect_checkpoint_errors(
-        preflight_error,
-        distributed=distributed,
-        world_size=world_size,
-    )
-    if preflight_errors:
-        raise FileExistsError(
-            "immutable checkpoint selector already has target artifact(s): "
-            + "; ".join(preflight_errors)
-        )
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            difference = f"rank {rank}: {exc}"
+        differences = _collect_checkpoint_errors(difference, distributed=distributed, world_size=world_size)
+        if differences:
+            raise FileExistsError("immutable checkpoint selector already has target artifact(s): " + "; ".join(differences))
+        return existing
 
     model_path = None
     model_error = None
@@ -2699,6 +2766,10 @@ def load_model_from_dir(
             resolved_step,
             meta_data.get(CHECKPOINT_SHA256_KEY),
         )
+        version = meta_data.get(RESOLVED_BEST_VERSION_KEY)
+        relative_path = (os.path.join("best_versions", version, "model.pt") if version is not None
+                         else f"model_{_checkpoint_suffix(resolved_step)}.pt")
+        meta_data[RESOLVED_CHECKPOINT_PATH_KEY] = os.path.abspath(os.path.join(checkpoint_dir, relative_path))
     return model, tokenizer, meta_data
 
 

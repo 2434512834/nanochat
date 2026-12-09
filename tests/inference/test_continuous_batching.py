@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from chat.continuous_batching import ContinuousBatchingEngine
-from chat.kv_cache import PagePoolExhausted
+from chat.kv_cache import PagePoolExhausted, PrefixKVCache
 from nanochat.model.flash_attention import attention_backend
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_config import GPTConfig
@@ -93,6 +93,47 @@ def test_staggered_benchmark_reports_prefix_queue_and_page_metrics():
     assert row["runtime_stats"]["kv_peak_allocated_pages"] > 0
     assert row["runtime_stats"]["kv_peak_active_fragmentation_tokens"] > 0
     assert "paged_sdpa" in routes
+
+
+def test_partial_prefix_only_copies_the_new_prompt_logits(monkeypatch):
+    model = make_tiny_model()
+    tokenizer = TestTokenizer()
+    prompt = [1, 2, 3]
+    extended = prompt + [4, 5]
+    clone_sizes = []
+    clone_payload = PrefixKVCache._clone_payload
+
+    def count_clone(payload):
+        if isinstance(payload, torch.Tensor):
+            clone_sizes.append(payload.numel())
+        return clone_payload(payload)
+
+    monkeypatch.setattr(PrefixKVCache, "_clone_payload", staticmethod(count_clone))
+    options = dict(max_tokens=3, temperature=0)
+    with ContinuousBatchingEngine(model, tokenizer, prefix_cache_entries=2) as engine:
+        original, _ = engine.generate_batch(prompt, **options)
+        clone_sizes.clear()
+        repeated, _ = engine.generate_batch(prompt, **options)
+        assert repeated == original
+        assert clone_sizes == [model.config.vocab_size]
+
+        clone_sizes.clear()
+        partial, _ = engine.generate_batch(extended, **options)
+        assert clone_sizes == [model.config.vocab_size]
+        assert engine.stats()["prefix_exact_hits"] == 1
+        assert engine.stats()["prefix_longest_hits"] == 1
+
+        with engine.prefix_cache.lookup_exact(extended, cache_namespace=engine.prefix_cache_namespace) as handle:
+            engine.prefix_cache.store(extended, handle, cache_namespace=engine.prefix_cache_namespace)
+        clone_sizes.clear()
+        fallback, _ = engine.generate_batch(extended, **options)
+        assert fallback == partial
+        assert clone_sizes == [model.config.vocab_size]
+        assert engine.stats()["prefix_longest_hits"] == 2
+
+    with ContinuousBatchingEngine(model, tokenizer, prefix_cache_entries=0) as engine:
+        uncached, _ = engine.generate_batch(extended, **options)
+    assert partial == uncached
 
 
 def test_batched_greedy_preserves_order_ties_and_rng(monkeypatch):

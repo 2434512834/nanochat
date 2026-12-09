@@ -15,6 +15,7 @@ CONVERSION_METHOD_KEY = "conversion_method"
 RESOLVED_CHECKPOINT_KEY = "resolved_checkpoint"
 RESOLVED_BEST_VERSION_KEY = "_resolved_best_version"
 RESOLVED_CHECKPOINT_STEP_KEY = "_resolved_checkpoint_step"
+RESOLVED_CHECKPOINT_PATH_KEY = "_resolved_checkpoint_path"
 
 _PARENT_CHECKPOINT_REQUIRED_FIELDS = frozenset(
     {

@@ -690,38 +690,37 @@ class ContinuousBatchingEngine:
         if request.max_tokens == 0:
             self._finish(request)
             return
-        match = self.prefix_cache.match_longest(
-            request.prompt,
+        prompt = request.prompt
+        exact = self.prefix_cache.lookup_exact_with_payload(
+            prompt,
             request_id=request.request_id,
             cache_namespace=self.prefix_cache_namespace,
+        )
+        if exact is not None:
+            handle, logits = exact
+            if logits is not None:
+                request.kv_handle = handle
+                request.prefill_offset = len(prompt)
+                request.phase = "decode"
+                self._bump("prefix_exact_hits")
+                self._sample_and_emit(request, logits)
+                return
+            # An external snapshot without logits can only seed a shorter match.
+            handle.close()
+            prompt = prompt[:-1]
+        match = self.prefix_cache.match_longest(
+            prompt,
+            request_id=request.request_id,
+            cache_namespace=self.prefix_cache_namespace,
+            include_payload=False,
         )
         if match is None:
             request.kv_handle = self.pool.new_request(request.request_id)
             request.prefill_offset = 0
         else:
-            # An exact hit needs the cached next-token logits. If an external
-            # snapshot has no payload, fall back to a strict shorter prefix.
-            if match.matched_length == len(request.prompt) and match.payload is None:
-                match.handle.close()
-                match = self.prefix_cache.match_longest(
-                    request.prompt[:-1],
-                    request_id=request.request_id,
-                    cache_namespace=self.prefix_cache_namespace,
-                )
-            if match is None:
-                request.kv_handle = self.pool.new_request(request.request_id)
-                request.prefill_offset = 0
-            else:
-                request.kv_handle = match.handle
-                request.prefill_offset = match.matched_length
-                if match.matched_length == len(request.prompt):
-                    self._bump("prefix_exact_hits")
-                else:
-                    self._bump("prefix_longest_hits")
-                if match.matched_length == len(request.prompt) and match.payload is not None:
-                    request.phase = "decode"
-                    self._sample_and_emit(request, match.payload)
-                    return
+            request.kv_handle = match.handle
+            request.prefill_offset = match.matched_length
+            self._bump("prefix_longest_hits")
         request.phase = "prefill"
 
     @staticmethod

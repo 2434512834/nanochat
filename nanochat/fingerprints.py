@@ -23,6 +23,9 @@ _SHARD_RE = re.compile(r"^shard_(\d{5})\.parquet$")
 _VAL_SHARD = "shard_06542.parquet"
 WORD_VOCAB_FILES = ("character_vocab.json", "word_vocab.json")
 TOKENIZER_SIDECAR_IDENTITY_SCHEMA = "nanochat.tokenizer_sidecar_identity.v1"
+TOKENIZER_GENERATION_SCHEMA = "nanochat.tokenizer_generation.v1"
+TOKENIZER_CURRENT_POINTER = ".tokenizer-current.json"
+TOKENIZER_GENERATIONS_DIRECTORY = ".tokenizer-versions"
 _SEMANTIC_TOKENIZER_META_FIELDS = (
     "schema",
     "tokenizer_type",
@@ -286,11 +289,35 @@ def _stable_file_snapshot(path: Path) -> tuple[int, int, int, int, int, str]:
     return (*file_stat_identity(stat_result), digest)
 
 
+def resolve_tokenizer_generation(tokenizer_dir: str | Path) -> Path:
+    """Pin the active generation, or use the original flat artifact directory."""
+    root = Path(os.path.realpath(os.fspath(tokenizer_dir)))
+    pointer = root / TOKENIZER_CURRENT_POINTER
+    try:
+        # The writer replaces this file atomically. An open handle can read its
+        # generation even if another writer publishes before this read ends.
+        data = pointer.read_bytes()
+    except FileNotFoundError:
+        return root
+    record = strict_json_loads(data, source=pointer)
+    if not isinstance(record, dict) or record.keys() != {"schema", "generation"}:
+        raise ValueError(f"Invalid tokenizer generation pointer: {pointer}")
+    generation = record["generation"]
+    if (record["schema"] != TOKENIZER_GENERATION_SCHEMA or not isinstance(generation, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", generation)):
+        raise ValueError(f"Invalid tokenizer generation pointer: {pointer}")
+    versions = root / TOKENIZER_GENERATIONS_DIRECTORY
+    selected = versions / generation
+    if versions.is_symlink() or selected.is_symlink() or not selected.is_dir():
+        raise ValueError(f"Tokenizer generation directory is unavailable: {selected}")
+    return selected
+
+
 def snapshot_tokenizer_sidecars(
     tokenizer_dir: str | Path,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """Strictly parse one stable JSON sidecar set and derive its semantic identity."""
-    root = Path(os.path.realpath(os.fspath(tokenizer_dir)))
+    root = resolve_tokenizer_generation(tokenizer_dir)
     values: dict[str, Any] = {}
     identities: dict[str, dict[str, object]] = {}
     def read_sidecar(filename):
@@ -334,11 +361,11 @@ def tokenizer_fingerprint(tokenizer_dir: str | Path) -> str:
 
 def tokenizer_artifact_fingerprint(tokenizer_dir: str | Path) -> str:
     """Hash the JSON sidecars and token-byte table used at runtime."""
-    root = Path(os.path.realpath(os.fspath(tokenizer_dir)))
     digest = hashlib.sha256()
     identities: dict[str, dict[str, object]] = {}
     payloads: dict[str, bytes] = {}
-    values, _semantic_digest, snapshot = snapshot_tokenizer_sidecars(root)
+    values, _semantic_digest, snapshot = snapshot_tokenizer_sidecars(tokenizer_dir)
+    root = Path(snapshot["root"])
     vocabulary_files = WORD_VOCAB_FILES if "mergeable_ranks.json" not in values else ("mergeable_ranks.json",)
     for filename in (*vocabulary_files, "special_tokens.json", "tokenizer_meta.json"):
         path = root / filename

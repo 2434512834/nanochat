@@ -19,6 +19,7 @@ from nanochat.fingerprints import (
     WORD_VOCAB_FILES,
     strict_json_loads,
     require_unchanged_file_snapshot,
+    resolve_tokenizer_generation,
     snapshot_tokenizer_sidecars,
     stable_file_snapshot,
 )
@@ -947,9 +948,6 @@ class RustBPETokenizer(TokenizerRuntime):
 
     @classmethod
     def from_directory(cls, tokenizer_dir):
-        tokenizer_dir = os.path.realpath(os.fspath(tokenizer_dir))
-        meta_path = os.path.join(tokenizer_dir, "tokenizer_meta.json")
-
         try:
             sidecars, semantic_digest, sidecar_identity = snapshot_tokenizer_sidecars(tokenizer_dir)
             special_tokens_raw = sidecars["special_tokens.json"]
@@ -958,6 +956,8 @@ class RustBPETokenizer(TokenizerRuntime):
         except ValueError as exc:
             raise ValueError(f"Invalid tokenizer sidecar JSON in {tokenizer_dir}: {exc}") from exc
 
+        tokenizer_dir = sidecar_identity["root"]
+        meta_path = os.path.join(tokenizer_dir, "tokenizer_meta.json")
         if not isinstance(metadata, dict):
             raise ValueError(f"{meta_path} must contain an object")
         pattern = metadata.get("split_pattern")
@@ -1146,11 +1146,10 @@ def _is_tokenizer_artifact_dir(path):
 def _resolve_tokenizer_artifact_path(path, tokenizer_type="bpe"):
     """Interpret ``path`` as a tokenizer artifact or a base directory."""
     path = os.path.abspath(os.path.expanduser(os.fspath(path)))
-    if _is_tokenizer_artifact_dir(path):
-        return os.path.realpath(path)
-    default_artifact = os.path.join(path, tokenizer_slot(tokenizer_type))
-    if _is_tokenizer_artifact_dir(default_artifact):
-        return os.path.realpath(default_artifact)
+    for candidate in (path, os.path.join(path, tokenizer_slot(tokenizer_type))):
+        selected = resolve_tokenizer_generation(candidate)
+        if _is_tokenizer_artifact_dir(selected):
+            return os.fspath(selected)
     return None
 
 
@@ -1181,7 +1180,7 @@ def tokenizer_slot(tokenizer_type):
 
 
 def artifact_tokenizer_type(tokenizer_dir):
-    path = os.path.join(tokenizer_dir, "tokenizer_meta.json")
+    path = resolve_tokenizer_generation(tokenizer_dir) / "tokenizer_meta.json"
     payload, _ = stable_file_snapshot(path)
     metadata = strict_json_loads(payload, source=path)
     if not isinstance(metadata, dict):
@@ -1278,6 +1277,7 @@ def validate_token_bytes(tokenizer, token_bytes):
 
 def load_tokenizer_from_dir(tokenizer_dir):
     """Load and validate one tokenizer artifact directory as a single bundle."""
+    tokenizer_dir = resolve_tokenizer_generation(tokenizer_dir)
     if artifact_tokenizer_type(tokenizer_dir) == "word":
         from nanochat.tokenizer.word_tokenizer import WordTokenizer
 
@@ -1318,4 +1318,4 @@ def load_tokenizer_bundle():
     """Resolve the tokenizer directory and return tokenizer, bytes, and directory."""
     tokenizer_dir = resolve_tokenizer_dir()
     tokenizer, token_bytes = load_tokenizer_from_dir(tokenizer_dir)
-    return tokenizer, token_bytes, tokenizer_dir
+    return tokenizer, token_bytes, tokenizer.artifact_dir

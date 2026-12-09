@@ -6,6 +6,7 @@ from nanochat.fingerprints import tokenizer_fingerprint
 from nanochat.tokenizer.tokenizer import (
     TOKENIZER_ADDED_TOKENS,
     RustBPETokenizer,
+    get_token_bytes_for_tokenizer,
     load_tokenizer_from_dir,
 )
 from scripts.tokenizer.tok_train import build_token_bytes, write_tokenizer_artifacts
@@ -36,3 +37,13 @@ def test_bpe_artifact_full_contract(tmp_path):
             assert ids == tokenizer.encode_ordinary(text)
             assert all(token_id < len(ranks) for token_id in ids)
             assert b"".join(loaded.decode_single_token_bytes(i) for i in ids) == text.encode()
+
+    replacement = RustBPETokenizer.train_from_iterator(iter(corpus), 299, buffer_size=2)
+    replacement_bytes = build_token_bytes(replacement)
+    write_tokenizer_artifacts(replacement, replacement_bytes, output, {})
+    active, active_bytes = load_tokenizer_from_dir(output)
+    assert active.get_vocab_size() == 299
+    assert active.semantic_fingerprint == f"sha256:{tokenizer_fingerprint(output)}"
+    assert active.semantic_fingerprint != loaded.semantic_fingerprint
+    assert list(active_bytes) == replacement_bytes
+    assert get_token_bytes_for_tokenizer(loaded) == loaded_bytes

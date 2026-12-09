@@ -7,6 +7,7 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from nanochat.post_training.rl_objective import scale_gradients_for_token_mean
+from nanochat.model.optim import MuonAdamW
 from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES, average_gradients, reduce_supervised_token_loss,
 )
@@ -52,15 +53,22 @@ def _gradient_precision_worker(rank, rendezvous):
     _init_rank(rank, rendezvous)
     try:
         for strategy in GRADIENT_SYNC_MODES:
-            for dtype, large in ((torch.float32, 100.0), (torch.float16, 60000.0), (torch.bfloat16, 2e38)):
-                left = torch.tensor([large, 0.123, -0.987], dtype=dtype)
-                right = torch.tensor([large, -0.121, 0.994], dtype=dtype)
+            for dtype, large, small in (
+                (torch.float32, torch.finfo(torch.float32).max, 2.0**-149),
+                (torch.float16, 60000.0, 2.0**-24),
+                (torch.bfloat16, 2e38, 2.0**-133),
+            ):
+                left = torch.tensor([large, -large, large, 0.123, -0.987, small], dtype=dtype)
+                right = torch.tensor([large, -large, -large, -0.121, 0.994, small], dtype=dtype)
                 param = torch.nn.Parameter(torch.zeros_like(left))
                 param.grad = (left if rank == 0 else right).clone()
+                reversed_param = torch.nn.Parameter(torch.zeros_like(left))
+                reversed_param.grad = param.grad.flip(0)
                 inactive = torch.nn.Parameter(torch.zeros_like(left))
                 expected = (left.double() * 0.5 + right.double() * 0.5).to(dtype)
-                assert average_gradients([param, inactive], world_size=2, strategy=strategy)
+                assert average_gradients([param, inactive, reversed_param], world_size=2, strategy=strategy)
                 torch.testing.assert_close(param.grad, expected, atol=0, rtol=0)
+                torch.testing.assert_close(reversed_param.grad, expected.flip(0), atol=0, rtol=0)
                 assert inactive.grad is None
     finally:
         dist.destroy_process_group()
@@ -115,3 +123,51 @@ def _global_token_mean_worker(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_two_rank_gradient_sync(worker, tmp_path):
     mp.spawn(worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)
+
+
+def _optimizer_presence_worker(rank, rendezvous):
+    _init_rank(rank, rendezvous)
+    try:
+        shared = torch.nn.Parameter(torch.ones(8))
+        sharded = torch.nn.Parameter(torch.ones(1024))
+        shared.grad = torch.ones_like(shared)
+        if rank == 0:
+            sharded.grad = torch.ones_like(sharded)
+        optimizer = MuonAdamW([{"kind": "adamw", "params": [shared, sharded]}], compile_step=False)
+        for synchronized in (False, True):
+            with pytest.raises(RuntimeError, match="gradient presence differs across ranks"):
+                optimizer.step(gradients_are_synchronized=synchronized)
+            assert not optimizer.state
+            assert shared.eq(1).all() and sharded.eq(1).all()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_sharded_adamw_checks_per_rank_gradient_presence_before_collectives(tmp_path):
+    mp.spawn(_optimizer_presence_worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)
+
+
+def _muon_presence_worker(rank, rendezvous):
+    _init_rank(rank, rendezvous)
+    try:
+        params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(2)]
+        # Rank 0 owns the first matrix but only rank 1 has its gradient.
+        if rank == 1:
+            params[0].grad = torch.eye(4)
+        optimizer = MuonAdamW([{
+            "kind": "muon", "params": params, "lr": 0.01, "momentum": 0.9,
+            "beta2": 0.95, "weight_decay": 0.0, "ns_steps": 5,
+        }], compile_step=False)
+        for synchronized in (True, False):
+            with pytest.raises(RuntimeError, match="gradient presence differs across ranks"):
+                optimizer.step(gradients_are_synchronized=synchronized)
+            assert not optimizer.state
+            assert all(param.eq(1).all() for param in params)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_sharded_muon_checks_per_rank_gradient_presence_before_collectives(tmp_path):
+    mp.spawn(_muon_presence_worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)

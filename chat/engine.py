@@ -224,10 +224,9 @@ def apply_sampling_penalties(
     return logits
 
 
-@torch.inference_mode()
-def apply_logits_softcap(logits, logits_softcap=0.0):
+def _validate_logits_softcap(logits_softcap):
     if logits_softcap is None:
-        logits_softcap = 0.0
+        return 0.0
     if (
         not isinstance(logits_softcap, (int, float))
         or isinstance(logits_softcap, bool)
@@ -235,9 +234,28 @@ def apply_logits_softcap(logits, logits_softcap=0.0):
         or logits_softcap < 0.0
     ):
         raise ValueError("logits_softcap must be finite and non-negative")
-    if logits_softcap == 0.0:
+    return float(logits_softcap)
+
+
+@torch.inference_mode()
+def apply_logits_softcap(logits, logits_softcap=0.0):
+    cap = _validate_logits_softcap(logits_softcap)
+    if cap == 0.0:
         return logits
-    return float(logits_softcap) * torch.tanh(logits / float(logits_softcap))
+    dtype = logits.dtype if logits.is_floating_point() else torch.get_default_dtype()
+    if cap < torch.finfo(dtype).tiny:
+        # Divide in units where a subnormal cap has a finite reciprocal.
+        # Clamping an even smaller divisor only affects results that round to zero.
+        values = logits.to(torch.float64 if dtype == torch.float64 else torch.float32)
+        factor = 2.0**64
+        scaled_cap = cap * factor
+        divisor = max(scaled_cap, torch.finfo(values.dtype).tiny)
+        bounded = (scaled_cap * torch.tanh((values * factor) / divisor) / factor).to(dtype)
+    else:
+        bounded = cap * torch.tanh(logits / cap)
+    # A negative infinity excludes a token from sampling. tanh would turn it
+    # into a finite value and give the token positive probability.
+    return bounded.masked_fill_(torch.isneginf(logits), float("-inf"))
 
 
 @torch.inference_mode()
@@ -313,8 +331,10 @@ def sample_next_token(
         exempt_token_ids=exempt_token_ids,
         token_counts=token_counts,
     )
-    logits = apply_logits_softcap(logits, logits_softcap=logits_softcap)
+    # Softcapping is monotone mathematically, but finite-precision saturation
+    # can make distinct scores equal. Rank candidates before applying it.
     if temperature == 0.0:
+        _validate_logits_softcap(logits_softcap)
         if return_logprobs:
             raise ValueError("return_logprobs requires a positive temperature")
         return torch.argmax(logits, dim=-1, keepdim=True)
@@ -322,6 +342,7 @@ def sample_next_token(
     token_ids = None
     if top_k is not None and 0 < top_k < logits.size(-1):
         logits, token_ids = torch.topk(logits, top_k, dim=-1)
+    logits = apply_logits_softcap(logits, logits_softcap=logits_softcap)
 
     # Widen reduced-precision logits and center before sharpening so the
     # maximum stays at zero instead of overflowing to +inf.
@@ -668,6 +689,7 @@ class Engine:
         *,
         include_terminal_tokens=False,
         return_logprobs=False,
+        return_terminal_token_ids=False,
         stop_token_ids=None,
         **kwargs,
     ):
@@ -676,17 +698,21 @@ class Engine:
         Returns token sequences and masks, optionally with aligned log probabilities.
         Terminal tokens are omitted by default for user-facing text. Policy
         training can request them so the sampled stop action retains its
-        log-probability in the objective.
+        log-probability in the objective. Evaluation can request the stop ID
+        for each row (None at the generation limit) as a separate return value.
         """
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
             raise ValueError("num_samples must be a positive integer")
         if not isinstance(include_terminal_tokens, bool):
             raise TypeError("include_terminal_tokens must be bool")
+        if not isinstance(return_terminal_token_ids, bool):
+            raise TypeError("return_terminal_token_ids must be bool")
         terminal_tokens = _normalize_stop_token_ids(self.tokenizer, stop_token_ids)
         results = [tokens.copy() for _ in range(num_samples)]
         masks = [[0] * len(tokens) for _ in range(num_samples)]
         completed = [False] * num_samples
         sampled_logprobs = [[0.0] * len(tokens) for _ in range(num_samples)] if return_logprobs else None
+        terminal_token_ids = [None] * num_samples if return_terminal_token_ids else None
         for column in self.generate(
             tokens,
             num_samples,
@@ -699,6 +725,8 @@ class Engine:
                 if not completed[i]:
                     if token in terminal_tokens:
                         completed[i] = True
+                        if terminal_token_ids is not None:
+                            terminal_token_ids[i] = token
                         if not include_terminal_tokens:
                             continue
                     results[i].append(token)
@@ -708,6 +736,9 @@ class Engine:
             # Stop if all rows are completed
             if all(completed):
                 break
+        output = (results, masks)
         if sampled_logprobs is not None:
-            return results, masks, sampled_logprobs
-        return results, masks
+            output += (sampled_logprobs,)
+        if terminal_token_ids is not None:
+            output += (terminal_token_ids,)
+        return output

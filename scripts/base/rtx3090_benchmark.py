@@ -44,6 +44,7 @@ from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optim
 from nanochat.runtime.checkpoint_manager import load_checkpoint, save_checkpoint
 from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 from nanochat.runtime.training_runtime import (
+    compile_base_training_model,
     clip_grad_norm_and_check_,
     nonfinite_grad_flag,
     synchronize_training_step,
@@ -400,6 +401,8 @@ def train_step(model, compiled, optimizer, scaler, data, args, options, device, 
     nominal_tokens = args.batch_size * args.sequence_length * args.accumulation
     with bf16_linear_autocast_step(device.type) if options.get("bf16_linear") else nullcontext():
         for _ in range(args.accumulation):
+            if device.type == "cuda" and options.get("compile_mode") in {"reduce-overhead", "max-autotune"}:
+                torch.compiler.cudagraph_mark_step_begin()
             ids, targets, _ = measure("loader_host", next, data)
             if samples is not None:
                 samples.append({"x": ids.detach().clone(), "y": targets.detach().clone()})
@@ -749,7 +752,7 @@ def run_case(root, args, precision, case):
     )
     scaler = torch.amp.GradScaler(device.type, enabled=precision == "fp16")
     mode = config.get("compile_mode")
-    compiled = torch.compile(model, dynamic=False, mode=mode) if mode else model
+    compiled = compile_base_training_model(model, mode=mode, device=device) if mode else model
     uuid = (
         str(getattr(torch.cuda.get_device_properties(device), "uuid", ""))
         if device.type == "cuda"

@@ -196,7 +196,7 @@ def _as_reasoning_blocks(text, *, source, allow_prefix=False):
     return blocks
 
 
-def normalize_process_lines(lines, *, path, reasoning_steps=False):
+def normalize_process_lines(lines, *, path, reasoning_steps=False, audit_counts=None):
     """Expand each labeled step with its causal prefix and count excluded labels."""
     examples = []
     unverifiable_steps = 0
@@ -207,37 +207,61 @@ def normalize_process_lines(lines, *, path, reasoning_steps=False):
         try:
             row = json.loads(line)
         except json.JSONDecodeError as error:
+            if audit_counts is not None:
+                audit_counts["invalid_records"] += 1
+                continue
             raise ValueError(f"{source}: invalid process JSON") from error
-        if not isinstance(row, Mapping):
-            raise ValueError(f"{source}: row must be an object")
-        messages = _messages_from_row(row, source=source, keep_reasoning_content=reasoning_steps)
-        steps = row.get("steps")
-        if steps is None:
-            steps = [row]
-        if not isinstance(steps, list) or not steps:
-            raise ValueError(f"{source}: steps must be a non-empty list")
+        try:
+            if not isinstance(row, Mapping):
+                raise ValueError(f"{source}: row must be an object")
+            messages = _messages_from_row(row, source=source, keep_reasoning_content=reasoning_steps)
+            steps = row.get("steps")
+            if steps is None:
+                steps = [row]
+            if not isinstance(steps, list) or not steps:
+                raise ValueError(f"{source}: steps must be a non-empty list")
+        except ValueError:
+            if audit_counts is None:
+                raise
+            audit_counts["invalid_records"] += 1
+            continue
         prefix = ""
         has_prior_unverifiable_step = False
         example_id = str(row.get("id", row.get("problem_id", f"{Path(path).stem}-{line_number}")))
         problem_id = row.get("problem_id", row.get("id"))
         for step_index, step in enumerate(steps):
             step_source = f"{source}: steps[{step_index}]"
-            if not isinstance(step, Mapping):
-                raise ValueError(f"{step_source} must be an object")
-            text = _step_text(step, source=step_source)
-            label = _step_label(step, source=step_source)
-            explicit_prefix = step.get("prefix")
-            if explicit_prefix is not None and not isinstance(explicit_prefix, str):
-                raise ValueError(f"{step_source}.prefix must be text")
-            if reasoning_steps:
-                text = _as_reasoning_blocks(text, source=step_source)
-                if explicit_prefix is not None:
-                    explicit_prefix = _as_reasoning_blocks(
-                        explicit_prefix.strip(), source=step_source, allow_prefix=True,
-                    )
+            try:
+                if not isinstance(step, Mapping):
+                    raise ValueError(f"{step_source} must be an object")
+                text = _step_text(step, source=step_source)
+                explicit_prefix = step.get("prefix")
+                if explicit_prefix is not None and not isinstance(explicit_prefix, str):
+                    raise ValueError(f"{step_source}.prefix must be text")
+                if reasoning_steps:
+                    text = _as_reasoning_blocks(text, source=step_source)
+                    if explicit_prefix is not None:
+                        explicit_prefix = _as_reasoning_blocks(
+                            explicit_prefix.strip(), source=step_source, allow_prefix=True,
+                        )
+            except ValueError:
+                if audit_counts is None:
+                    raise
+                audit_counts["invalid_steps"] += 1
+                has_prior_unverifiable_step = True
+                continue
             step_prefix = prefix if explicit_prefix is None else explicit_prefix.strip()
             response = _append_process_step(step_prefix, text)
             prefix = response
+            try:
+                label = _step_label(step, source=step_source)
+            except ValueError:
+                if audit_counts is None:
+                    raise
+                category = "invalid_steps" if {"audit_label", "label", "correct"}.intersection(step) else "missing_steps"
+                audit_counts[category] += 1
+                has_prior_unverifiable_step = True
+                continue
             if label is None:
                 unverifiable_steps += 1
                 has_prior_unverifiable_step = True
@@ -256,7 +280,7 @@ def normalize_process_lines(lines, *, path, reasoning_steps=False):
             examples.append(example)
             if step.get("audit_label") is None:
                 has_prior_unverifiable_step = True
-    if not examples:
+    if not examples and audit_counts is None:
         raise ValueError(f"{path}: no process reward examples")
     return examples, unverifiable_steps
 
@@ -288,9 +312,9 @@ def _problem_id_from_example(example, index):
     return example_id
 
 
-def audit_process_examples(examples):
+def audit_process_examples(examples, *, allow_empty=False):
     """Summarize whether flattened step labels are useful for PRM training."""
-    if not examples:
+    if not examples and not allow_empty:
         raise ValueError("process examples must be non-empty")
     groups = {}
     labels = []
@@ -333,12 +357,12 @@ def audit_process_examples(examples):
         "positive_examples": positive,
         "negative_examples": negative,
         "soft_label_examples": soft,
-        "positive_rate": positive / total,
-        "negative_rate": negative / total,
-        "soft_label_rate": soft / total,
-        "step_count_min": min(step_counts),
-        "step_count_max": max(step_counts),
-        "step_count_mean": sum(step_counts) / len(step_counts),
+        "positive_rate": positive / total if total else None,
+        "negative_rate": negative / total if total else None,
+        "soft_label_rate": soft / total if total else None,
+        "step_count_min": min(step_counts, default=None),
+        "step_count_max": max(step_counts, default=None),
+        "step_count_mean": sum(step_counts) / len(step_counts) if step_counts else None,
         "all_positive_problem_count": len(all_positive),
         "all_negative_problem_count": len(all_negative),
         "single_step_problem_count": len(one_step),
@@ -351,10 +375,17 @@ def audit_process_examples(examples):
 
 
 def audit_process_records(path):
+    counts = {"missing_steps": 0, "invalid_steps": 0, "invalid_records": 0}
     with open(path, encoding="utf-8") as handle:
-        examples, unverifiable_steps = normalize_process_lines(handle, path=path)
-    report = audit_process_examples(examples)
+        examples, unverifiable_steps = normalize_process_lines(handle, path=path, audit_counts=counts)
+    report = audit_process_examples(examples, allow_empty=True)
+    report.update(counts)
+    report["verifiable_steps"] = sum(example["label"] >= 0.5 for example in examples)
+    report["incorrect_steps"] = report["negative_examples"]
     report["unverifiable_steps"] = unverifiable_steps
+    if any(counts.values()):
+        report["warnings"].append("missing_or_invalid_process_supervision")
+        report["status"] = "warning"
     return report
 
 

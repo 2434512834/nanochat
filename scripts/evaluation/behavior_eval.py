@@ -38,32 +38,47 @@ def main(argv=None):
     data, identity = stable_file_snapshot(args.suite)
     cases = [row for _, row in parse_jsonl_bytes(data, source=args.suite)]
     session, meta = load_chat_session(args.source, args.model_tag, args.step, args.device)
+    generation_budgets = []
+
+    def budget_for(case, messages, mode):
+        tokens = session.render_messages_for_completion(messages, assistant_prefill_mode=mode)
+        context = session.get_model_context_tokens()
+        remaining = args.max_new_tokens if context is None else max(0, context - len(tokens) + 1)
+        budget = min(args.max_new_tokens, remaining)
+        entry = {"id": case["id"], "mode": mode, "prompt_tokens": len(tokens),
+                 "max_new_tokens": budget, "context_limited": budget < args.max_new_tokens}
+        generation_budgets.append(entry)
+        return tokens, budget, entry
 
     def generate(case, *, thinking):
         messages = [{"role": "user", "content": case["prompt"]}]
-        fit = session.render_messages_for_completion_with_budget(
-            messages,
-            assistant_prefill_mode="thinking" if thinking else "direct",
-            max_new_tokens=args.max_new_tokens,
-            summary_compression_tokens=0,
-        )
-        if fit.truncated_tokens or fit.compressed_tokens:
-            raise ValueError(f"{case['id']}: prompt exceeds evaluation context budget")
+        tokens, budget, entry = budget_for(case, messages, "thinking" if thinking else "direct")
+        if not budget:
+            entry["status"] = "context_overflow"
+            return ""
+        fit = session.fit_prompt_tokens(tokens, max_new_tokens=budget)
         reply = session.generate_messages_reply(
-            messages, prompt_fit=fit, max_tokens=args.max_new_tokens,
+            messages, prompt_fit=fit, max_tokens=budget,
             temperature=0.0, seed=args.seed,
         )
+        entry.update(status="generated", returned_tokens=len(reply.token_ids))
         return "<think>\n" + reply.text if thinking else reply.text
 
     def generate_with_tools(case):
         messages = [{"role": "user", "content": case["prompt"]}]
+        _, budget, entry = budget_for(case, messages, "direct")
+        if not budget:
+            entry["status"] = "context_overflow"
+            return "", None
         try:
             reply, transcript = run_tool_turn(
                 session, messages, tools=tools,
-                max_tokens=args.max_new_tokens, temperature=0.0, seed=args.seed,
+                max_tokens=budget, temperature=0.0, seed=args.seed,
             )
         except ToolTurnError:
+            entry["status"] = "tool_error"
             return "", None
+        entry.update(status="generated", returned_tokens=len(reply.token_ids))
         return reply.text, transcript
 
     report = {
@@ -77,6 +92,7 @@ def main(argv=None):
                               "tool_reference_time": tool_time.isoformat()},
         ),
         **evaluate_cases(cases, generate, generate_with_tools),
+        "generation_budgets": generation_budgets,
     }
     atomic_write_json(args.output, report, pretty=True)
 

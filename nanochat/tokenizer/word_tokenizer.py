@@ -1,7 +1,6 @@
 """Experimental, lossless Han-character and Latin-word tokenizer."""
 
 import json
-import os
 import re
 from collections import Counter
 from functools import lru_cache
@@ -199,8 +198,7 @@ class WordTokenizer(TokenizerRuntime):
 
     @classmethod
     def from_directory(cls, tokenizer_dir):
-        root = os.path.realpath(os.fspath(tokenizer_dir))
-        sidecars, digest, identity = snapshot_tokenizer_sidecars(root)
+        sidecars, digest, identity = snapshot_tokenizer_sidecars(tokenizer_dir)
         metadata = sidecars["tokenizer_meta.json"]
         entries = {}
         for filename, words in zip(WORD_VOCAB_FILES, (False, True)):
@@ -228,7 +226,9 @@ class WordTokenizer(TokenizerRuntime):
             if metadata.get(key) != value:
                 raise ValueError(f"Word tokenizer metadata mismatch: {key}")
         _require_sidecar_identity_unchanged(identity)
-        tokenizer._bind_artifact_dir(root, semantic_fingerprint="sha256:" + digest, sidecar_identity=identity)
+        tokenizer._bind_artifact_dir(
+            identity["root"], semantic_fingerprint="sha256:" + digest, sidecar_identity=identity,
+        )
         return tokenizer
 
 

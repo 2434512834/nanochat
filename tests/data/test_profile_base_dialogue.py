@@ -2,16 +2,16 @@ import gzip
 import hashlib
 import io
 import json
+from pathlib import Path
 import sqlite3
 from zipfile import ZipFile
 
 import pytest
 
-from data.base import profile_base_dialogue as profiler
-from data.base.dialogue_language_composition import LANGUAGE_COLUMNS, LanguageComposition
+from data.base import dialogue_profile_report, profile_base_dialogue as profiler
+from data.base.dialogue_language_composition import ALGORITHM_VERSION, LANGUAGE_COLUMNS, LanguageComposition
 from data.base.dialogue_profile_quality import language_detector
 from data.base.dialogue_profile_reader import array_items, iter_profile_records
-from data.base import dialogue_profile_report
 from data.base.dialogue_profile_signals import Signals
 from nanochat.fingerprints import sha256_file
 
@@ -153,7 +153,20 @@ def language_composition():
     ("请使用 Python 训练模型。", "simplified_chinese", ""),
     ("今天使用 CUDA 运行模型。", "simplified_chinese", ""),
     ("请使用 GPU 和 CUDA NVIDIA 进行训练。", "simplified_chinese", ""),
-    ("今天的 model performance 很好。", "unknown_chinese_script", ""),
+    ("How are you today?", "english", ""),
+    ("Ｈｏｗ ａｒｅ ｙｏｕ ｔｏｄａｙ？", "english", ""),
+    ("Please help me analyze this text.", "english", ""),
+    ("今天的 model performance 很好。", "unknown_chinese_script english multilingual", ""),
+    ("这个方案 works well，效果很好。", "simplified_chinese english multilingual", ""),
+    ("這個方案 works well，效果很好。", "traditional_chinese english multilingual", ""),
+    ("请确认 API response status。", "simplified_chinese english multilingual", ""),
+    ('请运行 echo "hello" 输出问候语。', "simplified_chinese", ""),
+    ('Run echo "hello" to print a greeting.', "english", ""),
+    ('请用 print("Please explain this model") 输出结果。', "simplified_chinese", ""),
+    ("请计算 √(x²+y²) 的结果。", "simplified_chinese", ""),
+    ("E=mc² describes the relationship between mass and energy.", "english", ""),
+    ("SELECT name FROM users; 请解释这段查询。", "simplified_chinese", ""),
+    ("\\frac{a+b}{c} 可以这样简化。", "simplified_chinese", ""),
     ("Please explain this model.", "english", ""),
     ("The training process is complete.", "english", ""),
     ("今日はいい天気ですね。", "japanese", ""),
@@ -163,6 +176,14 @@ def language_composition():
     ("今天开始训练，请阅读 Please explain this model.", "simplified_chinese english multilingual", ""),
     ("今天开始训练。今日はいい天気ですね。", "simplified_chinese japanese multilingual", ""),
     ("今天开始训练, 안녕하세요.", "simplified_chinese korean multilingual", ""),
+    ("今天开始训练。今日はいい天気です。오늘 날씨가 좋습니다.", "simplified_chinese japanese korean multilingual", ""),
+    ("東京都", "unknown_chinese_script", ""),
+    ("人工知能", "unknown_chinese_script", ""),
+    ("学校生活", "unknown_chinese_script", ""),
+    ("原発事故", "unknown_chinese_script", ""),
+    ("苹果", "simplified_chinese", ""),
+    ("别急", "simplified_chinese", ""),
+    ("東京都。 Please explain this model.", "unknown_chinese_script english", ""),
     ("Please explain this model. Veuillez expliquer ce que fait ce modèle.", "english other_language multilingual", "fr"),
     ("今天开始训练。\n\nPlease explain this model.", "simplified_chinese english multilingual", ""),
     ("Please explain this model.\n\nОчень длинное предложение о хорошей погоде.", "english other_language multilingual", "ru"),
@@ -173,12 +194,41 @@ def language_composition():
     ("Gostaria de saber quando começa a próxima aula.", "other_language", "pt"),
     ("أريد أن أعرف متى يبدأ الدرس التالي في المدرسة.", "other_language", "ar"),
     ("Vorrei sapere quando comincia la prossima lezione.", "other_language", "it"),
+    ("Привет, как дела?", "other_language", "ru"),
+    ("Здраво, како си денес?", "other_language", "mk"),
+    ("Olá, tudo bem?", "other_language", "pt"),
+    ("Bonjour, comment allez-vous ?", "other_language", "fr"),
+    ("Guten Morgen, wie geht es Ihnen?", "other_language", "de"),
+    ("Hola, ¿cómo estás?", "other_language", "es"),
+    ("Waxaan rabaa inaan barto af-Soomaali.", "other_language", "so"),
+    ("Goeie môre, hoe gaan dit?", "other_language", "af"),
     ("De bibliotheek sluit vanavond om acht uur, dus we moeten onze boeken op tijd terugbrengen.",
      "other_language", "nl"),
     ("xqz", "unknown_language", ""),
+    ("a", "unknown_language", ""),
+    ("CUDA", "unknown_language", ""),
+    ("GPU", "unknown_language", ""),
+    ("OpenAI", "unknown_language", ""),
+    ("CUDA OpenAI NVIDIA", "unknown_language", ""),
+    ("John Smith", "unknown_language", ""),
+    ("New York", "unknown_language", ""),
+    ("Hello World!", "english", ""),
 ])
 def test_language_composition_labels(language_composition, text, labels, codes):
     assert language_composition.message(text) == (set(labels.split()), set(codes.split()))
+
+
+@pytest.mark.parametrize("case", [
+    json.loads(line) for line in (Path(__file__).parent / "fixtures/base_language_composition_cases.jsonl")
+    .read_text(encoding="utf-8").splitlines()
+], ids=lambda case: case["id"])
+def test_workbook_language_composition(language_composition, case):
+    counts = language_composition.dialogue([{"role": "user", "content": case["text"]}])["user"]
+    if not case["labels"]:
+        assert not counts
+        return
+    expected = {"valid_messages", *case["labels"].split(), *(f"code:{code}" for code in case["codes"].split())}
+    assert counts == dict.fromkeys(expected, 1)
 
 
 @pytest.mark.parametrize("text", [
@@ -187,6 +237,10 @@ def test_language_composition_labels(language_composition, text, labels, codes):
     "for value in values:\n    print(value)", 'let x = "example";', '{"text": "Hello world"}',
     "SELECT id FROM users;", "SELECT *\nFROM users\nWHERE id = 1;", "$\\sqrt{x}$", "a + b = c",
     "α + β", "👩‍👩‍👧‍👧", "!!!", "\u0000\ufffd",
+    'echo "hello"', 'echo "bonjour" && echo "hello"', 'printf "%s\\n" hello', "echo hello",
+    'print("hello")', "def add(a, b): return a + b", "SELECT name FROM users WHERE id = 1;",
+    "√(x²+y²)", "E=mc²", "1+2=3", "\\frac{a+b}{c}", "https://example.com/path",
+    "α₁+β₂", "x² + y² = z²", "∑(x₁+x₂)",
 ])
 def test_no_natural_language_without_detector(text):
     analyzer = LanguageComposition(Signals(None, None, 4096, 16384), None, 0.15)
@@ -199,6 +253,27 @@ def test_language_composition_share_applies_only_to_multilingual_flag(language_c
     signals = Signals(None, None, 4096, 16384)
     analyzer = LanguageComposition(signals, language_composition.detect, 0.02)
     assert analyzer.message(text)[0] == {"english", "korean", "multilingual"}
+
+
+def test_unknown_fragments_count_towards_mixed_language_denominator(language_composition):
+    text = "今天开始训练。 Please check the logs. QZXVQZXVQZXVQZXVQZXV."
+    analyzer = LanguageComposition(Signals(None, None, 4096, 16384), language_composition.detect, 0.25)
+    assert analyzer.message(text)[0] == {"simplified_chinese", "english"}
+
+
+def test_composition_respects_minimum_letters_and_abstains_on_low_confidence():
+    signals = Signals(None, None, 4096, 16384)
+    detected = []
+
+    def detect(text):
+        detected.append(text)
+        return "unknown", .57
+
+    analyzer = LanguageComposition(signals, detect, .15, minimum_letters=12)
+    assert analyzer.message("works well")[0] == {"unknown_language"}
+    assert not detected
+    assert analyzer.message("Blorfish grunkle")[0] == {"unknown_language"}
+    assert detected == ["Blorfish grunkle"]
 
 
 def test_language_composition_reports_share_message_denominators(tmp_path, monkeypatch):
@@ -244,6 +319,7 @@ def test_language_composition_reports_share_message_denominators(tmp_path, monke
     assert (settings["detector"], settings["detector_seed"], settings["minimum_confidence"],
             settings["minimum_letters"], settings["minimum_language_share"]) == ("langdetect", 0, 0.8, 8, 0.15)
     assert settings["detector_version"]
+    assert (settings["algorithm_version"], settings["unicode_normalization"]) == (ALGORITHM_VERSION, "NFKC")
     mix = report["dataset"]["language_composition"]
     assert mix["valid_messages"] == 6
     for label, count in {"simplified_chinese": 2, "traditional_chinese": 1, "mixed_chinese_script": 1,
@@ -311,7 +387,7 @@ def test_legacy_checkpoint_forces_new_output_directory(tmp_path):
     state.mkdir()
     with sqlite3.connect(state / "state.sqlite") as db:
         db.execute("CREATE TABLE identity (id INTEGER PRIMARY KEY, signature TEXT)")
-        db.execute("INSERT INTO identity VALUES (1, 'legacy-v9-signature')")
+        db.execute("INSERT INTO identity VALUES (1, 'legacy-v10-signature')")
     with pytest.raises(ValueError, match="choose a new --output-dir"):
         profiler.main(["--input", str(original), "--output-dir", str(out)])
     with sqlite3.connect(state / "state.sqlite") as db:

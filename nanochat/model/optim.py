@@ -14,6 +14,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from nanochat.common import COMPUTE_DTYPE
+from nanochat.runtime.training_runtime import require_consistent_gradients
 
 # -----------------------------------------------------------------------------
 """
@@ -48,14 +49,16 @@ def adamw_step_fused(
     grad32 = grad.float()
     # Weight decay (decoupled, applied before the update)
     p32.mul_(1 - lr_t * wd_t)
-    # Update running averages (lerp_ is cleaner and fuses well)
-    exp_avg32.lerp_(grad32, 1 - beta1_t)
-    exp_avg_sq32.lerp_(grad32.square(), 1 - beta2_t)
+    # Form the weighted contributions before squaring or adding them.
+    # Subtracting two large, opposite-sign values can overflow inside lerp.
+    exp_avg32.mul_(beta1_t).add_(grad32 * (1 - beta1_t))
+    scaled_grad = grad32 * (1 - beta2_t).sqrt()
+    exp_avg_sq32.mul_(beta2_t).addcmul_(scaled_grad, scaled_grad)
     # Bias corrections
     bias1 = 1 - beta1_t**step_t
     bias2 = 1 - beta2_t**step_t
     # Compute update and apply
-    denom = (exp_avg_sq32 / bias2).sqrt() + eps_t
+    denom = exp_avg_sq32.sqrt() / bias2.sqrt() + eps_t
     step_size = lr_t / bias1
     p32.add_(exp_avg32 / denom, alpha=-step_size)
     # Write back (no-ops in the common case where everything is already fp32)
@@ -135,21 +138,29 @@ def muon_step_fused(
 
     # Nesterov momentum
     momentum = momentum_t.to(stacked_grads.dtype)
-    momentum_buffer.lerp_(stacked_grads, 1 - momentum)
-    g = stacked_grads.lerp_(momentum_buffer, momentum)
+    momentum_buffer.mul_(momentum).add_(stacked_grads * (1 - momentum))
+    g = stacked_grads.mul_(1 - momentum).add_(momentum_buffer * momentum)
 
-    # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
-    X = g.bfloat16() if COMPUTE_DTYPE == torch.bfloat16 else g
+    # Bound the norm's squared intermediates before any low-precision cast.
+    # Scaling the additive epsilon by the same factor preserves the formula.
+    scale = g.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1)
+    scaled = g / scale
+    X = scaled.bfloat16() if COMPUTE_DTYPE == torch.bfloat16 else scaled
+    epsilon = (1e-6 / scale).to(X.dtype)
 
     if use_equilibration:
         # Experimental MuonEq-style row equilibration.
         target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
-        row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        X = X * (target / row_norm).to(X.dtype)
+        row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(
+            (1e-6 / scale.float()).clamp_min(torch.finfo(torch.float32).tiny)
+        )
+        # Normalize the row before applying the target norm. The combined
+        # factor can overflow when an otherwise valid matrix has a zero row.
+        X = ((X / row_norm) * target).to(X.dtype)
 
     # Orthogonalize the update. Baseline Muon uses the stable quintic
     # Newton--Schulz iteration; Polar Express is an explicit acceleration trial.
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + epsilon)
     coeffs = (
         polar_express_coeffs[:ns_steps]
         if use_polar_express
@@ -678,6 +689,13 @@ class MuonAdamW(torch.optim.Optimizer):
         else:
             rank = 0
             world_size = 1
+
+        if world_size > 1:
+            parameters = [parameter for group in self.param_groups for parameter in group["params"]]
+            if parameters:
+                require_consistent_gradients(
+                    [p.grad for p in parameters], device=parameters[0].device, world_size=world_size,
+                )
 
         # Phase 1: launch all async reduce ops
         reduce_infos: list[dict] = []

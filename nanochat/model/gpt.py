@@ -96,11 +96,13 @@ class GPT(nn.Module):
             self.padded_vocab_size,
             bias=config.lm_head_bias,
         )
+        self.lm_head.bf16_master_grad = True
         # Cache one bound projector instead of creating a fresh bound-method
         # object on every loss call. torch.compile guards Python callable
         # identity; ephemeral bound methods otherwise trigger repeated
         # "got deallocated" recompiles before Dynamo falls back to eager.
         self._loss_projector = self._compute_logits
+        self._normalized_loss_projector = self._project_logits
         if config.tie_embedding:
             # Reuse token embedding matrix for output projection (LM head).
             self.lm_head.weight = self.transformer.wte.weight
@@ -471,10 +473,10 @@ class GPT(nn.Module):
         return self.kv_bytes_per_token() * context_len
 
     def _compute_logits(self, x, *, upcast=False):
-        x = self.final_norm(x)  # (..., n_embd)
-        logits = self.lm_head(
-            x
-        )  # (..., padded_vocab_size) <- very big tensor for full-sequence training
+        return self._project_logits(self.final_norm(x), upcast=upcast)
+
+    def _project_logits(self, x, *, upcast=False):
+        logits = self.lm_head(x)
         if self.padded_vocab_size != self.config.vocab_size:
             logits = logits[..., : self.config.vocab_size]  # slice to remove padding
         return logits.float() if upcast else logits
@@ -489,8 +491,10 @@ class GPT(nn.Module):
         token_weights=None,
     ):
         """Apply the configured CE implementation through the shared LM head."""
+        normalize_once = (hidden.is_cuda and hidden.dtype == torch.bfloat16 and self.training
+                          and loss_options.implementation != "liger_fused")
         return compute_language_model_loss(
-            self._loss_projector,
+            self._normalized_loss_projector if normalize_once else self._loss_projector,
             hidden,
             targets,
             loss_options,
@@ -503,6 +507,7 @@ class GPT(nn.Module):
             ),
             loss_mask=loss_mask,
             token_weights=token_weights,
+            preproject=self.final_norm if normalize_once else None,
             fused_preproject=self.final_norm if loss_options.implementation == "liger_fused" else None,
         )
 

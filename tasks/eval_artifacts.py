@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from nanochat.runtime.checkpoint_identity import RESOLVED_CHECKPOINT_KEY, normalize_parent_checkpoint
+from nanochat.runtime.checkpoint_identity import (
+    RESOLVED_CHECKPOINT_KEY, RESOLVED_CHECKPOINT_PATH_KEY, TOKENIZER_FINGERPRINT_KEY,
+    normalize_parent_checkpoint,
+)
 from nanochat.fingerprints import canonical_json_sha256, is_sha256_fingerprint
 from nanochat.fingerprints import (
     require_unchanged_file_snapshot as require_unchanged_file_snapshot,
@@ -42,8 +46,9 @@ def report_identity_fields(
     suite_config: dict,
     inference_config: dict,
     eval_suite_fingerprint: str | None = None,
+    eval_code_files=(),
 ) -> dict:
-    return {
+    fields = {
         RESOLVED_CHECKPOINT_KEY: resolved_checkpoint_from_meta(meta),
         "seed": seed,
         "suite_config": suite_config,
@@ -52,6 +57,25 @@ def report_identity_fields(
         ),
         "inference_config": inference_config,
     }
+    if eval_code_files:
+        root = Path(__file__).resolve().parents[1]
+        config = meta.get("model_config")
+        try:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, stderr=subprocess.DEVNULL,
+                text=True, timeout=5,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            revision = None
+        files = [Path(path).resolve() for path in eval_code_files]
+        fields.update(
+            checkpoint_path=meta.get(RESOLVED_CHECKPOINT_PATH_KEY),
+            model_config_fingerprint=canonical_json_sha256(config) if config is not None else None,
+            tokenizer_fingerprint=meta.get(TOKENIZER_FINGERPRINT_KEY),
+            eval_code_version=canonical_json_sha256({path.relative_to(root).as_posix(): file_sha256(path) for path in files}),
+            git_commit=revision,
+        )
+    return fields
 
 
 def load_report_with_attestation(path: str | Path) -> tuple[dict, dict]:

@@ -1,5 +1,6 @@
 """Preference-pair tensorization and DPO loss helpers."""
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -315,25 +316,29 @@ def dpo_loss_from_logps(
     beta=0.1,
     label_smoothing=0.0,
 ):
-    if beta <= 0:
-        raise ValueError("beta must be positive")
-    if label_smoothing < 0 or label_smoothing >= 0.5:
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError("beta must be finite and positive")
+    if not math.isfinite(label_smoothing) or label_smoothing < 0 or label_smoothing >= 0.5:
         raise ValueError("label_smoothing must be in [0, 0.5)")
-    policy_margin = policy_chosen_logps - policy_rejected_logps
-    reference_margin = reference_chosen_logps - reference_rejected_logps
+    dtype = torch.promote_types(policy_chosen_logps.dtype, reference_chosen_logps.dtype)
+    work_dtype = dtype if policy_chosen_logps.device.type == "mps" else torch.float64
+    pc, pr, rc, rr = (value.to(dtype=work_dtype) for value in (
+        policy_chosen_logps, policy_rejected_logps, reference_chosen_logps, reference_rejected_logps,
+    ))
+    policy_margin = pc - pr
+    reference_margin = rc - rr
     logits = beta * (policy_margin - reference_margin)
-    losses = -(
-        (1.0 - label_smoothing) * F.logsigmoid(logits) + label_smoothing * F.logsigmoid(-logits)
-    )
-    chosen_rewards = beta * (policy_chosen_logps - reference_chosen_logps).detach()
-    rejected_rewards = beta * (policy_rejected_logps - reference_rejected_logps).detach()
-    accuracy = (chosen_rewards > rejected_rewards).float()
+    losses = -F.logsigmoid(logits)
+    if label_smoothing:
+        losses = (1.0 - label_smoothing) * losses - label_smoothing * F.logsigmoid(-logits)
+    chosen_margin, rejected_margin = (pc - rc).detach(), (pr - rr).detach()
+    accuracy = (chosen_margin > rejected_margin).float()
     return DPOResult(
-        losses=losses,
-        chosen_rewards=chosen_rewards,
-        rejected_rewards=rejected_rewards,
-        policy_margin=policy_margin.detach(),
-        reference_margin=reference_margin.detach(),
+        losses=losses.to(dtype),
+        chosen_rewards=(beta * chosen_margin).to(dtype),
+        rejected_rewards=(beta * rejected_margin).to(dtype),
+        policy_margin=policy_margin.detach().to(dtype),
+        reference_margin=reference_margin.detach().to(dtype),
         accuracy=accuracy,
     )
 

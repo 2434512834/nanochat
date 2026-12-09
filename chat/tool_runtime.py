@@ -65,6 +65,8 @@ def run_tool_turn(session, messages, *, tools=None, max_calls=3, max_tokens=256,
     """Generate calls and final text using only explicitly registered functions."""
     if type(max_calls) is not int or not 0 <= max_calls <= 16:
         raise ValueError("max_calls must be between zero and sixteen")
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
     registry = builtin_tools() if tools is None else dict(tools)
     history = list(messages)
     if not history or history[-1].get("role") != "user":
@@ -75,14 +77,19 @@ def run_tool_turn(session, messages, *, tools=None, max_calls=3, max_tokens=256,
             previous = parse_tool_call(message["content"])
             if previous is not None:
                 used_ids.add(previous["id"])
+    model_context = session.get_model_context_tokens()
+    requested_context = generation.get("max_context_tokens")
+    context = model_context
+    if requested_context is not None and requested_context > 0:
+        context = requested_context
     for calls_used in range(max_calls + 1):
-        fit = session.render_messages_for_completion_with_budget(
-            history, max_new_tokens=max_tokens, summary_compression_tokens=0,
-        )
-        if fit.truncated_tokens or fit.compressed_tokens:
+        prompt = session.render_messages_for_completion(history)
+        budget = max_tokens if context is None else min(max_tokens, context - len(prompt) + 1)
+        if budget < 1:
             error_type = ToolTurnError if calls_used else ValueError
             raise error_type("tool turn exceeds the model context budget")
-        response = session.generate_messages_reply(history, prompt_fit=fit, max_tokens=max_tokens, **generation)
+        fit = session.fit_prompt_tokens(prompt, max_context_tokens=requested_context, max_new_tokens=budget)
+        response = session.generate_messages_reply(history, prompt_fit=fit, max_tokens=budget, **generation)
         content = response.text.strip()
         try:
             call = parse_tool_call(content)
@@ -91,7 +98,11 @@ def run_tool_turn(session, messages, *, tools=None, max_calls=3, max_tokens=256,
         history.append({"role": "assistant", "content": content})
         if call is None:
             return response, history
-        if len(response.token_ids) > max_tokens:
+        # ChatSession appends a protocol terminator even when generation uses
+        # the whole budget without sampling EOS.
+        tokens = response.token_ids
+        content_tokens = len(tokens) - bool(tokens and tokens[-1] == session.assistant_end)
+        if content_tokens > budget:
             raise ToolTurnError("tool call did not complete within the token budget")
         if calls_used == max_calls or call["id"] in used_ids:
             raise ToolTurnError("tool call budget exhausted or call ID repeated")

@@ -15,6 +15,7 @@ def reuse_tokenizer(source, output, *, expected_vocab_size=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Tokenizer destination already exists: {output}")
     original, _ = load_tokenizer_from_dir(source)
+    source = Path(original.artifact_dir)
     actual_vocab_size = original.get_vocab_size()
     if expected_vocab_size is not None and actual_vocab_size != expected_vocab_size:
         raise ValueError(

@@ -17,6 +17,7 @@ from nanochat.report_artifacts import (
     validate_output_target,
 )
 from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
+from tasks import eval_artifacts
 from tasks.eval_artifacts import report_identity_fields
 
 GREEDY_GENERATION = {"temperature": 0, "top_k": 1, "seed": 42}
@@ -136,10 +137,11 @@ def main(argv=None):
     atomic_write_json(
         args.output,
         {
-            "schema": "nanochat.dialogue_generation_review.v1",
+            "schema": "nanochat.dialogue_generation_review.v2",
             **report_identity_fields(
                 metadata,
                 seed=GREEDY_GENERATION["seed"],
+                eval_code_files=(__file__, eval_artifacts.__file__),
                 suite_config={
                     "input_fingerprint": canonical_json_sha256(inputs),
                     "conversations": len(inputs),

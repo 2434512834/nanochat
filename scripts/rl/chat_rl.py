@@ -67,7 +67,10 @@ from nanochat.data_quality.data_integrity import (
 from chat.engine import Engine
 from nanochat.fingerprints import sha256_file
 from nanochat.model.flash_attention import resolve_attention_backend
-from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
+from nanochat.model.gpt_optimizer import (
+    adamw_decay_overrides, add_adamw_decay_arguments,
+    build_adamw_optimizer, build_muon_optimizer, inherit_adamw_decay_overrides,
+)
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_post_training_hardware_defaults,
@@ -487,6 +490,7 @@ parser.add_argument(
     default=None,
     help="global policy AdamW LR; required or inherited when --optimizer-impl=adamw",
 )
+add_adamw_decay_arguments(parser)
 parser.add_argument(
     "--adamw-fused",
     choices=["off", "on", "auto"],
@@ -918,6 +922,8 @@ def main(resources):
     args.optimizer_impl = optimizer_selection["optimizer_impl"]
     args.adamw_lr = optimizer_selection["adamw_lr"]
     args.adamw_fused = optimizer_selection["adamw_fused"]
+    if args.resume:
+        inherit_adamw_decay_overrides(args, source_user_config)
     apply_post_training_optimizer_defaults(
         args,
         hardware_defaults,
@@ -1488,10 +1494,12 @@ def main(resources):
     # Resolve the concrete policy optimizer before freezing the exact-resume
     # contract. ``adamw_fused=auto`` is a policy setting; the runtime boolean records
     # whether this PyTorch/device combination actually enabled the fused kernel.
+    adamw_group_decay = adamw_decay_overrides(args)
     if args.optimizer_impl == "adamw":
         optimizer = build_adamw_optimizer(
             model,
             lr=args.adamw_lr,
+            group_weight_decay=adamw_group_decay,
             weight_decay=args.weight_decay,
             fused=args.adamw_fused,
         )

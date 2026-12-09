@@ -464,11 +464,12 @@ from nanochat.tokenizer.tokenizer import (
 )
 
 tokenizer_dir = Path(os.environ["NANOCHAT_4060_TOKENIZER_DIR"]).resolve()
+require_tokenizer_type(tokenizer_dir, os.environ["NANOCHAT_TOKENIZER_TYPE"])
+tokenizer, _ = load_tokenizer_from_dir(tokenizer_dir)
+tokenizer_dir = Path(tokenizer.artifact_dir)
 metadata = json.loads(
     (tokenizer_dir / "tokenizer_meta.json").read_text(encoding="utf-8")
 )
-require_tokenizer_type(tokenizer_dir, os.environ["NANOCHAT_TOKENIZER_TYPE"])
-tokenizer, _ = load_tokenizer_from_dir(tokenizer_dir)
 is_bpe = tokenizer.tokenizer_type == "bpe"
 expected_vocab_size = int(os.environ["NANOCHAT_4060_TOKENIZER_VOCAB_SIZE"])
 
@@ -540,6 +541,8 @@ import os
 import shutil
 from pathlib import Path
 
+from nanochat.fingerprints import snapshot_tokenizer_sidecars
+
 checkpoint_dir = Path(os.environ["NANOCHAT_4060_BASE_CHECKPOINT_DIR"]).resolve()
 expected = (
     Path(os.environ["NANOCHAT_4060_RUN_DIR"]).resolve()
@@ -604,12 +607,8 @@ if not metadata_paths:
     raise RuntimeError(f"base training produced no checkpoint metadata in {checkpoint_dir}")
 metadata = json.loads(metadata_paths[-1].read_text(encoding="utf-8"))
 config = metadata["model_config"]
-tokenizer_metadata = json.loads(
-    (
-        Path(os.environ["NANOCHAT_4060_TOKENIZER_DIR"])
-        / "tokenizer_meta.json"
-    ).read_text(encoding="utf-8")
-)
+tokenizer_sidecars, _, _ = snapshot_tokenizer_sidecars(os.environ["NANOCHAT_4060_TOKENIZER_DIR"])
+tokenizer_metadata = tokenizer_sidecars["tokenizer_meta.json"]
 depth = int(os.environ["NANOCHAT_4060_BASE_DEPTH"])
 aspect_ratio = int(os.environ["NANOCHAT_4060_BASE_ASPECT_RATIO"])
 head_dim = int(os.environ["NANOCHAT_4060_BASE_HEAD_DIM"])

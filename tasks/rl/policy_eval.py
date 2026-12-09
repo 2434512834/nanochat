@@ -41,7 +41,7 @@ def _run_task_eval(
         tokens = render_rollout_prompt(conversation)
         prefix_length = len(tokens)
         # Generate k samples using batched generation inside the Engine
-        generated_token_sequences = []
+        generated_candidates = []
         remaining_samples = num_samples
         sampling_step = 0
         while remaining_samples > 0:
@@ -62,25 +62,27 @@ def _run_task_eval(
                 "top_k": top_k,
                 "seed": seed,
             }
-            generated_token_sequences_batch, _ = engine.generate_batch(
+            generated_token_sequences, _, terminal_ids = engine.generate_batch(
                 tokens,
+                include_terminal_tokens=False,
+                return_terminal_token_ids=True,
                 **generation_kwargs,
             )
-            if len(generated_token_sequences_batch) != current_batch_size:
+            if len(generated_token_sequences) != current_batch_size:
                 raise RuntimeError(
-                    f"RL evaluation prompt {idx} returned {len(generated_token_sequences_batch)} "
+                    f"RL evaluation prompt {idx} returned {len(generated_token_sequences)} "
                     f"candidates, expected {current_batch_size}"
                 )
-            generated_token_sequences.extend(generated_token_sequences_batch)
+            generated_candidates.extend(zip(generated_token_sequences, terminal_ids, strict=True))
             remaining_samples -= current_batch_size
             sampling_step += 1
         # Check each sample for correctness
         outcomes = []
         stopped = tokens_generated = bigrams = repetitions = 0
-        for sample_tokens in generated_token_sequences:
-            generated_tokens = sample_tokens[prefix_length:]
+        for sample_tokens, terminal_id in generated_candidates:
+            response_tokens = sample_tokens[prefix_length:]
             generated_text = decode_rollout_completion(
-                tokenizer, generated_tokens,
+                tokenizer, response_tokens,
                 reasoning_mode=args.reasoning_mode, terminal_token_ids=terminal_token_ids,
             )
             detail = (
@@ -94,10 +96,8 @@ def _run_task_eval(
             is_correct = (
                 detail.correct if detail is not None else task.evaluate(conversation, scored_text)
             )
-            normal_stop = bool(generated_tokens and generated_tokens[-1] in terminal_token_ids)
-            response_tokens = generated_tokens[:-1] if normal_stop else generated_tokens
             bigram_count = max(0, len(response_tokens) - 1)
-            stopped += normal_stop
+            stopped += terminal_id is not None
             tokens_generated += len(response_tokens)
             bigrams += bigram_count
             repetitions += bigram_count - len(set(pairwise(response_tokens)))

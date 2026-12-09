@@ -150,18 +150,30 @@ def _publish_temporary_file(tmp_path, path, *, allow_replace):
     if allow_replace:
         os.replace(tmp_path, path)
         return
+    # Publish the complete inode in one operation. Reserving a zero-byte
+    # destination first could leave a false commit marker on process exit.
     try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        os.link(tmp_path, path)
     except FileExistsError as exc:
         raise FileExistsError(f"immutable checkpoint artifact already exists: {path}") from exc
-    else:
-        os.close(descriptor)
-    try:
-        os.replace(tmp_path, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
-        raise
+
+
+@contextlib.contextmanager
+def numeric_checkpoint_lock(checkpoint_dir, suffix):
+    """Serialize writers for one selector, including recovery after process exit."""
+    directory = os.path.join(checkpoint_dir, ".numeric-locks")
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, suffix), "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def _temporary_output_path(path):

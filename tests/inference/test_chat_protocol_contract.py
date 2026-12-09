@@ -100,9 +100,10 @@ def test_reasoning_rollout_scores_full_sft_continuation(tmp_path):
     source.write_text(json.dumps(record) + "\n", encoding="utf-8")
     task = MultiDomainTask(source)
 
-    def generate(tokens, **kwargs):
+    def generate(tokens, *, return_terminal_token_ids, **kwargs):
         assert tokens == prefix
-        return [sft_tokens[:-1]], None
+        assert return_terminal_token_ids
+        return [sft_tokens[:-1]], None, [terminal]
 
     results = list(_run_task_eval(
         task, tokenizer, SimpleNamespace(generate_batch=generate),
@@ -121,6 +122,7 @@ def test_reasoning_rollout_scores_full_sft_continuation(tmp_path):
         "format_valid": True,
         "thinking_chars": len(trace.thinking),
     }]
+    assert results[0]["response_counts"][:2] == (1, 1)
 
     assert rollout_assistant_prefill_mode(False) == "direct"
     assert decode_rollout_completion(

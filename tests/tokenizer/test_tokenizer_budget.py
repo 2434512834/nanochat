@@ -11,6 +11,7 @@ from nanochat.tokenizer import tokenizer as tokenizer_module
 
 from nanochat.tokenizer.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import SUPPORTED_PRETOKENIZERS, split_pattern_for_pretokenizer
+from nanochat.tokenizer.word_tokenizer import WordTokenizer
 from tasks.tokenizer.tok_eval import EvalText, evaluate_text
 from tasks.tokenizer.tok_eval_gate import load_manifest_eval_texts
 from scripts.tokenizer.tok_train import (
@@ -59,29 +60,21 @@ def test_parquet_memory_budget_applies_before_document_capping(tmp_path):
     )) == ["aaaaaaaa"]
 
 
-def test_failed_backup_rename_preserves_original_artifact(tmp_path, monkeypatch):
+def test_failed_pointer_publication_preserves_original_artifact(tmp_path, monkeypatch):
     output = tmp_path / "tokenizer"
-    output.mkdir()
-    (output / "original").write_text("old", encoding="utf-8")
+    original = WordTokenizer.train_from_iterator(["original vocabulary"], 512)
+    tok_train.write_tokenizer_artifacts(original, tok_train.build_token_bytes(original), output, {})
+    before, _ = tokenizer_module.load_tokenizer_from_dir(output)
+    replacement = WordTokenizer.train_from_iterator(["replacement vocabulary"], 512)
 
-    class FakeTokenizer:
-        def core_metadata(self):
-            return {}
+    def deny_pointer(*args, **kwargs):
+        raise PermissionError("pointer publication denied")
 
-        def save_sidecars(self, path):
-            pass
-
-    monkeypatch.setattr(tok_train, "write_token_bytes_file", lambda *args: None)
-    monkeypatch.setattr(tok_train, "load_tokenizer_from_dir", lambda *args: None)
-    monkeypatch.setattr(tok_train, "_fsync_tree", lambda *args: None)
-
-    def fail_replace(*args):
-        raise PermissionError("backup rename denied")
-
-    monkeypatch.setattr(tok_train.os, "replace", fail_replace)
-    with pytest.raises(PermissionError, match="backup rename denied"):
-        tok_train._write_tokenizer_artifacts(FakeTokenizer(), [], str(output), {})
-    assert (output / "original").read_text(encoding="utf-8") == "old"
+    monkeypatch.setattr(tok_train, "atomic_write_json", deny_pointer)
+    with pytest.raises(PermissionError, match="pointer publication denied"):
+        tok_train.write_tokenizer_artifacts(replacement, tok_train.build_token_bytes(replacement), output, {})
+    restored, _ = tokenizer_module.load_tokenizer_from_dir(output)
+    assert restored.semantic_fingerprint == before.semantic_fingerprint
     assert list(tmp_path.iterdir()) == [output]
 
 

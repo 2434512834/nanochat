@@ -1034,8 +1034,8 @@ class PrefixKVCache:
             raise
         return handle, payload
 
-    def match_longest(self, tokens, request_id=None, *, cache_namespace=None):
-        """Return the longest cached sequence that exactly prefixes ``tokens``."""
+    def match_longest(self, tokens, request_id=None, *, cache_namespace=None, include_payload=True):
+        """Return the longest cached prefix and optionally copy its payload."""
         tokens = _normalise_tokens(tokens)
         namespace = _normalise_cache_namespace(cache_namespace)
         best_key = None
@@ -1054,7 +1054,7 @@ class PrefixKVCache:
         self._entries.move_to_end(best_key)
         handle = entry.snapshot.fork(request_id=request_id)
         try:
-            payload = self._clone_payload(entry.payload)
+            payload = self._clone_payload(entry.payload) if include_payload else None
         except Exception:
             handle.close()
             raise

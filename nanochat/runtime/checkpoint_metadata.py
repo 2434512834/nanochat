@@ -6,6 +6,8 @@ from dataclasses import asdict, fields
 from nanochat.fingerprints import require_sha256_fingerprint
 from nanochat.model.gpt_config import GPTConfig
 from nanochat.runtime.checkpoint_identity import (
+    CHECKPOINT_SHA256_KEY,
+    PARENT_CHECKPOINT_KEY,
     TOKENIZER_FINGERPRINT_KEY,
     validate_checkpoint_lineage,
 )
@@ -156,6 +158,25 @@ def normalize_checkpoint_metadata(meta_data, source="<memory>"):
     if not isinstance(meta_data, Mapping):
         raise TypeError(f"Checkpoint metadata must be an object: {source}")
     normalized_meta = dict(meta_data)
+    parent = normalized_meta.get(PARENT_CHECKPOINT_KEY)
+    if isinstance(parent, Mapping) and "legacy_best_pointer" in parent:
+        pointer = parent["legacy_best_pointer"]
+        digest = parent.get(CHECKPOINT_SHA256_KEY)
+        model = pointer.get("model") if isinstance(pointer, Mapping) else None
+        if (
+            not isinstance(model, Mapping)
+            or pointer.get("schema") != "nanochat.best_legacy_checkpoint.v1"
+            or type(pointer.get("step")) is not int
+            or pointer["step"] != parent.get("step")
+            or not isinstance(digest, str)
+            or model.get("sha256") != digest
+        ):
+            raise ValueError(f"{source}: inconsistent legacy best parent pointer")
+        # Old SFT embedded a duplicate of the parent's best selector. The
+        # authenticated parent identity already holds its numeric step and digest.
+        normalized_meta[PARENT_CHECKPOINT_KEY] = {
+            key: value for key, value in parent.items() if key != "legacy_best_pointer"
+        }
     _validate_optimizer_training_cursors(normalized_meta, source=source)
     normalized_meta.update(
         validate_checkpoint_lineage(

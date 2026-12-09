@@ -5,6 +5,7 @@ import pytest
 
 from scripts.evaluation import dialogue_eval
 from scripts.evaluation.generation_metrics import GenerationMetrics
+from nanochat.runtime.checkpoint_identity import RESOLVED_CHECKPOINT_PATH_KEY
 from tasks.eval_artifacts import load_report_with_attestation
 
 
@@ -45,7 +46,9 @@ def test_dialogue_report_binds_checkpoint_and_consumed_inputs(tmp_path, monkeypa
     reference = {"source": "sft", "model_tag": "tiny", "step": 4, "checkpoint_sha256": "sha256:" + "a" * 64}
     monkeypatch.setattr(dialogue_eval, "load_model", lambda *args, **kwargs: (
         SimpleNamespace(config=SimpleNamespace(sequence_len=4)), FixedTokenizer(),
-        {"step": 4, "resolved_checkpoint": reference},
+        {"step": 4, "resolved_checkpoint": reference,
+         "model_config": {"sequence_len": 4}, "tokenizer_fingerprint": "sha256:" + "b" * 64,
+         RESOLVED_CHECKPOINT_PATH_KEY: str(tmp_path / "model_000004.pt")},
     ))
     monkeypatch.setattr(dialogue_eval, "Engine", FixedEngine)
     assert dialogue_eval.main([
@@ -55,6 +58,12 @@ def test_dialogue_report_binds_checkpoint_and_consumed_inputs(tmp_path, monkeypa
     assert attestation["resolved_checkpoint"] == reference
     assert report["suite_config"]["conversations"] == 1
     assert report["suite_config"]["input_fingerprint"].startswith("sha256:")
+    assert report["schema"] == "nanochat.dialogue_generation_review.v2"
+    assert report["checkpoint_path"] == str(tmp_path / "model_000004.pt")
+    assert report["tokenizer_fingerprint"] == "sha256:" + "b" * 64
+    assert report["model_config_fingerprint"].startswith("sha256:")
+    assert report["eval_code_version"].startswith("sha256:")
+    assert "git_commit" in report
 
 
 def test_dialogue_report_rejects_output_inside_input_directory(tmp_path, capsys):

@@ -15,14 +15,14 @@ from time import perf_counter
 import zlib
 
 from data.raw_records import STRUCTURED_SUFFIXES
-from data.base.dialogue_language_composition import LanguageComposition, ROLES, coverage, short_cache
+from data.base.dialogue_language_composition import ALGORITHM_VERSION, LanguageComposition, ROLES, coverage, short_cache
 from data.base.dialogue_profile_reader import iter_profile_records
 from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank_correlation, language_detector
 from nanochat.data_quality.text_validation import TEXT_RULE_VERSIONS, TEXT_VALIDATION_VERSION
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
 
 
-SCHEMA = "nanochat.base_dialogue_profile.v10"
+SCHEMA = "nanochat.base_dialogue_profile.v11"
 NOTICE = {
     "script_detection": "Unicode script evidence. Latin characters can be terms in text written in any language.",
     "language_identification": "Optional whole-message and paragraph predictions with confidence; no script fallback.",
@@ -879,6 +879,9 @@ def main(argv=None):
                               "seed": args.semantic_sample_seed} if args.semantic_sample_per_stratum else None,
     }
     settings["language_composition"] = {
+        "algorithm_version": ALGORITHM_VERSION,
+        "unicode_normalization": "NFKC",
+        "han_evidence": "Chinese wording or a simplified glyph distinct from OpenCC t2jp",
         "language_id_enabled": args.language_id,
         "detector": "langdetect" if detector else None,
         "detector_version": settings["language_id"],
@@ -942,7 +945,8 @@ def main(argv=None):
             signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue,
                               detect_language=detector, token_frequencies=args.token_frequencies,
                               lexical_count=lexical_count, language_mix_min_share=args.language_mix_min_share)
-            composition = LanguageComposition(signals, detector, args.language_mix_min_share)
+            composition = LanguageComposition(signals, detector, args.language_mix_min_share,
+                                              minimum_letters=args.language_min_letters)
             cleaner = simulation_cleaner(signals, args.cleaning_policy) if args.simulate_cleaning else None
             scanning = perf_counter()
             for file_id, (entry, identity) in enumerate(zip(inputs, identities, strict=True)):

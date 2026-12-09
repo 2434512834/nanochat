@@ -17,6 +17,77 @@ def _cast_if_needed(value, dtype):
     return value if value.dtype == dtype else value.to(dtype=dtype)
 
 
+@torch.library.custom_op("nanochat::bf16_mm_fp32_output", mutates_args=(), device_types="cuda")
+def _bf16_mm_fp32_output(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return torch.mm(left, right, out_dtype=torch.float32)
+
+
+@_bf16_mm_fp32_output.register_fake
+def _(left, right):
+    # PyTorch 2.9's mm.dtype Meta kernel does not accept out_dtype.
+    return left.new_empty((left.shape[0], right.shape[1]), dtype=torch.float32)
+
+
+class _BF16OutputProjection(torch.autograd.Function):
+    """Keep BF16 matmuls while accumulating the output-head gradient in FP32."""
+
+    @staticmethod
+    def forward(ctx, inputs, weight, bias):
+        projected_weight = weight.to(inputs.dtype)
+        ctx.save_for_backward(inputs, projected_weight)
+        ctx.weight_dtype = weight.dtype
+        ctx.bias_dtype = None if bias is None else bias.dtype
+        return F.linear(inputs, projected_weight, None if bias is None else bias.to(inputs.dtype))
+
+    @staticmethod
+    def backward(ctx, grad):
+        inputs, weight = ctx.saved_tensors
+        rows = inputs.reshape(-1, inputs.size(-1))
+        grad_rows = grad.reshape(-1, grad.size(-1))
+        grad_inputs = (grad_rows @ weight).reshape_as(inputs) if ctx.needs_input_grad[0] else None
+        grad_weight = (
+            _bf16_mm_fp32_output(grad_rows.T, rows).to(ctx.weight_dtype)
+            if ctx.needs_input_grad[1] else None
+        )
+        grad_bias = grad_rows.sum(dim=0, dtype=ctx.bias_dtype) if ctx.needs_input_grad[2] else None
+        return grad_inputs, grad_weight, grad_bias
+
+
+class _BF16QKVProjection(torch.autograd.Function):
+    """Use one canonical backward reduction for fused and split GQA layouts."""
+
+    @staticmethod
+    def forward(ctx, inputs, q_weight, k_weight, v_weight, sizes):
+        q = q_weight.to(inputs.dtype)
+        if k_weight is None:
+            packed = q
+            outputs = F.linear(inputs, packed).split(sizes, dim=-1)
+        else:
+            k, v = k_weight.to(inputs.dtype), v_weight.to(inputs.dtype)
+            outputs = (F.linear(inputs, q), F.linear(inputs, k), F.linear(inputs, v))
+            packed = torch.cat((q, k, v))
+        ctx.save_for_backward(inputs, packed)
+        ctx.weight_dtype = q_weight.dtype
+        ctx.sizes = sizes
+        ctx.fused = k_weight is None
+        return outputs
+
+    @staticmethod
+    def backward(ctx, q_grad, k_grad, v_grad):
+        inputs, packed = ctx.saved_tensors
+        grad = torch.cat((q_grad, k_grad, v_grad), dim=-1)
+        grad_rows = grad.reshape(-1, grad.size(-1))
+        grad_inputs = (grad_rows @ packed).reshape_as(inputs) if ctx.needs_input_grad[0] else None
+        if any(ctx.needs_input_grad[1:4]):
+            rows = inputs.reshape(-1, inputs.size(-1))
+            grad_weight = _bf16_mm_fp32_output(grad_rows.T, rows).to(ctx.weight_dtype)
+            if ctx.fused:
+                return grad_inputs, grad_weight, None, None, None
+            q_weight, k_weight, v_weight = grad_weight.split(ctx.sizes)
+            return grad_inputs, q_weight, k_weight, v_weight, None
+        return grad_inputs, None, None, None, None
+
+
 class RMSNorm(nn.Module):
     def __init__(self, hidden_size, eps=DEFAULT_NORM_EPS, elementwise_affine=True):
         super().__init__()
@@ -32,8 +103,11 @@ class Linear(nn.Linear):
     """Linear layer with FP32 master weights and activation-dtype matmuls."""
 
     bf16_autocast = False
+    bf16_master_grad = False
 
     def forward(self, x):
+        if self.bf16_master_grad and x.is_cuda and x.dtype == torch.bfloat16 and self.training and torch.is_grad_enabled():
+            return _BF16OutputProjection.apply(x, self.weight, self.bias)
         if (
             self.bf16_autocast and self.training and torch.is_grad_enabled()
             and x.dtype == torch.bfloat16 and self.weight.dtype == torch.float32
@@ -120,7 +194,13 @@ class CausalSelfAttention(nn.Module):
 
     def forward(self, x, cos_sin, kv_cache):
         batch_size, num_tokens, _ = x.size()
-        if self.qkv_fusion:
+        if x.is_cuda and x.dtype == torch.bfloat16 and self.training and torch.is_grad_enabled() and kv_cache is None:
+            if self.qkv_fusion:
+                weights = (self.c_qkv.weight, None, None)
+            else:
+                weights = (self.c_q.weight, self.c_k.weight, self.c_v.weight)
+            q, k, v = _BF16QKVProjection.apply(x, *weights, (self.q_dim, self.kv_dim, self.kv_dim))
+        elif self.qkv_fusion:
             q, k, v = self.c_qkv(x).split(
                 (self.q_dim, self.kv_dim, self.kv_dim),
                 dim=-1,

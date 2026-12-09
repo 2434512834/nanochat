@@ -213,7 +213,9 @@ mid_train.main()
     run_update("mid-empty-window", 1, empty=True)
 
 
-def test_mid_entrypoint_replays_a_two_update_checkpoint(tmp_path):
+@pytest.mark.parametrize("decay_args", [(), ("--adamw-matrix-weight-decay", "0.2")],
+                         ids=["default-decay", "grouped-decay"])
+def test_mid_entrypoint_replays_a_two_update_checkpoint(tmp_path, decay_args):
     corpus, audit = _build_fixture(tmp_path)
     _run_base(tmp_path, corpus, audit, "mid-replay-parent")
     mixture = tmp_path / "mid-mixture.json"
@@ -253,11 +255,11 @@ mid_train.main()
     prefix = tmp_path / "mid-before-restart.jsonl"
     suffix = tmp_path / "mid-after-restart.jsonl"
     _run_stage(tmp_path, command, [
-        *common, *common_source, "--output-model-tag", "mid-replay-full",
+        *common, *decay_args, *common_source, "--output-model-tag", "mid-replay-full",
         "--profile-jsonl", str(full),
     ])
     _run_stage(tmp_path, ["-c", interrupt], [
-        *common, *common_source, "--output-model-tag", "mid-replay-split",
+        *common, *decay_args, *common_source, "--output-model-tag", "mid-replay-split",
         "--profile-jsonl", str(prefix),
     ])
     resume_args = [
@@ -280,6 +282,9 @@ mid_train.main()
 """
     _run_stage(tmp_path, ["-c", missing_objective], resume_args,
                expected_error="MID resume training_loss_reduction")
+    if decay_args:
+        _run_stage(tmp_path, command, [*resume_args, decay_args[0], "0.3"],
+                   expected_error="checkpoint uses 0.2")
     assert not suffix.exists()
     _run_stage(tmp_path, command, resume_args)
 
@@ -761,6 +766,144 @@ def test_base_does_not_advance_with_zero_global_supervision(tmp_path):
     assert not list(output.glob("meta_*.json"))
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_base_bf16_update_is_invariant_to_common_token_weight(tmp_path, monkeypatch, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    data, audit = _build_fixture(tmp_path)
+    run = subprocess.run
+
+    def run_bf16(command, **kwargs):
+        kwargs["env"]["NANOCHAT_DTYPE"] = "bfloat16"
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_bf16)
+    device_args = ("--attention-backend", "sdpa") if device == "cuda" else ()
+    checkpoints = []
+    for tag, weight in (("ordinary", "0.5"), ("tiny", "1.5e-38"), ("large", "1e308")):
+        _run_base(
+            tmp_path, data, audit, tag, sequence_len=512,
+            extra_args=(
+                "--device-type", device, *device_args, "--num-iterations", "1",
+                "--total-batch-size", "1024", "--weight-decay", "0",
+                "--early-position-loss-weight", weight, "--early-position-loss-fraction", "1",
+            ),
+        )
+        model, optimizer, metadata = load_checkpoint(
+            tmp_path / "base_checkpoints" / tag, 1, "cpu", load_optimizer=True,
+        )
+        assert metadata["loop_state"]["applied_update_count"] == 1
+        assert any(torch.count_nonzero(group["exp_avg"]) for group in optimizer["state"].values())
+        checkpoints.append((model, optimizer["state"]))
+
+    for result in checkpoints[1:]:
+        torch.testing.assert_close(result, checkpoints[0], rtol=0, atol=0)
+
+
+def test_base_weighted_update_accounts_for_unequal_and_empty_microbatches(tmp_path, monkeypatch):
+    data, audit = _build_fixture(tmp_path)
+    entrypoint = """
+import torch
+from contextlib import ExitStack
+from scripts.base import base_train as base
+
+original_loader = base.tokenizing_distributed_data_loader_with_state_bos_bestfit
+
+def controlled_batches(tokenizer, batch_size, sequence_len, **kwargs):
+    inputs = torch.arange(3 * sequence_len).view(3, sequence_len) % 256
+    targets = torch.full_like(inputs, -1)
+    targets[1, :sequence_len // 2] = 3
+    targets[2, :] = 7
+    loader = original_loader(tokenizer, batch_size, sequence_len, **kwargs)
+    for index, (x, y, state) in enumerate(loader):
+        rows = (torch.arange(batch_size) + index * batch_size) % len(inputs)
+        x.copy_(inputs[rows])
+        y.copy_(targets[rows])
+        yield x, y, state
+
+base.tokenizing_distributed_data_loader_with_state_bos_bestfit = controlled_batches
+with ExitStack() as resources:
+    base.main(resources)
+"""
+    run = subprocess.run
+
+    def run_controlled(command, **kwargs):
+        if command[1:3] == ["-m", "scripts.base.base_train"]:
+            command = [command[0], "-c", entrypoint, *command[3:]]
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_controlled)
+    moments = []
+    for batch_size in (1, 3):
+        tag = f"weighted-batch-{batch_size}"
+        _run_base(
+            tmp_path, data, audit, tag, sequence_len=64,
+            extra_args=(
+                "--num-iterations", "1", "--total-batch-size", "192", "--weight-decay", "0",
+                "--device-batch-size", str(batch_size),
+                "--early-position-loss-weight", "0.05", "--early-position-loss-fraction", "0.5",
+            ),
+        )
+        _, optimizer, _ = load_checkpoint(tmp_path / "base_checkpoints" / tag, 1, "cpu", load_optimizer=True)
+        moments.append({key: group["exp_avg"] for key, group in optimizer["state"].items()})
+    assert any(torch.count_nonzero(value) for value in moments[0].values())
+    torch.testing.assert_close(moments[0], moments[1], rtol=2e-5, atol=5e-9)
+
+
+@pytest.mark.parametrize("weight", [1.0, 0.01])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_base_loss_spike_stops_before_update_even_with_small_token_weights(tmp_path, monkeypatch, weight, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    device_args = ("--device-type", device)
+    if device == "cuda":
+        device_args += ("--attention-backend", "sdpa")
+    data, audit = _build_fixture(tmp_path)
+    instrumented_entrypoint = """
+from contextlib import ExitStack
+from nanochat.model.gpt import GPT
+from scripts.base import base_train
+
+original_forward = GPT.forward
+training_forwards = 0
+
+def spike_on_second_forward(self, inputs, targets=None, **kwargs):
+    global training_forwards
+    loss = original_forward(self, inputs, targets, **kwargs)
+    if self.training and targets is not None:
+        training_forwards += 1
+        if training_forwards == 2:
+            return loss * 10
+    return loss
+
+GPT.forward = spike_on_second_forward
+with ExitStack() as resources:
+    base_train.main(resources)
+"""
+    run = subprocess.run
+
+    def run_instrumented(command, **kwargs):
+        if command[1:3] == ["-m", "scripts.base.base_train"]:
+            command = [command[0], "-c", instrumented_entrypoint, *command[3:]]
+        return run(command, **kwargs)
+
+    profile = tmp_path / "loss-spike.jsonl"
+    monkeypatch.setattr(subprocess, "run", run_instrumented)
+    _run_base(
+        tmp_path, data, audit, "loss-spike",
+        extra_args=(
+            *device_args,
+            "--early-position-loss-weight", str(weight), "--early-position-loss-fraction", "1",
+            "--loss-spike-ratio", "2", "--loss-spike-action", "stop", "--profile-jsonl", str(profile),
+        ),
+    )
+    events = [json.loads(line) for line in profile.read_text(encoding="utf-8").splitlines()]
+    skipped, = [event for event in events if event["event"] == "train_update_skipped"]
+    assert skipped["reason"] == "loss_spike" and skipped["applied_update_count"] == 1
+    assert events[-1]["final_step"] == 1
+    assert not (tmp_path / "base_checkpoints" / "loss-spike" / "meta_000002.json").exists()
+
+
 def test_base_early_stop_commits_the_last_update_and_does_not_advance(tmp_path):
     data, audit = _build_fixture(tmp_path)
     _run_base(
@@ -796,8 +939,13 @@ def _run_stage(root, command, args, *, expected_error=None, **environment):
         assert result.returncode != 0 and expected_error in result.stderr, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("loss_impl", ["valid_only", "chunked_valid_only_global"])
-def test_sft_checkpoint_before_first_validation_can_resume(tmp_path, loss_impl):
+@pytest.mark.parametrize(
+    ("loss_impl", "decay_args"),
+    [("valid_only", ()), ("chunked_valid_only_global", ()),
+     ("valid_only", ("--adamw-matrix-weight-decay", "0.2"))],
+    ids=["valid_only", "chunked_valid_only_global", "grouped-decay"],
+)
+def test_sft_checkpoint_before_first_validation_can_resume(tmp_path, loss_impl, decay_args):
     data, audit = _build_fixture(tmp_path)
     _run_base(tmp_path, data, audit, "sft-parent", sequence_len=64)
     train = tmp_path / "sft-resume-train.jsonl"
@@ -830,7 +978,7 @@ with ExitStack() as resources:
     chat_sft.main(resources)
 """
     _run_stage(tmp_path, ["-c", interrupt], [
-        *common, "--model-source", "base", "--model-tag", "sft-parent", "--model-step", "3",
+        *common, *decay_args, "--model-source", "base", "--model-tag", "sft-parent", "--model-step", "3",
         "--output-model-tag", "sft-interrupted", "--load-optimizer", "0",
     ])
     directory = tmp_path / "chatsft_checkpoints" / "sft-interrupted"
@@ -847,11 +995,15 @@ with ExitStack() as resources:
         "--model-step", "1", "--load-optimizer", "1", "--resume",
         "--profile-jsonl", str(profile_path),
     ])
-    _, _, final = load_checkpoint(directory, 2, "cpu")
+    _, optimizer, final = load_checkpoint(directory, 2, "cpu", load_optimizer=True)
     assert final["completed_updates"] == 2
     assert final["val_bpb"] is not None
     assert final["best_step"] == 2
     assert final["user_config"]["loss_impl"] == loss_impl
+    if decay_args:
+        assert final["user_config"]["adamw_matrix_weight_decay"] == .2
+        matrix, = [group for group in optimizer["param_groups"] if group["decay_group"] == "matrix"]
+        assert matrix["weight_decay"] == .2
     events = [json.loads(line) for line in profile_path.read_text(encoding="utf-8").splitlines()]
     (source,) = events[-1]["data_source_mix"]
     assert source["sampled_records"] == source["consumed_records"] == 2
@@ -901,6 +1053,61 @@ def _write_jsonl(path, rows):
     path.write_text(
         "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
     )
+
+
+def test_dpo_resumes_saved_adamw_decay_groups(tmp_path):
+    data, audit = _build_fixture(tmp_path)
+    _run_base(tmp_path, data, audit, "dpo-base", sequence_len=64)
+    sft_train = tmp_path / "sft-train.jsonl"
+    sft_val = tmp_path / "sft-val.jsonl"
+    _write_jsonl(sft_train, [{"prompt": "Fruit?", "completion": "Pear."}])
+    _write_jsonl(sft_val, [{"prompt": "Metal?", "completion": "Iron."}])
+    cpu = ["--device-type", "cpu", "--hardware-preset", "off"]
+    _run_stage(tmp_path, ["-m", "scripts.sft.chat_sft"], [
+        *cpu, "--no-compile", "--model-source", "base", "--model-tag", "dpo-base",
+        "--model-step", "3", "--output-model-tag", "dpo-sft", "--load-optimizer", "0",
+        "--num-iterations", "1", "--max-seq-len", "64", "--device-batch-size", "1",
+        "--total-batch-size", "64", "--eval-tokens", "64", "--chatcore-every", "-1",
+        "--local-sft-train", str(sft_train), "--local-sft-val", str(sft_val),
+    ])
+    pairs = tmp_path / "pairs.jsonl"
+    _write_jsonl(pairs, [{"prompt": "What is 1 + 1?", "chosen": "2", "rejected": "3"}])
+    common = [
+        *cpu, "--preference-train", str(pairs), "--num-iterations", "2",
+        "--examples-per-step", "1", "--save-every", "1",
+    ]
+    fresh = [
+        *common, "--model-source", "sft", "--model-tag", "dpo-sft", "--model-step", "1",
+        "--adamw-matrix-weight-decay", "0.2",
+    ]
+    interrupt = """
+import os
+import runpy
+from nanochat.runtime import checkpoint_manager
+save = checkpoint_manager.save_checkpoint
+
+def stop(directory, step, *args, **kwargs):
+    result = save(directory, step, *args, **kwargs)
+    if step == 1:
+        os._exit(0)
+    return result
+
+checkpoint_manager.save_checkpoint = stop
+runpy.run_module("scripts.preference.chat_dpo", run_name="__main__")
+"""
+    command = ["-m", "scripts.preference.chat_dpo"]
+    _run_stage(tmp_path, command, [*fresh, "--output-model-tag", "dpo-full"])
+    _run_stage(tmp_path, ["-c", interrupt], [*fresh, "--output-model-tag", "dpo-split"])
+    _run_stage(tmp_path, command, [
+        *common, "--model-source", "dpo", "--model-tag", "dpo-split", "--model-step", "1", "--resume",
+    ])
+    root = tmp_path / "chatdpo_checkpoints"
+    expected_model, expected_opt, _ = load_checkpoint(root / "dpo-full", 2, "cpu", load_optimizer=True)
+    model, opt, metadata = load_checkpoint(root / "dpo-split", 2, "cpu", load_optimizer=True)
+    torch.testing.assert_close(model, expected_model, atol=0, rtol=0)
+    assert opt["param_groups"] == expected_opt["param_groups"]
+    torch.testing.assert_close(opt["state"], expected_opt["state"], atol=0, rtol=0)
+    assert metadata["user_config"]["adamw_matrix_weight_decay"] == .2
 
 
 def test_step_prm_updates_policy_when_final_rewards_tie(tmp_path):
@@ -953,17 +1160,23 @@ train_draws = 0
 policy_objective = rl.token_level_policy_gradient_sum
 
 @torch.no_grad()
-def generate(self, tokens, *, num_samples, return_logprobs=False, **kwargs):
+def generate(
+    self, tokens, *, num_samples, return_logprobs=False, include_terminal_tokens=False,
+    return_terminal_token_ids=False, **kwargs,
+):
     global train_draws
     if return_logprobs:
         train_draws += 1
     sequences, masks, sampled = [], [], []
+    eos = self.tokenizer.get_eos_token_id()
     for index in range(num_samples):
         first = 'untagged' if train_draws == 1 and index == 0 else '<step>Check.</step>'
         generated = (
             self.tokenizer.encode_ordinary(first) + [self.tokenizer.encode_special('</think>')]
-            + self.tokenizer.encode_ordinary('<answer>0</answer>') + [self.tokenizer.get_eos_token_id()]
+            + self.tokenizer.encode_ordinary('<answer>0</answer>')
         )
+        if include_terminal_tokens:
+            generated.append(eos)
         ids = tokens + generated
         sequences.append(ids)
         masks.append([0] * len(tokens) + [1] * len(generated))
@@ -971,7 +1184,10 @@ def generate(self, tokens, *, num_samples, return_logprobs=False, **kwargs):
             sequence = torch.tensor([ids])
             logp = -self.model(sequence[:, :-1], sequence[:, 1:], loss_reduction='none')
             sampled.append([0.0] + logp.flatten().tolist())
-    return (sequences, masks, sampled) if return_logprobs else (sequences, masks)
+    result = (sequences, masks, sampled) if return_logprobs else (sequences, masks)
+    if return_terminal_token_ids:
+        result += ([eos] * num_samples,)
+    return result
 
 def check_credit(logp, advantages, mask):
     assert advantages.shape == logp.shape
@@ -1075,7 +1291,9 @@ with ExitStack() as resources:
 
 
 @pytest.mark.slow
-def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
+@pytest.mark.parametrize("decay_args", [(), ("--adamw-matrix-weight-decay", "0.2")],
+                         ids=["default-decay", "grouped-decay"])
+def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path, decay_args):
     data, audit = _build_fixture(tmp_path)
     _run_base(tmp_path, data, audit, "chain-base", sequence_len=64)
     train_sft = tmp_path / "sft-train.jsonl"
@@ -1267,6 +1485,8 @@ def test_cpu_base_sft_rl_pipeline_and_rl_replay_after_skipped_rollout(tmp_path):
         ]
         if resume:
             args.append("--resume")
+        else:
+            args.extend(decay_args)
         _run_stage(
             tmp_path,
             ["-c", _RL_WORKER],

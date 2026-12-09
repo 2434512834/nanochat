@@ -6,6 +6,7 @@ An explicit JSON file selects the Task objects used by chat_sft.py.
 
 import math
 import random
+from bisect import bisect_left
 
 from nanochat.fingerprints import strict_json_loads
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
@@ -247,6 +248,20 @@ def _sampling_distribution(weights):
         running = next_boundary
     if len(cumulative) > 1 and total <= cumulative[-2]:
         raise ValueError("sampling weights do not give the final source a non-empty sampling interval")
+    # Random.random draws on a 53-bit lattice. Strictly increasing floats
+    # can still leave a source without any draw after multiplication rounds.
+    lattice_size = 1 << 53
+    ticks = range(lattice_size)
+
+    def draw(tick):
+        return (tick / lattice_size) * total
+
+    previous_tick = 0
+    for boundary in cumulative[:-1]:
+        next_tick = bisect_left(ticks, boundary, lo=previous_tick, key=draw)
+        if next_tick == previous_tick or next_tick == lattice_size:
+            raise ValueError("sampling weights produce an unreachable source; rescale the weights")
+        previous_tick = next_tick
     return total, cumulative
 
 

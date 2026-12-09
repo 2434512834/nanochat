@@ -1,13 +1,34 @@
 """Optimizer construction for dense GPT models."""
 
+import argparse
 import inspect
 import math
+from collections.abc import Mapping
 
 import torch
 
 from nanochat.common import print0
 from nanochat.model.optim import MuonAdamW
 from nanochat.model.optimizer_config import normalize_muon_extensions
+
+
+ADAMW_DECAY_GROUPS = ("embedding", "lm_head", "norm", "bias", "matrix")
+
+
+def add_adamw_decay_arguments(parser):
+    for group in ADAMW_DECAY_GROUPS:
+        parser.add_argument(
+            f"--adamw-{group.replace('_', '-')}-weight-decay", type=float, default=argparse.SUPPRESS,
+            help=f"override standard AdamW weight decay for {group} parameters",
+        )
+
+
+def adamw_decay_overrides(args):
+    overrides = {group: getattr(args, f"adamw_{group}_weight_decay") for group in ADAMW_DECAY_GROUPS
+                 if hasattr(args, f"adamw_{group}_weight_decay")}
+    if overrides and args.optimizer_impl != "adamw":
+        raise ValueError("AdamW group weight decays require --optimizer-impl=adamw")
+    return overrides
 
 
 def _finite_nonnegative(name, value):
@@ -17,6 +38,24 @@ def _finite_nonnegative(name, value):
     if not math.isfinite(value) or value < 0.0:
         raise ValueError(f"{name} must be a finite non-negative number")
     return value
+
+
+def inherit_adamw_decay_overrides(args, checkpoint_config):
+    """Restore saved group overrides before checking the exact-resume contract."""
+    overrides = {}
+    for group in ADAMW_DECAY_GROUPS:
+        name = f"adamw_{group}_weight_decay"
+        option = "--" + name.replace("_", "-")
+        if name not in checkpoint_config:
+            if hasattr(args, name):
+                raise ValueError(f"cannot resume with {option}; checkpoint has no such override")
+            continue
+        saved = _finite_nonnegative(f"checkpoint user_config.{name}", checkpoint_config[name])
+        requested = getattr(args, name, saved)
+        if not math.isclose(requested, saved, rel_tol=1e-12, abs_tol=0.0):
+            raise ValueError(f"cannot resume with {option}={requested}; checkpoint uses {saved}")
+        overrides[name] = saved
+    vars(args).update(overrides)
 
 
 def _finite_positive(name, value):
@@ -177,6 +216,7 @@ def build_adamw_optimizer(
     lr,
     weight_decay=0.0,
     fused="off",
+    group_weight_decay=None,
 ):
     """Build standard AdamW without accepting Muon-only configuration."""
     lr = _finite_positive("lr", lr)
@@ -188,19 +228,37 @@ def build_adamw_optimizer(
     parameters = [parameter for group in parameter_groups for parameter in group]
     if not parameters:
         raise ValueError("AdamW requires at least one trainable parameter")
-    param_groups = [
-        {
-            "params": parameters,
-            "kind": "adamw",
-            "lr": lr,
-            "betas": (0.9, 0.95),
-            "eps": 1e-8,
-            "weight_decay": weight_decay,
-        }
-    ]
+    options = {"kind": "adamw", "lr": lr, "betas": (0.9, 0.95), "eps": 1e-8,
+               "weight_decay": weight_decay}
+    if group_weight_decay is not None and (
+        not isinstance(group_weight_decay, Mapping) or group_weight_decay.keys() - set(ADAMW_DECAY_GROUPS)
+    ):
+        raise ValueError("group_weight_decay must map recognized AdamW parameter groups to decay values")
+    if not group_weight_decay:
+        param_groups = [{**options, "params": parameters}]
+    else:
+        overrides = {group: _finite_nonnegative(f"AdamW {group} weight_decay", decay)
+                     for group, decay in group_weight_decay.items()}
+        if model.config.tie_embedding and "lm_head" in overrides:
+            if overrides.get("embedding", overrides["lm_head"]) != overrides["lm_head"]:
+                raise ValueError("tied embedding and LM head must use the same AdamW weight decay")
+            overrides["embedding"] = overrides["lm_head"]
+        names = _parameter_name_map(model)
+        groups = {name: [] for name in ADAMW_DECAY_GROUPS}
+        matrices, scalars, embeddings, head_params = parameter_groups
+        for kind, candidates in (("matrix", matrices), ("norm", scalars),
+                                 ("embedding", embeddings), ("lm_head", head_params)):
+            for parameter in candidates:
+                group = "bias" if names[id(parameter)].endswith(".bias") else kind
+                groups[group].append(parameter)
+        param_groups = [
+            {**options, "params": group_params, "decay_group": kind,
+             "weight_decay": overrides.get(kind, weight_decay)}
+            for kind, group_params in groups.items() if group_params
+        ]
     _validate_optimizer_parameter_coverage(model, param_groups)
     supports_fused = "fused" in inspect.signature(torch.optim.AdamW).parameters
-    all_cuda = all(parameter.device.type == "cuda" for parameter in param_groups[0]["params"])
+    all_cuda = all(parameter.device.type == "cuda" for parameter in parameters)
     use_fused = fused == "on" or (fused == "auto" and supports_fused and all_cuda)
     if use_fused and not supports_fused:
         raise RuntimeError("this PyTorch build does not expose fused AdamW")

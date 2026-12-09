@@ -46,7 +46,10 @@ def test_tool_time_fixture_and_adapter_timeout():
         raise TimeoutError
 
     session = SimpleNamespace(
-        render_messages_for_completion_with_budget=lambda *_args, **_kwargs: SimpleNamespace(
+        assistant_end=0,
+        get_model_context_tokens=lambda: None,
+        render_messages_for_completion=lambda *_args: [1, 2],
+        fit_prompt_tokens=lambda *_args, **_kwargs: SimpleNamespace(
             truncated_tokens=0, compressed_tokens=0,
         ),
         generate_messages_reply=lambda *_args, **_kwargs: SimpleNamespace(

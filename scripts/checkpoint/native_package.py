@@ -164,18 +164,21 @@ def main():
         print(json.dumps(healthcheck(manifest, args.port), ensure_ascii=False, indent=2))
         return 0
     reference = manifest["checkpoint"]
+    if args.command in {"serve", "validate"}:
+        # A package has one verified tokenizer in its canonical tokenizer/ slot.
+        os.environ["NANOCHAT_BASE_DIR"] = str(root)
+        os.environ.pop("NANOCHAT_TOKENIZER_TYPE", None)
     if args.command == "serve":
         argv = [sys.executable, "-m", "chat.serve_http",
                 "--source", reference["source"], "--model-tag", reference["model_tag"],
                 "--step", str(reference["step"]), "--device-type", args.device_type,
                 "--host", "127.0.0.1", "--port", str(args.port), "--max-tokens", str(args.max_tokens),
                 "--max-client-max-tokens", str(args.max_tokens), "--summary-compression-tokens", "0"]
-        os.execve(sys.executable, argv, dict(os.environ, NANOCHAT_BASE_DIR=str(root)))
+        os.execve(sys.executable, argv, os.environ)
     if args.command == "validate":
         from chat.chat import load_chat_session
         from chat.deployment_probe import validate_prefill_decode
 
-        os.environ["NANOCHAT_BASE_DIR"] = str(root)
         session, _ = load_chat_session(reference["source"], reference["model_tag"],
                                        reference["step"], args.device_type)
         if not validate_prefill_decode(session.engine.model, session.tokenizer):

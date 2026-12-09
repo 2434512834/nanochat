@@ -58,15 +58,43 @@ class LossOptions:
         return self
 
 
+def _weighted_fp32_result(result, losses, *, underflow):
+    converted = result.float()
+    representable = ((torch.isfinite(converted) & ~underflow).all() | ~torch.isfinite(losses).all())
+    if converted.device.type == "cuda":
+        torch._assert_async(representable, "weighted loss is outside the FP32 result range")
+    elif not bool(representable):
+        raise FloatingPointError("weighted loss is outside the FP32 result range")
+    return converted
+
+
 def _reduce(losses, valid, reduction, weights=None, *, selected_rows=None):
+    losses = losses.float()
     if weights is not None:
         if weights.shape != losses.shape:
             raise ValueError(
                 f"weights must match valid loss shape {tuple(losses.shape)}, got {tuple(weights.shape)}"
             )
-        losses = losses.float() * weights.to(dtype=torch.float32)
-    else:
-        losses = losses.float()
+        dtype = torch.float32 if weights.device.type == "mps" else torch.float64
+        weights = weights.to(dtype=dtype)
+        if reduction == "mean":
+            if not weights.numel():
+                return losses.sum()
+            # Weight units cancel in a mean. Rescale before multiplying or
+            # summing, including when the original values exceed FP32 range.
+            scaled = weights / weights.amax()
+            normalized = scaled / scaled.sum()
+            result = (losses * normalized).sum()
+            underflow = (result.float() == 0) & losses.ne(0).any()
+            return _weighted_fp32_result(result, losses, underflow=underflow)
+        # Sum and per-token reductions retain the original units. Detect
+        # weights or results that cannot be represented by their FP32 API.
+        weighted = losses * weights
+        result = weighted.sum() if reduction == "sum" else weighted
+        nonzero = losses.ne(0).any() if reduction == "sum" else losses.ne(0)
+        losses = _weighted_fp32_result(result, losses, underflow=(result.float() == 0) & nonzero)
+        if reduction == "sum":
+            return losses
     if reduction == "none":
         full_loss = losses.new_zeros(valid.shape)
         if selected_rows is None:
@@ -77,11 +105,7 @@ def _reduce(losses, valid, reduction, weights=None, *, selected_rows=None):
     if reduction == "sum":
         return losses.sum() * 0.0 if losses.numel() == 0 else losses.sum()
     total_loss = losses.sum(dtype=torch.float32)
-    denominator = (
-        valid.sum().to(dtype=torch.float32)
-        if weights is None
-        else weights.sum(dtype=torch.float32)
-    )
+    denominator = valid.sum().to(dtype=torch.float32)
     mean_loss = total_loss / torch.where(denominator > 0, denominator, 1.0)
     zero_loss = total_loss * 0.0
     return torch.where(denominator > 0, mean_loss, zero_loss)
@@ -112,6 +136,8 @@ def _prepare_loss_modifiers(targets, options, loss_mask=None, token_weights=None
             )
         if token_weights.device != targets.device:
             raise ValueError("token_weights and targets must be on the same device")
+        if token_weights.is_complex():
+            raise ValueError("token_weights must be real")
         if not token_weights.is_floating_point():
             token_weights = token_weights.float()
         weights_valid = (torch.isfinite(token_weights) & (token_weights >= 0)).all()
@@ -191,6 +217,8 @@ def _bounded_z_loss(log_z, clamp, coefficient):
 def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, valid, flat_weights):
     valid_only = options.implementation in {"chunked_valid_only", "chunked_valid_only_global"}
     reduce_globally = options.implementation in {"chunked_global", "chunked_valid_only_global"}
+    if training and flat_hidden.is_cuda and flat_hidden.dtype == torch.bfloat16:
+        reduce_globally = True
     dense_reduction = not valid_only and flat_weights is None and not options.z_loss_coeff
     selected_rows = None
     loss_hidden, loss_targets, loss_weights = flat_hidden, flat_targets, flat_weights
@@ -217,7 +245,7 @@ def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, vali
             selected_rows=selected_rows,
         )
 
-    keep_token_losses = reduce_globally or options.reduction == "none"
+    keep_token_losses = reduce_globally or flat_weights is not None or options.reduction == "none"
     if not keep_token_losses:
         total_loss = flat_hidden.new_zeros((), dtype=torch.float32)
         if options.reduction == "mean":
@@ -243,28 +271,13 @@ def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, vali
             # would synchronize CUDA to size the result for every chunk.
             total_loss = total_loss + chunk.sum(dtype=torch.float32)
         else:
-            valid_chunk_weights = (
-                None
-                if loss_weights is None
-                else loss_weights[start : start + options.chunk_size]
-            )
             valid_chunk_losses = chunk
             if not valid_only:
                 chunk_valid = valid[start : start + options.chunk_size]
                 valid_chunk_losses = chunk[chunk_valid]
-                if valid_chunk_weights is not None:
-                    valid_chunk_weights = valid_chunk_weights[chunk_valid]
-            if valid_chunk_weights is not None:
-                valid_chunk_losses = valid_chunk_losses * valid_chunk_weights.to(
-                    dtype=valid_chunk_losses.dtype
-                )
             total_loss = total_loss + valid_chunk_losses.sum(dtype=torch.float32)
             if options.reduction == "mean":
-                total_count = total_count + (
-                    valid_chunk_losses.new_tensor(valid_chunk_losses.numel(), dtype=torch.float32)
-                    if valid_chunk_weights is None
-                    else valid_chunk_weights.sum().float()
-                )
+                total_count = total_count + valid_chunk_losses.numel()
     if not keep_token_losses:
         if options.reduction == "sum":
             return total_loss
@@ -300,6 +313,7 @@ def compute_language_model_loss(
     linear_bias=None,
     loss_mask=None,
     token_weights=None,
+    preproject=None,
     fused_preproject=None,
 ):
     """Compute configured CE loss using ``project`` as the vocabulary head."""
@@ -351,6 +365,10 @@ def compute_language_model_loss(
         flat_targets = flat_targets.masked_fill(~valid, options.ignore_index)
 
     flat_hidden = hidden.reshape(-1, hidden.size(-1))
+    if preproject is not None:
+        # Mask before the shared normalization so ignored non-finite inputs
+        # cannot contaminate its parameter gradient.
+        flat_hidden = preproject(flat_hidden.masked_fill(~valid[:, None], 0))
     if options.implementation in {
         "chunked", "chunked_valid_only", "chunked_global", "chunked_valid_only_global",
     }:

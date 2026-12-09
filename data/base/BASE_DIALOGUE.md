@@ -121,8 +121,8 @@ uv run --no-sync python -m data.base.profile_base_dialogue \
   --split-input train=raw/train.jsonl \
   --split-input validation=raw/validation.jsonl \
   --language-id --language-confidence 0.8 --language-min-letters 8 \
-  --language-mix-min-share 0.15 --output-dir out/base-language-mix-v10
-uv run --no-sync python -m data.base.profile_base_dialogue --verify out/base-language-mix-v10
+  --language-mix-min-share 0.15 --output-dir out/base-language-mix-v11
+uv run --no-sync python -m data.base.profile_base_dialogue --verify out/base-language-mix-v11
 ```
 
 语言构成使用每条对话已有的 `dialogue_script` 值作为定位信息。每种成分的占比等于包含该成分的有效消息数除以有效消息总数。有效消息是角色为 `user` 或 `assistant`、正文为非空白字符串的消息。纯数字、公式、代码、URL、符号和 Emoji 等有效正文计入分母。角色统计使用各角色自己的有效消息数，`system` 单独统计。逐对话的 `total_messages`、`user_messages` 和 `assistant_messages` 为适配后的原始计数。零分母时占比在 JSON 为 `null`，在 Excel 留空。
@@ -131,14 +131,18 @@ uv run --no-sync python -m data.base.profile_base_dialogue --verify out/base-lan
 | --- | --- |
 | `simplified_chinese`、`traditional_chinese` | 中文片段具有对应的 OpenCC 用字证据 |
 | `mixed_chinese_script` | 同一条消息同时具有简体和繁体证据，也计入两种用字 |
-| `unknown_chinese_script` | 汉字片段既无简体也无繁体证据，例如「山」 |
+| `unknown_chinese_script` | 有独立汉字片段，但缺少可靠中文措辞或简繁用字证据，例如「山」「東京都」 |
 | `english`、`japanese`、`korean` | 独立的英文、日文或韩文证据。假名和 Hangul 可提供直接证据 |
 | `other_language` | 至少识别出一种其他语言。具体代码单独计数 |
 | `multilingual` | 至少两种语言各自达到片段字母占比门槛。简繁用字同属中文 |
 | `unknown_language` | 正文保留可读文字，整条消息缺少可靠的语言证据 |
 | `no_natural_language` | 排除已识别的代码、公式和 URL 后，正文没有自然语言文字证据 |
 
-每个前缀包含 `_count` 和 `_ratio`。同一条消息可覆盖多列，各列占比之和允许超过 100%。总体、来源、split 和文件汇总各自先合并消息数，再计算占比。混合判定时使用自然语言片段的字母数进行证据筛选，包含可疑但未识别的片段。中文中的单个拉丁词与纯大写缩写串会被视为技术词线索。共享汉字、同脚本无分隔换语、短语及无围栏代码的识别存在歧义，低置信结果保留为未知。关闭 `--language-id` 时，英文、其他语言、其他语言代码、多语言混合和未知语言字段为空。OpenCC、假名、Hangul 和无自然语言证据继续运行。
+每个前缀包含 `_count` 和 `_ratio`。同一条消息可覆盖多列，各列占比之和允许超过 100%。总体、来源、split 和文件汇总先合并消息数，再计算占比。判定多语言混合时，至少两种语言各自达到片段字母占比门槛。未识别片段及技术词的字母仍计入这个门槛的分母。
+
+语言构成识别使用 NFKC 副本。它从正文中排除常见的围栏代码、行内 Shell 命令、函数调用、SQL、公式、URL 和标记。对汉字片段先检查中文措辞，或使用 OpenCC 判断简体字形是否与其日本新字体不同，再使用原 OpenCC 证据判定简繁。假名和 Hangul 提供直接证据。开启 `--language-id` 后，离线词汇规则优先处理具有多个特征词的短片段，其他片段使用符合文字脚本的 langdetect 结果。最小字母数同时约束词汇和 langdetect，置信度阈值约束 langdetect。共享汉字、无分隔的同脚本换语、专名、无围栏代码及复杂公式仍有歧义。
+
+关闭 `--language-id` 时，英文、其他语言、其他语言代码、多语言混合和未知语言字段为空。OpenCC、假名、Hangul 和无自然语言证据继续运行。
 
 `language_distribution.xlsx` 新增四张工作表。
 
@@ -147,7 +151,7 @@ uv run --no-sync python -m data.base.profile_base_dialogue --verify out/base-lan
 - `Language Mix by Role` 为各汇总范围列出 `user`、`assistant` 和单独的 `system`。
 - `Other Language Codes` 列出其他语言的代码、名称、消息数和覆盖率。
 
-`profile.json` 的 `dataset`、来源 `metrics`、split `metrics`、文件 `metrics` 各含 `language_composition`，其中也包含 `by_role` 与 `other_language_codes`。顶层 `language_composition_settings` 记录识别器和 OpenCC 版本、语言识别开关、种子、阈值与分母定义。v10 逐对话语言构成和进度同批入库。v9 或更早的断点需要使用新的输出目录重新扫描。重新扫描会生成新的画像快照，语义抽样的样本 ID 和抽中记录可能随快照变化。
+`profile.json` 的 `dataset`、来源 `metrics`、split `metrics`、文件 `metrics` 各含 `language_composition`，其中也包含 `by_role` 与 `other_language_codes`。顶层 `language_composition_settings` 记录算法版本 `nanochat.base_language_composition.v2`、检测副本的规范化方式、识别器和 OpenCC 版本、种子、阈值与分母定义。v11 将算法版本纳入断点签名，逐对话结果和进度仍同批入库。v10 或更早的断点需要使用新的输出目录重新扫描。重新扫描会生成新的画像快照，语义抽样的样本 ID 和抽中记录可能随快照变化。
 
 ## 报告示例
 

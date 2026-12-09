@@ -14,6 +14,7 @@ import random
 import shutil
 import tempfile
 import time
+import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, closing
 from fractions import Fraction
@@ -24,10 +25,15 @@ import pyarrow.parquet as pq
 from pyarrow.types import is_dictionary
 
 from nanochat.fingerprints import (
+    TOKENIZER_CURRENT_POINTER,
+    TOKENIZER_GENERATION_SCHEMA,
+    TOKENIZER_GENERATIONS_DIRECTORY,
     require_unchanged_file_snapshot,
+    resolve_tokenizer_generation,
     stable_file_snapshot,
     strict_json_loads,
 )
+from nanochat.report_artifacts import atomic_write_json
 from nanochat.runtime.paths import get_base_dir
 from nanochat.tokenizer.text import tokenizer_document_window
 from nanochat.tokenizer.tokenizer import (
@@ -803,10 +809,7 @@ def _write_tokenizer_artifacts(
         prefix=f".{os.path.basename(output_dir)}.tmp.{os.getpid()}.",
         dir=parent_dir,
     )
-    backup_dir = None
-    new_output_installed = False
-    committed = False
-    rollback_failed = False
+    output = Path(output_dir)
     try:
         # The tokenizer owns identity-defining fields. Caller metadata may add
         # provenance, but must never override the runtime tokenizer contract.
@@ -831,64 +834,40 @@ def _write_tokenizer_artifacts(
             )
             f.write("\n")
 
-        # Verify all files, including every ordinary token length, before the
-        # staging directory replaces the current tokenizer artifact.
+        # Verify all files, including every ordinary token length, before publication.
         load_tokenizer_from_dir(staging_dir)
 
         _fsync_tree(staging_dir)
-        if os.path.lexists(output_dir):
-            if os.path.isfile(os.path.join(output_dir, "tokenizer_meta.json")):
-                require_tokenizer_type(output_dir, tokenizer.tokenizer_type)
-            backup_path = os.path.join(
-                parent_dir,
-                f".{os.path.basename(output_dir)}.backup.{os.getpid()}.{time.time_ns()}",
+        if output.is_symlink():
+            raise ValueError(f"Tokenizer output directory must not be a symlink: {output}")
+        if not output.exists():
+            # Legacy flat bundles remain the format for a fresh publication.
+            # A concurrent publisher's nonempty directory cannot be replaced.
+            os.rename(staging_dir, output)
+            _fsync_directory(parent_dir)
+        else:
+            # Keep previously published files for readers pinned to them. The
+            # only change visible to new readers is the atomic pointer update.
+            current = resolve_tokenizer_generation(output)
+            if (current / "tokenizer_meta.json").is_file():
+                require_tokenizer_type(current, tokenizer.tokenizer_type)
+            versions = output / TOKENIZER_GENERATIONS_DIRECTORY
+            if versions.is_symlink():
+                raise ValueError(f"Tokenizer generations directory must not be a symlink: {versions}")
+            versions.mkdir(exist_ok=True)
+            generation = uuid.uuid4().hex
+            os.rename(staging_dir, versions / generation)
+            _fsync_directory(versions)
+            _fsync_directory(output)
+            atomic_write_json(
+                output / TOKENIZER_CURRENT_POINTER,
+                {"schema": TOKENIZER_GENERATION_SCHEMA, "generation": generation},
+                overwrite=True,
             )
-            os.replace(output_dir, backup_path)
-            backup_dir = backup_path
-        os.replace(staging_dir, output_dir)
-        new_output_installed = True
-        _fsync_directory(parent_dir)
-        committed = True
-        staging_dir = None
-        if backup_dir is not None:
-            try:
-                shutil.rmtree(backup_dir)
-            except OSError as exc:
-                # The new, fully synced artifact is already committed. A stale
-                # backup is safer than treating cleanup failure as a failed
-                # publish and attempting to resurrect a possibly partial tree.
-                logging.warning("Could not remove tokenizer backup %s: %s", backup_dir, exc)
-            else:
-                backup_dir = None
         print(f"Saved tokenizer artifacts at {output_dir}", flush=True)
         return output_dir
-    except BaseException as publish_error:
-        if committed:
-            raise
-        try:
-            # A failure after staging_dir was installed (most importantly, a
-            # parent-directory fsync failure) must not silently leave the new
-            # artifact published or destroy the previous authenticated bundle.
-            if new_output_installed and os.path.lexists(output_dir):
-                os.replace(output_dir, staging_dir)
-                new_output_installed = False
-            if backup_dir is not None:
-                if os.path.lexists(output_dir):
-                    raise RuntimeError(
-                        "cannot restore tokenizer backup because output path is still occupied"
-                    )
-                os.replace(backup_dir, output_dir)
-                backup_dir = None
-        except BaseException as rollback_error:
-            rollback_failed = True
-            raise RuntimeError(
-                "Tokenizer artifact publish and rollback both failed; recovery material was "
-                f"retained at staging={staging_dir!r}, backup={backup_dir!r}, "
-                f"output={output_dir!r}; publish_error={publish_error!r}"
-            ) from rollback_error
-        raise
     finally:
-        if not rollback_failed and staging_dir is not None and os.path.exists(staging_dir):
+        if os.path.exists(staging_dir):
             shutil.rmtree(staging_dir)
 
 
@@ -897,8 +876,9 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     args = parse_args(argv)
     tokenizer_dir = args.output_dir or os.path.join(get_base_dir(), tokenizer_slot(args.tokenizer_type))
-    if os.path.isfile(os.path.join(tokenizer_dir, "tokenizer_meta.json")):
-        require_tokenizer_type(tokenizer_dir, args.tokenizer_type)
+    current = resolve_tokenizer_generation(tokenizer_dir)
+    if (current / "tokenizer_meta.json").is_file():
+        require_tokenizer_type(current, args.tokenizer_type)
     vocab_size_plan = {
         "mode": "explicit",
         "resolved_vocab_size": args.vocab_size,

@@ -65,19 +65,23 @@ def convert_tensors(state, config, *, fused):
 
 def _named_states(optimizer_data, names, model_state, checkpoint_step):
     groups = optimizer_data["param_groups"]
-    if len(groups) != 1 or groups[0].get("kind") != "adamw" or len(names) != 1:
-        raise ValueError("QKV state migration supports the standard single-group BASE AdamW optimizer")
-    group = groups[0]
-    ids = group["params"]
-    if len(ids) != len(names[0]) or len(set(ids)) != len(ids) or len(set(names[0])) != len(names[0]):
+    if not groups or len(groups) != len(names) or any(group.get("kind") != "adamw" for group in groups):
+        raise ValueError("QKV state migration requires standard BASE AdamW optimizer groups")
+    if any(len(group["params"]) != len(group_names) for group, group_names in zip(groups, names, strict=True)):
+        raise ValueError("optimizer parameter name manifest does not match group lengths")
+    ids = [slot for group in groups for slot in group["params"]]
+    flat_names = [name for group_names in names for name in group_names]
+    if len(set(ids)) != len(ids) or len(set(flat_names)) != len(flat_names):
         raise ValueError("optimizer parameter name manifest does not match the serialized slots")
-    if any(name not in model_state for name in names[0]):
+    if any(name not in model_state for name in flat_names):
         raise ValueError("optimizer manifest references unknown model parameters")
     raw = optimizer_data["state"]
     if set(raw) - set(ids):
         raise ValueError("optimizer state contains slots outside the parameter manifest")
-    named = {name: raw[index] for index, name in zip(ids, names[0], strict=True) if index in raw}
-    moment_fields = MOMENT_FIELDS | ({"max_exp_avg_sq"} if group.get("amsgrad") else set())
+    named = {name: raw[index] for index, name in zip(ids, flat_names, strict=True) if index in raw}
+    if len({bool(group.get("amsgrad")) for group in groups}) != 1:
+        raise ValueError("QKV migration requires one AdamW moment layout across groups")
+    moment_fields = MOMENT_FIELDS | ({"max_exp_avg_sq"} if groups[0].get("amsgrad") else set())
     for name, slot in named.items():
         if set(slot) != moment_fields | {"step"}:
             raise ValueError(f"unsupported AdamW state fields: {name}")
@@ -89,16 +93,26 @@ def _named_states(optimizer_data, names, model_state, checkpoint_step):
             tensor = slot[field]
             if not isinstance(tensor, torch.Tensor) or tensor.shape != model_state[name].shape:
                 raise ValueError(f"invalid AdamW {field} shape: {name}")
-    return group, named, moment_fields
+    return groups, named, moment_fields
+
+
+def _adamw_for_layout(model, source_groups):
+    group_weight_decay = {group["decay_group"]: group["weight_decay"]
+                          for group in source_groups if "decay_group" in group}
+    if len(source_groups) > 1 and len(group_weight_decay) != len(source_groups):
+        raise ValueError("AdamW decay group labels must be present and unique")
+    return build_adamw_optimizer(model, lr=source_groups[0]["initial_lr"], group_weight_decay=group_weight_decay)
 
 
 def migrate_adamw_state(optimizer_data, names, source_weights, source_config, target_model, *, step):
-    group, states, moment_fields = _named_states(optimizer_data, names, source_weights, step)
+    groups, states, moment_fields = _named_states(optimizer_data, names, source_weights, step)
     # Rebuild the destination parameter order from the runtime builder, then
     # map through the saved names. Raw PyTorch ids are local to the source.
-    optimizer = build_adamw_optimizer(target_model, lr=group["initial_lr"])
+    optimizer = _adamw_for_layout(target_model, groups)
     target_names = optimizer_parameter_names(target_model, optimizer)
-    destination_ids = optimizer.state_dict()["param_groups"][0]["params"]
+    destinations = optimizer.state_dict()["param_groups"]
+    if [group.get("decay_group") for group in groups] != [group.get("decay_group") for group in destinations]:
+        raise ValueError("AdamW decay groups differ across QKV layouts")
     fused = target_model.config.qkv_fusion
     for joint, parts, sizes in qkv_groups(source_config):
         if fused:
@@ -125,14 +139,17 @@ def migrate_adamw_state(optimizer_data, names, source_weights, source_config, ta
             for index, part in enumerate(parts):
                 states[part] = {**{key: values[index].clone() for key, values in slots.items()},
                                 "step": original["step"].clone()}
-    if not set(states) <= set(target_names[0]):
+    if not set(states) <= {name for group_names in target_names for name in group_names}:
         raise ValueError("converted AdamW state is inconsistent with the destination model")
     remapped = {
         slot: states[name]
-        for slot, name in zip(destination_ids, target_names[0], strict=True)
+        for group, names in zip(destinations, target_names, strict=True)
+        for slot, name in zip(group["params"], names, strict=True)
         if name in states
     }
-    return {"state": remapped, "param_groups": [{**group, "params": destination_ids}]}, target_names
+    migrated_groups = [{**source, "params": target["params"]}
+                       for source, target in zip(groups, destinations, strict=True)]
+    return {"state": remapped, "param_groups": migrated_groups}, target_names
 
 
 def migrate(source, output, step, *, fused, with_adamw_state=False):
@@ -167,7 +184,7 @@ def migrate(source, output, step, *, fused, with_adamw_state=False):
         if runtime.get("world_size") != 1 or runtime.get("distributed_backend") == "fsdp2":
             raise ValueError("state migration requires a single-rank non-FSDP2 BASE checkpoint")
         validate_model_config_compatibility(runtime["model_config"], config, "source training contract")
-        source_optimizer = build_adamw_optimizer(original, lr=optimizer["param_groups"][0]["initial_lr"])
+        source_optimizer = _adamw_for_layout(original, optimizer["param_groups"])
         if names != optimizer_parameter_names(original, source_optimizer):
             raise ValueError("AdamW name manifest disagrees with the source model parameter order")
         converted_optimizer, converted_names = migrate_adamw_state(

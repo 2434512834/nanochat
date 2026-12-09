@@ -29,6 +29,7 @@ from nanochat.fingerprints import (
     canonical_json_sha256,
     is_sha256_fingerprint,
     require_unchanged_file_snapshot,
+    resolve_tokenizer_generation,
     snapshot_tokenizer_sidecars,
     tokenizer_artifact_fingerprint,
 )
@@ -92,6 +93,11 @@ _BOUND_EXTRA_FLAGS = frozenset(
         "--optimizer-impl",
         "--adamw-lr",
         "--adamw-fused",
+        "--adamw-embedding-weight-decay",
+        "--adamw-lm-head-weight-decay",
+        "--adamw-norm-weight-decay",
+        "--adamw-bias-weight-decay",
+        "--adamw-matrix-weight-decay",
         "--embedding-lr",
         "--unembedding-lr",
         "--matrix-lr",
@@ -887,7 +893,7 @@ def _resolve_artifacts(config: Mapping[str, Any], *, base_dir: str) -> dict[str,
     runtime_tokenizer_dir = Path(resolve_tokenizer_dir(base_dir)).resolve()
     declared_tokenizer_dir = artifacts.get("tokenizer_dir")
     if declared_tokenizer_dir is not None:
-        declared = Path(_text(declared_tokenizer_dir, "artifacts.tokenizer_dir")).resolve()
+        declared = resolve_tokenizer_generation(_text(declared_tokenizer_dir, "artifacts.tokenizer_dir"))
         if declared != runtime_tokenizer_dir:
             raise ValueError(
                 "artifacts.tokenizer_dir differs from the tokenizer that base_train will load "
@@ -1055,6 +1061,8 @@ def _resolve_artifacts(config: Mapping[str, Any], *, base_dir: str) -> dict[str,
     )
 
     require_unchanged_file_snapshot(audit_path, audit_identity)
+    if Path(resolve_tokenizer_dir(base_dir)) != runtime_tokenizer_dir:
+        raise RuntimeError("tokenizer generation changed while the scaling plan was being built")
     _final_sidecars, final_semantic_digest, final_sidecar_identity = (
         snapshot_tokenizer_sidecars(runtime_tokenizer_dir)
     )

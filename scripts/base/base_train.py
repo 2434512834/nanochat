@@ -93,10 +93,14 @@ from nanochat.fingerprints import (
     validate_training_data_stream_identity,
 )
 from nanochat.model.flash_attention import attention_backend
+from nanochat.runtime.training_runtime import compile_base_training_model
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_components import bf16_linear_autocast_step, enable_bf16_linear_autocast
 from nanochat.model.gpt_config import GPTConfig
-from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer, optimizer_parameter_names
+from nanochat.model.gpt_optimizer import (
+    adamw_decay_overrides, add_adamw_decay_arguments, build_adamw_optimizer,
+    build_muon_optimizer, inherit_adamw_decay_overrides, optimizer_parameter_names,
+)
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     add_training_attention_argument,
@@ -441,6 +445,7 @@ parser.add_argument(
     default=None,
     help="explicit global LR for standard AdamW; required with --optimizer-impl=adamw (not Muon-tuned)",
 )
+add_adamw_decay_arguments(parser)
 parser.add_argument(
     "--adamw-fused",
     choices=["off", "on", "auto"],
@@ -2018,6 +2023,10 @@ def main(resources):
 
         inherit_optimizer_number("weight_decay", "--weight-decay")
         inherit_optimizer_number("grad_clip_norm", "--grad-clip-norm")
+        try:
+            inherit_adamw_decay_overrides(args, source_user_config)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
         for name, flag, default in MUON_DECAY_FLAGS:
             if source_user_config.get(name) is not None:
                 inherit_optimizer_number(name, flag)
@@ -2495,10 +2504,7 @@ def main(resources):
     orig_model = model  # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
     orig_model.prepare_context(args.max_seq_len)
     if args.compile:
-        compile_kwargs = {"dynamic": False}
-        if args.compile_mode != "default":
-            compile_kwargs["mode"] = args.compile_mode
-        model = torch.compile(model, **compile_kwargs)
+        model = compile_base_training_model(model, mode=args.compile_mode, device=device)
     else:
         print0("torch.compile disabled for this run")
 
@@ -2552,12 +2558,14 @@ def main(resources):
         args.compile if args.compile_optimizer is None else args.compile_optimizer
     )
     user_config["compile_optimizer_resolved"] = compile_optimizer
+    adamw_group_decay = adamw_decay_overrides(args)
     if args.optimizer_impl == "adamw":
         if muon_decay_overrides:
             parser.error("per-group weight decay options require --optimizer-impl=muon")
         optimizer = build_adamw_optimizer(
             optimizer_owner,
             lr=args.adamw_lr * batch_lr_scale,
+            group_weight_decay=adamw_group_decay,
             weight_decay=args.weight_decay,
             fused=args.adamw_fused,
         )
@@ -2988,6 +2996,7 @@ def main(resources):
                 "adamw_lr": None if args.adamw_lr is None else args.adamw_lr * batch_lr_scale,
                 "weight_decay": args.weight_decay,
                 **muon_decay_overrides,
+                **({"adamw_group_weight_decay": adamw_group_decay} if adamw_group_decay else {}),
                 "grad_clip_norm": args.grad_clip_norm,
             },
             "loss": {
@@ -3914,20 +3923,84 @@ def main(resources):
         )
         use_special_token_loss_weights = args.eos_loss_weight != 1.0
         use_token_weight_clamp = args.max_token_loss_weight > 0.0
-        variable_loss_denominator = (
-            args.crop_policy == "carry_remainder"
-            or args.mask_document_boundary_targets or use_position_loss_weights
-            or use_special_token_loss_weights or use_token_weight_clamp
+        use_token_loss_weights = (
+            use_position_loss_weights or use_special_token_loss_weights or use_token_weight_clamp
         )
-        loss_weight_sum = train_loss_sum.clone() if variable_loss_denominator else None
-        eos_token_id = tokenizer.get_eos_token_id()
+        variable_loss_denominator = (
+            args.crop_policy == "carry_remainder" or args.mask_document_boundary_targets
+        )
+        supervision_count = (
+            train_loss_sum.clone() if variable_loss_denominator and not use_token_loss_weights else None
+        )
+        nominal_local_tokens = target_tokens_per_micro_rank * grad_accum_steps
+        if use_token_loss_weights:
+            # Normalize the whole optimizer update before low-precision backward.
+            # Scaling gradients afterward cannot recover values rounded to zero.
+            weight_dtype = torch.float32 if device_type == "mps" else torch.float64
+            early_positions = (
+                math.ceil(args.max_seq_len * args.early_position_loss_fraction)
+                if use_position_loss_weights else 0
+            )
+            weight_limit = args.max_token_loss_weight if use_token_weight_clamp else math.inf
+            eos_token_id = tokenizer.get_eos_token_id()
+            weighted_batches = []
+            batch_maxima = []
+            batch_weight_sums = []
+            for micro_step in range(grad_accum_steps):
+                if dataloader_pending_state_dict is None:
+                    data_t0 = time.time()
+                    with op_profiler.record("data/next_batch"):
+                        x, y, dataloader_pending_state_dict = next(train_loader)
+                    data_wait_time += time.time() - data_t0
+                if not args.async_dataloader and micro_step < grad_accum_steps - 1:
+                    # The synchronous loader reuses its input and target buffer.
+                    x, y = x.clone(), y.clone()
+                weights = torch.full(y.shape, min(1.0, weight_limit), dtype=weight_dtype, device=device)
+                if use_position_loss_weights:
+                    weights[:, :early_positions] = min(args.early_position_loss_weight, weight_limit)
+                if use_special_token_loss_weights:
+                    weights.masked_fill_(y == eos_token_id, min(args.eos_loss_weight, weight_limit))
+                weights.masked_fill_(y == -1, 0.0)
+                if args.mask_document_boundary_targets:
+                    weights.masked_fill_(y == document_boundary_token_id, 0.0)
+                batch_max = weights.amax()
+                weights.div_(torch.where(batch_max > 0, batch_max, 1.0))
+                batch_weight_sums.append(weights.sum())
+                batch_maxima.append(batch_max)
+                weighted_batches.append((x, y, weights))
+                last_weighted_batch_state = dataloader_pending_state_dict
+                x = y = dataloader_pending_state_dict = None
+
+            batch_maxima = torch.stack(batch_maxima)
+            step_max = batch_maxima.amax()
+            if is_ddp_initialized():
+                dist.all_reduce(step_max, op=dist.ReduceOp.MAX)
+            relative_batch_scales = batch_maxima / torch.where(step_max > 0, step_max, 1.0)
+            batch_weight_sums = torch.stack(batch_weight_sums)
+            mean_weight_sum = (relative_batch_scales * batch_weight_sums).sum()
+            if is_ddp_initialized():
+                dist.all_reduce(mean_weight_sum, op=dist.ReduceOp.SUM)
+                mean_weight_sum.div_(ddp_world_size)
+            if not bool(torch.isfinite(mean_weight_sum) & (mean_weight_sum > 0)):
+                raise FloatingPointError(
+                    f"BASE update at step {step} requires positive, finite global supervision weight"
+                )
+            # FSDP and the replicated optimizers average gradients across ranks.
+            backward_scales = (relative_batch_scales / mean_weight_sum).float().unbind()
+            diagnostic_denominators = torch.where(batch_weight_sums > 0, batch_weight_sums, 1.0).float().unbind()
         with ExitStack() as step_context:
             if fsdp2_enabled:
                 step_context.callback(orig_model.set_requires_gradient_sync, True, recurse=True)
             if args.bf16_linear_autocast:
                 step_context.enter_context(bf16_linear_autocast_step(device_type))
             for micro_step in range(grad_accum_steps):
-                if dataloader_pending_state_dict is None:
+                if args.compile and device_type == "cuda" and args.compile_mode in {"reduce-overhead", "max-autotune"}:
+                    # This forward/backward pair is complete before the next
+                    # microbatch. Its graph may reuse buffers only after backward.
+                    torch.compiler.cudagraph_mark_step_begin()
+                if use_token_loss_weights:
+                    x, y, token_weights = weighted_batches[micro_step]
+                elif dataloader_pending_state_dict is None:
                     data_t0 = time.time()
                     with op_profiler.record("data/next_batch"):
                         x, y, dataloader_pending_state_dict = next(train_loader)
@@ -3945,34 +4018,9 @@ def main(resources):
                 with op_profiler.record("train/forward"):
                     loss_mask = (
                         y != document_boundary_token_id
-                        if args.mask_document_boundary_targets
+                        if args.mask_document_boundary_targets and not use_token_loss_weights
                         else None
                     )
-                    token_weights = None
-                    if (
-                        use_position_loss_weights
-                        or use_special_token_loss_weights
-                        or use_token_weight_clamp
-                    ):
-                        early_positions = max(
-                            1,
-                            math.ceil(y.size(1) * args.early_position_loss_fraction),
-                        ) if use_position_loss_weights else 0
-                        token_weights = torch.ones(
-                            y.shape,
-                            dtype=torch.float32,
-                            device=y.device,
-                        )
-                        if use_position_loss_weights:
-                            token_weights[:, :early_positions] = args.early_position_loss_weight
-                        if use_special_token_loss_weights:
-                            token_weights = torch.where(
-                                y == eos_token_id,
-                                token_weights.new_full((), args.eos_loss_weight),
-                                token_weights,
-                            )
-                        if use_token_weight_clamp:
-                            token_weights = token_weights.clamp(max=args.max_token_loss_weight)
                     loss_output = model(
                         x,
                         y,
@@ -3980,24 +4028,25 @@ def main(resources):
                         loss_impl=args.loss_impl,
                         loss_chunk_size=args.loss_chunk_size,
                         loss_mask=loss_mask,
-                        token_weights=token_weights,
+                        token_weights=token_weights if use_token_loss_weights else None,
                     )
-                if variable_loss_denominator:
+                if use_token_loss_weights:
+                    loss_denominator = diagnostic_denominators[micro_step]
+                    loss = loss_output * backward_scales[micro_step]
+                    train_loss_sum += loss.detach()
+                elif variable_loss_denominator:
                     valid = y != -1
                     if loss_mask is not None:
                         valid = valid & loss_mask
-                    micro_denominator = (
-                        valid.sum(dtype=torch.float32) if token_weights is None
-                        else torch.where(valid, token_weights, 0).sum(dtype=torch.float32)
-                    )
-                    loss_weight_sum += micro_denominator
+                    micro_denominator = valid.sum(dtype=torch.float32)
+                    supervision_count += micro_denominator
+                    loss_denominator = micro_denominator.clamp_min(1.0)
                 else:
-                    micro_denominator = target_tokens_per_micro_rank
-                train_loss = loss_output.detach() / (
-                    micro_denominator.clamp_min(1) if variable_loss_denominator else micro_denominator
-                )
-                loss = loss_output / (target_tokens_per_micro_rank * grad_accum_steps)
-                train_loss_sum += loss_output.detach().float()
+                    loss_denominator = target_tokens_per_micro_rank
+                train_loss = loss_output.detach() / loss_denominator
+                if not use_token_loss_weights:
+                    loss = loss_output / nominal_local_tokens
+                    train_loss_sum += loss_output.detach().float()
                 loss_nonfinite.logical_or_(~torch.isfinite(train_loss))
                 if loss_spike_threshold is not None:
                     finite_train_loss = torch.where(
@@ -4005,7 +4054,7 @@ def main(resources):
                         train_loss.float(),
                         largest_local_spike_loss,
                     )
-                    largest_local_spike_loss.maximum_(finite_train_loss)
+                    torch.maximum(largest_local_spike_loss, finite_train_loss, out=largest_local_spike_loss)
                 with op_profiler.record("train/backward"):
                     if scaler is not None:
                         scaler.scale(loss).backward()
@@ -4013,6 +4062,8 @@ def main(resources):
                         loss.backward()
                 # The state attached to x/y becomes resumable only after this batch
                 # has participated in backward.
+                if use_token_loss_weights:
+                    continue
                 dataloader_state_dict = dataloader_pending_state_dict
                 if args.dataloader_cuda_stream and micro_step == grad_accum_steps - 1:
                     # Dequeueing now would submit the next update's ready event to
@@ -4024,12 +4075,16 @@ def main(resources):
                         x, y, dataloader_pending_state_dict = next(train_loader)
                     data_wait_time += time.time() - data_t0
         batch_fingerprint = "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
-        nominal_local_tokens = target_tokens_per_micro_rank * grad_accum_steps
-        if variable_loss_denominator:
+        if use_token_loss_weights:
+            dataloader_state_dict = last_weighted_batch_state
+            train_loss = train_loss_sum
+            weighted_batches.clear()
+            x = y = token_weights = weights = None
+        elif variable_loss_denominator:
             # Backward uses the nominal count to keep gradient magnitudes bounded.
             # Convert rank-averaged gradients to the global weighted token mean
             # before gradient clipping and the optimizer update.
-            mean_weight_sum = all_ranks_mean_tensor(loss_weight_sum)
+            mean_weight_sum = all_ranks_mean_tensor(supervision_count)
             if not bool(torch.isfinite(mean_weight_sum) & (mean_weight_sum > 0)):
                 raise FloatingPointError(
                     f"BASE update at step {step} requires positive, finite global supervision weight"

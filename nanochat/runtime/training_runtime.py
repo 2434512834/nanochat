@@ -20,7 +20,11 @@ require_int = _training_validation.require_int
 
 GRADIENT_SYNC_MODES = ("per_param", "bucketed")
 TRAINING_ATTENTION_BACKENDS = ("sdpa", "fa2", "fa3")
-_LOW_PRECISION_GRAD_DTYPES = (torch.float16, torch.bfloat16)
+_GRADIENT_REDUCTION_DTYPES = {
+    torch.float16: torch.float32,
+    torch.bfloat16: torch.float32,
+    torch.float32: torch.float64,
+}
 
 
 def add_training_attention_argument(parser):
@@ -141,6 +145,16 @@ def synchronize_training_step(device, *, scope="device"):
         torch.cuda.synchronize(device)
 
 
+def compile_base_training_model(model, *, mode, device):
+    if device.type == "cuda" and mode in {"reduce-overhead", "max-autotune"}:
+        # Forward activations are consumed by backward in the same microbatch.
+        # Use Inductor's per-callable CUDA Graph buffers; the shared Trees
+        # pool in PyTorch 2.9 can reclaim saved activations before backward.
+        options = torch._inductor.list_mode_options(mode)
+        return torch.compile(model, dynamic=False, options={**options, "triton.cudagraph_trees": False})
+    return torch.compile(model, dynamic=False, mode=mode)
+
+
 def reduce_mean_and_any(
     value,
     local_bad,
@@ -176,28 +190,55 @@ def reduce_mean_and_any(
     return mean, bool(((payload[1] != 0.0) | ~torch.isfinite(mean)).item())
 
 
-def _average_gradient_tensor_(tensor, world_size):
-    if tensor.dtype in _LOW_PRECISION_GRAD_DTYPES:
-        # Widen and divide before the sum. BF16 has the same exponent range
-        # as FP32, so widening alone cannot protect a representable mean.
-        mean = tensor.float().div_(world_size)
-        dist.all_reduce(mean, op=dist.ReduceOp.SUM)
-        tensor.copy_(mean)
-    else:
-        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+def _reduce_gradient_mean_(tensor, world_size):
+    # BF16 gradients travel as FP32, which has the same exponent range.
+    # Prescale those sums. FP32 gradients travel as FP64 to preserve subnormals
+    # and avoid intermediate SUM overflow even close to the FP32 maximum.
+    prescale = tensor.dtype == torch.float32
+    if prescale:
         tensor.div_(world_size)
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    if not prescale:
+        tensor.div_(world_size)
+
+
+def _average_gradient_tensor_(tensor, world_size):
+    mean = tensor.to(dtype=_GRADIENT_REDUCTION_DTYPES.get(tensor.dtype, tensor.dtype))
+    _reduce_gradient_mean_(mean, world_size)
+    if mean is not tensor:
+        tensor.copy_(mean)
 
 
 def _all_reduce_gradient_bucket(bucket, *, world_size):
     if not bucket:
         return
-    flat = torch.cat([grad.reshape(-1) for grad in bucket])
-    _average_gradient_tensor_(flat, world_size)
+    first = bucket[0]
+    dtype = _GRADIENT_REDUCTION_DTYPES.get(first.dtype, first.dtype)
+    flat = torch.empty(sum(grad.numel() for grad in bucket), dtype=dtype, device=first.device)
+    torch.cat([grad.reshape(-1) for grad in bucket], out=flat)
+    _reduce_gradient_mean_(flat, world_size)
     offset = 0
     for grad in bucket:
         numel = grad.numel()
         grad.copy_(flat[offset : offset + numel].view_as(grad))
         offset += numel
+
+
+def require_consistent_gradients(gradients, *, device, world_size, reject_sparse=False):
+    """Check tensor presence in replica order before any per-tensor collective."""
+    sparse_bucket = reject_sparse and any(grad is not None and grad.is_sparse for grad in gradients)
+    presence = torch.tensor(
+        [*(grad is not None for grad in gradients), sparse_bucket],
+        dtype=torch.int32, device=device,
+    )
+    dist.all_reduce(presence, op=dist.ReduceOp.SUM)
+    counts = presence[:-1]
+    mismatched = (counts != 0) & (counts != world_size)
+    if bool(mismatched.any() | (presence[-1] != 0)):
+        if bool(mismatched.any()):
+            slots = mismatched.nonzero().flatten().tolist()
+            raise RuntimeError(f"gradient presence differs across ranks for parameter indices {slots}")
+        raise ValueError("bucketed gradient sync does not support sparse gradients")
 
 
 def average_gradients(
@@ -230,24 +271,9 @@ def average_gradients(
 
     gradients = [parameter.grad for parameter in parameters]
     gradients = [grad.to_local() if hasattr(grad, "to_local") else grad for grad in gradients]
-    # The mask is indexed by replica parameter order. Checking the number of
-    # gradients would miss ranks entering a collective for different tensors.
-    sparse_bucket = strategy == "bucketed" and any(
-        grad is not None and grad.is_sparse for grad in gradients
+    require_consistent_gradients(
+        gradients, device=parameters[0].device, world_size=world_size, reject_sparse=strategy == "bucketed",
     )
-    presence = torch.tensor(
-        [*(grad is not None for grad in gradients), sparse_bucket],
-        dtype=torch.int32,
-        device=parameters[0].device,
-    )
-    dist.all_reduce(presence, op=dist.ReduceOp.SUM)
-    counts = presence[:-1]
-    mismatched = (counts != 0) & (counts != world_size)
-    if bool(mismatched.any() | (presence[-1] != 0)):
-        if bool(mismatched.any()):
-            slots = mismatched.nonzero().flatten().tolist()
-            raise RuntimeError(f"gradient presence differs across ranks for parameter indices {slots}")
-        raise ValueError("bucketed gradient sync does not support sparse gradients")
 
     if strategy == "per_param":
         for grad in gradients:
@@ -262,10 +288,8 @@ def average_gradients(
             continue
         key = (grad.device, grad.dtype)
         bucket, bucket_bytes = buckets.get(key, ([], 0))
-        element_bytes = grad.element_size()
-        if grad.dtype in _LOW_PRECISION_GRAD_DTYPES:
-            element_bytes += torch.float32.itemsize
-        grad_bytes = grad.numel() * element_bytes
+        dtype = _GRADIENT_REDUCTION_DTYPES.get(grad.dtype, grad.dtype)
+        grad_bytes = grad.numel() * dtype.itemsize
         if bucket and bucket_bytes + grad_bytes > max_bytes:
             _all_reduce_gradient_bucket(bucket, world_size=world_size)
             buckets.pop(key, None)

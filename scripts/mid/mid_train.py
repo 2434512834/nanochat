@@ -75,7 +75,10 @@ from nanochat.fingerprints import (
     content_file_entries,
     content_file_set_fingerprint_from_entries,
 )
-from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
+from nanochat.model.gpt_optimizer import (
+    adamw_decay_overrides, add_adamw_decay_arguments,
+    build_adamw_optimizer, build_muon_optimizer, inherit_adamw_decay_overrides,
+)
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     add_training_attention_argument,
@@ -251,6 +254,7 @@ def parse_args(resources):
         default=None,
         help="global AdamW LR; required or inherited when --optimizer-impl=adamw",
     )
+    add_adamw_decay_arguments(parser)
     parser.add_argument(
         "--adamw-fused",
         choices=["off", "on", "auto"],
@@ -653,6 +657,8 @@ def _run_training(resources):
     args.optimizer_impl = optimizer_selection["optimizer_impl"]
     args.adamw_lr = optimizer_selection["adamw_lr"]
     args.adamw_fused = optimizer_selection["adamw_fused"]
+    if args.resume:
+        inherit_adamw_decay_overrides(args, source_user_config)
     apply_post_training_optimizer_defaults(
         args,
         hardware_defaults,
@@ -804,10 +810,12 @@ def _run_training(resources):
             ignored_paths=("configuration.load_optimizer",),
         )
 
+    adamw_group_decay = adamw_decay_overrides(args)
     if args.optimizer_impl == "adamw":
         optimizer = build_adamw_optimizer(
             model,
             lr=args.adamw_lr,
+            group_weight_decay=adamw_group_decay,
             weight_decay=args.weight_decay,
             fused=args.adamw_fused,
         )

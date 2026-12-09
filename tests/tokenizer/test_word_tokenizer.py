@@ -1,12 +1,40 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from nanochat.fingerprints import tokenizer_artifact_fingerprint, tokenizer_fingerprint
-from nanochat.tokenizer.tokenizer import load_tokenizer_bundle, load_tokenizer_from_dir
+from nanochat.tokenizer.tokenizer import (
+    get_token_bytes_for_tokenizer,
+    load_tokenizer_bundle,
+    load_tokenizer_from_dir,
+)
 from nanochat.tokenizer.word_tokenizer import WordTokenizer
 from scripts.tokenizer.reuse_tokenizer import reuse_tokenizer
 from scripts.tokenizer.tok_train import build_token_bytes, write_tokenizer_artifacts
+
+
+INTERRUPTED_PUBLICATION = """
+import os
+import sys
+
+from nanochat.tokenizer.word_tokenizer import WordTokenizer
+from scripts.tokenizer import tok_train
+
+publish = tok_train.atomic_write_json
+
+def interrupt(path, payload, **kwargs):
+    assert (path.parent / '.tokenizer-versions' / payload['generation'] / 'tokenizer_meta.json').is_file()
+    if sys.argv[2] == 'after-pointer':
+        publish(path, payload, **kwargs)
+    os._exit(37)
+
+tok_train.atomic_write_json = interrupt
+replacement = WordTokenizer.train_from_iterator(['distinct replacement pieces'], 512)
+tok_train.write_tokenizer_artifacts(replacement, tok_train.build_token_bytes(replacement), sys.argv[1], {})
+"""
 
 
 @pytest.mark.parametrize(
@@ -95,6 +123,41 @@ def test_word_artifact_roundtrip_and_copy(tokenizer, tmp_path, monkeypatch):
     (artifact / "word_vocab.json").write_text(json.dumps(words), encoding="utf-8")
     with pytest.raises(ValueError, match="contiguously"):
         load_tokenizer_from_dir(artifact)
+
+
+@pytest.mark.parametrize("mode", ["before-pointer", "after-pointer"])
+@pytest.mark.parametrize("previous_generation", [False, True])
+def test_word_artifact_available_after_publication_process_exit(
+    tokenizer, tmp_path, monkeypatch, mode, previous_generation,
+):
+    artifact = tmp_path / "tokenizer_word"
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NANOCHAT_TOKENIZER_TYPE", "word")
+    write_tokenizer_artifacts(tokenizer, build_token_bytes(tokenizer), artifact, {})
+    if previous_generation:
+        previous = WordTokenizer.train_from_iterator(["previous generation vocabulary"], 512)
+        write_tokenizer_artifacts(previous, build_token_bytes(previous), artifact, {})
+    pinned, pinned_bytes, pinned_path = load_tokenizer_bundle()
+
+    result = subprocess.run(
+        [sys.executable, "-c", INTERRUPTED_PUBLICATION, str(artifact), mode],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert result.returncode == 37, result.stderr
+    active, active_bytes, active_path = load_tokenizer_bundle()
+    if mode == "before-pointer":
+        assert active.semantic_fingerprint == pinned.semantic_fingerprint
+        assert active_path == pinned_path
+    else:
+        assert active.semantic_fingerprint != pinned.semantic_fingerprint
+        assert Path(active_path).parent.name == ".tokenizer-versions"
+        assert active_path != pinned_path
+    assert get_token_bytes_for_tokenizer(pinned) == pinned_bytes
+    assert get_token_bytes_for_tokenizer(active) == active_bytes
+    assert tokenizer_fingerprint(artifact) == active.semantic_fingerprint.removeprefix("sha256:")
+    copy = tmp_path / "fresh_copy"
+    assert reuse_tokenizer(artifact, copy) == active.semantic_fingerprint
+    assert tokenizer_artifact_fingerprint(artifact) == tokenizer_artifact_fingerprint(copy)
 
 
 def test_word_training_is_deterministic():
