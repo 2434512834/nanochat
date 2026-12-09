@@ -65,6 +65,11 @@ from nanochat.runtime.paths import get_base_dir
 from tasks.dpo.preference_eval import evaluate_preferences
 from nanochat.post_training.preference import build_preference_batch, compute_dpo_loss
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profile_path
 from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
@@ -121,7 +126,7 @@ parser.add_argument(
     "--hardware-preset",
     default="off",
     choices=HARDWARE_PRESETS,
-    help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+    help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
 )
 parser.add_argument(
     "--gradient-sync",
@@ -1138,6 +1143,7 @@ if __name__ == "__main__":
             {
                 "step": completed_updates,
                 "phase": "chat_dpo",
+                TRAINING_RANDOM_STATE_KEY: capture_training_random_state(step=completed_updates, device=device),
                 "completed_updates": completed_updates,
                 "checkpoint_kind": checkpoint_kind,
                 "compute_dtype": str(COMPUTE_DTYPE),
@@ -1293,6 +1299,8 @@ if __name__ == "__main__":
 
     completed_updates = start_step
     last_eval_step = None
+    if args.resume:
+        restore_training_random_state(meta, device=device)
     if start_step == 0 and val_data is not None and args.eval_every > 0:
         last_eval_step = 0
         run_validation(0)

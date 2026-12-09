@@ -14,6 +14,7 @@ class RolloutBatch:
     valid_mask: torch.Tensor
     returns: torch.Tensor | None = None
     sampling_logprobs: torch.Tensor | None = None
+    process_token_credits: torch.Tensor | None = None
 
     def __post_init__(self):
         if self.inputs.ndim != 2 or self.targets.shape != self.inputs.shape:
@@ -48,6 +49,12 @@ class RolloutBatch:
             or not self.sampling_logprobs.is_floating_point()
         ):
             raise ValueError("sampling_logprobs must be floating point and match targets shape")
+        if self.process_token_credits is not None and (
+            self.process_token_credits.shape != self.targets.shape
+            or not self.process_token_credits.is_floating_point()
+            or not torch.isfinite(self.process_token_credits).all()
+        ):
+            raise ValueError("process_token_credits must be finite floating point and match targets shape")
         tensors = {
             "inputs": self.inputs,
             "targets": self.targets,
@@ -56,6 +63,7 @@ class RolloutBatch:
             "valid_mask": self.valid_mask,
             "returns": self.returns,
             "sampling_logprobs": self.sampling_logprobs,
+            "process_token_credits": self.process_token_credits,
         }
         devices = {value.device for value in tensors.values() if value is not None}
         if len(devices) != 1:
@@ -81,6 +89,9 @@ class RolloutBatch:
             sampling_logprobs=(
                 None if self.sampling_logprobs is None else self.sampling_logprobs[start:stop]
             ),
+            process_token_credits=(
+                None if self.process_token_credits is None else self.process_token_credits[start:stop]
+            ),
         )
 
 
@@ -101,6 +112,7 @@ class RolloutBuffer:
                 "valid_mask",
                 "returns",
                 "sampling_logprobs",
+                "process_token_credits",
             ):
                 reference_value = getattr(reference, name)
                 value = getattr(batch, name)
@@ -159,6 +171,11 @@ class RolloutBuffer:
                 None
                 if self._batches[0].sampling_logprobs is None
                 else torch.cat([right_pad(batch.sampling_logprobs, 0.0) for batch in self._batches])
+            ),
+            process_token_credits=(
+                None
+                if self._batches[0].process_token_credits is None
+                else torch.cat([right_pad(batch.process_token_credits, 0.0) for batch in self._batches])
             ),
             returns=(
                 None

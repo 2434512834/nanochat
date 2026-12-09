@@ -15,13 +15,14 @@ from time import perf_counter
 import zlib
 
 from data.raw_records import STRUCTURED_SUFFIXES
+from data.base.dialogue_language_composition import LanguageComposition, ROLES, coverage, short_cache
 from data.base.dialogue_profile_reader import iter_profile_records
 from data.base.dialogue_profile_quality import STRUCTURE_HISTOGRAMS, binned_rank_correlation, language_detector
 from nanochat.data_quality.text_validation import TEXT_RULE_VERSIONS, TEXT_VALIDATION_VERSION
 from nanochat.fingerprints import canonical_json_sha256, file_stat_identity, sha256_file
 
 
-SCHEMA = "nanochat.base_dialogue_profile.v9"
+SCHEMA = "nanochat.base_dialogue_profile.v10"
 NOTICE = {
     "script_detection": "Unicode script evidence. Latin characters can be terms in text written in any language.",
     "language_identification": "Optional whole-message and paragraph predictions with confidence; no script fallback.",
@@ -199,8 +200,12 @@ def input_fingerprint(path):
 
 
 def open_state(db, signature):
+    db.execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id = 1), signature TEXT)")
+    with db:
+        db.execute("INSERT OR IGNORE INTO identity VALUES (1, ?)", (signature,))
+        if db.execute("SELECT signature FROM identity").fetchone()[0] != signature:
+            raise ValueError("checkpoint inputs, rules, or tokenizer changed; choose a new --output-dir")
     db.executescript("""
-        CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id = 1), signature TEXT);
         CREATE TABLE IF NOT EXISTS progress (file INTEGER PRIMARY KEY, cursor INTEGER, complete INTEGER);
         CREATE TABLE IF NOT EXISTS metrics (
             file INTEGER, section TEXT, label TEXT, count INTEGER,
@@ -217,20 +222,22 @@ def open_state(db, signature):
             han_growth_chars TEXT, semantic_language TEXT,
             PRIMARY KEY (file, cursor)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS dialogue_language_composition (
+            file INTEGER, cursor INTEGER, dialogue_script TEXT NOT NULL,
+            total_messages INTEGER NOT NULL, user_messages INTEGER NOT NULL,
+            assistant_messages INTEGER NOT NULL, counts TEXT NOT NULL,
+            PRIMARY KEY (file, cursor)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS fingerprints (
             level TEXT, key TEXT, detail TEXT, file INTEGER, count INTEGER,
             PRIMARY KEY (level, key, detail, file)
         ) WITHOUT ROWID;
     """)
-    with db:
-        db.execute("INSERT OR IGNORE INTO identity VALUES (1, ?)", (signature,))
-        if db.execute("SELECT signature FROM identity").fetchone()[0] != signature:
-            raise ValueError("checkpoint inputs, rules, or tokenizer changed; choose a new --output-dir")
     if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
         raise ValueError("checkpoint database integrity check failed")
 
 
-def save_batch(db, file_id, cursor, complete, metrics, keys, observations, records):
+def save_batch(db, file_id, cursor, complete, metrics, keys, observations, records, compositions):
     with db:
         db.executemany("""
             INSERT INTO metrics VALUES (?, ?, ?, ?)
@@ -242,11 +249,13 @@ def save_batch(db, file_id, cursor, complete, metrics, keys, observations, recor
         """, ((level, key, detail, file_id, count) for (level, key, detail), count in keys.items()))
         db.executemany("INSERT INTO observations VALUES (?, ?, ?)", observations)
         db.executemany("INSERT INTO record_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", records)
+        db.executemany("INSERT INTO dialogue_language_composition VALUES (?, ?, ?, ?, ?, ?, ?)", compositions)
         db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?, ?)", (file_id, cursor, complete))
     metrics.clear()
     keys.clear()
     observations.clear()
     records.clear()
+    compositions.clear()
 
 
 def read_records(path):
@@ -275,7 +284,7 @@ def profile_declared_metadata(raw, metrics):
         metrics["upstream_" + flag, label] += 1
 
 
-def collect(db, file_id, entry, identity, args, signals, cleaner=None):
+def collect(db, file_id, entry, identity, args, signals, composition, cleaner=None):
     from data.base.dialogue_cleaner import adapt_dialogue
     from data.base.prepare_base_dialogue import iter_records
     from data.base.dialogue_profile_simulation import assess
@@ -290,6 +299,7 @@ def collect(db, file_id, entry, identity, args, signals, cleaner=None):
     keys = Counter()
     observations = []
     records = []
+    compositions = []
     repeated = OrderedDict()
     cursor = resume
     path = Path(entry["path"])
@@ -301,10 +311,11 @@ def collect(db, file_id, entry, identity, args, signals, cleaner=None):
             with db:
                 # An interrupted file can be replayed only from its original
                 # contents. Discard the affected file's untrusted aggregates.
-                for table in ("progress", "metrics", "fingerprints", "observations", "record_index"):
+                for table in ("progress", "metrics", "fingerprints", "observations", "record_index",
+                              "dialogue_language_composition"):
                     db.execute(f"DELETE FROM {table} WHERE file = ?", (file_id,))
             raise ValueError(f"input changed during profiling: {path}")
-        save_batch(db, file_id, cursor, complete, metrics, keys, observations, records)
+        save_batch(db, file_id, cursor, complete, metrics, keys, observations, records, compositions)
 
     records_from_input = iter_records(path) if cleaner is not None else read_records(path)
     for cursor, (location, fingerprint, raw, reason) in enumerate(records_from_input, 1):
@@ -359,7 +370,7 @@ def collect(db, file_id, entry, identity, args, signals, cleaner=None):
                     cached = repeated.get(fingerprint)
                     if cached is not None:
                         repeated.move_to_end(fingerprint)
-                        delta, record_keys, tags, normalized_sha, near = cached
+                        delta, record_keys, tags, normalized_sha, near, language_detail = cached
                         metrics.update(delta)
                         for name, scope, message in tags:
                             flag(name, scope, message)
@@ -371,6 +382,13 @@ def collect(db, file_id, entry, identity, args, signals, cleaner=None):
                             flag(name, scope, message)
 
                         record_keys = signals.inspect(messages, delta, observe)
+                        by_role = composition.dialogue(messages)
+                        for role, counts in by_role.items():
+                            delta.update({("language_composition_" + role, label): count
+                                          for label, count in counts.items()})
+                        script = next(label for section, label in delta if section == "dialogue_script")
+                        language_detail = (script, len(messages), delta["roles", "user"], delta["roles", "assistant"],
+                                           json.dumps(by_role["user"] + by_role["assistant"], sort_keys=True))
                         if args.benchmark_match:
                             kinds = {kind for message in messages if isinstance(message, dict)
                                      and isinstance(message.get("content"), str)
@@ -385,10 +403,11 @@ def collect(db, file_id, entry, identity, args, signals, cleaner=None):
                         if args.near_duplicates and normalized_sha is not None:
                             near = near_signature(messages)
                         if fingerprint and len(record_keys) <= 32 and len(tags) <= 16 and len(near[1] or b"") <= 8192:
-                            repeated[fingerprint] = delta, record_keys, tags, normalized_sha, near
+                            repeated[fingerprint] = delta, record_keys, tags, normalized_sha, near, language_detail
                             if len(repeated) > 256:
                                 repeated.popitem(last=False)
                     keys.update(record_keys)
+                    compositions.append((file_id, cursor, *language_detail))
             else:
                 metrics["counts", "parse_failed"] += 1
             simulation = (assess(messages, reason, signals, delta, findings, cleaner)
@@ -427,6 +446,11 @@ def report_metrics(rows, args):
     sections = {}
     for section, label, count in rows:
         sections.setdefault(section, {})[label] = count
+    by_role = {role: Counter(sections.pop("language_composition_" + role, {})) for role in ROLES}
+    sections["language_composition"] = coverage(by_role["user"] + by_role["assistant"], args.language_id)
+    sections["language_composition"]["by_role"] = {
+        role: coverage(counts, args.language_id) for role, counts in by_role.items()
+    }
     for section in HISTOGRAMS:
         counts = sections.get(section, {})
         sections[section] = (None if section in TOKEN_HISTOGRAMS and not args.tokenizer_dir else
@@ -824,6 +848,8 @@ def main(argv=None):
     tokenizer = None
     args.tokenizer_identity = None
     detector = language_detector(args.language_confidence, args.language_min_letters) if args.language_id else None
+    if detector:
+        detector = short_cache(detector)
     args.upstream_metadata = source_metadata(args.source_metadata)
     args.benchmark_match, args.benchmark_settings = benchmark_screen(args.benchmark_jsonl) if args.benchmark_jsonl else (None, None)
     args.cleaning_policy = load_policy(args.simulation_policy) if args.simulate_cleaning else None
@@ -851,6 +877,19 @@ def main(argv=None):
                             "candidate_limit": args.near_candidate_limit} if args.near_duplicates else None,
         "semantic_sampling": {"per_stratum": args.semantic_sample_per_stratum,
                               "seed": args.semantic_sample_seed} if args.semantic_sample_per_stratum else None,
+    }
+    settings["language_composition"] = {
+        "language_id_enabled": args.language_id,
+        "detector": "langdetect" if detector else None,
+        "detector_version": settings["language_id"],
+        "detector_seed": 0 if detector else None,
+        "opencc_version": settings["opencc"],
+        "minimum_confidence": args.language_confidence,
+        "minimum_letters": args.language_min_letters,
+        "minimum_language_share": args.language_mix_min_share,
+        "denominator": "User and assistant messages with non-blank string content, including non-prose.",
+        "role_denominator": "Non-blank string messages in the specified role; system is counted separately.",
+        "dialogue_script_source": "existing dialogue_script label",
     }
     lexical_count = None
     if args.chinese_lexicon:
@@ -903,15 +942,17 @@ def main(argv=None):
             signals = Signals(tokenizer, args.sequence_length, args.long_message, args.long_dialogue,
                               detect_language=detector, token_frequencies=args.token_frequencies,
                               lexical_count=lexical_count, language_mix_min_share=args.language_mix_min_share)
+            composition = LanguageComposition(signals, detector, args.language_mix_min_share)
             cleaner = simulation_cleaner(signals, args.cleaning_policy) if args.simulate_cleaning else None
             scanning = perf_counter()
             for file_id, (entry, identity) in enumerate(zip(inputs, identities, strict=True)):
-                collect(db, file_id, entry, identity, args, signals, cleaner)
+                collect(db, file_id, entry, identity, args, signals, composition, cleaner)
             analyzed = perf_counter()
             for entry, identity in zip(inputs, identities, strict=True):
                 if input_fingerprint(entry["path"]) != (entry["size"], entry["sha256"], identity):
                     raise ValueError(f"input changed during profiling: {entry['path']}")
             report = build_report(db, inputs, args, download)
+            report["language_composition_settings"] = settings["language_composition"]
             if download:
                 incomplete = any(not row["expected_shards"] or row["profiled_shards"] != row["expected_shards"]
                                  for row in report["splits"])

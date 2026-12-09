@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import math
 import os
 import statistics
 import sys
 import time
+from contextlib import nullcontext
 
 import torch
 
@@ -23,6 +25,7 @@ from nanochat.model.flash_attention import (
     attention_backend,
     available_attention_backends,
     can_use_fa3_for,
+    fa2_kvcache_ineligibility,
     trace_attention_dispatch,
 )
 from nanochat.runtime.checkpoint_manager import load_model, parse_checkpoint_step
@@ -47,8 +50,8 @@ def runtime_engine_stats(engine):
     return stats()
 
 
-SCHEMA = "nanochat.runtime_bench.v3"
-SUPPORTED_BENCHMARK_BACKENDS = frozenset({"auto", "fa2", "fa3", "sdpa", "triton"})
+SCHEMA = "nanochat.runtime_bench.v4"
+SUPPORTED_BENCHMARK_BACKENDS = frozenset({"auto", "fa2", "fa3", "sdpa", "flashinfer", "triton"})
 
 
 def parse_positive_int_list(raw: str) -> list[int]:
@@ -138,7 +141,8 @@ def make_engine(
         prefill_chunk_size=args.prefill_chunk_size,
         batch_token_budget=getattr(args, "batch_token_budget", None),
         hybrid_batching=getattr(args, "hybrid_batching", False),
-        prefix_cache_entries=0,
+        prefix_cache_entries=0 if getattr(args, "prefix_cache", "off") == "off" else args.prefix_cache_entries,
+        record_kv_usage=getattr(args, "profile_kv_usage", False),
     )
 
 
@@ -154,10 +158,17 @@ def completion_digest(results, prompt_lengths):
 
 def run_call(
     engine, prompt_tokens, *, batch_size, max_new_tokens, seed, device,
-    on_stream_event=None, short_prompt_tokens=None,
+    on_stream_event=None, on_queue_time=None, short_prompt_tokens=None,
+    request_interval_sec=0.0, temperature=0.0, top_k=None, top_p=1.0,
 ):
     stream_options = {"on_stream_event": on_stream_event} if on_stream_event is not None else {}
-    generation = dict(max_tokens=max_new_tokens, temperature=0.0, top_k=1, top_p=1.0, seed=seed)
+    if on_queue_time is not None:
+        stream_options["on_queue_time"] = on_queue_time
+    if request_interval_sec:
+        stream_options["request_interval_sec"] = request_interval_sec
+    if temperature == 0.0 and top_k is None:
+        top_k = 1
+    generation = dict(max_tokens=max_new_tokens, temperature=temperature, top_k=top_k, top_p=top_p, seed=seed)
     prompt_lengths = [len(prompt_tokens)] * batch_size
     sync(device)
     started = time.perf_counter()
@@ -179,18 +190,34 @@ def run_call(
     return elapsed, generated_tokens, completion_digest(results, prompt_lengths)
 
 
-def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
+def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device, routes=None):
     short_prompt_tokens = getattr(args, "short_prompt_tokens", None)
+    request_count = getattr(args, "requests_per_iteration", None) or batch_size
+    prefix_cache = getattr(args, "prefix_cache", "off")
+    generation = dict(
+        batch_size=request_count,
+        max_new_tokens=args.max_new_tokens,
+        device=device,
+        short_prompt_tokens=short_prompt_tokens,
+        request_interval_sec=getattr(args, "request_interval_ms", 0.0) / 1000,
+        temperature=getattr(args, "temperature", 0.0),
+        top_k=getattr(args, "top_k", None),
+        top_p=getattr(args, "top_p", 1.0),
+    )
+
+    def prepare_prefix():
+        if prefix_cache in {"cold", "partial"}:
+            engine.clear_prefix_cache()
+        if prefix_cache == "partial":
+            engine.generate_batch(prompt_tokens[:args.prefix_prime_tokens], max_tokens=1, temperature=0.0)
+
+    if prefix_cache == "warm":
+        engine.generate_batch(prompt_tokens, max_tokens=1, temperature=0.0)
+        if short_prompt_tokens is not None:
+            engine.generate_batch(prompt_tokens[:short_prompt_tokens], max_tokens=1, temperature=0.0)
     for warmup_index in range(args.warmup):
-        run_call(
-            engine,
-            prompt_tokens,
-            batch_size=batch_size,
-            max_new_tokens=args.max_new_tokens,
-            seed=args.seed + warmup_index,
-            device=device,
-            short_prompt_tokens=short_prompt_tokens,
-        )
+        prepare_prefix()
+        run_call(engine, prompt_tokens, seed=args.seed + warmup_index, **generation)
     if torch.device(device).type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     samples = []
@@ -200,7 +227,9 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
     ttft = []
     itl = []
     request_latencies = []
-    previous_emitted = [None] * batch_size
+    queue_time = []
+    previous_emitted = [None] * request_count
+    prefix_exact = prefix_longest = 0
 
     def on_stream_event(index, submitted_at, event_at, finished):
         if finished:
@@ -214,17 +243,24 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
         previous_emitted[index] = event_at
 
     for iteration in range(args.iterations):
-        previous_emitted[:] = [None] * batch_size
-        elapsed, generated_tokens, completion_sha256 = run_call(
-            engine,
-            prompt_tokens,
-            batch_size=batch_size,
-            max_new_tokens=args.max_new_tokens,
-            seed=args.seed + args.warmup + iteration,
-            device=device,
-            on_stream_event=on_stream_event if continuous else None,
-            short_prompt_tokens=short_prompt_tokens,
-        )
+        prepare_prefix()
+        previous_emitted[:] = [None] * request_count
+        before = engine.stats() if continuous else None
+        with (trace_attention_dispatch() if routes is not None else nullcontext()) as call_routes:
+            elapsed, generated_tokens, completion_sha256 = run_call(
+                engine,
+                prompt_tokens,
+                seed=args.seed + args.warmup + iteration,
+                on_stream_event=on_stream_event if continuous else None,
+                on_queue_time=(lambda _row, latency: queue_time.append(latency)) if continuous else None,
+                **generation,
+            )
+        if routes is not None:
+            routes.update(call_routes)
+        if continuous:
+            after = engine.stats()
+            prefix_exact += after["prefix_exact_hits"] - before["prefix_exact_hits"]
+            prefix_longest += after["prefix_longest_hits"] - before["prefix_longest_hits"]
         samples.append(elapsed)
         generated.append(generated_tokens)
         completion_digests.append(completion_sha256)
@@ -236,10 +272,10 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
         "prompt_tokens": len(prompt_tokens),
         "max_new_tokens": args.max_new_tokens,
         "batch_latency_mean_sec": statistics.fmean(samples),
-        "batch_latency_p50_sec": percentile(samples, 0.50),
-        "batch_latency_p95_sec": percentile(samples, 0.95),
         "generated_tokens": total_generated,
         "tok_per_sec": total_generated / total_time if total_time > 0 else 0.0,
+        "requests": request_count * args.iterations,
+        "requests_per_sec": request_count * args.iterations / total_time if total_time > 0 else 0.0,
         "peak_vram_bytes": peak_memory_bytes(device),
         # Same prompt/seed/decoding settings produce a comparable digest across
         # backend and batch-size runs; it is evidence for consistency, not a
@@ -250,13 +286,18 @@ def benchmark_variant(engine, prompt_tokens, *, batch_size, args, device):
     }
     if short_prompt_tokens is not None:
         row["short_prompt_tokens"] = short_prompt_tokens
+    timings = {"batch_latency": samples}
     if continuous:
-        row.update(
-            ttft_p95_sec=percentile(ttft, 0.95),
-            itl_p95_sec=percentile(itl, 0.95),
-            stream_request_latency_p95_sec=percentile(request_latencies, 0.95),
-        )
+        timings.update(ttft=ttft, itl=itl, stream_request_latency=request_latencies, queue_time=queue_time)
+        row.update(prefix_exact_hits=prefix_exact, prefix_longest_hits=prefix_longest,
+                   prefix_hit_rate=(prefix_exact + prefix_longest) / row["requests"])
         row["runtime_stats"] = engine.stats()
+    for name, values in timings.items():
+        row[f"{name}_samples"] = len(values)
+        for percentile_point in (50, 95, 99):
+            row[f"{name}_p{percentile_point}_sec"] = percentile(values, percentile_point / 100)
+    if getattr(args, "raw_samples", False):
+        row["raw_seconds"] = timings
     return row
 
 
@@ -287,7 +328,7 @@ def build_parser():
     parser.add_argument(
         "--attention-backends",
         default="auto",
-        help="comma-separated backend sweep: auto,sdpa,fa2,fa3,triton; triton is reported unavailable until implemented",
+        help="comma-separated backend sweep: auto,sdpa,fa2,fa3,flashinfer,triton",
     )
     parser.add_argument("--continuous-batching", action="store_true")
     parser.add_argument(
@@ -300,6 +341,18 @@ def build_parser():
     parser.add_argument("--max-pending-requests", type=int, default=256)
     parser.add_argument("--kv-page-size", type=int, default=256)
     parser.add_argument("--kv-cache-pages", type=int, default=64)
+    parser.add_argument("--kv-token-budget", type=int, help="derive page count from this capacity in tokens")
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--prefix-cache", choices=["off", "cold", "warm", "partial"], default="off")
+    parser.add_argument("--prefix-cache-entries", type=int, default=64)
+    parser.add_argument("--prefix-prime-tokens", type=int, help="prefix length to prime in partial mode")
+    parser.add_argument("--request-interval-ms", type=float, default=0.0)
+    parser.add_argument("--requests-per-iteration", type=int, help="arrival stream length for staggered mode")
+    parser.add_argument("--raw-samples", action="store_true")
+    parser.add_argument("--profile-kv-usage", action="store_true",
+                        help="sample paged pool occupancy and active-page fragmentation inside the worker")
     parser.add_argument("--prefill-chunk-size", type=int, default=256)
     parser.add_argument(
         "--short-prompt-tokens",
@@ -385,6 +438,23 @@ def main(argv=None):
         )
     if args.seed < 0:
         parser.error("--seed must be non-negative")
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be finite and non-negative")
+    if not 0 < args.top_p <= 1 or (args.top_k is not None and args.top_k < 1):
+        parser.error("--top-p must be in (0, 1] and --top-k must be positive")
+    if not math.isfinite(args.request_interval_ms) or args.request_interval_ms < 0:
+        parser.error("--request-interval-ms must be finite and non-negative")
+    if args.requests_per_iteration is not None and (
+        args.requests_per_iteration < 1 or not args.request_interval_ms
+    ):
+        parser.error("--requests-per-iteration must be positive and requires a positive --request-interval-ms")
+    if (args.request_interval_ms or args.prefix_cache != "off" or args.kv_token_budget is not None
+            or args.profile_kv_usage) and not args.continuous_batching:
+        parser.error("arrival, prefix cache and paged capacity options require continuous batching")
+    if args.prefix_cache_entries < 1:
+        parser.error("--prefix-cache-entries must be positive")
+    if (args.prefix_cache == "partial") != (args.prefix_prime_tokens is not None):
+        parser.error("--prefix-prime-tokens and --prefix-cache partial must be used together")
     for name in (
         "max_batch_size",
         "max_pending_requests",
@@ -394,10 +464,14 @@ def main(argv=None):
     ):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.kv_token_budget is not None:
+        if "--kv-cache-pages" in cli_flags or args.kv_token_budget < args.kv_page_size:
+            parser.error("--kv-token-budget must fit a page and cannot be combined with --kv-cache-pages")
+        args.kv_cache_pages = args.kv_token_budget // args.kv_page_size
     if args.short_prompt_tokens is not None:
         if not args.continuous_batching or args.short_prompt_tokens < 1:
             parser.error("--short-prompt-tokens must be positive and requires continuous batching")
-        if min(batch_sizes) < 2:
+        if (args.requests_per_iteration or min(batch_sizes)) < 2:
             parser.error("--short-prompt-tokens requires batch sizes of at least 2")
     if args.hybrid_batching and not args.continuous_batching:
         parser.error("--hybrid-batching requires continuous batching")
@@ -421,6 +495,12 @@ def main(argv=None):
     )
     resolved_checkpoint = resolved_checkpoint_from_meta(meta)
     prompt_tokens = build_prompt_tokens(tokenizer, args.prompt, args.prompt_tokens)
+    if len(prompt_tokens) + args.max_new_tokens > model.config.sequence_len:
+        parser.error(f"prompt plus generation exceeds the checkpoint context ({model.config.sequence_len} tokens)")
+    if args.prefix_prime_tokens is not None and not 0 < args.prefix_prime_tokens < (
+        args.short_prompt_tokens or len(prompt_tokens)
+    ):
+        parser.error("--prefix-prime-tokens must be positive and shorter than all prompts")
     if args.short_prompt_tokens is not None and args.short_prompt_tokens >= len(prompt_tokens):
         parser.error("--short-prompt-tokens must be less than the full prompt length")
 
@@ -432,8 +512,15 @@ def main(argv=None):
             unavailable = None
             if backend == "triton":
                 unavailable = "no Triton attention kernel is shipped"
+            elif backend == "flashinfer":
+                unavailable = "no FlashInfer attention adapter is shipped"
             elif backend == "fa2":
-                unavailable = "this generation sweep requires a KV-cache kernel; FA2 only supports full attention here"
+                unavailable = fa2_kvcache_ineligibility(
+                    device=device, dtype=model.compute_dtype,
+                    head_dim=model.config.n_embd // model.config.n_head,
+                    page_size=args.kv_page_size if args.continuous_batching else None,
+                    global_tokens=getattr(model.config, "global_attention_tokens", 0),
+                )
             elif backend != "auto" and backend not in available_backends:
                 unavailable = f"backend is not available; available={sorted(available_backends)}"
             elif backend == "fa3" and (
@@ -459,23 +546,31 @@ def main(argv=None):
                         f"Benchmark backend={backend} batch={batch_size} | continuous={args.continuous_batching} "
                         f"| kv=compute | prompt_tokens={len(prompt_tokens)}"
                     )
-                    with trace_attention_dispatch() as routes:
-                        row = benchmark_variant(
-                            active_engine,
-                            prompt_tokens,
-                            batch_size=batch_size,
-                            args=args,
-                            device=device,
-                        )
+                    routes = set()
+                    row = benchmark_variant(
+                        active_engine,
+                        prompt_tokens,
+                        batch_size=batch_size,
+                        args=args,
+                        device=device,
+                        routes=routes,
+                    )
                     row["attention_backend"] = backend
                     row["attention_routes"] = sorted(routes)
                     used_sdpa = any(route.endswith("_sdpa") for route in routes)
                     row["attention_sdpa_fallback"] = backend == "auto" and used_sdpa
-                    row["status"] = "measured" if routes else "unavailable"
+                    row["attention_kernel_observed"] = bool(routes)
+                    row["status"] = "measured"
                     if not routes:
-                        row["reason"] = "no attention calls were observed"
+                        row["route_note"] = "no attention calls were observed during timed requests"
                     row["kv_cache_dtype"] = "compute"
                     row["continuous_batching"] = args.continuous_batching
+                    if args.continuous_batching:
+                        row["kv_capacity_tokens"] = args.kv_page_size * args.kv_cache_pages
+                    if args.profile_kv_usage:
+                        row["kv_peak_page_utilization"] = (
+                            row["runtime_stats"]["kv_peak_allocated_pages"] / args.kv_cache_pages
+                        )
                     sweep.append(row)
                     print0(
                         f"  {row['tok_per_sec']:.2f} generated tok/s | "
@@ -495,6 +590,16 @@ def main(argv=None):
         "resolved_checkpoint": resolved_checkpoint,
         "model_config": meta.get("model_config"),
         "device_type": device_type,
+        "runtime": {
+            "torch": torch.__version__,
+            "torch_cuda": torch.version.cuda,
+            "gpu_name": torch.cuda.get_device_name(device) if device_type == "cuda" else None,
+            "gpu_capability": torch.cuda.get_device_capability(device) if device_type == "cuda" else None,
+            "compute_dtype": str(model.compute_dtype),
+            "flash_attn": package_version("flash-attn"),
+            "fa2_kvcache_auto_opt_in": os.environ.get("NANOCHAT_ENABLE_FA2_KVCACHE") == "1",
+            "batched_greedy_opt_in": os.environ.get("NANOCHAT_ENABLE_BATCHED_GREEDY") == "1",
+        },
         "config": vars(args),
         "sweep": sweep,
     }
@@ -509,6 +614,13 @@ def main(argv=None):
         atomic_write_json(output_path, payload, pretty=args.pretty, overwrite=args.overwrite)
         print0(f"Runtime benchmark written to: {output_path}")
     return 0
+
+
+def package_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 if __name__ == "__main__":

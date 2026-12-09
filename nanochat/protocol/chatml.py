@@ -4,11 +4,16 @@ import copy
 from collections.abc import Callable, Collection
 from typing import cast
 
-from nanochat.protocol.tool_calls import parse_tool_call, parse_tool_result
+from nanochat.protocol.tool_calls import CALL_PREFIX, parse_tool_call, parse_tool_result
 
 ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool"})
 _ASSISTANT_PREFILL_MODES = frozenset({"direct", "thinking", "bare"})
 DIRECT_ASSISTANT_PREFILL_CONTRACT = "chatml.direct.empty_thinking_two_segments.v1"
+CHAT_SUPERVISED_REGIONS = frozenset({
+    "assistant_header", "reasoning_wrapper", "reasoning", "answer", "assistant_tool_call",
+    "assistant_ending",
+})
+CHAT_TARGET_REGIONS = CHAT_SUPERVISED_REGIONS | {"system", "user", "tool", "separator", "prefill"}
 
 
 def _chat_payload(conversation):
@@ -121,38 +126,34 @@ class ChatProtocolMixin:
 
         segments = []
 
-        def add(kind, text, mask_value):
+        def add(kind, text, region):
             if text:
-                segments.append((kind, text, mask_value))
+                segments.append((kind, text, region))
 
-        def add_control(token, mask_value):
+        def add_control(token, region):
             atomic_added_tokens = cast(Collection[str], self._atomic_added_tokens)
             if token not in atomic_added_tokens:
                 raise RuntimeError(f"Chat template attempted unknown control token {token!r}")
-            add("control", token, mask_value)
+            add("control", token, region)
 
-        def add_ordinary(text, mask_value):
-            add("ordinary", text, mask_value)
-
-        def add_payload(text, mask_value):
-            add("payload", text, mask_value)
-
-        def add_thinking_wrapper(reasoning, mask_value):
+        def add_thinking_wrapper(reasoning, wrapper_region):
             # Preserve the training-time BPE segment boundaries even for an
             # empty trace; encoding two newlines as one call can merge them.
-            add_control("<think>", mask_value)
-            add_ordinary("\n", mask_value)
-            add_payload(reasoning.strip("\n"), mask_value)
-            add_ordinary("\n", mask_value)
-            add_control("</think>", mask_value)
-            add_ordinary("\n\n", mask_value)
+            add_control("<think>", wrapper_region)
+            add("ordinary", "\n", wrapper_region)
+            add("payload", reasoning.strip("\n"), "reasoning")
+            add("ordinary", "\n", wrapper_region)
+            add_control("</think>", wrapper_region)
+            add("ordinary", "\n\n", wrapper_region)
 
         for message in messages:
             role = message["role"]
-            add_control("<|im_start|>", int(role == "assistant"))
-            add_ordinary(f"{role}\n", int(role == "assistant"))
+            header_region = "assistant_header" if role == "assistant" else role
+            add_control("<|im_start|>", header_region)
+            add("ordinary", f"{role}\n", header_region)
             if role == "assistant":
                 content = message["content"]
+                region = "assistant_tool_call" if content.startswith(CALL_PREFIX) else "answer"
                 reasoning_content = message.get("reasoning_content")
                 if reasoning_content is None:
                     reasoning_content = ""
@@ -160,29 +161,30 @@ class ChatProtocolMixin:
                         before, content = content.split("</think>", 1)
                         reasoning_content = before[len("<think>") :].strip("\n")
                         content = content.lstrip("\n")
-                add_thinking_wrapper(reasoning_content, 1)
-                add_payload(content.lstrip("\n"), 1)
-                add_control("<|im_end|>", 1)
+                add_thinking_wrapper(reasoning_content, "reasoning_wrapper")
+                add("payload", content.lstrip("\n"), region)
+                add_control("<|im_end|>", "assistant_ending")
             else:
-                add_payload(message["content"], 0)
-                add_control("<|im_end|>", 0)
-            add_ordinary("\n", 0)
+                add("payload", message["content"], role)
+                add_control("<|im_end|>", role)
+            add("ordinary", "\n", "separator")
 
         if add_generation_prompt:
-            add_control("<|im_start|>", 0)
-            add_ordinary("assistant\n", 0)
+            add_control("<|im_start|>", "prefill")
+            add("ordinary", "assistant\n", "prefill")
             if assistant_prefill_mode == "direct":
-                add_thinking_wrapper("", 0)
+                add_thinking_wrapper("", "prefill")
             elif assistant_prefill_mode == "thinking":
-                add_control("<think>", 0)
-                add_ordinary("\n", 0)
+                add_control("<think>", "prefill")
+                add("ordinary", "\n", "prefill")
         return segments
 
-    def _encode_chat_segments(self, segments):
+    def _encode_chat_segments(self, segments, *, include_regions=False):
         ids, mask = [], []
+        regions = [] if include_regions else None
         encode_special = cast(Callable[[str], int], self.encode_special)
         encode_non_control_text = cast(Callable[[str], list[int]], self._encode_non_control_text)
-        for kind, text, mask_value in segments:
+        for kind, text, region in segments:
             if kind == "control":
                 token_ids = [encode_special(text)]
             elif kind in {"ordinary", "payload"}:
@@ -190,8 +192,10 @@ class ChatProtocolMixin:
             else:
                 raise RuntimeError(f"Unknown chat segment kind: {kind!r}")
             ids.extend(token_ids)
-            mask.extend([mask_value] * len(token_ids))
-        return ids, mask
+            mask.extend([int(region in CHAT_SUPERVISED_REGIONS)] * len(token_ids))
+            if regions is not None:
+                regions.extend([region] * len(token_ids))
+        return (ids, mask, regions) if include_regions else (ids, mask)
 
     def render_chat(
         self,
@@ -206,10 +210,11 @@ class ChatProtocolMixin:
             add_generation_prompt=add_generation_prompt,
         )
         if not tokenize:
-            return "".join(text for _kind, text, _mask in segments)
+            return "".join(text for _kind, text, _region in segments)
         return self._encode_chat_segments(segments)[0]
 
-    def render_conversation(self, conversation, max_tokens: int | None = 2048):
+    def render_conversation(self, conversation, max_tokens: int | None = 2048, *, include_regions=False):
+        """Render SFT token IDs and mask, optionally with a region for each token."""
         conversation = _chat_payload(conversation)
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
@@ -222,12 +227,12 @@ class ChatProtocolMixin:
         if truncation_policy not in {"truncate", "error"}:
             raise ValueError("sft_options.truncation must be 'truncate' or 'error'")
         segments = self._render_chat_segments(conversation)
-        ids, mask = self._encode_chat_segments(segments)
-        if max_tokens is not None and len(ids) > max_tokens:
+        encoded = self._encode_chat_segments(segments, include_regions=include_regions)
+        if max_tokens is not None and len(encoded[0]) > max_tokens:
             if truncation_policy == "error":
                 source = sft_options.get("source", "conversation")
                 raise ValueError(
-                    f"{source}: rendered conversation has {len(ids)} tokens, exceeding "
+                    f"{source}: rendered conversation has {len(encoded[0])} tokens, exceeding "
                     f"max_tokens={max_tokens}; shorten/split the trace or raise --max-seq-len"
                 )
             raw_messages = conversation.get("messages")
@@ -258,15 +263,17 @@ class ChatProtocolMixin:
                     candidate = copy.deepcopy(conversation)
                     candidate["messages"] = candidate_messages
                     candidate_segments = self._render_chat_segments(candidate)
-                    candidate_ids, candidate_mask = self._encode_chat_segments(candidate_segments)
-                    if len(candidate_ids) <= max_tokens:
-                        return candidate_ids, candidate_mask
+                    candidate_encoded = self._encode_chat_segments(
+                        candidate_segments, include_regions=include_regions,
+                    )
+                    if len(candidate_encoded[0]) <= max_tokens:
+                        return candidate_encoded
             source = sft_options.get("source", "conversation")
             raise ValueError(
                 f"{source}: no complete ChatML turn fits max_tokens={max_tokens}; "
                 "shorten/split the final turn or raise --max-seq-len"
             )
-        return ids, mask
+        return encoded
 
     def visualize_tokenization(self, ids, mask, with_token_id=False):
         """Visualize the tokenization of render_conversation."""

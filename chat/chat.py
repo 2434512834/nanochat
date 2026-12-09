@@ -8,6 +8,15 @@ user/assistant markers, conversation state, and text assembly.
 import codecs
 from dataclasses import dataclass
 
+from chat.self_consistency import (
+    DEFAULT_MIN_AGREEMENT,
+    DEFAULT_SAMPLES,
+    DEFAULT_SEED,
+    DEFAULT_TEMPERATURE,
+    SelfConsistencyResult,
+    aggregate_self_consistency,
+    validate_self_consistency,
+)
 
 DEFAULT_SUMMARY_COMPRESSION_TOKENS = 200
 SUMMARY_COMPRESSION_MARGIN_TOKENS = 256
@@ -28,6 +37,8 @@ class ChatResponse:
     compressed_tokens: int = 0
     summary_tokens: int = 0
     reasoning: dict | None = None
+    self_consistency: SelfConsistencyResult | None = None
+    completion_tokens: int | None = None
 
 
 @dataclass
@@ -849,11 +860,122 @@ class ChatSession:
             )
         return responses
 
+    def generate_messages_self_consistent_reply(
+        self,
+        messages,
+        *,
+        num_samples=DEFAULT_SAMPLES,
+        min_agreement=DEFAULT_MIN_AGREEMENT,
+        max_tokens=256,
+        temperature=DEFAULT_TEMPERATURE,
+        top_k=50,
+        seed=DEFAULT_SEED,
+        max_context_tokens=None,
+        prompt_fit=None,
+        summary_compression_tokens=DEFAULT_SUMMARY_COMPRESSION_TOKENS,
+        stop_token_ids=None,
+        **sampling,
+    ):
+        """Vote over one batch using a message list without committing a turn."""
+        from torch import OutOfMemoryError
+
+        validate_self_consistency(num_samples, min_agreement, temperature)
+        stop_tokens = self._resolved_stop_tokens(stop_token_ids)
+        if prompt_fit is None:
+            prompt_fit = self.render_messages_for_completion_with_budget(
+                messages,
+                max_context_tokens=max_context_tokens,
+                max_new_tokens=max_tokens,
+                summary_compression_tokens=summary_compression_tokens,
+            )
+        prompt_length = len(prompt_fit.tokens)
+        try:
+            rows, _masks = self.engine.generate_batch(
+                list(prompt_fit.tokens),
+                num_samples=num_samples,
+                include_terminal_tokens=True,
+                stop_token_ids=stop_token_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                seed=seed,
+                **sampling,
+            )
+        except OutOfMemoryError as exc:
+            raise OutOfMemoryError(
+                f"Self-Consistency ran out of memory generating {num_samples} samples. "
+                "Reduce the requested sample count, context or completion length."
+            ) from exc
+        if len(rows) != num_samples:
+            raise RuntimeError(f"Self-Consistency requested {num_samples} samples, engine returned {len(rows)}")
+
+        generated = [row[prompt_length:] for row in rows]
+        completions = [
+            self.tokenizer.decode(tokens[:-1]) if tokens and tokens[-1] in stop_tokens else None
+            for tokens in generated
+        ]
+        vote = aggregate_self_consistency(completions, min_agreement=min_agreement)
+        index = vote.selected_index
+        return ChatResponse(
+            text=completions[index] if index is not None else "",
+            token_ids=[*generated[index][:-1], self.assistant_end] if index is not None else [],
+            prompt_tokens=prompt_length,
+            truncated_tokens=prompt_fit.truncated_tokens,
+            compressed_tokens=prompt_fit.compressed_tokens,
+            summary_tokens=prompt_fit.summary_tokens,
+            self_consistency=vote,
+            completion_tokens=sum(map(len, generated)),
+        )
+
+    def generate_self_consistent_reply(
+        self,
+        prompt,
+        *,
+        num_samples=DEFAULT_SAMPLES,
+        min_agreement=DEFAULT_MIN_AGREEMENT,
+        temperature=DEFAULT_TEMPERATURE,
+        max_tokens=256,
+        max_context_tokens=None,
+        summary_compression_tokens=DEFAULT_SUMMARY_COMPRESSION_TOKENS,
+        **generation,
+    ):
+        """Generate and commit only the selected turn once the batch succeeds."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        validate_self_consistency(num_samples, min_agreement, temperature)
+        messages = [*self.conversation_messages, {"role": "user", "content": prompt}]
+        prompt_fit = self.render_messages_for_completion_with_budget(
+            messages,
+            max_context_tokens=max_context_tokens,
+            max_new_tokens=max_tokens,
+            summary_compression_tokens=summary_compression_tokens,
+        )
+        response = self.generate_messages_self_consistent_reply(
+            messages,
+            prompt_fit=prompt_fit,
+            num_samples=num_samples,
+            min_agreement=min_agreement,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **generation,
+        )
+        if response.self_consistency.selected_index is not None:
+            self.conversation_tokens = prompt_fit.tokens + response.token_ids
+            self.conversation_messages = [
+                *(prompt_fit.messages if prompt_fit.messages is not None else messages),
+                {"role": "assistant", "content": response.text},
+            ]
+            self.last_prompt_tokens = response.prompt_tokens
+            self.last_truncated_tokens = response.truncated_tokens
+            self.last_compressed_tokens = response.compressed_tokens
+            self.last_summary_tokens = response.summary_tokens
+        return response
+
 
 def load_chat_session(source="sft", model_tag=None, step=None, device_type=""):
-    from nanochat.runtime.checkpoint_manager import load_model
-    from nanochat.common import autodetect_device_type, compute_init
     from chat.engine import Engine
+    from nanochat.common import autodetect_device_type, compute_init
+    from nanochat.runtime.checkpoint_manager import load_model
 
     device_type = autodetect_device_type() if device_type == "" else device_type
     _ddp, _ddp_rank, _ddp_local_rank, _ddp_world_size, device = compute_init(device_type)

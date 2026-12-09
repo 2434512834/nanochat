@@ -14,6 +14,7 @@ Usage (drop-in replacement for FA3):
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
 """
 
+import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -36,6 +37,9 @@ def _is_fa3_capability_supported(capability):
 def _load_flash_attention_3():
     """Try to load a locally installed Flash Attention 3 module."""
     global _FA3_UNAVAILABLE_REASON
+    if os.environ.get("NANOCHAT_DISABLE_FA3") == "1":
+        _FA3_UNAVAILABLE_REASON = "disabled by NANOCHAT_DISABLE_FA3"
+        return None
     if not torch.cuda.is_available():
         _FA3_UNAVAILABLE_REASON = "CUDA was unavailable when the module was imported"
         return None
@@ -99,8 +103,7 @@ HAS_FA3 = _fa3 is not None
 _fa2 = _load_flash_attention_2()
 HAS_FA2 = _fa2 is not None
 
-# Private test/diagnostic override. Production leaves this as None so backend
-# selection remains capability- and dtype-driven.
+# Process-local policy. None enables capability- and dtype-driven dispatch.
 _override_impl = None
 _ATTENTION_BACKENDS = frozenset({"auto", "fa2", "fa3", "sdpa"})
 
@@ -178,9 +181,7 @@ def supports_ragged_kv_queries():
 def attention_backend(backend):
     """Temporarily force ``fa2``/``fa3``/``sdpa`` or restore automatic selection.
 
-    This is intended for correctness and performance comparisons. It is
-    process-local and must not be changed while concurrent model forwards are
-    running.
+    The policy is process-local. Change it only while model forwards are idle.
     """
     global _override_impl
     backend = _normalise_attention_backend(backend)
@@ -249,6 +250,44 @@ def can_use_fa2_for(*, device, dtype, head_dim):
         0 < head_dim <= 256 and head_dim % 8 == 0
         and _fa2_device_ineligibility(device) is None
     )
+
+
+def fa2_kvcache_ineligibility(*, device, dtype, head_dim, page_size=None, global_tokens=0):
+    """Explain availability of the NVIDIA FA2 KV-cache entrypoint, independent of policy."""
+    if global_tokens:
+        return "global-token masks require the explicit SDPA reference path"
+    if not HAS_FA2 or not callable(getattr(_fa2, "flash_attn_with_kvcache", None)):
+        return _FA2_UNAVAILABLE_REASON or "flash_attn exposes no callable FA2 KV-cache kernel"
+    device = torch.device(device)
+    if device.type != "cuda":
+        return f"FA2 KV cache requires CUDA, got {device.type}"
+    if dtype not in {torch.float16, torch.bfloat16}:
+        return f"FA2 KV cache requires FP16 or BF16, got {dtype}"
+    if type(head_dim) is not int or not 0 < head_dim <= 256 or head_dim % 8:
+        return "FA2 KV-cache head dim must be in [8, 256] and divisible by 8"
+    if page_size is not None and (page_size < 256 or page_size % 256):
+        return "FA2 KV-cache page size must be a multiple of 256"
+    return _fa2_device_ineligibility(device)
+
+
+def _fa2_kvcache_layout_ineligibility(q, k_cache, v_cache, k, v, cache_seqlens, page_table):
+    if not all(isinstance(cache, torch.Tensor) and cache.ndim == 4 and cache.is_contiguous()
+               for cache in (k_cache, v_cache)):
+        return "FA2 requires contiguous rank-4 K/V cache storage"
+    if any(not isinstance(tensor, torch.Tensor) or tensor.ndim != 4
+           or tensor.device != q.device or tensor.dtype != q.dtype or tensor.stride(-1) != 1
+           for tensor in (q, k_cache, v_cache, k, v) if tensor is not None):
+        return "FA2 KV-cache tensors must share CUDA device/dtype and have contiguous head dimensions"
+    if (not isinstance(cache_seqlens, torch.Tensor) or cache_seqlens.dtype != torch.int32
+            or cache_seqlens.device != q.device or not cache_seqlens.is_contiguous()):
+        return "FA2 requires contiguous int32 cache_seqlens on the query device"
+    if page_table is not None and (
+        not isinstance(page_table, torch.Tensor) or page_table.ndim != 2
+        or page_table.dtype != torch.int32 or page_table.device != q.device
+        or page_table.stride(-1) != 1
+    ):
+        return "FA2 requires an int32 block table on the query device with contiguous rows"
+    return None
 
 
 def explain_attention_backend(*, device, dtype, head_dim, global_tokens=0):
@@ -392,8 +431,8 @@ def _validate_cache_seqlens(cache_seqlens, batch_size, *, device=None, label="ca
         raise ValueError(f"{label} must be on device {device}")
 
 
-def _validate_dense_fa3_kvcache_inputs(q, k_cache, v_cache, k, v, cache_seqlens):
-    """Fail closed before native FA3 can dereference dense-cache metadata."""
+def _validate_dense_kvcache_inputs(q, k_cache, v_cache, k, v, cache_seqlens):
+    """Fail closed before a native backend can dereference dense-cache metadata."""
     B, T_new, H, D = q.shape
     if not isinstance(k_cache, torch.Tensor) or not isinstance(v_cache, torch.Tensor):
         raise TypeError("dense KV cache must contain tensors")
@@ -448,7 +487,7 @@ def _validate_paged_kvcache_inputs(
     """Validate every paged-cache address a native kernel may dereference.
 
     Value checks stay on the metadata device.  On CUDA, the asynchronous
-    assertions are enqueued before FA3 and therefore preserve the no-host-sync
+    assertions are enqueued before native dispatch and preserve the no-host-sync
     decode path while failing closed before an invalid kernel can consume the
     page table.
     """
@@ -678,7 +717,7 @@ def flash_attn_with_kvcache(
     """
     Flash Attention with KV cache for inference.
 
-    FA3 updates k_cache/v_cache in-place. Our SDPA fallback does the same.
+    The native backends and SDPA fallback update k_cache/v_cache in-place.
 
     Args:
         q: Queries, shape (B, T_new, H, D)
@@ -689,7 +728,7 @@ def flash_attn_with_kvcache(
         query_lengths: Optional host sequence with one valid query length per
             batch row. Rows are padded to ``q.size(1)``; padded K/V slots are
             not written and padded attention outputs are zero. A full-width
-            uniform sequence keeps the FA3 fast path. Ragged values use the
+            uniform sequence can use a native fast path. Ragged values use the
             explicit SDPA correctness backend.
         query_lengths_device: Optional device mirror of ``query_lengths``.
             Supplying it avoids rebuilding and copying the same tiny length
@@ -818,11 +857,26 @@ def flash_attn_with_kvcache(
         and full_width_queries
         and _can_use_fa3(q, k_cache, v_cache, k, v)
     )
-    if _override_impl == "fa2":
-        raise RuntimeError(
-            "forced FA2 cannot execute flash_attn_with_kvcache because this "
-            "wrapper exposes no FA2 KV-cache kernel"
-        )
+    use_fa2 = False
+    fa2_enabled = _override_impl == "fa2" or (
+        _override_impl is None and HAS_FA2 and os.environ.get("NANOCHAT_ENABLE_FA2_KVCACHE") == "1"
+    )
+    if fa2_enabled and not use_fa3:
+        if not full_width_queries:
+            fa2_reason = "ragged query lengths require the explicit SDPA reference path"
+        elif min(q.shape) <= 0:
+            fa2_reason = "FA2 KV-cache query dimensions must be positive"
+        else:
+            fa2_reason = _fa2_kvcache_layout_ineligibility(
+                q, k_cache, v_cache, k, v, cache_seqlens, page_table
+            ) or fa2_kvcache_ineligibility(
+                device=q.device, dtype=q.dtype, head_dim=q.size(-1),
+                page_size=k_cache.size(1) if page_table is not None else None,
+                global_tokens=global_tokens,
+            )
+        if fa2_reason and _override_impl == "fa2":
+            raise RuntimeError(f"forced FA2 could not execute flash_attn_with_kvcache: {fa2_reason}")
+        use_fa2 = fa2_reason is None
     if _override_impl == "fa3" and not use_fa3:
         if global_tokens:
             reason = "global-token masks require the explicit SDPA reference path"
@@ -832,7 +886,7 @@ def flash_attn_with_kvcache(
             reason = "q/cache/k/v tensors are not jointly eligible for the FA3 KV-cache kernel"
         raise RuntimeError(f"forced FA3 could not execute flash_attn_with_kvcache: {reason}")
 
-    # Validate kernel metadata before the FA3 early return as well as before the
+    # Validate kernel metadata before the native early return as well as before the
     # portable fallback. The native kernel expects device-resident integer
     # sequence lengths and page tables; silently accepting host/float metadata
     # here would make backend selection change correctness.
@@ -846,7 +900,7 @@ def flash_attn_with_kvcache(
             raise ValueError("page_table and q must be on the same device")
         if page_table.dtype not in _INTEGER_DTYPES:
             raise TypeError("page_table must contain integer page ids")
-        if use_fa3:
+        if use_fa3 or use_fa2:
             _validate_paged_kvcache_inputs(
                 q,
                 k_cache,
@@ -857,8 +911,8 @@ def flash_attn_with_kvcache(
                 page_table,
                 max_cache_length,
             )
-    elif use_fa3:
-        _validate_dense_fa3_kvcache_inputs(q, k_cache, v_cache, k, v, cache_seqlens)
+    elif use_fa3 or use_fa2:
+        _validate_dense_kvcache_inputs(q, k_cache, v_cache, k, v, cache_seqlens)
 
     if cache_position is not None and cache_seqlens is not None:
         seqlens_match = torch.all(cache_seqlens == cache_position)
@@ -867,8 +921,7 @@ def flash_attn_with_kvcache(
         elif not bool(seqlens_match):
             raise ValueError("cache_position does not match cache_seqlens")
 
-    if use_fa3:
-        assert _fa3 is not None
+    if use_fa3 or use_fa2:
         kwargs = dict(
             k=k,
             v=v,
@@ -876,10 +929,17 @@ def flash_attn_with_kvcache(
             causal=causal,
             window_size=window_size,
         )
+        if use_fa3:
+            native, backend, table_arg = _fa3, "fa3", "page_table"
+        else:
+            native, backend, table_arg = _fa2, "fa2", "block_table"
         if page_table is not None:
-            kwargs["page_table"] = page_table
-        _record_attention_dispatch("paged_fa3" if page_table is not None else "dense_fa3")
-        return _fa3.flash_attn_with_kvcache(q, k_cache, v_cache, **kwargs)
+            kwargs[table_arg] = page_table
+        # The native call can write in-place before raising. Only fall back
+        # before dispatch; retrying with SDPA could reapply an append.
+        result = native.flash_attn_with_kvcache(q, k_cache, v_cache, **kwargs)
+        _record_attention_dispatch(f"{'paged' if page_table is not None else 'dense'}_{backend}")
+        return result
 
     # SDPA fallback: manually manage KV cache
     if page_table is not None:
@@ -975,21 +1035,39 @@ def flash_attn_with_kvcache(
             # the final valid query is aligned with the final cached key.
             query_positions = starts[:, None] - query_lengths_device[:, None] + offsets[None, :]
 
-        # Materialize only the required logical history for the portable SDPA
-        # path. FA3 consumes physical blocks/page tables directly and skips this
-        # copy entirely.
-        max_logical_tokens = max_cache_length
-        logical_positions = torch.arange(max_logical_tokens, device=q.device, dtype=torch.long)
+        # A pure sliding window cannot see the prefix before the earliest
+        # query minus its left window. Keep absolute positions for the mask;
+        # distinct rows can start gathering from different logical pages.
+        left_window = window_size[0]
+        compact = global_tokens == 0 and 0 <= left_window < max_cache_length - T_new
+        gather_width = left_window + T_new if compact else max_cache_length
+        logical_positions = torch.arange(gather_width, device=q.device, dtype=torch.long)
+        if compact:
+            logical_positions = logical_positions + (query_positions[:, :1] - left_window).clamp_min(0)
+            # Keep the page-table validity contract even for pages outside the
+            # window, while avoiding materializing their K/V tensors.
+            page_starts = torch.arange(page_table.size(1), device=q.device) * page_size
+            required_pages = page_starts < required_ends[:, None]
+            valid_page_table = (page_table >= 0) & (page_table < k_cache.size(0))
+            _assert_cache_index_condition(
+                ~required_pages | valid_page_table,
+                "paged KV history references an unallocated or invalid physical page",
+            )
         logical_page = torch.div(logical_positions, page_size, rounding_mode="floor")
         logical_offset = logical_positions.remainder(page_size)
-        physical = page_table[:, logical_page].to(torch.long)
+        if compact:
+            physical = page_table.gather(1, logical_page.clamp_max(page_table.size(1) - 1))
+        else:
+            physical = page_table[:, logical_page]
+        physical = physical.to(torch.long)
         valid_pages = (physical >= 0) & (physical < k_cache.size(0))
-        required_keys = logical_positions.unsqueeze(0) < required_ends.unsqueeze(1)
-        _assert_cache_index_condition(
-            valid_pages[required_keys],
-            "paged KV history references an unallocated or invalid physical page",
-        )
-        key_positions = logical_positions.view(1, 1, -1)
+        required_keys = logical_positions < required_ends.unsqueeze(1)
+        if not compact:
+            _assert_cache_index_condition(
+                ~required_keys | valid_pages,
+                "paged KV history references an unallocated or invalid physical page",
+            )
+        key_positions = logical_positions.unsqueeze(-2)
         safe_physical = physical.clamp(0, k_cache.size(0) - 1)
         valid_keys = valid_pages & required_keys
         invalid_slots = ~valid_keys[:, :, None, None]

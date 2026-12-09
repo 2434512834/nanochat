@@ -7,11 +7,14 @@ tokens, while local answer markers remain ordinary text owned by this layer.
 import math
 import re
 from dataclasses import dataclass
+from itertools import groupby
 
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 ANSWER_OPEN = "<answer>"
 ANSWER_CLOSE = "</answer>"
+STRUCTURED_REASONING_SECTIONS = ("[理解]", "[计划]", "[推理]", "[检查]")
+_SECTION_PATTERN = re.compile("|".join(re.escape(section) for section in STRUCTURED_REASONING_SECTIONS))
 
 REASONING_SYSTEM_PROMPT = (
     "Solve the problem carefully. Put private scratch work between <think> and </think>, "
@@ -93,6 +96,11 @@ def extract_final_answer(text):
     # Generation can accidentally emit an early draft answer and then revise
     # it. Prefer the final tagged answer rather than scoring the draft.
     return (matches[-1].group("answer") if matches else text).strip()
+
+
+def has_structured_reasoning(text):
+    labels = _SECTION_PATTERN.findall(text)
+    return tuple(label for label, _ in groupby(labels)) == STRUCTURED_REASONING_SECTIONS
 
 
 def _reasoning_cost_chars(completion, trace):
@@ -194,18 +202,22 @@ def reasoning_instruction(mode="on", *, structured=True):
     return prompt
 
 
-def with_reasoning_instruction(conversation, *, mode="on", process_steps=False):
+def with_reasoning_instruction(conversation, *, mode="on", process_steps=False, structured=None):
     if not isinstance(conversation, dict) or not isinstance(conversation.get("messages"), list):
         raise ValueError("conversation must contain a messages list")
     messages = [dict(message) for message in conversation["messages"]]
     if process_steps and mode != "on":
         raise ValueError("process steps require reasoning mode")
-    reasoning_text = reasoning_instruction(mode, structured=not process_steps)
+    if structured is None:
+        structured = not process_steps
+    reasoning_text = reasoning_instruction(mode, structured=structured)
     if process_steps:
         reasoning_text += (
             " Inside <think>, put each logical step within its own <step>...</step>"
             " block. A step may span multiple lines. Put all reasoning text inside these blocks."
         )
+        if structured:
+            reasoning_text += " Place each section label inside its step block. Keep the four sections in order."
     if messages and messages[0].get("role") == "system":
         original = messages[0].get("content", "")
         if not isinstance(original, str):

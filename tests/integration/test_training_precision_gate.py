@@ -14,12 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
         (
             "scripts.base.base_train",
             ["--data-dir", "{path}", "--allow-unaudited-data", "--resume-from-step", "1"],
-            "BASE state/cursor resume is unavailable for fp16",
+            "float16 BASE training requires CUDA",
         ),
         (
             "scripts.sft.chat_sft",
             ["--model-source", "sft", "--load-optimizer", "1", "--resume"],
-            "exact SFT resume is unavailable for fp16",
+            "float16 SFT training requires CUDA",
         ),
         (
             "scripts.preference.chat_dpo",

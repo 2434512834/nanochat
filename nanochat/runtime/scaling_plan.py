@@ -1341,6 +1341,10 @@ def build_scaling_plan(config: Mapping[str, object]) -> dict[str, Any]:
     ):
         raise ValueError("command_prefix must be a non-empty list of command strings")
     training = _normalize_training(config.get("training"))
+    if training["device_type"] == "cuda" and not any(
+        arg.split("=", 1)[0] == "--attention-backend" for arg in training["extra_args"]
+    ):
+        training["extra_args"] += ["--attention-backend", "sdpa"]
     optimizer_base = _normalize_optimizer(config.get("optimizer"))
     if training["distributed_backend"] == "fsdp2" and optimizer_base["impl"] != "adamw":
         raise ValueError("FSDP2 scaling runs require optimizer.impl=adamw")

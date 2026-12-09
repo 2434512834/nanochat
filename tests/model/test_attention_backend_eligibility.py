@@ -1,7 +1,22 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from nanochat.model import flash_attention
+from nanochat.runtime.training_runtime import validate_training_attention
+
+
+def test_disabled_fa3_skips_cuda_probe(monkeypatch):
+    def unexpected_cuda_probe():
+        pytest.fail("disabled FA3 must not probe CUDA")
+
+    monkeypatch.setenv("NANOCHAT_DISABLE_FA3", "1")
+    monkeypatch.setattr(torch.cuda, "is_available", unexpected_cuda_probe)
+    monkeypatch.setattr(flash_attention, "_FA3_UNAVAILABLE_REASON", None)
+
+    assert flash_attention._load_flash_attention_3() is None
+    assert flash_attention._FA3_UNAVAILABLE_REASON == "disabled by NANOCHAT_DISABLE_FA3"
 
 
 @pytest.fixture
@@ -45,6 +60,22 @@ def test_global_token_mask_reports_effective_sdpa_on_eligible_fa2(
     assert flash_attention.resolve_attention_backend(**args, global_tokens=3) == "torch_sdpa"
     with flash_attention.attention_backend("fa2"), pytest.raises(RuntimeError, match="global-token"):
         flash_attention.resolve_attention_backend(**args, global_tokens=3)
+
+
+def test_training_preflight_refuses_ineligible_fa2_and_honors_explicit_sdpa(
+    monkeypatch, fa2_module_available,
+):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (8, 9))
+    config = SimpleNamespace(n_embd=128, n_head=2, attention_pattern="full")
+    runtime = {"model_config": config, "device": "cuda:0", "dtype": torch.bfloat16}
+    with flash_attention.attention_backend("fa2"):
+        assert validate_training_attention("fa2", **runtime)[0] == "flash_attention_2"
+        config.attention_pattern = "local_global_tokens"
+        config.global_attention_tokens = 3
+        with pytest.raises(SystemExit, match="--attention-backend=fa2: .*global-token"):
+            validate_training_attention("fa2", **runtime)
+    with flash_attention.attention_backend("sdpa"):
+        assert validate_training_attention("sdpa", **runtime)[0] == "torch_sdpa"
 
 
 @pytest.mark.gpu

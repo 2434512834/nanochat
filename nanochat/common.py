@@ -6,6 +6,7 @@ import logging
 import os
 import random
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -170,6 +171,7 @@ def compute_init(device_type="cuda", *, seed=42, allow_cpu_distributed=False):  
     # Note that we set the global seeds here, but most of the code uses explicit rng objects.
     # The only place where global rng might be used is nn.Module initialization of the model weights.
     random.seed(seed)
+    np.random.seed(seed % (2**32))
     torch.manual_seed(seed)
     if device_type == "cuda":
         torch.cuda.manual_seed_all(seed)

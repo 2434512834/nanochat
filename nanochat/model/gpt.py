@@ -189,23 +189,14 @@ class GPT(nn.Module):
                 torch.nn.init.ones_(module.weight)
 
         for block in self.transformer.h:
-            if block.attn.qkv_fusion:
-                torch.nn.init.normal_(
-                    block.attn.c_qkv.weight,
-                    mean=0.0,
-                    std=INITIALIZER_RANGE,
-                )
+            attention = block.attn
+            if attention.qkv_fusion:
+                # Consume the same RNG draws as three independent projections.
+                projections = attention.c_qkv.weight.split((attention.q_dim, attention.kv_dim, attention.kv_dim))
             else:
-                for param in (
-                    block.attn.c_q.weight,
-                    block.attn.c_k.weight,
-                    block.attn.c_v.weight,
-                ):
-                    torch.nn.init.normal_(
-                        param,
-                        mean=0.0,
-                        std=INITIALIZER_RANGE,
-                    )
+                projections = (attention.c_q.weight, attention.c_k.weight, attention.c_v.weight)
+            for projection in projections:
+                torch.nn.init.normal_(projection, mean=0.0, std=INITIALIZER_RANGE)
             torch.nn.init.normal_(
                 block.attn.c_proj.weight,
                 mean=0.0,
@@ -602,6 +593,7 @@ class GPT(nn.Module):
         logits_row_indices=None,
         position_ids=None,
         skip_logits=False,
+        trailing_hidden_positions=None,
     ):
         loss_options = LossOptions(
             implementation=loss_impl,
@@ -623,6 +615,22 @@ class GPT(nn.Module):
             skip_logits,
         )
         B, T = idx.size()
+        lm_rows = B
+        if trailing_hidden_positions is not None:
+            if targets is None or kv_cache is not None:
+                raise ValueError("trailing_hidden_positions requires uncached training targets")
+            positions = trailing_hidden_positions
+            if (
+                positions.ndim != 1 or positions.dtype != torch.long or positions.device != idx.device
+                or not 0 < positions.numel() < B
+            ):
+                raise ValueError("trailing_hidden_positions must index a non-empty suffix of batch rows")
+            lm_rows -= positions.numel()
+            valid = ((positions >= 0) & (positions < T)).all() & (targets[lm_rows:] == ignore_index).all()
+            if idx.device.type == "cuda":
+                torch._assert_async(valid, "hidden positions must be in bounds and their targets ignored")
+            elif not bool(valid):
+                raise ValueError("hidden positions must be in bounds and their targets ignored")
         selected_rows = normalize_row_indices(
             logits_row_indices,
             B,
@@ -719,6 +727,15 @@ class GPT(nn.Module):
             else:
                 x = block(x, cos_sin, kv_cache)
         if targets is not None:
+            if trailing_hidden_positions is not None:
+                batch_rows = torch.arange(lm_rows, B, device=idx.device)
+                hidden = self.final_norm(x[batch_rows, trailing_hidden_positions])
+                loss = self._compute_language_model_loss(
+                    x[:lm_rows], targets[:lm_rows], loss_options,
+                    loss_mask=None if loss_mask is None else loss_mask[:lm_rows],
+                    token_weights=None if token_weights is None else token_weights[:lm_rows],
+                )
+                return loss, hidden
             return self._compute_language_model_loss(
                 x,
                 targets,
@@ -792,6 +809,7 @@ class GPT(nn.Module):
         logits_row_indices=None,
         position_ids=None,
         skip_logits=False,
+        trailing_hidden_positions=None,
     ):
         """Run one model step and commit cache metadata only on success."""
 
@@ -812,6 +830,7 @@ class GPT(nn.Module):
                 logits_row_indices=logits_row_indices,
                 position_ids=position_ids,
                 skip_logits=skip_logits,
+                trailing_hidden_positions=trailing_hidden_positions,
             )
 
         if kv_cache is None:

@@ -11,6 +11,29 @@ BASE_DATA_MIX_SCHEMA = "nanochat.base_data_mix.v1"
 BASE_DATA_MIX_WEIGHT_SEMANTICS = "integer_corpus_multiplier"
 
 
+def summarize_packed_targets(dataloader_states, components):
+    """Attribute targets at the consumed cursor, before trainer-specific loss modifiers."""
+    configured_weights = {component["name"]: component["weight"] for component in components}
+    counts = dict.fromkeys(configured_weights, 0)
+    unattributed = 0
+    historical = 0
+    for state in dataloader_states:
+        attribution = state["component_attribution"]
+        for name, count in attribution["target_tokens"].items():
+            counts[name] += count
+        unattributed += attribution["unattributed_targets"]
+        historical += attribution["historical_nominal_tokens"]
+    denominator = sum(counts.values()) + unattributed
+    return {
+        "configured_weights": configured_weights,
+        "counts": counts,
+        "shares": {name: count / denominator for name, count in counts.items()} if denominator else {},
+        "unattributed_targets": unattributed,
+        "historical_untracked_nominal_tokens": historical,
+        "denominator": denominator,
+    }
+
+
 def load_base_data_mix(path, *, data_root, allowed_train_paths):
     """Load a weighted, explicit shard mixture under one audited data root.
 

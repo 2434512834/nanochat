@@ -8,6 +8,8 @@ from zipfile import ZipFile
 import pytest
 
 from data.base import profile_base_dialogue as profiler
+from data.base.dialogue_language_composition import LANGUAGE_COLUMNS, LanguageComposition
+from data.base.dialogue_profile_quality import language_detector
 from data.base.dialogue_profile_reader import array_items, iter_profile_records
 from data.base.dialogue_profile_signals import Signals
 from nanochat.fingerprints import sha256_file
@@ -97,9 +99,14 @@ def test_profile_sources_resume_and_integrity(tmp_path, monkeypatch):
     assert [sha256_file(path) for path in (first, second)] == original
     with sqlite3.connect(checkpoint) as db:
         records = db.execute("SELECT file, line, raw_sha256 FROM record_index ORDER BY file, cursor").fetchall()
+        mixes = db.execute("""
+            SELECT file, cursor, counts FROM dialogue_language_composition ORDER BY file, cursor
+        """).fetchall()
     assert len(records) == 5
     assert records[0] == (0, 1, "sha256:" + hashlib.sha256(first_row).hexdigest())
     assert records[3][2] == records[0][2]
+    assert [(file, cursor) for file, cursor, _ in mixes] == [(0, 1), (0, 3), (1, 1), (1, 2)]
+    assert mixes[0][2] == mixes[2][2]
     payload = json.loads((out / "profile.json").read_bytes())
     assert payload["dataset"]["counts"]["records"] == 5
     assert payload["dataset"]["counts"]["parse_failed"] == 1
@@ -128,6 +135,180 @@ def test_profile_sources_resume_and_integrity(tmp_path, monkeypatch):
     (out / "profile.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="integrity"):
         profiler.main(["--verify", str(out)])
+
+
+@pytest.fixture(scope="module")
+def language_composition():
+    pytest.importorskip("langdetect")
+    signals = Signals(None, None, 4096, 16384)
+    return LanguageComposition(signals, language_detector(), 0.15)
+
+
+@pytest.mark.parametrize(("text", "labels", "codes"), [
+    ("今天我们开始训练模型。", "simplified_chinese", ""),
+    ("今天我們開始訓練模型。", "traditional_chinese", ""),
+    ("這是一段简体文字。", "simplified_chinese traditional_chinese mixed_chinese_script", ""),
+    ("山", "unknown_chinese_script", ""),
+    ("请使用 Python 训练模型。", "simplified_chinese", ""),
+    ("今天使用 CUDA 运行模型。", "simplified_chinese", ""),
+    ("请使用 GPU 和 CUDA NVIDIA 进行训练。", "simplified_chinese", ""),
+    ("今天的 model performance 很好。", "unknown_chinese_script", ""),
+    ("Please explain this model.", "english", ""),
+    ("The training process is complete.", "english", ""),
+    ("今日はいい天気ですね。", "japanese", ""),
+    ("ひらがなだけ", "japanese", ""),
+    ("안녕하세요.", "korean", ""),
+    ("안녕", "korean", ""),
+    ("今天开始训练，请阅读 Please explain this model.", "simplified_chinese english multilingual", ""),
+    ("今天开始训练。今日はいい天気ですね。", "simplified_chinese japanese multilingual", ""),
+    ("今天开始训练, 안녕하세요.", "simplified_chinese korean multilingual", ""),
+    ("Please explain this model. Veuillez expliquer ce que fait ce modèle.", "english other_language multilingual", "fr"),
+    ("今天开始训练。\n\nPlease explain this model.", "simplified_chinese english multilingual", ""),
+    ("Please explain this model.\n\nОчень длинное предложение о хорошей погоде.", "english other_language multilingual", "ru"),
+    ("Bonjour, je voudrais réserver une table. Очень длинное предложение о хорошей погоде.",
+     "other_language multilingual", "fr ru"),
+    ("xqz", "unknown_language", ""),
+])
+def test_language_composition_labels(language_composition, text, labels, codes):
+    assert language_composition.message(text) == (set(labels.split()), set(codes.split()))
+
+
+@pytest.mark.parametrize("text", [
+    "123456", "2026-12-09", "12:30:09", "-25", "3.14159", "https://example.com/a?value=5",
+    "https://例子.测试/路径", "print('Hello world')", "def fn():\n    return 'hello world'",
+    "for value in values:\n    print(value)", 'let x = "example";', '{"text": "Hello world"}',
+    "SELECT id FROM users;", "SELECT *\nFROM users\nWHERE id = 1;", "$\\sqrt{x}$", "a + b = c",
+    "α + β", "👩‍👩‍👧‍👧", "!!!", "\u0000\ufffd",
+])
+def test_no_natural_language_without_detector(text):
+    analyzer = LanguageComposition(Signals(None, None, 4096, 16384), None, 0.15)
+    assert analyzer.message(text) == ({"no_natural_language"}, set())
+
+
+def test_language_composition_share_applies_only_to_multilingual_flag(language_composition):
+    text = "Please explain what this model does and why the training process was difficult. 안녕."
+    assert language_composition.message(text)[0] == {"english", "korean"}
+    signals = Signals(None, None, 4096, 16384)
+    analyzer = LanguageComposition(signals, language_composition.detect, 0.02)
+    assert analyzer.message(text)[0] == {"english", "korean", "multilingual"}
+
+
+def test_language_composition_reports_share_message_denominators(tmp_path, monkeypatch):
+    import socket
+    from openpyxl import load_workbook
+
+    pytest.importorskip("langdetect")
+
+    def offline(*args, **kwargs):
+        pytest.fail("BASE language composition attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", offline)
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+
+    def write(path, dialogues):
+        path.write_text("".join(json.dumps({"messages": messages}) + "\n" for messages in dialogues),
+                        encoding="utf-8")
+        return path
+
+    def messages(*items):
+        return [{"role": role, "content": body} for role, body in items]
+
+    train = write(tmp_path / "train.jsonl", [
+        messages(("system", "Veuillez expliquer ce que fait ce modèle."),
+                 ("user", "今天开始训练。 Please explain this model."),
+                 ("assistant", "這是一段简体文字。"), ("user", "😂"),
+                 ("assistant", "xqz"), ("tool", "Please explain this model."),
+                 ("user", 123), ("assistant", "  "), ("user", "")),
+        messages(("user", " "), ("assistant", None)),
+    ])
+    validation = write(tmp_path / "validation.jsonl", [
+        messages(("user", "Please explain this model. Veuillez expliquer ce que fait ce modèle."),
+                 ("assistant", "山")),
+    ])
+    inputs = ["--split-input", f"train={train}", "--split-input", f"validation={validation}"]
+    original = [sha256_file(path) for path in (train, validation)]
+    out = tmp_path / "enabled"
+    profiler.main([*inputs, "--output-dir", str(out), "--language-id"])
+    profiler.main(["--verify", str(out)])
+    assert [sha256_file(path) for path in (train, validation)] == original
+    report = json.loads((out / "profile.json").read_text())
+    settings = report["language_composition_settings"]
+    assert (settings["detector"], settings["detector_seed"], settings["minimum_confidence"],
+            settings["minimum_letters"], settings["minimum_language_share"]) == ("langdetect", 0, 0.8, 8, 0.15)
+    assert settings["detector_version"]
+    mix = report["dataset"]["language_composition"]
+    assert mix["valid_messages"] == 6
+    for label, count in {"simplified_chinese": 2, "traditional_chinese": 1, "mixed_chinese_script": 1,
+                         "unknown_chinese_script": 1, "english": 2, "other_language": 1, "multilingual": 2,
+                         "unknown_language": 1, "no_natural_language": 1}.items():
+        assert mix[f"{label}_count"] == count
+        assert mix[f"{label}_ratio"] == count / 6
+    assert [mix["by_role"][role]["valid_messages"] for role in ("user", "assistant", "system")] == [3, 3, 1]
+    assert mix["by_role"]["system"]["other_language_codes"]["fr"]["ratio"] == 1
+    assert mix["other_language_codes"]["fr"]["count"] == 1
+    assert mix["other_language_codes"]["fr"]["ratio"] == 1 / 6
+    sources = {item["source"]: item for item in report["sources"]}
+    splits = {item["split"]: item["metrics"]["language_composition"] for item in report["splits"]}
+    assert splits["train"]["valid_messages"] == 4
+    assert splits["validation"]["valid_messages"] == 2
+    for split, path in (("train", train), ("validation", validation)):
+        source = sources[str(path)]
+        assert splits[split] == source["metrics"]["language_composition"] == (
+            source["files"][0]["metrics"]["language_composition"]
+        )
+
+    def sheet_rows(book, name):
+        headings, *rows = book[name].values
+        return [dict(zip(headings, row, strict=True)) for row in rows]
+
+    book = load_workbook(out / "language_distribution.xlsx", read_only=True)
+    try:
+        rows = sheet_rows(book, "Dialogue Language Mix")
+        assert len(rows) == 3 and {row["split"] for row in rows} == {"train", "validation"}
+        first, empty, _ = sorted(rows, key=lambda row: (row["split"], row["line"]))
+        assert first["raw_sha256"].startswith("sha256:")
+        assert first["dialogue_script"] == "han_latin_mixed"
+        assert (first["total_messages"], first["user_messages"], first["assistant_messages"]) == (9, 4, 3)
+        assert (first["valid_messages"], first["english_ratio"], first["simplified_chinese_ratio"]) == (4, .25, .5)
+        assert empty["valid_messages"] == 0
+        assert all(empty[key] is None for key in LANGUAGE_COLUMNS if key.endswith("_ratio"))
+        summary = sheet_rows(book, "Language Mix Summary")
+        assert {row["scope"] for row in summary} == {"dataset", "source", "split", "file"}
+        for key in LANGUAGE_COLUMNS:
+            assert summary[0][key] == pytest.approx(mix[key])
+        roles = sheet_rows(book, "Language Mix by Role")
+        assert next(row for row in roles if row["scope"] == "dataset" and row["role"] == "system")[
+            "other_language_ratio"] == 1
+        assert sheet_rows(book, "Other Language Codes")[0]["language_code"] == "fr"
+    finally:
+        book.close()
+
+    disabled = tmp_path / "disabled"
+    profiler.main([*inputs, "--output-dir", str(disabled)])
+    disabled_report = json.loads((disabled / "profile.json").read_text())
+    assert not disabled_report["language_composition_settings"]["language_id_enabled"]
+    disabled_mix = disabled_report["dataset"]["language_composition"]
+    for label in ("english", "other_language", "multilingual", "unknown_language"):
+        assert disabled_mix[f"{label}_count"] is disabled_mix[f"{label}_ratio"] is None
+    assert disabled_mix["other_language_codes"] is None
+    assert disabled_mix["simplified_chinese_count"] == 2
+    assert disabled_mix["no_natural_language_count"] == 1
+
+
+def test_legacy_checkpoint_forces_new_output_directory(tmp_path):
+    original = tmp_path / "records.jsonl"
+    original.write_text('{"messages": []}\n', encoding="utf-8")
+    out = tmp_path / "legacy"
+    state = tmp_path / ".legacy.checkpoint"
+    state.mkdir()
+    with sqlite3.connect(state / "state.sqlite") as db:
+        db.execute("CREATE TABLE identity (id INTEGER PRIMARY KEY, signature TEXT)")
+        db.execute("INSERT INTO identity VALUES (1, 'legacy-v9-signature')")
+    with pytest.raises(ValueError, match="choose a new --output-dir"):
+        profiler.main(["--input", str(original), "--output-dir", str(out)])
+    with sqlite3.connect(state / "state.sqlite") as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("identity",)]
+    assert not out.exists()
 
 
 def test_real_tokenizer_bundle_and_rendered_lengths(tmp_path):

@@ -1,5 +1,7 @@
 """Policy evaluation for reinforcement learning."""
 
+from itertools import pairwise
+
 import torch
 import torch.distributed as dist
 
@@ -64,11 +66,17 @@ def _run_task_eval(
                 tokens,
                 **generation_kwargs,
             )
+            if len(generated_token_sequences_batch) != current_batch_size:
+                raise RuntimeError(
+                    f"RL evaluation prompt {idx} returned {len(generated_token_sequences_batch)} "
+                    f"candidates, expected {current_batch_size}"
+                )
             generated_token_sequences.extend(generated_token_sequences_batch)
             remaining_samples -= current_batch_size
             sampling_step += 1
         # Check each sample for correctness
         outcomes = []
+        stopped = tokens_generated = bigrams = repetitions = 0
         for sample_tokens in generated_token_sequences:
             generated_tokens = sample_tokens[prefix_length:]
             generated_text = decode_rollout_completion(
@@ -86,6 +94,13 @@ def _run_task_eval(
             is_correct = (
                 detail.correct if detail is not None else task.evaluate(conversation, scored_text)
             )
+            normal_stop = bool(generated_tokens and generated_tokens[-1] in terminal_token_ids)
+            response_tokens = generated_tokens[:-1] if normal_stop else generated_tokens
+            bigram_count = max(0, len(response_tokens) - 1)
+            stopped += normal_stop
+            tokens_generated += len(response_tokens)
+            bigrams += bigram_count
+            repetitions += bigram_count - len(set(pairwise(response_tokens)))
             outcome = {"is_correct": is_correct}
             if detail is not None:
                 outcome["process_score"] = detail.process_score
@@ -103,6 +118,7 @@ def _run_task_eval(
         record = {
             "idx": idx,
             "outcomes": outcomes,
+            "response_counts": (len(outcomes), stopped, tokens_generated, bigrams, repetitions),
         }
         yield record
 
@@ -147,6 +163,15 @@ def evaluate_policy(
             any(outcome["is_correct"] for outcome in record["outcomes"][:k]) for record in records
         )
     num_records = torch.tensor(len(records), dtype=torch.long, device=device)
+    response_totals = [
+        sum(record["response_counts"][index] for record in records)
+        for index in range(5)
+    ]
+    response_counts = torch.tensor(
+        response_totals,
+        dtype=torch.long,
+        device=device,
+    )
     format_valid = torch.tensor(
         sum(
             outcome.get("format_valid", False)
@@ -176,6 +201,7 @@ def evaluate_policy(
         dist.all_reduce(format_valid, op=dist.ReduceOp.SUM)
         dist.all_reduce(format_total, op=dist.ReduceOp.SUM)
         dist.all_reduce(thinking_chars, op=dist.ReduceOp.SUM)
+        dist.all_reduce(response_counts, op=dist.ReduceOp.SUM)
     if num_records.item() == 0:
         return None
 
@@ -185,6 +211,14 @@ def evaluate_policy(
         "eval_records": num_records.item(),
         "evaluation_sampling_contract": evaluation_generation_sampling_contract,
     }
+    responses, stops, tokens, bigrams, repeats = response_counts.tolist()
+    if responses:
+        metrics.update(
+            eval_responses=responses,
+            normal_stop_rate=stops / responses,
+            average_response_tokens=tokens / responses,
+            response_token_bigram_repetition_rate=repeats / bigrams if bigrams else None,
+        )
     if args.reasoning_mode and format_total.item() > 0:
         metrics.update(
             reasoning_format_rate=format_valid.item() / format_total.item(),

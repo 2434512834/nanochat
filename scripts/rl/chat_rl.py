@@ -91,6 +91,7 @@ from nanochat.post_training.reward_model import load_reward_model_checkpoint
 from nanochat.post_training.process_reward import (
     load_process_reward_model_checkpoint,
     process_reward_contributions,
+    process_step_token_credits,
     score_process_completion,
 )
 from nanochat.fingerprints import sha256_file
@@ -99,6 +100,7 @@ from tasks.reward_model_eval import RewardOveroptimizationMonitor, reward_overop
 from nanochat.post_training.rl_context import validate_rollout_context
 from nanochat.post_training.rl_objective import (
     adaptive_kl_update,
+    add_process_token_credits,
     build_rl_generation_sampling_contract,
     has_effective_policy_signal,
     kl_regularized_advantages,
@@ -114,6 +116,11 @@ from nanochat.post_training.rl_objective import (
 from nanochat.post_training.rollout_buffer import RolloutBatch, RolloutBuffer
 from nanochat.runtime.schedules import apply_lr_multiplier, warmup_decay_multiplier
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profile_path
 from nanochat.runtime.training_runtime import (
     GRADIENT_SYNC_MODES,
@@ -246,7 +253,7 @@ parser.add_argument(
     "--hardware-preset",
     default="off",
     choices=HARDWARE_PRESETS,
-    help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+    help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
 )
 parser.add_argument(
     "--gradient-sync",
@@ -387,6 +394,10 @@ parser.add_argument(
     help="frozen step-level PRM used as a verifier reward bonus",
 )
 parser.add_argument("--prm-weight", type=float, default=None, help="frozen PRM mixing weight")
+parser.add_argument(
+    "--prm-credit-assignment", choices=("trajectory", "step"), default="trajectory",
+    help="apply the PRM mean to the whole trajectory or each step score to its sampled tokens",
+)
 parser.add_argument(
     "--prm-reference-mean", type=float, default=None,
     help="mean PRM score measured on frozen development rollouts",
@@ -1010,6 +1021,7 @@ def main(resources):
     reward_model_reference = None
     prm = None
     prm_reference = None
+    step_prm_credit = args.prm_credit_assignment == "step"
     if args.process_step_prompt and not (args.reasoning_mode and args.inject_reasoning_instruction):
         parser.error("--process-step-prompt requires reasoning mode and instruction injection")
     if args.process_reward_model_checkpoint:
@@ -1029,8 +1041,11 @@ def main(resources):
             prm_payload.get(TOKENIZER_FINGERPRINT_KEY), meta[TOKENIZER_FINGERPRINT_KEY], prm_path
         )
         del prm_payload
-        prm_reference = {"sha256": digest, "reward_rule": "complete_group_v1"}
-    elif args.prm_weight is not None or args.prm_reference_mean is not None:
+        prm_reference = {
+            "sha256": digest,
+            "reward_rule": "complete_group_step_tokens_v1" if step_prm_credit else "complete_group_v1",
+        }
+    elif args.prm_weight is not None or args.prm_reference_mean is not None or step_prm_credit:
         parser.error("PRM reward arguments require --process-reward-model-checkpoint")
     if args.reward_source in {"reward_model", "hybrid"}:
         reward_model, _reward_model_payload, reward_model_reference = load_reward_model_checkpoint(
@@ -1224,6 +1239,7 @@ def main(resources):
         verifier_rewards = []
         prm_scores = []
         prm_failures = {}
+        step_credit_rows = []
         prm_conversation = prepare_rollout_conversation(conversation) if prm is not None else None
         process_scores = []
         outcome_scores = []
@@ -1252,6 +1268,17 @@ def main(resources):
                 )
                 prm_scores.append(prm_result["mean_step_score"])
                 reason = prm_result["reason"]
+                if step_prm_credit:
+                    credits = None
+                    if reason is None:
+                        credits = process_step_token_credits(
+                            tokenizer, generated_tokens, generated_text, prm_result["step_scores"],
+                            terminal_token_ids=terminal_token_ids, weight=args.prm_weight,
+                            reference_mean=args.prm_reference_mean,
+                        )
+                        if credits is None:
+                            reason = "prm_step_token_alignment"
+                    step_credit_rows.append(credits)
                 if reason is not None:
                     prm_failures[reason] = prm_failures.get(reason, 0) + 1
             detail = (
@@ -1353,7 +1380,31 @@ def main(resources):
             rewards_tensor = verifier_rewards_tensor + args.reward_model_weight * rm_rewards_tensor
         else:
             rewards_tensor = verifier_rewards_tensor
-        if prm is not None:
+        process_token_credits = None
+        if step_prm_credit:
+            applied = all(row is not None for row in step_credit_rows)
+            if applied:
+                padded_credits = [
+                    [0.0] * prefix_length + row + [0.0] * (max_length - prefix_length - len(row))
+                    for row in step_credit_rows
+                ]
+                process_token_credits = host_to_device_tensor(
+                    padded_credits, dtype=torch.float32, device=device,
+                    pin_memory=args.pinned_host_transfer, non_blocking=args.pinned_host_transfer,
+                )[:, 1:]
+                process_token_credits.masked_fill_(~mask_ids[:, 1:], 0.0)
+            else:
+                process_token_credits = torch.zeros_like(sampling_logprobs)
+            profile.write(
+                "prm_rollout",
+                global_draw_index=global_draw_index,
+                credit_assignment="step",
+                candidates=len(step_credit_rows),
+                scored=sum(row is not None for row in step_credit_rows),
+                failures=prm_failures,
+                applied=applied,
+            )
+        elif prm is not None:
             contributions = process_reward_contributions(
                 prm_scores, weight=args.prm_weight, reference_mean=args.prm_reference_mean
             )
@@ -1376,6 +1427,11 @@ def main(resources):
             training_rewards_tensor,
             mode=args.advantage_normalization,
         )
+        has_advantage_signal = (
+            ((add_process_token_credits(advantages, process_token_credits) != 0)
+             & mask_ids[:, 1:]).any()
+            if step_prm_credit else (advantages != 0).any()
+        )
         rm_stats = (
             (rm_rewards_tensor.mean(), raw_rm_rewards_tensor.mean())
             if rm_rewards_tensor is not None else ()
@@ -1384,7 +1440,7 @@ def main(resources):
             mixed_rewards_pre_normalization.mean(),
             training_rewards_tensor.mean(),
             verifier_rewards_tensor.mean(),
-            (advantages != 0).any().float(),
+            has_advantage_signal.float(),
             *rm_stats,
         )).tolist()
         return (
@@ -1393,6 +1449,7 @@ def main(resources):
             training_rewards_tensor,
             advantages,
             sampling_logprobs,
+            process_token_credits,
             {
                 "mean_mixed_reward_pre_normalization": mixed_mean,
                 "mean_training_reward": training_mean,
@@ -1476,6 +1533,8 @@ def main(resources):
         del rl_configuration["dynamic_sampling_retries"]
     if not args.process_step_prompt:
         del rl_configuration["process_step_prompt"]
+    if not step_prm_credit:
+        del rl_configuration["prm_credit_assignment"]
     if prm_reference is None:
         for key in ("process_reward_model_checkpoint", "prm_weight", "prm_reference_mean"):
             del rl_configuration[key]
@@ -1978,6 +2037,7 @@ def main(resources):
             else None
         )
         checkpoint_meta = {
+            TRAINING_RANDOM_STATE_KEY: capture_training_random_state(step=completed_updates, device=device),
             "step": completed_updates,
             "phase": "chat_rl",
             "completed_updates": completed_updates,
@@ -2122,6 +2182,9 @@ def main(resources):
     )
     if saved_reward_overoptimization_monitor_state is not None:
         reward_overoptimization_monitor.load_state_dict(saved_reward_overoptimization_monitor_state)
+    if args.resume and restore_training_random_state(meta, device=device):
+        if meta.get("checkpoint_kind") == "best":
+            last_evaluated_update = start_step
     while completed_updates < num_steps:
         update_index = completed_updates
         if update_index % args.eval_every == 0 and last_evaluated_update != update_index:
@@ -2175,6 +2238,7 @@ def main(resources):
                 rewards_all,
                 advantages_all,
                 sampling_logprobs_all,
+                process_token_credits_all,
                 rollout_quality,
             ) = rollout
             valid_mask_all = targets_all >= 0
@@ -2197,11 +2261,12 @@ def main(resources):
                     valid_mask=valid_mask_all,
                     returns=returns_all.detach(),
                     sampling_logprobs=sampling_logprobs_all,
+                    process_token_credits=process_token_credits_all,
                 )
             )
             local_valid_tokens += valid_mask_all.sum().detach()
             example_has_effective_signal = has_effective_policy_signal(
-                advantages_all,
+                add_process_token_credits(advantages_all, process_token_credits_all),
                 valid_mask_all,
             )
             mixed_rewards_pre_normalization.append(
@@ -2250,6 +2315,7 @@ def main(resources):
         if value_head is not None:
             value_head.train()
         local_policy_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        loss_nonfinite = torch.zeros((), dtype=torch.bool, device=device)
         logprob_diff_sum = torch.zeros((), device=device, dtype=torch.float32)
         logprob_diff_max = torch.zeros_like(logprob_diff_sum)
         nonfinite_logprobs = torch.zeros((), device=device, dtype=torch.long)
@@ -2294,7 +2360,7 @@ def main(resources):
                 )
             pg_obj, num_valid = token_level_policy_gradient_sum(
                 logp,
-                effective_advantages,
+                add_process_token_credits(effective_advantages, batch.process_token_credits),
                 batch.valid_mask,
             )
             loss = -pg_obj * policy_gradient_scale
@@ -2313,6 +2379,7 @@ def main(resources):
                 local_approximate_kl_sum += (
                     approximate_kl.detach().float() * num_valid.detach().float()
                 )
+            loss_nonfinite.logical_or_(~torch.isfinite(loss.detach()))
             loss.backward()
             local_policy_loss_sum -= pg_obj.detach().float()
 
@@ -2361,7 +2428,14 @@ def main(resources):
 
         rollout_batches_consumed += 1
         total_sampled_response_tokens_seen += global_valid_token_count
-        if all_ranks_nonfinite(has_nonfinite_grad(), device=device, distributed=ddp):
+        if all_ranks_nonfinite(
+            loss_nonfinite
+            | ~torch.isfinite(local_policy_loss_sum)
+            | ~torch.isfinite(global_value_loss_sum)
+            | has_nonfinite_grad(),
+            device=device,
+            distributed=ddp,
+        ):
             raise FloatingPointError(
                 f"non-finite RL loss/gradient synchronized at update {update_index}"
             )

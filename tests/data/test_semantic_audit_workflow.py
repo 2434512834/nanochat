@@ -3,6 +3,7 @@ import socket
 from urllib.error import URLError
 
 import pytest
+from openpyxl import load_workbook
 
 
 def test_weighted_report_keeps_stratum_denominators_and_blocks_unresolved_flags():
@@ -29,7 +30,6 @@ def test_weighted_report_keeps_stratum_denominators_and_blocks_unresolved_flags(
 
 
 def test_offline_semantic_audit_from_index_to_review_report(tmp_path, monkeypatch):
-    openpyxl = pytest.importorskip("openpyxl")
     from data.base.profile_base_dialogue import main as profile
     from scripts.data.semantic_audit import main as audit
 
@@ -76,7 +76,7 @@ def test_offline_semantic_audit_from_index_to_review_report(tmp_path, monkeypatc
         submit("import-ai", "a2", passed)
     for reviewer in ("h1", "h2"):
         run("export-excel", "--reviewer", reviewer)
-        workbook = openpyxl.load_workbook(out / "human_reviews" / f"{reviewer}.xlsx")
+        workbook = load_workbook(out / "human_reviews" / f"{reviewer}.xlsx")
         sheet = workbook["Human_Review"]
         for row in range(2, 5):
             sheet.cell(row, 6, "pass")

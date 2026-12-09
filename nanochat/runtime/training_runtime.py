@@ -19,7 +19,58 @@ require_finite_float = _training_validation.require_finite_float
 require_int = _training_validation.require_int
 
 GRADIENT_SYNC_MODES = ("per_param", "bucketed")
+TRAINING_ATTENTION_BACKENDS = ("sdpa", "fa2", "fa3")
 _LOW_PRECISION_GRAD_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def add_training_attention_argument(parser):
+    parser.add_argument(
+        "--attention-backend",
+        choices=TRAINING_ATTENTION_BACKENDS,
+        help="attention backend for training and loss evaluation (required on CUDA; SDPA on CPU/MPS)",
+    )
+
+
+def configure_training_attention(args, parser, *, device_type, resources):
+    from nanochat.model.flash_attention import attention_backend
+
+    if args.attention_backend is None:
+        if device_type == "cuda":
+            parser.error("CUDA training requires --attention-backend=sdpa, fa2, or fa3")
+        args.attention_backend = "sdpa"
+    if args.attention_backend != "sdpa" and device_type != "cuda":
+        parser.error(f"--attention-backend={args.attention_backend} requires CUDA")
+    try:
+        resources.enter_context(attention_backend(args.attention_backend))
+    except RuntimeError as exc:
+        parser.error(f"--attention-backend={args.attention_backend}: {exc}")
+
+
+def validate_training_attention(backend, *, model_config, device, dtype):
+    from nanochat.model.flash_attention import explain_attention_backend
+
+    expected = {
+        "sdpa": "torch_sdpa",
+        "fa2": "flash_attention_2",
+        "fa3": "flash_attention_3",
+    }[backend]
+    global_tokens = (
+        model_config.global_attention_tokens
+        if model_config.attention_pattern == "local_global_tokens"
+        else 0
+    )
+    try:
+        resolved, reason = explain_attention_backend(
+            device=device,
+            dtype=dtype,
+            head_dim=model_config.n_embd // model_config.n_head,
+            global_tokens=global_tokens,
+        )
+    except RuntimeError as exc:
+        raise SystemExit(f"--attention-backend={backend}: {exc}") from exc
+    if resolved != expected:
+        raise SystemExit(f"--attention-backend={backend}: {reason}")
+    return resolved, reason
 
 
 def require_mapping(value, source):
@@ -39,6 +90,19 @@ def require_matching(value, expected, source, *, runtime_source="runtime"):
 def require_resume_cursor(value, source, *, minimum=1):
     """Validate a persisted step/cursor without accepting booleans as integers."""
     return require_int(value, source, minimum=minimum)
+
+
+def reduce_supervised_token_loss(loss_sum, valid_tokens, *, distributed, empty_message):
+    """Combine the loss numerator and integer token count for one update."""
+    loss_sum = loss_sum.clone()
+    valid_tokens = valid_tokens.clone()
+    if distributed:
+        dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(valid_tokens, op=dist.ReduceOp.SUM)
+    token_count = int(valid_tokens.item())
+    if token_count < 1:
+        raise RuntimeError(empty_message)
+    return loss_sum / valid_tokens, valid_tokens, token_count
 
 
 def nonfinite_grad_flag(parameters, *, device=None):
@@ -65,6 +129,16 @@ def clip_grad_norm_and_check_(parameters, max_norm):
     if hasattr(norm, "to_local"):
         norm = norm.to_local()
     return norm, ~torch.isfinite(norm)
+
+
+def synchronize_training_step(device, *, scope="device"):
+    """Fence the measured training work while allowing independent CUDA work to overlap."""
+    if device.type != "cuda":
+        return
+    if scope == "consumer":
+        torch.cuda.current_stream(device).synchronize()
+    else:
+        torch.cuda.synchronize(device)
 
 
 def reduce_mean_and_any(
@@ -250,8 +324,8 @@ def resolve_adamw_fused_bool(policy, *, parameters, device_type):
     return supports_fused and all_cuda
 
 
-HARDWARE_PRESETS = ("off", "auto", "a800", "a100")
-_CUDA_PRESETS = frozenset({"a800", "a100"})
+HARDWARE_PRESETS = ("off", "auto", "a800", "a100", "4090")
+_CUDA_PRESETS = frozenset({"a800", "a100", "4090"})
 EXPERIMENTAL_HARDWARE_EVIDENCE = "experimental_unbenchmarked"
 
 
@@ -285,7 +359,7 @@ class AppliedHardwareDefaults:
 class PostTrainingHardwareDefaults:
     compile_mode: str
     adamw_fused: str
-    loss_impl: str
+    loss_impl: str | None
     async_dataloader: bool
     dataloader_prefetch: int
     gradient_sync: str
@@ -332,6 +406,24 @@ _BASE_DEFAULTS = {
             "Experimental preset: benchmark compile, fused loss, prefetch, and synchronization choices before a full run.",
         ),
     ),
+    "4090": BaseTrainingHardwareDefaults(
+        compile_mode="default",
+        adamw_fused="auto",
+        loss_impl_legacy="full",
+        loss_impl_fsdp2="chunked",
+        activation_checkpointing_mode="none",
+        async_dataloader=True,
+        dataloader_prefetch=4,
+        gradient_sync="bucketed",
+        gradient_sync_bucket_mb=25.0,
+        memory_runtime_overhead_gib=4.0,
+        async_checkpoint_fsdp2=True,
+        required_extra="gpu",
+        notes=(
+            "RTX 4090 is Ada SM89: FA2 is optional; PyTorch SDPA is available without it.",
+            "Benchmark microbatch size and peak memory for the 24 GiB device.",
+        ),
+    ),
 }
 _POSTTRAIN_DEFAULTS = {
     "a800": PostTrainingHardwareDefaults(
@@ -363,6 +455,18 @@ _POSTTRAIN_DEFAULTS = {
             "Experimental A100 defaults are unbenchmarked for the current model and dependency versions.",
             "Run numerical and throughput A/B before enabling them for a full post-training run.",
         ),
+    ),
+    "4090": PostTrainingHardwareDefaults(
+        compile_mode="default",
+        adamw_fused="auto",
+        loss_impl=None,
+        async_dataloader=True,
+        dataloader_prefetch=4,
+        gradient_sync="bucketed",
+        gradient_sync_bucket_mb=25.0,
+        pinned_host_transfer=True,
+        required_extra="gpu",
+        notes=("Experimental RTX 4090 defaults require a workload-specific throughput check.",),
     ),
 }
 
@@ -423,6 +527,8 @@ def resolve_hardware_preset(value: str, *, device_index: int | None = None) -> s
         return "a800"
     if is_a100_device(device_index):
         return "a100"
+    if _device_name_contains("rtx 4090", device_index=device_index):
+        return "4090"
     return "off"
 
 
@@ -556,7 +662,7 @@ def apply_post_training_hardware_defaults(
     supports_pinned_transfer: bool = False,
     device_index: int | None = None,
 ) -> AppliedHardwareDefaults:
-    """Apply explicit experimental A800/A100 post-training defaults.
+    """Apply explicit experimental CUDA post-training defaults.
 
     It does not enable activation checkpointing or chunked loss by default;
     every applied option still requires target-workload validation.

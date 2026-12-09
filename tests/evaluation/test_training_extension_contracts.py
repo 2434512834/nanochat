@@ -96,6 +96,28 @@ def test_distillation_capture_can_keep_short_original_prompt(monkeypatch):
     assert group["candidates"][0]["correct"]
 
 
+def test_frozen_process_rollout_uses_thinking_prefill(monkeypatch):
+    original = {"messages": [{"role": "user", "content": "2 + 2?"}]}
+    args = SimpleNamespace(examples=1, samples=1, max_new_tokens=2, seed=42)
+
+    def render(conversation, *, assistant_prefill_mode):
+        assert assistant_prefill_mode == "thinking"
+        assert "<step>" in conversation["messages"][0]["content"]
+        return [1, 2]
+
+    task = type("Task", (list,), {"evaluate_detail": lambda *_: SimpleNamespace(correct=True)})
+    tokenizer = SimpleNamespace(
+        render_for_completion=render, get_stop_token_ids=lambda: [4],
+        decode=lambda tokens: {3: "<step>add</step></think><answer>4</answer>"}[tokens[0]],
+    )
+    model = SimpleNamespace(config=SimpleNamespace(sequence_len=4))
+    monkeypatch.setattr(freeze_rollouts, "Engine", lambda *_: SimpleNamespace(
+        generate_batch=lambda *_args, **_kwargs: ([[1, 2, 3, 4]], None),
+    ))
+    (group,) = freeze_rollouts.capture(task([original]), model, tokenizer, args, process_steps=True)
+    assert freeze_rollouts.audit_rollouts([group])["coverage"] == 1.0
+
+
 def test_gate_keeps_active_checkpoint_when_baseline_is_stale(tmp_path, monkeypatch):
     baseline, candidate, thresholds, decision, active = (
         tmp_path / f"{key}.json" for key in ("baseline", "candidate", "thresholds", "decision", "active")

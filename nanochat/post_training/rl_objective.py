@@ -127,6 +127,20 @@ def update_best_pass1_state(
     return float(score), completed_updates, True
 
 
+def add_process_token_credits(advantages, process_token_credits):
+    if process_token_credits is None:
+        return advantages
+    return advantages.unsqueeze(-1) + process_token_credits
+
+
+def _policy_advantage_columns(advantages, token_shape):
+    if advantages.shape == token_shape[:1]:
+        return advantages.unsqueeze(-1)
+    if advantages.shape == token_shape:
+        return advantages
+    raise ValueError("advantages must have shape (batch,) or (batch, time)")
+
+
 def has_effective_policy_signal(advantages, valid_mask):
     """Return whether a rollout slice can contribute policy-gradient signal.
 
@@ -135,14 +149,12 @@ def has_effective_policy_signal(advantages, valid_mask):
     rewards with no KL term produce exactly zero centered advantages, while a
     non-zero KL adjustment must still be allowed to train.
     """
-    if advantages.ndim != 1:
-        raise ValueError("advantages must be a 1D tensor")
-    if valid_mask.ndim != 2 or valid_mask.shape[0] != advantages.shape[0]:
-        raise ValueError("valid_mask must have shape (batch, time) matching advantages")
+    if valid_mask.ndim != 2:
+        raise ValueError("valid_mask must have shape (batch, time)")
     if valid_mask.dtype != torch.bool:
         raise TypeError("valid_mask must be boolean")
-    active_sequences = valid_mask.any(dim=-1)
-    return bool(torch.any((advantages != 0) & active_sequences).item())
+    columns = _policy_advantage_columns(advantages, valid_mask.shape)
+    return bool(torch.any((columns != 0) & valid_mask).item())
 
 
 def kl_regularized_advantages(advantages, logp, reference_logp, valid_mask, kl_coef):
@@ -202,17 +214,15 @@ def token_level_policy_gradient_sum(logp, advantages, valid_mask):
     the global number of sampled response tokens. Averaging each micro-batch
     separately would overweight short or final partial batches.
     """
-    if advantages.ndim != 1:
-        raise ValueError("advantages must be a 1D tensor")
-    if logp.ndim != 2 or logp.shape[0] != advantages.shape[0]:
-        raise ValueError("logp must have shape (batch, time) matching advantages")
+    if logp.ndim != 2:
+        raise ValueError("logp must have shape (batch, time)")
     if valid_mask.shape != logp.shape:
         raise ValueError("valid_mask must match logp shape")
     if valid_mask.dtype != torch.bool:
         raise TypeError("valid_mask must be boolean")
     invalid = ~valid_mask
     safe_logp = logp.masked_fill(invalid, 0)
-    safe_advantages = advantages.unsqueeze(-1).masked_fill(invalid, 0)
+    safe_advantages = _policy_advantage_columns(advantages, logp.shape).masked_fill(invalid, 0)
     objective_sum = (safe_logp * safe_advantages).sum()
     return objective_sum, valid_mask.sum()
 
@@ -315,13 +325,16 @@ def returns_and_advantages_from_values(rewards, values, *, mode="center"):
 
 
 @torch.no_grad()
-def scale_gradients_for_token_mean(parameters, global_valid_tokens, *, world_size=1):
-    """Scale local summed gradients for a later cross-rank mean reduction.
+def scale_gradients_for_token_mean(
+    parameters, global_valid_tokens, *, world_size=1, local_loss_divisor=1
+):
+    """Scale local loss-sum gradients for a later cross-rank mean reduction.
 
     ``MuonAdamW`` averages gradients across ranks. Multiplying each rank's local
     numerator by ``world_size / global_valid_tokens`` before that reduction
     yields one true global token mean, even when ranks generated different
-    response lengths.
+    response lengths. If backward divided the local loss sum by a fixed
+    constant, include that divisor in the scale to cancel it.
     """
     if isinstance(global_valid_tokens, torch.Tensor):
         if global_valid_tokens.numel() != 1:
@@ -335,8 +348,14 @@ def scale_gradients_for_token_mean(parameters, global_valid_tokens, *, world_siz
         raise ValueError("global_valid_tokens must be positive")
     if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
         raise ValueError("world_size must be a positive integer")
+    if (
+        isinstance(local_loss_divisor, bool)
+        or not isinstance(local_loss_divisor, int)
+        or local_loss_divisor < 1
+    ):
+        raise ValueError("local_loss_divisor must be a positive integer")
 
-    scale = world_size / token_count
+    scale = (world_size * local_loss_divisor) / token_count
     for parameter in parameters:
         if parameter.grad is not None:
             parameter.grad.mul_(scale)

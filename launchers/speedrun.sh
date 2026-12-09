@@ -14,6 +14,7 @@ Required for all profiles:
   NANOCHAT_CONTAMINATION_REFERENCE  Benchmark JSONL unless a BASE audit is supplied
 
 Required for chat profiles: set NANOCHAT_DIALOGUE_INPUT and NANOCHAT_DIALOGUE_VAL_INPUT, or NANOCHAT_SFT_MIXTURE.
+Required for A800/4090: set NANOCHAT_TRAIN_ATTENTION_BACKEND to fa2 or sdpa for BASE and SFT.
 
 Optional:
   NANOCHAT_TOKENIZER_TYPE     bpe (default) or word (local experiment)
@@ -29,7 +30,17 @@ Optional:
   NANOCHAT_DIALOGUE_VAL_INPUT  Raw validation file for local SFT
   NANOCHAT_DIALOGUE_FORMAT   auto (default), lccc, or belle-multiturn
   NANOCHAT_PYTHON             Python executable (default: python from your active environment)
-  NANOCHAT_NPROC_PER_NODE     GPU count (scaling_laws defaults to 1; speedrun/miniseries to 8)
+  NANOCHAT_NPROC_PER_NODE     GPU count (A800/4090/scaling_laws default to 1; speedrun/miniseries to 8)
+  NANOCHAT_HARDWARE_PRESET    A800/4090 profile override (use off for an eager baseline)
+  NANOCHAT_DEVICE_BATCH_SIZE A800/4090 microbatch override, with fixed tokens per update
+  NANOCHAT_GQA_GROUP_SIZE    A800/4090 fresh BASE model GQA group size (default: 0)
+  NANOCHAT_BASE_COMPILE_MODE  A800/4090 BASE-only override (eager, default, reduce-overhead, max-autotune, max-autotune-no-cudagraphs)
+  NANOCHAT_BASE_COMPILE_OPTIMIZER A800/4090 BASE-only Muon compilation override (0 or 1)
+  NANOCHAT_TRAIN_ATTENTION_BACKEND  BASE and SFT attention (sdpa for other profiles unless set)
+  NANOCHAT_BASE_ATTENTION_BACKEND   Legacy alias for NANOCHAT_TRAIN_ATTENTION_BACKEND
+  NANOCHAT_BASE_LOSS_IMPL     A800/4090 BASE-only loss override (full, chunked, liger_fused)
+  NANOCHAT_BASE_DATALOADER_CUDA_STREAM  A800/4090 single-GPU BASE copy-stream experiment (0 or 1)
+  NANOCHAT_BASE_TRAINING_TIMING_SYNC    A800/4090 BASE-only timing fence (device or consumer)
 
 --dry-run prints commands without requiring data files or starting training.
 Use a fresh artifact directory for each run.
@@ -52,21 +63,99 @@ mode=chat
 case "$profile" in
     speedrun) workers=8; depth=24; seq=2048; batch=4; accumulation=4; steps=3000; sft_steps=300; vocab=13000; chars=2000000000 ;;
     4060) depth=6; seq=512; batch=1; accumulation=8; steps=500; sft_steps=50; vocab=13000; chars=100000000 ;;
-    3090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=13000; chars=500000000 ;;
+    3090|4090) depth=12; seq=1024; batch=2; accumulation=8; steps=1000; sft_steps=100; vocab=13000; chars=500000000 ;;
     a800) depth=18; seq=2048; batch=4; accumulation=8; steps=1600; sft_steps=160; vocab=13000; chars=1000000000 ;;
     runcpu) device=cpu; depth=4; seq=256; batch=1; accumulation=4; steps=100; sft_steps=20; vocab=4096; chars=20000000 ;;
     miniseries|scaling_laws)
         mode="$profile"; workers=8; seq=2048; batch=2; accumulation=4; vocab=13000; chars=2000000000 ;;
     *) echo "Unknown launcher profile: $profile" >&2; exit 2 ;;
 esac
+attention_backend="${NANOCHAT_TRAIN_ATTENTION_BACKEND:-${NANOCHAT_BASE_ATTENTION_BACKEND:-}}"
+if [[ -n "${NANOCHAT_TRAIN_ATTENTION_BACKEND:-}" && -n "${NANOCHAT_BASE_ATTENTION_BACKEND:-}" &&
+      "$NANOCHAT_TRAIN_ATTENTION_BACKEND" != "$NANOCHAT_BASE_ATTENTION_BACKEND" ]]; then
+    echo 'NANOCHAT_TRAIN_ATTENTION_BACKEND conflicts with NANOCHAT_BASE_ATTENTION_BACKEND' >&2
+    exit 2
+fi
 case "$profile" in
-    scaling_laws) workers="${NANOCHAT_NPROC_PER_NODE:-1}" ;;
+    a800|4090)
+        case "$attention_backend" in
+            fa2|sdpa) ;;
+            *) echo 'A800/4090 require NANOCHAT_TRAIN_ATTENTION_BACKEND=fa2 or sdpa' >&2; exit 2 ;;
+        esac
+        ;;
+    *) attention_backend="${attention_backend:-sdpa}" ;;
+esac
+case "$attention_backend" in
+    sdpa|fa2|fa3) ;;
+    *) echo 'NANOCHAT_TRAIN_ATTENTION_BACKEND must be sdpa, fa2, or fa3' >&2; exit 2 ;;
+esac
+case "$profile" in
+    a800|4090|scaling_laws) workers="${NANOCHAT_NPROC_PER_NODE:-1}" ;;
     speedrun|miniseries) workers="${NANOCHAT_NPROC_PER_NODE:-8}" ;;
 esac
 if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
     echo "NANOCHAT_NPROC_PER_NODE must be a positive integer" >&2
     exit 2
 fi
+
+tokens_per_rank=$((seq * batch * accumulation))
+head_dim=64
+runtime_args=(--hardware-preset off --no-compile)
+base_model_args=()
+case "$profile" in
+    a800|4090)
+        hardware_preset="${NANOCHAT_HARDWARE_PRESET:-$profile}"
+        runtime_args=(--hardware-preset "$hardware_preset" --profile-jsonl auto)
+        batch="${NANOCHAT_DEVICE_BATCH_SIZE:-$batch}"
+        if [[ ! "$batch" =~ ^[1-9][0-9]?$ ]] || (( tokens_per_rank % (seq * batch) != 0 )); then
+            echo 'NANOCHAT_DEVICE_BATCH_SIZE must be positive and divide the original per-rank sequences per update' >&2
+            exit 2
+        fi
+        if [[ -n "${NANOCHAT_GQA_GROUP_SIZE:-}" ]]; then
+            base_model_args+=(--gqa-group-size "$NANOCHAT_GQA_GROUP_SIZE")
+        fi
+        case "${NANOCHAT_BASE_COMPILE_MODE:-}" in
+            '') ;;
+            eager) base_model_args+=(--no-compile) ;;
+            default|reduce-overhead|max-autotune|max-autotune-no-cudagraphs)
+                base_model_args+=(--compile --compile-mode "$NANOCHAT_BASE_COMPILE_MODE") ;;
+            *) echo 'Invalid NANOCHAT_BASE_COMPILE_MODE' >&2; exit 2 ;;
+        esac
+        case "${NANOCHAT_BASE_COMPILE_OPTIMIZER:-}" in
+            '') ;;
+            0) base_model_args+=(--no-compile-optimizer) ;;
+            1) base_model_args+=(--compile-optimizer) ;;
+            *) echo 'NANOCHAT_BASE_COMPILE_OPTIMIZER must be 0 or 1' >&2; exit 2 ;;
+        esac
+        case "${NANOCHAT_BASE_LOSS_IMPL:-}" in
+            '') ;;
+            full|chunked|liger_fused) base_model_args+=(--loss-impl "$NANOCHAT_BASE_LOSS_IMPL") ;;
+            *) echo 'Invalid NANOCHAT_BASE_LOSS_IMPL' >&2; exit 2 ;;
+        esac
+        case "${NANOCHAT_BASE_DATALOADER_CUDA_STREAM:-0}" in
+            0) ;;
+            1)
+                if (( workers != 1 )); then
+                    echo 'NANOCHAT_BASE_DATALOADER_CUDA_STREAM requires one GPU' >&2
+                    exit 2
+                fi
+                base_model_args+=(--async-dataloader --dataloader-cuda-stream)
+                ;;
+            *) echo 'NANOCHAT_BASE_DATALOADER_CUDA_STREAM must be 0 or 1' >&2; exit 2 ;;
+        esac
+        case "${NANOCHAT_BASE_TRAINING_TIMING_SYNC:-device}" in
+            device) ;;
+            consumer)
+                if [[ "${NANOCHAT_BASE_DATALOADER_CUDA_STREAM:-0}" != 1 ]]; then
+                    echo 'Consumer timing synchronization requires NANOCHAT_BASE_DATALOADER_CUDA_STREAM=1' >&2
+                    exit 2
+                fi
+                base_model_args+=(--training-timing-sync consumer)
+                ;;
+            *) echo 'NANOCHAT_BASE_TRAINING_TIMING_SYNC must be device or consumer' >&2; exit 2 ;;
+        esac
+        ;;
+esac
 
 dry_run=0
 if [[ "${1:-}" == --dry-run ]]; then dry_run=1; fi
@@ -97,6 +186,31 @@ if [[ "$NANOCHAT_TOKENIZER_TYPE" == bpe ]]; then
     reuse_vocab_args+=(--expected-vocab-size "$vocab")
 fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+
+if (( ! dry_run )) && [[ "$attention_backend" == fa2 ]]; then
+    "$python_bin" - "$workers" "$head_dim" <<'PY'
+import sys
+
+import torch
+
+from nanochat.common import COMPUTE_DTYPE
+from nanochat.model.flash_attention import attention_backend, explain_attention_backend
+
+workers, head_dim = map(int, sys.argv[1:])
+devices = torch.cuda.device_count()
+if devices < workers:
+    raise SystemExit(f"FA2 is unavailable: requested {workers} CUDA device(s), found {devices}")
+try:
+    with attention_backend("fa2"):
+        for rank in range(workers):
+            device = f"cuda:{rank}"
+            backend, reason = explain_attention_backend(device=device, dtype=COMPUTE_DTYPE, head_dim=head_dim)
+            if backend != "flash_attention_2":
+                raise RuntimeError(f"{device}: {reason}")
+except RuntimeError as exc:
+    raise SystemExit(f"FA2 is unavailable: {exc}") from exc
+PY
+fi
 
 require_input() {
     local name="$1" type="$2"
@@ -223,9 +337,9 @@ distributed=("$python_bin")
 if (( workers > 1 )); then
     distributed+=(-m torch.distributed.run --standalone --nproc-per-node "$workers")
 fi
-total_batch=$((seq * batch * workers * accumulation))
-eval_tokens=$((seq * batch * workers * 8))
-train_args=(--device-type "$device" --hardware-preset off --no-compile
+total_batch=$((tokens_per_rank * workers))
+eval_tokens=$((tokens_per_rank / accumulation * workers * 8))
+train_args=(--device-type "$device" --attention-backend "$attention_backend" "${runtime_args[@]}"
     --device-batch-size "$batch" --total-batch-size "$total_batch" --eval-tokens "$eval_tokens"
     --max-seq-len "$seq" --run dummy)
 
@@ -233,7 +347,7 @@ train_base() {
     local tag="$1" model_depth="$2"
     shift 2
     run "${distributed[@]}" -m scripts.base.base_train --model-tag "$tag" --depth "$model_depth" \
-        --head-dim 64 --no-tie-embedding "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
+        --head-dim "$head_dim" --no-tie-embedding "${base_model_args[@]}" "${train_args[@]}" --data-dir "$NANOCHAT_DATA_DIR" \
         --data-audit-report "$base_audit" --core-metric-every -1 --sample-every -1 \
         --no-final-core-metric --no-final-sample "$@"
     run "${distributed[@]}" -m scripts.evaluation.base_eval --model-tag "$tag" \

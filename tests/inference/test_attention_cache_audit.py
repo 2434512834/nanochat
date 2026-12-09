@@ -261,6 +261,51 @@ def test_paged_ragged_rows_hide_unwritten_cache_positions():
     assert pool.allocated_pages == 0
 
 
+@pytest.mark.parametrize("appending", [False, True])
+@pytest.mark.parametrize("global_tokens", [0, 2])
+def test_paged_sliding_window_gathers_only_visible_span(monkeypatch, appending, global_tokens):
+    generator = torch.Generator().manual_seed(1761)
+    q = torch.randn(2, 3, 4, 4, generator=generator)
+    k = torch.randn(2, 3, 2, 4, generator=generator)
+    v = torch.randn(2, 3, 2, 4, generator=generator)
+    k_cache = torch.randn(12, 2, 2, 4, generator=generator)
+    v_cache = torch.randn(12, 2, 2, 4, generator=generator)
+    table = torch.arange(12, dtype=torch.int32).view(2, 6).flip(1)
+    starts = torch.tensor([8, 4], dtype=torch.int32)
+    lengths = (3, 1)
+    expected = torch.zeros_like(q)
+    with attention_backend("sdpa"):
+        for row, (start, width) in enumerate(zip(starts.tolist(), lengths, strict=True)):
+            key = k_cache[table[row]].flatten(0, 1)[:start]
+            value = v_cache[table[row]].flatten(0, 1)[:start]
+            if appending:
+                key = torch.cat((key, k[row, :width]))
+                value = torch.cat((value, v[row, :width]))
+            expected[row, :width] = flash_attn.flash_attn_func(
+                q[row : row + 1, :width], key[None], value[None],
+                causal=True, window_size=(2, 0), global_tokens=global_tokens,
+            )[0]
+
+    widths_seen = []
+    original_sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def record_width(query, key, value, **options):
+        widths_seen.append(key.size(-2))
+        return original_sdpa(query, key, value, **options)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record_width)
+    longest = 11 if appending else 8
+    with attention_backend("sdpa"):
+        actual = flash_attn.flash_attn_with_kvcache(
+            q, k_cache, v_cache, k=k if appending else None, v=v if appending else None,
+            cache_seqlens=starts, page_table=table, query_lengths=lengths,
+            max_cache_length=longest, causal=True, window_size=(2, 0),
+            global_tokens=global_tokens,
+        )
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+    assert widths_seen == [longest if global_tokens else 5]
+
+
 def test_heterogeneous_batch_matches_greedy_reference_with_early_eos():
     torch.manual_seed(1707)
     config = GPTConfig(sequence_len=12, vocab_size=32, n_layer=1, n_head=4, n_kv_head=2, n_embd=32)

@@ -48,7 +48,7 @@ def enable_bf16_linear_autocast(model, *, loss_impl):
     for module in model.modules():
         if isinstance(module, Linear):
             module.bf16_autocast = True
-    if loss_impl in {"chunked", "chunked_valid_only"}:
+    if loss_impl in {"chunked", "chunked_valid_only", "chunked_global", "chunked_valid_only_global"}:
         # Sharing the cast within one backward would aggregate the chunks'
         # head gradients in BF16 before converting them to FP32.
         model.lm_head.bf16_autocast = False
@@ -150,28 +150,35 @@ class CausalSelfAttention(nn.Module):
                 global_tokens=self.global_attention_tokens,
             )
         else:
-            k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
-            page_table = kv_cache.get_page_table(self.layer_idx)
-            cache_position = kv_cache.get_cache_position()
-            max_cache_length = kv_cache.get_required_position(num_tokens)
+            cache, cache_layer = kv_cache, self.layer_idx
+            get_attention_layer = getattr(kv_cache, "get_attention_layer", None)
+            if get_attention_layer is not None:
+                cache, cache_layer = get_attention_layer(
+                    self.layer_idx, window_size=self.window_size,
+                    global_tokens=self.global_attention_tokens,
+                )
+            k_cache, v_cache = cache.get_layer_cache(cache_layer)
+            page_table = cache.get_page_table(cache_layer)
+            cache_position = cache.get_cache_position()
+            max_cache_length = cache.get_required_position(num_tokens)
             y = flash_attn.flash_attn_with_kvcache(
                 q,
                 k_cache,
                 v_cache,
                 k=k,
                 v=v,
-                cache_seqlens=kv_cache.cache_seqlens,
+                cache_seqlens=cache.cache_seqlens,
                 causal=True,
                 cache_position=cache_position,
                 page_table=page_table,
-                query_lengths=kv_cache.query_lengths,
-                query_lengths_device=kv_cache.query_lengths_tensor,
-                query_lengths_trusted=kv_cache.query_metadata_validated_at_update,
+                query_lengths=cache.query_lengths,
+                query_lengths_device=cache.query_lengths_tensor,
+                query_lengths_trusted=cache.query_metadata_validated_at_update,
                 max_cache_length=max_cache_length,
                 window_size=self.window_size,
                 global_tokens=self.global_attention_tokens,
             )
-            kv_cache.mark_layer_written(self.layer_idx)
+            cache.mark_layer_written(cache_layer)
 
         return self.c_proj(y.contiguous().view(batch_size, num_tokens, -1))
 

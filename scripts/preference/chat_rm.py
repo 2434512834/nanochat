@@ -19,6 +19,11 @@ from nanochat.runtime.checkpoint_manager import (
 )
 from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, compute_cleanup, compute_init, print0
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.data_quality.data_integrity import (
     local_data_content_identity,
     validate_local_data_content_identity,
@@ -181,7 +186,7 @@ def main(argv=None):
         "--hardware-preset",
         default="off",
         choices=HARDWARE_PRESETS,
-        help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+        help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
     )
     parser.add_argument(
         "--compile",
@@ -379,6 +384,7 @@ def main(argv=None):
     latest_val_metrics = None
     global_step = 0
     rng = random.Random(args.seed)
+    resumed_random_meta = None
     indices = []
     cursor = 0
     resume_path = args.resume_from or (output_path if args.resume else "")
@@ -446,17 +452,18 @@ def main(argv=None):
         del payload
         del saved_contract
         rng.setstate(state["python_rng_state"])
-        torch_rng_state = state.get("torch_rng_state")
-        if not isinstance(torch_rng_state, torch.Tensor):
-            raise ValueError("RM resume torch RNG state is invalid")
-        torch.set_rng_state(torch_rng_state.cpu())
-        cuda_rng_states = state.get("cuda_rng_states")
-        if device_type == "cuda":
-            if not isinstance(cuda_rng_states, list):
-                raise ValueError("RM resume CUDA RNG states are invalid")
-            torch.cuda.set_rng_state_all([rng_state.cpu() for rng_state in cuda_rng_states])
-        del torch_rng_state
-        del cuda_rng_states
+        if TRAINING_RANDOM_STATE_KEY in state:
+            resumed_random_meta = {"step": saved_step, TRAINING_RANDOM_STATE_KEY: state[TRAINING_RANDOM_STATE_KEY]}
+        else:
+            torch_rng_state = state.get("torch_rng_state")
+            if not isinstance(torch_rng_state, torch.Tensor):
+                raise ValueError("RM resume torch RNG state is invalid")
+            torch.set_rng_state(torch_rng_state.cpu())
+            if device_type == "cuda":
+                cuda_rng_states = state.get("cuda_rng_states")
+                if not isinstance(cuda_rng_states, list):
+                    raise ValueError("RM resume CUDA RNG states are invalid")
+                torch.cuda.set_rng_state_all([rng_state.cpu() for rng_state in cuda_rng_states])
         global_step = saved_step
         saved_best_val_loss = state.get("best_val_loss")
         best_val_loss = float("inf") if saved_best_val_loss is None else float(saved_best_val_loss)
@@ -527,10 +534,11 @@ def main(argv=None):
                 None if latest_val_metrics is None else dict(latest_val_metrics)
             ),
             "python_rng_state": rng.getstate(),
-            "torch_rng_state": torch.get_rng_state(),
-            "cuda_rng_states": (torch.cuda.get_rng_state_all() if device_type == "cuda" else None),
+            TRAINING_RANDOM_STATE_KEY: capture_training_random_state(step=global_step, device=device),
         }
 
+    if resumed_random_meta is not None:
+        restore_training_random_state(resumed_random_meta, device=device)
     while global_step < total_steps:
         if cursor >= len(indices):
             indices = list(range(train_data.num_examples()))

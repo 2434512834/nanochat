@@ -27,6 +27,8 @@ class LossOptions:
             "valid_only",
             "chunked",
             "chunked_valid_only",
+            "chunked_global",
+            "chunked_valid_only_global",
             "liger_fused",
         }:
             raise ValueError(f"unsupported loss implementation: {self.implementation!r}")
@@ -56,7 +58,7 @@ class LossOptions:
         return self
 
 
-def _reduce(losses, valid, reduction, weights=None):
+def _reduce(losses, valid, reduction, weights=None, *, selected_rows=None):
     if weights is not None:
         if weights.shape != losses.shape:
             raise ValueError(
@@ -67,7 +69,10 @@ def _reduce(losses, valid, reduction, weights=None):
         losses = losses.float()
     if reduction == "none":
         full_loss = losses.new_zeros(valid.shape)
-        full_loss[valid] = losses
+        if selected_rows is None:
+            full_loss[valid] = losses
+        else:
+            full_loss.index_copy_(0, selected_rows, losses)
         return full_loss
     if reduction == "sum":
         return losses.sum() * 0.0 if losses.numel() == 0 else losses.sum()
@@ -119,7 +124,7 @@ def _prepare_loss_modifiers(targets, options, loss_mask=None, token_weights=None
     return valid, weights
 
 
-def _unreduced_loss(logits, targets, options):
+def _unreduced_loss(logits, targets, options, *, targets_are_valid=False):
     if targets.dtype != torch.long:
         raise TypeError(f"targets must contain int64 class indices, got {targets.dtype}")
     if logits.ndim != 2:
@@ -132,9 +137,9 @@ def _unreduced_loss(logits, targets, options):
             f"got {logits.size(0)} logits rows for {targets.numel()} targets"
         )
     if options.z_loss_coeff:
-        valid = targets != options.ignore_index
-        valid_logits = logits[valid]
-        valid_targets = targets[valid]
+        valid = None if targets_are_valid else targets != options.ignore_index
+        valid_logits = logits if targets_are_valid else logits[valid]
+        valid_targets = targets if targets_are_valid else targets[valid]
         valid_losses = F.cross_entropy(
             valid_logits,
             valid_targets,
@@ -149,6 +154,8 @@ def _unreduced_loss(logits, targets, options):
             valid_z, float(options.z_loss_clamp), float(options.z_loss_coeff),
         ).to(valid_losses.dtype)
         valid_losses = valid_losses + valid_z_losses
+        if targets_are_valid:
+            return valid_losses
         losses = valid_losses.new_zeros(targets.shape)
         losses[valid] = valid_losses
         return losses
@@ -182,15 +189,17 @@ def _bounded_z_loss(log_z, clamp, coefficient):
 
 
 def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, valid, flat_weights):
-    valid_only = options.implementation == "chunked_valid_only"
-    loss_hidden = flat_hidden[valid] if valid_only else flat_hidden
-    loss_targets = flat_targets[valid] if valid_only else flat_targets
-    loss_valid = valid[valid] if valid_only else valid
-    loss_weights = (
-        None
-        if flat_weights is None
-        else flat_weights[valid] if valid_only else flat_weights
-    )
+    valid_only = options.implementation in {"chunked_valid_only", "chunked_valid_only_global"}
+    reduce_globally = options.implementation in {"chunked_global", "chunked_valid_only_global"}
+    dense_reduction = not valid_only and flat_weights is None and not options.z_loss_coeff
+    selected_rows = None
+    loss_hidden, loss_targets, loss_weights = flat_hidden, flat_targets, flat_weights
+    if valid_only:
+        selected_rows = valid.nonzero().flatten()
+        loss_hidden = flat_hidden.index_select(0, selected_rows)
+        loss_targets = flat_targets.index_select(0, selected_rows)
+        if flat_weights is not None:
+            loss_weights = flat_weights.index_select(0, selected_rows)
 
     def project_chunk(chunk_hidden, chunk_targets):
         if not valid_only:
@@ -199,14 +208,20 @@ def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, vali
             project(chunk_hidden, upcast=True),
             chunk_targets,
             options,
+            targets_are_valid=valid_only,
         )
 
     if loss_targets.numel() == 0:
-        return _reduce(project_chunk(loss_hidden, loss_targets), valid, options.reduction, loss_weights)
+        return _reduce(
+            project_chunk(loss_hidden, loss_targets), valid, options.reduction, loss_weights,
+            selected_rows=selected_rows,
+        )
 
-    if options.reduction != "none":
+    keep_token_losses = reduce_globally or options.reduction == "none"
+    if not keep_token_losses:
         total_loss = flat_hidden.new_zeros((), dtype=torch.float32)
-        total_count = flat_hidden.new_zeros((), dtype=torch.float32)
+        if options.reduction == "mean":
+            total_count = flat_hidden.new_zeros((), dtype=torch.float32)
     else:
         losses = []
     for start in range(0, loss_targets.numel(), options.chunk_size):
@@ -221,38 +236,57 @@ def _chunked_loss(project, flat_hidden, flat_targets, options, training, *, vali
             )
         else:
             chunk = project_chunk(chunk_hidden, chunk_targets)
-        if options.reduction == "none":
+        if keep_token_losses:
             losses.append(chunk)
+        elif dense_reduction:
+            # Cross-entropy already zeroes ignored rows. Boolean indexing here
+            # would synchronize CUDA to size the result for every chunk.
+            total_loss = total_loss + chunk.sum(dtype=torch.float32)
         else:
-            chunk_valid = loss_valid[start : start + options.chunk_size]
-            valid_chunk_losses = chunk[chunk_valid]
             valid_chunk_weights = (
                 None
                 if loss_weights is None
-                else loss_weights[start : start + options.chunk_size][chunk_valid]
+                else loss_weights[start : start + options.chunk_size]
             )
+            valid_chunk_losses = chunk
+            if not valid_only:
+                chunk_valid = valid[start : start + options.chunk_size]
+                valid_chunk_losses = chunk[chunk_valid]
+                if valid_chunk_weights is not None:
+                    valid_chunk_weights = valid_chunk_weights[chunk_valid]
             if valid_chunk_weights is not None:
                 valid_chunk_losses = valid_chunk_losses * valid_chunk_weights.to(
                     dtype=valid_chunk_losses.dtype
                 )
             total_loss = total_loss + valid_chunk_losses.sum(dtype=torch.float32)
-            total_count = total_count + (
-                valid_chunk_losses.new_tensor(valid_chunk_losses.numel(), dtype=torch.float32)
-                if valid_chunk_weights is None
-                else valid_chunk_weights.sum().float()
-            )
-    if options.reduction != "none":
+            if options.reduction == "mean":
+                total_count = total_count + (
+                    valid_chunk_losses.new_tensor(valid_chunk_losses.numel(), dtype=torch.float32)
+                    if valid_chunk_weights is None
+                    else valid_chunk_weights.sum().float()
+                )
+    if not keep_token_losses:
         if options.reduction == "sum":
             return total_loss
+        if dense_reduction:
+            total_count = valid.sum(dtype=torch.float32)
         return torch.where(
             total_count > 0,
             total_loss / torch.where(total_count > 0, total_count, 1.0),
             total_loss * 0.0,
         )
-    token_losses = torch.cat(losses)
-    valid_losses = token_losses[loss_valid]
-    valid_weights = None if loss_weights is None else loss_weights[loss_valid]
-    return _reduce(valid_losses, valid, "none", valid_weights)
+    # Concatenate scalar token losses only. Chunk-sized logits are still
+    # recomputed during backward, and the final reduction uses Full's order.
+    token_losses = losses[0] if reduce_globally and len(losses) == 1 else torch.cat(losses)
+    if dense_reduction and options.reduction == "none":
+        return token_losses.float()
+    if not valid_only and not dense_reduction:
+        token_losses = token_losses[valid]
+        if loss_weights is not None:
+            loss_weights = loss_weights[valid]
+    return _reduce(
+        token_losses, valid, options.reduction, loss_weights, selected_rows=selected_rows,
+    )
 
 
 def compute_language_model_loss(
@@ -311,11 +345,15 @@ def compute_language_model_loss(
                 preproject=fused_preproject,
             )
 
-    if flat_loss_mask is not None or flat_weights is not None:
+    if options.implementation in {"full", "chunked", "chunked_global"} and (
+        flat_loss_mask is not None or flat_weights is not None
+    ):
         flat_targets = flat_targets.masked_fill(~valid, options.ignore_index)
 
     flat_hidden = hidden.reshape(-1, hidden.size(-1))
-    if options.implementation in {"chunked", "chunked_valid_only"}:
+    if options.implementation in {
+        "chunked", "chunked_valid_only", "chunked_global", "chunked_valid_only_global",
+    }:
         return _chunked_loss(
             project,
             flat_hidden,
@@ -327,22 +365,28 @@ def compute_language_model_loss(
         )
 
     if options.implementation == "valid_only":
-        logits = project(flat_hidden[valid], upcast=True)
-        losses = _unreduced_loss(logits, flat_targets[valid], options)
-    else:
-        # CE masking alone does not stop zero gradients from multiplying
-        # NaN/Inf activations in the LM-head weight gradient.
-        logits = project(flat_hidden.masked_fill(~valid[:, None], 0), upcast=True)
-        all_losses = _unreduced_loss(logits, flat_targets, options)
-        if flat_weights is None and not options.z_loss_coeff:
-            # Cross-entropy has already zeroed ignored rows. Reduce directly
-            # without compacting valid rows or scattering the result back.
-            if options.reduction == "none":
-                return all_losses.float()
-            return _reduce(all_losses, valid, options.reduction)
-        losses = all_losses[valid]
+        # Use one dynamic selection for the projection, targets, optional
+        # weights, and unreduced outputs. CUDA otherwise sizes each gather.
+        selected_rows = valid.nonzero().flatten()
+        logits = project(flat_hidden.index_select(0, selected_rows), upcast=True)
+        losses = _unreduced_loss(
+            logits, flat_targets.index_select(0, selected_rows), options, targets_are_valid=True,
+        )
+        valid_weights = None if flat_weights is None else flat_weights.index_select(0, selected_rows)
+        return _reduce(losses, valid, options.reduction, valid_weights, selected_rows=selected_rows)
+
+    # CE masking alone does not stop zero gradients from multiplying NaN/Inf
+    # activations in the LM-head weight gradient.
+    logits = project(flat_hidden.masked_fill(~valid[:, None], 0), upcast=True)
+    all_losses = _unreduced_loss(logits, flat_targets, options)
+    if flat_weights is None and not options.z_loss_coeff:
+        # Cross-entropy has already zeroed ignored rows. Reduce directly
+        # without compacting valid rows or scattering the result back.
+        if options.reduction == "none":
+            return all_losses.float()
+        return _reduce(all_losses, valid, options.reduction)
     valid_weights = None if flat_weights is None else flat_weights[valid]
-    return _reduce(losses, valid, options.reduction, valid_weights)
+    return _reduce(all_losses[valid], valid, options.reduction, valid_weights)
 
 
 def _liger_fused_linear_cross_entropy(
@@ -363,8 +407,11 @@ def _liger_fused_linear_cross_entropy(
         raise ValueError("liger_fused currently requires lm_head_bias=False")
     flat_hidden = hidden.reshape(-1, hidden.size(-1))
     flat_targets = targets.reshape(-1)
-    loss_hidden = flat_hidden[valid]
-    loss_targets = flat_targets[valid]
+    # The two inputs use the same supervised rows. Compact once to avoid a
+    # second dynamic nonzero and its host synchronization on CUDA.
+    selected_rows = valid.nonzero().flatten()
+    loss_hidden = flat_hidden.index_select(0, selected_rows)
+    loss_targets = flat_targets.index_select(0, selected_rows)
     if preproject is not None:
         loss_hidden = preproject(loss_hidden)
     loss_weight = (

@@ -23,8 +23,13 @@ import torch.distributed as dist
 import wandb
 
 from nanochat.runtime.async_checkpoint import AsyncCheckpointManager
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.runtime.base_resume import validate_base_resume_loop_state
-from nanochat.data_loaders.base_data_mix import load_base_data_mix
+from nanochat.data_loaders.base_data_mix import load_base_data_mix, summarize_packed_targets
 from nanochat.runtime.checkpoint_manager import (
     BEST_DISTRIBUTED_POINTER_FILENAME,
     BEST_LEGACY_POINTER_FILENAME,
@@ -87,14 +92,17 @@ from nanochat.fingerprints import (
     build_training_data_stream_identity,
     validate_training_data_stream_identity,
 )
-from nanochat.model.flash_attention import explain_attention_backend
+from nanochat.model.flash_attention import attention_backend
 from nanochat.model.gpt import GPT
 from nanochat.model.gpt_components import bf16_linear_autocast_step, enable_bf16_linear_autocast
 from nanochat.model.gpt_config import GPTConfig
-from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
+from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer, optimizer_parameter_names
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
+    add_training_attention_argument,
     apply_base_training_hardware_defaults,
+    configure_training_attention,
+    validate_training_attention,
 )
 from tasks.loss_eval import evaluate_bpb, token_bytes_to_tensor
 from nanochat.memory_report import (
@@ -147,6 +155,7 @@ from nanochat.runtime.training_runtime import (
     nonfinite_grad_flag,
     optional_finite_float,
     reduce_mean_and_any,
+    synchronize_training_step,
 )
 from nanochat.runtime.training_runtime import (
     require_finite_float as require_resume_counter_number,
@@ -188,7 +197,7 @@ parser.add_argument(
     "--hardware-preset",
     default="off",
     choices=HARDWARE_PRESETS,
-    help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+    help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
 )
 parser.add_argument(
     "--bf16-linear-autocast",
@@ -206,7 +215,7 @@ parser.add_argument(
     "--compile",
     action=argparse.BooleanOptionalAction,
     default=False,
-    help="compile the model with torch.compile; A800/A100 hardware presets default to compile unless --no-compile is provided",
+    help="compile the model with torch.compile; CUDA hardware presets default to compile unless --no-compile is provided",
 )
 parser.add_argument(
     "--compile-mode",
@@ -214,6 +223,13 @@ parser.add_argument(
     default="default",
     help="torch.compile mode; reduce-overhead uses CUDA graphs when eligible",
 )
+parser.add_argument(
+    "--compile-optimizer",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help="compile Muon updates independently; by default follow --compile",
+)
+add_training_attention_argument(parser)
 parser.add_argument(
     "--gradient-sync",
     choices=GRADIENT_SYNC_MODES,
@@ -459,10 +475,10 @@ parser.add_argument(
     "--loss-impl",
     type=str,
     default="full",
-    choices=["full", "chunked", "liger_fused"],
+    choices=["full", "chunked", "chunked_global", "liger_fused"],
     help=(
-        "cross-entropy implementation; chunked lowers peak LM-head memory at a "
-        "throughput cost, and liger_fused requires optional liger-kernel"
+        "cross-entropy implementation; chunked_global is experimental and reduces "
+        "per-token losses once after projection; liger_fused requires optional liger-kernel"
     ),
 )
 parser.add_argument(
@@ -742,6 +758,21 @@ parser.add_argument(
     help="number of train batches to prefetch when --async-dataloader is enabled",
 )
 parser.add_argument(
+    "--dataloader-cuda-stream",
+    action="store_true",
+    help="experimentally run async prefetch copies on a separate CUDA stream on one GPU",
+)
+parser.add_argument(
+    "--training-timing-sync",
+    choices=("device", "consumer"),
+    default="device",
+    help="with dedicated CUDA prefetch, optionally fence only the training consumer stream",
+)
+parser.add_argument(
+    "--fp16-overflow-action", choices=("stop", "skip"), default="stop",
+    help="on single-GPU FP16, optionally drop a finite-loss batch whose scaled gradients overflow",
+)
+parser.add_argument(
     "--dataloader-tokenizer-threads",
     type=int,
     default=4,
@@ -853,11 +884,22 @@ def main(resources):
         )
     args.activation_checkpointing = args.activation_checkpointing_mode != "none"
     provisional_device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+    configure_training_attention(args, parser, device_type=provisional_device_type, resources=resources)
+    if COMPUTE_DTYPE == torch.float16 and provisional_device_type != "cuda":
+        parser.error("float16 BASE training requires CUDA; use float32 on CPU/MPS")
     hardware_defaults = apply_base_training_hardware_defaults(
         args,
         cli_flags=cli_flags,
         device_type=provisional_device_type,
     )
+    if args.dataloader_cuda_stream and (
+        provisional_device_type != "cuda" or not args.async_dataloader
+    ):
+        parser.error("--dataloader-cuda-stream requires CUDA and --async-dataloader")
+    if args.training_timing_sync == "consumer" and (
+        not args.dataloader_cuda_stream or args.distributed_backend == "fsdp2"
+    ):
+        parser.error("--training-timing-sync=consumer requires non-FSDP2 --dataloader-cuda-stream")
 
     if not args.data_audit_report and not args.allow_unaudited_data:
         parser.error(
@@ -880,17 +922,16 @@ def main(resources):
 
 
     fsdp2_enabled = args.distributed_backend == "fsdp2"
+    if args.fp16_overflow_action == "skip" and (
+        COMPUTE_DTYPE != torch.float16 or provisional_device_type != "cuda" or fsdp2_enabled
+    ):
+        parser.error("--fp16-overflow-action=skip requires single-GPU FP16 BASE without FSDP2")
     resume_selectors = (
         int(args.resume_from_step != -1) + int(args.resume_latest) + int(args.resume_best)
     )
     if resume_selectors > 1:
         parser.error("--resume-from-step, --resume-latest, and --resume-best are mutually exclusive")
     resuming = resume_selectors == 1
-    if resuming and COMPUTE_DTYPE == torch.float16:
-        parser.error(
-            "BASE state/cursor resume is unavailable for fp16 because GradScaler state "
-            "is not checkpointed; use bf16/fp32 or start a new lineage"
-        )
     optimizer_impl_explicit = cli_option_was_provided("--optimizer-impl")
     adamw_lr_explicit = cli_option_was_provided("--adamw-lr")
     adamw_fused_explicit = cli_option_was_provided("--adamw-fused")
@@ -1291,6 +1332,10 @@ def main(resources):
         allow_cpu_distributed=fsdp2_enabled,
     )
     resources.callback(compute_cleanup)
+    if args.fp16_overflow_action == "skip" and ddp_world_size != 1:
+        parser.error("--fp16-overflow-action=skip requires single-GPU FP16 BASE")
+    if args.dataloader_cuda_stream and ddp_world_size != 1:
+        parser.error("--dataloader-cuda-stream currently requires single-GPU BASE training")
     print0(
         "Hardware preset: "
         f"requested={hardware_defaults.requested} "
@@ -1298,11 +1343,10 @@ def main(resources):
         f"applied={json.dumps(hardware_defaults.applied, sort_keys=True)}"
     )
     if hardware_defaults.required_extra is not None:
-        print0(f"Hardware dependency extra: nanochat[{hardware_defaults.required_extra}]")
+        runtime_extra = "gpu" if args.attention_backend == "sdpa" else hardware_defaults.required_extra
+        print0(f"Hardware dependency extra: nanochat[{runtime_extra}]")
     for note in hardware_defaults.notes:
         print0(f"Hardware preset note: {note}")
-    if COMPUTE_DTYPE == torch.float16 and device_type != "cuda":
-        raise SystemExit("float16 BASE training requires CUDA; use float32 on CPU/MPS")
     if args.loss_impl == "liger_fused" and device_type != "cuda":
         raise SystemExit("--loss-impl=liger_fused requires CUDA")
     requested_memory_preflight_gib = args.memory_preflight_gib
@@ -1327,7 +1371,6 @@ def main(resources):
     if not fsdp2_enabled and args.optimizer_impl == "adamw" and ddp_world_size > 1:
         raise SystemExit("Multi-rank standard AdamW requires --distributed-backend=fsdp2")
     master_process = ddp_rank == 0  # this process will do logging, checkpointing etc.
-    synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
     get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
     if device_type == "cuda":
         gpu_device_index = device.index if device.index is not None else torch.cuda.current_device()
@@ -2275,6 +2318,12 @@ def main(resources):
     else:
         model = build_model_meta(args.depth)  # 1) Build on meta device (only shapes/dtypes, no data)
 
+    training_attention_backend, attention_backend_reason = validate_training_attention(
+        args.attention_backend, model_config=model.config, device=device, dtype=COMPUTE_DTYPE
+    )
+    print0(f"Attention backend: {training_attention_backend} ({attention_backend_reason})")
+    if training_attention_backend == "torch_sdpa" and model.config.attention_pattern == "alternating_local_global":
+        print0("Local/global attention with SDPA uses an explicit dense mask.")
     model.configure_activation_checkpointing(
         args.activation_checkpointing_mode,
         interval=args.activation_checkpointing_interval,
@@ -2349,38 +2398,13 @@ def main(resources):
     model.retie_embeddings()
     model_config = model.config
     model_config_kwargs = serialize_gpt_config(model_config)
-    training_attention_backend, attention_backend_reason = explain_attention_backend(
-        device=device,
-        dtype=COMPUTE_DTYPE,
-        head_dim=model_config.n_embd // model_config.n_head,
-    )
-    # Keep the existing hardware backend field in the exact-resume contract.
-    # Log the actual mask path separately for global-token attention.
-    if model_config.attention_pattern == "local_global_tokens":
-        effective_attention_backend = "torch_sdpa"
-        print0("Attention backend: PyTorch SDPA (local_global_tokens uses an explicit dense mask)")
-    elif training_attention_backend in {"flash_attention_2", "flash_attention_3"}:
-        effective_attention_backend = training_attention_backend
-        print0(
-            f"Attention backend: {training_attention_backend.replace('_', ' ').title()} "
-            f"({attention_backend_reason})"
-        )
-    else:
-        effective_attention_backend = training_attention_backend
-        print0(f"WARNING: Attention backend is PyTorch SDPA ({attention_backend_reason})")
-        if model_config.attention_pattern == "alternating_local_global":
-            print0(
-                "WARNING: local/global attention on the SDPA fallback uses an "
-                "explicit dense mask. It changes model receptive field but does "
-                "not provide sparse-window training speedups."
-            )
-    user_config["effective_attention_backend"] = effective_attention_backend
+    user_config["effective_attention_backend"] = training_attention_backend
     user_config["attention_geometry"] = {
         "n_head": model_config.n_head,
         "n_kv_head": model_config.n_kv_head,
         "gqa_group_size": model_config.n_head // model_config.n_kv_head,
         "head_dim": model_config.n_embd // model_config.n_head,
-        "backend": effective_attention_backend,
+        "backend": training_attention_backend,
         "kv_cache_dtype": str(model.compute_dtype),
         "kv_cache_bytes_per_token": model.kv_bytes_per_token(),
     }
@@ -2433,7 +2457,8 @@ def main(resources):
             )
 
     if args.async_dataloader:
-        print0(f"Async dataloader enabled: prefetch={args.dataloader_prefetch}")
+        stream = "dedicated" if args.dataloader_cuda_stream else "default"
+        print0(f"Async dataloader enabled: prefetch={args.dataloader_prefetch}, cuda_stream={stream}")
 
     # -----------------------------------------------------------------------------
     # Compile the model
@@ -2452,7 +2477,7 @@ def main(resources):
         print0("QKV fusion: enabled (GQA-aware single projection)")
     if args.residual_init == "depth_scaled":
         print0("Residual projection initialization: depth-scaled")
-    if args.loss_impl == "chunked":
+    if args.loss_impl in {"chunked", "chunked_global"}:
         print0(
             "Checkpoint-recomputed chunked cross entropy: enabled with "
             f"{args.loss_chunk_size} token rows/chunk (not a Triton fused kernel)"
@@ -2521,6 +2546,12 @@ def main(resources):
         for name, _, _ in MUON_DECAY_FLAGS
         if getattr(args, name) is not None
     }
+    if args.compile_optimizer and args.optimizer_impl != "muon":
+        parser.error("--compile-optimizer requires --optimizer-impl=muon")
+    compile_optimizer = args.optimizer_impl == "muon" and (
+        args.compile if args.compile_optimizer is None else args.compile_optimizer
+    )
+    user_config["compile_optimizer_resolved"] = compile_optimizer
     if args.optimizer_impl == "adamw":
         if muon_decay_overrides:
             parser.error("per-group weight decay options require --optimizer-impl=muon")
@@ -2538,9 +2569,10 @@ def main(resources):
             matrix_lr=args.matrix_lr * batch_lr_scale,
             matrix_weight_decay=args.weight_decay,
             extensions=muon_extensions,
-            compile_optimizer=args.compile,
+            compile_optimizer=compile_optimizer,
             **muon_decay_overrides,
         )
+        print0(f"Muon optimizer compilation: {'enabled' if compile_optimizer else 'disabled'}")
     if fsdp2_enabled:
         validate_fsdp2_optimizer(optimizer)
     if args.optimizer_impl == "adamw":
@@ -2583,6 +2615,8 @@ def main(resources):
             world_size=ddp_world_size,
         )
     )
+    overflow_skipped_micro_batches = 0
+    overflow_skipped_updates = 0
     if resuming and isinstance(dataloader_resume_state_dict, dict):
         saved_loader_contract = dataloader_resume_state_dict.get("resume_contract")
         if isinstance(saved_loader_contract, dict):
@@ -2661,6 +2695,7 @@ def main(resources):
             enabled=args.async_dataloader,
             max_prefetch=args.dataloader_prefetch,
             name=f"base_train_prefetch_T{args.max_seq_len}",
+            cuda_prefetch_device=device if args.dataloader_cuda_stream else None,
         )
 
 
@@ -2834,6 +2869,22 @@ def main(resources):
             )
 
         expected_micro_batches = expected_consumed_micro_batches(resume_step)
+        if args.fp16_overflow_action == "skip":
+            saved_loop = meta_data.get("loop_state")
+            saved_overflow = saved_loop.get("fp16_overflow") if isinstance(saved_loop, dict) else None
+            if not isinstance(saved_overflow, dict):
+                raise ValueError("FP16 skip resume requires persisted overflow cursor counters")
+            overflow_skipped_micro_batches = require_resume_counter_int(
+                saved_overflow.get("micro_batches"), "BASE FP16 overflow micro_batches",
+            )
+            overflow_skipped_updates = require_resume_counter_int(
+                saved_overflow.get("updates"), "BASE FP16 overflow updates",
+            )
+            if not overflow_skipped_updates <= overflow_skipped_micro_batches or (
+                overflow_skipped_updates == 0 and overflow_skipped_micro_batches != 0
+            ):
+                raise ValueError("BASE FP16 overflow counters disagree")
+            expected_micro_batches += overflow_skipped_micro_batches
         resume_yield_index = require_resume_counter_int(
             dataloader_resume_state_dict.get("yield_index"),
             "BASE resume dataloader_state_dict.yield_index",
@@ -2872,10 +2923,13 @@ def main(resources):
             loss_spike_action=args.loss_spike_action,
         )
         if (
-            resume_trained_tokens * ddp_world_size
+            (resume_trained_tokens - overflow_skipped_micro_batches * target_tokens_per_micro_rank)
+            * ddp_world_size
             != resume_validated_counters["total_training_tokens_seen"]
         ):
             raise ValueError("BASE resume loop and dataloader token counters disagree")
+        if overflow_skipped_updates > resume_validated_counters["skipped_update_count"]:
+            raise ValueError("BASE FP16 overflow updates exceed the number of skipped updates")
     # Learning rate schedule (linear/cosine warmup-stable-decay). Bound
     # fixed-step defaults on short runs so warmup cannot swallow warmdown.
     warmdown_iters = warmdown_steps_for_horizon(num_iterations, args.warmdown_ratio)
@@ -2912,6 +2966,7 @@ def main(resources):
         "base_train",
         {
             "seed": args.seed,
+            **({"fp16_overflow_action": "skip"} if args.fp16_overflow_action == "skip" else {}),
             "compile": args.compile,
             "compile_mode": args.compile_mode if args.compile else None,
             "gradient_sync": args.gradient_sync if not fsdp2_enabled else None,
@@ -2921,6 +2976,9 @@ def main(resources):
             ),
             "optimizer": {
                 "implementation": args.optimizer_impl,
+                # Legacy contracts infer Muon compilation from the model setting.
+                **({"compile_optimizer": compile_optimizer}
+                   if args.optimizer_impl == "muon" and compile_optimizer != args.compile else {}),
                 "adamw_fused": args.adamw_fused,
                 "adamw_fused_resolved": bool(getattr(optimizer, "nanochat_fused", False)),
                 "experimental_muon_extensions": list(muon_extensions),
@@ -2955,6 +3013,7 @@ def main(resources):
                 "total_batch_size": total_batch_size,
                 "batch_size_schedule": format_step_value_schedule(batch_size_schedule),
                 "crop_policy": args.crop_policy,
+                # The CUDA copy stream changes scheduling only; it is recorded in user_config.
                 "async_dataloader": args.async_dataloader,
                 "dataloader_prefetch": args.dataloader_prefetch,
                 "dataloader_resume_mode": EXACT_SNAPSHOT_MODE,
@@ -3314,27 +3373,16 @@ def main(resources):
         ranked_dataloader_state = build_ranked_dataloader_state(dataloader_states)
         component_attribution = {}
         if train_shard_components is not None:
-            counts = dict.fromkeys(sorted(set(train_shard_components.values())), 0)
-            unattributed = historical = 0
-            for state in dataloader_states:
-                attribution = state["component_attribution"]
-                for name, count in attribution["target_tokens"].items():
-                    counts[name] += count
-                unattributed += attribution["unattributed_targets"]
-                historical += attribution["historical_nominal_tokens"]
-            denominator = sum(counts.values()) + unattributed
-            component_attribution["data_mix_target_tokens"] = {
-                "counts": counts,
-                "shares": {name: count / denominator for name, count in counts.items()}
-                if denominator else {},
-                "unattributed_targets": unattributed,
-                "historical_untracked_nominal_tokens": historical,
-                "denominator": denominator,
-            }
+            component_attribution["data_mix_target_tokens"] = summarize_packed_targets(
+                dataloader_states, base_data_mix["config"]["components"],
+            )
             print0(f"BASE mixture packed target tokens: {component_attribution['data_mix_target_tokens']}")
         return {
             **component_attribution,
             "step": checkpoint_step,
+            TRAINING_RANDOM_STATE_KEY: capture_training_random_state(
+                step=checkpoint_step, device=device, scaler=scaler,
+            ),
             "phase": "base_train",
             "checkpoint_kind": checkpoint_kind,
             "compute_dtype": str(COMPUTE_DTYPE),
@@ -3366,6 +3414,8 @@ def main(resources):
                 "max_in_flight": 1 if args.async_checkpoint else 0,
             },
             "optimizer_impl": args.optimizer_impl,
+            **({"adamw_parameter_names": optimizer_parameter_names(orig_model, optimizer)}
+               if args.optimizer_impl == "adamw" and not fsdp2_enabled else {}),
             "parent_checkpoint": parent_checkpoint,
             "conversion_method": conversion_method,
             "seed": args.seed,
@@ -3416,6 +3466,10 @@ def main(resources):
                 "attempted_update_count": attempted_update_count,
                 "applied_update_count": applied_update_count,
                 "skipped_update_count": skipped_update_count,
+                **({"fp16_overflow": {
+                    "micro_batches": overflow_skipped_micro_batches,
+                    "updates": overflow_skipped_updates,
+                }} if args.fp16_overflow_action == "skip" else {}),
             },
         }
 
@@ -3534,6 +3588,7 @@ def main(resources):
             "model_tag": output_dirname,
             "device_type": device_type,
             "world_size": ddp_world_size,
+            "training_timing_sync": args.training_timing_sync if device_type == "cuda" else None,
             "seed": args.seed,
             "resume_from_step": args.resume_from_step if resuming else None,
             "data_fingerprint": training_data_fingerprint,
@@ -3589,6 +3644,8 @@ def main(resources):
         print0("Asynchronous FSDP2 checkpoint writing enabled (one in-flight save)")
 
     # Go!
+    restored_random_state = resuming and restore_training_random_state(meta_data, device=device, scaler=scaler)
+    retrying_after_overflow = False
     while True:
         last_step = (
             early_stop_triggered or step >= num_iterations
@@ -3599,7 +3656,13 @@ def main(resources):
         pending_fsdp_best_value = None
 
         # once in a while: evaluate the val bpb (all ranks participate)
-        eval_due = args.eval_every > 0 and (
+        resumed_without_update = resuming and step == args.resume_from_step
+        boundary_already_evaluated = retrying_after_overflow or (restored_random_state and resumed_without_update)
+        # Legacy best is written after BPB and before the auxiliary evaluations.
+        auxiliary_eval_due = not retrying_after_overflow and (
+            not boundary_already_evaluated or resume_checkpoint_selector == "best"
+        )
+        eval_due = not boundary_already_evaluated and args.eval_every > 0 and (
             last_step or (step % args.eval_every == 0 and (step > 0 or args.eval_at_start))
         )
         if eval_due:
@@ -3701,7 +3764,7 @@ def main(resources):
         # once in a while: estimate the CORE metric (all ranks participate)
         # use the original uncompiled model because the inputs keep changing shape
         results = {}
-        if args.core_metric_every > 0 and (
+        if auxiliary_eval_due and args.core_metric_every > 0 and (
             (last_step and args.final_core_metric)
             or (not last_step and step > 0 and step % args.core_metric_every == 0)
         ):
@@ -3733,7 +3796,8 @@ def main(resources):
         # once in a while: sample from the model (only on master process)
         # use the original uncompiled model because the inputs keep changing shape
         if (
-            args.sample_every > 0
+            auxiliary_eval_due
+            and args.sample_every > 0
             and (fsdp2_enabled or master_process)
             and (
                 (last_step and args.final_sample)
@@ -3751,25 +3815,25 @@ def main(resources):
                 "如果 5x + 3 = 13，那么 x 等于",
             ]
             engine = Engine(orig_model, tokenizer)  # use orig_model to avoid recompilation
-            for prompt in prompts:
-                tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
-                tokens, sample_budget = fit_bos_sample(tokens, orig_model.config.sequence_len, 16)
-                sample, _ = engine.generate_batch(
-                    tokens, num_samples=1, max_tokens=sample_budget, temperature=0,
-                )
-                print0(tokenizer.decode(sample[0]))
+            # The external FA2 wrapper only supports full-context attention.
+            sample_backend = "sdpa" if args.attention_backend == "fa2" else args.attention_backend
+            with attention_backend(sample_backend):
+                for prompt in prompts:
+                    tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
+                    tokens, sample_budget = fit_bos_sample(tokens, orig_model.config.sequence_len, 16)
+                    sample, _ = engine.generate_batch(
+                        tokens, num_samples=1, max_tokens=sample_budget, temperature=0,
+                    )
+                    print0(tokenizer.decode(sample[0]))
             model.train()
 
-        # A loaded selector is an immutable commit. An evaluation immediately after
-        # resume may update the best pointer or trigger stopping, but must not rewrite
-        # the already committed numeric checkpoint before another optimizer update.
-        resumed_without_update = resuming and step == args.resume_from_step
+        # A loaded numeric selector is immutable until another optimizer update.
         # A first-update loss-spike stop leaves ``step == 0`` and intentionally
         # rewinds the durable dataloader cursor to its pre-batch value (``None``).
         # There is no changed model state worth checkpointing, and attempting to
         # build ranked loader metadata from that empty cursor would fail. Numeric
         # training checkpoints therefore begin only after one applied update.
-        regular_save_due = step > 0 and not resumed_without_update and (
+        regular_save_due = step > 0 and not resumed_without_update and not retrying_after_overflow and (
             last_step or (args.save_every > 0 and step % args.save_every == 0)
         )
         if fsdp2_enabled and pending_fsdp_best_value is not None:
@@ -3811,7 +3875,7 @@ def main(resources):
         # -------------------------------------------------------------------------
         # single training step
         # evaluate the gradient
-        synchronize()
+        synchronize_training_step(device, scope=args.training_timing_sync)
         t0 = time.time()
         # The loader publishes a fresh state object for every yielded batch. In
         # exact-snapshot mode its potentially large token documents are immutable
@@ -3863,6 +3927,11 @@ def main(resources):
             if args.bf16_linear_autocast:
                 step_context.enter_context(bf16_linear_autocast_step(device_type))
             for micro_step in range(grad_accum_steps):
+                if dataloader_pending_state_dict is None:
+                    data_t0 = time.time()
+                    with op_profiler.record("data/next_batch"):
+                        x, y, dataloader_pending_state_dict = next(train_loader)
+                    data_wait_time += time.time() - data_t0
                 if batch_digest is not None:
                     for tensor in (x, y):
                         contiguous = tensor.detach().contiguous().cpu()
@@ -3942,14 +4011,18 @@ def main(resources):
                         scaler.scale(loss).backward()
                     else:
                         loss.backward()
-                data_t0 = time.time()
                 # The state attached to x/y becomes resumable only after this batch
-                # has actually participated in backward. This avoids skipping a
-                # prefetched-but-unconsumed batch at checkpoint boundaries.
-                with op_profiler.record("data/next_batch"):
-                    dataloader_state_dict = dataloader_pending_state_dict
-                    x, y, dataloader_pending_state_dict = next(train_loader)
-                data_wait_time += time.time() - data_t0
+                # has participated in backward.
+                dataloader_state_dict = dataloader_pending_state_dict
+                if args.dataloader_cuda_stream and micro_step == grad_accum_steps - 1:
+                    # Dequeueing now would submit the next update's ready event to
+                    # this stream before the optimizer and timing fence.
+                    x = y = dataloader_pending_state_dict = None
+                else:
+                    data_t0 = time.time()
+                    with op_profiler.record("data/next_batch"):
+                        x, y, dataloader_pending_state_dict = next(train_loader)
+                    data_wait_time += time.time() - data_t0
         batch_fingerprint = "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
         nominal_local_tokens = target_tokens_per_micro_rank * grad_accum_steps
         if variable_loss_denominator:
@@ -4013,6 +4086,35 @@ def main(resources):
                     f"loss spike: raw={largest_spike_loss:.6g}, ratio={args.loss_spike_ratio:g}"
                 )
                 print0(f"Loss-spike guard stopping before optimizer update: {stop_reason}")
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            found_inf_values = list(scaler._found_inf_per_device(optimizer).values())
+            if (
+                args.fp16_overflow_action == "skip"
+                and any(value.item() != 0.0 for value in found_inf_values)
+                and not bool(loss_nonfinite | ~torch.isfinite(train_loss))
+                and not (found_loss_spike and args.loss_spike_action == "stop")
+            ):
+                previous_scale = scaler.get_scale()
+                scaler.update()
+                scale = scaler.get_scale()
+                if not math.isfinite(scale) or not 0 < scale < previous_scale:
+                    raise FloatingPointError("FP16 overflow cannot reduce GradScaler to a positive finite scale")
+                model.zero_grad(set_to_none=True)
+                skipped_update_count += 1
+                overflow_skipped_micro_batches += grad_accum_steps
+                overflow_skipped_updates += 1
+                retrying_after_overflow = True
+                profile.write(
+                    "train_update_skipped", step=step, reason="fp16_overflow",
+                    attempted_update_count=attempted_update_count,
+                    applied_update_count=applied_update_count,
+                    skipped_update_count=skipped_update_count,
+                    consumed_micro_batches=dataloader_state_dict["yield_index"],
+                    batch_fingerprint=batch_fingerprint, grad_scale=scale,
+                )
+                op_profiler.step()
+                continue
         # step the optimizer
         lrm = get_lr_multiplier(step)
         schedule_position = get_schedule_position(step)
@@ -4024,7 +4126,6 @@ def main(resources):
                 group["momentum"] = muon_momentum
                 group["weight_decay"] = muon_weight_decay
         if scaler is not None:
-            scaler.unscale_(optimizer)
             gradients_are_synchronized = (
                 synchronize_legacy_gradients_for_clipping() if args.grad_clip_norm > 0 else False
             )
@@ -4041,7 +4142,6 @@ def main(resources):
             # In distributed training, all ranks must agree on whether to skip the step.
             # Each rank may independently encounter inf/nan gradients, so we all-reduce
             # the found_inf flag (MAX = if any rank found inf, all ranks skip).
-            found_inf_values = list(scaler._found_inf_per_device(optimizer).values())
             if found_nonfinite:
                 for value in found_inf_values:
                     value.fill_(1.0)
@@ -4110,8 +4210,10 @@ def main(resources):
             )
             continue
         applied_update_count += 1
+        retrying_after_overflow = False
         train_loss_f = train_loss.item()  # .item() is a CPU-GPU sync point
-        synchronize()
+        synchronize_training_step(device, scope=args.training_timing_sync)
+        update_finished_monotonic = time.perf_counter() if will_log_train_profile else None
         t1 = time.time()
         dt = t1 - t0
         total_training_tokens_seen = scheduled_value_sum(
@@ -4181,6 +4283,7 @@ def main(resources):
                 max_token_loss_weight=args.max_token_loss_weight,
                 lrm=lrm,
                 optimizer_group_lrs=optimizer_group_lrs,
+                update_finished_monotonic=update_finished_monotonic,
                 dt_sec=dt,
                 data_wait_sec=data_wait_time,
                 compute_time_sec=compute_time_sec,

@@ -68,6 +68,55 @@ class TestTokenizer:
         return set()
 
 
+def test_staggered_benchmark_reports_prefix_queue_and_page_metrics():
+    args = SimpleNamespace(
+        warmup=1, iterations=2, max_new_tokens=5, seed=42,
+        requests_per_iteration=5, request_interval_ms=0.25, short_prompt_tokens=4,
+        prefix_cache="partial", prefix_prime_tokens=2, temperature=0.7, top_k=4, top_p=0.9,
+        raw_samples=True,
+    )
+    with ContinuousBatchingEngine(
+        make_tiny_model(), TestTokenizer(), max_batch_size=2, page_size=4, num_pages=16,
+        prefill_chunk_size=2, hybrid_batching=True, prefix_cache_entries=4, record_kv_usage=True,
+    ) as engine:
+        routes = set()
+        row = benchmark_variant(engine, [1, 2, 3, 4, 5, 6], batch_size=2, args=args, device="cpu", routes=routes)
+    assert row["requests"] == row["ttft_samples"] == row["queue_time_samples"] == row["stream_request_latency_samples"] == 10
+    assert row["itl_samples"] == 40
+    assert row["generated_tokens"] == 50
+    assert row["prefix_longest_hits"] >= 2
+    assert row["requests_per_sec"] > 0
+    assert 0 <= row["queue_time_p50_sec"] <= row["queue_time_p99_sec"]
+    assert all(latency >= queue for latency, queue in zip(
+        row["raw_seconds"]["stream_request_latency"], row["raw_seconds"]["queue_time"], strict=True
+    ))
+    assert row["runtime_stats"]["kv_peak_allocated_pages"] > 0
+    assert row["runtime_stats"]["kv_peak_active_fragmentation_tokens"] > 0
+    assert "paged_sdpa" in routes
+
+
+def test_batched_greedy_preserves_order_ties_and_rng(monkeypatch):
+    monkeypatch.setenv("NANOCHAT_ENABLE_BATCHED_GREEDY", "1")
+    logits = torch.tensor([[0.0, 4.0, 4.0, -1.0], [0.0, 0.0, 2.0, -1.0]])
+    requests = [
+        SimpleNamespace(
+            phase="decode", cancelled=Event(), temperature=0.0, logits_softcap=0.0,
+            repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0,
+            top_k=1, top_p=0.8, current_tokens=[], rng=torch.Generator().manual_seed(seed),
+        )
+        for seed in (42, 43)
+    ]
+    with ContinuousBatchingEngine(make_tiny_model(), TestTokenizer()) as engine:
+        before = [request.rng.get_state() for request in requests]
+        assert engine._sample_decode_rows(requests, logits) == [1, 2]
+        assert all(torch.equal(state, request.rng.get_state()) for state, request in zip(before, requests, strict=True))
+        requests[0].cancelled.set()
+        requests[1].temperature = 0.8
+        expected = engine._sample_tensor(requests[1], logits[1]).item()
+        requests[1].rng.set_state(before[1])
+        assert engine._sample_decode_rows(requests, logits) == [None, expected]
+
+
 def make_tiny_model():
     model = GPT(
         GPTConfig(

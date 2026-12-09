@@ -4,6 +4,7 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import torch
 
 from nanochat.data_loaders import dataloader
 
@@ -101,6 +102,39 @@ def test_filters_raw_batches_without_altering_valid_text_or_positions(tmp_path):
             "empty_batch_count": 1,
         }
         assert next(batches)[1][2] == 2
+
+
+def test_base_component_shares_measure_packed_targets_and_resume(tmp_path):
+    short = tmp_path / "shard_00000.parquet"
+    long = tmp_path / "shard_00001.parquet"
+    pq.write_table(pa.table({"text": ["a"] * 3}), short)
+    pq.write_table(pa.table({"text": ["b" * 21] * 3}), long)
+    paths = [str(short), str(long)]
+
+    def open_batches(resume=None):
+        return closing(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            RecordingTokenizer(), B=1, T=9, split="train", device="cpu",
+            tokenizer_batch_size=1, buffer_size=3, parquet_paths=paths,
+            parquet_path_weights=[1, 1], data_order_seed=42,
+            parquet_components={paths[0]: "short", paths[1]: "long"},
+            resume_state_dict=resume,
+        ))
+
+    with open_batches() as batches:
+        supervised = 0
+        for _ in range(12):
+            _, targets, state = next(batches)
+            supervised += (targets != -1).sum().item()
+        counts = state["component_attribution"]["target_tokens"]
+        assert 0 < counts["short"] < counts["long"]
+        assert sum(counts.values()) == supervised
+        expected_x, expected_y, expected_state = next(batches)
+        expected_x, expected_y = expected_x.clone(), expected_y.clone()
+    with open_batches(state) as batches:
+        actual_x, actual_y, actual_state = next(batches)
+        assert torch.equal(actual_x, expected_x)
+        assert torch.equal(actual_y, expected_y)
+        assert actual_state["component_attribution"] == expected_state["component_attribution"]
 
 
 def test_packer_never_tokenizes_empty_batches_and_counts_only_kept_tokens(tmp_path):

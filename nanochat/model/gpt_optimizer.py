@@ -165,6 +165,12 @@ def _mark_initial_lrs(optimizer):
     return optimizer
 
 
+def optimizer_parameter_names(model, optimizer):
+    """Bind serialized optimizer slots to model parameters at save time."""
+    names = {id(parameter): name for name, parameter in model.named_parameters()}
+    return [[names[id(parameter)] for parameter in group["params"]] for group in optimizer.param_groups]
+
+
 def build_adamw_optimizer(
     model,
     *,

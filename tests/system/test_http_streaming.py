@@ -118,6 +118,97 @@ def _events(response):
             yield json.loads(value)
 
 
+def _post_json(server, path, payload):
+    connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+    try:
+        connection.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("path", ["/chat", "/v1/chat/completions"])
+def test_http_self_consistency_returns_one_winner_and_counts_all_tokens(running_server, monkeypatch, path):
+    server, engine = running_server
+    calls = []
+
+    def complete(tokens, *, num_samples, include_terminal_tokens=False, **kwargs):
+        calls.append((num_samples, include_terminal_tokens, kwargs))
+        tails = [[], [49], [50, 51], [52] * kwargs["max_tokens"], [49]]
+        assert num_samples == len(tails)
+        if include_terminal_tokens:
+            for index, tail in enumerate(tails):
+                if index != 3:
+                    tail.append(server.tokenizer.get_eos_token_id())
+        return [tokens + tail for tail in tails], None
+
+    monkeypatch.setattr(engine, "generate_batch", complete)
+    prompt = {"prompt": "Solve"} if path == "/chat" else {"messages": [{"role": "user", "content": "Solve"}]}
+    status, payload = _post_json(server, path, {**prompt, "self_consistency": True})
+    assert status == 200 and payload["answer"] == "1"
+    assert payload["self_consistency"] == {
+        "enabled": True, "sample_count": 5, "valid_sample_count": 3, "invalid_sample_count": 2,
+        "truncated_sample_count": 1,
+        "winning_count": 2, "agreement_rate": 0.4, "min_agreement": 0.6, "consensus": False,
+        "selected_index": 1, "answer_extraction_mode": "full_response",
+    }
+    assert calls[0][:2] == (5, True) and calls[0][2]["temperature"] == 0.7
+    total = server.max_tokens + 8
+    if path == "/chat":
+        assert payload["response"] == "1" and payload["completion_tokens"] == total
+        assert server.sessions[payload["session_id"]].conversation_messages[-1]["content"] == "1"
+    else:
+        assert len(payload["choices"]) == 1 and payload["choices"][0]["finish_reason"] == "stop"
+        assert payload["choices"][0]["message"]["content"] == "1"
+        assert payload["usage"]["completion_tokens"] == total
+        assert payload["usage"]["total_tokens"] == payload["usage"]["prompt_tokens"] + total
+        assert payload["nanochat"]["sampling_identity"]["sampling"]["num_samples"] == 5
+
+
+@pytest.mark.parametrize("path", ["/chat", "/v1/chat/completions"])
+def test_http_no_winner_returns_null_answer_and_no_turn(running_server, monkeypatch, path):
+    server, engine = running_server
+    monkeypatch.setattr(engine, "generate_batch", lambda tokens, **kw: ([tokens] * kw["num_samples"], None))
+    prompt = {"prompt": "Solve"} if path == "/chat" else {"messages": [{"role": "user", "content": "Solve"}]}
+    status, payload = _post_json(server, path, {**prompt, "self_consistency": True, "session_id": "empty-vote"})
+    assert status == 200 and payload["answer"] is None
+    assert payload["self_consistency"]["selected_index"] is None
+    assert not server.sessions["empty-vote"].conversation_messages
+    if path == "/chat":
+        assert payload["response"] is None
+    else:
+        assert payload["choices"] == []
+
+
+def test_openai_keeps_independent_n_with_voting_disabled(running_server, monkeypatch):
+    server, engine = running_server
+
+    def complete(tokens, *, num_samples, **kwargs):
+        assert num_samples == 2 and "include_terminal_tokens" not in kwargs
+        return [tokens + [49], tokens + [50]], None
+
+    monkeypatch.setattr(engine, "generate_batch", complete)
+    status, payload = _post_json(server, "/v1/chat/completions", {
+        "messages": [{"role": "user", "content": "Solve"}], "n": 2, "self_consistency": False,
+    })
+    assert status == 200 and "self_consistency" not in payload
+    assert [choice["message"]["content"] for choice in payload["choices"]] == ["1", "2"]
+    assert payload["usage"]["completion_tokens"] == 4
+
+
+@pytest.mark.parametrize("extra", [
+    {"n": 2}, {"stream": True}, {"response_format": {"type": "json_object"}}, {"temperature": 0},
+    {"self_consistency_samples": 1}, {"self_consistency_min_agreement": -1},
+])
+def test_openai_rejects_self_consistency_conflicts(running_server, extra):
+    server, _engine = running_server
+    status, _payload = _post_json(server, "/v1/chat/completions", {
+        "messages": [{"role": "user", "content": "Solve"}], "self_consistency": True, **extra,
+    })
+    assert status == 400
+
+
 def test_package_digest_is_exposed_in_health(running_server):
     server, _ = running_server
     server.deployment_artifact_sha256 = "sha256:" + "a" * 64

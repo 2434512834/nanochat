@@ -7,6 +7,24 @@ from data.sft.audit_dialogue_corpus import Source, run
 from tasks.local_sft import LocalSFT
 
 
+def test_near_review_reads_raw_lccc_json(tmp_path):
+    source = tmp_path / "LCCC-base_test.json"
+    source.write_text(
+        json.dumps([["今天天气怎么样？", "今天阳光充足。"]], ensure_ascii=False), encoding="utf-8"
+    )
+    report_dir = tmp_path / "near"
+
+    status = audit_dialogue_corpus.main([
+        "near", "--source", "lccc", "test", str(source), "--report-dir", str(report_dir)
+    ])
+
+    report = json.loads((report_dir / "near_report.json").read_text(encoding="utf-8"))
+    assert status == 1
+    assert report["scope"] == "supplied_raw_sources"
+    assert report["counters"]["rows"] == 1
+    assert report["near_duplicate_gate"] == "BLOCKED"
+
+
 class Tokenizer:
     semantic_fingerprint = "test-renderer"
 

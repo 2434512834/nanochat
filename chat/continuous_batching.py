@@ -8,6 +8,7 @@ mutations happen only on the background worker thread.
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import deque
 from collections.abc import Iterable
@@ -21,6 +22,7 @@ import torch
 
 from chat.engine import sample_next_token
 from chat.kv_cache import KVPagePool, PagedKVBatchView, PagePoolExhausted, PrefixKVCache
+from chat.windowed_kv_cache import WindowedKVPagePool, WindowedPagedKVBatchView
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.model.flash_attention import supports_ragged_kv_queries
 
@@ -67,6 +69,7 @@ class _Request:
     generated: int = 0
     phase: str = "pending"
     submitted_at: float | None = None
+    admitted_at: float | None = None
     finished_at: float | None = None
     admission_barrier: Event | None = None
 
@@ -140,6 +143,8 @@ class ContinuousBatchingEngine:
         prefix_cache_namespace=None,
         batch_token_budget=None,
         hybrid_batching=False,
+        local_kv_pages=None,
+        record_kv_usage=False,
     ):
         for name, value in (
             ("max_batch_size", max_batch_size),
@@ -166,6 +171,8 @@ class ContinuousBatchingEngine:
             raise TypeError("hybrid_batching must be a boolean")
         if not isinstance(record_decode_events, bool):
             raise TypeError("record_decode_events must be a boolean")
+        if not isinstance(record_kv_usage, bool):
+            raise TypeError("record_kv_usage must be a boolean")
 
         self.model = model
         self.tokenizer = tokenizer
@@ -175,6 +182,8 @@ class ContinuousBatchingEngine:
         self.hybrid_batching = hybrid_batching
         self.kv_cache_dtype = kv_cache_dtype
         self.record_decode_events = record_decode_events
+        self.record_kv_usage = record_kv_usage
+        self.batched_greedy = os.environ.get("NANOCHAT_ENABLE_BATCHED_GREEDY") == "1"
         self.prefix_cache_namespace = prefix_cache_namespace
         self.device = torch.device(model.get_device())
         self.compute_dtype = getattr(model, "compute_dtype", COMPUTE_DTYPE)
@@ -184,15 +193,21 @@ class ContinuousBatchingEngine:
         ):
             raise TypeError("model.compute_dtype must be a floating-point torch.dtype")
         config = model.config
-        self.pool = KVPagePool(
-            num_layers=config.n_layer,
-            num_pages=num_pages,
-            page_size=page_size,
-            num_kv_heads=config.n_kv_head,
-            head_dim=config.n_embd // config.n_head,
-            device=self.device,
-            dtype=self.compute_dtype,
-        )
+        if local_kv_pages is None:
+            self.pool = KVPagePool(
+                num_layers=config.n_layer,
+                num_pages=num_pages,
+                page_size=page_size,
+                num_kv_heads=config.n_kv_head,
+                head_dim=config.n_embd // config.n_head,
+                device=self.device,
+                dtype=self.compute_dtype,
+            )
+        else:
+            self.pool = WindowedKVPagePool(
+                model, num_pages=num_pages, local_num_pages=local_kv_pages,
+                page_size=page_size, device=self.device, dtype=self.compute_dtype,
+            )
         self.prefix_cache = PrefixKVCache(self.pool, max_entries=prefix_cache_entries)
         self._pending = Queue(maxsize=max_pending_requests)
         self._stop = Event()
@@ -231,6 +246,8 @@ class ContinuousBatchingEngine:
             "decode_events": [],
             "worker_thread_id": None,
         }
+        if self.record_kv_usage:
+            self._stats.update(kv_peak_allocated_pages=0, kv_peak_active_fragmentation_tokens=0)
         self._terminal_tokens, self._penalty_exempt_tokens = self._token_sets()
         self._worker = Thread(
             target=self._worker_main, name="nanochat-continuous-batcher", daemon=True
@@ -291,6 +308,9 @@ class ContinuousBatchingEngine:
         result["batch_token_budget"] = self.batch_token_budget
         result["pending_requests"] = self._pending.qsize()
         result["pool_allocated_pages"] = self.pool.allocated_pages
+        if isinstance(self.pool, WindowedKVPagePool):
+            result["local_kv_allocated_pages"] = self.pool.local_pool.allocated_pages
+            result["local_kv_capacity_pages"] = self.pool.local_pool.num_pages
         result["kv_cache_dtype"] = self.kv_cache_dtype
         result["kv_cache_storage_bytes"] = self.pool.storage_nbytes
         result["kv_cache_scale_bytes"] = self.pool.scale_nbytes
@@ -509,22 +529,32 @@ class ContinuousBatchingEngine:
         include_terminal_tokens=False,
         stop_token_ids=None,
         on_stream_event=None,
+        on_queue_time=None,
+        request_interval_sec=0.0,
         **kwargs,
     ):
         """Generate independently seeded streams, including for different prompt lengths.
 
         The optional observer receives (row, submitted_at, event_at, finished)
         for worker emissions of returned tokens and request completion.
+        ``on_queue_time`` receives (row, seconds) at request completion.
+        A positive interval submits independent rows against a monotonic clock.
         """
         if on_stream_event is not None and not callable(on_stream_event):
             raise TypeError("on_stream_event must be callable")
+        if on_queue_time is not None and not callable(on_queue_time):
+            raise TypeError("on_queue_time must be callable")
+        if not math.isfinite(request_interval_sec) or request_interval_sec < 0:
+            raise ValueError("request_interval_sec must be finite and non-negative")
+        if not isinstance(token_rows, (list, tuple)) or not token_rows:
+            raise ValueError("token_rows must be a non-empty sequence")
         if not isinstance(include_terminal_tokens, bool):
             raise TypeError("include_terminal_tokens must be bool")
         call_kwargs = dict(kwargs)
         base_seed = call_kwargs.pop("seed", 42)
         if isinstance(base_seed, bool) or not isinstance(base_seed, int):
             raise TypeError("seed must be an integer")
-        handles = self.submit_batch(
+        handles = [] if request_interval_sec else self.submit_batch(
             token_rows,
             seed=base_seed,
             stop_token_ids=stop_token_ids,
@@ -534,6 +564,7 @@ class ContinuousBatchingEngine:
         masks = [[0] * len(tokens) for tokens in token_rows]
         pending = set(range(len(handles)))
         terminal_seen = set()
+        arrival_started = time.perf_counter()
 
         def consume(index, message):
             self._wake_worker.set()
@@ -542,6 +573,8 @@ class ContinuousBatchingEngine:
                 pending.discard(index)
                 if on_stream_event is not None:
                     on_stream_event(index, handle.submitted_at, handle._request.finished_at, True)
+                if on_queue_time is not None and handle._request.admitted_at is not None:
+                    on_queue_time(index, handle._request.admitted_at - handle.submitted_at)
                 return
             if isinstance(message, _ErrorMessage):
                 raise message.error
@@ -562,7 +595,19 @@ class ContinuousBatchingEngine:
             # Drain every row together. Sequentially exhausting one handle
             # lets all other rows accumulate output and makes a nominally
             # batched request look serial to the caller.
-            while pending:
+            while pending or len(handles) < len(token_rows):
+                if len(handles) < len(token_rows):
+                    index = len(handles)
+                    next_arrival = arrival_started + index * request_interval_sec
+                    if next_arrival <= time.perf_counter():
+                        handles.append(self.submit(
+                            list(token_rows[index]), seed=base_seed + index * 1_000_003,
+                            stop_token_ids=stop_token_ids, **call_kwargs,
+                        ))
+                        pending.add(index)
+                    elif not pending:
+                        time.sleep(max(0.0, next_arrival - time.perf_counter()))
+                        continue
                 made_progress = False
                 for index in tuple(pending):
                     try:
@@ -573,8 +618,12 @@ class ContinuousBatchingEngine:
                     made_progress = True
                 if not made_progress:
                     index = next(iter(pending))
+                    timeout = 0.01
+                    if len(handles) < len(token_rows):
+                        next_arrival = arrival_started + len(handles) * request_interval_sec
+                        timeout = min(timeout, max(0.0, next_arrival - time.perf_counter()))
                     try:
-                        message = handles[index]._request.output.get(timeout=0.01)
+                        message = handles[index]._request.output.get(timeout=timeout)
                     except Empty:
                         continue
                     consume(index, message)
@@ -637,6 +686,7 @@ class ContinuousBatchingEngine:
         if request.cancelled.is_set():
             self._finish(request, cancelled=True)
             return
+        request.admitted_at = time.perf_counter()
         if request.max_tokens == 0:
             self._finish(request)
             return
@@ -694,10 +744,15 @@ class ContinuousBatchingEngine:
         append_lengths=None,
         logits_row_indices=None,
     ):
-        batch = PagedKVBatchView([request.kv_handle for request in requests])
+        batch_view = (
+            WindowedPagedKVBatchView if isinstance(self.pool, WindowedKVPagePool) else PagedKVBatchView
+        )
+        batch = batch_view([request.kv_handle for request in requests])
         append_lengths = ids.size(1) if append_lengths is None else append_lengths
         batch.prepare_append(append_lengths)
         try:
+            if self.record_kv_usage:
+                self._measure_kv_usage()
             prepare_context = getattr(self.model, "prepare_context", None)
             if callable(prepare_context):
                 prepare_context(batch.get_required_position(ids.size(1)))
@@ -718,6 +773,32 @@ class ContinuousBatchingEngine:
             if any(request.kv_handle.pending is not None for request in requests):
                 batch.abort_append()
             raise
+
+    def _measure_kv_usage(self):
+        # Count shared physical pages once. Retained prefix-only pages are in
+        # total occupancy; fragmentation describes active reservations.
+        windowed = isinstance(self.pool, WindowedKVPagePool)
+        page_size = self.pool.full_pool.page_size if windowed else self.pool.page_size
+        active_pages = {}
+        for request in self._active_snapshot():
+            handle = request.kv_handle
+            if handle is None:
+                continue
+            handles = (handle.full, handle.local) if windowed else (handle,)
+            for cache in handles:
+                length = cache.length + (cache.pending.num_tokens if cache.pending is not None else 0)
+                for index, page_id in enumerate(cache.page_ids):
+                    key = (id(cache.pool), page_id)
+                    filled = min(page_size, length - index * page_size)
+                    active_pages[key] = max(active_pages.get(key, 0), filled)
+        fragmentation = len(active_pages) * page_size - sum(active_pages.values())
+        with self._stats_lock:
+            self._stats["kv_peak_allocated_pages"] = max(
+                self._stats["kv_peak_allocated_pages"], self.pool.allocated_pages
+            )
+            self._stats["kv_peak_active_fragmentation_tokens"] = max(
+                self._stats["kv_peak_active_fragmentation_tokens"], fragmentation
+            )
 
     def _evict_and_retry(self, callback):
         while True:
@@ -817,8 +898,16 @@ class ContinuousBatchingEngine:
             requests, self._last_logits(logits), decode_count=len(requests), started=decode_started
         )
 
-    def _emit_batch_tokens(self, requests, logits, *, decode_count, started, mixed=False):
-        self._bump("decode_calls")
+    def _sample_decode_rows(self, requests, logits):
+        if self.batched_greedy and len(requests) > 1 and all(
+            request.phase != "done" and not request.cancelled.is_set()
+            and request.temperature == 0.0 and request.logits_softcap == 0.0
+            and request.repetition_penalty == 1.0 and request.presence_penalty == 0.0
+            and request.frequency_penalty == 0.0
+            for request in requests
+        ):
+            # The plain greedy path consumes no RNG and already ignores top-k/p.
+            return logits.argmax(dim=-1).tolist()
         sampled = [
             self._sample_tensor(request, logits[row]) for row, request in enumerate(requests)
         ]
@@ -826,9 +915,14 @@ class ContinuousBatchingEngine:
         if not sampled_tensors and self.device.type == "cuda":
             # A fully cancelled batch has no .tolist() synchronization below.
             torch.cuda.synchronize(self.device)
-        sampled_tokens = (
+        sampled_tokens = iter(
             torch.cat(sampled_tensors, dim=0).reshape(-1).tolist() if sampled_tensors else []
         )
+        return [None if tensor is None else next(sampled_tokens) for tensor in sampled]
+
+    def _emit_batch_tokens(self, requests, logits, *, decode_count, started, mixed=False):
+        self._bump("decode_calls")
+        sampled_tokens = self._sample_decode_rows(requests, logits)
         decode_finished = time.perf_counter()
         duration = decode_finished - started
         self._bump("decode_rows", decode_count)
@@ -844,16 +938,14 @@ class ContinuousBatchingEngine:
                 "mixed": mixed,
             },
         )
-        if not sampled_tensors:
+        if all(token is None for token in sampled_tokens):
             # All rows may have been cancelled while the batched model call was
             # in flight. The next scheduler pass finalizes them as cancelled.
             return
-        token_index = 0
-        for request, token_tensor in zip(requests, sampled, strict=False):
+        for request, token in zip(requests, sampled_tokens, strict=True):
             request.decode_token = None
-            if token_tensor is not None:
-                self._emit_sampled_token(request, sampled_tokens[token_index])
-                token_index += 1
+            if token is not None:
+                self._emit_sampled_token(request, token)
 
     def _try_hybrid_batch(self, decode, prefill):
         decode_count = len(decode)

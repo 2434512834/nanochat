@@ -40,7 +40,9 @@ ROLE_KEYS = ("role", "from", "speaker", "角色", "身份")
 CONTENT_KEYS = ("content", "value", "text", "内容", "文本", "消息")
 REASONING_CONTENT_KEY = "reasoning_content"
 MESSAGE_ALIASES = set(ROLE_KEYS + CONTENT_KEYS)
-SFT_OPTION_FIELDS = {"truncation", "source"}
+COT_PROMPT_MODES = {"zero_shot", "few_shot"}
+COT_OUTPUT_FORMATS = {"freeform", "structured"}
+SFT_OPTION_FIELDS = {"truncation", "source", "problem_id", "cot_prompt_mode", "cot_output_format"}
 INPUT_KEYS = ("input", "输入", "上下文", "context")
 INSTRUCTION_KEYS = ("instruction", "指令", "任务")
 PROMPT_KEYS = ("prompt", "question", "query", "问题", "提问", "问")
@@ -94,10 +96,18 @@ def normalize_sft_options(options, source="<record>"):
     if not isinstance(truncation, str) or truncation not in {"truncate", "error"}:
         raise ValueError(f"{source}: sft_options.truncation must be 'truncate' or 'error'")
     normalized = {"truncation": truncation}
-    if "source" in options:
-        if not isinstance(options["source"], str) or not options["source"].strip():
-            raise ValueError(f"{source}: sft_options.source must be non-empty text")
-        normalized["source"] = options["source"].strip()
+    for name in ("source", "problem_id"):
+        if name in options:
+            value = options[name]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{source}: sft_options.{name} must be non-empty text")
+            normalized[name] = value.strip()
+    for name, choices in (("cot_prompt_mode", COT_PROMPT_MODES), ("cot_output_format", COT_OUTPUT_FORMATS)):
+        if name in options:
+            value = options[name]
+            if not isinstance(value, str) or value not in choices:
+                raise ValueError(f"{source}: sft_options.{name} must be one of {sorted(choices)}")
+            normalized[name] = value
     return normalized
 
 

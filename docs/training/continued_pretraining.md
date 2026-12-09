@@ -9,7 +9,7 @@ MID 从 BASE 或 MID Checkpoint 继承 GPT 和 Tokenizer，使用下一个 token
 复制 [配比示例](../../configs/continued_pretraining/mid_mix.example.json) 并替换分片名称。配置仅能引用审计训练集合内的分片，每个分片只能归属一个组。单列领域分片用于 DAPT，同时列出通用和领域分片用于 CPT-Mix。权重 `2` 表示每个列出的分片在确定性采样计划中重复两次。各组总分片数、分片行数、文档长度和 packing 都会影响 token 占比。
 
 ```powershell
-python -m scripts.mid.mid_train --source base --model-tag base-tag --model-step 1000 --output-model-tag cpt-mix-001 --data-dir D:/corpora/mid --data-audit-report D:/reports/mid-audit.json --data-mix-config configs/continued_pretraining/mid_mix.example.json --num-iterations 1000 --run dummy
+python -m scripts.mid.mid_train --attention-backend sdpa --source base --model-tag base-tag --model-step 1000 --output-model-tag cpt-mix-001 --data-dir D:/corpora/mid --data-audit-report D:/reports/mid-audit.json --data-mix-config configs/continued_pretraining/mid_mix.example.json --num-iterations 1000 --run dummy
 ```
 
 恢复同一阶段时使用 `--resume --source mid --model-tag cpt-mix-001 --load-optimizer 1`，以最新可恢复 Checkpoint 及原有数据、配比和训练计划继续。需要修改配比时，以旧阶段的 MID Checkpoint 启动新训练，指定新的 `--output-model-tag`，为该阶段单独声明预算。配比指纹、配比内容及权重语义随 Checkpoint 保存。

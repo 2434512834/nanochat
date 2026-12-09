@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+from contextlib import ExitStack
 from typing import Any
 
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -43,6 +44,11 @@ from nanochat.runtime.checkpoint_manager import (
     save_checkpoint,
 )
 from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.common import (
     COMPUTE_DTYPE,
     autodetect_device_type,
@@ -55,7 +61,7 @@ from nanochat.data_quality.data_integrity import (
     pin_audited_raw_parquet_files,
     resolved_parquet_file_set,
 )
-from nanochat.data_loaders.base_data_mix import load_base_data_mix
+from nanochat.data_loaders.base_data_mix import load_base_data_mix, summarize_packed_targets
 from nanochat.data_loaders.dataloader import (
     maybe_async_prefetch,
     tokenizing_distributed_data_loader_bos_bestfit,
@@ -69,12 +75,14 @@ from nanochat.fingerprints import (
     content_file_entries,
     content_file_set_fingerprint_from_entries,
 )
-from nanochat.model.flash_attention import resolve_attention_backend
 from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
+    add_training_attention_argument,
     apply_post_training_hardware_defaults,
     apply_post_training_optimizer_defaults,
+    configure_training_attention,
+    validate_training_attention,
 )
 from tasks.loss_eval import evaluate_bpb, get_token_bytes_for_tokenizer
 from nanochat.memory_report import (
@@ -83,6 +91,7 @@ from nanochat.memory_report import (
     resolve_memory_preflight_gib,
 )
 from nanochat.model.optimizer_config import resolve_optimizer_selection
+from nanochat.post_training.rl_objective import scale_gradients_for_token_mean
 from nanochat.runtime.paths import get_base_dir
 from nanochat.runtime.schedules import (
     FRACTIONAL_LR_SCHEDULE_SCHEMA,
@@ -96,6 +105,7 @@ from nanochat.runtime.training_runtime import (
     average_gradients,
     clip_grad_norm_and_check_,
     nonfinite_grad_flag,
+    reduce_supervised_token_loss,
     require_mapping,
 )
 from nanochat.runtime.training_runtime import (
@@ -116,12 +126,14 @@ from nanochat.runtime.training_validation import (
 )
 from tasks.p0_contract import load_verified_data_audit_snapshot
 
+MID_LOSS_REDUCTION = "global_valid_token_mean"
+
 
 def public_args_dict(args):
     return {key: value for key, value in vars(args).items() if not key.startswith("_")}
 
 
-def parse_args():
+def parse_args(resources):
     parser = argparse.ArgumentParser(description="MID continued pretraining")
     parser.add_argument(
         "--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb)"
@@ -129,6 +141,7 @@ def parse_args():
     parser.add_argument(
         "--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)"
     )
+    add_training_attention_argument(parser)
     parser.add_argument(
         "--seed", type=int, default=42, help="global training/model initialization seed"
     )
@@ -136,13 +149,13 @@ def parse_args():
         "--hardware-preset",
         default="off",
         choices=HARDWARE_PRESETS,
-        help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+        help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
     )
     parser.add_argument(
         "--compile",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="compile the model with torch.compile; A800/A100 hardware presets default to compile unless --no-compile is provided",
+        help="compile the model with torch.compile; CUDA hardware presets default to compile unless --no-compile is provided",
     )
     parser.add_argument(
         "--compile-mode",
@@ -271,7 +284,7 @@ def parse_args():
         "--loss-impl",
         type=str,
         default="full",
-        choices=["full", "chunked"],
+        choices=["full", "chunked", "chunked_global"],
         help="cross-entropy implementation; chunked checkpoint-recomputes bounded LM-head+CE chunks",
     )
     parser.add_argument(
@@ -362,6 +375,7 @@ def parse_args():
     provisional_device_type = (
         autodetect_device_type() if args.device_type == "" else args.device_type
     )
+    configure_training_attention(args, parser, device_type=provisional_device_type, resources=resources)
     args._hardware_defaults = apply_post_training_hardware_defaults(
         args,
         cli_flags=cli_flags,
@@ -442,8 +456,8 @@ def verify_mid_data(data_dir, report_path):
     return fingerprint, freeze, evidence
 
 
-def main():
-    args = parse_args()
+def _run_training(resources):
+    args = parse_args(resources)
     hardware_defaults = args._hardware_defaults
     cli_flags = args._cli_flags
     device_type = args._device_type
@@ -452,6 +466,7 @@ def main():
     _ddp, ddp_rank, _ddp_local_rank, ddp_world_size, device = compute_init(
         device_type, seed=args.seed
     )
+    resources.callback(compute_cleanup)
     print0(
         "Hardware preset: "
         f"requested={hardware_defaults.requested} "
@@ -532,10 +547,16 @@ def main():
     data_mix = data_identity_result["mix"]
     train_parquet_paths = raw_data_freeze["split_paths"]["train"]
     train_path_weights = (1,) * len(train_parquet_paths)
+    train_shard_components = None
     mix_metadata = {}
     if data_mix is not None:
         train_parquet_paths = data_mix["train_paths"]
         train_path_weights = data_mix["train_path_weights"]
+        train_shard_components = {
+            os.path.realpath(os.path.join(resolved_data_dir, shard)): component["name"]
+            for component in data_mix["config"]["components"]
+            for shard in component["train_shards"]
+        }
         mix_metadata = {
             "data_mix_fingerprint": data_mix["fingerprint"],
             "data_mix_weight_semantics": data_mix["weight_semantics"],
@@ -565,6 +586,10 @@ def main():
         model_tag=args.model_tag,
         step=args.model_step,
     )
+    training_attention_backend, attention_backend_reason = validate_training_attention(
+        args.attention_backend, model_config=model.config, device=device, dtype=COMPUTE_DTYPE
+    )
+    print0(f"Attention backend: {training_attention_backend} ({attention_backend_reason})")
     if audit_evidence is not None:
         mismatch = meta[TOKENIZER_FINGERPRINT_KEY] != audit_evidence["tokenizer_fingerprint"]
         if is_ddp_initialized():
@@ -600,6 +625,12 @@ def main():
         raise ValueError("MID resume checkpoint has no valid user_config")
     if args.resume and saved_user_config.get("seed", 42) != args.seed:
         raise ValueError("MID resume requires the checkpoint seed")
+    if args.resume and meta.get("training_loss_reduction") != MID_LOSS_REDUCTION:
+        raise ValueError(
+            "MID resume training_loss_reduction must match the runtime objective: "
+            f"checkpoint={meta.get('training_loss_reduction')!r}, runtime={MID_LOSS_REDUCTION!r}; "
+            "use this checkpoint as a model-only parent for a new MID run"
+        )
     if args.resume and meta.get("compute_dtype") != str(COMPUTE_DTYPE):
         raise ValueError(
             "MID state/cursor resume requires the same recorded compute dtype: "
@@ -693,7 +724,7 @@ def main():
     model.configure_activation_checkpointing("full" if args.activation_checkpointing else "none")
     if args.activation_checkpointing:
         print0("Activation checkpointing: enabled per Transformer block")
-    if args.loss_impl == "chunked":
+    if args.loss_impl in {"chunked", "chunked_global"}:
         print0(
             "Checkpoint-recomputed chunked cross entropy: enabled with "
             f"{args.loss_chunk_size} token rows/chunk (not a Triton fused kernel)"
@@ -717,6 +748,7 @@ def main():
             f"total_batch_size ({args.total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}"
         )
     grad_accum_steps = args.total_batch_size // world_tokens_per_fwdbwd
+    nominal_local_tokens = tokens_per_fwdbwd * grad_accum_steps
     print0(
         f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}"
     )
@@ -746,7 +778,7 @@ def main():
         "mid_train",
         {
             key: value for key, value in public_args_dict(args).items()
-            if key not in {"data_audit_report", "allow_unaudited_data", "data_mix_config"}
+            if key not in {"data_audit_report", "allow_unaudited_data", "data_mix_config", "attention_backend"}
         },
         runtime={
             "compute_dtype": str(COMPUTE_DTYPE),
@@ -759,16 +791,18 @@ def main():
             "sequence_len": model.config.sequence_len,
             "counter_schema": "nanochat.mid_training_counters.v1",
             "lr_schedule_schema": FRACTIONAL_LR_SCHEDULE_SCHEMA,
-            "attention_backend": resolve_attention_backend(
-                device=device,
-                dtype=COMPUTE_DTYPE,
-                head_dim=model.config.n_embd // model.config.n_head,
-            ),
+            "attention_backend": training_attention_backend,
         },
         mutable_fields=_mid_mutable_resume_fields,
     )
     if args.resume:
-        validate_training_contract(meta.get("training_contract"), mid_training_contract)
+        # A fresh MID run may initialize its own optimizer. State/cursor resume
+        # must load that saved optimizer regardless of how it was initialized.
+        validate_training_contract(
+            meta.get("training_contract"),
+            mid_training_contract,
+            ignored_paths=("configuration.load_optimizer",),
+        )
 
     if args.optimizer_impl == "adamw":
         optimizer = build_adamw_optimizer(
@@ -822,11 +856,6 @@ def main():
                 )
 
     scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
-    if scaler is not None and args.resume:
-        raise ValueError(
-            "exact MID resume is unavailable for fp16 because GradScaler state "
-            "is not checkpointed; use bf16/fp32 or start a new lineage"
-        )
     token_bytes = get_token_bytes_for_tokenizer(tokenizer, device=device)
 
     dataloader_resume_state = (
@@ -1016,6 +1045,7 @@ def main():
         data_dir=resolved_data_dir,
         parquet_paths=train_parquet_paths,
         parquet_path_weights=train_path_weights,
+        parquet_components=train_shard_components,
         file_contracts=raw_data_freeze["file_contracts"],
         directory_contract=raw_data_freeze["directory_contract"],
         resume_state_dict=dataloader_resume_state,
@@ -1067,11 +1097,21 @@ def main():
         else:
             dataloader_states = [dataloader_state_dict]
         ranked_dataloader_state = build_ranked_dataloader_state(dataloader_states)
+        component_attribution = {}
+        if data_mix is not None:
+            summary = summarize_packed_targets(dataloader_states, data_mix["config"]["components"])
+            component_attribution["data_mix_target_tokens"] = summary
+            print0(f"MID mixture packed target tokens: {summary}")
         return {
+            **component_attribution,
             "step": checkpoint_step,
+            TRAINING_RANDOM_STATE_KEY: capture_training_random_state(
+                step=checkpoint_step, device=device, scaler=scaler,
+            ),
             "completed_updates": checkpoint_step,
             "checkpoint_kind": checkpoint_kind,
             "compute_dtype": str(COMPUTE_DTYPE),
+            "training_loss_reduction": MID_LOSS_REDUCTION,
             "phase": "mid_train",
             "source": args.source,
             "source_model_tag": source_model_tag,
@@ -1156,9 +1196,15 @@ def main():
         },
     )
 
+    restored_random_state = args.resume and restore_training_random_state(meta, device=device, scaler=scaler)
     while True:
         last_step = early_stop_triggered or step == args.num_iterations
-        if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+        resumed_without_update = args.resume and step == int(meta["step"])
+        if (
+            not (restored_random_state and resumed_without_update)
+            and args.eval_every > 0
+            and (last_step or step % args.eval_every == 0)
+        ):
             model.eval()
             eval_batch_tokens = args.device_batch_size * args.max_seq_len * ddp_world_size
             eval_steps = eval_steps_for_token_budget(args.eval_tokens, eval_batch_tokens)
@@ -1220,7 +1266,6 @@ def main():
             model.train()
             last_step = last_step or early_stop_triggered
 
-        resumed_without_update = args.resume and step == int(meta["step"])
         if (last_step and not resumed_without_update) or (
             step > 0
             and not resumed_without_update
@@ -1247,6 +1292,7 @@ def main():
         t0 = time.time()
         data_wait_time = 0.0
         train_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        valid_tokens = torch.zeros((), dtype=torch.long, device=device)
         batch_digest = hashlib.sha256() if args.profile_batch_fingerprint else None
         for _ in range(grad_accum_steps):
             if batch_digest is not None:
@@ -1261,10 +1307,12 @@ def main():
                 loss_chunk_size=args.loss_chunk_size,
                 label_smoothing=args.label_smoothing,
                 z_loss_coeff=args.z_loss_coeff,
+                loss_reduction="sum",
             )
-            train_loss = loss.detach()
-            train_loss_sum += train_loss.float()
-            loss = loss / grad_accum_steps
+            train_loss_sum += loss.detach().float()
+            valid_tokens += (y != -1).sum()
+            # Keep backward magnitudes near the usual mean-loss scale for GradScaler.
+            loss = loss / nominal_local_tokens
             if scaler is not None:
                 scaler.scale(loss).backward()
             else:
@@ -1276,83 +1324,55 @@ def main():
         batch_fingerprint = (
             "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
         )
-        train_loss = train_loss_sum / grad_accum_steps
-        if is_ddp_initialized():
-            dist.all_reduce(train_loss, op=dist.ReduceOp.SUM)
-            train_loss.div_(ddp_world_size)
-        # Non-finite microbatch losses propagate through these unmasked sums.
-        # Checking the final mean also catches overflow during accumulation.
-        loss_nonfinite = ~torch.isfinite(train_loss)
+        distributed = is_ddp_initialized()
+        train_loss, _, supervised_tokens = reduce_supervised_token_loss(
+            train_loss_sum, valid_tokens, distributed=distributed,
+            empty_message=f"MID accumulation window at step {step} contains no supervised tokens",
+        )
+
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+        scale_gradients_for_token_mean(
+            orig_model.parameters(),
+            supervised_tokens,
+            world_size=ddp_world_size,
+            local_loss_divisor=nominal_local_tokens,
+        )
+        gradients_are_synchronized = (
+            synchronize_gradients_for_clipping()
+            if distributed and (args.grad_clip_norm > 0 or args.optimizer_impl == "adamw")
+            else False
+        )
+        if args.grad_clip_norm > 0:
+            _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
+        else:
+            bad_grad = nonfinite_grad_flag(model.parameters(), device=device)
+        if scaler is not None:
+            for found_inf in scaler._found_inf_per_device(optimizer).values():
+                bad_grad = bad_grad | (found_inf.to(device=device) != 0)
+        # Muon enters collectives during step(), so all ranks must reject the
+        # update together if any rank has a non-finite loss or gradient.
+        if all_ranks_nonfinite(
+            ~torch.isfinite(train_loss) | bad_grad, device=device, distributed=distributed,
+        ):
+            raise FloatingPointError(
+                f"non-finite MID loss/gradient synchronized at step {step}; "
+                "stopping before optimizer update"
+            )
 
         lrm = lr_multiplier(step)
         for group in optimizer.param_groups:
             group["lr"] = group["initial_lr"] * lrm
+        step_kwargs = (
+            {"gradients_are_synchronized": True}
+            if gradients_are_synchronized and args.optimizer_impl == "muon"
+            else {}
+        )
         if scaler is not None:
-            scaler.unscale_(optimizer)
-            gradients_are_synchronized = (
-                synchronize_gradients_for_clipping()
-                if is_ddp_initialized()
-                and (args.grad_clip_norm > 0 or args.optimizer_impl == "adamw")
-                else False
-            )
-            bad_grad = False
-            if args.grad_clip_norm > 0:
-                _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
-            found_nonfinite = all_ranks_nonfinite(
-                loss_nonfinite | bad_grad,
-                device=device,
-                distributed=is_ddp_initialized(),
-            )
-            # Every rank must make the same GradScaler step/skip decision. Muon
-            # enters collectives inside optimizer.step(), so a rank-local
-            # overflow decision can otherwise deadlock the job.
-            found_inf_values = list(scaler._found_inf_per_device(optimizer).values())
-            if found_nonfinite:
-                for found_inf in found_inf_values:
-                    found_inf.fill_(1.0)
-            if is_ddp_initialized():
-                for found_inf in found_inf_values:
-                    dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
-            found_grad_overflow = any(
-                float(found_inf.item()) != 0.0 for found_inf in found_inf_values
-            )
-            if found_nonfinite or found_grad_overflow:
-                raise FloatingPointError(
-                    f"non-finite MID loss/gradient synchronized at step {step}; "
-                    "stopping before optimizer update"
-                )
-            if args.optimizer_impl == "adamw":
-                scaler.step(optimizer)
-            else:
-                scaler.step(
-                    optimizer,
-                    gradients_are_synchronized=gradients_are_synchronized,
-                )
+            scaler.step(optimizer, **step_kwargs)
             scaler.update()
         else:
-            gradients_are_synchronized = (
-                synchronize_gradients_for_clipping()
-                if is_ddp_initialized()
-                and (args.grad_clip_norm > 0 or args.optimizer_impl == "adamw")
-                else False
-            )
-            if args.grad_clip_norm > 0:
-                _, bad_grad = clip_grad_norm_and_check_(model.parameters(), args.grad_clip_norm)
-            else:
-                bad_grad = nonfinite_grad_flag(model.parameters(), device=device)
-            found_nonfinite = all_ranks_nonfinite(
-                loss_nonfinite | bad_grad,
-                device=device,
-                distributed=is_ddp_initialized(),
-            )
-            if found_nonfinite:
-                raise FloatingPointError(
-                    f"non-finite MID loss/gradient synchronized at step {step}; stopping"
-                )
-            if args.optimizer_impl == "adamw":
-                optimizer.step()
-            else:
-                optimizer.step(gradients_are_synchronized=gradients_are_synchronized)
+            optimizer.step(**step_kwargs)
         model.zero_grad(set_to_none=True)
         synchronize()
         dt = time.time() - t0
@@ -1380,6 +1400,8 @@ def main():
                 total_steps=args.num_iterations,
                 loss=debiased_loss,
                 raw_loss=train_loss_f,
+                supervised_tokens=supervised_tokens,
+                grad_accum_steps=grad_accum_steps,
                 batch_fingerprint=batch_fingerprint,
                 lrm=lrm,
                 dt_sec=dt,
@@ -1400,6 +1422,7 @@ def main():
                 {
                     "step": completed_step,
                     "train/loss": debiased_loss,
+                    "train/supervised_tokens": supervised_tokens,
                     "train/lrm": lrm,
                     "val/bpb": val_bpb,
                     "val/min_bpb": min_val_bpb if val_bpb is not None else None,
@@ -1427,7 +1450,6 @@ def main():
     )
     if wandb_run is not None:
         wandb_run.finish()
-    compute_cleanup()
 
 
 COMPILE_MODES = (
@@ -1436,6 +1458,11 @@ COMPILE_MODES = (
     "max-autotune",
     "max-autotune-no-cudagraphs",
 )
+
+
+def main():
+    with ExitStack() as resources:
+        _run_training(resources)
 
 
 if __name__ == "__main__":

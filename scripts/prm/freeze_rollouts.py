@@ -8,7 +8,12 @@ from pathlib import Path
 import torch
 
 from chat.engine import Engine
-from nanochat.post_training.reasoning import extract_final_answer, with_reasoning_instruction
+from nanochat.post_training.reasoning import (
+    decode_rollout_completion,
+    extract_final_answer,
+    rollout_assistant_prefill_mode,
+    with_reasoning_instruction,
+)
 from nanochat.post_training.rl_context import validate_rollout_context
 from nanochat.runtime.checkpoint_manager import load_model
 from scripts.prm.rollout_audit import audit_rollouts
@@ -18,12 +23,13 @@ from tasks.multidomain import MultiDomainTask
 def capture(task, model, tokenizer, args, *, process_steps, add_reasoning_instruction=True):
     engine = Engine(model, tokenizer)
     terminal = set(tokenizer.get_stop_token_ids())
+    prefill_mode = rollout_assistant_prefill_mode(add_reasoning_instruction)
     for index, original in enumerate(islice(task, args.examples)):
         conversation = (
             with_reasoning_instruction(original, process_steps=process_steps)
             if add_reasoning_instruction else original
         )
-        tokens = tokenizer.render_for_completion(conversation, assistant_prefill_mode="direct")
+        tokens = tokenizer.render_for_completion(conversation, assistant_prefill_mode=prefill_mode)
         validate_rollout_context(
             len(tokens),
             args.max_new_tokens,
@@ -43,7 +49,10 @@ def capture(task, model, tokenizer, args, *, process_steps, add_reasoning_instru
         for sequence in sequences:
             generated = sequence[len(tokens) :]
             stopped = bool(generated and generated[-1] in terminal)
-            completion = tokenizer.decode(generated[:-1] if stopped else generated)
+            completion = decode_rollout_completion(
+                tokenizer, generated, reasoning_mode=add_reasoning_instruction,
+                terminal_token_ids=terminal,
+            )
             detail = task.evaluate_detail(original, completion)
             candidates.append(
                 {

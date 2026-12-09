@@ -4,8 +4,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 
-from nanochat.runtime.training_runtime import GRADIENT_SYNC_MODES, average_gradients
+from nanochat.post_training.rl_objective import scale_gradients_for_token_mean
+from nanochat.runtime.training_runtime import (
+    GRADIENT_SYNC_MODES, average_gradients, reduce_supervised_token_loss,
+)
 
 
 def _init_rank(rank, rendezvous):
@@ -62,7 +66,52 @@ def _gradient_precision_worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("worker", [_gradient_presence_worker, _gradient_precision_worker])
+def _global_token_mean_worker(rank, rendezvous):
+    _init_rank(rank, rendezvous)
+    try:
+        inputs = torch.linspace(-1.0, 1.0, 330, dtype=torch.float64).reshape(110, 3)
+        targets = torch.arange(110) % 2
+        initial = torch.tensor([[0.2, 0.4, 0.5], [0.1, -0.2, 0.3]], dtype=torch.float64)
+        expected = torch.nn.Parameter(initial.clone())
+        reference = torch.optim.AdamW([expected], lr=0.001)
+        expected_loss = F.cross_entropy(F.linear(inputs, expected), targets)
+        expected_loss.backward()
+        expected_gradient = expected.grad.clone()
+        reference.step()
+        for split in ((100, 10), (55, 55), (1, 99, 10), (110, 0)):
+            candidate = torch.nn.Parameter(initial.clone())
+            optimizer = torch.optim.AdamW([candidate], lr=0.001)
+            loss_sum = torch.zeros((), dtype=torch.float64)
+            valid_count = torch.zeros((), dtype=torch.long)
+            offset = 0
+            for index, count in enumerate(split):
+                if index % 2 == rank:
+                    x = F.pad(inputs[offset:offset + count], (0, 0, 0, 110 - count))
+                    y = F.pad(targets[offset:offset + count], (0, 110 - count), value=-1)
+                    partial = F.cross_entropy(F.linear(x, candidate), y, ignore_index=-1, reduction="sum")
+                    loss_sum += partial.detach()
+                    valid_count += (y != -1).sum()
+                    (partial / 220).backward()
+                offset += count
+            loss, _, count = reduce_supervised_token_loss(
+                loss_sum, valid_count, distributed=True, empty_message="empty fixture",
+            )
+            assert count == 110
+            scale_gradients_for_token_mean([candidate], count, world_size=2, local_loss_divisor=220)
+            average_gradients([candidate], world_size=2, strategy="bucketed")
+            torch.testing.assert_close(loss, expected_loss)
+            torch.testing.assert_close(candidate.grad, expected_gradient)
+            torch.testing.assert_close(candidate.grad.norm(), expected_gradient.norm())
+            optimizer.step()
+            torch.testing.assert_close(candidate, expected)
+            torch.testing.assert_close(optimizer.state_dict(), reference.state_dict())
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("worker", [
+    _gradient_presence_worker, _gradient_precision_worker, _global_token_mean_worker,
+])
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_two_rank_gradient_sync(worker, tmp_path):
     mp.spawn(worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)

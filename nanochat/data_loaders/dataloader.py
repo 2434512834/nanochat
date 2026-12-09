@@ -19,7 +19,8 @@ import os
 import queue
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_right, insort_right
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 
@@ -226,9 +227,14 @@ class AsyncPrefetchIterator:
 
     _STOP = object()
 
-    def __init__(self, iterable, max_prefetch=2, name="async_dataloader"):
+    def __init__(self, iterable, max_prefetch=2, name="async_dataloader", *, cuda_prefetch_device=None):
         if max_prefetch < 1:
             raise ValueError("max_prefetch must be >= 1")
+        self.cuda_prefetch_device = (
+            None if cuda_prefetch_device is None else torch.device(cuda_prefetch_device)
+        )
+        if self.cuda_prefetch_device is not None and self.cuda_prefetch_device.type != "cuda":
+            raise ValueError("the dedicated prefetch stream requires a CUDA device")
         self.iterator = iter(iterable)
         self.queue = queue.Queue(maxsize=max_prefetch)
         self.closed = False
@@ -260,27 +266,31 @@ class AsyncPrefetchIterator:
         return False
 
     def _worker(self):
-        try:
-            for item in self.iterator:
-                if self.closed:
-                    break
-                snapshot, ready_events = _clone_tensor_batch(item)
-                item = _PrefetchedTensorBatch(snapshot, ready_events)
-                if not self._put(item):
-                    break
-        except BaseException as exc:
-            if not self.closed:
-                self._put(exc)
-        finally:
-            close = getattr(self.iterator, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except BaseException as exc:
-                    if not self.closed:
-                        self._put(exc)
-            if not self.closed:
-                self._put(self._STOP)
+        with ExitStack() as stream_context:
+            try:
+                if self.cuda_prefetch_device is not None:
+                    stream = torch.cuda.Stream(device=self.cuda_prefetch_device)
+                    stream_context.enter_context(torch.cuda.stream(stream))
+                for item in self.iterator:
+                    if self.closed:
+                        break
+                    snapshot, ready_events = _clone_tensor_batch(item)
+                    item = _PrefetchedTensorBatch(snapshot, ready_events)
+                    if not self._put(item):
+                        break
+            except BaseException as exc:
+                if not self.closed:
+                    self._put(exc)
+            finally:
+                close = getattr(self.iterator, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except BaseException as exc:
+                        if not self.closed:
+                            self._put(exc)
+                if not self.closed:
+                    self._put(self._STOP)
 
     def __iter__(self):
         return self
@@ -374,14 +384,19 @@ def maybe_async_prefetch(
     enabled=False,
     max_prefetch=2,
     name="async_dataloader",
+    *,
+    cuda_prefetch_device=None,
 ):
     """Wrap iterable in AsyncPrefetchIterator when enabled."""
     if not enabled:
+        if cuda_prefetch_device is not None:
+            raise ValueError("the dedicated prefetch stream requires async prefetch")
         return iterable
     return AsyncPrefetchIterator(
         iterable,
         max_prefetch=max_prefetch,
         name=name,
+        cuda_prefetch_device=cuda_prefetch_device,
     )
 
 
@@ -674,6 +689,40 @@ def _document_batches(
             cached_parquet_file.close()
 
 
+class _PackingBuffer:
+    """Index lengths while keeping the checkpoint and equal-length order intact."""
+
+    def __init__(self, documents=()):
+        self.documents = list(documents)
+        self._lengths = [len(document) for document in self.documents]
+        self._sorted_lengths = sorted(self._lengths)
+
+    def __len__(self):
+        return len(self.documents)
+
+    def append(self, document):
+        length = len(document)
+        self.documents.append(document)
+        self._lengths.append(length)
+        insort_right(self._sorted_lengths, length)
+
+    def prepend(self, document):
+        length = len(document)
+        self.documents.insert(0, document)
+        self._lengths.insert(0, length)
+        insort_right(self._sorted_lengths, length)
+
+    def pop_best_fit(self, capacity):
+        # Largest length that fits, or the shortest document to crop next.
+        sorted_index = max(0, bisect_right(self._sorted_lengths, capacity) - 1)
+        length = self._sorted_lengths.pop(sorted_index)
+        # For either policy the first document of this length wins. list.index
+        # searches lengths in C; Python need not visit every buffered document.
+        index = self._lengths.index(length)
+        self._lengths.pop(index)
+        return index, self.documents.pop(index)
+
+
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer,
     B,
@@ -784,7 +833,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         data_order_seed=data_order_seed,
         read_stats=read_stats,
     )
-    doc_buffer = list(restored_snapshot["doc_buffer"]) if restored_snapshot is not None else []
+    doc_buffer = _PackingBuffer(restored_snapshot["doc_buffer"] if restored_snapshot is not None else ())
     # An old snapshot cannot identify its carried fragments. Keep its original
     # supervision rules for exact resume, including for future snapshots.
     saved_flags = None if restored_snapshot is None else restored_snapshot["overlap_flags"]
@@ -899,32 +948,20 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
                 remaining = row_capacity - pos
 
-                # Find largest doc that fits entirely
-                best_idx = -1
-                best_len = 0
-                for i, doc in enumerate(doc_buffer):
-                    doc_len = len(doc)
-                    if doc_len <= remaining and doc_len > best_len:
-                        best_idx = i
-                        best_len = doc_len
-
-                if best_idx >= 0:
-                    doc = doc_buffer.pop(best_idx)
-                    carried = overlap_flags.pop(best_idx)
+                doc_index, doc = doc_buffer.pop_best_fit(remaining)
+                doc_len = len(doc)
+                carried = overlap_flags.pop(doc_index)
+                if doc_len <= remaining:
                     if carried:
                         masked_targets.append((row_idx, pos))
-                    doc_len = len(doc)
                     if parquet_components is not None:
-                        count_component_targets(component_labels.pop(best_idx), pos, doc_len, carried)
+                        count_component_targets(component_labels.pop(doc_index), pos, doc_len, carried)
                     row_buffer[row_idx, pos : pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
                 else:
                     # No doc fits - crop shortest in buffer to fill remaining and minimize waste
-                    shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
-                    doc = doc_buffer.pop(shortest_idx)
-                    carried = overlap_flags.pop(shortest_idx)
                     if parquet_components is not None:
-                        component = component_labels.pop(shortest_idx)
+                        component = component_labels.pop(doc_index)
                         count_component_targets(component, pos, remaining, carried)
                     if carried and remaining > 1:
                         masked_targets.append((row_idx, pos))
@@ -940,11 +977,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                             # Only BOS was consumed. Requeue the original
                             # document; prepending another BOS would fabricate
                             # a BOS -> BOS training transition.
-                            doc_buffer.insert(0, doc)
+                            doc_buffer.prepend(doc)
                             overlap_flags.insert(0, carried)
                         else:
                             remainder = [bos_token, doc[remaining - 1], *doc[remaining:]]
-                            doc_buffer.insert(0, tuple(remainder))
+                            doc_buffer.prepend(tuple(remainder))
                             overlap_flags.insert(0, mask_carried_overlap)
                             inserted_bos_tokens += 1
                     else:
@@ -976,7 +1013,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "global_rg_position": global_rg_position,
                 "epoch": epoch,
             },
-            doc_buffer=doc_buffer,
+            doc_buffer=doc_buffer.documents,
             overlap_flags=overlap_flags if mask_carried_overlap else None,
             yield_index=yield_index,
             counters={

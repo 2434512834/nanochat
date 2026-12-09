@@ -38,6 +38,11 @@ from nanochat.runtime.checkpoint_manager import (
 from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
 from nanochat.runtime.paths import get_base_dir
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
     apply_post_training_hardware_defaults,
@@ -133,12 +138,17 @@ def restore_prm_training(path, model, optimizer, *, contract, rng, steps_per_epo
     model.process_head.load_state_dict(payload["process_head_state_dict"], strict=True)
     optimizer.load_state_dict(payload["optimizer_state_dict"])
     rng.setstate(state["sampler_rng_state"])
-    random.setstate(state["python_rng_state"])
-    torch.set_rng_state(state["torch_rng_state"])
-    if device.type == "cuda":
-        torch.cuda.set_rng_state(state["device_rng_state"], device=device)
-    elif device.type == "mps":
-        torch.mps.set_rng_state(state["device_rng_state"])
+    if TRAINING_RANDOM_STATE_KEY in state:
+        restore_training_random_state(
+            {"step": step, TRAINING_RANDOM_STATE_KEY: state[TRAINING_RANDOM_STATE_KEY]}, device=device,
+        )
+    else:
+        random.setstate(state["python_rng_state"])
+        torch.set_rng_state(state["torch_rng_state"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(state["device_rng_state"], device=device)
+        elif device.type == "mps":
+            torch.mps.set_rng_state(state["device_rng_state"])
     return step, state
 
 
@@ -161,7 +171,7 @@ def main(argv=None):
         "--hardware-preset",
         default="off",
         choices=HARDWARE_PRESETS,
-        help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+        help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
     )
     parser.add_argument(
         "--compile",
@@ -371,11 +381,6 @@ def main(argv=None):
         print0(f"Resuming PRM from optimizer step {global_step}: {resume_path}")
 
     def save_training_checkpoint(path, metrics):
-        device_rng_state = None
-        if device.type == "cuda":
-            device_rng_state = torch.cuda.get_rng_state(device)
-        elif device.type == "mps":
-            device_rng_state = torch.mps.get_rng_state()
         save_process_reward_checkpoint(
             path, checkpoint_model, meta=meta, step=global_step, metrics=metrics, config=config,
             optimizer=optimizer, contract=contract,
@@ -387,9 +392,7 @@ def main(argv=None):
                 "best_val_loss": best_val_loss,
                 "best_error_average_precision": best_error_average_precision,
                 "sampler_rng_state": rng.getstate(),
-                "python_rng_state": random.getstate(),
-                "torch_rng_state": torch.get_rng_state(),
-                "device_rng_state": device_rng_state,
+                TRAINING_RANDOM_STATE_KEY: capture_training_random_state(step=global_step, device=device),
             },
         )
 

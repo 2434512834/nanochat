@@ -2,6 +2,7 @@
 
 import gzip
 import itertools
+import json
 import re
 import sqlite3
 import struct

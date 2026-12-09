@@ -581,12 +581,22 @@ class TaskMixture(Task):
         Access conversations according to a deterministic shuffle of all examples.
         This ensures tasks are mixed throughout training, regardless of dataset size.
         """
+        return self._example_with_source(index)[0]
+
+    def _example_with_source(self, index):
         if not 0 <= index < self.num_conversations:
             raise IndexError(
                 f"index {index} out of range for mixture with {self.num_conversations} conversations"
             )
         task_idx, local_idx = self.index_map[index]
-        return self.tasks[task_idx][local_idx]
+        return self.tasks[task_idx][local_idx], task_idx
+
+    def example_with_source(self, index):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError(f"index must be an integer, got {type(index).__name__}")
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return self._example_with_source(self.start + index * self.step)
 
 
 def render_mc(question, letters, choices):

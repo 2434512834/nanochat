@@ -7,6 +7,7 @@ from time import perf_counter
 
 from nanochat.fingerprints import sha256_file, strict_json_loads
 from nanochat.report_artifacts import atomic_write_json
+from data.base.dialogue_language_composition import LANGUAGE_COLUMNS, coverage
 from data.base.semantic_dialogue_audit import SAMPLE_FILENAME, build_sample
 
 
@@ -81,6 +82,32 @@ def publish(directory, report, manifest, db):
         for scope, source, metrics in stats:
             for label, row in metrics["character_distribution"].items():
                 yield scope, source, label, row["count"], row["ratio"]
+
+    def composition_cells(row):
+        return (row["valid_messages"], *(row[column] for column in LANGUAGE_COLUMNS))
+
+    def dialogue_composition_rows():
+        enabled = report["language_composition_settings"]["language_id_enabled"]
+        for file_id, line, record, raw_sha256, script, total, user, assistant, counts in db.execute("""
+            SELECT c.file, r.line, r.record, r.raw_sha256, c.dialogue_script,
+                   c.total_messages, c.user_messages, c.assistant_messages, c.counts
+            FROM dialogue_language_composition AS c
+            JOIN record_index AS r ON r.file = c.file AND r.cursor = c.cursor
+            ORDER BY c.file, c.cursor
+        """):
+            entry = manifest["inputs"][file_id]
+            mix = coverage(json.loads(counts), enabled)
+            codes = ", ".join(f"{code}: {language['count']}"
+                              for code, language in (mix["other_language_codes"] or {}).items())
+            yield (entry["source"], entry.get("split"), entry["path"], line, record, raw_sha256, script,
+                   total, user, assistant, *composition_cells(mix), codes or None)
+
+    def other_language_rows():
+        for scope, name, metrics in stats:
+            mix = metrics["language_composition"]
+            for role, row in [("", mix), *mix["by_role"].items()]:
+                for code, language in (row["other_language_codes"] or {}).items():
+                    yield scope, name, role, code, language["name"], language["count"], language["ratio"]
 
     def quality_rows():
         for scope, source, metrics in stats:
@@ -225,6 +252,17 @@ def publish(directory, report, manifest, db):
                                                 "dialogue_detected_language_groups",
                                                 "message_language_confidence_decile",
                                                 "paragraph_language_confidence_decile"))),
+        ("Dialogue Language Mix",
+         ("source", "split", "file", "line", "record", "raw_sha256", "dialogue_script", "total_messages",
+          "user_messages", "assistant_messages", "valid_messages", *LANGUAGE_COLUMNS, "other_language_codes"),
+         dialogue_composition_rows()),
+        ("Language Mix Summary", (*group, "valid_messages", *LANGUAGE_COLUMNS),
+         ((scope, name, *composition_cells(metrics["language_composition"])) for scope, name, metrics in stats)),
+        ("Language Mix by Role", (*group, "role", "valid_messages", *LANGUAGE_COLUMNS),
+         ((scope, name, role, *composition_cells(row)) for scope, name, metrics in stats
+          for role, row in metrics["language_composition"]["by_role"].items())),
+        ("Other Language Codes", (*group, "role", "language_code", "language_name", "count", "ratio"),
+         other_language_rows()),
     ])
     workbook(directory / "text_quality.xlsx", [
         ("Observations", (*group, "unit", "category", "count", "ratio"), quality_rows()),

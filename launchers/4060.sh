@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Ada uses FA2 for eligible full attention and SDPA for cached decoding.
+export NANOCHAT_DISABLE_FA3=1
+
 if [[ "${1:-}" != --tiny-corpus ]]; then
     if [[ "${1:-}" == --help ]]; then
         echo "Usage: bash launchers/4060.sh [--dry-run|--tiny-corpus|--help]"
@@ -556,6 +559,7 @@ NANOCHAT_BASE_DIR="${RUN_DIR}" \
     --run dummy \
     --seed "${BASE_SEED}" \
     --device-type cuda \
+    --attention-backend sdpa \
     --hardware-preset off \
     --no-compile \
     --data-dir "${BASE_DATA_DIR}" \
@@ -920,6 +924,7 @@ PY
 
     "${PYTHON_BIN}" -m scripts.sft.chat_sft \
         --run dummy --device-type cuda --hardware-preset off --no-compile \
+        --attention-backend sdpa \
         --model-source base --model-tag "${BASE_MODEL_TAG}" --model-step "${BASE_NUM_ITERATIONS}" \
         --output-model-tag "${BASE_MODEL_TAG}" --load-optimizer 0 \
         --local-sft-train "${SFT_TRAIN_PARQUET}" \

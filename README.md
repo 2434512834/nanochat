@@ -367,12 +367,12 @@ optimizer gate 会拒绝 tied + Muon：
 
 ```bash
 # 当前支持的 Muon 兼容性基线
-python -m scripts.base.base_train \
+python -m scripts.base.base_train --attention-backend sdpa \
   --no-tie-embedding \
   <其它数据与训练参数>
 
 # tied 只能作为单独的 AdamW 研究谱系；3e-4 只是起始示例，不是质量结论
-python -m scripts.base.base_train \
+python -m scripts.base.base_train --attention-backend sdpa \
   --tie-embedding \
   --optimizer-impl adamw --adamw-lr 3e-4 --adamw-fused auto \
   <其它数据与训练参数>
@@ -418,7 +418,7 @@ activation checkpointing 和异步数据预取。数据恢复不再有模式开�
 `compact_weighted_feistel_v1`：
 
 ```bash
-python -m scripts.base.base_train \
+python -m scripts.base.base_train --attention-backend sdpa \
   <现有数据、tokenizer、模型尺寸与训练步数参数> \
   --no-tie-embedding \
   --loss-impl chunked --loss-chunk-size 1024 \
@@ -497,8 +497,8 @@ RM 和 PRM 使用 BF16 或 FP32，启动时会拒绝 FP16。
 可复现实验对比：
 
 ```bash
-python -m scripts.sft.chat_sft --model-source base --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json --profile-jsonl auto
-python -m scripts.sft.chat_sft --model-source base --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.baseline.example.json --profile-jsonl auto
+python -m scripts.sft.chat_sft --attention-backend sdpa --model-source base --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json --profile-jsonl auto
+python -m scripts.sft.chat_sft --attention-backend sdpa --model-source base --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.baseline.example.json --profile-jsonl auto
 python -m scripts.diagnostics.profile_report /mnt/d/data/chat/profiles/chat_sft_<model-tag>.jsonl
 ```
 
@@ -506,13 +506,13 @@ python -m scripts.diagnostics.profile_report /mnt/d/data/chat/profiles/chat_sft_
 
 ```bash
 # SFT：异步数据预取 + 自动 profile
-python -m scripts.sft.chat_sft \
+python -m scripts.sft.chat_sft --attention-backend sdpa \
   --model-source base \
   --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json \
   --throughput-preset balanced
 
 # SFT：显存优先，额外开启 activation checkpointing 与 chunked valid-only loss
-python -m scripts.sft.chat_sft \
+python -m scripts.sft.chat_sft --attention-backend sdpa \
   --model-source base \
   --sft-mixture-config /mnt/d/data/chat/configs/sft_mixture.example.json \
   --throughput-preset memory
@@ -615,9 +615,10 @@ BASE、MID、SFT、DPO 和本地多域 RL 的 checkpoint 都保存数据、分�
 
 同一阶段继续派生但不使用 `--resume` 时，默认写入 `<源tag>-<阶段>-continued`；真正恢复必须写回被恢复的同一 tag。所有新 run 都拒绝非空目标 tag；数字 checkpoint 一经生成不可覆盖；`best` 只原子更新经过哈希认证的指针，实际模型与优化器版本仍不可变。
 
-这里的恢复保证是训练状态、RNG、调度计数与数据游标契约一致，不是跨
-GPU、驱动、CUDA、cuDNN 或 PyTorch 版本的 bit-exact 承诺。要求逐位对照时必须
-固定完整软硬件环境，并另做连续运行与断点运行的 tensor 比较。
+新训练检查点随已提交的更新保存各 rank 的 Python、NumPy、PyTorch CPU 和当前设备 RNG。
+BASE、MID、SFT 的 CUDA FP16 检查点同时保存 GradScaler，可以沿用原精度和训练配置恢复。
+缺少该状态的旧 FP16 检查点可作为新训练的权重起点。旧 FP32/BF16 检查点沿用原有恢复规则。
+逐位对照需要固定 GPU、驱动、CUDA、PyTorch 版本和进程拓扑，并比较连续运行与断点运行的张量。
 
 ### 4. 通用数据、规模曲线、严格评测与安全工具闭环
 
@@ -662,7 +663,7 @@ python -m scripts.evaluation.pretrain_data_audit \
   --tokenizer-dir /mnt/d/data/chat/tokenizer --p0 \
   --output /mnt/d/data/chat/audits/pretrain-p0.json
 
-python -m scripts.base.base_train \
+python -m scripts.base.base_train --attention-backend sdpa \
   --data-dir /mnt/d/data/chat/base_data_climbmix \
   --data-audit-report /mnt/d/data/chat/audits/pretrain-p0.json \
   --data-catalog /mnt/d/data/chat/general_data/manifests/training_catalog.json \
@@ -819,49 +820,67 @@ python -m scripts.base.base_optimization_ab --device cuda --pretty
 保持关闭，避免通过时延或全局命中计数探测其他请求的 prompt 前缀。只有单一可信租户
 可以显式设置 `--prefix-cache-entries N`；这项显式选择不是租户隔离实现。
 
-attention backend 的诊断会区分硬件不支持与可选包缺失。A800（SM80）在硬件上
-支持 FlashAttention 2，但不支持要求 SM90 的 FlashAttention 3；未安装外部
-`flash-attn` 时会使用 PyTorch flash SDPA/其它可用 SDPA 后端，这不代表 A800
-不支持 FA2。`auto` 模式可以按能力回退；显式强制 `fa2`/`fa3`（例如
-`runtime_bench --attention-backends=fa2,fa3`）则失败关闭：模块缺失或设备、
-dtype、head dimension、运行时张量不合格时直接报出具体原因，不会静默运行
-SDPA 后再标成 FA。当前 FA2 wrapper 没有 KV-cache kernel，因此强制 FA2 的
-KV-cache 路径也会直接失败。
+A800（SM80）与 RTX 4090（SM89）可在训练前显式选择外部 FlashAttention 2 或
+PyTorch SDPA。选择 `fa2` 后，启动脚本在准备数据前检查外部模块和训练设备，
+FA2 不可用会直接报错退出。训练入口还会检查 dtype、head dimension 和掩码。
+选择 `sdpa` 时由 PyTorch 按张量条件选内核。FlashAttention 3 可用于受支持的 Hopper GPU。
 
-A800/A100 的硬件优化不写入 `GPT` 核心模型结构；运行层通过
-`--hardware-preset a800|a100|auto` 调用 `nanochat.runtime.training_runtime`。
+A800/A100/RTX 4090 的训练运行配置通过 `--hardware-preset a800|a100|4090|auto`
+调用 `nanochat.runtime.training_runtime`。
 对应依赖用 uv extra 安装：
 
 ```bash
 uv sync --extra a800
 uv sync --extra a100
+uv sync --extra gpu  # A800 与 RTX 4090 的 PyTorch SDPA 路径
 ```
 
-这些 extra 包含 CUDA 12.8 PyTorch、`flash-attn`、`liger-kernel` 和构建
-FA2 常用组件。BASE/MID/SFT/DPO/RL/RM/PRM 都提供
-`--hardware-preset {off,auto,a800,a100}`；`auto` 会按 CUDA 设备名识别 A800/A100。
-preset 只设置训练运行层默认值，不改 `GPT` 核心结构、不改 checkpoint tensor
-layout。硬件 preset 是显式选择的实验运行配置，不代表已经证明提升吞吐、显存或
-最终质量。它可能启用 AdamW fused auto、异步 dataloader、`liger_fused`、bucketed
-gradient sync、pinned host transfer 或 `torch.compile`；正式训练前必须在目标驱动、
-CUDA/PyTorch/依赖版本和真实 batch shape 上分别做数值与吞吐 A/B。
+`a800` 和 `a100` extra 包含 CUDA 12.8 PyTorch、`flash-attn`、`liger-kernel` 和构建
+FA2 的常用组件。RTX 4090 可复用 `a800` extra 安装可选 FA2。源码构建需要 Linux 下的
+CUDA Toolkit（含 `nvcc`）和 C++ 工具链，uv 会在构建环境使用与训练环境匹配的 PyTorch。
+BASE/MID/SFT/DPO/RL/RM/PRM
+均提供 `--hardware-preset {off,auto,a800,a100,4090}`。`auto` 按当前 rank 的 CUDA 设备名识别 GPU。
+硬件 preset 仅配置训练运行选项。按入口启用 `torch.compile`、异步预取、多卡梯度分桶、
+适用的 fused AdamW 或 pinned host transfer。A800 的 BASE/SFT 预设使用 Liger 融合损失，
+4090 的 BASE 使用 `full` 损失，SFT 使用 `valid_only`。FSDP2 入口可用分块交叉熵控制峰值显存。
 BASE 异步预取用 CUDA event 建立生产/消费流依赖，不再对每个预取 batch 做
 CPU 侧 `Event.synchronize()`。原始文本在线分词提供
-`--dataloader-tokenizer-threads` 和 `--dataloader-tokenizer-batch-size`，但 A800/A100
+`--dataloader-tokenizer-threads` 和 `--dataloader-tokenizer-batch-size`，GPU
 preset 不强改：本地 8 对 4 线程仅有约 0.4% 差异，而修改 batch size 会改变
 row-batch 洗牌单元。续训只继承当前 v3 loader contract；旧 contract 不会被转换，
 而是要求新建数据 lineage。
-MID/RL 当前没有 Liger loss 路径，因此 preset 不强行开启。A800/A100 preset
-会启用 `torch.compile`；这只是显式实验配置，短任务可用 `--no-compile` 关闭，
-不能根据配置测试或 mock compile 测试声称获得真实加速。
-activation checkpointing、chunked loss 仍保持显式 opt-in，因为它们在显存充足时
-会降低吞吐，属于资源权衡而非无条件正向优化。
+短任务可用 `--no-compile` 跳过编译。Activation checkpointing 和分块 loss 主要用于在
+显存紧张时容纳训练批次，比较时应同时记录吞吐与峰值显存。
 RM/PRM 当前仍是单 rank 训练入口，因此没有 bucketed gradient sync；但它们同样支持
-`--compile-mode`、`--adamw-fused` 和 `--pinned-host-transfer`，A800/A100 preset
+`--compile-mode`、`--adamw-fused` 和 `--pinned-host-transfer`，GPU preset
 会在 CUDA 上设置这些运行层默认值。
 
-当前工作树没有独立的 FA2 安装或 A800 训练部署脚本。训练入口会在运行时探测
-`flash_attn`，不可用时回退到受支持的 SDPA 路径。分词器 Rust ingestion 提供
+在 Linux/WSL 先设置 `NANOCHAT_TRAIN_ATTENTION_BACKEND=fa2` 或 `sdpa`，再运行
+`bash launchers/a800.sh --dry-run` 或 `bash launchers/4090.sh --dry-run` 查看完整命令。
+该设置同时用于 BASE 和 SFT。两者默认写入 `$NANOCHAT_BASE_DIR/profiles/`。以 `NANOCHAT_HARDWARE_PRESET=off`
+运行同形状的 eager 对照，使用不同的输出目录。`NANOCHAT_DEVICE_BATCH_SIZE` 可测试更大的
+microbatch，例如 A800 从 4 增至 8、4090 从 2 增至 4，固定卡数时每次更新的 token 数保持一致。
+`NANOCHAT_NPROC_PER_NODE` 用于设置卡数。`NANOCHAT_GQA_GROUP_SIZE=3` 可在新建 BASE 时测试
+A800 的 18/6 或 4090 的 12/4 注意力头，SFT 会继承 BASE 结构。
+
+直接运行 BASE、MID 或 SFT 时，CUDA 必须传 `--attention-backend sdpa|fa2|fa3`。
+训练和 BPB 验证共用这个后端，启动日志和续训契约记录实际后端。BASE 在选择 FA2 时，
+带 KV cache 的生成样例固定用 SDPA。
+`--compile-optimizer` 和 `--no-compile-optimizer` 单独控制 Muon 更新编译，省略时沿用模型的
+编译开关，启动脚本对应 `NANOCHAT_BASE_COMPILE_OPTIMIZER=0|1`。
+`scripts.performance.benchmark_authenticated_base` 也要求显式传 `--attention-backend sdpa|fa2`，
+可用 `--prefetch-depth 0` 建立同步取数基线。
+
+对照相同数据、种子和更新 token 数，使用训练开始输出确认 attention 后端。按实际编译预热
+调整 `--min-step`，比较两个 profile 的稳态吞吐和数据等待，并查看整次运行的峰值显存。
+
+```bash
+python -m scripts.diagnostics.profile_report --min-step 20 "$eager_jsonl" "$optimized_jsonl"
+```
+
+[打包、Liger 和编译对照实测](reports/performance/a800-4090-training-followup.md)
+
+分词器 Rust ingestion 提供
 `--native-buffer-size` A/B 开关；本地样本上 8192 比 2048 慢约 9.5%，所以默认
 保持 2048，不把减少 Python/Rust 交接次数直接当成吞吐收益。快速 200 步策略
 每 100 步保存一次并跳过 step 0 验证。`tok_train` 和训练入口会分别输出清洗、Parquet、
@@ -916,6 +935,35 @@ official strict accuracy。
 oracle verifier upper bound 与 PRM 分数放在不同字段；`verifier`/`hybrid`
 模式仍是显式 oracle 研究选项，不能作为线上收益。
 
+#### Self-Consistency Inference
+
+自一致性是可选的推理时优化。同一模型对同一个会话上下文独立采样，再按最终答案投票。CoT 可以为每个样本提供推理过程，自一致性负责在多个样本中选出一个。OpenAI `n` 返回多个独立候选，自一致性返回第一条属于获胜组的完整回答。启用该功能只需现有 checkpoint，模型权重保持原样。
+
+投票先取最后一个有效的 `<answer>`，其次识别行首的 `最终答案：`、`答案：`、`Final Answer:` 或 `Answer:`，最后使用整条回答。归一化采用 Unicode NFC 和统一换行，保留数学符号、单位、大小写与代码内部格式。空答案和截断样本计入总样本数，并从有效票中排除。最高票并列时选最早出现的答案组。`agreement_rate` 等于获胜票数除以请求样本数，达到阈值时标记 `consensus=true`。一致率衡量样本之间的支持程度，实际正确率需用独立留出集验证。
+
+```bash
+python -m chat.chat_cli --source sft --self-consistency \
+  --self-consistency-samples 5 --self-consistency-min-agreement 0.6 \
+  --temperature 0.7 --seed 42 --prompt '计算 15 × 12，请用 <answer> 标记最终答案。'
+```
+
+```bash
+curl http://localhost:8000/chat -H 'Content-Type: application/json' \
+  -d '{"prompt":"计算 15 × 12","self_consistency":true}'
+
+curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"计算 15 × 12"}],"self_consistency":true,"self_consistency_samples":5,"self_consistency_min_agreement":0.6}'
+```
+
+开启后默认生成 5 个样本，范围为 2–8，温度默认 `0.7` 且必须大于 0，种子默认 `42`。HTTP 额外返回 `answer` 和 `self_consistency` 统计。低一致率依然返回获胜回答。全部无效时 `answer=null`，`/chat` 的 `response=null` 且不写入对话，OpenAI 接口的 `choices=[]`。OpenAI 的 completion usage 包含全部候选实际生成的 token，包括实际采样到的结束符。当前组合要求 `stream=false`、`n=1`，与 `response_format` 或 CLI `--tools` 同时使用会报错。
+
+常规引擎共享一次 Prompt Prefill，按候选分配解码 KV Cache。连续批处理引擎使用现有的请求调度和前缀缓存。提高样本数会增加总解码量、显存占用和等待时间。完整投票结束后才返回。数学和答案形式稳定的可验证问答更适合投票，自由文本的同义表述可能进入不同组。可使用本地 GSM8K 官方 test split 做配对对照，分别报告正确率、有效率、平均一致率、平均生成 token 与耗时。
+
+```bash
+python -m scripts.evaluation.self_consistency_eval --source sft \
+  --model-tag YOUR_TAG --device-type cuda --limit 32
+```
+
 ## 运行入口
 
 - `tasks.runtime_bench`：在真实 checkpoint/硬件上比较 compute KV 的 batch/backend 性能。报告默认写入 `/mnt/d/data/chat/benchmarks`。
@@ -941,9 +989,9 @@ GitHub Actions 在 PR 上运行离线基础门禁，夜间加入系统用例。C
 的 `run_gpu` 选项派到已配置的自托管 CUDA runner。未执行的 CUDA 门禁和不可用的原生 Attention
 分别通过工作流摘要和 pytest 跳过原因标出。
 
-恢复测试使用 FP32/BF16 支持路径。BASE 测试先生成通过完整审计的微型语料，
-连续训练和中断后恢复沿用同一个总步数与 LR 计划。CUDA 的 FP16 单步验证与精确恢复分开，
-因为 BASE/SFT 尚未保存 GradScaler 状态，DPO/RM/RL 的 FP16 训练入口会拒绝。
+恢复测试使用通过完整审计的微型语料，对照连续训练和同一 LR 计划下的中断续训。
+CUDA 门禁覆盖 BASE、MID、SFT 的 FP16 RNG、GradScaler、模型权重和优化器状态。
+DPO、RM、PRM、RL 的精度入口使用 BF16 或 FP32。
 
 PRM 长跑用 `--save-every N` 保存可续训的编号 checkpoint，通过 `--resume-from PATH` 接续。`--resume` 从 `--output` 路径加载。续训沿用原始模型、分词器、训练数据和总步数。早期仅含权重的 PRM checkpoint 仍可用于推理。
 

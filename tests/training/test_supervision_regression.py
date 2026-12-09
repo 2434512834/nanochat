@@ -125,6 +125,64 @@ def test_sft_loss_is_global_token_mean_across_an_empty_microbatch():
     torch.testing.assert_close(loss, expected)
 
 
+def test_sft_fp16_backward_prescale_avoids_overflow_then_preserves_token_mean():
+    parameter = torch.nn.Parameter(torch.ones(16))
+    optimizer = torch.optim.SGD([parameter], lr=0.1)
+    unscaled_sum = parameter.half().float().sum()
+    torch.amp.GradScaler("cpu").scale(unscaled_sum).backward()
+    assert not torch.isfinite(parameter.grad).all()
+    optimizer.zero_grad(set_to_none=True)
+
+    scaler = torch.amp.GradScaler("cpu")
+    divisor = 16
+    loss_sum = parameter.half().float().sum()
+    scaler.scale(loss_sum / divisor).backward()
+    scaler.unscale_(optimizer)
+    scale_gradients_for_token_mean([parameter], 16, local_loss_divisor=divisor)
+    torch.testing.assert_close(parameter.grad, torch.full_like(parameter, 1 / 16))
+    scaler.step(optimizer)
+    torch.testing.assert_close(parameter, torch.full_like(parameter, 1 - 0.1 / 16))
+
+
+@pytest.mark.parametrize("micro_rows,available_rows", [(4, 4), (2, 4), (1, 4), (2, 3), (1, 3)])
+def test_sft_update_matches_full_batch_with_unequal_and_partial_microbatches(
+    micro_rows, available_rows,
+):
+    inputs = torch.arange(16).reshape(4, 4)[:available_rows]
+    targets = torch.tensor([[2, 3, 4, 5], [-1, -1, -1, -1], [-1, -1, 8, 9], [-1, 1, -1, -1]])
+    targets = targets[:available_rows]
+    reference = make_model()
+    candidate = make_model()
+    reference.compute_dtype = candidate.compute_dtype = torch.float32
+    expected_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.001)
+    actual_optimizer = torch.optim.AdamW(candidate.parameters(), lr=0.001)
+    expected_loss = reference(inputs, targets)
+    expected_loss.backward()
+    loss_sum = torch.zeros(())
+    count = torch.zeros((), dtype=torch.long)
+    for x, y in zip(inputs.split(micro_rows), targets.split(micro_rows), strict=True):
+        part = candidate(x, y, loss_reduction="sum")
+        loss_sum += part.detach()
+        count += (y != -1).sum()
+        part.backward()
+    loss, denominator, _ = chat_sft.reduce_sft_supervised_loss(loss_sum, count, distributed=False)
+    scale_gradients_for_token_mean(candidate.parameters(), denominator)
+
+    torch.testing.assert_close(loss, expected_loss)
+    for actual, expected in zip(candidate.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, atol=1e-6, rtol=1e-5)
+    expected_norm = torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.2)
+    actual_norm = torch.nn.utils.clip_grad_norm_(candidate.parameters(), 0.2)
+    torch.testing.assert_close(actual_norm, expected_norm, atol=1e-6, rtol=1e-5)
+    expected_optimizer.step()
+    actual_optimizer.step()
+    torch.testing.assert_close(candidate.state_dict(), reference.state_dict(), atol=1e-5, rtol=1e-6)
+    torch.testing.assert_close(
+        actual_optimizer.state_dict()["state"], expected_optimizer.state_dict()["state"],
+        atol=1e-7, rtol=1e-5,
+    )
+
+
 class SamplerTokenizer:
     def get_stop_token_ids(self):
         return set()

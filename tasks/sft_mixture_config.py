@@ -284,6 +284,9 @@ class WeightedTaskMixture:
         return self.epoch_size
 
     def __getitem__(self, index):
+        return self.example_with_source(index)[0]
+
+    def example_with_source(self, index):
         if not isinstance(index, int):
             raise TypeError(f"Index must be an integer, got {type(index)}")
         if index < 0 or index >= self.epoch_size:
@@ -294,7 +297,7 @@ class WeightedTaskMixture:
         while task_idx < len(self.cumulative) - 1 and draw >= self.cumulative[task_idx]:
             task_idx += 1
         local_idx = rng.randrange(self.lengths[task_idx])
-        return self.tasks[task_idx][local_idx]
+        return self.tasks[task_idx][local_idx], task_idx
 
 
 def build_task(entry, default_local_format="auto"):

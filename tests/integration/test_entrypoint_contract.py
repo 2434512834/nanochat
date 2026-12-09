@@ -3,6 +3,7 @@
 import ast
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -14,6 +15,64 @@ PACKAGES = ("nanochat", "scripts", "tasks", "chat", "data")
 
 
 class EntrypointContractTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash on Linux/WSL")
+    def test_gpu_launchers_stop_before_data_setup_when_fa2_is_unavailable(self):
+        env = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "NANOCHAT_BASE_ATTENTION_BACKEND": "",
+            "NANOCHAT_BASE_DIR": "",
+            "NANOCHAT_NPROC_PER_NODE": "1",
+            "NANOCHAT_PYTHON": sys.executable,
+            "NANOCHAT_TRAIN_ATTENTION_BACKEND": "fa2",
+        }
+        for profile in ("a800", "4090"):
+            with self.subTest(profile=profile):
+                result = subprocess.run(
+                    ["bash", f"launchers/{profile}.sh"],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("FA2 is unavailable: requested 1 CUDA device(s), found 0", result.stderr)
+                self.assertNotIn("NANOCHAT_BASE_DIR", result.stderr)
+
+    def test_cuda_training_requires_explicit_attention_before_loading_inputs(self):
+        for module, flags in (
+            ("base.base_train", ["--data-dir", "unused"]),
+            ("mid.mid_train", ["--data-dir", "unused", "--allow-unaudited-data"]),
+            ("sft.chat_sft", []),
+        ):
+            with self.subTest(module=module):
+                result = subprocess.run(
+                    [sys.executable, "-m", f"scripts.{module}", "--device-type=cuda", *flags],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("CUDA training requires --attention-backend", result.stderr)
+
+    def test_cuda_training_rejects_unavailable_fa2_before_loading_inputs(self):
+        result = subprocess.run(
+            [
+                sys.executable, "-c",
+                'import runpy, sys; sys.modules["flash_attn"] = None; '
+                'runpy.run_module("scripts.base.base_train", run_name="__main__")',
+                "--device-type=cuda", "--attention-backend=fa2", "--data-dir", "unused",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--attention-backend=fa2: cannot force FA2", result.stderr)
+
     def test_reward_training_rejects_fp16_before_loading_data(self):
         for module, data_flag in (
             ("scripts.preference.chat_rm", "--preference-train"),

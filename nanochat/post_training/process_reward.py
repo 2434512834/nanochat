@@ -21,7 +21,7 @@ from nanochat.post_training.preference import (
     pad_inputs_targets,
     render_assistant_branch,
 )
-from nanochat.post_training.reasoning import parse_reasoning_trace
+from nanochat.post_training.reasoning import THINK_OPEN, parse_reasoning_trace
 from nanochat.runtime.training_runtime import host_to_device_tensor
 
 PRM_CHECKPOINT_SCHEMA = "nanochat.process_reward_model_checkpoint.v2"
@@ -66,15 +66,21 @@ class ProcessRewardLossResult:
     accuracy: torch.Tensor
 
 
+def build_process_head(n_embd, *, zero_init):
+    head = nn.Linear(n_embd, 1, bias=True)
+    if zero_init:
+        nn.init.zeros_(head.weight)
+        nn.init.zeros_(head.bias)
+    return head
+
+
 class ProcessRewardModel(nn.Module):
     """GPT trunk plus a scalar step-correctness head."""
 
     def __init__(self, gpt):
         super().__init__()
         self.gpt = gpt
-        self.process_head = nn.Linear(gpt.config.n_embd, 1, bias=True)
-        nn.init.zeros_(self.process_head.weight)
-        nn.init.zeros_(self.process_head.bias)
+        self.process_head = build_process_head(gpt.config.n_embd, zero_init=True)
 
     @property
     def config(self):
@@ -107,7 +113,7 @@ def _normalize_label(value, *, source):
     raise ValueError(f"{source}: process label must be bool, [0,1], or correct/incorrect text")
 
 
-def _messages_from_row(row, *, source):
+def _messages_from_row(row, *, source, keep_reasoning_content=False):
     messages = row.get("messages")
     if isinstance(messages, list) and messages:
         normalized = []
@@ -120,7 +126,13 @@ def _messages_from_row(row, *, source):
                 raise ValueError(f"{source}: messages[{index}].role is unsupported: {role!r}")
             if not isinstance(content, str):
                 raise ValueError(f"{source}: messages[{index}].content must be a string")
-            normalized.append({"role": role, "content": content})
+            item = {"role": role, "content": content}
+            if keep_reasoning_content and message.get("reasoning_content") is not None:
+                reasoning = message["reasoning_content"]
+                if role != "assistant" or not isinstance(reasoning, str):
+                    raise ValueError(f"{source}: messages[{index}].reasoning_content needs assistant text")
+                item["reasoning_content"] = reasoning
+            normalized.append(item)
         if normalized[-1]["role"] == "assistant":
             normalized = normalized[:-1]
         if not normalized:
@@ -166,56 +178,87 @@ def _append_process_step(prefix, text):
 
 
 def normalize_process_records(path):
-    examples = []
     with open(path, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            if not line.strip():
-                continue
+        examples, _ = normalize_process_lines(handle, path=path)
+    return examples
+
+
+def _as_reasoning_blocks(text, *, source, allow_prefix=False):
+    if not text:
+        return ""
+    blocks = text if "<step" in text or "</step" in text else f"<step>{text}</step>"
+    try:
+        parsed = split_process_steps(f"<think>{blocks}</think><answer>1</answer>")
+    except ProcessStepParseError as error:
+        raise ValueError(f"{source}: invalid process step text ({error})") from error
+    if not allow_prefix and len(parsed) != 1:
+        raise ValueError(f"{source}: a labeled step must contain exactly one step block")
+    return blocks
+
+
+def normalize_process_lines(lines, *, path, reasoning_steps=False):
+    """Expand each labeled step with its causal prefix and count excluded labels."""
+    examples = []
+    unverifiable_steps = 0
+    for line_number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        source = f"{path}:{line_number}"
+        try:
             row = json.loads(line)
-            source = f"{path}:{line_number}"
-            if not isinstance(row, Mapping):
-                raise ValueError(f"{source}: row must be an object")
-            messages = _messages_from_row(row, source=source)
-            steps = row.get("steps")
-            if steps is None:
-                steps = [row]
-            if not isinstance(steps, list) or not steps:
-                raise ValueError(f"{source}: steps must be a non-empty list")
-            prefix = ""
-            has_prior_unverifiable_step = False
-            for step_index, step in enumerate(steps):
-                if not isinstance(step, Mapping):
-                    raise ValueError(f"{source}: steps[{step_index}] must be an object")
-                text = _step_text(step, source=f"{source}: steps[{step_index}]")
-                label = _step_label(step, source=f"{source}: steps[{step_index}]")
-                explicit_prefix = step.get("prefix")
-                if explicit_prefix is not None and not isinstance(explicit_prefix, str):
-                    raise ValueError(f"{source}: steps[{step_index}].prefix must be text")
-                step_prefix = prefix if explicit_prefix is None else explicit_prefix.strip()
-                response = _append_process_step(step_prefix, text)
-                prefix = response
-                if label is None:
-                    has_prior_unverifiable_step = True
-                    continue
-                example_id = str(
-                    row.get("id", row.get("problem_id", f"{Path(path).stem}-{line_number}"))
-                )
-                examples.append(
-                    {
-                        "id": f"{example_id}:step{step_index}",
-                        "messages": messages,
-                        "response": response,
-                        "label": label,
-                        "audit_label": step.get("audit_label"),
-                        "trajectory": line_number,
-                        "has_prior_unverifiable_step": has_prior_unverifiable_step,
-                    }
-                )
-                if step.get("audit_label") is None:
-                    has_prior_unverifiable_step = True
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{source}: invalid process JSON") from error
+        if not isinstance(row, Mapping):
+            raise ValueError(f"{source}: row must be an object")
+        messages = _messages_from_row(row, source=source, keep_reasoning_content=reasoning_steps)
+        steps = row.get("steps")
+        if steps is None:
+            steps = [row]
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(f"{source}: steps must be a non-empty list")
+        prefix = ""
+        has_prior_unverifiable_step = False
+        example_id = str(row.get("id", row.get("problem_id", f"{Path(path).stem}-{line_number}")))
+        problem_id = row.get("problem_id", row.get("id"))
+        for step_index, step in enumerate(steps):
+            step_source = f"{source}: steps[{step_index}]"
+            if not isinstance(step, Mapping):
+                raise ValueError(f"{step_source} must be an object")
+            text = _step_text(step, source=step_source)
+            label = _step_label(step, source=step_source)
+            explicit_prefix = step.get("prefix")
+            if explicit_prefix is not None and not isinstance(explicit_prefix, str):
+                raise ValueError(f"{step_source}.prefix must be text")
+            if reasoning_steps:
+                text = _as_reasoning_blocks(text, source=step_source)
+                if explicit_prefix is not None:
+                    explicit_prefix = _as_reasoning_blocks(
+                        explicit_prefix.strip(), source=step_source, allow_prefix=True,
+                    )
+            step_prefix = prefix if explicit_prefix is None else explicit_prefix.strip()
+            response = _append_process_step(step_prefix, text)
+            prefix = response
+            if label is None:
+                unverifiable_steps += 1
+                has_prior_unverifiable_step = True
+                continue
+            example = {
+                "id": f"{example_id}:step{step_index}",
+                "messages": messages,
+                "response": response,
+                "label": label,
+                "audit_label": step.get("audit_label"),
+                "trajectory": line_number,
+                "has_prior_unverifiable_step": has_prior_unverifiable_step,
+            }
+            if reasoning_steps and problem_id is not None:
+                example["problem_id"] = str(problem_id).strip()
+            examples.append(example)
+            if step.get("audit_label") is None:
+                has_prior_unverifiable_step = True
     if not examples:
         raise ValueError(f"{path}: no process reward examples")
-    return examples
+    return examples, unverifiable_steps
 
 
 def process_prompt_fingerprint(example):
@@ -308,7 +351,11 @@ def audit_process_examples(examples):
 
 
 def audit_process_records(path):
-    return audit_process_examples(normalize_process_records(path))
+    with open(path, encoding="utf-8") as handle:
+        examples, unverifiable_steps = normalize_process_lines(handle, path=path)
+    report = audit_process_examples(examples)
+    report["unverifiable_steps"] = unverifiable_steps
+    return report
 
 
 def build_process_step_batch(
@@ -372,17 +419,20 @@ def build_process_step_batch(
     )
 
 
+def process_binary_loss(logits, labels, *, pos_weight=None, reduction="mean"):
+    if pos_weight is not None:
+        pos_weight = torch.as_tensor(pos_weight, dtype=torch.float32, device=logits.device)
+    return F.binary_cross_entropy_with_logits(
+        logits.float(), labels.float(), pos_weight=pos_weight, reduction=reduction,
+    )
+
+
 def process_step_loss(model, batch, *, pos_weight=None):
     if not isinstance(batch, ProcessStepBatch):
         raise TypeError("batch must be ProcessStepBatch")
     logits = model(batch.inputs, batch.targets).float()
     labels = batch.labels.float()
-    options = {}
-    if pos_weight is not None:
-        options["pos_weight"] = torch.tensor(
-            float(pos_weight), dtype=logits.dtype, device=logits.device
-        )
-    loss = F.binary_cross_entropy_with_logits(logits, labels, **options)
+    loss = process_binary_loss(logits, labels, pos_weight=pos_weight)
     probabilities = torch.sigmoid(logits.detach())
     predictions = (probabilities >= 0.5).float()
     accuracy = (predictions == (labels >= 0.5).float()).float()
@@ -393,11 +443,12 @@ class ProcessStepParseError(ValueError):
     """A completion cannot be scored as a complete step sequence."""
 
 
-def split_process_steps(completion):
+def _parse_process_steps(completion):
     trace = parse_reasoning_trace(completion)
     text = trace.thinking
     if not trace.valid:
         raise ProcessStepParseError("invalid_reasoning_trace")
+    start = completion.index(text, completion.index(THINK_OPEN) + len(THINK_OPEN))
     steps = []
     cursor = 0
     for match in _STEP_BLOCK.finditer(text):
@@ -408,7 +459,7 @@ def split_process_steps(completion):
             raise ProcessStepParseError("empty_step")
         if "<step" in step or "</step" in step:
             raise ProcessStepParseError("nested_or_malformed_step")
-        steps.append(step)
+        steps.append((step, start + match.start(), start + match.end()))
         cursor = match.end()
     if "<step" in text[cursor:] or "</step" in text[cursor:]:
         raise ProcessStepParseError("incomplete_or_malformed_step")
@@ -419,6 +470,50 @@ def split_process_steps(completion):
     if "<step" in trace.answer or "</step" in trace.answer:
         raise ProcessStepParseError("step_in_answer")
     return steps
+
+
+def split_process_steps(completion):
+    return [step for step, _, _ in _parse_process_steps(completion)]
+
+
+def process_step_token_credits(
+    tokenizer, generated_tokens, completion, step_scores, *, terminal_token_ids, weight, reference_mean,
+):
+    """Map each PRM score to sampled tokens inside its tagged step block."""
+    steps = _parse_process_steps(completion)
+    contributions = process_reward_contributions(step_scores, weight=weight, reference_mean=reference_mean)
+    if len(steps) != len(contributions):
+        raise ValueError("PRM must return one score per process step")
+    # Thinking rollouts prefill the opening marker and its newline. The terminal
+    # action remains in the policy loss, but has no step credit.
+    prefill = f"{THINK_OPEN}\n"
+    if not completion.startswith(prefill):
+        return None
+    stop = len(generated_tokens)
+    if stop and generated_tokens[-1] in terminal_token_ids:
+        stop -= 1
+    token_bytes = [tokenizer.decode_single_token_bytes(token) for token in generated_tokens[:stop]]
+    sampled_text = completion[len(prefill):]
+    if b"".join(token_bytes) != sampled_text.encode("utf-8"):
+        return None
+    credits = [0.0] * len(generated_tokens)
+    token_index = token_start = 0
+    for (_, start, end), contribution in zip(steps, contributions, strict=True):
+        step_start = len(completion[len(prefill):start].encode("utf-8"))
+        step_end = len(completion[len(prefill):end].encode("utf-8"))
+        step_has_tokens = False
+        while token_index < stop:
+            token_end = token_start + len(token_bytes[token_index])
+            if token_end > step_end:
+                break
+            if token_start >= step_start:
+                credits[token_index] = contribution
+                step_has_tokens = True
+            token_index += 1
+            token_start = token_end
+        if not step_has_tokens:
+            return None
+    return credits
 
 
 def _unscored_process_completion(reason):
@@ -530,9 +625,12 @@ __all__ = [
     "ProcessStepBatch",
     "audit_process_examples",
     "audit_process_records",
+    "build_process_head",
     "build_process_step_batch",
     "load_process_reward_model_checkpoint",
     "normalize_process_records",
+    "normalize_process_lines",
+    "process_binary_loss",
     "process_prompt_fingerprint",
     "process_step_loss",
     "require_disjoint_process_prompts",

@@ -9,6 +9,7 @@ from nanochat.model.flash_attention import (
     attention_backend,
     can_use_fa2_for,
     can_use_fa3_for,
+    fa2_kvcache_ineligibility,
     flash_attn,
     trace_attention_dispatch,
 )
@@ -93,12 +94,16 @@ def test_cuda_training_update_save_reload_and_infer(tmp_path, cuda, dtype, optim
             torch.testing.assert_close(fresh(ids), model.eval()(ids), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("backend", ["sdpa", "fa3"])
+@pytest.mark.parametrize("backend", ["sdpa", "fa2", "fa3"])
 def test_cuda_dense_and_paged_prefill_decode(cuda, backend):
     if not torch.cuda.is_bf16_supported():
         pytest.skip("device does not support BF16")
     if backend == "fa3" and not can_use_fa3_for(device=cuda, dtype=torch.bfloat16, head_dim=32):
         pytest.skip("native FA3 KV-cache kernel unavailable for this CUDA runtime")
+    if backend == "fa2":
+        reason = fa2_kvcache_ineligibility(device=cuda, dtype=torch.bfloat16, head_dim=32, page_size=256)
+        if reason:
+            pytest.skip(reason)
     model = tiny_cuda_model(torch.bfloat16).eval()
     config = model.config
     pool = KVPagePool(

@@ -16,7 +16,8 @@
     "total_batch_size": 4096,
     "max_seq_len": 512,
     "eval_every": 50,
-    "eval_tokens": 65536
+    "eval_tokens": 65536,
+    "extra_args": ["--attention-backend", "sdpa"]
   },
   "artifacts": {
     "data_audit_report": "/path/to/audit/pretrain-data.json",

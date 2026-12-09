@@ -39,8 +39,19 @@ from chat.chat import (
 )
 from chat.continuous_batching import ContinuousBatchingCapacityError
 from chat.sampling_audit import build_sampling_identity
+from chat.self_consistency import (
+    DEFAULT_MIN_AGREEMENT,
+    DEFAULT_SAMPLES,
+    DEFAULT_SEED,
+    DEFAULT_TEMPERATURE,
+    MAX_SAMPLES,
+    MIN_SAMPLES,
+    validate_self_consistency,
+)
 from chat.structured_output import (
-    InvalidStructuredCompletion, prepare_response_format, validate_structured_completion,
+    InvalidStructuredCompletion,
+    prepare_response_format,
+    validate_structured_completion,
 )
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.fingerprints import is_sha256_fingerprint, strict_json_loads
@@ -281,6 +292,35 @@ def _bounded_float(payload, key, default, *, minimum=None, maximum=None):
     return value
 
 
+_SELF_CONSISTENCY_FIELDS = {
+    "self_consistency", "self_consistency_samples", "self_consistency_min_agreement",
+}
+
+
+def _parse_self_consistency(payload):
+    enabled = payload.get("self_consistency", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("field 'self_consistency' must be a boolean")
+    if not enabled:
+        return None
+    if payload.get("stream", False) is not False:
+        raise ValueError("self_consistency requires stream=false")
+    if "response_format" in payload:
+        raise ValueError("self_consistency cannot be combined with response_format")
+    return {
+        "num_samples": _bounded_int(
+            payload, "self_consistency_samples", DEFAULT_SAMPLES, minimum=MIN_SAMPLES, maximum=MAX_SAMPLES,
+        ),
+        "min_agreement": _bounded_float(
+            payload, "self_consistency_min_agreement", DEFAULT_MIN_AGREEMENT, minimum=0.0, maximum=1.0,
+        ),
+    }
+
+
+def _self_consistency_payload(response):
+    return {"answer": response.self_consistency.answer, "self_consistency": response.self_consistency.metadata()}
+
+
 def _parse_openai_stop(payload, tokenizer):
     if "stop" not in payload:
         return None
@@ -390,6 +430,11 @@ def add_batching_cli_arguments(parser):
         help="total paged-KV blocks available to continuous batching",
     )
     parser.add_argument(
+        "--local-kv-pages",
+        type=int,
+        help="separate rolling page capacity for pure sliding-window layers in mixed attention",
+    )
+    parser.add_argument(
         "--kv-cache-dtype",
         choices=("compute",),
         default="compute",
@@ -434,6 +479,9 @@ def validate_batching_cli_arguments(args, parser):
         parser.error("--kv-page-size must be >= 1")
     if args.kv_cache_pages < 1:
         parser.error("--kv-cache-pages must be >= 1")
+    local_kv_pages = getattr(args, "local_kv_pages", None)
+    if local_kv_pages is not None and (local_kv_pages < 1 or not args.continuous_batching):
+        parser.error("--local-kv-pages must be >= 1 and requires continuous batching")
     if args.prefill_chunk_size < 0:
         parser.error("--prefill-chunk-size must be >= 0")
     if args.prefix_cache_entries < 0:
@@ -515,6 +563,8 @@ def build_serving_engine(bootstrap_session, args, *, continuous_engine_cls=None)
         from chat.continuous_batching import ContinuousBatchingEngine
 
         continuous_engine_cls = ContinuousBatchingEngine
+    local_kv_pages = getattr(args, "local_kv_pages", None)
+    local_options = {} if local_kv_pages is None else {"local_kv_pages": local_kv_pages}
     return continuous_engine_cls(
         base_engine.model,
         bootstrap_session.tokenizer,
@@ -528,6 +578,7 @@ def build_serving_engine(bootstrap_session, args, *, continuous_engine_cls=None)
         prefix_cache_entries=args.prefix_cache_entries,
         kv_cache_dtype=getattr(args, "kv_cache_dtype", "compute"),
         prefix_cache_namespace=getattr(args, "prefix_cache_namespace", None),
+        **local_options,
     )
 
 
@@ -960,6 +1011,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                 f"field 'prompt' must be <= {self.nanochat_server.max_prompt_chars} characters"
             )
 
+        vote_options = _parse_self_consistency(payload)
         max_tokens = _bounded_int(
             payload,
             "max_tokens",
@@ -968,7 +1020,8 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             maximum=self.nanochat_server.max_client_max_tokens,
         )
         temperature = _bounded_float(
-            payload, "temperature", self.nanochat_server.temperature, minimum=0.0, maximum=5.0
+            payload, "temperature", DEFAULT_TEMPERATURE if vote_options else self.nanochat_server.temperature,
+            minimum=0.0, maximum=5.0,
         )
         top_k = _bounded_int(payload, "top_k", self.nanochat_server.top_k, minimum=0, maximum=10000)
         top_p = _bounded_float(
@@ -1003,8 +1056,10 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             maximum=2.0,
         )
         seed = _bounded_int(
-            payload, "seed", self.nanochat_server.seed, minimum=0, maximum=2**63 - 1
+            payload, "seed", DEFAULT_SEED if vote_options else self.nanochat_server.seed, minimum=0, maximum=2**63 - 1,
         )
+        if vote_options:
+            validate_self_consistency(**vote_options, temperature=temperature)
         unsupported = sorted(field for field in ("reasoning",) if field in payload)
         if unsupported:
             raise ValueError("unsupported request field(s): " + ", ".join(unsupported))
@@ -1022,6 +1077,11 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             rollback_messages = (
                 [] if session_messages is None else [dict(message) for message in session_messages]
             )
+            if vote_options:
+                rollback_stats = (
+                    session.last_prompt_tokens, session.last_truncated_tokens,
+                    session.last_compressed_tokens, session.last_summary_tokens,
+                )
             common = {
                 "prompt": prompt,
                 "max_tokens": max_tokens,
@@ -1037,18 +1097,21 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                 "summary_compression_tokens": self.nanochat_server.summary_compression_tokens,
             }
             try:
-                response = session.generate_reply(
-                    **common,
-                )
+                if vote_options:
+                    response = session.generate_self_consistent_reply(**common, **vote_options)
+                    has_reply = response.self_consistency.selected_index is not None
+                else:
+                    response = session.generate_reply(**common)
+                    has_reply = True
                 compact_history = getattr(session, "compact_history", None)
-                if callable(compact_history):
+                if has_reply and callable(compact_history):
                     compact_history(
                         max_messages=getattr(self.nanochat_server, "max_session_messages", 64),
                         max_chars=getattr(self.nanochat_server, "max_session_chars", 100_000),
                     )
                 response_tokens = len(response.token_ids)
                 response_payload = {
-                    "response": response.text,
+                    "response": response.text if has_reply else None,
                     "session_id": session_id,
                     "session_persistent": not self.nanochat_server.stateless,
                     "tokens": response_tokens,
@@ -1057,15 +1120,24 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                     "compressed_tokens": response.compressed_tokens,
                     "summary_tokens": response.summary_tokens,
                 }
+                if vote_options:
+                    response_payload.update(_self_consistency_payload(response), completion_tokens=response.completion_tokens)
                 # Keep the per-session lock through delivery. Otherwise a
                 # disconnect can commit an unseen turn, and a later request
                 # may race past any attempted rollback.
                 self._send_json(200, response_payload)
-            except ClientDisconnected:
+            except Exception as exc:
+                if not vote_options and not isinstance(exc, ClientDisconnected):
+                    raise
                 if rollback_tokens is not None:
                     session.conversation_tokens = rollback_tokens
                 if session_messages is not None:
                     session.conversation_messages = rollback_messages
+                if vote_options:
+                    (
+                        session.last_prompt_tokens, session.last_truncated_tokens,
+                        session.last_compressed_tokens, session.last_summary_tokens,
+                    ) = rollback_stats
                 raise
 
     def _openai_content_to_text(self, content, message_index):
@@ -1178,7 +1250,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             "model", "messages", "max_completion_tokens", "max_tokens", "temperature",
             "top_k", "top_p", "logits_softcap", "repetition_penalty", "presence_penalty",
             "frequency_penalty", "seed", "stop", "stream", "n", "session_id", "response_format",
-        }
+        } | _SELF_CONSISTENCY_FIELDS
         unsupported = sorted(payload.keys() - allowed_fields)
         if unsupported:
             raise ValueError("unsupported OpenAI request field(s): " + ", ".join(unsupported))
@@ -1187,6 +1259,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
         if "max_completion_tokens" in payload:
             payload = {**payload, "max_tokens": payload["max_completion_tokens"]}
         messages = self._openai_messages_from_payload(payload.get("messages"))
+        vote_options = _parse_self_consistency(payload)
         max_tokens = _bounded_int(
             payload,
             "max_tokens",
@@ -1195,7 +1268,8 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             maximum=self.nanochat_server.max_client_max_tokens,
         )
         temperature = _bounded_float(
-            payload, "temperature", self.nanochat_server.temperature, minimum=0.0, maximum=5.0
+            payload, "temperature", DEFAULT_TEMPERATURE if vote_options else self.nanochat_server.temperature,
+            minimum=0.0, maximum=5.0,
         )
         top_k = _bounded_int(payload, "top_k", self.nanochat_server.top_k, minimum=0, maximum=10000)
         top_p = _bounded_float(
@@ -1230,7 +1304,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             maximum=2.0,
         )
         seed = _bounded_int(
-            payload, "seed", self.nanochat_server.seed, minimum=0, maximum=2**63 - 1
+            payload, "seed", DEFAULT_SEED if vote_options else self.nanochat_server.seed, minimum=0, maximum=2**63 - 1,
         )
         stop_token_ids = _parse_openai_stop(payload, self.nanochat_server.tokenizer)
         stream = payload.get("stream", False)
@@ -1243,6 +1317,10 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             minimum=1,
             maximum=getattr(self.nanochat_server, "max_openai_n", 8),
         )
+        if vote_options:
+            if n != 1:
+                raise ValueError("self_consistency requires n=1")
+            validate_self_consistency(**vote_options, temperature=temperature)
         if stream and n != 1:
             raise ValueError("stream=true currently requires n=1")
         structured = prepare_response_format(payload["response_format"]) if "response_format" in payload else None
@@ -1330,7 +1408,12 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             )
             if structured is not None and (prompt_fit.truncated_tokens or prompt_fit.compressed_tokens):
                 raise ValueError("structured request exceeds the model context budget")
-            if n == 1:
+            if vote_options:
+                selected = session.generate_messages_self_consistent_reply(
+                    messages, prompt_fit=prompt_fit, **generation_kwargs, **vote_options,
+                )
+                responses = [selected] if selected.self_consistency.selected_index is not None else []
+            elif n == 1:
                 responses = [
                     session.generate_messages_reply(
                         messages=messages,
@@ -1363,10 +1446,14 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                     "finish_reason": finish_reason,
                 }
             )
-        prompt_tokens = responses[0].prompt_tokens
-        truncated_tokens = responses[0].truncated_tokens
-        compressed_tokens = responses[0].compressed_tokens
-        summary_tokens = responses[0].summary_tokens
+        if vote_options:
+            completion_tokens = selected.completion_tokens
+        else:
+            selected = responses[0]
+        prompt_tokens = selected.prompt_tokens
+        truncated_tokens = selected.truncated_tokens
+        compressed_tokens = selected.compressed_tokens
+        summary_tokens = selected.summary_tokens
         identity_sampling = {
             "temperature": temperature,
             "top_k": top_k,
@@ -1378,6 +1465,8 @@ class NanoChatHandler(BaseHTTPRequestHandler):
             "seed": actual_seed,
             "stop_token_ids": stop_token_ids,
         }
+        if vote_options:
+            identity_sampling.update(self_consistency=True, **vote_options)
         nanochat_payload = {
             "prompt_truncated_tokens": truncated_tokens,
             "prompt_compressed_tokens": compressed_tokens,
@@ -1425,6 +1514,7 @@ class NanoChatHandler(BaseHTTPRequestHandler):
                 "choices": choices,
                 "usage": self._openai_usage(prompt_tokens, completion_tokens),
                 "nanochat": nanochat_payload,
+                **(_self_consistency_payload(selected) if vote_options else {}),
             },
         )
 

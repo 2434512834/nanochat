@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from nanochat.fingerprints import canonical_json_sha256
 from nanochat.post_training.process_reward import ProcessStepParseError, split_process_steps
-from nanochat.post_training.reasoning import parse_reasoning_trace
+from nanochat.post_training.reasoning import has_structured_reasoning, parse_reasoning_trace
 from nanochat.protocol.tool_calls import parse_tool_call, parse_tool_result, render_tool_call
 from tasks.verifiers import DEFAULT_VERIFIER_REGISTRY, STRICT_TEXT_VERIFIERS
 
@@ -32,6 +32,7 @@ def evaluate_cases(cases, generate, generate_with_tools=None):
         identifiers.add(case_id)
         kind = case.get("kind")
         answer_verifier = _verifier(case.get("answer_verifier"))
+        step_correct = []
         if kind == "exact_copy":
             if answer_verifier.name not in STRICT_TEXT_VERIFIERS:
                 raise ValueError(f"{case_id}: exact_copy requires a strict text verifier")
@@ -46,15 +47,18 @@ def evaluate_cases(cases, generate, generate_with_tools=None):
             trace = parse_reasoning_trace(completion)
             result = {"reasoning_format_rate": trace.valid,
                       "reasoning_answer_accuracy": answer_verifier.verify(prompt, trace.answer).correct}
+            if case.get("cot_output_format") == "structured":
+                result["reasoning_structure_rate"] = trace.valid and has_structured_reasoning(trace.thinking)
             if step_verifiers:
                 try:
                     steps = split_process_steps(completion)
                 except ProcessStepParseError:
                     steps = []
-                result["reasoning_all_steps_correct_rate"] = len(steps) == len(step_verifiers) and all(
-                    verifier.verify(prompt, step).correct
-                    for verifier, step in zip(step_verifiers, steps, strict=True)
-                )
+                step_correct = [
+                    index < len(steps) and verifier.verify(prompt, steps[index]).correct
+                    for index, verifier in enumerate(step_verifiers)
+                ]
+                result["reasoning_all_steps_correct_rate"] = len(steps) == len(step_verifiers) and all(step_correct)
         elif kind == "tool_use":
             expected_calls = case.get("expected_tool_calls")
             if not isinstance(expected_calls, list) or generate_with_tools is None:
@@ -101,7 +105,13 @@ def evaluate_cases(cases, generate, generate_with_tools=None):
             raise ValueError(f"{case_id}: unsupported behavior kind")
         for metric, value in result.items():
             scores[metric].append(value)
-        rows.append({"id": case_id, "kind": kind, "result": result})
+        if step_correct:
+            scores["reasoning_step_accuracy"].extend(step_correct)
+            result["reasoning_step_accuracy"] = sum(step_correct) / len(step_correct)
+        row = {"id": case_id, "kind": kind, "result": result}
+        if step_correct:
+            row["step_correct"] = step_correct
+        rows.append(row)
     if not rows:
         raise ValueError("behavior suite must contain at least one case")
     return {

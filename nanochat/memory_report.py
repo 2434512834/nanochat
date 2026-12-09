@@ -296,11 +296,11 @@ def estimate_training_memory(
         "valid_only",
         "chunked",
         "chunked_valid_only",
+        "chunked_global",
+        "chunked_valid_only_global",
         "liger_fused",
     }:
-        raise ValueError(
-            "loss_impl must be none, full, valid_only, chunked, chunked_valid_only or liger_fused"
-        )
+        raise ValueError(f"unsupported loss_impl: {loss_impl!r}")
     if (
         isinstance(loss_chunk_size, bool)
         or not isinstance(loss_chunk_size, int)
@@ -399,7 +399,7 @@ def estimate_training_memory(
         projected_rows = token_rows
     elif loss_impl == "valid_only":
         projected_rows = valid_rows
-    elif loss_impl == "chunked":
+    elif loss_impl in {"chunked", "chunked_global"}:
         projected_rows = min(loss_chunk_size, token_rows)
     else:
         projected_rows = min(loss_chunk_size, valid_rows)
@@ -411,6 +411,10 @@ def estimate_training_memory(
     # then a cropped fp32 logits tensor. CE may need another fp32
     # vocabulary-sized temporary, so count two fp32 tensors conservatively.
     logits_bytes = projected_rows * (padded_vocab * compute_bytes + 2 * config.vocab_size * 4)
+    if loss_impl in {"chunked_global", "chunked_valid_only_global"}:
+        # The per-token values and their concatenation coexist during reduction.
+        loss_rows = token_rows if loss_impl == "chunked_global" else valid_rows
+        logits_bytes += 2 * loss_rows * 4
 
     optimizer_workspace_bytes = 0
     if optimizer_impl == "muon":

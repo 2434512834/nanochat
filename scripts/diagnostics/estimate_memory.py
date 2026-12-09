@@ -427,7 +427,10 @@ def build_arg_parser():
     parser.add_argument("--muon-state-multiplier", type=float, default=1.5)
     parser.add_argument(
         "--loss-impl",
-        choices=["full", "valid_only", "chunked", "chunked_valid_only"],
+        choices=[
+            "full", "valid_only", "chunked", "chunked_valid_only",
+            "chunked_global", "chunked_valid_only_global",
+        ],
         default="full",
     )
     parser.add_argument("--loss-chunk-size", type=int, default=1024)
@@ -833,6 +836,11 @@ def build_base_train_args(model: dict[str, Any]) -> list[str]:
         name="hardware_preset",
         choices=("off", "auto", "a800", "a100"),
     )
+    attention_backend = _require_choice(
+        training.get("attention_backend", "sdpa"),
+        name="attention_backend",
+        choices=("sdpa", "fa2"),
+    )
     distributed_backend = _require_choice(
         training.get("base_train_distributed_backend", "legacy"),
         name="base_train_distributed_backend",
@@ -841,7 +849,7 @@ def build_base_train_args(model: dict[str, Any]) -> list[str]:
     loss_impl = _require_choice(
         training.get("loss_impl", "chunked"),
         name="loss_impl",
-        choices=("full", "chunked", "liger_fused"),
+        choices=("full", "chunked", "chunked_global", "liger_fused"),
     )
     if distributed_backend == "fsdp2" and optimizer_impl != "adamw":
         raise ValueError("base_train fsdp2 plans require optimizer_impl='adamw'")
@@ -863,6 +871,8 @@ def build_base_train_args(model: dict[str, Any]) -> list[str]:
         "scripts.base.base_train",
         "--device-type",
         "cuda",
+        "--attention-backend",
+        attention_backend,
         "--hardware-preset",
         hardware_preset,
         "--distributed-backend",

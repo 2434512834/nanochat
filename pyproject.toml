@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26.0",
     "opencc>=1.1.9,<2",
+    "openpyxl>=3.1,<4",
     "psutil>=7.1.0",
     "pyarrow>=21.0.0",
     # Tokenizer artifacts record the regex engine semantics; do not allow an
@@ -106,6 +107,16 @@ conflicts = [
         { extra = "a800" },
         { extra = "a100" },
     ],
+]
+
+[tool.uv.extra-build-dependencies]
+# FA2 imports torch during the build. Match the CUDA PyTorch chosen by the extra.
+flash-attn = [
+    { requirement = "torch", match-runtime = true },
+    "ninja>=1.13.0",
+    "packaging>=25.0",
+    "psutil>=7.1.0",
+    "wheel",
 ]
 
 [[tool.uv.dependency-metadata]]

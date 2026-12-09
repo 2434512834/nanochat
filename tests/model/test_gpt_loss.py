@@ -5,7 +5,11 @@ import torch.nn.functional as F
 from nanochat.model.gpt_loss import LossOptions, compute_language_model_loss
 
 
-@pytest.mark.parametrize("implementation", ["full", "chunked", "valid_only", "chunked_valid_only"])
+@pytest.mark.parametrize(
+    "implementation",
+    ["full", "chunked", "valid_only", "chunked_valid_only",
+     "chunked_global", "chunked_valid_only_global"],
+)
 @pytest.mark.parametrize("z_loss_coeff", [0.0, 0.01])
 @pytest.mark.parametrize("zero_weight", [False, True])
 def test_ignored_nonfinite_hidden_does_not_contaminate_lm_head_gradients(
@@ -44,6 +48,74 @@ class ToyProjector:
         return logits.float() if upcast else logits
 
 
+@pytest.mark.parametrize("implementation", ["valid_only", "chunked_valid_only"])
+@pytest.mark.parametrize("reduction", ["sum", "mean", "none"])
+def test_masked_loss_reuses_supervised_indices(implementation, reduction):
+    rng = torch.Generator().manual_seed(42)
+    hidden = torch.randn(1, 7, 3, generator=rng, requires_grad=True)
+    weight = torch.randn(3, 11, generator=rng, requires_grad=True)
+    targets = torch.tensor([[2, -1, 4, 7, 9, 3, 0]])
+    loss_mask = torch.tensor([[True, True, False, True, True, True, True]])
+    token_weights = torch.tensor([[0.5, 1, 1, 0.25, 0, 2, 1.5]])
+    kwargs = dict(z_loss_coeff=0.01, label_smoothing=0.1, reduction=reduction, chunk_size=2)
+    inputs = dict(training=True, loss_mask=loss_mask, token_weights=token_weights)
+    reference = compute_language_model_loss(
+        ToyProjector(weight), hidden, targets, LossOptions(**kwargs), **inputs,
+    )
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        actual = compute_language_model_loss(
+            ToyProjector(weight), hidden, targets,
+            LossOptions(implementation=implementation, **kwargs), **inputs,
+        )
+    gathers = sum(entry.count for entry in trace.key_averages() if entry.key == "aten::nonzero")
+    assert gathers == 1
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), (hidden, weight)),
+        torch.autograd.grad(reference.sum(), (hidden, weight)),
+    )
+
+
+def test_liger_compacts_rows_once_and_keeps_empty_gradients_connected():
+    hidden = torch.randn(1, 3, 4, requires_grad=True)
+    weight = torch.randn(8, 4, requires_grad=True)
+    targets = torch.full((1, 3), -1)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        loss = compute_language_model_loss(
+            ToyProjector(weight.T), hidden, targets, LossOptions(implementation="liger_fused"),
+            training=True, linear_weight=weight,
+        )
+    assert sum(entry.count for entry in profile.key_averages() if entry.key == "aten::nonzero") == 1
+    assert loss.item() == 0
+    for grad in torch.autograd.grad(loss, (hidden, weight)):
+        torch.testing.assert_close(grad, torch.zeros_like(grad))
+
+
+@pytest.mark.parametrize("reduction", ["sum", "mean", "none"])
+def test_unweighted_chunked_loss_keeps_fixed_shape(reduction):
+    hidden = torch.randn(1, 5, 3, requires_grad=True)
+    weight = torch.randn(3, 7, requires_grad=True)
+    targets = torch.tensor([[1, -1, -1, 3, 5]])
+    loss_mask = torch.tensor([[True, True, True, False, True]])
+    project = ToyProjector(weight)
+    expected = compute_language_model_loss(
+        project, hidden, targets, LossOptions(reduction=reduction),
+        training=True, loss_mask=loss_mask,
+    )
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        actual = compute_language_model_loss(
+            project, hidden, targets,
+            LossOptions(implementation="chunked", reduction=reduction, chunk_size=2),
+            training=True, loss_mask=loss_mask,
+        )
+    assert "aten::nonzero" not in {event.key for event in profile.key_averages()}
+    torch.testing.assert_close(actual, expected)
+    actual_grads = torch.autograd.grad(actual.sum(), (hidden, weight))
+    expected_grads = torch.autograd.grad(expected.sum(), (hidden, weight))
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+
 def test_full_and_chunked_loss_match_with_mask_and_weights():
     torch.manual_seed(123)
     hidden = torch.randn(2, 4, 3)
@@ -79,7 +151,37 @@ def test_loss_options_default_to_full_baseline():
     assert LossOptions().implementation == "full"
 
 
-@pytest.mark.parametrize("implementation", ["full", "valid_only", "chunked", "chunked_valid_only"])
+@pytest.mark.parametrize("implementation", ["chunked_global", "chunked_valid_only_global"])
+@pytest.mark.parametrize("reduction", ["sum", "mean", "none"])
+def test_chunked_global_uses_the_full_token_reduction_order(implementation, reduction):
+    hidden = torch.zeros((1, 65, 2))
+    targets = torch.zeros((1, 65), dtype=torch.long)
+    token_weights = None
+    hidden[0, 0, 1] = 2**24
+    if reduction == "mean":
+        hidden[0, 0, 1] = 1.5
+        token_weights = torch.ones_like(targets, dtype=torch.float32)
+        token_weights[0, 0] = 2**24
+
+    def project(activations, *, upcast):
+        return activations.float() if upcast else activations
+
+    expected = compute_language_model_loss(
+        project, hidden, targets, LossOptions(reduction=reduction), training=False,
+        token_weights=token_weights,
+    )
+    actual = compute_language_model_loss(
+        project, hidden, targets,
+        LossOptions(implementation=implementation, reduction=reduction, chunk_size=1),
+        training=False, token_weights=token_weights,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("implementation", [
+    "full", "valid_only", "chunked", "chunked_valid_only",
+    "chunked_global", "chunked_valid_only_global",
+])
 def test_weighted_mean_uses_fractional_total_weight(implementation):
     hidden = torch.tensor([[[1.0, 0.0]]])
     weight = torch.tensor([[1.0, 2.0], [0.0, 1.0]])
@@ -91,12 +193,13 @@ def test_weighted_mean_uses_fractional_total_weight(implementation):
     torch.testing.assert_close(loss, F.cross_entropy(torch.tensor([[1.0, 2.0]]), targets.flatten()))
 
 
-def test_empty_chunked_valid_only_loss_remains_differentiable():
+@pytest.mark.parametrize("implementation", ["chunked_valid_only", "chunked_valid_only_global"])
+def test_empty_chunked_valid_only_loss_remains_differentiable(implementation):
     hidden = torch.ones(1, 2, 2, requires_grad=True)
     weight = torch.ones(2, 3, requires_grad=True)
     loss = compute_language_model_loss(
         ToyProjector(weight), hidden, torch.full((1, 2), -1, dtype=torch.long),
-        LossOptions(implementation="chunked_valid_only"), training=True,
+        LossOptions(implementation=implementation), training=True,
     )
     loss.backward()
     torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
@@ -352,7 +455,10 @@ def test_sum_reduction_applies_token_weights():
     torch.testing.assert_close(loss_sum, expected)
 
 
-@pytest.mark.parametrize("implementation", ["full", "chunked", "valid_only", "chunked_valid_only", "liger_fused"])
+@pytest.mark.parametrize("implementation", [
+    "full", "chunked", "valid_only", "chunked_valid_only", "liger_fused",
+    "chunked_global", "chunked_valid_only_global",
+])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_weighted_loss_and_gradients_match_native_cross_entropy(implementation, dtype):
     hidden = torch.tensor([[[1., 2.], [.5, -3.], [-1., 2.], [2., .5]]], dtype=dtype)
@@ -411,8 +517,11 @@ def test_liger_loss_matches_native_cuda_gradients(reduction, weighted):
 
 
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
-def test_compiled_full_loss_keeps_fixed_shape_with_varying_supervision(reduction):
-    options = LossOptions(reduction=reduction, label_smoothing=0.1)
+@pytest.mark.parametrize("implementation", ["full", "chunked_global"])
+def test_compiled_loss_keeps_fixed_shape_with_varying_supervision(reduction, implementation):
+    options = LossOptions(
+        implementation=implementation, chunk_size=2, reduction=reduction, label_smoothing=0.1,
+    )
     targets = torch.tensor([[0, -1, 1, 2]])
     inputs = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2) / 4
     initial_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3) / 3

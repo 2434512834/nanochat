@@ -4,9 +4,11 @@ import unittest
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from nanochat.protocol.chatml import ChatProtocolMixin
 from nanochat.runtime.training_contract import build_training_contract
+from scripts.evaluation.sft_region_loss import evaluate_regions
 from scripts.sft.chat_sft import parser, select_sft_conversation, validate_sft_resume_contract
 
 
@@ -204,3 +206,88 @@ class ChatProtocolContractTests(unittest.TestCase):
         self.conversation["sft_options"] = {"truncation": "error", "source": "fixture"}
         with self.assertRaisesRegex(ValueError, "fixture: rendered conversation"):
             self.tokenizer.render_conversation(self.conversation, max_tokens=1)
+
+
+def test_region_loss_uses_shifted_chatml_targets_and_independent_denominators():
+    tokenizer = MergeAwareTokenizer()
+    conversation = {"messages": [
+        {"role": "system", "content": "Brief."},
+        {"role": "user", "content": "1+1?"},
+        {"role": "assistant", "reasoning_content": "359", "content": "21"},
+        {"role": "user", "content": "Again?"},
+        {"role": "assistant", "content": "<think>8</think>2"},
+    ]}
+    ids, mask, regions = tokenizer.render_conversation(conversation, include_regions=True)
+    assert tokenizer.render_conversation(conversation) == (ids, mask)
+    assert [token for token, region in zip(ids, regions, strict=True) if region == "reasoning"] == [
+        ord(char) for char in "3598"
+    ]
+
+    class ControlledLoss:
+        def get_device(self):
+            return torch.device("cpu")
+
+        def __call__(self, inputs, targets, **kwargs):
+            assert inputs.tolist() == [ids[:-1]]
+            assert targets.tolist() == [[
+                token if enabled else -1
+                for token, enabled in zip(ids[1:], mask[1:], strict=True)
+            ]]
+            assert kwargs["loss_reduction"] == "none"
+            return torch.where(targets < 0, 0, targets.float())
+
+    report = evaluate_regions(ControlledLoss(), tokenizer, [conversation], max_seq_len=128, limit=1)
+    assert report["supervised_tokens"] == sum(mask[1:])
+    assert report["regions"]["reasoning"]["supervised_tokens"] == 4
+    assert report["regions"]["reasoning"]["supervised_examples"] == 1
+    assert report["regions"]["reasoning"]["mean_loss"] == sum(map(ord, "3598")) / 4
+    assert report["regions"]["answer"]["supervised_tokens"] == 3
+    assert report["regions"]["answer"]["mean_loss"] == sum(map(ord, "212")) / 3
+    assert report["regions"]["assistant_ending"]["mean_loss"] == 1001
+    assert report["regions"]["system"]["target_tokens"] > 0
+    assert report["regions"]["user"]["mean_loss"] is None
+    assert report["regions"]["user"]["supervised_examples"] == 0
+    assert report["loss_sum"] == sum(region["loss_sum"] for region in report["regions"].values())
+
+    tail = {"messages": conversation["messages"][-2:]}
+    tail_ids, tail_mask, tail_regions = tokenizer.render_conversation(tail, include_regions=True)
+    assert tokenizer.render_conversation(
+        conversation, max_tokens=len(tail_ids), include_regions=True,
+    ) == (tail_ids, tail_mask, tail_regions)
+
+
+def test_region_metrics_match_gpt_loss_and_recombine_the_same_token_objective():
+    from nanochat.model.gpt import GPT
+    from nanochat.model.gpt_config import GPTConfig
+
+    tokenizer = MergeAwareTokenizer()
+    example = {"messages": [
+        {"role": "user", "content": "1+1?"},
+        {"role": "assistant", "reasoning_content": "count twice", "content": "two"},
+    ]}
+    torch.manual_seed(42)
+    model = GPT(GPTConfig(sequence_len=96, vocab_size=2048, n_layer=1,
+                          n_embd=16, n_head=2, n_kv_head=1)).eval()
+    model.init_weights()
+    ids, keep, regions = tokenizer.render_conversation(example, include_regions=True)
+    x = torch.tensor([ids[:-1]])
+    y = torch.tensor([[token if enabled else -1 for token, enabled in zip(ids[1:], keep[1:], strict=True)]])
+    valid = y >= 0
+    logits = model(x).float()
+    losses = torch.nn.functional.cross_entropy(logits.transpose(1, 2), y, ignore_index=-1, reduction="none")
+    report = evaluate_regions(model, tokenizer, [example], max_seq_len=96, limit=1,
+                              token_accuracy=True, chunk_size=4)
+    assert report["mean_loss"] == pytest.approx(model(x, y).item(), abs=1e-6)
+    recombined_sum = 0
+    for name, record in report["regions"].items():
+        selected = torch.tensor([[region == name for region in regions[1:]]]) & valid
+        if selected.any():
+            reference = (logits.argmax(-1)[selected] == y[selected]).float().mean().item()
+            assert record["token_accuracy"] == pytest.approx(reference)
+            recombined_sum = recombined_sum + losses[selected].mean() * selected.sum()
+        else:
+            assert record["token_accuracy"] is None
+    params = tuple(model.parameters())
+    direct = torch.autograd.grad(losses[valid].mean(), params, retain_graph=True)
+    recombined = torch.autograd.grad(recombined_sum / valid.sum(), params)
+    torch.testing.assert_close(recombined, direct)

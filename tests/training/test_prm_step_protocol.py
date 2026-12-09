@@ -6,6 +6,12 @@ import torch
 
 from nanochat.post_training import process_reward
 from nanochat.post_training.reasoning import with_reasoning_instruction
+from nanochat.post_training.rl_objective import (
+    add_process_token_credits,
+    has_effective_policy_signal,
+    token_level_policy_gradient_sum,
+)
+from nanochat.post_training.rollout_buffer import RolloutBatch, RolloutBuffer
 from scripts.prm.chat_prm import process_checkpoint_is_better
 from scripts.prm.rollout_audit import audit_rollouts
 from tasks.prm import prm_eval
@@ -86,6 +92,51 @@ def test_scores_one_probability_per_logical_step(monkeypatch):
     )
     assert result["status"] == "scored"
     assert result["step_scores"] == [0.5, 0.5]
+
+
+def test_step_credits_align_sampled_bytes_and_survive_policy_replay():
+    chunks = [
+        b"<step>", b"\xe4", b"\xb8\x80", b"</step>\n", b"<step>", b"two", b"</step>",
+        b"</think>", b"<answer>42</answer>",
+    ]
+    text = "<think>\n" + b"".join(chunks).decode("utf-8")
+    tokenizer = SimpleNamespace(decode_single_token_bytes=chunks.__getitem__)
+    scores = [0.75, 0.25]
+    credits = process_reward.process_step_token_credits(
+        tokenizer, list(range(10)), text, scores,
+        terminal_token_ids={9}, weight=0.5, reference_mean=0.5,
+    )
+    expected = [0.125, 0.125, 0.125, 0, -0.125, -0.125, -0.125, 0, 0, 0]
+    assert credits == expected
+
+    buffer = RolloutBuffer()
+    for credit_row in ([0, *credits], [0, 0]):
+        indices = torch.zeros((1, len(credit_row)), dtype=torch.long)
+        targets = indices.clone()
+        targets[:, 0] = -1
+        buffer.append(RolloutBatch(
+            inputs=indices, targets=targets, rewards=torch.zeros(1), advantages=torch.zeros(1),
+            valid_mask=targets >= 0, process_token_credits=torch.tensor([credit_row], dtype=torch.float32),
+        ))
+
+    first, second = buffer.minibatches(1)
+    advantages = add_process_token_credits(first.advantages, first.process_token_credits)
+    assert has_effective_policy_signal(advantages, first.valid_mask)
+    assert not second.process_token_credits.any()
+    logp = torch.zeros_like(advantages, requires_grad=True)
+    objective, count = token_level_policy_gradient_sum(logp, advantages, first.valid_mask)
+    (-objective).backward()
+    assert count == 10
+    torch.testing.assert_close(logp.grad, -torch.tensor([[0, *expected]]))
+
+
+@pytest.mark.parametrize("replacement", [b"<step>x</step></think>", b"\xff"])
+def test_step_credit_rejects_unalignable_tokenization(replacement):
+    tokenizer = SimpleNamespace(decode_single_token_bytes=[replacement, b"<answer>42</answer>"].__getitem__)
+    assert process_reward.process_step_token_credits(
+        tokenizer, [0, 1], "<think>\n<step>x</step></think><answer>42</answer>", [1],
+        terminal_token_ids=set(), weight=0.5, reference_mean=0.5,
+    ) is None
 
 
 def test_unverifiable_step_remains_in_explicit_prefix_context(tmp_path):

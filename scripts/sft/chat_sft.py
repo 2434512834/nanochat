@@ -2,11 +2,11 @@
 Supervised fine-tuning (SFT) the model.
 Run as:
 
-python -m scripts.sft.chat_sft
+python -m scripts.sft.chat_sft --attention-backend sdpa
 
 Or torchrun for training:
 
-torchrun --standalone --nproc_per_node=8 -m scripts.sft.chat_sft -- --device-batch-size=16
+torchrun --standalone --nproc_per_node=8 -m scripts.sft.chat_sft -- --attention-backend=sdpa --device-batch-size=16
 """
 
 import argparse
@@ -49,18 +49,21 @@ from nanochat.common import (
     autodetect_device_type,
     compute_cleanup,
     compute_init,
+    get_dist_info,
     is_ddp_initialized,
     print0,
 )
 from nanochat.data_quality.data_sharding import padded_distributed_indices
 from nanochat.data_loaders.dataloader import maybe_async_prefetch
 from nanochat.fingerprints import stable_file_snapshot, strict_json_loads
-from nanochat.model.flash_attention import resolve_attention_backend
 from nanochat.model.gpt_optimizer import build_adamw_optimizer, build_muon_optimizer
 from nanochat.runtime.training_runtime import (
     HARDWARE_PRESETS,
+    add_training_attention_argument,
     apply_post_training_hardware_defaults,
     apply_post_training_optimizer_defaults,
+    configure_training_attention,
+    validate_training_attention,
 )
 from tasks.loss_eval import evaluate_bpb, get_token_bytes_for_tokenizer
 from nanochat.memory_report import (
@@ -71,6 +74,21 @@ from nanochat.memory_report import (
 from nanochat.model.optimizer_config import resolve_optimizer_selection
 from nanochat.runtime.paths import get_base_dir
 from nanochat.post_training.rl_objective import scale_gradients_for_token_mean
+from nanochat.post_training.process_reward import build_process_head
+from nanochat.post_training.sft_records import COT_OUTPUT_FORMATS, COT_PROMPT_MODES
+from nanochat.post_training.sft_process import (
+    PROCESS_SFT_PROTOCOL,
+    PROCESS_SFT_STATE,
+    ProcessStepSampler,
+    add_process_head_group,
+    capture_process_sft_state,
+    evaluate_sft_process,
+    gpt_optimizer_warm_start,
+    joint_sft_loss_sums,
+    load_process_sft_data,
+    require_disjoint_joint_splits,
+    restore_process_sft_state,
+)
 from nanochat.runtime.schedules import (
     apply_lr_multiplier,
     FRACTIONAL_LR_SCHEDULE_SCHEMA,
@@ -79,6 +97,11 @@ from nanochat.runtime.schedules import (
     fractional_warmup_warmdown_multiplier,
 )
 from nanochat.runtime.checkpoint_metadata import serialize_gpt_config
+from nanochat.runtime.training_random_state import (
+    TRAINING_RANDOM_STATE_KEY,
+    capture_training_random_state,
+    restore_training_random_state,
+)
 from nanochat.data_quality.text_cleaning import DEFAULT_SFT_TEXT_PROFILE, TEXT_PROFILES
 from nanochat.runtime.training_contract import build_training_contract, validate_training_contract
 from nanochat.runtime.training_profile import JsonlProfileWriter, resolve_profile_path
@@ -87,6 +110,7 @@ from nanochat.runtime.training_runtime import (
     average_gradients,
     clip_grad_norm_and_check_,
     nonfinite_grad_flag,
+    reduce_supervised_token_loss,
     require_mapping,
     require_matching,
 )
@@ -133,6 +157,10 @@ COMPILE_MODES = (
     "max-autotune",
     "max-autotune-no-cudagraphs",
 )
+COT_VARIANTS = tuple(
+    (prompt, output) for prompt in sorted(COT_PROMPT_MODES) for output in sorted(COT_OUTPUT_FORMATS)
+)
+COT_VARIANT_INDEX = {variant: index for index, variant in enumerate(COT_VARIANTS)}
 
 
 def validate_sft_resume_contract(saved, current):
@@ -143,15 +171,23 @@ def validate_sft_resume_contract(saved, current):
 
 def reduce_sft_supervised_loss(local_loss_sum, local_valid_tokens, *, distributed):
     """Reduce an accumulation window by its global supervised-token count."""
-    global_loss_sum = local_loss_sum.clone()
-    global_valid_tokens = local_valid_tokens.clone()
-    if distributed:
-        dist.all_reduce(global_loss_sum, op=dist.ReduceOp.SUM)
-        dist.all_reduce(global_valid_tokens, op=dist.ReduceOp.SUM)
-    supervised_tokens = int(global_valid_tokens.item())
-    if supervised_tokens <= 0:
-        raise RuntimeError("SFT accumulation window contains no supervised assistant tokens")
-    return global_loss_sum / global_valid_tokens, global_valid_tokens, supervised_tokens
+    return reduce_supervised_token_loss(
+        local_loss_sum, local_valid_tokens, distributed=distributed,
+        empty_message="SFT accumulation window contains no supervised assistant tokens",
+    )
+
+
+def render_sft_training_targets(tokenizer, conversation, *, max_tokens, outcome_supervision):
+    """Render the usual SFT mask, with value 2 for supervised answer targets."""
+    if not outcome_supervision:
+        return tokenizer.render_conversation(conversation, max_tokens=max_tokens)
+    ids, mask, regions = tokenizer.render_conversation(
+        conversation, max_tokens=max_tokens, include_regions=True,
+    )
+    return ids, [
+        keep + int(keep and region == "answer")
+        for keep, region in zip(mask, regions, strict=True)
+    ]
 
 
 def select_sft_conversation(buffer, remaining, *, row_has_conversation, isolate_conversations):
@@ -162,12 +198,59 @@ def select_sft_conversation(buffer, remaining, *, row_has_conversation, isolate_
         return 0
     best_index = -1
     best_length = 0
-    for index, (tokens, _mask) in enumerate(buffer):
-        length = len(tokens)
+    for index, conversation in enumerate(buffer):
+        length = len(conversation[0])
         if best_length < length <= remaining:
             best_index = index
             best_length = length
     return best_index
+
+
+def sft_source_attribution_plan(dataset, descriptions=None):
+    mixture = getattr(dataset, "mixture_report", None)
+    if mixture is not None:
+        return list(range(len(dataset.tasks))), [
+            {"source_name": entry["source"], "configured_weight": entry["target_weight"],
+             "sampling_weight": entry["sampling_weight"]}
+            for entry in mixture["sources"]
+        ]
+
+    # Repeat-style mixtures store the same task object in multiple slots.
+    # The first occurrence assigns that source a stable index across ranks.
+    indices_by_task = {}
+    source_indices = []
+    sources = []
+    for task in dataset.tasks:
+        source_index = indices_by_task.setdefault(id(task), len(indices_by_task))
+        if source_index == len(sources):
+            name = (
+                descriptions[source_index] if descriptions is not None
+                else str(getattr(task, "path", type(task).__name__))
+            )
+            sources.append({
+                "source_name": name,
+                "configured_weight": 0,
+                "sampling_weight": 0,
+            })
+        sources[source_index]["configured_weight"] += 1
+        sources[source_index]["sampling_weight"] += len(task)
+        source_indices.append(source_index)
+    return source_indices, sources
+
+
+def summarize_sft_source_counts(sources, counts):
+    total_supervised = sum(count[3] for count in counts)
+    return [
+        dict(
+            source, source_index=index, sampled_records=sampled, consumed_records=consumed,
+            packed_tokens=packed, supervised_tokens=supervised, effective_tokens=supervised,
+            actual_ratio=supervised / total_supervised if total_supervised else None,
+            skipped_records=0, skipped_reason=None,
+        )
+        for index, (source, (sampled, consumed, packed, supervised)) in enumerate(
+            zip(sources, counts, strict=True),
+        )
+    ]
 
 
 parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
@@ -218,6 +301,7 @@ parser.add_argument("--memory-activation-multiplier", type=float, default=12.0)
 parser.add_argument("--memory-runtime-overhead-gib", type=float, default=1.0)
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+add_training_attention_argument(parser)
 parser.add_argument(
     "--seed", type=int, default=42, help="global training/model initialization seed"
 )
@@ -225,7 +309,7 @@ parser.add_argument(
     "--hardware-preset",
     default="off",
     choices=HARDWARE_PRESETS,
-    help="explicit GPU optimization preset; off is portable, auto resolves A800/A100 from CUDA device name",
+    help="explicit GPU optimization preset; auto detects supported CUDA devices by name",
 )
 parser.add_argument(
     "--compile",
@@ -380,8 +464,8 @@ parser.add_argument(
     "--loss-impl",
     type=str,
     default="valid_only",
-    choices=["valid_only", "chunked_valid_only", "liger_fused"],
-    help="masked-token cross entropy; liger_fused requires optional liger-kernel",
+    choices=["valid_only", "chunked_valid_only", "chunked_valid_only_global", "liger_fused"],
+    help="masked-token cross entropy; chunked_valid_only_global uses an experimental global reduction",
 )
 parser.add_argument(
     "--loss-chunk-size",
@@ -389,6 +473,16 @@ parser.add_argument(
     default=1024,
     help="maximum valid token rows projected at once by --loss-impl=chunked_valid_only",
 )
+parser.add_argument(
+    "--outcome-supervision-weight", type=float, default=0.0,
+    help="extra token loss weight on the gold assistant answer region (0 disables)",
+)
+parser.add_argument("--process-train", default="", help="labeled process JSONL for joint SFT")
+parser.add_argument("--process-val", default="", help="disjoint process validation JSONL")
+parser.add_argument("--process-loss-weight", type=float, default=0.0, help="step BCE weight (0 disables)")
+parser.add_argument("--process-head-lr", type=float, default=1e-4, help="AdamW LR for the step head")
+parser.add_argument("--process-pos-weight", type=float, default=1.0, help="BCE positive-class weight")
+parser.add_argument("--process-steps-per-microbatch", type=int, default=1, help="labeled prefix rows per forward")
 parser.add_argument(
     "--label-smoothing",
     type=float,
@@ -544,6 +638,9 @@ def main(resources):
 
 
     provisional_device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+    configure_training_attention(args, parser, device_type=provisional_device_type, resources=resources)
+    if COMPUTE_DTYPE == torch.float16 and provisional_device_type != "cuda":
+        parser.error("float16 SFT training requires CUDA; use float32 on CPU/MPS")
     hardware_defaults = apply_post_training_hardware_defaults(
         args,
         cli_flags=cli_flags,
@@ -552,15 +649,29 @@ def main(resources):
         supports_async_dataloader=True,
     )
     apply_sft_throughput_preset()
+    if not 0 <= args.process_loss_weight <= torch.finfo(torch.float32).max:
+        parser.error("--process-loss-weight must be finite and non-negative")
+    process_supervision = args.process_loss_weight > 0
+    process_file_flags = (bool(args.process_train), bool(args.process_val))
+    if process_file_flags != (process_supervision, process_supervision):
+        parser.error("joint SFT requires --process-train, --process-val and a positive --process-loss-weight")
+    if process_supervision:
+        if get_dist_info()[3] > 1:
+            parser.error("joint process SFT currently supports one rank")
+        if any(not math.isfinite(value) or value <= 0 for value in (args.process_head_lr, args.process_pos_weight)):
+            parser.error("--process-head-lr and --process-pos-weight must be finite and positive")
+        if args.process_steps_per_microbatch < 1:
+            parser.error("--process-steps-per-microbatch must be positive")
+    if not 0 <= args.outcome_supervision_weight <= torch.finfo(torch.float32).max:
+        parser.error("--outcome-supervision-weight must be a finite non-negative FP32 value")
+    outcome_supervision = args.outcome_supervision_weight > 0
+    if outcome_supervision and args.loss_impl == "liger_fused":
+        print0("Outcome Supervision uses chunked_valid_only for per-token loss weights")
+        args.loss_impl = "chunked_valid_only"
     if args.num_iterations == 0 or args.num_iterations < -1:
         parser.error("--num-iterations must be -1 or positive")
     if args.resume and (args.model_source != "sft" or not args.load_optimizer):
         parser.error("--resume requires --model-source=sft and --load-optimizer=1")
-    if args.resume and COMPUTE_DTYPE == torch.float16:
-        parser.error(
-            "exact SFT resume is unavailable for fp16 because GradScaler state "
-            "is not checkpointed; use bf16/fp32 or start a new lineage"
-        )
     if args.chatcore_max_cat == 0 or args.chatcore_max_cat < -1:
         parser.error("--chatcore-max-cat must be -1 or positive")
     if args.loss_impl == "liger_fused":
@@ -796,8 +907,6 @@ def main(resources):
     user_config["hardware_preset_requested"] = hardware_defaults.requested
     user_config["hardware_preset_resolved"] = hardware_defaults.resolved
     user_config["hardware_preset_applied_defaults"] = hardware_defaults.applied
-    if COMPUTE_DTYPE == torch.float16 and device_type != "cuda":
-        raise SystemExit("float16 SFT training requires CUDA; use float32 on CPU/MPS")
     requested_memory_preflight_gib = args.memory_preflight_gib
     args.memory_preflight_gib = resolve_memory_preflight_gib(
         requested_memory_preflight_gib,
@@ -826,6 +935,11 @@ def main(resources):
         model_tag=args.model_tag,
         step=args.model_step,
     )
+    training_attention_backend, attention_backend_reason = validate_training_attention(
+        args.attention_backend, model_config=model.config, device=device, dtype=COMPUTE_DTYPE
+    )
+    print0(f"Attention backend: {training_attention_backend} ({attention_backend_reason})")
+    user_config["effective_attention_backend"] = training_attention_backend
     runtime_tokenizer_fingerprint = meta.get(TOKENIZER_FINGERPRINT_KEY)
     if runtime_tokenizer_fingerprint is None:
         raise ValueError("SFT requires a tokenizer fingerprint in the source checkpoint")
@@ -936,7 +1050,7 @@ def main(resources):
         model.set_context_length(args.max_seq_len)
     memory_preflight_report = estimate_training_memory(
         model.config,
-        device_batch_size=args.device_batch_size,
+        device_batch_size=args.device_batch_size + (args.process_steps_per_microbatch if process_supervision else 0),
         world_size=ddp_world_size,
         compute_dtype=COMPUTE_DTYPE,
         activation_multiplier=args.memory_activation_multiplier,
@@ -960,7 +1074,7 @@ def main(resources):
     model.configure_activation_checkpointing("full" if args.activation_checkpointing else "none")
     if args.activation_checkpointing:
         print0("Activation checkpointing: enabled per Transformer block")
-    if args.loss_impl == "chunked_valid_only":
+    if args.loss_impl in {"chunked_valid_only", "chunked_valid_only_global"}:
         print0(
             "Checkpoint-recomputed chunked valid-only cross entropy: enabled with "
             f"{args.loss_chunk_size} token rows/chunk (not a Triton fused kernel)"
@@ -1017,6 +1131,14 @@ def main(resources):
             non_matrix_weight_decay=0.0,
             compile_optimizer=args.compile,
         )
+    process_head = None
+    saved_process_state = None
+    if process_supervision:
+        # Keep synthetic head initialization independent of the GPT training RNG.
+        with torch.random.fork_rng(devices=[]):
+            process_head = build_process_head(orig_model.config.n_embd, zero_init=False).to(device)
+        if args.resume:
+            add_process_head_group(optimizer, process_head, lr=args.process_head_lr)
     fresh_base_lrs = [float(group["initial_lr"]) for group in optimizer.param_groups]
 
     # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
@@ -1036,6 +1158,14 @@ def main(resources):
             expected_checkpoint_sha256=meta.get(CHECKPOINT_SHA256_KEY),
         )
         if optimizer_data is not None:
+            if args.resume:
+                saved_process_state = optimizer_data.get(PROCESS_SFT_STATE)
+                if process_supervision and saved_process_state is None:
+                    raise ValueError("exact joint SFT resume requires authenticated process head state")
+                if not process_supervision and saved_process_state is not None:
+                    raise ValueError("exact SFT resume from a joint checkpoint requires process supervision")
+            else:
+                optimizer_data = gpt_optimizer_warm_start(optimizer_data)
             fresh_group_options = capture_optimizer_group_options(optimizer)
             restored_optimizer = restore_optimizer_state(optimizer, optimizer_data)
             del optimizer_data
@@ -1053,9 +1183,15 @@ def main(resources):
             print0("WARNING: optimizer checkpoint not found, starting with a fresh optimizer")
     if args.resume and not optimizer_restored:
         raise ValueError("exact SFT resume requires a compatible optimizer checkpoint")
+    if process_head is not None and not args.resume:
+        add_process_head_group(optimizer, process_head, lr=args.process_head_lr)
+    training_parameters = tuple(orig_model.parameters())
+    if process_head is not None:
+        training_parameters += tuple(process_head.parameters())
 
     # GradScaler for fp16 training (bf16/fp32 don't need it)
     scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
+    local_backward_divisor = args.total_batch_size // ddp_world_size if scaler is not None else 1
     if scaler is not None:
         print0("GradScaler enabled for fp16 training")
 
@@ -1189,6 +1325,26 @@ def main(resources):
         plugin_contract=plugin_data_contract,
         mixture_contract=mixture_data_contract,
     )
+    process_contract = None
+    process_train = process_val = process_sampler = None
+    if process_head is not None:
+        process_train = load_process_sft_data(
+            args.process_train, tokenizer, max_seq_len=args.max_seq_len, require_both_classes=True,
+        )
+        process_val = load_process_sft_data(args.process_val, tokenizer, max_seq_len=args.max_seq_len)
+        require_disjoint_joint_splits(train_dataset, val_dataset, process_train, process_val)
+        process_sampler = ProcessStepSampler(process_train, seed=args.seed)
+        process_contract = {
+            "protocol": PROCESS_SFT_PROTOCOL,
+            "train_sha256": process_train.identity["sha256"],
+            "val_sha256": process_val.identity["sha256"],
+            "train_steps": len(process_train.steps),
+            "val_steps": len(process_val.steps),
+        }
+        print0(
+            f"Joint SFT process labels: train={len(process_train.steps):,}, "
+            f"val={len(process_val.steps):,}, loss weight={args.process_loss_weight:g}"
+        )
     print0(f"Training mixture: {len(train_dataset):,} rows")
     if args.isolate_conversations:
         print0("SFT attention isolation: one conversation per row for training and validation")
@@ -1208,6 +1364,10 @@ def main(resources):
             "WARNING: distributed SFT validation sharding repeats "
             f"{val_padding_examples} tail-padding example(s) globally per sampler cycle"
         )
+    source_indices, training_sources = [], []
+    if args.profile_jsonl:
+        descriptions = mixture_summary["train"] if args.sft_mixture_config else None
+        source_indices, training_sources = sft_source_attribution_plan(train_dataset, descriptions)
     _sft_mutable_resume_fields = {
         "run",
         "device_type",
@@ -1236,10 +1396,17 @@ def main(resources):
         else {key: value for key, value in sft_mixture_plan.items() if key != "config_path"}
     )
     sft_configuration = vars(args).copy()
+    del sft_configuration["attention_backend"]  # the effective backend is recorded in runtime
+    del sft_configuration["process_train"], sft_configuration["process_val"]
+    if process_head is None:
+        for key in ("process_loss_weight", "process_head_lr", "process_pos_weight", "process_steps_per_microbatch"):
+            del sft_configuration[key]
     if args.lr_scale == 1.0:
         del sft_configuration["lr_scale"]
     if args.grad_clip_norm == 0:
         del sft_configuration["grad_clip_norm"]
+    if not outcome_supervision:
+        del sft_configuration["outcome_supervision_weight"]
     if not args.isolate_conversations:
         # Keep exact resumes compatible with checkpoints from the original best-fit loader.
         del sft_configuration["isolate_conversations"]
@@ -1247,6 +1414,7 @@ def main(resources):
         "chat_sft",
         sft_configuration,
         runtime={
+            **({"process_supervision": process_contract} if process_contract is not None else {}),
             "compute_dtype": str(COMPUTE_DTYPE),
             "device_type": device_type,
             "world_size": ddp_world_size,
@@ -1260,11 +1428,7 @@ def main(resources):
             "validation_padding_examples": val_padding_examples,
             "counter_schema": "nanochat.sft_training_counters.v1",
             "lr_schedule_schema": FRACTIONAL_LR_SCHEDULE_SCHEMA,
-            "attention_backend": resolve_attention_backend(
-                device=device,
-                dtype=COMPUTE_DTYPE,
-                head_dim=model.config.n_embd // model.config.n_head,
-            ),
+            "attention_backend": training_attention_backend,
         },
         mutable_fields=_sft_mutable_resume_fields,
     )
@@ -1309,11 +1473,15 @@ def main(resources):
         shard_indices = train_shard_indices if split == "train" else val_shard_indices
         shard_size = len(shard_indices)
         dataset_driven = split == "train" and args.num_iterations <= 0
+        track_sources = split == "train" and bool(training_sources)
+        weight_outcomes = split == "train" and outcome_supervision
+        source_counts = [[0, 0, 0, 0] for _source in training_sources] if track_sources else []
+        cot_counts = [[0, 0, 0] for _variant in COT_VARIANTS] if track_sources else []
 
         if args.isolate_conversations:
             buffer_size = 1
 
-        # Conversation buffer: list of (token_ids, loss_mask) tuples
+        # Buffer whole conversations and their optional profile attribution.
         conv_buffer = []
         cursor = 0
         consumed = 0
@@ -1331,8 +1499,18 @@ def main(resources):
                 if dataset_driven and fetched_in_epoch >= shard_size:
                     break
                 dataset_index = shard_indices[cursor]
-                conversation = dataset[dataset_index]
-                ids, mask = tokenizer.render_conversation(conversation, max_tokens=row_capacity)
+                source_index = cot_index = None
+                if track_sources:
+                    conversation, task_index = dataset.example_with_source(dataset_index)
+                    source_index = source_indices[task_index]
+                    source_counts[source_index][0] += 1
+                    options = conversation.get("sft_options", {})
+                    cot_index = COT_VARIANT_INDEX.get((options.get("cot_prompt_mode"), options.get("cot_output_format")))
+                else:
+                    conversation = dataset[dataset_index]
+                ids, mask = render_sft_training_targets(
+                    tokenizer, conversation, max_tokens=row_capacity, outcome_supervision=weight_outcomes,
+                )
                 if len(ids) > row_capacity:
                     raise ValueError(
                         f"rendered conversation has {len(ids)} tokens, exceeds row capacity {row_capacity}"
@@ -1345,7 +1523,7 @@ def main(resources):
                         f"{source}: conversation has no supervised assistant target within "
                         f"max_seq_len={args.max_seq_len}; shorten the prompt or raise --max-seq-len"
                     )
-                conv_buffer.append((ids, mask))
+                conv_buffer.append((ids, mask, source_index, cot_index))
                 cursor = (cursor + 1) % shard_size
                 fetched_in_epoch += 1
 
@@ -1377,7 +1555,23 @@ def main(resources):
 
                     if best_idx >= 0:
                         # Found a conversation that fits - use it entirely
-                        conv, conv_mask = conv_buffer.pop(best_idx)
+                        conv, conv_mask, source_index, cot_index = conv_buffer.pop(best_idx)
+                        if source_index is not None:
+                            shift = int(not row)
+                            counts = source_counts[source_index]
+                            counts[1] += 1
+                            packed = len(conv) - shift
+                            supervised = (
+                                sum(value != 0 for value in conv_mask[shift:]) if weight_outcomes
+                                else sum(conv_mask[shift:])
+                            )
+                            counts[2] += packed
+                            counts[3] += supervised
+                            if cot_index is not None:
+                                cot = cot_counts[cot_index]
+                                cot[0] += 1
+                                cot[1] += packed - supervised
+                                cot[2] += supervised
                         row.extend(conv)
                         mask_row.extend(conv_mask)
                         consumed += 1
@@ -1422,6 +1616,9 @@ def main(resources):
                     "examples_consumed_before_batch": consumed_before_batch,
                     "epoch_examples_per_rank": shard_size,
                 }
+                if track_sources:
+                    batch_meta["source_counts"] = tuple(tuple(counts) for counts in source_counts)
+                    batch_meta["cot_counts"] = tuple(tuple(counts) for counts in cot_counts)
 
             # Build tensors
             use_cuda = device_type == "cuda"
@@ -1445,7 +1642,11 @@ def main(resources):
             targets[mask_targets == 0] = -1
 
             if split == "train":
-                yield inputs, targets, batch_meta
+                token_weights = (
+                    1.0 + args.outcome_supervision_weight * (mask_targets == 2).float()
+                    if weight_outcomes else None
+                )
+                yield inputs, targets, batch_meta, token_weights
             else:
                 yield inputs, targets
 
@@ -1641,6 +1842,11 @@ def main(resources):
         progress = 0.0
         step = 0
     resumed_at_step = step if args.resume else None
+    if process_head is not None and args.resume:
+        restore_process_sft_state(
+            saved_process_state, process_head, cursor=resume_micro_batches * args.process_steps_per_microbatch,
+            step=step, device=device, scaler=scaler,
+        )
     raw_train_loader = sft_data_generator_bos_bestfit("train")
     resources.callback(raw_train_loader.close)
     for _ in range(resume_micro_batches):
@@ -1681,7 +1887,7 @@ def main(resources):
         """Synchronize replicated gradients before clipping or an AdamW update."""
         needs_sync = args.optimizer_impl == "adamw" or args.grad_clip_norm > 0
         return average_gradients(
-            (param for param in orig_model.parameters() if param.requires_grad),
+            (param for param in training_parameters if param.requires_grad),
             world_size=ddp_world_size,
             enabled=needs_sync and is_ddp_initialized(),
             strategy=args.gradient_sync,
@@ -1691,15 +1897,31 @@ def main(resources):
 
     # -----------------------------------------------------------------------------
     # Training loop
-    x, y, batch_meta = next(train_loader)  # pending batch; replay state advances only after backward
+    x, y, batch_meta, token_weights = next(train_loader)  # pending batch; replay advances only after backward
     consumed_micro_batches = resume_micro_batches
     ema_beta = 0.9  # EMA decay factor
+    pad_token_id = tokenizer.get_pad_token_id() if process_head is not None else None
+
+    def checkpoint_optimizer_state(checkpoint_step):
+        state = optimizer.state_dict()
+        if process_head is not None:
+            # The existing numeric/best optimizer artifact authenticates both
+            # the optimizer and the auxiliary training state under one digest.
+            state[PROCESS_SFT_STATE] = capture_process_sft_state(
+                process_head, cursor=consumed_micro_batches * args.process_steps_per_microbatch,
+                step=checkpoint_step, device=device, scaler=scaler,
+            )
+        return state
 
 
     def build_checkpoint_meta(checkpoint_step, checkpoint_kind):
         checkpoint_min_val_bpb = min_val_bpb if best_step is not None else None
         return {
+            **({"process_supervision": process_contract} if process_contract is not None else {}),
             "step": checkpoint_step,
+            TRAINING_RANDOM_STATE_KEY: capture_training_random_state(
+                step=checkpoint_step, device=device, scaler=scaler,
+            ),
             "completed_updates": checkpoint_step,
             "phase": "chat_sft",
             "checkpoint_kind": checkpoint_kind,
@@ -1793,10 +2015,13 @@ def main(resources):
         },
     )
     profile_final_metrics = {}
+    completed_source_counts = None
+    completed_cot_counts = None
     resources.callback(lambda: profile.close(**profile_final_metrics))
     if profile.enabled:
         print0(f"Writing training profile to: {profile.path}")
 
+    restored_random_state = args.resume and restore_training_random_state(meta, device=device, scaler=scaler)
     while True:
         if args.num_iterations > 0 and step >= args.num_iterations:
             last_step = True
@@ -1831,6 +2056,16 @@ def main(resources):
                 loss_chunk_size=args.loss_chunk_size,
                 counts=eval_counts,
             )
+            if process_head is not None:
+                process_metrics = evaluate_sft_process(
+                    orig_model, process_head, process_val, batch_size=args.process_steps_per_microbatch,
+                    pad_token_id=pad_token_id, pos_weight=args.process_pos_weight,
+                )
+                eval_counts["process_validation"] = process_metrics
+                print0(
+                    f"Step {step:05d} | Process BCE: {process_metrics['loss']:.4f} | "
+                    f"Step accuracy: {process_metrics['accuracy']:.2%}"
+                )
             print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
             exact_improved = val_bpb < min_val_bpb
             meaningful_improved = math.isfinite(val_bpb) and (
@@ -1847,7 +2082,7 @@ def main(resources):
                 if meaningful_improved:
                     early_stop_reference_bpb = val_bpb
                     early_stop_bad_evals = 0
-                elif step > 0 and early_stop_reference_bpb is not None:
+                elif not last_step and step > 0 and early_stop_reference_bpb is not None:
                     early_stop_bad_evals += 1
                     print0(
                         f"SFT early-stop watch: {early_stop_bad_evals}/{args.early_stop_patience} "
@@ -1870,7 +2105,7 @@ def main(resources):
                     checkpoint_dir,
                     "best",
                     orig_model.state_dict(),
-                    optimizer.state_dict(),
+                    checkpoint_optimizer_state(step),
                     build_checkpoint_meta(step, "best"),
                     rank=ddp_rank,
                 )
@@ -1906,7 +2141,12 @@ def main(resources):
 
         # once in a while: estimate the ChatCORE metric (all ranks participate)
         # use the original uncompiled model because the inputs keep changing shape
-        if args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
+        auxiliary_eval_due = (
+            not restored_random_state or step != resumed_at_step or meta.get("checkpoint_kind") == "best"
+        )
+        if auxiliary_eval_due and args.chatcore_every > 0 and (
+            last_step or (step > 0 and step % args.chatcore_every == 0)
+        ):
             from tasks.sft.chatcore_eval import evaluate_chatcore
 
             model.eval()
@@ -1943,7 +2183,7 @@ def main(resources):
                 checkpoint_dir,
                 step,
                 orig_model.state_dict(),
-                optimizer.state_dict(),
+                checkpoint_optimizer_state(step),
                 build_checkpoint_meta(step, "final" if last_step else "periodic"),
                 rank=ddp_rank,
             )
@@ -1969,36 +2209,69 @@ def main(resources):
         local_valid_tokens = torch.zeros((), dtype=torch.long, device=device)
         batch_digest = hashlib.sha256() if args.profile_batch_fingerprint else None
         last_consumed_batch_meta = None
-        for _ in range(grad_accum_steps):
+        if process_head is not None:
+            data_t0 = time.time()
+            window = [(x, y, batch_meta, token_weights)]
+            window.extend(next(train_loader) for _ in range(grad_accum_steps - 1))
+            data_wait_time += time.time() - data_t0
+            window_tokens = int(torch.stack([(targets != -1).sum() for _, targets, _, _ in window]).sum())
+            if not window_tokens:
+                raise RuntimeError("SFT accumulation window contains no supervised assistant tokens")
+            process_steps = grad_accum_steps * args.process_steps_per_microbatch
+            process_scale = args.process_loss_weight / process_steps
+            local_process_loss = torch.zeros((), dtype=torch.float32, device=device)
+            process_correct = torch.zeros((), dtype=torch.long, device=device)
+            process_positives = 0
+            process_input_tokens = 0
+        for micro_index in range(grad_accum_steps):
+            if process_head is not None:
+                x, y, batch_meta, token_weights = window[micro_index]
             if batch_digest is not None:
-                for tensor in (x, y):
+                for tensor in (x, y) if token_weights is None else (x, y, token_weights):
                     contiguous = tensor.detach().contiguous().cpu()
                     batch_digest.update(str(tuple(contiguous.shape)).encode("ascii"))
                     batch_digest.update(contiguous.numpy().tobytes())
             stop_after_step = stop_after_step or batch_meta["completes_epoch"]
             last_consumed_batch_meta = batch_meta
             current_epoch = max(current_epoch, batch_meta["epoch"])
-            loss = model(
-                x,
-                y,
-                loss_impl=args.loss_impl,
-                loss_chunk_size=args.loss_chunk_size,
-                label_smoothing=args.label_smoothing,
-                z_loss_coeff=args.z_loss_coeff,
-                loss_reduction="sum",
-            )
+            loss_options = {
+                "loss_impl": args.loss_impl, "loss_chunk_size": args.loss_chunk_size,
+                "label_smoothing": args.label_smoothing, "z_loss_coeff": args.z_loss_coeff,
+                "token_weights": token_weights,
+            }
+            if process_head is None:
+                loss = model(x, y, loss_reduction="sum", **loss_options)
+                backward_loss = loss / local_backward_divisor if scaler is not None else loss
+            else:
+                prefixes = process_sampler.batch(
+                    consumed_micro_batches * args.process_steps_per_microbatch, args.process_steps_per_microbatch,
+                )
+                loss, process_sum, correct = joint_sft_loss_sums(
+                    model, process_head, x, y, prefixes, pad_token_id=pad_token_id,
+                    pos_weight=args.process_pos_weight, **loss_options,
+                )
+                backward_loss = loss / window_tokens + process_scale * process_sum
+                local_process_loss += process_sum.detach()
+                process_correct += correct.sum()
+                process_positives += sum(row.label >= 0.5 for row in prefixes)
+                process_input_tokens += sum(len(row.tokens) for row in prefixes)
+                if batch_digest is not None:
+                    batch_digest.update(json.dumps([(row.tokens, row.label) for row in prefixes]).encode("ascii"))
             local_loss_sum += loss.detach().float()
             local_valid_tokens += (y != -1).sum().detach()
-            loss_nonfinite.logical_or_(~torch.isfinite(loss.detach()))
+            loss_nonfinite.logical_or_(~torch.isfinite(backward_loss.detach()))
             if scaler is not None:
-                scaler.scale(loss).backward()
+                scaler.scale(backward_loss).backward()
             else:
-                loss.backward()
+                backward_loss.backward()
             consumed_micro_batches += 1
-            data_t0 = time.time()
-            # Prepare the next batch and keep its metadata attached.
-            x, y, batch_meta = next(train_loader)
-            data_wait_time += time.time() - data_t0
+            if process_head is None or micro_index == grad_accum_steps - 1:
+                data_t0 = time.time()
+                # Prepare the next batch and keep its metadata attached.
+                x, y, batch_meta, token_weights = next(train_loader)
+                data_wait_time += time.time() - data_t0
+        if process_head is not None:
+            del window
         if last_consumed_batch_meta is None:
             raise RuntimeError("SFT accumulation window consumed no batches")
         synchronized_progress = float(last_consumed_batch_meta["progress"])
@@ -2044,9 +2317,23 @@ def main(resources):
             synchronized_progress = progress_tensor.item()
         progress = max(progress, synchronized_progress)
         batch_fingerprint = "sha256:" + batch_digest.hexdigest() if batch_digest is not None else None
-        train_loss, global_valid_tokens, supervised_tokens = reduce_sft_supervised_loss(
+        train_loss, _, supervised_tokens = reduce_sft_supervised_loss(
             local_loss_sum, local_valid_tokens, distributed=is_ddp_initialized()
         )
+        process_batch_metrics = {}
+        if process_head is not None:
+            process_loss = local_process_loss / process_steps
+            token_loss = train_loss
+            train_loss = token_loss + args.process_loss_weight * process_loss
+            process_batch_metrics = {
+                "token_loss": token_loss.item(), "process_loss": process_loss.item(),
+                "total_loss": train_loss.item(), "process_steps": process_steps,
+                "process_accuracy": process_correct.item() / process_steps,
+                "process_positive_steps": process_positives,
+                "process_negative_steps": process_steps - process_positives,
+                "process_input_tokens": process_input_tokens,
+                "process_padded_tokens": process_steps * args.max_seq_len,
+            }
         # step the optimizer
         lrm = get_lr_multiplier(
             progress,
@@ -2059,19 +2346,22 @@ def main(resources):
                 group["momentum"] = muon_momentum
         if scaler is not None:
             scaler.unscale_(optimizer)
-        gradient_token_scale = scale_gradients_for_token_mean(
-            orig_model.parameters(),
-            global_valid_tokens,
-            world_size=ddp_world_size,
-        )
+        # Joint SFT already applies the separate CE and BCE divisors in backward.
+        if process_head is not None:
+            gradient_token_scale = 1 / supervised_tokens
+        else:
+            gradient_token_scale = scale_gradients_for_token_mean(
+                training_parameters, supervised_tokens, world_size=ddp_world_size,
+                local_loss_divisor=local_backward_divisor,
+            )
         gradients_are_synchronized = sync_replicated_gradients()
         grad_norm = None
         if args.grad_clip_norm > 0:
             grad_norm, bad_grad = clip_grad_norm_and_check_(
-                orig_model.parameters(), args.grad_clip_norm,
+                training_parameters, args.grad_clip_norm,
             )
         else:
-            bad_grad = nonfinite_grad_flag(orig_model.parameters(), device=device)
+            bad_grad = nonfinite_grad_flag(training_parameters, device=device)
         found_nonfinite = all_ranks_nonfinite(
             loss_nonfinite | ~torch.isfinite(train_loss) | bad_grad.to(device=device),
             device=device,
@@ -2092,6 +2382,8 @@ def main(resources):
         else:
             optimizer.step(**step_kwargs)
         model.zero_grad(set_to_none=True)
+        if process_head is not None:
+            process_head.zero_grad(set_to_none=True)
         synchronize()
         t1 = time.time()
         dt = t1 - t0
@@ -2108,6 +2400,8 @@ def main(resources):
             # The boundary-crossing batch has now contributed gradients. Stop on
             # the next loop after final validation and checkpointing.
             last_step = True
+        completed_source_counts = last_consumed_batch_meta.get("source_counts")
+        completed_cot_counts = last_consumed_batch_meta.get("cot_counts")
 
         # logging
         train_loss_f = train_loss.item()
@@ -2132,6 +2426,7 @@ def main(resources):
                 progress=progress,
                 loss=debiased_smooth_loss,
                 raw_loss=train_loss_f,
+                **process_batch_metrics,
                 supervised_tokens=supervised_tokens,
                 supervised_tokens_per_sec=supervised_tokens / dt,
                 gradient_token_scale=gradient_token_scale,
@@ -2177,6 +2472,33 @@ def main(resources):
             gc.freeze()  # freeze all currently surviving objects and exclude them from GC
         elif step % 5000 == 0:  # every 5000 steps...
             gc.collect()  # manually collect, just to be safe for very long runs
+
+    if completed_source_counts is not None:
+        if is_ddp_initialized():
+            totals = torch.tensor(completed_source_counts, dtype=torch.int64, device=device)
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+            completed_source_counts = totals.tolist()
+            totals = torch.tensor(completed_cot_counts, dtype=torch.int64, device=device)
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+            completed_cot_counts = totals.tolist()
+        profile_final_metrics["data_source_mix"] = summarize_sft_source_counts(
+            training_sources, completed_source_counts,
+        )
+        if any(counts[0] for counts in completed_cot_counts):
+            profile_final_metrics["cot_mix"] = [
+                {"cot_prompt_mode": prompt, "cot_output_format": output, "consumed_records": consumed,
+                 "context_tokens": context, "supervised_tokens": supervised}
+                for (prompt, output), (consumed, context, supervised) in zip(
+                    COT_VARIANTS, completed_cot_counts, strict=True,
+                )
+            ]
+    if process_contract is not None:
+        profile_final_metrics.update(
+            process_supervision=process_contract,
+            process_train_audit=process_train.audit,
+            process_val_audit=process_val.audit,
+            process_labeled_steps_consumed=consumed_micro_batches * args.process_steps_per_microbatch,
+        )
 
     # print a few more stats
     print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")

@@ -84,11 +84,17 @@ def read_profile(path):
     return records
 
 
-def step_records(records):
+def step_records(records, *, min_step=None):
     # RLVR emits `update` rather than a language-model loss `train_step`.
     # Treat both as progress records so the same JSONL report tool can show
     # SFT/base throughput and RL reward curves.
-    return [record for record in records if record.get("event") in {"train_step", "update"}]
+    steps = [record for record in records if record.get("event") in {"train_step", "update"}]
+    if min_step is None:
+        return steps
+    return [
+        record for record in steps
+        if (step := as_int(record.get("step"))) is not None and step >= min_step
+    ]
 
 
 def latest_run_records(records):
@@ -195,8 +201,8 @@ def stats(records, key):
     }
 
 
-def summarize_records(records, source=None):
-    train_steps = step_records(records)
+def summarize_records(records, source=None, *, min_step=None):
+    train_steps = step_records(records, min_step=min_step)
     step_numbers = [as_int(record.get("step")) for record in train_steps]
     step_numbers = [step for step in step_numbers if step is not None]
 
@@ -232,6 +238,7 @@ def summarize_records(records, source=None):
         if first_loss is not None and last_loss is not None
         else None,
         "total_training_time_sec": total_time,
+        "peak_memory_bytes": last_numeric(records, "peak_memory_bytes"),
         "last_val_bpb": val_bpb_values[-1] if val_bpb_values else None,
         "min_val_bpb": min(min_val_bpb_values or val_bpb_values)
         if (min_val_bpb_values or val_bpb_values)
@@ -261,18 +268,18 @@ def summarize_records(records, source=None):
     return summary
 
 
-def build_report(paths):
+def build_report(paths, *, min_step=None):
     profiles = []
     for path in paths:
         records = latest_run_records(read_profile(path))
-        profiles.append(summarize_records(records, source=str(path)))
+        profiles.append(summarize_records(records, source=str(path), min_step=min_step))
     return {
         "schema": SUMMARY_SCHEMA,
         "profiles": profiles,
     }
 
 
-def csv_rows_for_paths(paths):
+def csv_rows_for_paths(paths, *, min_step=None):
     rows = []
     for path in paths:
         records = latest_run_records(read_profile(path))
@@ -282,7 +289,7 @@ def csv_rows_for_paths(paths):
             "device_type": first_value(records, "device_type"),
             "world_size": first_value(records, "world_size"),
         }
-        for record in step_records(records):
+        for record in step_records(records, min_step=min_step):
             row = dict.fromkeys(CSV_COLUMNS, "")
             row.update(context)
             row["source"] = str(path)
@@ -347,6 +354,13 @@ def summary_text(report):
             f"min={fmt(profile['min_val_bpb'])} "
             f"time_sec={fmt(profile['total_training_time_sec'])}"
         )
+        lines.append(
+            "  "
+            f"data_wait_sec median={fmt(profile['data_wait_sec_median'])} "
+            f"compute_time_sec median={fmt(profile['compute_time_sec_median'])} "
+            f"prefetch_queue_utilization mean={fmt(profile['prefetch_queue_utilization_mean'])} "
+            f"peak_memory_bytes={fmt(profile['peak_memory_bytes'])}"
+        )
         if profile.get("rl_method"):
             lines.append(
                 "  "
@@ -368,6 +382,9 @@ def build_arg_parser():
         "--format", choices=["summary", "json", "csv"], default="summary", help="output format"
     )
     parser.add_argument(
+        "--min-step", type=int, help="first measured step; exclude earlier compile and warmup steps"
+    )
+    parser.add_argument(
         "--output", type=str, default="", help="write output to this file instead of stdout"
     )
     parser.add_argument("--pretty", action="store_true", help="pretty-print JSON output")
@@ -380,6 +397,8 @@ def build_arg_parser():
 def main(argv=None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.min_step is not None and args.min_step < 0:
+        parser.error("--min-step must be non-negative")
     paths = {f"profile input {index}": path for index, path in enumerate(args.profiles)}
     if args.output:
         paths["report output"] = args.output
@@ -390,9 +409,9 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if args.format == "csv":
-        text = csv_text(csv_rows_for_paths(args.profiles))
+        text = csv_text(csv_rows_for_paths(args.profiles, min_step=args.min_step))
     else:
-        report = build_report(args.profiles)
+        report = build_report(args.profiles, min_step=args.min_step)
         if args.format == "json":
             indent = 2 if args.pretty else None
             text = json.dumps(report, ensure_ascii=False, indent=indent, sort_keys=True)

@@ -1,9 +1,26 @@
 import random
 import unittest
 
+from scripts.sft.chat_sft import sft_source_attribution_plan, summarize_sft_source_counts
+from tasks.common import TaskMixture
 from tasks.sft_mixture_config import (
     WeightedTaskMixture, normalize_mixture_config, resolve_weighted_mixture_plan,
 )
+
+
+def test_source_accounting_distinguishes_repeat_weight_draws_and_supervision():
+    short, long = ["short"], ["long", "second-long"]
+    mixture = TaskMixture([short, short, long])
+    source_indices, sources = sft_source_attribution_plan(mixture, ["short", "long"])
+    assert source_indices == [0, 0, 1]
+    samples = [mixture.example_with_source(index) for index in range(len(mixture))]
+    assert [row for row, _ in samples] == [mixture[index] for index in range(len(mixture))]
+    assert [sum(source_indices[task] == index for _, task in samples) for index in (0, 1)] == [2, 2]
+    summary = summarize_sft_source_counts(sources, [[2, 1, 3, 1], [2, 1, 8, 3]])
+    assert [(item["configured_weight"], item["actual_ratio"]) for item in summary] == [(2, 0.25), (1, 0.75)]
+    for weights, dominant in (([3, 1], 0), ([1, 3], 1)):
+        sampled = WeightedTaskMixture([short, long], weights, epoch_size=256, seed=42)
+        assert sum(sampled.example_with_source(i)[1] == dominant for i in range(256)) > 128
 
 
 class SFTMixtureWeightsTests(unittest.TestCase):

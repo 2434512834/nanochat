@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.evaluation import dialogue_eval
+from scripts.evaluation.generation_metrics import GenerationMetrics
 from tasks.eval_artifacts import load_report_with_attestation
 
 
@@ -64,3 +65,19 @@ def test_dialogue_report_rejects_output_inside_input_directory(tmp_path, capsys)
         dialogue_eval.main(["--input", str(existing), "--output", str(output), "--model-tag", "tiny"])
     assert "output must be outside the input directory" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_generation_repetition_and_normal_stops_use_generated_rows():
+    metrics = GenerationMetrics()
+    metrics.add({"status": "generated", "generation": "哈哈哈哈", "finish_reason": "eos",
+                 "generated_tokens": 4})
+    metrics.add({"status": "generated", "generation": "春夏秋", "finish_reason": "max_new_tokens",
+                 "generated_tokens": 3})
+    metrics.add({"status": "context_overflow"})
+    report = metrics.report()
+    assert report["planned_responses"] == 3
+    assert report["generated_responses"] == 2
+    assert report["normal_stop_rate"] == report["length_truncation_rate"] == 0.5
+    assert report["average_response_tokens"] == 3.5
+    assert report["char_repetition_rate"] == 3 / 7
+    assert report["ngram_repetition_rate"] == 2 / 5

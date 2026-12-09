@@ -22,8 +22,12 @@ import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from itertools import count
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from chat.windowed_kv_cache import WindowedKVHandle
 
 __all__ = [
     "AppendReservation",
@@ -477,6 +481,16 @@ class PagedKVHandle:
         self._page_ids = list(self._pending.old_page_ids)
         self._pending = None
 
+    def _retain_suffix(self, num_tokens):
+        """Release complete leading pages while keeping the requested suffix."""
+        self._ensure_idle()
+        page_size = self.pool.page_size
+        drop_pages = max(0, self.length - num_tokens) // page_size
+        for page_id in self._page_ids[:drop_pages]:
+            self.pool.release_page(page_id)
+        del self._page_ids[:drop_pages]
+        self.length -= drop_pages * page_size
+
     def _normalise_all_layers(self, tensor, name):
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor")
@@ -840,8 +854,8 @@ class PagedKVBatchView:
         self.pool._validate_layer(layer_idx)
         return self.page_table
 
-    def advance(self, num_tokens):
-        """Commit a prepared append after all layer kernels have completed."""
+    def _stage_advance(self, num_tokens):
+        """Validate and stage a commit while every reservation is still abortable."""
         if self._prepared_tokens is None:
             raise RuntimeError("advance requires prepare_append first")
         supplied_lengths = self._normalise_query_lengths(num_tokens)
@@ -866,8 +880,10 @@ class PagedKVBatchView:
         int32_max = torch.iinfo(torch.int32).max
         if any(length > int32_max for length in next_lengths):
             raise OverflowError("KV cache sequence length exceeds int32 metadata capacity")
-        next_seqlens_index, next_cache_seqlens = self._stage_cache_seqlens(next_lengths)
+        return next_lengths, *self._stage_cache_seqlens(next_lengths)
 
+    def _publish_advance(self, staged):
+        next_lengths, next_seqlens_index, next_cache_seqlens = staged
         # From here onward, only Python/tensor reference assignments remain;
         # there is no allocation or device kernel that can strand a partial
         # commit after one handle has advanced.
@@ -880,6 +896,10 @@ class PagedKVBatchView:
         self.query_lengths = None
         self.query_lengths_tensor = None
         self._layers_written.clear()
+
+    def advance(self, num_tokens):
+        """Commit a prepared append after all layer kernels have completed."""
+        self._publish_advance(self._stage_advance(num_tokens))
 
     def abort_append(self):
         for handle in self.handles:
@@ -898,15 +918,14 @@ class PagedKVBatchView:
 class _PrefixEntry:
     cache_namespace: str
     tokens: tuple[int, ...]
-    page_ids: tuple[int, ...]
-    length: int
+    snapshot: PagedKVHandle | WindowedKVHandle
     payload: object | None
 
 
 @dataclass(frozen=True)
 class PrefixMatch:
     tokens: tuple[int, ...]
-    handle: PagedKVHandle
+    handle: PagedKVHandle | WindowedKVHandle
     payload: object | None = None
     cache_namespace: str = "default:"
 
@@ -949,8 +968,7 @@ class PrefixKVCache:
         return (namespace, tokens) in self._entries
 
     def _release_entry(self, entry):
-        for page_id in entry.page_ids:
-            self.pool.release_page(page_id)
+        entry.snapshot.close()
 
     @staticmethod
     def _clone_payload(payload):
@@ -970,24 +988,12 @@ class PrefixKVCache:
             )
 
         cloned_payload = self._clone_payload(payload)
-        page_ids = handle.page_ids
         entry = _PrefixEntry(
             cache_namespace=namespace,
             tokens=tokens,
-            page_ids=page_ids,
-            length=handle.length,
+            snapshot=handle.fork(request_id=handle.request_id),
             payload=cloned_payload,
         )
-
-        retained = []
-        try:
-            for page_id in page_ids:
-                self.pool.retain_page(page_id)
-                retained.append(page_id)
-        except Exception:
-            for page_id in reversed(retained):
-                self.pool.release_page(page_id)
-            raise
 
         key = (namespace, tokens)
         replacement = self._entries.pop(key, None)
@@ -996,8 +1002,7 @@ class PrefixKVCache:
         except Exception:
             if replacement is not None:
                 self._entries[key] = replacement
-            for page_id in reversed(retained):
-                self.pool.release_page(page_id)
+            self._release_entry(entry)
             raise
         if replacement is not None:
             self._release_entry(replacement)
@@ -1021,11 +1026,7 @@ class PrefixKVCache:
         if entry is None:
             return None
         self._entries.move_to_end(key)
-        handle = self.pool._spawn_request(
-            entry.page_ids,
-            entry.length,
-            request_id=request_id,
-        )
+        handle = entry.snapshot.fork(request_id=request_id)
         try:
             payload = self._clone_payload(entry.payload)
         except Exception:
@@ -1051,11 +1052,7 @@ class PrefixKVCache:
             return None
         entry = self._entries[best_key]
         self._entries.move_to_end(best_key)
-        handle = self.pool._spawn_request(
-            entry.page_ids,
-            entry.length,
-            request_id=request_id,
-        )
+        handle = entry.snapshot.fork(request_id=request_id)
         try:
             payload = self._clone_payload(entry.payload)
         except Exception:
