@@ -1,0 +1,177 @@
+"""Inspect, validate, and convert local datasets."""
+
+import argparse
+from collections.abc import Mapping
+from contextlib import closing
+from itertools import islice
+import json
+from pathlib import Path
+import sys
+
+import yaml
+
+from data.dataset_reader import detect_format, iter_records
+from data.parquet.convert_to_parquet import DatasetFormatError, convert_datasets, iter_dataset_sources
+
+
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "parquet" / "datasets.example.yaml"
+DEFAULT_DATASET_PATH = Path("/mnt/d/LLM数据集")
+DEFAULT_OUTPUT_DIR = Path("/mnt/d/data/nanochat")
+MAX_REPORTED_ERRORS = 10
+MAX_PREVIEW_CHARS = 200
+
+
+def _positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _load_config(path):
+    with path.expanduser().open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    if not isinstance(config, Mapping):
+        raise ValueError(f"Expected a YAML mapping in {path}")
+    return config
+
+
+def _input_config(config_path, dataset_path):
+    if config_path is not None:
+        return _load_config(config_path)
+
+    config = _load_config(DEFAULT_CONFIG)
+    if dataset_path is None:
+        return config
+
+    directory = dataset_path.expanduser().resolve()
+    if not directory.exists():
+        raise FileNotFoundError(f"Dataset path does not exist: {directory}")
+    if not directory.is_dir():
+        raise NotADirectoryError(f"Dataset path is not a directory: {directory}")
+
+    # Keep the preset for a corpus root containing its configured datasets.
+    presets = config["datasets"]
+    if all((directory / preset["path"]).is_dir() for preset in presets):
+        return config
+    if len(presets) == 1 and directory.name == Path(presets[0]["path"]).name:
+        return {**config, "datasets": [{**presets[0], "path": "."}]}
+    return {"datasets": [{"name": directory.name or "dataset", "path": "."}]}
+
+
+def _source_info(dataset_name, split, path, options):
+    return {
+        "dataset": dataset_name,
+        "split": split,
+        "path": str(path),
+        "format": detect_format(path, options.get("format")),
+    }
+
+
+def _inspect(sources, sample_size):
+    report = []
+    for dataset_name, split, path, options in sources:
+        info = _source_info(dataset_name, split, path, options)
+        with closing(iter_records(path, options)) as records:
+            sample_records = list(islice(records, sample_size))
+
+        samples = []
+        for record in sample_records:
+            raw = record.raw
+            sample = {
+                "position": record.position,
+                "record_type": type(raw).__name__,
+                "preview": (record.text if record.text is not None else repr(raw))[:MAX_PREVIEW_CHARS],
+            }
+            if isinstance(raw, Mapping):
+                sample["fields"] = {str(key): type(value).__name__ for key, value in raw.items()}
+            if record.error:
+                sample["error"] = record.error
+            samples.append(sample)
+
+        info["samples"] = samples
+        info["status"] = "error" if not sample_records or any(record.fatal for record in sample_records) else "sampled"
+        report.append(info)
+    return report
+
+
+def _validate(sources):
+    report = []
+    for dataset_name, split, path, options in sources:
+        info = _source_info(dataset_name, split, path, options)
+        valid_rows = 0
+        invalid_rows = 0
+        source_errors = 0
+        errors = []
+        for record in iter_records(path, options):
+            if record.text is not None and not record.error:
+                valid_rows += 1
+                continue
+            if record.fatal:
+                source_errors += 1
+            else:
+                invalid_rows += 1
+            if len(errors) < MAX_REPORTED_ERRORS:
+                errors.append({"position": record.position, "error": record.error or "No text to export"})
+
+        if not (valid_rows or invalid_rows or source_errors):
+            errors.append({"position": None, "error": "The source contains no records"})
+        info.update({
+            "valid_records": valid_rows,
+            "invalid_records": invalid_rows,
+            "source_errors": source_errors,
+            "errors": errors,
+            "status": "valid" if valid_rows and not (invalid_rows or source_errors) else "error",
+        })
+        report.append(info)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", type=Path, help="Dataset configuration YAML (defaults to the LCCC preset)")
+    common.add_argument(
+        "--dataset-path", type=Path,
+        help=f"Directory to scan recursively or root for relative YAML paths (default: {DEFAULT_DATASET_PATH})",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    inspect_parser = commands.add_parser("inspect", parents=[common], help="Show structure and sample records")
+    inspect_parser.add_argument("--sample-size", type=_positive_int, default=3, help="Records to sample per file")
+    commands.add_parser("validate", parents=[common], help="Check every source record and report errors")
+    convert_parser = commands.add_parser("convert", parents=[common], help="Write split Parquet datasets")
+    convert_parser.add_argument(
+        "--output-dir", type=Path, help=f"Output root, overriding YAML (default: {DEFAULT_OUTPUT_DIR})",
+    )
+    convert_parser.add_argument("--workers", type=_positive_int, default=1, help="Number of conversion processes")
+    args = parser.parse_args(argv)
+
+    try:
+        config = _input_config(args.config, args.dataset_path)
+        dataset_path = args.dataset_path or DEFAULT_DATASET_PATH
+        if args.command == "convert":
+            output_dir = args.output_dir
+            if output_dir is None:
+                output_dir = config.get("output_dir", DEFAULT_OUTPUT_DIR)
+            if not isinstance(output_dir, (str, Path)) or not str(output_dir).strip():
+                raise ValueError("output_dir must be a non-empty path")
+            report = convert_datasets(config, dataset_path, output_dir, workers=args.workers)
+            exit_code = 0
+        else:
+            sources = iter_dataset_sources(config, dataset_path)
+            report = _inspect(sources, args.sample_size) if args.command == "inspect" else _validate(sources)
+            exit_code = int(any(info["status"] == "error" for info in report))
+    except DatasetFormatError as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f"Dataset {args.command} failed: {error}", file=sys.stderr)
+        return 1
+
+    formatted = json.dumps(report, ensure_ascii=False, indent=2)
+    print(formatted.encode("utf-8", errors="backslashreplace").decode("utf-8"))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

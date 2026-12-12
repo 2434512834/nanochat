@@ -1,1 +1,0 @@
-"""Preference commands for nanochat."""

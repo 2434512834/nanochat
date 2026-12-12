@@ -1,0 +1,182 @@
+import json
+
+import pyarrow.parquet as pq
+import pytest
+
+from data.parquet.convert_to_parquet import SPLITS, convert_datasets, iter_dataset_sources
+
+
+def _make_presplit_dataset(root):
+    directory = root / "LCCC"
+    directory.mkdir()
+    split_files = {"train": "train.json", "val": "valid.json", "test": "test.json"}
+    for split, name in split_files.items():
+        count = 5 if split == "train" else 1
+        dialogues = [[f"{split}-{index}", "你好"] for index in range(count)]
+        (directory / name).write_text(json.dumps(dialogues, ensure_ascii=False), encoding="utf-8")
+    return {
+        "name": "lccc",
+        "path": "LCCC",
+        "record_type": "dialogue_turns",
+        "split_files": split_files,
+    }
+
+
+def _read_split(root, name, split):
+    files = sorted((root / name / split).glob("*.parquet"))
+    return [text for file in files for text in pq.read_table(file)["text"].to_pylist()]
+
+
+def test_presplit_dialogues_keep_splits_and_trailing_shards(tmp_path):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    output = tmp_path / "输出"
+    config = {
+        "datasets": [_make_presplit_dataset(sources)],
+        "rows_per_shard": 2,
+        "row_group_size": 1,
+    }
+    selected = list(iter_dataset_sources(config, sources))
+    assert [(split, path.name) for _, split, path, _ in selected] == [
+        ("train", "train.json"), ("val", "valid.json"), ("test", "test.json"),
+    ]
+
+    [manifest] = convert_datasets(config, sources, output, workers=2)
+
+    assert _read_split(output, "lccc", "train") == [f"train-{index}\n你好" for index in range(5)]
+    assert _read_split(output, "lccc", "val") == ["val-0\n你好"]
+    assert _read_split(output, "lccc", "test") == ["test-0\n你好"]
+    assert manifest["splits"]["train"]["shards"] == [
+        "train/part-00000.parquet", "train/part-00001.parquet", "train/part-00002.parquet",
+    ]
+    assert manifest["rows_read"] == 7
+    assert manifest["rows_skipped"] == 0
+    on_disk = json.loads((output / "lccc" / "manifest.json").read_text(encoding="utf-8"))
+    assert on_disk == manifest
+    assert pq.ParquetFile(output / "lccc" / "train" / "part-00000.parquet").num_row_groups == 2
+
+
+def test_multiple_datasets_and_stable_unsplit_groups(tmp_path):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    (sources / "faq.jsonl").write_text(
+        "\n".join(json.dumps({"question": f"question-{i}"}) for i in range(150))
+        + '\n{"question":"question-17"}\n{\n{"irrelevant":true}\n',
+        encoding="utf-8",
+    )
+    config = {
+        "datasets": [
+            {"name": "faq", "path": "faq.jsonl", "text_field": "question"},
+            _make_presplit_dataset(sources),
+        ],
+        "split_ratios": {"train": 0.5, "val": 0.25, "test": 0.25},
+    }
+    serial = tmp_path / "serial"
+    parallel = tmp_path / "parallel"
+    manifests = convert_datasets(config, sources, serial)
+    assert [manifest["name"] for manifest in manifests] == ["faq", "lccc"]
+    convert_datasets(config, sources, parallel, workers=3)
+
+    partitions = {split: _read_split(parallel, "faq", split) for split in SPLITS}
+    assert partitions == {split: _read_split(serial, "faq", split) for split in SPLITS}
+    assert sum(map(len, partitions.values())) == 151
+    assert sorted(rows.count("question-17") for rows in partitions.values()) == [0, 0, 2]
+    assert manifests[0]["rows_skipped"] == 2
+
+
+def test_failed_conversion_preserves_existing_and_hides_partial_output(tmp_path):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    output = tmp_path / "output"
+    selected = _make_presplit_dataset(sources)
+    config = {"datasets": [selected]}
+    (sources / "LCCC" / "test.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="test"):
+        convert_datasets(config, sources, output)
+    assert not (output / "lccc").exists()
+    assert not list(output.glob(".convert-*"))
+
+    existing = output / "lccc"
+    existing.mkdir()
+    marker = existing / "existing.txt"
+    marker.write_text("keep", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="lccc"):
+        convert_datasets(config, sources, output)
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_recursive_split_directories_accept_jsonl_aliases_and_ignore_unsupported_files(tmp_path):
+    root = tmp_path / "raw"
+    for name in ("source/train/a/b/train.jsonl", "source/val/c/val.ndjson", "source/test/test.jsonl"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"text": path.stem}) + "\n", encoding="utf-8")
+    (root / "source/train/a/ignored.md").write_text("ignored", encoding="utf-8")
+    (root / "source/train/a/ignored.jsonl.tmp").write_text("ignored", encoding="utf-8")
+    config = {"datasets": [{
+        "name": "example",
+        "path": "source",
+        "format": "jsonl",
+        "split_files": {"train": "train", "val": "val", "test": "test"},
+    }]}
+
+    [manifest] = convert_datasets(config, root, tmp_path / "output")
+
+    assert manifest["rows_read"] == 3
+    for split in SPLITS:
+        assert _read_split(tmp_path / "output", "example", split) == [split]
+
+
+def test_bare_split_filenames_are_found_recursively_and_must_be_unique(tmp_path):
+    config = {"datasets": [_make_presplit_dataset(tmp_path)]}
+    root = tmp_path / "LCCC"
+    directory = root / "nested" / "source"
+    directory.mkdir(parents=True)
+    (root / "train.json").rename(directory / "train.json")
+    selected = list(iter_dataset_sources(config, tmp_path))
+    assert selected[0][2] == directory / "train.json"
+
+    (root / "nested" / "train.json").touch()
+    with pytest.raises(ValueError, match="Multiple files named"):
+        list(iter_dataset_sources(config, tmp_path))
+
+
+def test_recursive_split_sources_reject_overlapping_directories(tmp_path):
+    root = tmp_path / "raw"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / "document.txt").write_text("document", encoding="utf-8")
+    config = {"datasets": [{
+        "name": "example",
+        "path": ".",
+        "split_files": {"train": ".", "val": "nested", "test": "nested"},
+    }]}
+
+    with pytest.raises(ValueError, match="listed more than once"):
+        list(iter_dataset_sources(config, root))
+
+
+@pytest.mark.parametrize("declared_format", [None, "jsonl"])
+def test_recursive_dataset_rejects_mixed_formats(tmp_path, declared_format):
+    root = tmp_path / "raw"
+    nested = root / "a" / "b"
+    nested.mkdir(parents=True)
+    (root / "document.jsonl").write_text('{"text":"document"}\n', encoding="utf-8")
+    (nested / "other.txt").write_text("other", encoding="utf-8")
+    dataset = {"name": "示例", "path": "."}
+    if declared_format is not None:
+        dataset["format"] = declared_format
+
+    with pytest.raises(ValueError, match="^示例数据集下，数据类型不统一$"):
+        list(iter_dataset_sources({"datasets": [dataset]}, root))
+
+
+def test_split_files_reject_mixed_formats_even_with_declared_format(tmp_path):
+    entry = _make_presplit_dataset(tmp_path)
+    entry["split_files"]["test"] = "test.csv"
+    entry["format"] = "json"
+    (tmp_path / "LCCC" / "test.csv").write_text("text\ndocument\n", encoding="utf-8")
+    output = tmp_path / "output"
+
+    with pytest.raises(ValueError, match="^lccc数据集下，数据类型不统一$"):
+        convert_datasets({"datasets": [entry]}, tmp_path, output)
+    assert not output.exists()

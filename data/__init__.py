@@ -1,1 +1,1 @@
-"""Data package."""
+"""Local dataset preparation tools."""

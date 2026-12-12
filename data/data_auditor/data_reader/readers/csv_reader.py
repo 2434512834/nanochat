@@ -1,0 +1,72 @@
+"""Read CSV rows with their physical starting lines."""
+
+import csv
+from typing import Any, Iterator, Mapping, TextIO
+
+from . import ReaderItem, has_undecoded_bytes
+
+
+def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
+    delimiter = _character_option(source, 'delimiter', ',')
+    quotechar = _character_option(source, 'quotechar', '"')
+    if delimiter == quotechar:
+        raise ValueError('CSV delimiter and quotechar must differ')
+
+    names = source.get('column_names')
+    if names is not None and (not isinstance(names, (list, tuple)) or not _valid_names(names)):
+        raise ValueError('column_names must contain distinct, non-empty strings')
+    has_header = source.get('has_header', names is None)
+    if not isinstance(has_header, bool):
+        raise ValueError('has_header must be a boolean')
+    if not has_header and names is None:
+        raise ValueError('column_names are required for CSV files without headers')
+
+    reader = csv.reader(stream, delimiter=delimiter, quotechar=quotechar, strict=True)
+    if has_header:
+        try:
+            header = next(reader, None)
+        except csv.Error:
+            yield ReaderItem(None, error='Invalid CSV header')
+            return
+        if header is None:
+            return
+        if any(has_undecoded_bytes(cell) for cell in header):
+            yield ReaderItem(None, error='Invalid text encoding in CSV header')
+            return
+        if names is None:
+            if not _valid_names(header):
+                yield ReaderItem(None, error='CSV header contains an empty or duplicate column name')
+                return
+            names = header
+        elif len(header) != len(names):
+            yield ReaderItem(None, error='CSV header column count does not match column_names')
+            return
+
+    while True:
+        line_number = reader.line_num + 1
+        try:
+            row = next(reader, None)
+        except csv.Error:
+            yield ReaderItem(line_number, error='Invalid CSV row')
+            if reader.line_num < line_number:
+                return
+            continue
+        if row is None:
+            return
+        if any(has_undecoded_bytes(cell) for cell in row):
+            yield ReaderItem(line_number, error='Invalid text encoding in CSV row')
+        elif len(row) != len(names):
+            yield ReaderItem(line_number, row, 'CSV row column count does not match the header')
+        else:
+            yield ReaderItem(line_number, dict(zip(names, row)))
+
+
+def _valid_names(names) -> bool:
+    return bool(names) and all(isinstance(name, str) and name for name in names) and len(set(names)) == len(names)
+
+
+def _character_option(source: Mapping[str, Any], key: str, default: str) -> str:
+    value = source.get(key, default)
+    if not isinstance(value, str) or len(value) != 1 or value in '\r\n':
+        raise ValueError(f'CSV {key} must be one character other than a newline')
+    return value

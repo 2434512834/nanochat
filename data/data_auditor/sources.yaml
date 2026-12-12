@@ -1,0 +1,13 @@
+sources:
+  # 示例配置。填写真实路径后将 enabled 改为 true。
+  - source_id: example_qa
+    source_name: 问答语料示例
+    path: data/example.jsonl
+    format: jsonl
+    enabled: false
+    encoding: utf-8
+    field_mapping:
+      question: question
+      answer: answer
+    sample_type: unknown
+    source_metadata: {}

@@ -1,0 +1,17 @@
+seed: 42
+split_ratios:
+  train: 0.90
+  val: 0.05
+  test: 0.05
+rows_per_shard: 100000
+row_group_size: 128
+
+datasets:
+  - name: lccc_base
+    path: LCCC-base-split
+    format: json
+    record_type: dialogue_turns
+    split_files:
+      train: LCCC-base_train.json
+      val: LCCC-base_valid.json
+      test: LCCC-base_test.json

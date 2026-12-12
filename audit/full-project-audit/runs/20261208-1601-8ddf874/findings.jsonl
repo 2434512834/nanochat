@@ -1,4 +1,0 @@
-{"id":"A13-01","severity":"P1","status":"fixed","module":"artifact_publication","reproduction":"round13-red.log","verification":"round13-green.log"}
-{"id":"A13-02","severity":"P2","status":"fixed","module":"sft_records","reproduction":"round13-red.log","verification":"round13-green.log"}
-{"id":"A13-03","severity":"P2","status":"fixed","module":"pipeline","reproduction":"round13-red.log","verification":"round13-green.log"}
-{"id":"A13-DATA","severity":"P1","status":"BLOCKED","module":"lccc_release","verification":"round13-corpus/audit.json"}
