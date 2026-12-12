@@ -6,7 +6,7 @@ import os
 import time
 import argparse
 import torch
-from nanochat.tokenizer import RustBPETokenizer
+from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.common import get_base_dir
 from nanochat.dataset import add_dataset_path_argument, parquets_iter_batched
 
@@ -74,18 +74,7 @@ assert decoded == test_text
 # for efficient evaluation of bits per byte. Unlike the typical mean loss, this
 # allows us to report a loss that is invariant to the vocab size of the tokenizer.
 # The bits per byte on the validation set is then one of the primary metrics we care about.
-vocab_size = tokenizer.get_vocab_size()
-special_ids = set(tokenizer.encode_special(s) for s in tokenizer.get_special_tokens())
-token_bytes = []
-for token_id in range(vocab_size):
-    if token_id in special_ids:
-        token_bytes.append(0) # special tokens are not counted
-    else:
-        # use the raw bytes of the token: decoding to a string first corrupts
-        # tokens that are not valid standalone UTF-8 (e.g. the raw bytes >= 0x80)
-        num_bytes = len(tokenizer.decode_single_token_bytes(token_id))
-        token_bytes.append(num_bytes)
-token_bytes = torch.tensor(token_bytes, dtype=torch.int32, device='cpu')
+token_bytes = get_token_bytes(tokenizer=tokenizer)
 token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
 with open(token_bytes_path, "wb") as f:
     torch.save(token_bytes, f)

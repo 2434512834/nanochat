@@ -22,6 +22,7 @@ from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
 SPLITS = ("train", "val", "test")
 DEFAULT_SPLIT_RATIOS = {"train": 0.90, "val": 0.05, "test": 0.05}
 TEXT_SCHEMA = pa.schema([("text", pa.string())])
+DIALOGUE_SCHEMA = TEXT_SCHEMA.append(pa.field("turns", pa.list_(pa.string())))
 
 
 class DatasetFormatError(ValueError):
@@ -50,6 +51,7 @@ class _FileJob:
     boundaries: tuple[int, int] | None
     rows_per_shard: int
     row_group_size: int
+    preserve_turns: bool
 
 
 def _resolve_path(root, value):
@@ -211,14 +213,15 @@ def iter_dataset_sources(config, dataset_path) -> Iterator[tuple[str, str | None
 class _ShardWriter:
     """Buffer a row group and keep at most one Parquet shard open."""
 
-    def __init__(self, directory, rows_per_shard, row_group_size):
+    def __init__(self, directory, rows_per_shard, row_group_size, schema):
         self.directory = directory
         self.rows_per_shard = rows_per_shard
         self.row_group_size = row_group_size
         self.files = []
         self.rows = 0
         self._part_rows = 0
-        self._pending = []
+        self._schema = schema
+        self._pending = {name: [] for name in schema.names}
         self._writer = None
 
     def __enter__(self):
@@ -226,14 +229,16 @@ class _ShardWriter:
 
     def __exit__(self, exc_type, exc_value, traceback):
         try:
-            if exc_type is None and self._pending:
+            if exc_type is None and self._pending["text"]:
                 self._flush()
         finally:
             self._close_shard()
 
-    def add(self, text):
-        self._pending.append(text)
-        if len(self._pending) >= min(self.row_group_size, self.rows_per_shard - self._part_rows):
+    def add(self, record):
+        self._pending["text"].append(record.text)
+        if "turns" in self._pending:
+            self._pending["turns"].append(record.turns)
+        if len(self._pending["text"]) >= min(self.row_group_size, self.rows_per_shard - self._part_rows):
             self._flush()
 
     def _flush(self):
@@ -241,14 +246,15 @@ class _ShardWriter:
             self.directory.mkdir(parents=True, exist_ok=True)
             path = self.directory / f"part-{len(self.files):05d}.parquet"
             self._writer = pq.ParquetWriter(
-                path, TEXT_SCHEMA, compression="zstd", compression_level=3,
+                path, self._schema, compression="zstd", compression_level=3,
                 use_dictionary=False, write_statistics=False,
             )
             self.files.append(path)
-        table = pa.Table.from_pydict({"text": self._pending}, schema=TEXT_SCHEMA)
+        table = pa.Table.from_pydict(self._pending, schema=self._schema)
         self._writer.write_table(table, row_group_size=self.row_group_size)
-        count = len(self._pending)
-        self._pending.clear()
+        count = table.num_rows
+        for column in self._pending.values():
+            column.clear()
         self._part_rows += count
         self.rows += count
         if self._part_rows == self.rows_per_shard:
@@ -275,9 +281,12 @@ def _convert_file(job):
     seed_key = hashlib.sha256(str(job.seed).encode("ascii")).digest()
     errors = []
     read = skipped = 0
+    schema = DIALOGUE_SCHEMA if job.preserve_turns else TEXT_SCHEMA
     with ExitStack() as stack:
         writers = {
-            split: stack.enter_context(_ShardWriter(job.directory / split, job.rows_per_shard, job.row_group_size))
+            split: stack.enter_context(_ShardWriter(
+                job.directory / split, job.rows_per_shard, job.row_group_size, schema,
+            ))
             for split in ((job.split,) if job.split else SPLITS)
         }
         for record in iter_records(job.path, job.options):
@@ -290,7 +299,7 @@ def _convert_file(job):
                     errors.append({"position": record.position, "error": record.error or "Empty text"})
                 continue
             split = job.split or _choose_split(record.text, seed_key, job.boundaries)
-            writers[split].add(record.text)
+            writers[split].add(record)
     return {
         "path": str(job.path),
         "split": job.split,
@@ -344,7 +353,7 @@ def _check_destinations(plans, output_dir):
             raise FileExistsError(f"Dataset output already exists: {destination}")
 
 
-def convert_datasets(config, dataset_path, output_dir, workers=1) -> list[dict]:
+def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_turns=False) -> list[dict]:
     """Convert selected files and publish one completed directory per dataset."""
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -362,6 +371,7 @@ def convert_datasets(config, dataset_path, output_dir, workers=1) -> list[dict]:
             _FileJob(
                 path, split, stage / "jobs" / str(index) / str(file_index), plan.options,
                 plan.seed, plan.boundaries, plan.rows_per_shard, plan.row_group_size,
+                preserve_turns and plan.options.get("record_type") == "dialogue_turns",
             )
             for index, plan in enumerate(plans)
             for file_index, (split, path) in enumerate(plan.files)

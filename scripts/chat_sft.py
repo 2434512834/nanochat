@@ -18,21 +18,23 @@ import wandb
 import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
+from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, save_checkpoint
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
-from nanochat.flash_attention import HAS_FA3
+from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.engine import Engine
 from scripts.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
 from tasks.gsm8k import GSM8K
+from tasks.lccc import LCCC, render_lccc_conversation
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
+add_attention_backend_argument(parser)
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
@@ -58,13 +60,17 @@ parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR a
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")
+parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
 parser.add_argument("--chatcore-every", type=int, default=200, help="evaluate ChatCORE metric every N steps (-1 = disable)")
 parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")
 parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
 # Data mixture
+parser.add_argument("--sft-dataset-path", help="Use local LCCC Parquet train/ and val/ shards with a turns column")
 parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
 parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
 args = parser.parse_args()
+if args.sft_test_tokens < 0 or (args.sft_test_tokens and not args.sft_dataset_path):
+    parser.error("--sft-test-tokens requires --sft-dataset-path and a nonnegative token count")
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
 
@@ -86,12 +92,11 @@ else:
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config)
 
-# Flash Attention status
-if not HAS_FA3:
-    print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
-
 # Load the model and tokenizer
-model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
+model, tokenizer, meta = load_model(
+    "base", device, phase="train", model_tag=args.model_tag, step=args.model_step,
+    attention_backend=args.attention_backend,
+)
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
@@ -122,10 +127,14 @@ tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per itera
 world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
 assert args.total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({args.total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
 grad_accum_steps = args.total_batch_size // world_tokens_per_fwdbwd
+val_eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
+test_eval_steps = args.sft_test_tokens // world_tokens_per_fwdbwd
+if args.sft_test_tokens and test_eval_steps == 0:
+    parser.error(f"--sft-test-tokens must cover at least one batch ({world_tokens_per_fwdbwd} tokens)")
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {args.total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
-token_bytes = get_token_bytes(device=device)
+token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 # Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
@@ -137,7 +146,7 @@ optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_
 # restore our fresh SFT LRs after loading.
 base_dir = get_base_dir()
 if args.load_optimizer:
-    optimizer_data = load_optimizer_state("base", device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
+    optimizer_data = load_optimizer_checkpoint(meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=False)
     if optimizer_data is not None:
         base_lrs = [group["lr"] for group in optimizer.param_groups]
         optimizer.load_state_dict(optimizer_data)
@@ -159,18 +168,25 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
-train_tasks = [
-    SmolTalk(split="train"), # 460K rows of general conversations
-    *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
-    *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
-]
-train_dataset = TaskMixture(train_tasks)
-print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
-val_dataset = TaskMixture([
-    SmolTalk(split="test"), # 24K rows in test set
-    MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
-    GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
-]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
+if args.sft_dataset_path:
+    train_dataset = LCCC(args.sft_dataset_path, "train")
+    val_dataset = LCCC(args.sft_dataset_path, "val")
+    print0(f"Local LCCC SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} validation rows")
+else:
+    train_dataset = TaskMixture([
+        SmolTalk(split="train"), # 460K rows of general conversations
+        *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
+        *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
+    ])
+    print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
+    val_dataset = TaskMixture([
+        SmolTalk(split="test"), # 24K rows in test set
+        MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
+        GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
+    ]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
+datasets = {"train": train_dataset, "val": val_dataset}
+if test_eval_steps:
+    datasets["test"] = LCCC(args.sft_dataset_path, "test")
 # DataLoader is defined here, it emits inputs, targets : 2D tensors of shape (device_batch_size, max_seq_len)
 # A big problem is that we don't know the final num_iterations in advance. So we create
 # these two global variables and update them from within the data generator.
@@ -187,26 +203,36 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     Padding positions have targets masked with -1 (ignore_index for cross-entropy).
     """
     global last_step, approx_progress, current_epoch
-    assert split in {"train", "val"}, "split must be 'train' or 'val'"
-    dataset = train_dataset if split == "train" else val_dataset
+    dataset = datasets[split]
     dataset_size = len(dataset)
     assert dataset_size > 0
     row_capacity = args.max_seq_len + 1  # +1 for target at last position
     bos_token = tokenizer.get_bos_token_id()
+    assistant_end = tokenizer.encode_special("<|assistant_end|>") if args.sft_dataset_path else None
 
     # Conversation buffer: list of (token_ids, loss_mask) tuples
     conv_buffer = []
-    cursor = ddp_rank  # Each rank processes different conversations (for fetching)
+    cursor = ddp_rank % dataset_size  # Each rank processes different conversations (for fetching)
     consumed = ddp_rank  # Track actual consumption separately from buffering
     epoch = 1
     it = 0  # iteration counter
 
     def refill_buffer():
-        nonlocal cursor, epoch
-        while len(conv_buffer) < buffer_size:
+        nonlocal cursor, epoch, consumed
+        checked = 0
+        while len(conv_buffer) < buffer_size and (checked < buffer_size or not conv_buffer):
+            if checked == max(buffer_size, dataset_size):
+                raise ValueError(f"No {split} LCCC conversations fit {args.max_seq_len} tokens with a complete reply.")
             conversation = dataset[cursor]
-            ids, mask = tokenizer.render_conversation(conversation)
-            conv_buffer.append((ids, mask))
+            if assistant_end is None:
+                rendered = tokenizer.render_conversation(conversation)
+            else:
+                rendered = render_lccc_conversation(tokenizer, conversation, row_capacity, assistant_end)
+            if rendered is None:
+                consumed += ddp_world_size
+            else:
+                conv_buffer.append(rendered)
+            checked += 1
             cursor += ddp_world_size
             if cursor >= dataset_size:
                 cursor = cursor % dataset_size
@@ -223,7 +249,7 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             padded = False
             while len(row) < row_capacity:
                 # Ensure buffer has conversations
-                while len(conv_buffer) < buffer_size:
+                if len(conv_buffer) < buffer_size:
                     refill_buffer()
 
                 remaining = row_capacity - len(row)
@@ -260,16 +286,14 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             rows.append(row[:row_capacity])
             mask_rows.append(mask_row[:row_capacity])
 
-        # Stopping condition to respect num_iterations, if given
         it += 1
-        if 0 < args.num_iterations <= it and split == "train":
-            last_step = True
 
         # Update progress tracking (based on consumed, not cursor, to account for buffering)
         if split == "train":
             current_epoch = epoch
             if args.num_iterations > 0:
-                approx_progress = it / args.num_iterations
+                # The first batch is prefetched before the first optimizer update.
+                approx_progress = (it - 1) / (args.num_iterations * grad_accum_steps)
             else:
                 approx_progress = consumed / dataset_size
             # Trigger last_step when we've consumed enough (instead of when cursor wraps)
@@ -328,6 +352,8 @@ ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
 step = 0
 while True:
+    if args.num_iterations > 0:
+        last_step = step >= args.num_iterations
     flops_so_far = num_flops_per_token * args.total_batch_size * step
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
@@ -340,8 +366,7 @@ while True:
     if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         model.eval()
         val_loader = build_val_loader()
-        eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
-        val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+        val_bpb = evaluate_bpb(model, val_loader, val_eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -392,6 +417,14 @@ while True:
     if last_step:
         output_dirname = args.model_tag if args.model_tag else f"d{depth}" # e.g. d12
         checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
+        test_metrics = {}
+        if test_eval_steps:
+            model.eval()
+            test_loader = sft_data_generator_bos_bestfit("test")
+            test_bpb = evaluate_bpb(model, test_loader, test_eval_steps, token_bytes)
+            print0(f"Step {step:05d} | LCCC test assistant bpb: {test_bpb:.4f}")
+            wandb_run.log({"step": step, "test/bpb": test_bpb})
+            test_metrics["test_bpb"] = test_bpb
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -400,6 +433,7 @@ while True:
             {
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
+                **test_metrics,
                 "model_config": {
                     "sequence_len": args.max_seq_len,
                     "vocab_size": tokenizer.get_vocab_size(),
@@ -412,6 +446,8 @@ while True:
                 "user_config": user_config, # inputs to the training script
             },
             rank=ddp_rank,
+            tokenizer=tokenizer,
+            tokenizer_verified=meta["tokenizer_verified"],
         )
 
     if last_step:
@@ -433,7 +469,7 @@ while True:
         x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         progress = max(progress, approx_progress) # only increase progress monotonically
     # step the optimizer
-    lrm = get_lr_multiplier(progress)
+    lrm = get_lr_multiplier(step / args.num_iterations if args.num_iterations > 0 else progress)
     muon_momentum = get_muon_momentum(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm

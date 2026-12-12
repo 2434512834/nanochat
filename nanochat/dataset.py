@@ -89,6 +89,6 @@ def parquets_iter_batched(split, start=0, step=1, data_dir=None):
     for filepath in get_parquet_paths(split, data_dir):
         pf = pq.ParquetFile(filepath)
         for rg_idx in range(start, pf.num_row_groups, step):
-            rg = pf.read_row_group(rg_idx)
+            rg = pf.read_row_group(rg_idx, columns=["text"])
             texts = rg.column('text').to_pylist()
             yield texts

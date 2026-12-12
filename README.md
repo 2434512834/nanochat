@@ -122,6 +122,31 @@ python -m scripts.base_eval --eval bpb --split test \
     --dataset-path "/mnt/d/data/nanochat/lccc_base"
 ```
 
+### Single-GPU RTX 4060 smoke run in WSL
+
+Run `bash runs/4060.sh` from WSL. It converts `/mnt/d/LLM数据集/LCCC-base-split` into `/mnt/d/data/nanochat/lccc_base`, trains and evaluates a tokenizer, trains a two-layer BASE model, fine-tunes it on local LCCC dialogues, and generates a reply. Training and inference use PyTorch's CUDA FlashAttention-2 backend (`fa2-torch`) with BF16 and full attention.
+
+The smoke run defaults to 20 BASE updates and 8 SFT updates. It logs to `dev-ignore/4060/lccc-d2-single-digits/run.log`. A rerun reuses validated Parquet, the tokenizer, and completed checkpoints. It resumes BASE at the latest complete checkpoint and restarts an interrupted SFT from the completed BASE checkpoint. Set `NANOCHAT_4060_RUN_DIR` to a new directory when changing `BASE_STEPS`, `SFT_STEPS`, or the tokenizer pattern. Set `PUBLIC_EVAL=1` to include the public BASE and chat benchmarks, or `CHAT_PROMPT` to change the final inference prompt.
+
+### Moving and loading checkpoints
+
+New tokenizer training uses special-token registry v1. Byte IDs occupy `0–255`, the nine special tokens occupy `256–264`, and learned merges start at `265`. To adopt the registry for a new training run, use a fresh `NANOCHAT_BASE_DIR` so historical checkpoints can still find their original tokenizer.
+
+New checkpoints store the tokenizer snapshot in `tokenizers/<sha256>.json` within each model-tag directory. Steps trained with the same tokenizer share the snapshot. The model weights and step metadata both record its SHA-256. Evaluation and inference load that snapshot, so the checkpoint keeps its original token IDs even after the run's default tokenizer changes.
+
+For inference on another machine, copy the model-tag directory with its weights, metadata, and `tokenizers/` subdirectory. Keep it under the same stage directory (`base_checkpoints`, `chatsft_checkpoints`, or `chatrl_checkpoints`) and set `NANOCHAT_BASE_DIR` to the parent of the stage directory. Install the locked dependencies on the destination machine. Both supported tokenizer encoding behavior versions use `tiktoken==0.11.0` from `uv.lock`. Exact BASE resume also uses the optimizer shards for every rank and requires the matching training data and resume settings.
+
+Older BASE checkpoints with a tokenizer hash use the original tokenizer in the run directory and verify the saved hash. To evaluate or chat with an older checkpoint that has no tokenizer hash, supply its original tokenizer and pass `--allow-unverified-tokenizer`. The loader warns that the tokenizer is unverified. For historical evaluation and inference through the 4060 workflow, set `NANOCHAT_ALLOW_UNVERIFIED_TOKENIZER=1`. The workflow also verifies its saved run-level tokenizer checksums.
+
+To migrate a legacy step, use its original tokenizer and write the new Checkpoint to a different model-tag directory. When the old metadata has a tokenizer hash, the migration verifies it. For a checkpoint without a hash, add `--trust-legacy-tokenizer` only after confirming the supplied tokenizer was used to train that step. The migration carries over available optimizer shards. Use `--model-only` to migrate for inference without optimizer state.
+
+```bash
+python -m scripts.migrate_checkpoint_tokenizer \
+    --source-dir "${NANOCHAT_BASE_DIR}/base_checkpoints/legacy-d2" --step 20 \
+    --tokenizer-dir "${NANOCHAT_BASE_DIR}/tokenizer" \
+    --target-dir "${NANOCHAT_BASE_DIR}/base_checkpoints/bound-d2"
+```
+
 ### Training experiments
 
 If you are a researcher and wish to help improve nanochat, two scripts of interest are [runs/scaling_laws.sh](runs/scaling_laws.sh) and [runs/miniseries.sh](runs/miniseries.sh). See [Jan 7 miniseries v1](https://github.com/karpathy/nanochat/discussions/420) for related documentation. For quick experimentation (~5 min pretraining runs) my favorite scale is to train a 12-layer model (GPT-1 sized), e.g. like this:
@@ -156,6 +181,32 @@ The important thing to note is that nanochat is written and configured around on
 ## Running on CPU / MPS
 
 The script [runs/runcpu.sh](runs/runcpu.sh) shows a very simple example of running on CPU or Apple Silicon. It dramatically shrinks the LLM that is being trained to make things fit into a reasonable time interval of a few ten minutes of training. You will not get strong results in this way.
+
+## Attention backend
+
+Use `--attention-backend` in training, evaluation, and inference. An explicit command-line value takes priority over `NANOCHAT_ATTENTION_BACKEND`. The default is `auto`.
+
+| Value | Backend selection |
+|-------|-------------------|
+| `auto` | Try FA3, then FA2, then PyTorch SDPA. |
+| `fa2` | Require FlashAttention 2. |
+| `fa3` | Require FlashAttention 3. |
+| `sdpa` | Use PyTorch scaled dot-product attention (SDPA). |
+
+When you require FA2 or FA3, nanochat reports an error if the backend is unavailable or incompatible. In pretraining, `--attention` sets the model's head configuration with `mha`, `gqa-2`, or `gqa-4`. `--attention-backend` selects the implementation at runtime. Existing compatible checkpoints can be used directly after switching backends.
+
+For FA2 on an RTX 4060 Ti, start in the WSL GPU environment and install a compatible optional `flash-attn` wheel. Verify it with this project's PyTorch `2.9.1+cu128` on the actual device. Install the wheel and its runtime dependencies after `uv sync --extra gpu`, since another exact sync can remove packages installed outside the project lockfile. [FlashAttention installation](https://github.com/Dao-AILab/flash-attention#installation-and-features)
+
+With a tokenizer prepared and `NANOCHAT_DATASET_DIR` set, the following example uses FA2 for a single-GPU GQA run. SFT loads that base checkpoint, and the chat CLI loads the resulting SFT checkpoint.
+
+```bash
+python -m scripts.base_train --attention=gqa-2 --attention-backend=fa2 \
+    --depth=8 --device-batch-size=1 --max-seq-len=2048 --model-tag=d8-fa2
+python -m scripts.chat_sft --attention-backend=fa2 --model-tag=d8-fa2
+python -m scripts.chat_cli --attention-backend=fa2 --model-tag=d8-fa2
+```
+
+To set a backend for a launch script that inherits the environment, use `NANOCHAT_ATTENTION_BACKEND=fa2`. Use `--attention-backend=sdpa` on an individual command to switch it to SDPA.
 
 ## Precision / dtype
 
@@ -233,7 +284,7 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── mmlu.py                     # Multiple choice questions, broad topics
 │   └── smoltalk.py                 # Conglomerate dataset of SmolTalk from HF
 ├── tests
-│   ├── test_attention_fallback.py  # FA3/SDPA attention fallback
+│   ├── test_attention_fallback.py  # Attention backend selection and correctness
 │   ├── test_engine.py              # Inference engine, KV cache
 │   ├── test_execution.py           # Sandboxed code execution
 │   ├── test_optim.py               # MuonAdamW optimizer (needs GPU)

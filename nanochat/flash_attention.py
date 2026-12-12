@@ -1,74 +1,121 @@
-"""
-Unified Flash Attention interface with automatic FA3/SDPA switching.
+"""Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
+import logging
+import os
+from dataclasses import dataclass
+from functools import cache
+from types import ModuleType, SimpleNamespace
 
-Exports `flash_attn` module that matches the FA3 API exactly, but falls back
-to PyTorch SDPA on incompatible CUDA GPUs, MPS, and CPU.
-
-Usage (drop-in replacement for FA3):
-    from nanochat.flash_attention import flash_attn
-
-    # Training (no KV cache)
-    y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
-
-    # Inference (with KV cache)
-    y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
-"""
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.bias import causal_lower_right
 
 
-# =============================================================================
-# Detection: Try to load FA3 on CUDA GPUs
-# =============================================================================
-def _load_flash_attention_3():
-    """Try to load Flash Attention 3."""
-    if not torch.cuda.is_available():
-        return None
-    try:
-        major, _ = torch.cuda.get_device_capability()
-        # FA3 kernels are currently compiled for Hopper (sm90), Ada (sm89) and Ampere (sm80/sm86)
-        # Blackwell (sm100) needs SDPA fallback until FA3 is recompiled or FA4 is released
-        import os
-        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        from kernels import get_kernel, has_kernel
-        # The varunneal kernel obtains better results for H100/Hopper
+logger = logging.getLogger(__name__)
+BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
+ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
+
+
+@dataclass(frozen=True)
+class AttentionBackend:
+    name: str
+    implementation: ModuleType | None = None
+
+
+SDPA = AttentionBackend("sdpa")
+TORCH_FA2 = AttentionBackend("fa2-torch")
+
+
+def add_attention_backend_argument(parser):
+    parser.add_argument(
+        "--attention-backend", choices=ATTENTION_BACKENDS,
+        help=f"Attention backend (default: ${BACKEND_ENV}, or auto)",
+    )
+
+
+@cache
+def _load_flash_attention_2():
+    import flash_attn as implementation
+
+    return implementation
+
+
+@cache
+def _load_flash_attention_3(device):
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    from kernels import get_kernel, has_kernel
+
+    with torch.cuda.device(device):
+        major, _ = torch.cuda.get_device_capability(device)
         if major == 9:
-            hf_kernel = "varunneal/flash-attention-3"
+            return get_kernel("varunneal/flash-attention-3").flash_attn_interface
+        hf_kernel = "kernels-community/flash-attn3"
+        if has_kernel(hf_kernel):
             return get_kernel(hf_kernel).flash_attn_interface
-        else:
-            hf_kernel = "kernels-community/flash-attn3"
-            if has_kernel(hf_kernel):
-                return get_kernel(hf_kernel).flash_attn_interface
-            else:
-                return None
-
-    except Exception:
-        return None
+    return None
 
 
-_fa3 = _load_flash_attention_3()
-HAS_FA3 = _fa3 is not None
+def _check_backend(backend, capability, dtype, head_dim):
+    if capability[0] not in (8, 9):
+        raise RuntimeError(f"unsupported GPU compute capability {capability[0]}.{capability[1]}")
+    if not 0 < head_dim <= 256:
+        raise RuntimeError(f"head dimension {head_dim} must be between 1 and 256")
+    if backend == "fa3" and head_dim % 8:
+        raise RuntimeError(f"FA3 requires a head dimension divisible by 8, got {head_dim}")
+    supported_dtypes = (torch.bfloat16,) if backend == "fa3" else (torch.bfloat16, torch.float16)
+    if dtype not in supported_dtypes:
+        expected = ", ".join(str(value) for value in supported_dtypes)
+        raise RuntimeError(f"unsupported dtype {dtype} (expected {expected})")
 
-# Override for testing: set to 'fa3', 'sdpa', or None (auto)
-_override_impl = None
 
+def resolve_attention_backend(device, dtype, head_dim, requested=None):
+    """Resolve once before compiling or running the model on its target device."""
+    if requested is None:
+        requested = os.environ.get(BACKEND_ENV, "auto")
+    if requested not in ATTENTION_BACKENDS:
+        choices = ", ".join(ATTENTION_BACKENDS)
+        raise ValueError(f"Invalid attention backend {requested!r}. Choose one of {choices}.")
+    if requested == "sdpa":
+        return SDPA
 
-def _resolve_use_fa3():
-    """Decide once whether to use FA3, based on availability, override, and dtype."""
-    if _override_impl == 'fa3':
-        assert HAS_FA3, "Cannot override to FA3: not available on this hardware"
-        return True
-    if _override_impl == 'sdpa':
-        return False
-    if HAS_FA3:
-        # FA3 Hopper kernels only support bf16 and fp8; fp16/fp32 must use SDPA fallback
-        from nanochat.common import COMPUTE_DTYPE
-        if COMPUTE_DTYPE == torch.bfloat16:
-            return True
-        return False
-    return False
+    device = torch.device(device)
+    if device.type != "cuda":
+        if requested == "auto":
+            return SDPA
+        raise RuntimeError(f"Attention backend {requested} requires a CUDA device, got {device}.")
+    try:
+        capability = torch.cuda.get_device_capability(device)
+    except (AssertionError, RuntimeError) as error:
+        if requested != "auto":
+            raise RuntimeError(f"Attention backend {requested} cannot use {device}: {error}") from error
+        logger.info("CUDA capability check failed for %s. Using SDPA. %s", device, error)
+        return SDPA
 
-USE_FA3 = _resolve_use_fa3()
+    if requested == TORCH_FA2.name:
+        _check_backend(requested, capability, dtype, head_dim)
+        if not torch.backends.cuda.is_flash_attention_available():
+            raise RuntimeError("fa2-torch requires PyTorch built with CUDA FlashAttention.")
+        return TORCH_FA2
+
+    candidates = ("fa3", "fa2") if requested == "auto" else (requested,)
+    for backend in candidates:
+        try:
+            _check_backend(backend, capability, dtype, head_dim)
+            implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
+            if implementation is None:
+                raise RuntimeError("no compatible kernel build was found")
+            required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
+            if not all(callable(getattr(implementation, name, None)) for name in required_functions):
+                raise RuntimeError("the installed kernel is missing the required attention interfaces")
+        except Exception as error:
+            message = f"Attention backend {backend} is unavailable on {device}: {error}"
+            if requested != "auto":
+                raise RuntimeError(message) from error
+            logger.info("%s", message)
+            continue
+        return AttentionBackend(backend, implementation)
+
+    return SDPA
 
 
 # =============================================================================
@@ -109,10 +156,43 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
+
+def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa):
+    """Run the fused PyTorch FlashAttention-2 kernel, including cached decode."""
+    query_length = q.size(2)
+    key_length = k.size(2)
+    left, right = window_size
+    mask = None
+    if causal and query_length == 1:
+        # The single query sits at the end of the cache and can see all selected keys.
+        if 0 <= left < key_length - 1:
+            k = k[:, :, -(left + 1):, :]
+            v = v[:, :, -(left + 1):, :]
+        causal = False
+    elif 0 <= left < key_length - 1 or (not causal and 0 <= right < query_length - 1):
+        raise RuntimeError("fa2-torch requires full attention for multi-token queries. Use --window-pattern=L.")
+    elif causal and query_length != key_length:
+        mask = causal_lower_right(query_length, key_length)
+        causal = False
+
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=enable_gqa)
+
+
+def _pytorch_attention(q, k, v, causal, window_size, backend):
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    enable_gqa = q.size(1) != k.size(1)
+    if backend == TORCH_FA2:
+        output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa)
+    else:
+        output = _sdpa_attention(q, k, v, window_size, enable_gqa)
+    return output.transpose(1, 2)
+
+
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
-def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None):
     """
     Flash Attention for training (no KV cache).
 
@@ -124,24 +204,20 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     Returns:
         Output tensor of shape (B, T, H, D)
     """
-    if USE_FA3:
-        return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+    if backend is None:
+        backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
+    if backend.implementation is not None:
+        return backend.implementation.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
-    # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
-    q = q.transpose(1, 2)
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
-    enable_gqa = q.size(1) != k.size(1)
-    y = _sdpa_attention(q, k, v, window_size, enable_gqa)
-    return y.transpose(1, 2)  # back to (B, T, H, D)
+    return _pytorch_attention(q, k, v, causal, window_size, backend)
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
-                            causal=False, window_size=(-1, -1)):
+                            causal=False, window_size=(-1, -1), *, backend=None):
     """
     Flash Attention with KV cache for inference.
 
-    FA3 updates k_cache/v_cache in-place. Our SDPA fallback does the same.
+    Each backend updates k_cache/v_cache in-place when new keys and values are provided.
 
     Args:
         q: Queries, shape (B, T_new, H, D)
@@ -154,14 +230,16 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     Returns:
         Output tensor of shape (B, T_new, H, D)
     """
-    if USE_FA3:
-        return _fa3.flash_attn_with_kvcache(
+    if backend is None:
+        backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
+    if backend.implementation is not None:
+        return backend.implementation.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
             causal=causal, window_size=window_size
         )
 
-    # SDPA fallback: manually manage KV cache
-    B, T_new, H, D = q.shape
+    # The PyTorch implementations manage the KV cache explicitly.
+    T_new = q.size(1)
     pos = cache_seqlens[0].item()  # assume uniform position across batch
 
     # Insert new k, v into cache (in-place, matching FA3 behavior)
@@ -174,21 +252,12 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     k_full = k_cache[:, :end_pos, :, :]
     v_full = v_cache[:, :end_pos, :, :]
 
-    # Transpose to SDPA layout: (B, T, H, D) -> (B, H, T, D)
-    q_sdpa = q.transpose(1, 2)
-    k_sdpa = k_full.transpose(1, 2)
-    v_sdpa = v_full.transpose(1, 2)
-
-    enable_gqa = q_sdpa.size(1) != k_sdpa.size(1)
-    y_sdpa = _sdpa_attention(q_sdpa, k_sdpa, v_sdpa, window_size, enable_gqa)
-
-    return y_sdpa.transpose(1, 2)  # back to (B, T, H, D)
+    return _pytorch_attention(q, k_full, v_full, causal, window_size, backend)
 
 
 # =============================================================================
-# Export: flash_attn module interface (drop-in replacement for FA3)
+# Export the shared attention interface.
 # =============================================================================
-from types import SimpleNamespace
 flash_attn = SimpleNamespace(
     flash_attn_func=flash_attn_func,
     flash_attn_with_kvcache=flash_attn_with_kvcache,

@@ -14,9 +14,7 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
-import hashlib
 import json
-import pickle
 import time
 import math
 import argparse
@@ -34,11 +32,17 @@ from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, 
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, load_optimizer_checkpoint, model_config_from_checkpoint
+from nanochat.checkpoint_manager import (
+    load_checkpoint_with_tokenizer,
+    load_optimizer_checkpoint,
+    model_config_from_checkpoint,
+    save_checkpoint,
+    tokenizer_sha256,
+)
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow
 from nanochat.engine import Engine
-from nanochat.flash_attention import HAS_FA3
+from nanochat.flash_attention import add_attention_backend_argument
 from scripts.base_eval import evaluate_core
 print_banner()
 
@@ -48,6 +52,7 @@ GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
 DEFAULT_TRAIN_ATTENTION = "gqa-2"
 parser = argparse.ArgumentParser(description="Pretrain base model")
 add_dataset_path_argument(parser)
+add_attention_backend_argument(parser)
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
@@ -146,9 +151,28 @@ on_compile_end(compile_timer.stop)
 
 
 # -----------------------------------------------------------------------------
-# Tokenizer will be useful for evaluation and also we need the vocab size to init the model
-tokenizer = get_tokenizer()
-token_bytes = get_token_bytes(device=device)
+# Resolve the tokenizer before constructing the model or restoring training state.
+base_dir = get_base_dir()
+output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
+checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+if resuming:
+    print0(f"Resuming optimization from step {args.resume_from_step}")
+    with measure_phase("checkpoint_load"):
+        model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
+            checkpoint_dir, args.resume_from_step, device,
+        )
+    tokenizer_verified = meta_data["tokenizer_verified"]
+else:
+    tokenizer = get_tokenizer()
+    tokenizer_verified = True
+    fingerprint = tokenizer_sha256(tokenizer)
+    if distributed:
+        fingerprints = [None] * ddp_world_size
+        dist.all_gather_object(fingerprints, fingerprint)
+        if len(set(fingerprints)) != 1:
+            raise ValueError("Training ranks loaded different tokenizers.")
+
+token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
 vocab_size = tokenizer.get_vocab_size()
 print0(f"Vocab size: {vocab_size:,}")
 
@@ -177,13 +201,7 @@ def build_model_meta(depth, attention):
         model_meta = GPT(config)
     return model_meta
 
-base_dir = get_base_dir()
-output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
-checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 if resuming:
-    print0(f"Resuming optimization from step {args.resume_from_step}")
-    with measure_phase("checkpoint_load"):
-        model_data, _, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device)
     model_config = model_config_from_checkpoint(meta_data)
     if args.attention is not None:
         requested_kv_heads = GQA_KV_HEADS.get(args.attention, model_config.n_head)
@@ -192,8 +210,6 @@ if resuming:
                 f"--attention={args.attention} conflicts with the checkpoint's {model_config.n_kv_head} KV heads. "
                 "Omit --attention to resume with the saved architecture."
             )
-    if vocab_size != model_config.vocab_size:
-        parser.error(f"Tokenizer vocab size {vocab_size} does not match checkpoint vocab size {model_config.vocab_size}.")
     # Use the restored architecture for data shapes and the d12 reference model.
     saved_user_config = meta_data.get("user_config", {})
     args.aspect_ratio = saved_user_config.get("aspect_ratio", args.aspect_ratio)
@@ -217,28 +233,16 @@ else:
         model.to_empty(device=device)
         model.init_weights()
 
+backend = model.configure_attention_backend(device, args.attention_backend)
+print0(f"Attention backend: {backend}")
+if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pattern.upper():
+    print0("SDPA uses an explicit mask for sliding-window attention, which may reduce training throughput.")
+
 model_config_kwargs = asdict(model.config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 user_config = vars(args).copy()  # for logging
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
-
-# Flash Attention status
-from nanochat.flash_attention import USE_FA3
-using_fa3 = USE_FA3
-if using_fa3:
-    print0("✓ Using Flash Attention 3: efficient, new and awesome.")
-else:
-    print0("!" * 80)
-    if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
-        print0(f"WARNING: Flash Attention 3 only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
-    else:
-        print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
-    print0("WARNING: Training will be less efficient without FA3")
-    if args.window_pattern != "L":
-        print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
-        print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
-    print0("!" * 80)
 
 # -----------------------------------------------------------------------------
 # FP8 training initialization and management (this has to be done before torch.compile)
@@ -396,7 +400,7 @@ optimizer = model.setup_optimizer(
 
 if resuming:
     with measure_phase("optimizer_restore"):
-        optimizer_data = load_optimizer_checkpoint(checkpoint_dir, args.resume_from_step, device, ddp_rank)
+        optimizer_data = load_optimizer_checkpoint(meta_data["checkpoint_dir"], meta_data["step"], device, ddp_rank)
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
 
@@ -408,13 +412,10 @@ if scaler is not None:
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
-tokenizer_sha256 = hashlib.sha256(pickle.dumps(tokenizer.enc, protocol=4)).hexdigest()
 dataloader_resume_state_dict = None
 if resuming:
     if "dataloader" in meta_data:
         saved_data = meta_data["dataloader"]
-        if saved_data["tokenizer_sha256"] != tokenizer_sha256:
-            raise ValueError("Cannot restore the training data order with a different tokenizer.")
         if len(saved_data["states"]) != ddp_world_size:
             raise ValueError("Cannot restore the training data order with a different world_size.")
         if meta_data["total_batch_size"] != total_batch_size:
@@ -526,7 +527,9 @@ report_timings(step, phase_seconds)
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
-    save_now = last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0)
+    save_now = step != args.resume_from_step and (
+        last_step or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
+    )
     eval_now = args.eval_every > 0 and (last_step or step % args.eval_every == 0)
     flops_so_far = num_flops_per_token * total_batch_size * step
 
@@ -603,7 +606,7 @@ while True:
         ]
         engine = Engine(orig_model, tokenizer) # use orig_model to avoid recompilation
         for prompt in prompts:
-            tokens = tokenizer(prompt, prepend="<|bos|>")
+            tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
             with disable_fp8(orig_model):
                 sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
@@ -631,7 +634,6 @@ while True:
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
                 "dataloader": {
-                    "tokenizer_sha256": tokenizer_sha256,
                     "states": dataloader_states,
                 },
                 "loop_state": { # all loop state (other than step) so that we can resume training
@@ -641,6 +643,8 @@ while True:
                 },
             },
             rank=ddp_rank,
+            tokenizer=tokenizer,
+            tokenizer_verified=tokenizer_verified,
         )
 
     # termination conditions (TODO: possibly also add loss explosions etc.)

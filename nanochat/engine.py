@@ -81,12 +81,11 @@ def use_calculator(expr):
 # -----------------------------------------------------------------------------
 class KVCache:
     """
-    KV Cache designed for Flash Attention 3's flash_attn_with_kvcache API.
+    KV cache shared by the attention backends.
 
-    Key differences from FA2-style cache:
-    - Tensors are (B, T, H, D) not (B, H, T, D)
-    - FA3 updates the cache in-place during flash_attn_with_kvcache
-    - Position tracked per batch element via cache_seqlens tensor
+    Each layer exposes (B, T, H, D) cache tensors to flash_attn_with_kvcache.
+    The backend writes keys and values in-place. GPT advances cache_seqlens
+    after the final layer.
     """
 
     def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype):
@@ -98,7 +97,7 @@ class KVCache:
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
         self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        # Current sequence length per batch element (FA3 needs int32)
+        # FlashAttention uses int32 sequence lengths.
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
         # Previous token's normalized embedding for smear (set by model forward pass)
         self.prev_embedding = None
@@ -304,12 +303,19 @@ if __name__ == "__main__":
     Quick inline test to make sure that the naive/slow model.generate function
     is equivalent to the faster Engine.generate function here.
     """
+    import argparse
     import time
+    parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
+    parser.add_argument("--allow-unverified-tokenizer", action="store_true",
+                        help="Use the original global tokenizer for a legacy checkpoint without a fingerprint")
+    args = parser.parse_args()
     # init compute
     device_type = autodetect_device_type()
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # load the model and tokenizer
-    model, tokenizer, meta = load_model("base", device, phase="eval")
+    model, tokenizer, meta = load_model(
+        "base", device, phase="eval", allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+    )
     bos_token_id = tokenizer.get_bos_token_id()
     # common hyperparameters
     kwargs = dict(max_tokens=64, temperature=0.0)

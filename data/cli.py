@@ -144,6 +144,10 @@ def main(argv=None):
         "--output-dir", type=Path, help=f"Output root, overriding YAML (default: {DEFAULT_OUTPUT_DIR})",
     )
     convert_parser.add_argument("--workers", type=_positive_int, default=1, help="Number of conversion processes")
+    convert_parser.add_argument(
+        "--preserve-turns", action="store_true",
+        help="Also write the original dialogue turns for datasets with record_type: dialogue_turns",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -155,7 +159,9 @@ def main(argv=None):
                 output_dir = config.get("output_dir", DEFAULT_OUTPUT_DIR)
             if not isinstance(output_dir, (str, Path)) or not str(output_dir).strip():
                 raise ValueError("output_dir must be a non-empty path")
-            report = convert_datasets(config, dataset_path, output_dir, workers=args.workers)
+            report = convert_datasets(
+                config, dataset_path, output_dir, workers=args.workers, preserve_turns=args.preserve_turns,
+            )
             exit_code = 0
         else:
             sources = iter_dataset_sources(config, dataset_path)

@@ -6,8 +6,14 @@ Trains a tiny throwaway tokenizer in-process so the test is hermetic
 python -m pytest tests/test_tokenizer.py -v
 """
 
+import json
+import pickle
+
 import pytest
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
+import tiktoken
+
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes
+from tasks.lccc import render_lccc_conversation
 
 # a small corpus is enough to exercise the BPE machinery
 CORPUS = [
@@ -17,11 +23,36 @@ CORPUS = [
     "def f(x):\n    return x + 1\n",
 ] * 8
 
+FIXED_SPECIAL_IDS = {
+    "<|bos|>": 256,
+    "<|user_start|>": 257,
+    "<|user_end|>": 258,
+    "<|assistant_start|>": 259,
+    "<|assistant_end|>": 260,
+    "<|python_start|>": 261,
+    "<|python_end|>": 262,
+    "<|output_start|>": 263,
+    "<|output_end|>": 264,
+}
+
 
 @pytest.fixture(scope="module")
 def tokenizer():
     vocab_size = 256 + len(SPECIAL_TOKENS) + 35 # bytes + specials + a few merges
     return RustBPETokenizer.train_from_iterator(iter(CORPUS), vocab_size)
+
+
+@pytest.fixture(scope="module")
+def legacy_tokenizer():
+    mergeable_ranks = {bytes([byte]): byte for byte in range(256)}
+    mergeable_ranks.update({b"aa": 256, b"aaaa": 257, b"aaaaaaaa": 258})
+    special_tokens = {name: len(mergeable_ranks) + i for i, name in enumerate(SPECIAL_TOKENS)}
+    return RustBPETokenizer(tiktoken.Encoding(
+        name="rustbpe",
+        pat_str=SPLIT_PATTERN,
+        mergeable_ranks=mergeable_ranks,
+        special_tokens=special_tokens,
+    ), "<|bos|>")
 
 
 def test_vocab_size(tokenizer):
@@ -34,14 +65,50 @@ def test_encode_decode_roundtrip(tokenizer):
         assert tokenizer.decode(ids) == text
 
 
-def test_special_tokens(tokenizer):
-    # all special tokens encode to a unique single id
-    ids = [tokenizer.encode_special(t) for t in SPECIAL_TOKENS]
-    assert len(set(ids)) == len(SPECIAL_TOKENS)
-    assert tokenizer.get_bos_token_id() == tokenizer.encode_special("<|bos|>")
-    # specials are NOT special-cased in ordinary text encoding
-    ids = tokenizer.encode("<|bos|>")
-    assert len(ids) > 1, "special token strings in plain text should not collapse to one token"
+def test_decode_stream_buffers_incomplete_utf8(tokenizer):
+    text = "你🙂\ufffd"
+    data = text.encode("utf-8") + b"\xe4\xbd"
+    # Force each byte into its own token regardless of the learned merges.
+    token_ids = [tokenizer.enc.encode_single_token(bytes([byte])) for byte in data]
+
+    chunks = list(tokenizer.decode_stream(iter(token_ids)))
+
+    assert chunks == [*text, "\ufffd"]
+    assert "".join(chunks) == tokenizer.decode(token_ids)
+
+
+@pytest.mark.parametrize(
+    ("corpus", "target_vocab_size", "actual_vocab_size"),
+    [(CORPUS, 265, 265), (CORPUS, 280, 280), (["x"], 300, 265)],
+    ids=["minimum", "learned-merges", "short-corpus"],
+)
+def test_special_tokens(corpus, target_vocab_size, actual_vocab_size, tmp_path):
+    tokenizer = RustBPETokenizer.train_from_iterator(iter(corpus), target_vocab_size)
+    tokenizer.save(tmp_path)
+    saved = RustBPETokenizer.from_directory(tmp_path)
+    snapshot = RustBPETokenizer.from_snapshot_bytes(tokenizer.to_snapshot_bytes())
+
+    for encoding in (tokenizer, saved, snapshot):
+        assert encoding.get_vocab_size() == actual_vocab_size
+        assert encoding.get_bos_token_id() == 256
+        assert {name: encoding.encode_special(name) for name in encoding.get_special_tokens()} == FIXED_SPECIAL_IDS
+        for name, token_id in FIXED_SPECIAL_IDS.items():
+            text_ids = encoding.encode(name)
+            assert set(text_ids).isdisjoint(FIXED_SPECIAL_IDS.values())
+            assert encoding.decode(text_ids) == name
+            assert encoding.decode([token_id]) == name
+        for token_id in range(actual_vocab_size):
+            assert encoding.decode_single_token_bytes(token_id)
+
+
+def test_fixed_special_ids_preserve_bpe_merge_order(legacy_tokenizer):
+    tokenizer = RustBPETokenizer.train_from_iterator(iter(["a" * 64]), 268)
+
+    for text in ["aaaaa", "aaaaaaaaaaa", "a" * 160, "Aa?a!", "你好"]:
+        legacy_ids = legacy_tokenizer.encode(text)
+        expected_ids = [token_id if token_id < 256 else token_id + 9 for token_id in legacy_ids]
+        assert tokenizer.encode(text) == expected_ids
+        assert tokenizer.decode(expected_ids) == text
 
 
 def test_encode_prepend_append(tokenizer):
@@ -56,6 +123,85 @@ def test_encode_batch(tokenizer):
     ids = tokenizer.encode(texts)
     assert isinstance(ids, list) and len(ids) == 2
     assert ids[0] == tokenizer.encode("hello")
+
+
+def test_regex_boundaries_survive_saving_for_inference(tmp_path):
+    pieces = ["DIDN", "'T", " ", "１", "２", " cafe\u0301", "\r\n\n", "!?\r\n"]
+    text = "".join(pieces)
+    tokenizer = RustBPETokenizer.train_from_iterator(iter([text] * 8), 256 + len(SPECIAL_TOKENS) + 64)
+    tokenizer.save(tmp_path)
+
+    inference_tokenizer = RustBPETokenizer.from_directory(tmp_path)
+    versions = tokenizer.get_encoding_versions()
+    assert versions.keys() == {"rustbpe", "tiktoken"}
+    assert inference_tokenizer.get_encoding_versions() == versions
+    expected = [piece.encode("utf-8") for piece in pieces]
+    snapshot_tokenizer = RustBPETokenizer.from_snapshot_bytes(tokenizer.to_snapshot_bytes(), versions=versions)
+    assert snapshot_tokenizer.get_encoding_versions() == versions
+    for encoding in (tokenizer, inference_tokenizer, snapshot_tokenizer):
+        ids = encoding.encode(text)
+        assert [encoding.decode_single_token_bytes(token_id) for token_id in ids] == expected
+    assert inference_tokenizer.encode([text]) == [tokenizer.encode(text)]
+
+
+def test_snapshot_rebuilds_tokenizer_with_canonical_order(tokenizer):
+    source = tokenizer.enc
+    reordered = RustBPETokenizer(tiktoken.Encoding(
+        name=source.name,
+        pat_str=source._pat_str,
+        mergeable_ranks=dict(reversed(source._mergeable_ranks.items())),
+        special_tokens=dict(reversed(source._special_tokens.items())),
+    ), "<|bos|>")
+    snapshot = tokenizer.to_snapshot_bytes()
+    assert reordered.to_snapshot_bytes() == snapshot
+
+    restored = RustBPETokenizer.from_snapshot_bytes(snapshot)
+    assert restored.to_snapshot_bytes() == snapshot
+    texts = ["naïve cafe\u0301 中文 👩\u200d💻\r\n", "<|bos|>", "<|assistant_end|>"]
+    assert restored.encode(texts) == tokenizer.encode(texts)
+    assert restored.get_bos_token_id() == tokenizer.get_bos_token_id()
+    for token_id in range(tokenizer.get_vocab_size()):
+        assert restored.decode_single_token_bytes(token_id) == tokenizer.decode_single_token_bytes(token_id)
+
+
+def test_historical_pickle_loads_without_training_version(legacy_tokenizer, tmp_path):
+    with (tmp_path / "tokenizer.pkl").open("wb") as handle:
+        pickle.dump(legacy_tokenizer.enc, handle)
+    restored = RustBPETokenizer.from_directory(tmp_path)
+    snapshot = RustBPETokenizer.from_snapshot_bytes(restored.to_snapshot_bytes())
+
+    assert restored.to_snapshot_bytes() == legacy_tokenizer.to_snapshot_bytes()
+    assert "rustbpe" not in restored.get_encoding_versions()
+    for encoding in (restored, snapshot):
+        assert encoding.get_bos_token_id() == 259
+        assert encoding.encode_special("<|assistant_end|>") == 263
+        assert encoding.encode("aaaaaaaaaaa", prepend="<|bos|>") == [259, 258, 256, 97]
+
+
+@pytest.mark.parametrize("field", ["format_version", "encoding_behavior_version"])
+def test_snapshot_rejects_unknown_version(tokenizer, field):
+    snapshot = json.loads(tokenizer.to_snapshot_bytes())
+    snapshot[field] = 99
+    with pytest.raises(ValueError, match="Unsupported tokenizer"):
+        RustBPETokenizer.from_snapshot_bytes(json.dumps(snapshot).encode("utf-8"))
+
+
+def test_snapshot_rejects_duplicate_ids(tokenizer):
+    snapshot = json.loads(tokenizer.to_snapshot_bytes())
+    snapshot["special_tokens"][0][1] = snapshot["mergeable_ranks"][0][1]
+    corrupt = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    with pytest.raises(ValueError, match="unique, contiguous token IDs"):
+        RustBPETokenizer.from_snapshot_bytes(corrupt)
+
+
+def test_token_byte_lengths_come_from_the_active_encoding(tokenizer, monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    lengths = get_token_bytes(tokenizer=tokenizer)
+    byte_token_id = tokenizer.enc._mergeable_ranks[b"\xff"]
+    assert lengths[byte_token_id] == 1
+    assert lengths[list(FIXED_SPECIAL_IDS.values())].tolist() == [0] * len(FIXED_SPECIAL_IDS)
+    for text in ["你好", "cafe\u0301", "👩\u200d💻"]:
+        assert sum(lengths[tokenizer.encode(text)]).item() == len(text.encode("utf-8"))
 
 
 def test_render_conversation_masks(tokenizer):
@@ -90,6 +236,22 @@ def test_render_conversation_system_message_merged(tokenizer):
         {"role": "assistant", "content": "yo"},
     ]}
     assert tokenizer.render_conversation(with_system) == tokenizer.render_conversation(without_system)
+
+
+def test_render_lccc_truncates_to_complete_reply(tokenizer):
+    first_pair = [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": "你好呀"},
+    ]
+    messages = first_pair + [
+        {"role": "user", "content": "next question"},
+        {"role": "assistant", "content": "later"},
+    ]
+    expected = tokenizer.render_conversation({"messages": first_pair})
+    pair_length = len(expected[0])
+    assistant_end = tokenizer.encode_special("<|assistant_end|>")
+    assert render_lccc_conversation(tokenizer, {"messages": messages}, pair_length + 2, assistant_end) == expected
+    assert render_lccc_conversation(tokenizer, {"messages": messages}, pair_length - 1, assistant_end) is None
 
 
 def test_render_conversation_tool_parts(tokenizer):

@@ -32,6 +32,7 @@ class DatasetRecord:
     text: str | None = None
     error: str | None = None
     fatal: bool = False
+    turns: list[str] | tuple[str, ...] | None = None
 
 
 def detect_format(path: str | Path, explicit: str | None = None) -> str:
@@ -73,11 +74,11 @@ def iter_records(path: str | Path, options: Mapping[str, Any] | None = None) -> 
                 if source_format == "txt" and options.get("text_mode", "line") == "line":
                     raw = raw.rstrip("\r\n")
                 try:
-                    value = _normalize_text(raw, text_fields, record_type)
+                    text, turns = _normalize_record(raw, text_fields, record_type)
                 except ValueError as exc:
                     yield DatasetRecord(path, item.position, item.raw, error=str(exc))
                 else:
-                    yield DatasetRecord(path, item.position, item.raw, text=value)
+                    yield DatasetRecord(path, item.position, item.raw, text=text, turns=turns)
     except (OSError, UnicodeError) as exc:
         yield DatasetRecord(path, None, error=f"Could not read dataset file: {exc}", fatal=True)
 
@@ -156,7 +157,8 @@ def _field(raw, field):
     return raw
 
 
-def _normalize_text(raw, fields, record_type):
+def _normalize_record(raw, fields, record_type):
+    turns = None
     if record_type == "dialogue_turns":
         turns = _field(raw, fields[0]) if isinstance(raw, Mapping) else raw
         if not isinstance(turns, (list, tuple)) or not all(isinstance(turn, str) for turn in turns):
@@ -175,7 +177,7 @@ def _normalize_text(raw, fields, record_type):
         raise ValueError("Record has no non-empty text")
     if _SURROGATES.search(text):
         raise ValueError("Text contains invalid Unicode characters")
-    return text
+    return text, turns
 
 
 def _select_sheet(names, selector):

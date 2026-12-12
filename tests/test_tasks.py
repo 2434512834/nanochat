@@ -7,7 +7,9 @@ python -m pytest tests/test_tasks.py -v
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 from tasks.common import Task, TaskMixture, HubDataset, render_mc
+from tasks.lccc import LCCC
 
 
 class ToyTask(Task):
@@ -86,3 +88,21 @@ def test_render_mc_letter_binding():
     # the letter must directly follow '=' with no whitespace, so that the
     # prompt token for "A" matches the assistant's bare "A" response token
     assert "=A\n" in query and "=B\n" in query
+
+
+def test_lccc_reads_row_groups_and_keeps_complete_replies(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    first = pa.table({"turns": [["你好", "你好呀", "再问一句"], ["问题", " "]]})
+    pq.write_table(first, train / "part-00000.parquet", row_group_size=1)
+    pq.write_table(pa.table({"turns": [["晚安", "明天见"]]}), train / "part-00001.parquet")
+
+    lccc = LCCC(tmp_path, "train")
+    assert len(lccc) == 3
+    assert lccc[0] == {"messages": [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": "你好呀"},
+    ]}
+    assert lccc[1] is None
+    assert lccc[2]["messages"][-1]["content"] == "明天见"
+    assert lccc[0]["messages"][0]["content"] == "你好"

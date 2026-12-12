@@ -105,26 +105,37 @@ def test_cli_scans_explicit_directory_recursively(tmp_path, capsys):
         assert pq.read_table(shard)["text"].to_pylist() == [f"{split} content"]
 
 
-def test_cli_direct_lccc_folder_keeps_preset_split_files(tmp_path, capsys):
+@pytest.mark.parametrize("preserve_turns", [False, True])
+def test_cli_direct_lccc_folder_keeps_preset_split_files(tmp_path, capsys, preserve_turns):
     raw = tmp_path / "LCCC-base-split"
     nested = raw / "nested"
     nested.mkdir(parents=True)
     split_names = {"train": "train", "val": "valid", "test": "test"}
+    dialogues = {split: [split, "sample\ncontinues"] for split in split_names}
     for split, suffix in split_names.items():
         (nested / f"LCCC-base_{suffix}.json").write_text(
-            json.dumps([[split, "sample"]]), encoding="utf-8",
+            json.dumps([dialogues[split]]), encoding="utf-8",
         )
 
     assert main(["inspect", "--dataset-path", str(raw)]) == 0
     inspection = json.loads(capsys.readouterr().out)
     assert [(source["dataset"], source["split"], source["samples"][0]["preview"]) for source in inspection] == [
-        ("lccc_base", split, f"{split}\nsample") for split in split_names
+        ("lccc_base", split, "\n".join(dialogues[split])) for split in split_names
     ]
 
     output = tmp_path / "output"
     destination = output / "lccc_base"
     destination.mkdir(parents=True)
-    assert main(["convert", "--dataset-path", str(raw), "--output-dir", str(output)]) == 0
+    args = ["convert", "--dataset-path", str(raw), "--output-dir", str(output)]
+    if preserve_turns:
+        args.append("--preserve-turns")
+    assert main(args) == 0
     [manifest] = json.loads(capsys.readouterr().out)
     assert manifest["rows_read"] == 3
     assert json.loads((destination / "manifest.json").read_text(encoding="utf-8")) == manifest
+    for split, turns in dialogues.items():
+        [shard] = manifest["splits"][split]["shards"]
+        expected = {"text": ["\n".join(turns)]}
+        if preserve_turns:
+            expected["turns"] = [turns]
+        assert pq.read_table(destination / shard).to_pydict() == expected

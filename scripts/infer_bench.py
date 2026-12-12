@@ -42,6 +42,7 @@ import torch
 from nanochat.common import compute_init, compute_cleanup, autodetect_device_type, get_peak_bandwidth, get_peak_flops
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
+from nanochat.flash_attention import add_attention_backend_argument
 
 # -----------------------------------------------------------------------------
 # Measurement
@@ -88,7 +89,7 @@ def build_prompt(tokenizer, num_tokens):
                  "including both the natural and social sciences. Science is a body of "
                  "empirical, theoretical, and practical knowledge about the natural world. ")
     text = paragraph * (num_tokens // 10) # more than enough tokens
-    tokens = tokenizer.encode(text, prepend="<|bos|>")
+    tokens = tokenizer.encode(text, prepend=tokenizer.get_bos_token_id())
     assert len(tokens) >= num_tokens, "prompt text too short, increase the repetition"
     return tokens[:num_tokens]
 
@@ -96,9 +97,11 @@ def build_prompt(tokenizer, num_tokens):
 
 def main():
     parser = argparse.ArgumentParser(description="Inference benchmark")
+    add_attention_backend_argument(parser)
     parser.add_argument("-i", "--source", type=str, default="base", help="Checkpoint source: base|mid|sft")
     parser.add_argument("-g", "--model-tag", type=str, default=None, help="Model tag to load")
     parser.add_argument("-s", "--step", type=int, default=None, help="Step to load (default = last)")
+    parser.add_argument("--allow-unverified-tokenizer", action="store_true", help="Allow a legacy checkpoint with no verified tokenizer binding")
     parser.add_argument("--prompt-tokens", type=int, default=2048, help="Prompt length for prefill")
     parser.add_argument("--decode-tokens", type=int, default=256, help="Tokens to generate per row")
     parser.add_argument("--batch-sizes", type=str, default="1,8,32,128", help="Comma-separated decode batch sizes")
@@ -110,7 +113,11 @@ def main():
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     assert ddp_world_size == 1, "infer_bench is a single GPU benchmark, run without torchrun"
 
-    model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
+    model, tokenizer, meta = load_model(
+        args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
+        attention_backend=args.attention_backend,
+        allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+    )
     config = model.config
     engine = Engine(model, tokenizer)
 

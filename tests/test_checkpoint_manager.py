@@ -1,11 +1,51 @@
 from dataclasses import asdict
+import hashlib
+import json
+import pickle
+import shutil
 from types import SimpleNamespace
 
 import pytest
+import tiktoken
 import torch
 
 from nanochat import checkpoint_manager
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+
+
+def write_legacy_checkpoint(directory, step, weights, metadata):
+    torch.save(weights, directory / f"model_{step:06d}.pt")
+    (directory / f"meta_{step:06d}.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+
+def make_tokenizer(change=None):
+    ranks = {bytes([byte]): byte for byte in range(256)}
+    ranks.update({b"aa": 256, b"bb": 257})
+    specials = {name: len(ranks) + index for index, name in enumerate(SPECIAL_TOKENS)}
+    pattern = SPLIT_PATTERN
+    if change == "rank":
+        ranks[b"aa"], ranks[b"bb"] = ranks[b"bb"], ranks[b"aa"]
+    if change == "regex":
+        pattern = r"(?s).+"
+    if change == "special":
+        start, end = "<|user_start|>", "<|user_end|>"
+        specials[start], specials[end] = specials[end], specials[start]
+    bos_token = "<|user_start|>" if change == "bos" else "<|bos|>"
+    return RustBPETokenizer(tiktoken.Encoding("test", pat_str=pattern, mergeable_ranks=ranks,
+                                              special_tokens=specials), bos_token)
+
+
+def small_config(tokenizer):
+    return GPTConfig(sequence_len=8, vocab_size=tokenizer.get_vocab_size(), n_layer=1, n_head=1,
+                     n_kv_head=1, n_embd=32, window_pattern="L")
+
+
+def save(directory, step, tokenizer, *, optimizer=None, weights=None):
+    metadata = {"model_config": asdict(small_config(tokenizer))}
+    if weights is None:
+        weights = {"test_weight": torch.tensor(step)}
+    checkpoint_manager.save_checkpoint(directory, step, weights, optimizer, metadata, tokenizer=tokenizer)
 
 
 @pytest.mark.parametrize("device_type", [
@@ -24,7 +64,7 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     legacy_weights = {f"_orig_mod.{key}": value for key, value in weights.items()}
     legacy_config = asdict(config)
     legacy_config.pop("window_pattern")
-    checkpoint_manager.save_checkpoint(tmp_path, 1, legacy_weights, None, {"model_config": legacy_config})
+    write_legacy_checkpoint(tmp_path, 1, legacy_weights, {"model_config": legacy_config})
     tokenizer = SimpleNamespace(get_vocab_size=lambda: config.vocab_size)
     monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: tokenizer)
 
@@ -33,8 +73,11 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
 
     monkeypatch.setattr(GPT, "to_empty", unexpected_initialization)
     monkeypatch.setattr(GPT, "init_weights", unexpected_initialization)
-    model, _, _ = checkpoint_manager.build_model(tmp_path, 1, device, phase="eval")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="no tokenizer fingerprint"):
+        checkpoint_manager.build_model(tmp_path, 1, device, phase="eval")
+    model, _, meta = checkpoint_manager.build_model(tmp_path, 1, device, phase="eval", allow_unverified_tokenizer=True)
 
+    assert meta["tokenizer_verified"] is False
     assert not model.training
     assert model.config.window_pattern == "L"
     embedding = weights["transformer.wte.weight"]
@@ -44,3 +87,184 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     torch.testing.assert_close(model.cos, reference.cos, atol=0, rtol=0)
     torch.testing.assert_close(model.sin, reference.sin, atol=0, rtol=0)
     assert {"cos", "sin"}.isdisjoint(model.state_dict())
+
+
+def test_checkpoints_share_snapshot_and_transfer_between_stages(tmp_path, monkeypatch):
+    tokenizer = RustBPETokenizer.train_from_iterator(iter(["aa aa bb bb 你好"] * 4), vocab_size=267)
+    digest = checkpoint_manager.tokenizer_sha256(tokenizer)
+    weights = GPT(small_config(tokenizer)).state_dict()
+    base = tmp_path / "base"
+    save(base, 1, tokenizer, optimizer={"test": 1}, weights=weights)
+    save(base, 2, tokenizer, weights=weights)
+    snapshot_path = base / "tokenizers" / f"{digest}.json"
+    assert list((base / "tokenizers").glob("*.json")) == [snapshot_path]
+    snapshot = json.loads(snapshot_path.read_bytes())
+    assert snapshot["format_version"] == 2
+    assert snapshot["encoding_behavior_version"] == 2
+    assert snapshot["special_token_registry_version"] == 1
+    assert snapshot["bos_token_id"] == 256
+
+    def unexpected_global_tokenizer():
+        pytest.fail("A bound checkpoint should load without the global tokenizer")
+
+    monkeypatch.setattr(checkpoint_manager, "get_tokenizer", unexpected_global_tokenizer)
+    copied = tmp_path / "copied"
+    shutil.copytree(base, copied, ignore=shutil.ignore_patterns("optim_*"))
+    device = torch.device("cpu")
+    for directory, step, next_stage in ((copied, 1, "sft"), (tmp_path / "sft", 2, "rl")):
+        model, restored, meta = checkpoint_manager.build_model(directory, step, device, phase="eval")
+        assert restored.encode("aa你好bb") == tokenizer.encode("aa你好bb")
+        assert restored.get_bos_token_id() == 256
+        assert meta["tokenizer_verified"] is True
+        assert meta["tokenizer"]["sha256"] == digest
+        save(tmp_path / next_stage, step + 1, restored, weights=model.state_dict())
+    _, _, meta, restored = checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path / "rl", 3, device)
+    assert meta["tokenizer"]["sha256"] == checkpoint_manager.tokenizer_sha256(restored) == digest
+
+
+@pytest.mark.parametrize("change", ["rank", "regex", "special", "bos"])
+def test_weights_reject_compatible_size_with_different_tokenizer(tmp_path, change):
+    tokenizer = make_tokenizer()
+    other = make_tokenizer(change)
+    assert tokenizer.get_vocab_size() == other.get_vocab_size()
+    save(tmp_path, 1, tokenizer)
+    meta_path = tmp_path / "meta_000001.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    digest = checkpoint_manager.tokenizer_sha256(other)
+    (tmp_path / "tokenizers" / f"{digest}.json").write_bytes(other.to_snapshot_bytes())
+    meta["tokenizer"]["sha256"] = digest
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="model tokenizer SHA-256 mismatch"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_rejects_bad_snapshot_before_reading_weights(tmp_path, monkeypatch, damage):
+    tokenizer = make_tokenizer()
+    save(tmp_path, 1, tokenizer)
+    path = tmp_path / "tokenizers" / f"{checkpoint_manager.tokenizer_sha256(tokenizer)}.json"
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(path.read_bytes() + b"\n")
+
+    def unexpected_weights(*args, **kwargs):
+        pytest.fail("The tokenizer should be validated before reading model weights")
+
+    monkeypatch.setattr(torch, "load", unexpected_weights)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="tokenizer snapshot"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", allow_unverified_tokenizer=True)
+
+
+def test_model_and_optimizer_reject_files_from_another_step(tmp_path):
+    tokenizer = make_tokenizer()
+    save(tmp_path, 1, tokenizer, optimizer={"test": 1})
+    save(tmp_path, 2, tokenizer, optimizer={"test": 2})
+    _, optimizer, _ = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
+    assert optimizer == {"test": 1}
+    shutil.copyfile(tmp_path / "optim_000002_rank0.pt", tmp_path / "optim_000001_rank0.pt")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="optimizer shard.*does not match"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
+    shutil.copyfile(tmp_path / "model_000002.pt", tmp_path / "model_000001.pt")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="model weights do not match"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+
+
+def test_incomplete_save_keeps_previous_step_discoverable_and_can_retry(tmp_path, monkeypatch):
+    tokenizer = make_tokenizer()
+    save(tmp_path, 1, tokenizer)
+    real_replace = checkpoint_manager.os.replace
+
+    def interrupted_replace(source, destination):
+        if destination.name == "meta_000002.json":
+            raise OSError("interrupted before publication")
+        real_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoint_manager.os, "replace", interrupted_replace)
+        with pytest.raises(checkpoint_manager.CheckpointError, match="interrupted before publication"):
+            save(tmp_path, 2, tokenizer, optimizer={"test": 2})
+    assert (tmp_path / "model_000002.pt").exists()
+    assert checkpoint_manager.find_last_step(tmp_path) == 1
+    save(tmp_path, 2, tokenizer, optimizer={"test": 2})
+    assert checkpoint_manager.find_last_step(tmp_path) == 2
+    with pytest.raises(checkpoint_manager.CheckpointError, match="already published"):
+        save(tmp_path, 2, tokenizer)
+
+
+def test_legacy_pickle_fingerprint_is_checked_before_weights(tmp_path, monkeypatch):
+    tokenizer = make_tokenizer()
+    digest = hashlib.sha256(pickle.dumps(tokenizer.enc, protocol=4)).hexdigest()
+    metadata = {"model_config": asdict(small_config(tokenizer)), "dataloader": {"tokenizer_sha256": digest}}
+    write_legacy_checkpoint(tmp_path, 1, {"test_weight": torch.tensor(1)}, metadata)
+    monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: tokenizer)
+    assert checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")[2]["tokenizer_verified"] is True
+
+    monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: make_tokenizer("rank"))
+    (tmp_path / "model_000001.pt").unlink()
+    with pytest.raises(checkpoint_manager.CheckpointError, match="legacy tokenizer SHA-256 mismatch"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", allow_unverified_tokenizer=True)
+
+
+def test_migration_validates_legacy_fingerprint_and_carries_optimizer_shards(tmp_path):
+    source = tmp_path / "legacy"
+    source.mkdir()
+    tokenizer = make_tokenizer()
+    tokenizer_dir = tmp_path / "tokenizer"
+    tokenizer.save(tokenizer_dir)
+    other_dir = tmp_path / "other-tokenizer"
+    make_tokenizer("rank").save(other_dir)
+    digest = hashlib.sha256(pickle.dumps(tokenizer.enc, protocol=4)).hexdigest()
+    metadata = {
+        "model_config": asdict(small_config(tokenizer)),
+        "dataloader": {"tokenizer_sha256": digest, "states": [{}, {}]},
+    }
+    write_legacy_checkpoint(source, 1, {"test_weight": torch.tensor(1)}, metadata)
+    for rank in range(2):
+        torch.save({"state": torch.tensor(rank)}, source / f"optim_000001_rank{rank}.pt")
+
+    target = tmp_path / "bound"
+    with pytest.raises(checkpoint_manager.CheckpointError, match="legacy tokenizer SHA-256 mismatch"):
+        checkpoint_manager.migrate_legacy_checkpoint(
+            source, 1, target, tokenizer_dir=other_dir, trust_legacy_tokenizer=True,
+        )
+    checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir)
+    weights, _, bound_metadata, restored = checkpoint_manager.load_checkpoint_with_tokenizer(target, 1, "cpu")
+    assert weights["test_weight"].item() == 1
+    assert bound_metadata["tokenizer_verified"] is True
+    assert bound_metadata["tokenizer_migration"] == "legacy_sha256"
+    assert restored.to_snapshot_bytes() == tokenizer.to_snapshot_bytes()
+    assert bound_metadata["optimizer_ranks"] == [0, 1]
+    for rank in range(2):
+        assert checkpoint_manager.load_optimizer_checkpoint(target, 1, "cpu", rank)["state"].item() == rank
+    assert json.loads((source / "meta_000001.json").read_text(encoding="utf-8")) == metadata
+
+    with pytest.raises(checkpoint_manager.CheckpointError, match="target step already exists"):
+        checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir)
+
+
+def test_migration_requires_trusted_original_for_model_only_legacy_step(tmp_path):
+    source = tmp_path / "legacy"
+    source.mkdir()
+    tokenizer = make_tokenizer()
+    tokenizer_dir = tmp_path / "tokenizer"
+    tokenizer.save(tokenizer_dir)
+    metadata = {"model_config": asdict(small_config(tokenizer)), "dataloader": {"states": [{}]}}
+    write_legacy_checkpoint(source, 1, {"test_weight": torch.tensor(1)}, metadata)
+    target = tmp_path / "bound"
+
+    with pytest.raises(checkpoint_manager.CheckpointError, match="requires a different target"):
+        checkpoint_manager.migrate_legacy_checkpoint(source, 1, source)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="--trust-legacy-tokenizer"):
+        checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="optimizer shards are incomplete"):
+        checkpoint_manager.migrate_legacy_checkpoint(
+            source, 1, target, tokenizer_dir=tokenizer_dir, trust_legacy_tokenizer=True,
+        )
+
+    checkpoint_manager.migrate_legacy_checkpoint(
+        source, 1, target, tokenizer_dir=tokenizer_dir, trust_legacy_tokenizer=True, model_only=True,
+    )
+    bound_metadata = checkpoint_manager.load_checkpoint(target, 1, "cpu")[2]
+    assert bound_metadata["optimizer_ranks"] == []
+    assert bound_metadata["tokenizer_migration"] == "operator_confirmed_original"
