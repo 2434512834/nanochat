@@ -17,6 +17,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl -- --run=default
 """
 
 import argparse
+from dataclasses import asdict
 import os
 import itertools
 import wandb
@@ -25,6 +26,7 @@ import torch.distributed as dist
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type
 from nanochat.checkpoint_manager import save_checkpoint, load_model
 from nanochat.engine import Engine
+from nanochat.context_policy import resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
 from tasks.gsm8k import GSM8K
 
@@ -77,6 +79,7 @@ model, tokenizer, meta = load_model(
     "sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step,
     attention_backend=args.attention_backend,
 )
+model.context_policy = resolve_context_policy(model.config)
 engine = Engine(model, tokenizer) # for sampling rollouts
 
 # -----------------------------------------------------------------------------
@@ -315,7 +318,7 @@ for step in range(num_steps):
         depth = model.config.n_layer
         output_dirname = args.model_tag if args.model_tag else f"d{depth}" # base the model tag on the depth of the base model
         checkpoint_dir = os.path.join(base_dir, "chatrl_checkpoints", output_dirname)
-        model_config_kwargs = model.config.__dict__ # slightly naughty, abusing the simplicity of GPTConfig, TODO nicer
+        model_config_kwargs = asdict(model.config)
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -323,6 +326,13 @@ for step in range(num_steps):
             None, # note: we don't bother to save the optimizer state
             {
                 "model_config": model_config_kwargs,
+                "model_init_seed": meta.get("model_init_seed"),
+                "source_checkpoint_id": meta.get("checkpoint_id"),
+                "user_config": user_config,
+                "context_policy": {
+                    "train_context_len": model.config.sequence_len,
+                    "validated_context_len": None,
+                },
             },
             tokenizer=tokenizer,
             tokenizer_verified=meta["tokenizer_verified"],

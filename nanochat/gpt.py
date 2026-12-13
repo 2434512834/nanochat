@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.flash_attention import flash_attn, resolve_attention_backend, check_cached_attention_backend
 from nanochat.optim import MuonAdamW
+from nanochat.context_policy import resolve_context_policy
 
 @dataclass
 class GPTConfig:
@@ -35,6 +36,15 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (quarter context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # A saved shape, rather than a floating point ratio, makes FFN reload exact.
+    ffn_hidden_dim: int | None = None
+    # Explicit windows permit candidate-length validation without changing the
+    # training sequence length. Runtime still defaults to the trained length.
+    long_window: int | None = None
+    short_window: int | None = None
+    # A: reduced-precision parameters/moments; B: reduced-precision parameters
+    # with FP32 moments; C: FP32 parameters/moments and reduced-precision lookup.
+    embedding_precision: str = "A"
 
 
 def norm(x):
@@ -132,8 +142,11 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
+        hidden_dim = config.ffn_hidden_dim if config.ffn_hidden_dim is not None else 4 * config.n_embd
+        if hidden_dim < 1:
+            raise ValueError("ffn_hidden_dim must be positive")
+        self.c_fc = Linear(config.n_embd, hidden_dim, bias=False)
+        self.c_proj = Linear(hidden_dim, config.n_embd, bias=False)
 
     def forward(self, x):
         x = self.c_fc(x)
@@ -162,6 +175,8 @@ class GPT(nn.Module):
         => We actually initialize all data (parameters, buffers, etc.) in init_weights() instead.
         """
         super().__init__()
+        if config.embedding_precision not in ("A", "B", "C"):
+            raise ValueError("embedding_precision must be A, B, or C")
         self.config = config
         self._attention_backend = None
         # Compute per-layer window sizes for sliding window attention
@@ -271,7 +286,7 @@ class GPT(nn.Module):
         # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
         # because GradScaler cannot unscale fp16 gradients.
-        if COMPUTE_DTYPE != torch.float16:
+        if COMPUTE_DTYPE != torch.float16 and self.config.embedding_precision != "C":
             self.transformer.wte.to(dtype=COMPUTE_DTYPE)
             for ve in self.value_embeds.values():
                 ve.to(dtype=COMPUTE_DTYPE)
@@ -310,10 +325,14 @@ class GPT(nn.Module):
         Characters: L=long (full context), S=short (quarter context)
         """
         pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
+        if not pattern or any(c not in "SL" for c in pattern):
+            raise ValueError(f"Invalid window_pattern: {pattern}. Use a nonempty pattern of S and L.")
         # Map characters to window sizes
-        long_window = config.sequence_len
-        short_window = -(-long_window // 4 // 128) * 128  # ceil to FA3 tile size (2048 -> 768)
+        long_window = config.long_window if config.long_window is not None else config.sequence_len
+        short_window = (config.short_window if config.short_window is not None else
+                        min(long_window, -(-long_window // 4 // 128) * 128))
+        if long_window < config.sequence_len or short_window < 1 or short_window > long_window:
+            raise ValueError("window sizes must satisfy 1 <= short_window <= long_window and long_window >= sequence_len")
         char_to_window = {
             "L": (long_window, 0),
             "S": (short_window, 0),
@@ -451,8 +470,10 @@ class GPT(nn.Module):
         param_groups = [
             # AdamW groups (embeddings, lm_head, scalars)
             dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
-            dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.001),
-            dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01),
+            dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.001,
+                 state_dtype='float32' if self.config.embedding_precision == 'B' else 'param'),
+            dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01,
+                 state_dtype='float32' if self.config.embedding_precision == 'B' else 'param'),
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
@@ -597,6 +618,16 @@ class GPT(nn.Module):
         - ids and the yielded tokens are simple Python lists and ints
         """
         assert isinstance(tokens, list)
+        if not tokens:
+            raise ValueError("Prompt must contain at least one token")
+        if max_tokens < 0:
+            raise ValueError("max_tokens must be nonnegative")
+        # This direct generator has no checkpoint metadata. An unvalidated model
+        # follows the same conservative default as Engine.
+        context_policy = getattr(self, "context_policy", None) or resolve_context_policy(self.config)
+        context_policy.check_request(len(tokens), max_tokens, model=self)
+        if max_tokens == 0:
+            return
         device = self.get_device()
         rng = None
         if temperature > 0:

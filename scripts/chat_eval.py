@@ -16,6 +16,7 @@ import torch.distributed as dist
 from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
+from nanochat.context_policy import resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
 
 from tasks.humaneval import HumanEval
@@ -25,6 +26,28 @@ from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
 # Generative evaluation loop (we go one problem at a time, sample, evaluate)
+
+def _preflight_task_context(task_object, tokenizer, model, context_policy, num_problems, generation_budget):
+    """Check the full selected set before scoring so its denominator stays fixed."""
+    failures = []
+    longest = 0
+    for index in range(num_problems):
+        prompt = tokenizer.render_for_completion(task_object[index])
+        longest = max(longest, len(prompt))
+        try:
+            if generation_budget:
+                context_policy.check_request(len(prompt), generation_budget, model=model)
+            else:
+                context_policy.check_sequence_len(len(prompt), model=model, purpose="categorical scoring")
+        except ValueError as error:
+            failures.append((index, str(error)))
+    if failures:
+        index, reason = failures[0]
+        raise ValueError(
+            f"Context preflight rejected {len(failures)}/{num_problems} selected examples "
+            f"(longest prompt {longest} tokens; first index {index}: {reason}). "
+            "No examples were skipped or scored."
+        )
 
 def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=None):
 
@@ -36,6 +59,10 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
         raise ValueError("Generative evaluation has no problems in the selected dataset or budget.")
     if num_samples <= 0:
         raise ValueError("Generative evaluation requires at least one sample per problem.")
+    if max_new_tokens < 1:
+        raise ValueError("Generative evaluation requires a positive generation budget.")
+    _preflight_task_context(task_object, tokenizer, model, engine.context_policy,
+                            num_problems, max_new_tokens)
 
     # Run the evaluation
     num_passed, total = 0, 0
@@ -89,7 +116,7 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
 # A lot easier because we don't have to sample. Therefore, we can actually go
 # batches at a time and just check the logits for correct answer choices.
 
-def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None):
+def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None, context_policy=None):
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
@@ -101,6 +128,8 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         raise ValueError("Categorical evaluation has no problems in the selected dataset or budget.")
     if batch_size <= 0:
         raise ValueError("Categorical evaluation batch size must be positive.")
+    context_policy = context_policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
+    _preflight_task_context(task_object, tokenizer, model, context_policy, num_problems, 0)
     ceil_div = lambda x, y: -(-x // y)
     num_batches = ceil_div(num_problems, batch_size)
 
@@ -114,6 +143,7 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         conversations = [task_object[ii] for ii in range(i0, i1)]
         prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
         max_length = max(len(ids) for ids in prompt_ids)
+        context_policy.check_sequence_len(max_length, model=model, purpose="categorical scoring")
         answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
         padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
         prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
@@ -178,7 +208,8 @@ def run_chat_eval(task_name, model, tokenizer, engine,
     if task_object.eval_type == 'generative':
         acc = run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=max_problems)
     elif task_object.eval_type == 'categorical':
-        acc = run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=max_problems)
+        acc = run_categorical_eval(task_object, tokenizer, model, batch_size,
+                                   max_problems=max_problems, context_policy=engine.context_policy)
     else:
         raise ValueError(f"Unsupported task evaluation type: {task_object.eval_type}")
     return acc
@@ -211,7 +242,7 @@ if __name__ == "__main__":
         attention_backend=args.attention_backend,
         allow_unverified_tokenizer=args.allow_unverified_tokenizer,
     )
-    engine = Engine(model, tokenizer)
+    engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
 
     # Get the tasks to evaluate on
     all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']

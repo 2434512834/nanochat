@@ -350,6 +350,27 @@ def test_zero_tokens_skips_cache_allocation_and_forward(monkeypatch):
     assert model.forward_lengths == []
 
 
+def test_explicit_generation_budget_rejected_before_cache_or_forward(monkeypatch):
+    model = CountingModel(sequence_len=4)
+    engine = Engine(model, ByteTokenizer())
+
+    def fail_if_allocated(*args, **kwargs):
+        raise AssertionError("oversized request must not allocate a KV cache")
+
+    monkeypatch.setattr("nanochat.engine.KVCache", fail_if_allocated)
+    with pytest.raises(ValueError, match="above context limit"):
+        list(engine.generate([261, 72, 73], max_tokens=2))
+    assert model.forward_lengths == []
+
+
+def test_zero_budget_oversized_prompt_is_rejected_before_forward():
+    model = CountingModel(sequence_len=2)
+    engine = Engine(model, ByteTokenizer())
+    with pytest.raises(ValueError, match="above context limit"):
+        list(engine.generate([261, 72, 73], max_tokens=0))
+    assert model.forward_lengths == []
+
+
 @pytest.mark.parametrize(
     ("max_tokens", "next_token", "expected_lengths"),
     [

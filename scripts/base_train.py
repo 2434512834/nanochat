@@ -20,6 +20,8 @@ import json
 import time
 import math
 import argparse
+import sys
+from pathlib import Path
 from dataclasses import asdict
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -49,8 +51,10 @@ from nanochat.checkpoint_manager import (
 )
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow
+from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 from nanochat.exposure_audit import ExposureAudit, rank_database_path
 from nanochat.engine import Engine
+from nanochat.context_policy import resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
 from scripts.base_eval import evaluate_core
 print_banner()
@@ -68,6 +72,13 @@ parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('d
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
 parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
 parser.add_argument("--profile-compile", action="store_true", help="log PyTorch compilation and CUDA graph capture time by phase")
+parser.add_argument("--train-profile-dir", type=str, default=None, help="write a live training-step profiler trace here, per rank")
+parser.add_argument("--train-profile-steps", type=int, default=3, help="successful optimizer steps in the profiler trace after its warmup")
+parser.add_argument("--gpu-budget-hours", type=float, default=None, help="optional total campaign GPU-hour cap, including prior runs and this launch")
+parser.add_argument("--budget-spent-gpu-hours", type=float, default=None, help="GPU hours charged to prior campaign runs; on resume defaults to checkpoint ledger")
+parser.add_argument("--budget-reserve-seconds", type=float, default=300.0, help="wall seconds reserved for final evaluation and checkpoint")
+parser.add_argument("--budget-expected-step-seconds", type=float, default=0.0, help="conservative wall-time bound for a full optimizer step before calibration")
+parser.add_argument("--model-seed", type=int, default=None, help="seed used for new model weight initialization (default: 42; restored from checkpoint on resume)")
 parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
 parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
 parser.add_argument("--row-group-cache-mib", type=int, default=None, help="decoded Parquet row-group LRU capacity in MiB (default: 0; checkpoint value on resume)")
@@ -98,7 +109,13 @@ parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--attention", choices=("mha", *GQA_KV_HEADS), help=f"attention type (default: {DEFAULT_TRAIN_ATTENTION} for new runs, checkpoint architecture on resume)")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
-parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
+parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
+parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
+parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
+parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
+parser.add_argument("--ffn-align", type=int, default=None, help="round FFN hidden width up to this multiple (default: 128)")
+parser.add_argument("--embedding-precision", choices=("A", "B", "C"), default=None,
+                    help="A: low precision embedding weights/moments; B: low precision weights with FP32 moments; C: FP32 weights/moments")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -126,15 +143,40 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+def cli_supplied(name):
+    option = "--" + name.replace("_", "-")
+    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+
 if args.timing_warmup_steps < 0:
     parser.error("--timing-warmup-steps must be nonnegative")
 if args.max_fp16_retries < 0:
     parser.error("--max-fp16-retries must be nonnegative")
+if args.model_seed is not None and args.model_seed < 0:
+    parser.error("--model-seed must be nonnegative")
+if args.ffn_expansion is not None and (not math.isfinite(args.ffn_expansion) or args.ffn_expansion <= 0):
+    parser.error("--ffn-expansion must be positive and finite")
+if args.ffn_align is not None and args.ffn_align <= 0:
+    parser.error("--ffn-align must be positive")
+if args.train_profile_steps < 1:
+    parser.error("--train-profile-steps must be positive")
+if args.train_profile_dir and args.timing_warmup_steps < 1:
+    parser.error("--train-profile-dir requires at least one timing warmup step to exclude compilation")
+if args.gpu_budget_hours is not None and (not math.isfinite(args.gpu_budget_hours) or args.gpu_budget_hours <= 0):
+    parser.error("--gpu-budget-hours must be positive and finite")
+if args.budget_spent_gpu_hours is not None and (not math.isfinite(args.budget_spent_gpu_hours) or args.budget_spent_gpu_hours < 0):
+    parser.error("--budget-spent-gpu-hours must be nonnegative and finite")
+if not math.isfinite(args.budget_reserve_seconds) or args.budget_reserve_seconds < 0:
+    parser.error("--budget-reserve-seconds must be nonnegative and finite")
+if not math.isfinite(args.budget_expected_step_seconds) or args.budget_expected_step_seconds < 0:
+    parser.error("--budget-expected-step-seconds must be nonnegative and finite")
+if args.budget_spent_gpu_hours is not None and args.gpu_budget_hours is None:
+    parser.error("--budget-spent-gpu-hours requires --gpu-budget-hours")
 if args.exposure_audit_dir and args.track_packed_refs is False:
     parser.error("--exposure-audit-dir requires tracking packed references")
 # -----------------------------------------------------------------------------
 # Compute init
 
+launch_started = time.monotonic()
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
@@ -197,6 +239,46 @@ if resuming:
             checkpoint_dir, args.resume_from_step, device,
         )
     tokenizer_verified = meta_data["tokenizer_verified"]
+    saved_user_options = meta_data.get("user_config", {})
+    frozen_options = (
+        "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
+        "device_batch_size", "target_flops", "target_param_data_ratio",
+        "embedding_lr", "unembedding_lr", "weight_decay", "matrix_lr", "scalar_lr",
+        "warmup_steps", "warmdown_ratio", "final_lr_frac", "fp8", "fp8_recipe",
+        "eval_tokens", "eval_every", "core_metric_every", "core_metric_max_per_task",
+        "sample_every", "save_every", "max_fp16_retries",
+    )
+    if meta_data.get("optimization_run", {}).get("budget") is not None:
+        frozen_options += ("budget_reserve_seconds", "budget_expected_step_seconds")
+    for option in frozen_options:
+        if option in saved_user_options:
+            saved_value = saved_user_options[option]
+            if cli_supplied(option) and getattr(args, option) != saved_value:
+                parser.error(f"--{option.replace('_', '-')} conflicts with the resumed training schedule")
+            setattr(args, option, saved_value)
+    saved_schedule = meta_data.get("training_schedule")
+    if saved_schedule is not None:
+        for option in ("num_iterations", "total_batch_size"):
+            saved_value = saved_schedule[option]
+            if cli_supplied(option) and getattr(args, option) != saved_value:
+                parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint's frozen schedule")
+            setattr(args, option, saved_value)
+    saved_budget = meta_data.get("optimization_run", {}).get("budget")
+    if saved_budget is not None:
+        ledger_path = Path(checkpoint_dir) / "budget_ledger.json"
+        if ledger_path.exists():
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if not math.isclose(ledger["total_gpu_seconds"], saved_budget["total_gpu_seconds"]):
+                raise ValueError("Checkpoint and campaign budget ledger disagree on the GPU cap")
+            saved_budget["used_gpu_seconds"] = max(saved_budget["used_gpu_seconds"], ledger["used_gpu_seconds"])
+        saved_total_hours = saved_budget["total_gpu_seconds"] / 3600
+        if args.gpu_budget_hours is not None and not math.isclose(args.gpu_budget_hours, saved_total_hours):
+            parser.error("--gpu-budget-hours conflicts with the resumed campaign cap")
+        args.gpu_budget_hours = saved_total_hours
+        charged_hours = saved_budget["used_gpu_seconds"] / 3600
+        if args.budget_spent_gpu_hours is not None and args.budget_spent_gpu_hours < charged_hours:
+            parser.error("--budget-spent-gpu-hours cannot reduce the checkpoint's charged usage")
+        args.budget_spent_gpu_hours = max(args.budget_spent_gpu_hours or 0.0, charged_hours)
 else:
     tokenizer = get_tokenizer()
     tokenizer_verified = True
@@ -348,10 +430,13 @@ def build_model_meta(depth, attention):
             f"--attention={attention} uses {num_kv_heads} KV heads, which must divide {num_heads} query heads. "
             "Select --attention=mha or adjust --depth, --aspect-ratio, or --head-dim."
         )
+    ffn_hidden_dim = math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
+        ffn_hidden_dim=ffn_hidden_dim, long_window=args.long_window,
+        short_window=args.short_window, embedding_precision=args.embedding_precision,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -359,6 +444,19 @@ def build_model_meta(depth, attention):
 
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
+    saved_user_config = meta_data.get("user_config", {})
+    for option, saved_value in (
+        ("model_seed", saved_user_config.get("model_seed", 42)),
+        ("embedding_precision", model_config.embedding_precision),
+        ("long_window", model_config.long_window),
+        ("short_window", model_config.short_window),
+        ("ffn_expansion", saved_user_config.get("ffn_expansion", 4.0)),
+        ("ffn_align", saved_user_config.get("ffn_align", 128)),
+    ):
+        requested = getattr(args, option)
+        if requested is not None and requested != saved_value:
+            parser.error(f"--{option.replace('_', '-')}={requested} conflicts with checkpoint value {saved_value}.")
+        setattr(args, option, saved_value)
     if args.attention is not None:
         requested_kv_heads = GQA_KV_HEADS.get(args.attention, model_config.n_head)
         if requested_kv_heads != model_config.n_kv_head:
@@ -367,7 +465,6 @@ if resuming:
                 "Omit --attention to resume with the saved architecture."
             )
     # Use the restored architecture for data shapes and the d12 reference model.
-    saved_user_config = meta_data.get("user_config", {})
     args.aspect_ratio = saved_user_config.get("aspect_ratio", args.aspect_ratio)
     args.depth = model_config.n_layer
     args.head_dim = model_config.n_embd // model_config.n_head
@@ -384,12 +481,28 @@ if resuming:
         model.init_rotary_embeddings()
 else:
     args.attention = args.attention or DEFAULT_TRAIN_ATTENTION
+    args.model_seed = 42 if args.model_seed is None else args.model_seed
+    args.embedding_precision = args.embedding_precision or "A"
+    args.ffn_expansion = 4.0 if args.ffn_expansion is None else args.ffn_expansion
+    args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
+
+    # Data order has its own seed. Only model initialization uses this seed.
+    torch.manual_seed(args.model_seed)
+    if device_type == "cuda":
+        torch.cuda.manual_seed_all(args.model_seed)
     with measure_phase("model_init"):
         model = build_model_meta(args.depth, args.attention)
         model.to_empty(device=device)
         model.init_weights()
 
 backend = model.configure_attention_backend(device, args.attention_backend)
+model.context_policy = resolve_context_policy(model.config)
+if resuming:
+    saved_training_policy = meta_data.get("training_policy", {})
+    if saved_training_policy.get("compute_dtype") not in (None, str(COMPUTE_DTYPE)):
+        raise ValueError("Checkpoint compute dtype differs from this training launch")
+    if saved_training_policy.get("attention_backend") not in (None, backend):
+        raise ValueError("Checkpoint attention backend differs from this training launch")
 print0(f"Attention backend: {backend}")
 if args.independent_documents:
     print0("Independent packed documents enabled: segmented attention uses SDPA; measure throughput for this policy.")
@@ -785,19 +898,94 @@ DATA_METRIC_NAMES = (
 )
 
 first_step = step
+last_checkpoint_saved_step = step if resuming else None
 first_timing_report = first_step + args.timing_warmup_steps + 1
 training_window = TrainingStepWindow(args.timing_warmup_steps)
 steady_steps = 0
 steady_seconds = 0.0
+max_observed_step_seconds = args.budget_expected_step_seconds
+budget_guard = None
+if args.gpu_budget_hours is not None:
+    if args.budget_expected_step_seconds <= 0:
+        parser.error("--gpu-budget-hours requires a positive --budget-expected-step-seconds from a local preflight")
+    charged_seconds = (args.budget_spent_gpu_hours or 0.0) * 3600
+    charged_seconds += (time.monotonic() - launch_started) * ddp_world_size
+    if charged_seconds >= args.gpu_budget_hours * 3600:
+        raise RuntimeError("GPU campaign budget was exhausted during initialization; no new training step was started")
+    budget_guard = BudgetGuard(
+        args.gpu_budget_hours * 3600, spent_gpu_seconds=charged_seconds,
+        gpu_count=ddp_world_size, reserve_seconds=args.budget_reserve_seconds,
+    )
+
+def persist_budget_ledger(status, *, reserve_save=False):
+    if budget_guard is None or not master_process:
+        return
+    snapshot = budget_guard.snapshot(completed_steps=step, budget_stopped=status == "budget_stopped")
+    snapshot["schedule_complete"] = status == "complete"
+    if reserve_save:
+        # Charge the entire save allowance before the write. A crash during
+        # checkpoint publication cannot cause the next launch to undercount it.
+        snapshot["used_gpu_seconds"] = min(
+            snapshot["total_gpu_seconds"],
+            snapshot["used_gpu_seconds"] + args.budget_reserve_seconds * ddp_world_size,
+        )
+        snapshot["remaining_gpu_seconds"] = max(
+            0.0, snapshot["total_gpu_seconds"] - snapshot["used_gpu_seconds"]
+        )
+    ledger_path = Path(checkpoint_dir) / "budget_ledger.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    staged_path = ledger_path.with_suffix(".json.tmp")
+    staged_path.write_text(json.dumps({
+        **snapshot,
+        "status": status,
+        "eligible_for_full_schedule_ranking": status == "complete",
+    }, indent=2) + "\n", encoding="utf-8")
+    os.replace(staged_path, ledger_path)
+train_profiler = (
+    TrainingStepProfiler(Path(args.train_profile_dir) / f"rank{ddp_rank}",
+                         active_steps=args.train_profile_steps, use_cuda=device_type == "cuda")
+    if args.train_profile_dir else None
+)
+profile_started = False
+profile_closed = False
 report_timings(step, phase_seconds)
+
+# Restore per-rank PyTorch RNG after model, optimizer, and data initialization.
+# The data loader has its own saved shuffle state; this covers model operations
+# that use the global CPU/CUDA generators after a checkpoint is resumed.
+if resuming:
+    saved_rng_states = meta_data.get("loop_state", {}).get("torch_rng_states")
+    if saved_rng_states is not None:
+        if len(saved_rng_states) != ddp_world_size:
+            raise ValueError("Checkpoint RNG rank count differs from the current world size.")
+        rank_rng = saved_rng_states[ddp_rank]
+        torch.set_rng_state(torch.tensor(rank_rng["cpu"], dtype=torch.uint8))
+        if device_type == "cuda":
+            if rank_rng.get("cuda") is None:
+                raise ValueError("Checkpoint is missing CUDA RNG state for this rank.")
+            torch.cuda.set_rng_state(torch.tensor(rank_rng["cuda"], dtype=torch.uint8), device)
+    else:
+        print0("Checkpoint has no global PyTorch RNG snapshot; continuation is not an exact RNG replay.")
 
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
-    save_now = step != args.resume_from_step and (
-        last_step or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
+    budget_stopped = False
+    if budget_guard is not None:
+        expected_seconds = 0.0 if last_step else max_observed_step_seconds
+        stop_choice = [not budget_guard.can_start_step(expected_seconds) if master_process else None]
+        if distributed:
+            dist.broadcast_object_list(stop_choice, src=0)
+        budget_stopped = bool(stop_choice[0])
+    save_now = step != last_checkpoint_saved_step and (
+        last_step or budget_stopped or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
     )
-    eval_now = args.eval_every > 0 and (last_step or step % args.eval_every == 0)
+    # A budget abort publishes the last completed update first. Scheduled
+    # quality work is skipped because the hard campaign cap takes priority.
+    # The checkpoint was written after all evaluations at this step. Repeating
+    # them on resume could consume RNG and break continuation.
+    already_evaluated = resuming and step == first_step
+    eval_now = args.eval_every > 0 and not budget_stopped and not already_evaluated and (last_step or step % args.eval_every == 0)
     flops_so_far = num_flops_per_token * total_batch_size * step
 
     # Reduce timings at reporting and checkpoint boundaries, outside the training step.
@@ -846,7 +1034,7 @@ while True:
     # use the original uncompiled model because the inputs keep changing shape
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
-    if args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
+    if args.core_metric_every > 0 and not budget_stopped and not already_evaluated and (last_step or (step > 0 and step % args.core_metric_every == 0)):
         model.eval()
         with disable_fp8(orig_model):
             results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -861,7 +1049,7 @@ while True:
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
+    if args.sample_every > 0 and master_process and not budget_stopped and not already_evaluated and (last_step or (step > 0 and step % args.sample_every == 0)):
         model.eval()
         prompts = [
             "The capital of France is",
@@ -888,6 +1076,16 @@ while True:
             dist.gather_object(dataloader_state_dict, dataloader_states, dst=0)
         else:
             dataloader_states = [dataloader_state_dict]
+        local_rng_state = {
+            "cpu": torch.get_rng_state().tolist(),
+            "cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
+        }
+        if distributed:
+            torch_rng_states = [None] * ddp_world_size if master_process else None
+            dist.gather_object(local_rng_state, torch_rng_states, dst=0)
+        else:
+            torch_rng_states = [local_rng_state]
+        persist_budget_ledger("budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress"), reserve_save=True)
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -898,11 +1096,39 @@ while True:
                 "val_bpb": val_bpb, # loss at last step
                 "validation_data_fingerprint": validation_data_fingerprint,
                 "model_config": model_config_kwargs,
+                "model_init_seed": args.model_seed,
+                "context_policy": {
+                    "train_context_len": model.config.sequence_len,
+                    "validated_context_len": None,
+                },
+                "training_schedule": {
+                    "num_iterations": num_iterations,
+                    "total_batch_size": total_batch_size,
+                    "grad_accum_steps": grad_accum_steps,
+                    "warmup_steps": args.warmup_steps,
+                    "warmdown_ratio": args.warmdown_ratio,
+                    "final_lr_frac": args.final_lr_frac,
+                    "weight_decay_scaled": weight_decay_scaled,
+                    "model_seed": args.model_seed,
+                    "data_shuffle_seed": args.data_shuffle_seed,
+                },
+                "optimization_run": {
+                    "status": "budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress"),
+                    "eligible_for_full_schedule_ranking": bool(last_step and not budget_stopped),
+                    "final_evaluation_complete": bool(last_step and not budget_stopped),
+                    "budget": (
+                        {**budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped),
+                         "schedule_complete": bool(last_step and not budget_stopped)}
+                        if budget_guard is not None else None
+                    ),
+                },
                 "user_config": user_config, # inputs to the training script
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
                 "training_policy": {
+                    "compute_dtype": str(COMPUTE_DTYPE),
+                    "attention_backend": backend,
                     "independent_documents": args.independent_documents,
                     "reset_document_positions": args.reset_document_positions,
                     "target_weighting": "global_valid_token",
@@ -920,21 +1146,36 @@ while True:
                     "cumulative_data_metrics": cumulative_data_metrics,
                     "source_supervised_tokens": source_supervised_tokens,
                     "domain_supervised_tokens": domain_supervised_tokens,
+                    "torch_rng_states": torch_rng_states,
                 },
             },
             rank=ddp_rank,
             tokenizer=tokenizer,
             tokenizer_verified=tokenizer_verified,
         )
+        last_checkpoint_saved_step = step
+        persist_budget_ledger("budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress"))
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
-    if last_step:
+    if last_step or budget_stopped:
         break
+
+    # Evaluation and periodic checkpointing can consume the reserve. Recheck
+    # after those operations before starting any new accumulation window.
+    if budget_guard is not None:
+        stop_choice = [not budget_guard.can_start_step(max_observed_step_seconds) if master_process else None]
+        if distributed:
+            dist.broadcast_object_list(stop_choice, src=0)
+        if stop_choice[0]:
+            continue
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
     first_step_of_run = step == first_step
+    if train_profiler is not None and not profile_started and step - first_step >= args.timing_warmup_steps:
+        train_profiler.start()
+        profile_started = True
     synchronize()
     compile_before_step = compile_timer.seconds
     t0 = time.perf_counter()
@@ -1101,7 +1342,14 @@ while True:
     synchronize()
     dt = time.perf_counter() - t0
     step_compile_seconds = compile_timer.seconds - compile_before_step
+    if step_compile_seconds == 0 and step - first_step >= args.timing_warmup_steps:
+        max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
     training_window.record_step(dt, compiled=step_compile_seconds > 0)
+    if train_profiler is not None and profile_started and not profile_closed:
+        train_profiler.step()
+        if train_profiler.completed_steps >= args.train_profile_steps + 1:
+            train_profiler.close()
+            profile_closed = True
     if first_step_of_run:
         timings = {"first_train_step": dt}
         if args.profile_compile:
@@ -1182,7 +1430,19 @@ while True:
         gc.collect() # manually collect, just to be safe for very, very long runs
 
 # print a few more stats
+if train_profiler is not None and not profile_closed:
+    train_profiler.close()
+    if not profile_started:
+        print0("Training-step profile was not collected: the run ended before the warmup boundary.")
 summary = {"step": step, "total_training_time": total_training_time}
+summary["optimization_run/status"] = "budget_stopped" if budget_stopped else "complete"
+summary["optimization_run/eligible_for_full_schedule_ranking"] = not budget_stopped
+summary["optimization_run/final_evaluation_complete"] = not budget_stopped
+if budget_guard is not None:
+    summary["optimization_run/budget"] = {
+        **budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped),
+        "schedule_complete": not budget_stopped,
+    }
 summary["train/fp16_overflows"] = total_overflows
 if steady_steps:
     throughput = steady_steps * total_batch_size / steady_seconds
@@ -1209,6 +1469,27 @@ if exposure_audit is not None:
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 wandb_run.log(summary)
+if master_process and budget_guard is not None:
+    # A sidecar records an immediate abort on resume even when no new update
+    # exists to publish at a new checkpoint step.
+    record_dir = Path(checkpoint_dir) / "run_records"
+    record_dir.mkdir(parents=True, exist_ok=True)
+    record_name = f"run_{time.time_ns()}_{os.getpid()}.json"
+    record_path = record_dir / record_name
+    staged_path = record_dir / (record_name + ".tmp")
+    staged_path.write_text(json.dumps({
+        "step": step,
+        "checkpoint_saved_this_launch": bool(save_now),
+        "training_schedule": {"num_iterations": num_iterations, "total_batch_size": total_batch_size},
+        "optimization_run": {
+            "status": summary["optimization_run/status"],
+            "eligible_for_full_schedule_ranking": summary["optimization_run/eligible_for_full_schedule_ranking"],
+            "final_evaluation_complete": summary["optimization_run/final_evaluation_complete"],
+            "budget": summary["optimization_run/budget"],
+        },
+    }, indent=2) + "\n", encoding="utf-8")
+    os.replace(staged_path, record_path)
+    persist_budget_ledger(summary["optimization_run/status"])
 
 # cleanup
 wandb_run.finish() # wandb run finish

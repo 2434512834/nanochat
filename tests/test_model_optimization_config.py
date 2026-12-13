@@ -1,0 +1,63 @@
+"""Shape, precision, and serialization contracts for the five local optimizations."""
+
+from dataclasses import asdict
+
+import pytest
+import torch
+
+import nanochat.gpt as gpt_module
+from nanochat.checkpoint_manager import build_model, save_checkpoint
+from nanochat.gpt import GPT, GPTConfig
+from test_checkpoint_manager import make_tokenizer
+
+
+@pytest.mark.parametrize("precision,expected_dtype,expected_state", [
+    ("A", torch.bfloat16, "param"),
+    ("B", torch.bfloat16, "float32"),
+    ("C", torch.float32, "param"),
+])
+def test_embedding_precision_controls_wte_ve_and_moments(monkeypatch, precision, expected_dtype, expected_state):
+    monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.bfloat16)
+    model = GPT(GPTConfig(
+        sequence_len=8, vocab_size=64, n_layer=2, n_head=1, n_kv_head=1,
+        n_embd=32, window_pattern="SL", embedding_precision=precision,
+    ))
+    model.init_weights()
+    assert model.transformer.wte.weight.dtype == expected_dtype
+    assert all(ve.weight.dtype == expected_dtype for ve in model.value_embeds.values())
+    optimizer = model.setup_optimizer()
+    assert optimizer.param_groups[1]["state_dtype"] == expected_state
+    assert optimizer.param_groups[2]["state_dtype"] == expected_state
+
+
+def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.float32)
+    tokenizer = make_tokenizer()
+    config = GPTConfig(
+        sequence_len=8, vocab_size=tokenizer.get_vocab_size(), n_layer=2,
+        n_head=1, n_kv_head=1, n_embd=32, window_pattern="SL",
+        ffn_hidden_dim=96, long_window=16, short_window=4,
+        embedding_precision="C",
+    )
+    torch.manual_seed(1234)
+    model = GPT(config)
+    model.init_weights()
+    model.configure_attention_backend("cpu", "sdpa")
+    model.eval()
+    tokens = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    with torch.no_grad():
+        reference = model(tokens)
+    for stage in ("base", "sft", "rl"):
+        directory = tmp_path / stage
+        save_checkpoint(directory, 1, model.state_dict(), None, {
+            "model_config": asdict(model.config),
+            "context_policy": {"train_context_len": 8, "validated_context_len": None},
+        }, tokenizer=tokenizer)
+        model, _, metadata = build_model(directory, 1, torch.device("cpu"), "eval", attention_backend="sdpa")
+        assert asdict(model.config) == asdict(config)
+        assert model.transformer.h[0].mlp.c_fc.weight.shape == (96, 32)
+        assert model.window_sizes == [(4, 0), (16, 0)]
+        assert model.context_policy.runtime_max_len == 8
+        assert metadata["context_policy"]["validated_context_len"] is None
+        with torch.no_grad():
+            torch.testing.assert_close(model(tokens), reference, atol=0, rtol=0)

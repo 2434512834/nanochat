@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from collections import deque
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
+from nanochat.context_policy import resolve_context_policy
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
@@ -207,9 +208,10 @@ class RowState:
 
 class Engine:
 
-    def __init__(self, model, tokenizer):
+    def __init__(self, model, tokenizer, context_policy=None):
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
+        self.context_policy = context_policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
 
     @torch.inference_mode()
     def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
@@ -220,15 +222,13 @@ class Engine:
             raise ValueError("num_samples must be a positive integer")
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
             raise ValueError("max_tokens must be a non-negative integer or None")
-        if max_tokens == 0:
-            return
         if max_tokens is None:
-            max_tokens = self.model.config.sequence_len - len(tokens)
+            max_tokens = self.context_policy.runtime_max_len - len(tokens)
             if max_tokens <= 0:
                 raise ValueError("Prompt leaves no room in the default generation budget")
-        rotary_capacity = getattr(self.model, "cos", None)
-        if rotary_capacity is not None and len(tokens) + max_tokens > rotary_capacity.size(1):
-            raise ValueError("Requested generation exceeds the model's RoPE capacity")
+        self.context_policy.check_request(len(tokens), max_tokens, model=self.model)
+        if max_tokens == 0:
+            return
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE

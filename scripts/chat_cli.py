@@ -8,6 +8,7 @@ import argparse
 import torch
 from nanochat.common import compute_init, autodetect_device_type
 from nanochat.engine import Engine
+from nanochat.context_policy import resolve_context_policy
 from nanochat.checkpoint_manager import load_model
 from nanochat.flash_attention import add_attention_backend_argument
 
@@ -28,8 +29,11 @@ parser.add_argument('--allow-unverified-tokenizer', action='store_true', help='A
 parser.add_argument('-p', '--prompt', type=str, default='', help='Prompt the model, get a single response back')
 parser.add_argument('-t', '--temperature', type=float, default=0.6, help='Temperature for generation')
 parser.add_argument('-k', '--top-k', type=int, default=50, help='Top-k sampling parameter')
+parser.add_argument('-m', '--max-new-tokens', type=int, default=256, help='Maximum assistant tokens per response')
 parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
 args = parser.parse_args()
+if args.max_new_tokens < 1:
+    parser.error('--max-new-tokens must be positive')
 
 # Init the model and tokenizer
 
@@ -47,7 +51,7 @@ user_start, user_end = tokenizer.encode_special("<|user_start|>"), tokenizer.enc
 assistant_start, assistant_end = tokenizer.encode_special("<|assistant_start|>"), tokenizer.encode_special("<|assistant_end|>")
 
 # Create Engine for efficient generation
-engine = Engine(model, tokenizer)
+engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
 
 print("\nNanoChat Interactive Mode")
 print("-" * 50)
@@ -83,31 +87,43 @@ while True:
     if not user_input:
         continue
 
-    # Add User message to the conversation
-    conversation_tokens.append(user_start)
-    conversation_tokens.extend(tokenizer.encode(user_input))
-    conversation_tokens.append(user_end)
-
-    # Kick off the assistant
-    conversation_tokens.append(assistant_start)
+    # Build the next turn separately so a refused request cannot corrupt history.
+    candidate_tokens = [*conversation_tokens, user_start, *tokenizer.encode(user_input), user_end, assistant_start]
     generate_kwargs = {
         "num_samples": 1,
-        "max_tokens": 256,
+        "max_tokens": args.max_new_tokens,
         "temperature": args.temperature,
         "top_k": args.top_k,
     }
+    try:
+        # Reserve one position for a synthetic assistant_end when generation
+        # reaches its token budget before sampling the terminal token.
+        engine.context_policy.check_request(
+            len(candidate_tokens), args.max_new_tokens + 1, model=model,
+        )
+    except ValueError as error:
+        print(f"Request rejected: {error}. Use 'clear' or a smaller --max-new-tokens.")
+        if args.prompt:
+            break
+        continue
     response_tokens = []
     print("\nAssistant: ", end="", flush=True)
-    token_stream = engine.generate(conversation_tokens, **generate_kwargs)
-    response_token_ids = collect_response_tokens(token_stream, response_tokens)
-    for text in tokenizer.decode_stream(response_token_ids):
-        print(text, end="", flush=True)
+    try:
+        token_stream = engine.generate(candidate_tokens, **generate_kwargs)
+        response_token_ids = collect_response_tokens(token_stream, response_tokens)
+        for text in tokenizer.decode_stream(response_token_ids):
+            print(text, end="", flush=True)
+    except ValueError as error:
+        print(f"\nRequest rejected: {error}")
+        if args.prompt:
+            break
+        continue
     print()
     # we have to ensure that the assistant end token is the last token
     # so even if generation ends due to max tokens, we have to append it to the end
     if not response_tokens or response_tokens[-1] != assistant_end:
         response_tokens.append(assistant_end)
-    conversation_tokens.extend(response_tokens)
+    conversation_tokens = candidate_tokens + response_tokens
 
     # In the prompt mode, we only want a single response and exit
     if args.prompt:

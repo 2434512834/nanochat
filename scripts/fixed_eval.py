@@ -19,6 +19,7 @@ import torch.distributed as dist
 
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
+from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import Engine
 from nanochat.fixed_eval import (
     check_unseen_exact_overlap,
@@ -87,7 +88,7 @@ def main(argv=None):
             local_error = f"{type(error).__name__}: {error}"
         _gather_failure(local_error, world_size=world_size, context="Suite validation failed")
 
-        model = tokenizer = meta = None
+        model = tokenizer = meta = context_policy = None
         local_error = None
         try:
             model, tokenizer, meta = load_model(
@@ -97,6 +98,7 @@ def main(argv=None):
             )
             if not isinstance(meta.get("checkpoint_id"), str) or not meta["checkpoint_id"]:
                 raise ValueError("Fixed evaluation requires a checkpoint with checkpoint_id")
+            context_policy = resolve_context_policy(model.config, meta)
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         _gather_failure(local_error, world_size=world_size, context="Model load failed")
@@ -115,7 +117,10 @@ def main(argv=None):
                                "seed": 42, "max_new_tokens": args.max_new_tokens,
                                "stop": "assistant_end_or_bos"},
                 "context": {"one_conversation_per_request": True, "packing": False,
-                            "truncation": "error", "position_reset": "request_start"},
+                            "truncation": "error", "position_reset": "request_start",
+                            "train_context_len": context_policy.train_context_len,
+                            "validated_context_len": context_policy.validated_context_len,
+                            "runtime_max_len": context_policy.runtime_max_len},
                 "scoring": {"exact": "Unicode NFC and outer whitespace trim",
                             "numeric_last": "last decimal number in completion"},
                 "attention_backend": model.attention_backend,
@@ -140,7 +145,7 @@ def main(argv=None):
         if len(set(identities)) != 1:
             raise ValueError(f"Evaluation ranks disagree on protocol/model identity: {identities}")
 
-        engine = Engine(model, tokenizer)
+        engine = Engine(model, tokenizer, context_policy)
         local_predictions = {}
         prompt_hashes = {}
         local_error = None
@@ -150,11 +155,10 @@ def main(argv=None):
                 prompt = tokenizer.render_for_completion({
                     "messages": [*case["messages"], {"role": "assistant", "content": case["answer"]}],
                 }, max_tokens=None)
-                if len(prompt) + args.max_new_tokens > model.config.sequence_len:
-                    raise ValueError(
-                        f"Case {case['id']!r} exceeds model context: {len(prompt)} prompt tokens "
-                        f"+ {args.max_new_tokens} generated > {model.config.sequence_len}"
-                    )
+                try:
+                    context_policy.check_request(len(prompt), args.max_new_tokens, model=model)
+                except ValueError as error:
+                    raise ValueError(f"Case {case['id']!r}: {error}") from error
                 prompt_hashes[case["id"]] = hashlib.sha256(
                     json.dumps(prompt, separators=(",", ":")).encode("ascii")
                 ).hexdigest()

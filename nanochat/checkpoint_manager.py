@@ -472,6 +472,8 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None, 
     model.load_state_dict(model_data, strict=True, assign=True)
     model.init_rotary_embeddings()
     backend = model.configure_attention_backend(device, attention_backend)
+    from nanochat.context_policy import resolve_context_policy
+    model.context_policy = resolve_context_policy(model.config, meta_data)
     log0(f"Attention backend: {backend}")
     # Put the model in the right training phase / mode
     if phase == "eval":

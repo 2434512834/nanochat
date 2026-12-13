@@ -11,6 +11,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 
 import gc
 import argparse
+from dataclasses import asdict
 import hashlib
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from nanochat.loss_eval import evaluate_sft_metrics
 import torch.distributed as dist
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.engine import Engine
+from nanochat.context_policy import resolve_context_policy
 from scripts.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
@@ -140,6 +142,7 @@ model, tokenizer, meta = load_model(
     step=args.resume_step if resuming else args.model_step,
     attention_backend=args.attention_backend,
 )
+model.context_policy = resolve_context_policy(model.config)
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
@@ -345,6 +348,7 @@ resume_meta = meta.get("sft_resume") if resuming else None
 optimizer_group_policy = [
     {
         "kind": group["kind"],
+        "state_dtype": group.get("state_dtype", "param") if group["kind"] == "adamw" else None,
         "initial_lr": group["initial_lr"],
         "weight_decay": group["weight_decay"],
     }
@@ -779,14 +783,12 @@ while True:
                     "last_val_metrics": last_val_metrics,
                 },
                 **test_metrics,
-                "model_config": {
-                    "sequence_len": args.max_seq_len,
-                    "vocab_size": tokenizer.get_vocab_size(),
-                    "n_layer": depth,
-                    "n_head": model.config.n_head,
-                    "n_kv_head": model.config.n_kv_head,
-                    "n_embd": model.config.n_embd,
-                    "window_pattern": model.config.window_pattern,
+                "model_config": asdict(model.config),
+                "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
+                "source_checkpoint_id": meta.get("checkpoint_id"),
+                "context_policy": {
+                    "train_context_len": model.config.sequence_len,
+                    "validated_context_len": None,
                 },
                 "user_config": user_config, # inputs to the training script
             },

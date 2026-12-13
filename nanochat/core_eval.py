@@ -11,6 +11,8 @@ from jinja2 import Template
 import torch
 import torch.distributed as dist
 
+from nanochat.context_policy import resolve_context_policy
+
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
 
@@ -192,6 +194,14 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         tokens, start_idxs, end_idxs = batch_sequences_lm(tokenizer, prompts)
     else:
         raise ValueError(f"Unsupported task type: {task_type}")
+
+    # NanoChat checkpoints must reject oversized scoring examples before any
+    # optional generic-model truncation or forward pass changes their meaning.
+    if hasattr(getattr(model, "config", None), "sequence_len"):
+        context_policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config)
+        context_policy.check_sequence_len(
+            max(len(sequence) for sequence in tokens), model=model, purpose="CORE scoring",
+        )
 
     # Some models can't forward sequences beyond a certain length (e.g. GPT-2)
     # In these cases, we have to truncate sequences to max length and adjust the indices

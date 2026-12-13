@@ -181,6 +181,15 @@ def muon_step_fused(
 
 # -----------------------------------------------------------------------------
 
+class _PreservedStateTensor:
+    """Keep an optimizer state tensor out of PyTorch's parameter-dtype cast on load."""
+
+    __slots__ = ("tensor",)
+
+    def __init__(self, tensor: Tensor):
+        self.tensor = tensor
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """
     Combined optimizer: Muon for 2D matrix params, AdamW for others.
@@ -254,10 +263,14 @@ class MuonAdamW(torch.optim.Optimizer):
         param_groups: List of dicts, each containing:
             - 'params': List of parameters
             - 'kind': 'adamw' or 'muon'
-            - For AdamW groups: 'lr', 'betas', 'eps', 'weight_decay'
+            - For AdamW groups: 'lr', 'betas', 'eps', 'weight_decay', and optional
+              'state_dtype' ('param' or 'float32')
             - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
     """
     def __init__(self, param_groups: list[dict]):
+        for group in param_groups:
+            if group["kind"] == "adamw" and group.get("state_dtype", "param") not in ("param", "float32"):
+                raise ValueError("AdamW state_dtype must be 'param' or 'float32'")
         super().__init__(param_groups, defaults={})
         # 0-D CPU tensors to avoid torch.compile recompilation when values change
         self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -270,6 +283,62 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore FP32 AdamW moments without PyTorch downcasting them to BF16.
+
+        PyTorch 2.9 casts floating optimizer state to the parameter dtype while
+        loading. A wrapper keeps the saved FP32 tensors out of that conversion;
+        after the usual parameter/group mapping, we move them to the parameter
+        device without changing their dtype. Restoring from an already cast
+        tensor would irreversibly lose its low bits.
+        """
+        saved_groups = state_dict["param_groups"]
+        if len(saved_groups) != len(self.param_groups):
+            raise ValueError("Optimizer parameter group count does not match checkpoint")
+        world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        wrapped_state = dict(state_dict["state"])
+        preserved_params = []
+        for current_group, saved_group in zip(self.param_groups, saved_groups):
+            if current_group["kind"] != saved_group.get("kind"):
+                raise ValueError("Optimizer parameter group kind does not match checkpoint")
+            current_policy = current_group.get("state_dtype", "param")
+            saved_policy = saved_group.get("state_dtype", "param")
+            if current_policy != saved_policy:
+                raise ValueError("Optimizer AdamW state dtype policy does not match checkpoint")
+            current_params, saved_ids = current_group["params"], saved_group["params"]
+            if len(current_params) != len(saved_ids):
+                raise ValueError("Optimizer parameter group size does not match checkpoint")
+            if current_group["kind"] != "adamw" or saved_policy != "float32":
+                continue
+            for param, saved_id in zip(current_params, saved_ids):
+                saved_param_state = state_dict["state"].get(saved_id)
+                if not saved_param_state:
+                    continue
+                expected_shape = (
+                    (param.shape[0] // world_size, *param.shape[1:])
+                    if world_size > 1 and param.numel() >= 1024 else param.shape
+                )
+                wrapped_param_state = dict(saved_param_state)
+                for key in ("exp_avg", "exp_avg_sq"):
+                    value = wrapped_param_state.get(key)
+                    if not isinstance(value, Tensor) or value.dtype != torch.float32:
+                        raise ValueError(f"FP32 AdamW checkpoint requires FP32 {key}")
+                    if value.shape != expected_shape:
+                        raise ValueError(f"FP32 AdamW checkpoint has invalid {key} shape")
+                    wrapped_param_state[key] = _PreservedStateTensor(value)
+                wrapped_state[saved_id] = wrapped_param_state
+                preserved_params.append(param)
+
+        # Give the standard loader its usual parameter/group mapping and hooks.
+        # _PreservedStateTensor is deliberately neither a Tensor nor Iterable,
+        # so its FP32 payload is not passed through PyTorch's dtype cast.
+        super().load_state_dict({**state_dict, "state": wrapped_state})
+        for param in preserved_params:
+            state = self.state[param]
+            for key in ("exp_avg", "exp_avg_sq"):
+                wrapped = state[key]
+                state[key] = wrapped.tensor.to(device=param.device, dtype=torch.float32, copy=True)
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
@@ -337,8 +406,9 @@ class MuonAdamW(torch.optim.Optimizer):
             # State init
             if not state:
                 state['step'] = 0
-                state['exp_avg'] = torch.zeros_like(p_slice)
-                state['exp_avg_sq'] = torch.zeros_like(p_slice)
+                state_dtype = torch.float32 if group.get('state_dtype', 'param') == 'float32' else p_slice.dtype
+                state['exp_avg'] = torch.zeros_like(p_slice, dtype=state_dtype)
+                state['exp_avg_sq'] = torch.zeros_like(p_slice, dtype=state_dtype)
             state['step'] += 1
 
             # Fill 0-D tensors and run fused kernel
