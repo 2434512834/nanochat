@@ -22,6 +22,18 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _NUMBER = re.compile(r"(?<![\w.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?![\w.])")
 _METRICS = {"exact", "numeric_last"}
 _SLICES = {"fixed", "unseen"}
+SCORING_RULES_VERSION = 2
+SCORING_RULES = {
+    "legacy_exact_v1", "legacy_numeric_last_v1", "literal_v2",
+    "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2",
+}
+_LEGACY_RULES = {"exact": "legacy_exact_v1", "numeric_last": "legacy_numeric_last_v1"}
+_DECIMAL_LITERAL = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
+_NUMERIC_TRANSLATION = str.maketrans({
+    **{ord(chr(0xFF10 + digit)): str(digit) for digit in range(10)},
+    ord("＋"): "+", ord("－"): "-", ord("−"): "-", ord("．"): ".",
+})
+_ZH_TERMINAL_PUNCTUATION = "。！？!?"
 
 
 def sha256_file(path: str | Path) -> str:
@@ -88,6 +100,9 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                 raise ValueError(f"Suite line {line_number}: slice must be fixed or unseen")
             if case.get("metric") not in _METRICS:
                 raise ValueError(f"Suite line {line_number}: metric must be exact or numeric_last")
+            rule = case.get("scoring_rule", _LEGACY_RULES[case["metric"]])
+            if rule not in SCORING_RULES:
+                raise ValueError(f"Suite line {line_number}: unknown scoring_rule {rule!r}")
             if not isinstance(case.get("answer"), str) or not case["answer"]:
                 raise ValueError(f"Suite line {line_number}: answer must be nonempty text")
             if case["metric"] == "numeric_last":
@@ -95,6 +110,8 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                     Decimal(case["answer"].strip())
                 except InvalidOperation as error:
                     raise ValueError(f"Suite line {line_number}: invalid numeric answer") from error
+            if rule == "decimal_literal_v2" and _decimal_literal_value(case["answer"]) is None:
+                raise ValueError(f"Suite line {line_number}: invalid decimal_literal_v2 answer")
             _validate_messages(case.get("messages"), line_number)
             hashes = case.get("source_hashes", [])
             if not isinstance(hashes, list) or any(not _valid_sha256(value) for value in hashes):
@@ -179,41 +196,87 @@ def score_completion(metric: str, answer: str, completion: str) -> bool:
     raise ValueError(f"Unknown evaluation metric: {metric!r}")
 
 
+def _decimal_literal_value(value: str) -> Decimal | None:
+    candidate = value.strip().translate(_NUMERIC_TRANSLATION)
+    if _DECIMAL_LITERAL.fullmatch(candidate) is None:
+        return None
+    try:
+        return Decimal(candidate)
+    except InvalidOperation:
+        return None
+
+
+def score_case(case: dict, completion: str) -> dict:
+    """Return raw equality and a declared, versioned task-rule judgment."""
+    answer = case["answer"]
+    rule = case.get("scoring_rule", _LEGACY_RULES[case["metric"]])
+    if rule not in SCORING_RULES:
+        raise ValueError(f"Unknown scoring rule: {rule!r}")
+    strict = answer == completion
+    if rule == "literal_v2":
+        normalized = strict
+    elif rule in ("legacy_exact_v1", "nfc_trim_v2"):
+        normalized = (unicodedata.normalize("NFC", answer).strip()
+                      == unicodedata.normalize("NFC", completion).strip())
+    elif rule == "zh_short_v2":
+        def normalize(value):
+            value = unicodedata.normalize("NFC", value).strip()
+            return value[:-1] if value.endswith(tuple(_ZH_TERMINAL_PUNCTUATION)) else value
+        normalized = normalize(answer) == normalize(completion)
+    elif rule == "decimal_literal_v2":
+        expected = _decimal_literal_value(answer)
+        observed = _decimal_literal_value(completion)
+        normalized = expected is not None and observed is not None and expected == observed
+    else:
+        normalized = score_completion("numeric_last", answer, completion)
+    return {"strict_correct": strict, "normalized_correct": normalized, "scoring_rule": rule}
+
+
 def summarize_results(cases, predictions: dict[str, str]) -> dict:
-    """Produce item-level, domain, slice, and overall accuracy."""
+    """Produce backward-compatible normalized and explicit dual-score reports."""
     if set(predictions) != {case["id"] for case in cases}:
         raise ValueError("Predictions must match the suite's case IDs exactly")
-    by_domain = defaultdict(lambda: [0, 0])
-    by_slice = defaultdict(lambda: [0, 0])
-    by_domain_slice = defaultdict(lambda: [0, 0])
     items = []
     for case in cases:
         completion = predictions[case["id"]]
         if not isinstance(completion, str):
             raise ValueError(f"Completion for {case['id']!r} must be text")
-        correct = score_completion(case["metric"], case["answer"], completion)
-        for bucket in (by_domain[case["domain"]], by_slice[case["slice"]],
-                       by_domain_slice[(case["domain"], case["slice"])]):
-            bucket[0] += int(correct)
-            bucket[1] += 1
+        scores = score_case(case, completion)
         items.append({"id": case["id"], "domain": case["domain"], "slice": case["slice"],
-                      "metric": case["metric"], "correct": correct,
-                      "answer": case["answer"], "completion": completion})
-    aggregate = lambda values: {
-        key: {"correct": value[0], "total": value[1], "accuracy": value[0] / value[1]}
-        for key, value in sorted(values.items())
-    }
-    total_correct = sum(item["correct"] for item in items)
-    return {"overall": {"correct": total_correct, "total": len(items),
-                        "accuracy": total_correct / len(items)},
-            "by_domain": aggregate(by_domain), "by_slice": aggregate(by_slice),
-            "by_domain_slice": {
-                domain: {slice_name: aggregate({slice_name: by_domain_slice[(domain, slice_name)]})[slice_name]
-                         for candidate_domain, slice_name in sorted(by_domain_slice)
-                         if candidate_domain == domain}
-                for domain in sorted(by_domain)
-            },
-            "items": items}
+                      "metric": case["metric"], "correct": scores["normalized_correct"],
+                      **scores, "answer": case["answer"], "completion": completion})
+
+    def aggregate(score_field):
+        by_domain = defaultdict(lambda: [0, 0])
+        by_slice = defaultdict(lambda: [0, 0])
+        by_domain_slice = defaultdict(lambda: [0, 0])
+        for item in items:
+            for bucket in (by_domain[item["domain"]], by_slice[item["slice"]],
+                           by_domain_slice[(item["domain"], item["slice"])]):
+                bucket[0] += int(item[score_field])
+                bucket[1] += 1
+
+        def rows(values):
+            return {key: {"correct": counts[0], "total": counts[1],
+                          "accuracy": counts[0] / counts[1]}
+                    for key, counts in sorted(values.items())}
+
+        total_correct = sum(item[score_field] for item in items)
+        return {"overall": {"correct": total_correct, "total": len(items),
+                            "accuracy": total_correct / len(items)},
+                "by_domain": rows(by_domain), "by_slice": rows(by_slice),
+                "by_domain_slice": {
+                    domain: {slice_name: rows({slice_name: by_domain_slice[(domain, slice_name)]})[slice_name]
+                             for candidate_domain, slice_name in sorted(by_domain_slice)
+                             if candidate_domain == domain}
+                    for domain in sorted(by_domain)
+                }}
+
+    strict_report = aggregate("strict_correct")
+    normalized_report = aggregate("normalized_correct")
+    return {**normalized_report, "items": items,
+            "scoring": {"rules_version": SCORING_RULES_VERSION,
+                        "strict": strict_report, "normalized": normalized_report}}
 
 
 def fingerprint_protocol(*, suite_sha256: str, tokenizer_sha256: str,

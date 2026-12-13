@@ -23,6 +23,7 @@ import numbers
 import os
 import random
 import sys
+import time
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 
@@ -550,6 +551,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     token_cache_bindings=None, reject_cross_split_duplicates=False,
     legacy_full_shard_sha256=None,
     _track_state=True,
+    profile_phases=False,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -572,6 +574,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     With independent_documents=True, yield a fourth B x T document_ids tensor.
     The IDs identify the document containing each input position; targets whose
     shifted token belongs to the next document are set to -1.
+
+    Device tensors are views into a reused buffer. Finish consuming a batch
+    before requesting the next one, and clone tensors that must be retained.
+    Callers using another CUDA stream must synchronize it before advancing.
     """
     if tokenizer_batch_size <= 0 or buffer_size <= 0:
         raise ValueError("tokenizer_batch_size and buffer_size must be positive.")
@@ -805,11 +811,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     accepted_in_epoch = 0
     epoch_check_armed = not exact_resume
     pending_batch = None
+    profile_timing = None
 
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, epoch_check_armed, empty_rank, pending_batch
         if pending_batch is None:
+            read_started = time.perf_counter() if profile_phases else None
             doc_batch, position = next(batches)
+            if profile_phases:
+                profile_timing["read_wait_s"] += time.perf_counter() - read_started
         else:
             doc_batch, position = pending_batch
             pending_batch = None
@@ -883,9 +893,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 token_lists = []
                 if valid_texts:
                     try:
+                        encode_started = time.perf_counter() if profile_phases else None
                         token_lists = tokenizer.encode(
                             valid_texts, prepend=bos_token, num_threads=tokenizer_threads,
                         )
+                        if profile_phases:
+                            profile_timing["tokenize_s"] += time.perf_counter() - encode_started
                         if len(token_lists) != len(valid_refs):
                             raise ValueError("Tokenizer returned a different number of documents")
                     except Exception:
@@ -908,7 +921,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
-    use_cuda = device == "cuda"
+    use_cuda = torch.device(device).type == "cuda"
     row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
     real_token_buffer = torch.empty((B, row_capacity), dtype=torch.bool)
     document_buffer = (
@@ -955,6 +968,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         return rows[source_row] if rows is not None else {}
 
     while True:
+        if profile_phases:
+            profile_timing = {"read_wait_s": 0.0, "tokenize_s": 0.0,
+                              "pack_s": 0.0, "cpu_build_s": 0.0, "h2d_s": 0.0}
         # Snapshot the cursor and ordered buffer before packing the unconsumed batch.
         state_dict = {}
         if _track_state:
@@ -974,6 +990,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         }
         packed_refs = [] if track_packed_refs and _track_state else None
         batch_read_refs = [] if track_packed_refs and _track_state else None
+        pack_started = time.perf_counter() if profile_phases else None
         real_token_buffer.zero_()
         for row_idx in range(B):
             pos = 0
@@ -1038,6 +1055,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     document_index += 1
                 pos = end
 
+        if profile_phases:
+            profile_timing["pack_s"] = max(
+                0.0, time.perf_counter() - pack_started
+                - profile_timing["read_wait_s"] - profile_timing["tokenize_s"],
+            )
+        cpu_build_started = time.perf_counter() if profile_phases else None
         if empty_rank:
             batch_metrics["dummy_no_valid_data"] = True
 
@@ -1088,12 +1111,24 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         if row_group_cache is not None:
             state_dict["row_group_cache_stats"] = row_group_cache.stats()
 
-        # Single HtoD copy into persistent GPU buffer and yield
-        gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
+        if profile_phases:
+            profile_timing["cpu_build_s"] = time.perf_counter() - cpu_build_started
+
+        # Complete each copy before yielding: the pinned CPU staging buffers
+        # are rewritten as soon as the generator advances to the next batch.
+        # Async prefetch would require separate slots and completion events.
+        h2d_started = time.perf_counter() if profile_phases else None
+        gpu_buffer.copy_(cpu_buffer, non_blocking=False)
         if independent_documents:
-            document_ids.copy_(document_buffer[:, :-1], non_blocking=use_cuda)
+            document_ids.copy_(document_buffer[:, :-1], non_blocking=False)
+            if profile_phases:
+                profile_timing["h2d_s"] = time.perf_counter() - h2d_started
+                state_dict["profile_timing"] = profile_timing
             yield inputs, targets, state_dict, document_ids
         else:
+            if profile_phases:
+                profile_timing["h2d_s"] = time.perf_counter() - h2d_started
+                state_dict["profile_timing"] = profile_timing
             yield inputs, targets, state_dict
         if empty_rank and split == "train":
             # Retry the next read epoch after this synchronized zero-target

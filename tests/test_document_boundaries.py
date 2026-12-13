@@ -42,9 +42,10 @@ def tiny_shard(tmp_path):
 
 
 def packed_loader(data_dir, *, independent_documents, state=None, cache_bytes=0,
-                  track_packed_refs=False, legacy_full_shard_sha256=None):
+                  track_packed_refs=False, legacy_full_shard_sha256=None,
+                  device="cpu"):
     return tokenizing_distributed_data_loader_with_state_bos_bestfit(
-        TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=data_dir,
+        TinyTokenizer(), 1, 7, "train", device=device, data_dir=data_dir,
         tokenizer_batch_size=2, buffer_size=2, shuffle_seed=19,
         resume_state_dict=state, independent_documents=independent_documents,
         row_group_cache_bytes=cache_bytes, track_packed_refs=track_packed_refs,
@@ -92,6 +93,37 @@ def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
     assert all(len(item["ref"]) == 4 and item["file"].endswith("data.parquet")
                for item in packed_refs)
     assert "packed_refs" not in state
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_packed_batches_match_cpu_with_reused_buffers(tiny_shard, monkeypatch):
+    pinned_allocations = []
+    original_empty = torch.empty
+
+    def record_empty(*args, **kwargs):
+        result = original_empty(*args, **kwargs)
+        if kwargs.get("pin_memory"):
+            pinned_allocations.append(result.is_pinned())
+        return result
+
+    monkeypatch.setattr(dataloader.torch, "empty", record_empty)
+    cpu_loader = packed_loader(tiny_shard, independent_documents=True,
+                               track_packed_refs=True)
+    cuda_loader = packed_loader(tiny_shard, independent_documents=True,
+                                track_packed_refs=True,
+                                device=torch.device("cuda", 0))
+
+    for _ in range(12):
+        cpu_x, cpu_y, cpu_state, cpu_ids = next(cpu_loader)
+        gpu_x, gpu_y, gpu_state, gpu_ids = next(cuda_loader)
+        assert gpu_x.device.type == gpu_y.device.type == gpu_ids.device.type == "cuda"
+        assert torch.equal(gpu_x.cpu(), cpu_x)
+        assert torch.equal(gpu_y.cpu(), cpu_y)
+        assert torch.equal(gpu_ids.cpu(), cpu_ids)
+        assert gpu_state["packed_refs"] == cpu_state["packed_refs"]
+        assert gpu_state["batch_metrics"] == cpu_state["batch_metrics"]
+    assert len(pinned_allocations) >= 2
+    assert all(pinned_allocations)
 
 
 def test_legacy_batches_and_unstated_mode_in_v2_resume(tiny_shard):

@@ -1,6 +1,10 @@
 """Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
 import logging
 import os
+from nanochat.offline import configure_offline_environment, offline_enabled
+
+configure_offline_environment()
+
 from dataclasses import dataclass
 from functools import cache
 from types import ModuleType, SimpleNamespace
@@ -42,16 +46,32 @@ def _load_flash_attention_2():
 
 @cache
 def _load_flash_attention_3(device):
+    configure_offline_environment()
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     from kernels import get_kernel, has_kernel
+
+    def load(repo_id):
+        try:
+            return get_kernel(repo_id).flash_attn_interface
+        except Exception as error:
+            if offline_enabled():
+                raise FileNotFoundError(
+                    f"Compatible cached FA3 kernel {repo_id} is missing or cannot be loaded on {device}; "
+                    "NANOCHAT_OFFLINE=1 forbids fetching one"
+                ) from error
+            raise
 
     with torch.cuda.device(device):
         major, _ = torch.cuda.get_device_capability(device)
         if major == 9:
-            return get_kernel("varunneal/flash-attention-3").flash_attn_interface
+            return load("varunneal/flash-attention-3")
         hf_kernel = "kernels-community/flash-attn3"
+        if offline_enabled():
+            # This installed kernels version implements has_kernel through the
+            # Hub API, which cannot answer from cache in offline mode.
+            return load(hf_kernel)
         if has_kernel(hf_kernel):
-            return get_kernel(hf_kernel).flash_attn_interface
+            return load(hf_kernel)
     return None
 
 
@@ -239,7 +259,7 @@ def check_cached_attention_backend(backend, query_len, key_len, window_size, cau
 
 
 def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
-                               causal, window_size, backend):
+                               causal, window_size, backend, _validated_pos=None):
     """Validate the complete request before any backend can modify the cache."""
     if q.ndim != 4 or k_cache.ndim != 4 or v_cache.ndim != 4:
         raise ValueError("Q and KV cache must be four-dimensional")
@@ -255,8 +275,17 @@ def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
     if (cache_seqlens is None or cache_seqlens.shape != (batch,)
             or cache_seqlens.dtype != torch.int32 or cache_seqlens.device != q.device):
         raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
-    pos = int(cache_seqlens[0].item())
-    if not bool(torch.all(cache_seqlens == pos)) or not 0 <= pos <= k_cache.size(1):
+    if _validated_pos is None:
+        pos = int(cache_seqlens[0].item())
+        positions_equal = bool(torch.all(cache_seqlens == pos))
+    else:
+        # GPT validated every row once at the start of this forward. Reusing
+        # that position avoids a device-to-host synchronization in each layer.
+        if isinstance(_validated_pos, bool) or not isinstance(_validated_pos, int):
+            raise ValueError("_validated_pos must be an integer")
+        pos = _validated_pos
+        positions_equal = True
+    if not positions_equal or not 0 <= pos <= k_cache.size(1):
         raise ValueError("Cache positions must be equal and within capacity")
     if (k is None) != (v is None):
         raise ValueError("K and V must be provided together")
@@ -309,7 +338,8 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
-                            causal=True, window_size=(-1, 0), *, backend=None):
+                            causal=True, window_size=(-1, 0), *, backend=None,
+                            _validated_pos=None):
     """
     Flash Attention with KV cache for inference.
 
@@ -330,6 +360,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     pos, end_pos = _validate_cached_attention(
         q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size, backend,
+        _validated_pos=_validated_pos,
     )
     if backend.implementation is not None:
         return backend.implementation.flash_attn_with_kvcache(

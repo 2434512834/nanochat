@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 import pyarrow.parquet as pq
 from filelock import FileLock
+from nanochat.disk_preflight import check_free_space
 
 from data.parquet.quality import sha256_bytes, sha256_file, verify_manifest
 
@@ -142,6 +143,12 @@ def build_token_cache(
         raise FileExistsError(f"Token cache output already exists: {output}")
     verify_manifest(dataset)
     source_manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+    source_bytes = sum(
+        (dataset / shard).stat().st_size
+        for split in source_manifest["splits"].values() for shard in split["shards"]
+    )
+    # Token IDs and JSONL indexes may expand compressed Parquet several fold.
+    check_free_space(output, source_bytes * 6, label="Token cache and staging")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".token-cache-", dir=output.parent) as temporary:
         stage = Path(temporary) / "dataset"

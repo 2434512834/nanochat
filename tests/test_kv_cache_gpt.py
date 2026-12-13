@@ -127,6 +127,34 @@ def test_rope_overflow_keeps_cache_unchanged(model):
 
 
 @torch.inference_mode()
+def test_cached_forward_validates_shared_position_once(model, monkeypatch):
+    cache = make_cache(model)
+    original_validate = cache.validate_layout
+    validations = []
+
+    def count_validation():
+        validations.append(1)
+        return original_validate()
+
+    monkeypatch.setattr(cache, "validate_layout", count_validation)
+    model(torch.tensor([[1, 2, 3]]), kv_cache=cache)
+
+    assert len(validations) == 1
+    torch.testing.assert_close(cache.cache_seqlens, torch.tensor([3], dtype=torch.int32))
+
+
+@torch.inference_mode()
+def test_cached_forward_capacity_overflow_keeps_state_unchanged(model):
+    cache = make_cache(model, seq_len=3)
+    model(torch.tensor([[1, 2, 3]]), kv_cache=cache)
+    before = cache_state(cache)
+
+    with pytest.raises(ValueError, match="KV cache capacity exceeded"):
+        model(torch.tensor([[4]]), kv_cache=cache)
+    assert_cache_unchanged(cache, before)
+
+
+@torch.inference_mode()
 def test_later_unsupported_fa2_torch_window_rejects_before_first_layer(model, monkeypatch):
     cache = make_cache(model)
     model.window_sizes = [(8, 0), (1, 0), (8, 0)]
@@ -165,3 +193,87 @@ def test_chunked_and_single_token_cached_logits_match_full_sequence(model):
 
     torch.testing.assert_close(tokenwise, full, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(chunked, full, atol=1e-5, rtol=1e-5)
+
+
+@torch.inference_mode()
+def test_last_logits_projects_only_the_final_position(model, monkeypatch):
+    ids = torch.tensor([[1, 2, 3, 4, 5]])
+    expected = model(ids)[:, -1:, :]
+    projected_shapes = []
+    original_forward = model.lm_head.forward
+
+    def record_projection(x):
+        projected_shapes.append(tuple(x.shape))
+        return original_forward(x)
+
+    monkeypatch.setattr(model.lm_head, "forward", record_projection)
+    cache = make_cache(model)
+    last = model(ids, kv_cache=cache, logits_mode="last")
+
+    assert last.shape == (1, 1, model.config.vocab_size)
+    assert projected_shapes == [(1, 1, model.config.n_embd)]
+    torch.testing.assert_close(last, expected, atol=1e-5, rtol=1e-5)
+    assert cache.get_pos() == ids.size(1)
+
+
+@torch.inference_mode()
+def test_none_updates_cache_and_smear_before_following_decode(model, monkeypatch):
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    full = model(ids)
+    reference_cache = make_cache(model)
+    model(ids[:, :3], kv_cache=reference_cache)
+
+    cache = make_cache(model)
+    projected_shapes = []
+    original_forward = model.lm_head.forward
+
+    def record_projection(x):
+        projected_shapes.append(tuple(x.shape))
+        return original_forward(x)
+
+    monkeypatch.setattr(model.lm_head, "forward", record_projection)
+    assert model(ids[:, :3], kv_cache=cache, logits_mode="none") is None
+    assert projected_shapes == []
+    assert cache.get_pos() == 3
+    assert_cache_unchanged(cache, cache_state(reference_cache))
+
+    continuation = model(ids[:, 3:], kv_cache=cache, logits_mode="last")
+    torch.testing.assert_close(continuation, full[:, -1:, :], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(("logits_mode", "with_targets"), [
+    ("invalid", False),
+    ("last", True),
+    ("none", True),
+])
+@torch.inference_mode()
+def test_invalid_logits_modes_reject_before_cache_mutation(model, logits_mode, with_targets):
+    cache = make_cache(model)
+    before = cache_state(cache)
+    ids = torch.tensor([[1, 2, 3]])
+    targets = ids if with_targets else None
+
+    with pytest.raises(ValueError):
+        model(ids, targets=targets, kv_cache=cache, logits_mode=logits_mode)
+    assert_cache_unchanged(cache, before)
+
+
+@torch.inference_mode()
+def test_none_requires_a_kv_cache(model):
+    ids = torch.tensor([[1, 2, 3]])
+    with pytest.raises(TypeError, match="requires a KVCache"):
+        model(ids, logits_mode="none")
+    with pytest.raises(TypeError, match="requires a KVCache"):
+        model(ids, kv_cache=object(), logits_mode="none")
+
+
+def test_prefill_flops_account_for_last_position_projection(model):
+    tokens = 5
+    all_flops = model.estimate_prefill_flops(tokens)
+    last_flops = model.estimate_prefill_flops(tokens, logits_mode="last")
+
+    assert model.estimate_prefill_flops(tokens, logits_mode="all") == all_flops
+    assert all_flops - last_flops == 2 * (tokens - 1) * model.lm_head.weight.numel()
+    assert model.estimate_prefill_flops(1, logits_mode="last") == model.estimate_prefill_flops(1)
+    with pytest.raises(ValueError, match="logits_mode"):
+        model.estimate_prefill_flops(tokens, logits_mode="none")

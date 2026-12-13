@@ -21,13 +21,14 @@ import csv
 import time
 import json
 import yaml
-import shutil
 import random
 import zipfile
 import tempfile
 import argparse
+from pathlib import PurePosixPath
 import torch
 import torch.distributed as dist
+from filelock import FileLock
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
 from nanochat.tokenizer import get_token_bytes
@@ -38,6 +39,7 @@ from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_p
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.disk_preflight import check_free_space
 
 # -----------------------------------------------------------------------------
 # CORE evaluation
@@ -49,12 +51,43 @@ def place_eval_bundle(file_path):
     """Unzip eval_bundle.zip and place it in the base directory."""
     base_dir = get_base_dir()
     eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory(dir=base_dir) as tmpdir:
         with zipfile.ZipFile(file_path, 'r') as zip_ref:
+            entries = zip_ref.infolist()
+            if any(
+                not PurePosixPath(entry.filename).parts
+                or PurePosixPath(entry.filename).is_absolute()
+                or PurePosixPath(entry.filename).parts[0] != "eval_bundle"
+                or ".." in PurePosixPath(entry.filename).parts
+                for entry in entries
+            ):
+                raise ValueError(f"Invalid path in evaluation bundle {file_path}")
+            uncompressed = sum(entry.file_size for entry in entries if not entry.is_dir())
+            check_free_space(eval_bundle_dir, int(uncompressed * 1.2), label="evaluation bundle extraction")
             zip_ref.extractall(tmpdir)
         extracted_bundle_dir = os.path.join(tmpdir, "eval_bundle")
-        shutil.move(extracted_bundle_dir, eval_bundle_dir)
+        required = ("core.yaml", "eval_meta_data.csv", "eval_data")
+        missing = [name for name in required if not os.path.exists(os.path.join(extracted_bundle_dir, name))]
+        if missing:
+            raise FileNotFoundError(f"Evaluation bundle archive is missing {missing}")
+        os.replace(extracted_bundle_dir, eval_bundle_dir)
     print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
+
+
+def ensure_core_bundle():
+    """Find or extract the local CORE bundle before allocating the model."""
+    base_dir = get_base_dir()
+    eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
+    with FileLock(eval_bundle_dir + ".lock"):
+        if not os.path.exists(eval_bundle_dir):
+            archive = download_file_with_lock(EVAL_BUNDLE_URL, "eval_bundle.zip")
+            place_eval_bundle(archive)
+        required = ("core.yaml", "eval_meta_data.csv", "eval_data")
+        missing = [os.path.join(eval_bundle_dir, name) for name in required
+                   if not os.path.exists(os.path.join(eval_bundle_dir, name))]
+        if missing:
+            raise FileNotFoundError(f"Evaluation bundle is incomplete: {missing}")
+    return eval_bundle_dir
 
 
 def evaluate_core(model, tokenizer, device, max_per_task=-1):
@@ -62,11 +95,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     Evaluate a base model on the CORE benchmark.
     Returns dict with results, centered_results, and core_metric.
     """
-    base_dir = get_base_dir()
-    eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
-    # Download the eval bundle if needed
-    if not os.path.exists(eval_bundle_dir):
-        download_file_with_lock(EVAL_BUNDLE_URL, "eval_bundle.zip", postprocess_fn=place_eval_bundle)
+    eval_bundle_dir = ensure_core_bundle()
 
     config_path = os.path.join(eval_bundle_dir, "core.yaml")
     data_base_path = os.path.join(eval_bundle_dir, "eval_data")
@@ -75,6 +104,10 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
     tasks = config['icl_tasks']
+    missing_tasks = [os.path.join(data_base_path, task["dataset_uri"]) for task in tasks
+                     if not os.path.isfile(os.path.join(data_base_path, task["dataset_uri"]))]
+    if missing_tasks:
+        raise FileNotFoundError(f"Evaluation bundle is missing task data: {missing_tasks}")
 
     # Load random baseline values
     random_baselines = {}
@@ -169,6 +202,9 @@ def main():
         parser.error('--split requires BPB evaluation')
     if args.packing_buffer_size <= 0 or args.device_batch_size <= 0:
         parser.error('--packing-buffer-size and --device-batch-size must be positive')
+
+    if 'core' in eval_modes:
+        ensure_core_bundle()
 
     # Distributed / precision setup
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type

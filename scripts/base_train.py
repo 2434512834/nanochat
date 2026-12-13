@@ -51,11 +51,15 @@ from nanochat.checkpoint_manager import (
 )
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow
+from nanochat.training_config import accumulation_plan, head_layout, validate_distributed_launch
+from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
+from nanochat.run_identity import RunRecorder, local_device_topology
+from nanochat.offline import offline_enabled, preflight_offline
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 from nanochat.exposure_audit import ExposureAudit, rank_database_path
 from nanochat.engine import Engine
 from nanochat.context_policy import resolve_context_policy
-from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
 from scripts.base_eval import evaluate_core
 print_banner()
 
@@ -101,8 +105,8 @@ parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAc
 parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
                     help="experimental: restart RoPE positions at each packed document (requires independent documents)")
 # FP8 training
-parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
-parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
+parser.add_argument("--fp8", action="store_true", help="enable FP8 training on a supported CUDA GPU")
+parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise"], help="FP8 scaling recipe (only tensorwise is implemented)")
 # Model architecture
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
@@ -173,12 +177,97 @@ if args.budget_spent_gpu_hours is not None and args.gpu_budget_hours is None:
     parser.error("--budget-spent-gpu-hours requires --gpu-budget-hours")
 if args.exposure_audit_dir and args.track_packed_refs is False:
     parser.error("--exposure-audit-dir requires tracking packed references")
+for option in ("depth", "aspect_ratio", "head_dim", "max_seq_len", "device_batch_size"):
+    if getattr(args, option) <= 0:
+        parser.error(f"--{option.replace('_', '-')} must be positive")
+if args.total_batch_size != -1 and args.total_batch_size <= 0:
+    parser.error("--total-batch-size must be -1 (automatic) or positive")
+if args.resume_from_step < -1:
+    parser.error("--resume-from-step must be -1 or nonnegative")
+if args.num_iterations != -1 and args.num_iterations <= 0:
+    parser.error("--num-iterations must be -1 or positive")
+if args.target_flops != -1 and (not math.isfinite(args.target_flops) or args.target_flops <= 0):
+    parser.error("--target-flops must be -1 or positive and finite")
+if args.target_param_data_ratio != -1 and (not math.isfinite(args.target_param_data_ratio) or args.target_param_data_ratio <= 0):
+    parser.error("--target-param-data-ratio must be -1 or positive and finite")
+if args.num_iterations == -1 and args.target_flops == -1 and args.target_param_data_ratio == -1:
+    parser.error("specify a positive --num-iterations, --target-flops, or --target-param-data-ratio")
+if args.warmup_steps < 0 or not math.isfinite(args.warmdown_ratio) or not 0 <= args.warmdown_ratio <= 1:
+    parser.error("--warmup-steps must be nonnegative and --warmdown-ratio must be in [0, 1]")
+if not math.isfinite(args.final_lr_frac) or args.final_lr_frac < 0:
+    parser.error("--final-lr-frac must be nonnegative and finite")
+for option in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr", "weight_decay"):
+    value = getattr(args, option)
+    if not math.isfinite(value) or value < 0:
+        parser.error(f"--{option.replace('_', '-')} must be nonnegative and finite")
+if not args.window_pattern or any(letter not in "SL" for letter in args.window_pattern.upper()):
+    parser.error("--window-pattern must be a nonempty sequence of S and L")
+if args.long_window is not None and args.long_window <= 0:
+    parser.error("--long-window must be positive")
+if args.long_window is not None and args.resume_from_step == -1 and args.long_window < args.max_seq_len:
+    parser.error("--long-window must cover --max-seq-len")
+if args.short_window is not None and args.short_window <= 0:
+    parser.error("--short-window must be positive")
+if (args.short_window is not None and args.resume_from_step == -1
+        and args.short_window > (args.long_window or args.max_seq_len)):
+    parser.error("--short-window must be between 1 and the long window")
+if args.resume_from_step == -1:
+    try:
+        head_layout(args.depth, args.aspect_ratio, args.head_dim,
+                    GQA_KV_HEADS.get(args.attention or DEFAULT_TRAIN_ATTENTION))
+    except ValueError as error:
+        parser.error(str(error))
 # -----------------------------------------------------------------------------
 # Compute init
 
 launch_started = time.monotonic()
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+if device_type not in ("cuda", "cpu", "mps"):
+    parser.error("--device-type must be cuda, cpu, or mps")
+if args.fp8 and device_type != "cuda":
+    parser.error("--fp8 requires a CUDA device; the flag cannot be ignored")
+requested_backend = args.attention_backend or os.environ.get(BACKEND_ENV, "auto")
+if requested_backend not in ATTENTION_BACKENDS:
+    parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
+if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
+    parser.error(f"attention backend {requested_backend} requires CUDA")
+if requested_backend in ("fa2", "fa2-torch", "fa3") and COMPUTE_DTYPE not in (torch.bfloat16, torch.float16):
+    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+if requested_backend == "fa3" and COMPUTE_DTYPE != torch.bfloat16:
+    parser.error("attention backend fa3 requires BF16 compute dtype")
+try:
+    launch_world_size = validate_distributed_launch(os.environ, device_type)
+except ValueError as error:
+    parser.error(str(error))
+if offline_enabled():
+    offline_base_dir = Path(get_base_dir())
+    offline_checkpoint_dir = (offline_base_dir / "base_checkpoints"
+                              / (args.model_tag or f"d{args.depth}"))
+    offline_model_paths = []
+    if args.resume_from_step >= 0:
+        label = f"{args.resume_from_step:06d}"
+        offline_model_paths = [offline_checkpoint_dir / f"meta_{label}.json",
+                               offline_checkpoint_dir / f"model_{label}.pt"]
+        offline_model_paths.extend(
+            offline_checkpoint_dir / f"optim_{label}_rank{rank}.pt"
+            for rank in range(launch_world_size)
+        )
+    offline_dataset_paths = args.dataset_path or (
+        [os.environ["NANOCHAT_DATASET_DIR"]] if os.environ.get("NANOCHAT_DATASET_DIR") else []
+    )
+    missing = preflight_offline(
+        dataset_paths=offline_dataset_paths,
+        tokenizer_dir=None if args.resume_from_step >= 0 else offline_base_dir / "tokenizer",
+        model_paths=offline_model_paths, core_eval=args.core_metric_every > 0,
+        attention_backend=requested_backend, base_dir=offline_base_dir,
+    )
+    if not offline_dataset_paths:
+        missing.append("dataset: specify --dataset-path or NANOCHAT_DATASET_DIR")
+    if missing:
+        parser.error("Offline resources are missing:\n" + "\n".join(missing))
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+stop_signals = StopSignals()
+stop_signals.install()
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 synchronize = partial(torch.cuda.synchronize, device) if device_type == "cuda" else lambda: None
 if device_type == "cuda":
@@ -256,6 +345,10 @@ if resuming:
             if cli_supplied(option) and getattr(args, option) != saved_value:
                 parser.error(f"--{option.replace('_', '-')} conflicts with the resumed training schedule")
             setattr(args, option, saved_value)
+    if args.fp8 and device_type != "cuda":
+        parser.error("the resumed --fp8 training policy requires a CUDA device")
+    if args.fp8_recipe != "tensorwise":
+        parser.error("the resumed FP8 recipe must be tensorwise; rowwise is not implemented")
     saved_schedule = meta_data.get("training_schedule")
     if saved_schedule is not None:
         for option in ("num_iterations", "total_batch_size"):
@@ -421,15 +514,12 @@ def build_model_meta(depth, attention):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
-    base_dim = depth * args.aspect_ratio
-    model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
-    num_heads = model_dim // args.head_dim
-    num_kv_heads = GQA_KV_HEADS.get(attention, num_heads)
-    if not 0 < num_kv_heads <= num_heads or num_heads % num_kv_heads != 0:
-        parser.error(
-            f"--attention={attention} uses {num_kv_heads} KV heads, which must divide {num_heads} query heads. "
-            "Select --attention=mha or adjust --depth, --aspect-ratio, or --head-dim."
+    try:
+        model_dim, num_heads, num_kv_heads = head_layout(
+            depth, args.aspect_ratio, args.head_dim, GQA_KV_HEADS.get(attention),
         )
+    except ValueError as error:
+        parser.error(str(error))
     ffn_hidden_dim = math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
@@ -441,6 +531,38 @@ def build_model_meta(depth, attention):
     with torch.device("meta"):
         model_meta = GPT(config)
     return model_meta
+
+
+def get_scaling_params(m):
+    # The preflight uses only parameter shapes, so a meta model gives the same count.
+    counts = m.num_scaling_params()
+    return counts["transformer_matrices"] + counts["lm_head"]
+
+
+def resolve_training_batch(m):
+    scaling_params = get_scaling_params(m)
+    target_tokens = int(args.target_param_data_ratio * scaling_params)
+    d12_ref = build_model_meta(12, "mha")
+    d_ref = args.target_param_data_ratio * get_scaling_params(d12_ref)
+    b_ref = 2**19
+    batch_size = args.total_batch_size
+    if target_tokens == 0:
+        parser.error("--target-param-data-ratio gives zero target tokens; increase the ratio")
+    if batch_size == -1:
+        # Power Lines scaling, rounded to the nearest power of two.
+        batch_size_ratio = target_tokens / d_ref
+        predicted_batch_size = b_ref * batch_size_ratio ** 0.383
+        batch_size = 2 ** round(math.log2(predicted_batch_size))
+        print0(f"Auto-computed optimal batch size: {batch_size:,} tokens")
+    try:
+        local_tokens, world_tokens, grad_steps = accumulation_plan(
+            batch_size, args.device_batch_size, args.max_seq_len, ddp_world_size,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if args.eval_every > 0 and args.eval_tokens < world_tokens:
+        parser.error(f"--eval-tokens must be at least {world_tokens} for the current batch and world size.")
+    return scaling_params, target_tokens, d_ref, b_ref, batch_size, local_tokens, world_tokens, grad_steps
 
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
@@ -492,8 +614,15 @@ else:
         torch.cuda.manual_seed_all(args.model_seed)
     with measure_phase("model_init"):
         model = build_model_meta(args.depth, args.attention)
+    (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
+     tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    with measure_phase("model_init"):
         model.to_empty(device=device)
         model.init_weights()
+
+if resuming:
+    (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
+     tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
 
 backend = model.configure_attention_backend(device, args.attention_backend)
 model.context_policy = resolve_context_policy(model.config)
@@ -520,9 +649,7 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", 
 
 # Convert Linear layers to Float8Linear if --fp8 is set
 if args.fp8:
-    if device_type != "cuda":
-        print0("Warning: FP8 training requires CUDA, ignoring --fp8 flag")
-    else:
+    if device_type == "cuda":
         # our custom fp8 is simpler than torchao, written for exact API compatibility
         from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
         # from torchao.float8 import Float8LinearConfig, convert_to_float8_training
@@ -611,33 +738,9 @@ num_params = param_counts['total']
 num_flops_per_token = model.estimate_flops()
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
-# 1) Use scaling laws to determine the optimal training horizon in tokens
-# The compute-optimal models satisfy the Tokens:Params ratio of --target-param-data-ratio (derived experimentally via scaling laws analysis).
-# We've already initialized the model so we have Params. Optimal Tokens is now simply target-param-data-ratio * Params
-def get_scaling_params(m):
-    # As for which params to use exactly, transformer matrices + lm_head gives cleanest scaling laws (see dev/LOG.md Jan 27, 2026)
-    params_counts = m.num_scaling_params()
-    scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
-    return scaling_params
-num_scaling_params = get_scaling_params(model)
-target_tokens = int(args.target_param_data_ratio * num_scaling_params) # optimal tokens for the model we are about to train
-
-# Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
-d12_ref = build_model_meta(12, "mha") # creates the model on meta device
-D_REF = args.target_param_data_ratio * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
-B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
-
-# 2) Now that we have the token horizon, we can calculate the optimal batch size
-# We follow the Power Lines paper (Bopt ∝ D^0.383), ref: https://arxiv.org/abs/2505.13738
-# The optimal batch size grows as approximately D^0.383, so e.g. if D doubles from d12 to d24, B should grow by 2^0.383 ≈ 1.3x.
-total_batch_size = args.total_batch_size # user-provided override is possible
-if total_batch_size == -1:
-    batch_size_ratio = target_tokens / D_REF
-    predicted_batch_size = B_REF * batch_size_ratio ** 0.383
-    total_batch_size = 2 ** round(math.log2(predicted_batch_size)) # clamp to nearest power of 2 for efficiency
-    print0(f"Auto-computed optimal batch size: {total_batch_size:,} tokens")
-
-# 3) Knowing the batch size, we can now calculate a learning rate correction (bigger batch size allows higher learning rates)
+# The batch and accumulation plan were resolved from model shapes before
+# allocating fresh model weights on the GPU. Continue the scaling law policy.
+# Knowing the batch size, we can now calculate a learning rate correction.
 batch_lr_scale = 1.0
 batch_ratio = total_batch_size / B_REF # B/B_ref
 if batch_ratio != 1.0:
@@ -881,13 +984,7 @@ else:
     source_supervised_tokens = loop_state.get("source_supervised_tokens", {})
     domain_supervised_tokens = loop_state.get("domain_supervised_tokens", {})
 
-# Figure out the needed gradient accumulation micro-steps to reach the desired total batch size per step
-tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
-world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
-assert total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
-if args.eval_every > 0 and args.eval_tokens < world_tokens_per_fwdbwd:
-    parser.error(f"--eval-tokens must be at least {world_tokens_per_fwdbwd} for the current batch and world size.")
-grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
+# Gradient accumulation was validated before optimizer and data initialization.
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
@@ -917,8 +1014,68 @@ if args.gpu_budget_hours is not None:
         gpu_count=ddp_world_size, reserve_seconds=args.budget_reserve_seconds,
     )
 
-def persist_budget_ledger(status, *, reserve_save=False):
-    if budget_guard is None or not master_process:
+local_topology = local_device_topology(ddp_rank, ddp_local_rank, device)
+topology = [None] * ddp_world_size
+if distributed:
+    dist.all_gather_object(topology, local_topology)
+else:
+    topology[0] = local_topology
+run_recorder = None
+run_identity_status = [None]
+if master_process:
+    try:
+        prior_run_id = meta_data.get("run_identity", {}).get("run_id") if resuming else None
+        train_config_digest = hashlib.sha256(json.dumps(
+            dataloader_state_dict["config"], sort_keys=True, default=str,
+        ).encode("utf-8")).hexdigest()
+        run_recorder = RunRecorder(
+            checkpoint_dir, "base", source_root=Path(__file__).resolve().parents[1],
+            run_id=prior_run_id,
+            effective_config={
+                "device_type": device_type, "world_size": ddp_world_size,
+                "device_batch_size": args.device_batch_size,
+                "total_batch_size": total_batch_size, "max_seq_len": args.max_seq_len,
+                "compute_dtype": str(COMPUTE_DTYPE), "fp8": bool(args.fp8),
+                "fp8_recipe": args.fp8_recipe, "attention_backend": backend,
+                "num_iterations": num_iterations, "train_context_len": model.config.sequence_len,
+                "model_tag": output_dirname,
+            },
+            data_fingerprints={"train_config_sha256": train_config_digest,
+                               "validation": validation_data_fingerprint},
+            tokenizer_sha256=tokenizer_sha256(tokenizer),
+            source_checkpoint={"step": args.resume_from_step,
+                               "checkpoint_id": meta_data.get("checkpoint_id")}
+            if resuming else None,
+            topology=topology,
+        )
+        if resuming:
+            run_recorder.log("resumed", step=step,
+                             source_checkpoint=meta_data.get("checkpoint_id"))
+        run_identity_status[0] = ({"run_id": run_recorder.run_id,
+                                   "attempt_id": run_recorder.attempt_id}, None)
+    except Exception as error:
+        run_identity_status[0] = (None, f"{type(error).__name__}: {error}")
+if distributed:
+    dist.broadcast_object_list(run_identity_status, src=0)
+run_identity, run_identity_error = run_identity_status[0]
+if run_identity_error:
+    raise RuntimeError(f"Cannot initialize Base run record: {run_identity_error}")
+
+
+def log_run_event(event, *, step, **fields):
+    error_status = [None]
+    if master_process:
+        try:
+            run_recorder.log(event, step=step, **fields)
+        except Exception as error:
+            error_status[0] = f"{type(error).__name__}: {error}"
+    if distributed:
+        dist.broadcast_object_list(error_status, src=0)
+    if error_status[0]:
+        raise RuntimeError(f"Base run record write failed: {error_status[0]}")
+
+def _persist_budget_ledger_master(status, *, reserve_save=False):
+    if budget_guard is None:
         return
     snapshot = budget_guard.snapshot(completed_steps=step, budget_stopped=status == "budget_stopped")
     snapshot["schedule_complete"] = status == "complete"
@@ -941,6 +1098,21 @@ def persist_budget_ledger(status, *, reserve_save=False):
         "eligible_for_full_schedule_ranking": status == "complete",
     }, indent=2) + "\n", encoding="utf-8")
     os.replace(staged_path, ledger_path)
+
+
+def persist_budget_ledger(status, *, reserve_save=False):
+    if budget_guard is None:
+        return
+    error_status = [None]
+    if master_process:
+        try:
+            _persist_budget_ledger_master(status, reserve_save=reserve_save)
+        except Exception as error:
+            error_status[0] = f"{type(error).__name__}: {error}"
+    if distributed:
+        dist.broadcast_object_list(error_status, src=0)
+    if error_status[0]:
+        raise RuntimeError(f"Base budget ledger write failed: {error_status[0]}")
 train_profiler = (
     TrainingStepProfiler(Path(args.train_profile_dir) / f"rank{ddp_rank}",
                          active_steps=args.train_profile_steps, use_cuda=device_type == "cuda")
@@ -970,6 +1142,9 @@ if resuming:
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
+    signal_stopped = stop_requested_across_ranks(
+        stop_signals.requested, device=device, distributed=distributed,
+    )
     budget_stopped = False
     if budget_guard is not None:
         expected_seconds = 0.0 if last_step else max_observed_step_seconds
@@ -977,15 +1152,19 @@ while True:
         if distributed:
             dist.broadcast_object_list(stop_choice, src=0)
         budget_stopped = bool(stop_choice[0])
-    save_now = step != last_checkpoint_saved_step and (
-        last_step or budget_stopped or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
+    save_now = step != last_checkpoint_saved_step and not (signal_stopped and step == first_step) and (
+        last_step or budget_stopped or signal_stopped
+        or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
+    )
+    run_status = "signal_stopped" if signal_stopped else (
+        "budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress")
     )
     # A budget abort publishes the last completed update first. Scheduled
     # quality work is skipped because the hard campaign cap takes priority.
     # The checkpoint was written after all evaluations at this step. Repeating
     # them on resume could consume RNG and break continuation.
     already_evaluated = resuming and step == first_step
-    eval_now = args.eval_every > 0 and not budget_stopped and not already_evaluated and (last_step or step % args.eval_every == 0)
+    eval_now = args.eval_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or step % args.eval_every == 0)
     flops_so_far = num_flops_per_token * total_batch_size * step
 
     # Reduce timings at reporting and checkpoint boundaries, outside the training step.
@@ -1034,7 +1213,7 @@ while True:
     # use the original uncompiled model because the inputs keep changing shape
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
-    if args.core_metric_every > 0 and not budget_stopped and not already_evaluated and (last_step or (step > 0 and step % args.core_metric_every == 0)):
+    if args.core_metric_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.core_metric_every == 0)):
         model.eval()
         with disable_fp8(orig_model):
             results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -1049,7 +1228,7 @@ while True:
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and not budget_stopped and not already_evaluated and (last_step or (step > 0 and step % args.sample_every == 0)):
+    if args.sample_every > 0 and master_process and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.sample_every == 0)):
         model.eval()
         prompts = [
             "The capital of France is",
@@ -1085,7 +1264,7 @@ while True:
             dist.gather_object(local_rng_state, torch_rng_states, dst=0)
         else:
             torch_rng_states = [local_rng_state]
-        persist_budget_ledger("budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress"), reserve_save=True)
+        persist_budget_ledger(run_status, reserve_save=True)
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -1113,16 +1292,17 @@ while True:
                     "data_shuffle_seed": args.data_shuffle_seed,
                 },
                 "optimization_run": {
-                    "status": "budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress"),
-                    "eligible_for_full_schedule_ranking": bool(last_step and not budget_stopped),
-                    "final_evaluation_complete": bool(last_step and not budget_stopped),
+                    "status": run_status,
+                    "eligible_for_full_schedule_ranking": bool(last_step and not budget_stopped and not signal_stopped),
+                    "final_evaluation_complete": bool(last_step and not budget_stopped and not signal_stopped),
                     "budget": (
                         {**budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped),
-                         "schedule_complete": bool(last_step and not budget_stopped)}
+                         "schedule_complete": bool(last_step and not budget_stopped and not signal_stopped)}
                         if budget_guard is not None else None
                     ),
                 },
                 "user_config": user_config, # inputs to the training script
+                "run_identity": run_identity,
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
@@ -1154,10 +1334,12 @@ while True:
             tokenizer_verified=tokenizer_verified,
         )
         last_checkpoint_saved_step = step
-        persist_budget_ledger("budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress"))
+        log_run_event("checkpoint", step=step, checkpoint_dir=checkpoint_dir,
+                      status=run_status)
+        persist_budget_ledger(run_status)
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
-    if last_step or budget_stopped:
+    if last_step or budget_stopped or signal_stopped:
         break
 
     # Evaluation and periodic checkpointing can consume the reserve. Recheck
@@ -1168,6 +1350,13 @@ while True:
             dist.broadcast_object_list(stop_choice, src=0)
         if stop_choice[0]:
             continue
+
+    # A signal received during evaluation or saving is observed before the
+    # next accumulation window. Every rank enters the same collective.
+    if stop_requested_across_ranks(
+        stop_signals.requested, device=device, distributed=distributed,
+    ):
+        continue
 
     # -------------------------------------------------------------------------
     # single training step
@@ -1418,6 +1607,11 @@ while True:
 
     # state update
     step += 1
+    log_run_event(
+        "update", step=step, valid_targets=valid_targets,
+        loss_nats_sum=window_nats.item(), loss_target_count=valid_targets,
+        fp16_overflows=total_overflows,
+    )
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
     # it spends ~500ms scanning for cycles quite frequently, just to end up cleaning up very few tiny objects each time.
@@ -1435,13 +1629,13 @@ if train_profiler is not None and not profile_closed:
     if not profile_started:
         print0("Training-step profile was not collected: the run ended before the warmup boundary.")
 summary = {"step": step, "total_training_time": total_training_time}
-summary["optimization_run/status"] = "budget_stopped" if budget_stopped else "complete"
-summary["optimization_run/eligible_for_full_schedule_ranking"] = not budget_stopped
-summary["optimization_run/final_evaluation_complete"] = not budget_stopped
+summary["optimization_run/status"] = run_status
+summary["optimization_run/eligible_for_full_schedule_ranking"] = run_status == "complete"
+summary["optimization_run/final_evaluation_complete"] = run_status == "complete"
 if budget_guard is not None:
     summary["optimization_run/budget"] = {
         **budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped),
-        "schedule_complete": not budget_stopped,
+        "schedule_complete": run_status == "complete",
     }
 summary["train/fp16_overflows"] = total_overflows
 if steady_steps:
@@ -1469,28 +1663,41 @@ if exposure_audit is not None:
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 wandb_run.log(summary)
+final_record_error = [None]
 if master_process and budget_guard is not None:
-    # A sidecar records an immediate abort on resume even when no new update
-    # exists to publish at a new checkpoint step.
-    record_dir = Path(checkpoint_dir) / "run_records"
-    record_dir.mkdir(parents=True, exist_ok=True)
-    record_name = f"run_{time.time_ns()}_{os.getpid()}.json"
-    record_path = record_dir / record_name
-    staged_path = record_dir / (record_name + ".tmp")
-    staged_path.write_text(json.dumps({
-        "step": step,
-        "checkpoint_saved_this_launch": bool(save_now),
-        "training_schedule": {"num_iterations": num_iterations, "total_batch_size": total_batch_size},
-        "optimization_run": {
-            "status": summary["optimization_run/status"],
-            "eligible_for_full_schedule_ranking": summary["optimization_run/eligible_for_full_schedule_ranking"],
-            "final_evaluation_complete": summary["optimization_run/final_evaluation_complete"],
-            "budget": summary["optimization_run/budget"],
-        },
-    }, indent=2) + "\n", encoding="utf-8")
-    os.replace(staged_path, record_path)
-    persist_budget_ledger(summary["optimization_run/status"])
+    try:
+        # A sidecar records an immediate abort on resume even when no new update
+        # exists to publish at a new checkpoint step.
+        record_dir = Path(checkpoint_dir) / "run_records"
+        record_dir.mkdir(parents=True, exist_ok=True)
+        record_name = f"run_{time.time_ns()}_{os.getpid()}.json"
+        record_path = record_dir / record_name
+        staged_path = record_dir / (record_name + ".tmp")
+        staged_path.write_text(json.dumps({
+            "step": step,
+            "checkpoint_saved_this_launch": bool(save_now),
+            "training_schedule": {"num_iterations": num_iterations, "total_batch_size": total_batch_size},
+            "optimization_run": {
+                "status": summary["optimization_run/status"],
+                "eligible_for_full_schedule_ranking": summary["optimization_run/eligible_for_full_schedule_ranking"],
+                "final_evaluation_complete": summary["optimization_run/final_evaluation_complete"],
+                "budget": summary["optimization_run/budget"],
+            },
+        }, indent=2) + "\n", encoding="utf-8")
+        os.replace(staged_path, record_path)
+        _persist_budget_ledger_master(summary["optimization_run/status"])
+    except Exception as error:
+        final_record_error[0] = f"{type(error).__name__}: {error}"
+if distributed:
+    dist.broadcast_object_list(final_record_error, src=0)
+if final_record_error[0]:
+    raise RuntimeError(f"Base final run record write failed: {final_record_error[0]}")
+log_run_event("finished", step=step, status=run_status,
+              checkpoint_saved_this_launch=bool(save_now))
 
 # cleanup
 wandb_run.finish() # wandb run finish
+if run_recorder is not None:
+    run_recorder.close()
+stop_signals.restore()
 compute_cleanup()

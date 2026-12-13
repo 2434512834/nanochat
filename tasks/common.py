@@ -7,8 +7,13 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 
 import os
 import json
+import logging
 import random
 import urllib.request
+import tempfile
+import shutil
+import errno
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -16,6 +21,10 @@ import pyarrow.parquet as pq
 from filelock import FileLock
 
 from nanochat.common import get_base_dir
+from nanochat.offline import offline_enabled
+from nanochat.disk_preflight import check_free_space
+
+logger = logging.getLogger(__name__)
 
 
 class HubDataset:
@@ -55,6 +64,11 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     # the manifest is written last, so its existence means the download completed
     manifest_path = os.path.join(shards_dir, "manifest.json")
     if not os.path.exists(manifest_path):
+        if offline_enabled():
+            raise FileNotFoundError(
+                f"Task dataset {repo_id}/{subset}/{split} is missing {manifest_path}; "
+                "NANOCHAT_OFFLINE=1 forbids downloading it"
+            )
         os.makedirs(shards_dir, exist_ok=True)
         with FileLock(manifest_path + ".lock"):
             # only a single rank acquires the lock and downloads, the others block
@@ -67,16 +81,62 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                 for shard_index, shard_url in enumerate(shard_urls):
                     filename = f"{shard_index:05d}.parquet"
                     print(f"Downloading {shard_url} ...")
-                    with urllib.request.urlopen(shard_url) as response:
-                        content = response.read()
-                    with open(os.path.join(shards_dir, filename), "wb") as f:
-                        f.write(content)
+                    destination = os.path.join(shards_dir, filename)
+                    staged_path = None
+                    try:
+                        with urllib.request.urlopen(shard_url) as response:
+                            headers = getattr(response, "headers", {})
+                            raw_size = headers.get("Content-Length")
+                            estimated = int(raw_size) if raw_size and raw_size.isdecimal() else 0
+                            check_free_space(destination, estimated, label=f"task shard {repo_id}/{filename}")
+                            with tempfile.NamedTemporaryFile(dir=shards_dir, prefix=f".{filename}.",
+                                                             suffix=".tmp", delete=False) as stream:
+                                staged_path = stream.name
+                                shutil.copyfileobj(response, stream, length=8 * 1024 * 1024)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        os.replace(staged_path, destination)
+                    except OSError as error:
+                        if error.errno == errno.ENOSPC:
+                            raise OSError(errno.ENOSPC, f"Disk filled while downloading task shard {destination}", destination) from error
+                        raise
+                    finally:
+                        if staged_path is not None and os.path.exists(staged_path):
+                            os.unlink(staged_path)
                     filenames.append(filename)
-                with open(manifest_path, "w") as f:
-                    json.dump(filenames, f)
+                staged_manifest = manifest_path + ".tmp"
+                try:
+                    with open(staged_manifest, "w", encoding="utf-8") as stream:
+                        json.dump({
+                            "cache_version": 1, "repo_id": repo_id, "subset": subset,
+                            "split": split, "files": filenames,
+                        }, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(staged_manifest, manifest_path)
+                finally:
+                    if os.path.exists(staged_manifest):
+                        os.unlink(staged_manifest)
     with open(manifest_path, "r") as f:
-        filenames = json.load(f)
+        manifest = json.load(f)
+    if isinstance(manifest, dict):
+        if (manifest.get("cache_version") != 1 or manifest.get("repo_id") != repo_id
+                or manifest.get("subset") != subset or manifest.get("split") != split):
+            raise ValueError(f"Task dataset cache version or identity mismatch at {manifest_path}")
+        filenames = manifest.get("files")
+    else:
+        logger.warning("Task dataset %s uses a legacy cache manifest without version or source identity", manifest_path)
+        filenames = manifest
+    if (not isinstance(filenames, list) or not filenames
+            or any(not isinstance(name, str) or Path(name).name != name or not name.endswith(".parquet")
+                   or "/" in name or "\\" in name for name in filenames)
+            or len(filenames) != len(set(filenames))):
+        raise ValueError(f"Invalid task dataset manifest at {manifest_path}")
     shard_paths = [os.path.join(shards_dir, filename) for filename in filenames]
+    missing = [path for path in shard_paths if not os.path.isfile(path) or os.path.getsize(path) == 0]
+    if missing:
+        mode = "NANOCHAT_OFFLINE=1" if offline_enabled() else "cache is incomplete"
+        raise FileNotFoundError(f"Task dataset {repo_id}/{subset}/{split} is missing cached shard(s): {missing}; {mode}")
     tables = [pq.read_table(path) for path in shard_paths]
     table = pa.concat_tables(tables)
     return HubDataset(table)

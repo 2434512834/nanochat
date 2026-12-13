@@ -22,6 +22,7 @@ from nanochat.common import autodetect_device_type, compute_cleanup, compute_ini
 from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import Engine
 from nanochat.fixed_eval import (
+    SCORING_RULES_VERSION,
     check_unseen_exact_overlap,
     fingerprint_protocol,
     load_suite,
@@ -121,8 +122,15 @@ def main(argv=None):
                             "train_context_len": context_policy.train_context_len,
                             "validated_context_len": context_policy.validated_context_len,
                             "runtime_max_len": context_policy.runtime_max_len},
-                "scoring": {"exact": "Unicode NFC and outer whitespace trim",
-                            "numeric_last": "last decimal number in completion"},
+                "scoring": {
+                    "rules_version": SCORING_RULES_VERSION,
+                    "legacy_exact_v1": "Unicode NFC and outer whitespace trim",
+                    "legacy_numeric_last_v1": "last decimal number in completion",
+                    "literal_v2": "raw string equality",
+                    "nfc_trim_v2": "Unicode NFC and outer whitespace trim",
+                    "zh_short_v2": "NFC, outer trim, at most one final Chinese sentence mark",
+                    "decimal_literal_v2": "whole numeric literal with limited fullwidth translation",
+                },
                 "attention_backend": model.attention_backend,
                 "train_source_hashes_sha256": (
                     hashlib.sha256("\n".join(sorted(train_hashes)).encode("ascii")).hexdigest()
@@ -189,7 +197,8 @@ def main(argv=None):
                 item["prompt_token_sha256"] = all_prompt_hashes[item["id"]]
             report.update({"protocol": protocol, "exact_overlap": overlap,
                            "model": {"source": args.source, "step": meta.get("step"),
-                                     "checkpoint_id": meta["checkpoint_id"]}})
+                                     "checkpoint_id": meta["checkpoint_id"],
+                                     "run_identity": meta.get("run_identity")}})
             args.output.parent.mkdir(parents=True, exist_ok=True)
             staged = args.output.with_name(f".{args.output.name}.{os.getpid()}.tmp")
             try:
@@ -199,8 +208,11 @@ def main(argv=None):
                 os.replace(staged, args.output)
             finally:
                 staged.unlink(missing_ok=True)
-            print(f"Fixed evaluation: {report['overall']['correct']}/{report['overall']['total']} "
-                  f"({report['overall']['accuracy']:.2%}); report: {args.output}")
+            strict = report["scoring"]["strict"]["overall"]
+            normalized = report["scoring"]["normalized"]["overall"]
+            print(f"Fixed evaluation: strict {strict['correct']}/{strict['total']} "
+                  f"({strict['accuracy']:.2%}), normalized {normalized['correct']}/{normalized['total']} "
+                  f"({normalized['accuracy']:.2%}); report: {args.output}")
         return 0
     finally:
         compute_cleanup()

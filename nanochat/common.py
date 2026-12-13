@@ -6,6 +6,14 @@ import os
 import re
 import logging
 import urllib.request
+import tempfile
+import shutil
+import errno
+from nanochat.offline import configure_offline_environment, offline_enabled, require_local_resource
+from nanochat.disk_preflight import check_free_space
+
+configure_offline_environment()
+
 import torch
 import torch.distributed as dist
 from filelock import FileLock
@@ -88,25 +96,43 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
     file_path = os.path.join(base_dir, filename)
     lock_path = file_path + ".lock"
 
-    if os.path.exists(file_path):
+    if os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
         return file_path
+
+    if offline_enabled():
+        require_local_resource(file_path, description=f"Cached download {filename}")
+        raise FileNotFoundError(f"Cached download {filename} at {file_path} is empty; NANOCHAT_OFFLINE=1")
 
     with FileLock(lock_path):
         # Only a single rank can acquire this lock
         # All other ranks block until it is released
 
         # Recheck after acquiring lock
-        if os.path.exists(file_path):
+        if os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
             return file_path
 
-        # Download the content as bytes
+        # Publish only after the complete response is on the output filesystem.
         print(f"Downloading {url}...")
-        with urllib.request.urlopen(url) as response:
-            content = response.read() # bytes
-
-        # Write to local file
-        with open(file_path, 'wb') as f:
-            f.write(content)
+        staged_path = None
+        try:
+            with urllib.request.urlopen(url) as response:
+                raw_size = response.headers.get("Content-Length")
+                estimated = int(raw_size) if raw_size and raw_size.isdecimal() else 0
+                check_free_space(file_path, estimated, label=f"download {filename}")
+                with tempfile.NamedTemporaryFile(dir=base_dir, prefix=f".{filename}.",
+                                                 suffix=".tmp", delete=False) as stream:
+                    staged_path = stream.name
+                    shutil.copyfileobj(response, stream, length=8 * 1024 * 1024)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            os.replace(staged_path, file_path)
+        except OSError as error:
+            if error.errno == errno.ENOSPC:
+                raise OSError(errno.ENOSPC, f"Disk filled while downloading {filename} to {base_dir}", file_path) from error
+            raise
+        finally:
+            if staged_path is not None and os.path.exists(staged_path):
+                os.unlink(staged_path)
         print(f"Downloaded to {file_path}")
 
         # Run the postprocess function if provided

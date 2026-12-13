@@ -1,6 +1,7 @@
 from dataclasses import asdict
 import hashlib
 import json
+import os
 import pickle
 import shutil
 from types import SimpleNamespace
@@ -268,3 +269,200 @@ def test_migration_requires_trusted_original_for_model_only_legacy_step(tmp_path
     bound_metadata = checkpoint_manager.load_checkpoint(target, 1, "cpu")[2]
     assert bound_metadata["optimizer_ranks"] == []
     assert bound_metadata["tokenizer_migration"] == "operator_confirmed_original"
+
+
+@pytest.mark.parametrize("damage,expected", [
+    ("flipped_model", "model weights do not match"),
+    ("truncated_model", "model weights do not match"),
+    ("missing_model", "cannot verify model"),
+    ("missing_manifest", "missing or invalid v2 checkpoint manifest"),
+    ("bad_manifest_hash", "model weights do not match"),
+])
+def test_v2_rejects_content_and_manifest_damage_before_deserialization(tmp_path, monkeypatch, damage, expected):
+    save(tmp_path, 1, make_tokenizer())
+    meta_path = tmp_path / "meta_000001.json"
+    model_path = tmp_path / "model_000001.pt"
+    if damage == "flipped_model":
+        contents = bytearray(model_path.read_bytes())
+        contents[-1] ^= 1
+        model_path.write_bytes(contents)
+    elif damage == "truncated_model":
+        model_path.write_bytes(model_path.read_bytes()[:-1])
+    elif damage == "missing_model":
+        model_path.unlink()
+    else:
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        if damage == "missing_manifest":
+            del metadata["checkpoint_manifest"]
+        else:
+            metadata["checkpoint_manifest"]["files"][0]["sha256"] = "0" * 64
+        meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    monkeypatch.setattr(checkpoint_manager, "_read_torch", lambda *args: pytest.fail("corrupt files must be rejected before torch.load"))
+    with pytest.raises(checkpoint_manager.CheckpointError, match=expected):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+
+
+@pytest.mark.parametrize("damage,expected", [
+    ("parent_path", "unsafe.*path"),
+    ("nested_path", "unsafe.*path"),
+    ("absolute_path", "unsafe.*path"),
+    ("duplicate_path", "duplicate.*path"),
+    ("missing_rank", "rank set"),
+    ("symbolic_link", "symbolic link"),
+])
+def test_v2_manifest_rejects_unsafe_inventory(tmp_path, damage, expected):
+    save(tmp_path, 1, make_tokenizer(), optimizer={"test": 1})
+    meta_path = tmp_path / "meta_000001.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    files = metadata["checkpoint_manifest"]["files"]
+    if damage == "parent_path":
+        files[0]["path"] = "../outside.pt"
+    elif damage == "nested_path":
+        files[0]["path"] = "subdir/model_000001.pt"
+    elif damage == "absolute_path":
+        files[0]["path"] = "/tmp/outside.pt"
+    elif damage == "duplicate_path":
+        files.append(dict(files[0]))
+    elif damage == "missing_rank":
+        files.pop()
+    else:
+        model = tmp_path / "model_000001.pt"
+        backup = tmp_path / "backup.pt"
+        model.rename(backup)
+        os.symlink(backup, model)
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(checkpoint_manager.CheckpointError, match=expected):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+
+
+def test_v2_selector_distinguishes_model_use_and_exact_resume(tmp_path):
+    tokenizer = make_tokenizer()
+    for step in (1, 2):
+        checkpoint_manager.save_checkpoint(
+            tmp_path, step, {"test_weight": torch.tensor(step)}, {"step": step},
+            {"model_config": asdict(small_config(tokenizer)), "dataloader": {"states": [{"next": step}]}},
+            tokenizer=tokenizer,
+        )
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
+    (tmp_path / "optim_000002_rank0.pt").write_bytes(b"corrupt")
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == 2
+    step, rejected = checkpoint_manager.find_last_step(tmp_path, purpose="resume", return_details=True)
+    assert step == 1 and [item["step"] for item in rejected] == [2]
+    with pytest.raises(checkpoint_manager.CheckpointError, match="optimizer shard.*does not match"):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 2, "cpu")
+    (tmp_path / "model_000002.pt").write_bytes(b"corrupt")
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == 1
+    with pytest.raises(checkpoint_manager.CheckpointError, match="model weights do not match"):
+        checkpoint_manager.load_checkpoint(tmp_path, 2, "cpu")
+
+
+def test_v1_remains_readable_but_is_marked_without_content_hash(tmp_path):
+    save(tmp_path, 1, make_tokenizer(), optimizer={"test": 1})
+    meta_path = tmp_path / "meta_000001.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata["checkpoint_format_version"] = 1
+    del metadata["checkpoint_manifest"]
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    for name in ("model_000001.pt", "optim_000001_rank0.pt"):
+        path = tmp_path / name
+        envelope = torch.load(path, map_location="cpu", weights_only=True)
+        envelope["checkpoint_format_version"] = 1
+        torch.save(envelope, path)
+    _, optimizer, loaded_metadata = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
+    assert optimizer == {"test": 1}
+    assert loaded_metadata["checkpoint_file_integrity"] == "no_file_content_hash"
+    assert checkpoint_manager.find_last_step(tmp_path) == 1
+
+
+def test_v2_manifest_failure_cannot_be_downgraded_to_v1(tmp_path):
+    save(tmp_path, 1, make_tokenizer())
+    meta_path = tmp_path / "meta_000001.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata["checkpoint_format_version"] = 1
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="v1 checkpoint cannot contain a v2 manifest"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+
+
+def test_automatic_model_load_records_fallback_source(tmp_path):
+    tokenizer = make_tokenizer()
+    checkpoint_dir = tmp_path / "d1"
+    weights = GPT(small_config(tokenizer)).state_dict()
+    save(checkpoint_dir, 1, tokenizer, weights=weights)
+    save(checkpoint_dir, 2, tokenizer, weights=weights)
+    (checkpoint_dir / "model_000002.pt").write_bytes(b"broken")
+
+    _, _, metadata = checkpoint_manager.load_model_from_dir(
+        tmp_path, torch.device("cpu"), "eval", model_tag="d1",
+    )
+    selection = metadata["checkpoint_selection"]
+    assert metadata["step"] == selection["selected_step"] == 1
+    assert [entry["step"] for entry in selection["rejected_newer_steps"]] == [2]
+
+
+def test_automatic_selection_does_not_hide_configuration_incompatibility(tmp_path):
+    tokenizer = make_tokenizer()
+    checkpoint_dir = tmp_path / "d1"
+    save(checkpoint_dir, 1, tokenizer)
+    save(checkpoint_dir, 2, tokenizer)
+    meta_path = checkpoint_dir / "meta_000002.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata["model_config"]["vocab_size"] += 1
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    assert checkpoint_manager.find_last_step(checkpoint_dir) == 2
+    with pytest.raises(checkpoint_manager.CheckpointError, match="tokenizer vocab size"):
+        checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1")
+
+
+@pytest.mark.parametrize("link_target", ["directory", "snapshot"])
+def test_tokenizer_symlinks_are_rejected_on_save_and_load(tmp_path, link_target):
+    tokenizer = make_tokenizer()
+    save(tmp_path, 1, tokenizer)
+    tokenizer_dir = tmp_path / "tokenizers"
+    snapshot = tokenizer_dir / f"{checkpoint_manager.tokenizer_sha256(tokenizer)}.json"
+    if link_target == "directory":
+        backup = tmp_path / "snapshot_backup"
+        tokenizer_dir.rename(backup)
+        os.symlink(backup, tokenizer_dir)
+    else:
+        backup = tokenizer_dir / "backup.json"
+        snapshot.rename(backup)
+        os.symlink(backup, snapshot)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="symbolic link"):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="symbolic link"):
+        save(tmp_path, 2, tokenizer)
+    assert not (tmp_path / "meta_000002.json").exists()
+
+
+def test_checkpoint_disk_preflight_rejects_before_writing_step_files(tmp_path, monkeypatch):
+    def reject(path, estimated_bytes, **kwargs):
+        assert path == tmp_path.resolve()
+        assert estimated_bytes > 0
+        raise OSError("simulated insufficient disk space")
+
+    monkeypatch.setattr(checkpoint_manager, "check_free_space", reject)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="disk preflight failed.*insufficient disk space"):
+        save(tmp_path, 1, make_tokenizer(), optimizer={"step": 1})
+    assert not list(tmp_path.glob("model_*.pt"))
+    assert not list(tmp_path.glob("optim_*.pt"))
+    assert not list(tmp_path.glob("meta_*.json"))
+
+
+def test_misassigned_rank_data_state_is_not_selected_for_resume(tmp_path):
+    tokenizer = make_tokenizer()
+    for step in (1, 2):
+        checkpoint_manager.save_checkpoint(
+            tmp_path, step, {"weight": torch.tensor(step)}, {"step": step},
+            {"model_config": asdict(small_config(tokenizer)),
+             "dataloader": {"states": [{"config": {"rank": 0, "world_size": 1}}]}},
+            tokenizer=tokenizer,
+        )
+    meta_path = tmp_path / "meta_000002.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata["dataloader"]["states"][0]["config"]["rank"] = 1
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    with pytest.raises(checkpoint_manager.CheckpointError, match="data state does not match optimizer rank set"):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 2, "cpu")

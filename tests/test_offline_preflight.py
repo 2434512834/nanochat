@@ -1,0 +1,246 @@
+import errno
+import io
+import json
+import sys
+import zipfile
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from nanochat import common
+from nanochat.disk_preflight import check_free_space
+from nanochat.offline import configure_offline_environment, offline_enabled
+from nanochat import offline
+from scripts.base_eval import ensure_core_bundle
+from tasks.common import load_hub_dataset
+from nanochat.tokenizer import RustBPETokenizer
+from nanochat import flash_attention
+
+
+def test_offline_switch_configures_library_network_guards(monkeypatch):
+    assert not offline_enabled({"NANOCHAT_OFFLINE": "0"})
+    assert offline_enabled({"NANOCHAT_OFFLINE": "TRUE"})
+    with pytest.raises(ValueError, match="NANOCHAT_OFFLINE"):
+        offline_enabled({"NANOCHAT_OFFLINE": "tru"})
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    assert configure_offline_environment()
+    assert common.os.environ["HF_HUB_OFFLINE"] == "1"
+    assert common.os.environ["WANDB_MODE"] == "offline"
+
+
+def test_offline_download_uses_cache_and_fails_before_network(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    monkeypatch.setattr(common.urllib.request, "urlopen", lambda _: pytest.fail("network was called"))
+    cache = tmp_path / "cached.zip"
+    cache.write_bytes(b"complete cached bytes")
+    assert common.download_file_with_lock("https://example.test/file", "cached.zip") == str(cache)
+    with pytest.raises(FileNotFoundError, match="NANOCHAT_OFFLINE=1"):
+        common.download_file_with_lock("https://example.test/file", "missing.zip")
+
+
+def test_download_publishes_complete_file_and_discards_failed_stage(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
+
+    def good_response(_):
+        stream = io.BytesIO(b"complete")
+        stream.headers = {"Content-Length": "8"}
+        return stream
+
+    monkeypatch.setattr(common.urllib.request, "urlopen", good_response)
+    assert common.download_file_with_lock("https://example.test/file", "good.bin")
+    assert (tmp_path / "good.bin").read_bytes() == b"complete"
+
+    class FailingResponse(io.BytesIO):
+        headers = {"Content-Length": "100"}
+
+        def read(self, _size=-1):
+            raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(common.urllib.request, "urlopen", lambda _: FailingResponse(b"partial"))
+    with pytest.raises(OSError) as error:
+        common.download_file_with_lock("https://example.test/file", "failed.bin")
+    assert error.value.errno == errno.ENOSPC
+    assert not (tmp_path / "failed.bin").exists()
+    assert not list(tmp_path.glob(".failed.bin.*.tmp"))
+
+
+def test_offline_task_cache_checks_identity_and_missing_shards(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    dataset = tmp_path / "task_data" / "org--toy" / "default" / "train"
+    with pytest.raises(FileNotFoundError, match="manifest.json"):
+        load_hub_dataset("org/toy")
+    dataset.mkdir(parents=True)
+    shard = dataset / "00000.parquet"
+    pq.write_table(pa.table({"answer": ["yes"]}), shard)
+    manifest = {"cache_version": 1, "repo_id": "org/toy", "subset": "default",
+                "split": "train", "files": [shard.name]}
+    (dataset / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert load_hub_dataset("org/toy")[0] == {"answer": "yes"}
+    shard.unlink()
+    with pytest.raises(FileNotFoundError, match="00000.parquet"):
+        load_hub_dataset("org/toy")
+    (dataset / "manifest.json").write_text(json.dumps({**manifest, "repo_id": "other/toy"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="identity mismatch"):
+        load_hub_dataset("org/toy")
+
+
+def test_online_task_download_commits_manifest_after_shards(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
+    sink = io.BytesIO()
+    pq.write_table(pa.table({"answer": ["yes"]}), sink)
+
+    def response(url):
+        payload = b'["https://example.test/shard"]' if url.startswith("https://huggingface.co/api/") else sink.getvalue()
+        stream = io.BytesIO(payload)
+        stream.headers = {"Content-Length": str(len(payload))}
+        return stream
+
+    monkeypatch.setattr("tasks.common.urllib.request.urlopen", response)
+    assert load_hub_dataset("org/toy")[0] == {"answer": "yes"}
+    directory = tmp_path / "task_data" / "org--toy" / "default" / "train"
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cache_version"] == 1 and manifest["files"] == ["00000.parquet"]
+    assert not list(directory.glob(".*.tmp"))
+
+
+def test_cached_eval_archive_extracts_without_network(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    monkeypatch.setattr(common.urllib.request, "urlopen", lambda _: pytest.fail("network was called"))
+    archive = tmp_path / "eval_bundle.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("eval_bundle/core.yaml", "icl_tasks: []\n")
+        stream.writestr("eval_bundle/eval_meta_data.csv", "Eval Task,Random baseline\n")
+        stream.writestr("eval_bundle/eval_data/task.jsonl", "{}\n")
+    directory = ensure_core_bundle()
+    assert (tmp_path / "eval_bundle" / "core.yaml").is_file()
+    assert directory == str(tmp_path / "eval_bundle")
+
+
+def test_tiktoken_cache_miss_is_blocked_offline(monkeypatch):
+    import tiktoken.load as tiktoken_load
+
+    original = tiktoken_load.read_file
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+
+    def fake_get_encoding(_name):
+        return tiktoken_load.read_file("https://example.test/uncached.tiktoken")
+
+    monkeypatch.setattr("nanochat.tokenizer.tiktoken.get_encoding", fake_get_encoding)
+    with pytest.raises(FileNotFoundError, match="NANOCHAT_OFFLINE=1"):
+        RustBPETokenizer.from_pretrained("uncached")
+    assert tiktoken_load.read_file is original
+
+
+def test_offline_fa3_reads_cache_without_hub_probe(monkeypatch):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    monkeypatch.setattr(flash_attention.torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setattr(flash_attention.torch.cuda, "get_device_capability", lambda _device: (8, 9))
+    expected = object()
+
+    def fail_probe(_repo):
+        pytest.fail("has_kernel would contact the Hub")
+
+    fake_kernels = SimpleNamespace(
+        get_kernel=lambda _repo: SimpleNamespace(flash_attn_interface=expected),
+        has_kernel=fail_probe,
+    )
+    monkeypatch.setitem(sys.modules, "kernels", fake_kernels)
+    flash_attention._load_flash_attention_3.cache_clear()
+    try:
+        assert flash_attention._load_flash_attention_3("cuda:0") is expected
+    finally:
+        flash_attention._load_flash_attention_3.cache_clear()
+
+
+def test_disk_preflight_uses_output_mount_and_reports_estimate(monkeypatch, tmp_path):
+    checked = []
+
+    def disk_usage(path):
+        checked.append(path)
+        return SimpleNamespace(free=100)
+
+    monkeypatch.setattr("nanochat.disk_preflight.shutil.disk_usage", disk_usage)
+    target = tmp_path / "new" / "nested" / "out.pt"
+    assert check_free_space(target, 90, reserve_bytes=0)["free_bytes"] == 100
+    assert checked == [tmp_path]
+    with pytest.raises(OSError) as error:
+        check_free_space(target, 90, reserve_bytes=11, label="checkpoint")
+    assert error.value.errno == errno.ENOSPC
+    assert "checkpoint" in str(error.value)
+
+
+def test_preflight_offline_aggregates_independent_missing_resources(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    monkeypatch.setattr(offline, "_fa3_cache_issue", lambda _repo: "FA3 kernel: missing cache")
+    issues = offline.preflight_offline(
+        dataset_paths=[tmp_path / "missing-data"],
+        tokenizer_dir=tmp_path / "tokenizer", need_token_bytes=True,
+        model_paths=[tmp_path / "model.pt"],
+        task_caches=[("org/toy", "default", "train")], core_eval=True,
+        attention_backend="fa3", device_capability=(9, 0), base_dir=tmp_path,
+    )
+    assert len(issues) == 7
+    assert all(any(label in issue for issue in issues) for label in
+               ("dataset", "tokenizer", "model checkpoint", "task", "CORE evaluation", "FA3 kernel"))
+    assert sum("tokenizer" in issue for issue in issues) == 2
+
+
+def test_preflight_offline_accepts_complete_local_resources(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    monkeypatch.setattr(offline, "_fa3_cache_issue", lambda _repo: None)
+    dataset = tmp_path / "dataset"
+    for split in ("train", "val"):
+        directory = dataset / split
+        directory.mkdir(parents=True)
+        pq.write_table(pa.table({"text": ["hello"]}), directory / "one.parquet")
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "tokenizer.pkl").write_bytes(b"tokenizer")
+    (tokenizer / "token_bytes.pt").write_bytes(b"bytes")
+    model = tmp_path / "model.pt"
+    model.write_bytes(b"model")
+    task = tmp_path / "task_data" / "org--toy" / "default" / "train"
+    task.mkdir(parents=True)
+    (task / "00000.parquet").write_bytes(b"shard")
+    (task / "manifest.json").write_text(json.dumps({
+        "cache_version": 1, "repo_id": "org/toy", "subset": "default", "split": "train",
+        "files": ["00000.parquet"],
+    }), encoding="utf-8")
+    archive = tmp_path / "eval_bundle.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("eval_bundle/core.yaml", "icl_tasks: []\n")
+        stream.writestr("eval_bundle/eval_meta_data.csv", "Eval Task,Random baseline\n")
+        stream.writestr("eval_bundle/eval_data/task.jsonl", "{}\n")
+    assert offline.preflight_offline(
+        dataset_paths=[dataset], tokenizer_dir=tokenizer, need_token_bytes=True,
+        model_paths=[model], task_caches=[("org/toy", "default", "train")],
+        core_eval=True, attention_backend="fa3", device_capability=(8, 9), base_dir=tmp_path,
+    ) == []
+
+
+def test_preflight_offline_keeps_online_loading_lazy(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "0")
+    monkeypatch.setattr(offline, "_fa3_cache_issue", lambda _repo: pytest.fail("cache was probed"))
+    assert offline.preflight_offline(dataset_paths=[tmp_path / "missing"],
+                                    core_eval=True, attention_backend="fa3", base_dir=tmp_path) == []
+
+
+def test_fa3_preflight_only_inspects_local_cache(monkeypatch):
+    calls = []
+
+    def install_kernel(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+        raise FileNotFoundError("not cached")
+
+    monkeypatch.setitem(sys.modules, "kernels.utils", SimpleNamespace(install_kernel=install_kernel))
+    assert "no compatible local cache" in offline._fa3_cache_issue("org/kernel")
+    assert calls == [("org/kernel", {"revision": "main", "local_files_only": True})]

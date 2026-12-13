@@ -45,6 +45,51 @@ def test_zero_generation_budget_checks_prompt_without_model_forward():
         policy.check_request(5, 0)
 
 
+def test_product_limit_still_counts_last_emitted_token():
+    loaded = model(long_window=4, rope=4, kv_max=4)
+    policy = resolve_context_policy(loaded.config)
+    policy.check_request(3, 1, model=loaded)
+    # The model could process four positions and predict one more token, but
+    # the product policy deliberately limits the complete sequence to four.
+    with pytest.raises(ValueError, match="above context limit"):
+        policy.check_request(4, 1, model=loaded)
+
+
+def test_generation_physical_capacity_excludes_last_emitted_token():
+    loaded = model(long_window=7, rope=7, kv_max=7)
+    policy = resolve_context_policy(loaded.config, validation_mode=True, candidate_max_len=8)
+    # Five prompt tokens and three emitted tokens form an eight-token output,
+    # but the model processes only seven positions to produce that output.
+    policy.check_request(5, 3, model=loaded)
+    with pytest.raises(ValueError, match="cos capacity"):
+        policy.check_sequence_len(8, model=loaded)
+
+
+def test_final_left_window_counts_current_position():
+    loaded = model(long_window=7, rope=8, kv_max=8)
+    policy = resolve_context_policy(loaded.config, validation_mode=True, candidate_max_len=8)
+    policy.check_sequence_len(8, model=loaded)  # seven earlier keys plus the current query
+    loaded.window_sizes[-1] = (6, 0)
+    with pytest.raises(ValueError, match="full-attention window"):
+        policy.check_sequence_len(8, model=loaded)
+
+
+@pytest.mark.parametrize(
+    ("restricted", "message"),
+    [
+        ({"rope": 7}, "cos capacity"),
+        ({"kv_max": 7}, "KV cache capacity"),
+        ({"long_window": 6}, "full-attention window"),
+    ],
+)
+def test_generation_rejects_when_processed_length_exceeds_capacity(restricted, message):
+    settings = {"long_window": 9, "rope": 9, "kv_max": 9, **restricted}
+    loaded = model(**settings)
+    policy = resolve_context_policy(loaded.config, validation_mode=True, candidate_max_len=9)
+    with pytest.raises(ValueError, match=message):
+        policy.check_request(6, 3, model=loaded)  # nine emitted-sequence tokens, eight processed
+
+
 def test_unvalidated_metadata_cannot_raise_default_limit():
     with pytest.raises(ValueError, match="matching validated"):
         resolve_context_policy(model().config, {"context_policy": {

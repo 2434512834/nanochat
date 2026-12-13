@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 import pyarrow.parquet as pq
 from filelock import FileLock
+from nanochat.disk_preflight import check_free_space
 
 from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
 from data.parquet.quality import (
@@ -659,6 +660,10 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
     for plan in plans:
         if plan.path.is_dir() and output.is_relative_to(plan.path):
             raise ValueError(f"Output directory is inside dataset input: {plan.path}")
+    # Staging and duplicate filtering can temporarily retain multiple copies.
+    # This is an estimate; an actual ENOSPC still fails the staged conversion.
+    source_bytes = sum(path.stat().st_size for plan in plans for _, path in plan.files)
+    check_free_space(output, source_bytes * 3, label="dataset conversion and temporary shards")
     output.mkdir(parents=True, exist_ok=True)
     _check_destinations(plans, output)
 

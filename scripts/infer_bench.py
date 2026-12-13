@@ -36,6 +36,7 @@ Examples:
 
 import argparse
 import json
+import math
 import time
 import torch
 
@@ -53,34 +54,111 @@ def weight_bytes(model):
     """Bytes of parameters as stored (each decode step reads all of them)."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
-def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
-    """Run one timed generation. Returns dict of measurements."""
-    device = engine.model.get_device()
-    torch.cuda.reset_peak_memory_stats(device)
-    torch.cuda.synchronize(device)
+def percentile(values, fraction):
+    """Linearly interpolated percentile, or None when no decode step exists."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = (len(ordered) - 1) * fraction
+    lower = math.floor(index)
+    upper = math.ceil(index)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (index - lower)
 
-    generator = engine.generate(prompt_tokens, num_samples=batch_size,
-                                max_tokens=decode_tokens, temperature=temperature)
-    # The first next() runs the batch=1 prefill, the KV cache replication to
-    # batch_size rows, and samples the first token: that is the TTFT.
+
+def _count_step(step, counts, finish_reasons):
+    for row, active in enumerate(step.active_mask):
+        if not active:
+            continue
+        counts["valid_output_tokens"] += 1
+        counts["sampled_tokens" if step.token_masks[row] == 1 else "forced_tokens"] += 1
+        reason = step.finish_reason[row]
+        if reason in ("eos", "bos"):
+            # The terminal token is a valid model output but not displayed text.
+            counts["terminal_tokens"] += 1
+        else:
+            counts["visible_output_tokens"] += 1
+        if reason is not None:
+            finish_reasons[row] = reason
+
+
+def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature,
+                   *, mode="natural"):
+    """Measure one full request, including the first token and early exits."""
+    if decode_tokens < 1:
+        raise ValueError("decode_tokens must be positive for an inference benchmark")
+    if mode not in ("natural", "fixed"):
+        raise ValueError("mode must be natural or fixed")
+    device = engine.model.get_device()
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+
+    generator = engine.generate_steps(
+        prompt_tokens, num_samples=batch_size, max_tokens=decode_tokens,
+        temperature=temperature, stop_on_terminal=(mode == "natural"),
+        enable_tools=(mode == "natural"),
+    )
+    counts = dict(valid_output_tokens=0, visible_output_tokens=0,
+                  terminal_tokens=0, sampled_tokens=0, forced_tokens=0)
+    finish_reasons = [None] * batch_size
+    # The first next() includes prefill, any cache replication, and sampling.
     t_start = time.perf_counter()
-    next(generator)
+    first_step = next(generator)
     torch.cuda.synchronize(device)
     ttft = time.perf_counter() - t_start
+    _count_step(first_step, counts, finish_reasons)
 
-    # Every subsequent next() is one decode step for all rows.
+    # Time each later frame; completed rows are excluded from the useful token count.
     step_times = []
+    decode_valid_tokens = 0
+    frames = 1
     while True:
         t0 = time.perf_counter()
         try:
-            next(generator)
+            step = next(generator)
         except StopIteration:
             break
         torch.cuda.synchronize(device)
         step_times.append(time.perf_counter() - t0)
+        decode_valid_tokens += sum(step.active_mask)
+        frames += 1
+        _count_step(step, counts, finish_reasons)
 
-    peak_vram = torch.cuda.max_memory_allocated(device)
-    return dict(ttft=ttft, step_times=step_times, peak_vram=peak_vram)
+    torch.cuda.synchronize(device)
+    request_time = time.perf_counter() - t_start
+    return dict(
+        mode=mode, ttft=ttft, request_time=request_time,
+        step_times=step_times, frames=frames,
+        decode_valid_tokens=decode_valid_tokens,
+        finish_reasons=finish_reasons, **counts,
+        peak_vram_allocated=torch.cuda.max_memory_allocated(device),
+        peak_vram_reserved=torch.cuda.max_memory_reserved(device),
+    )
+
+
+def bench_prefill_forward(engine, prompt_tokens):
+    """Time the actual Engine prefill model.forward with CUDA events."""
+    device = engine.model.get_device()
+    recorded = []
+
+    def observe(run_forward):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        logits = run_forward()
+        end.record()
+        recorded.append((start, end))
+        return logits
+
+    generator = engine.generate_steps(
+        prompt_tokens, num_samples=1, max_tokens=1, temperature=0.0,
+        prefill_observer=observe,
+    )
+    next(generator)
+    generator.close()
+    torch.cuda.synchronize(device)
+    if len(recorded) != 1:
+        raise RuntimeError("Engine must execute exactly one measured prefill forward")
+    return recorded[0][0].elapsed_time(recorded[0][1]) / 1000
 
 def build_prompt(tokenizer, num_tokens):
     """A natural-language prompt of exactly num_tokens tokens (random ids would
@@ -105,8 +183,18 @@ def main():
     parser.add_argument("--prompt-tokens", type=int, default=2048, help="Prompt length for prefill")
     parser.add_argument("--decode-tokens", type=int, default=256, help="Tokens to generate per row")
     parser.add_argument("--batch-sizes", type=str, default="1,8,32,128", help="Comma-separated decode batch sizes")
+    parser.add_argument("--mode", choices=("natural", "fixed", "both"), default="both",
+                        help="Natural completion, synthetic fixed-step decode, or both")
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     args = parser.parse_args()
+    if args.prompt_tokens < 1 or args.decode_tokens < 1 or args.temperature < 0:
+        parser.error("prompt-tokens and decode-tokens must be positive; temperature must be non-negative")
+    try:
+        batch_sizes = [int(value) for value in args.batch_sizes.split(",")]
+    except ValueError:
+        parser.error("batch-sizes must be a comma-separated list of positive integers")
+    if not batch_sizes or any(batch_size < 1 for batch_size in batch_sizes):
+        parser.error("batch-sizes must be a comma-separated list of positive integers")
 
     device_type = autodetect_device_type()
     assert device_type == "cuda", "infer_bench currently assumes a CUDA GPU (for timing and VRAM measurement)"
@@ -121,11 +209,14 @@ def main():
     config = model.config
     engine = Engine(model, tokenizer)
 
-    # Clamp the prompt so prompt + decode fits in the training context
-    max_prompt = config.sequence_len - args.decode_tokens
+    # Respect the checkpoint's selected runtime context policy.
+    context_limit = engine.context_policy.runtime_max_len
+    max_prompt = context_limit - args.decode_tokens
+    if max_prompt < 1:
+        parser.error(f"decode-tokens must leave room for a prompt within context limit {context_limit}")
     prompt_len = min(args.prompt_tokens, max_prompt)
     if prompt_len < args.prompt_tokens:
-        print(f"note: clamping prompt to {prompt_len} tokens so prompt+decode fits sequence_len={config.sequence_len}")
+        print(f"note: clamping prompt to {prompt_len} tokens so prompt+decode fits context limit {context_limit}")
     prompt_tokens = build_prompt(tokenizer, prompt_len)
 
     # ------------------------------------------------------------------------
@@ -158,7 +249,7 @@ def main():
     print(f"KV cache: {kv_store:,} bytes/token stored | {kv_read:,} bytes read/step at context {context_mid} "
           f"(window pattern {config.window_pattern})")
     print(f"Theoretical decode ceiling at batch 1: {ceiling_bs1:,.0f} tok/s | "
-          f"max ~{max_rows:,} full-context rows in VRAM")
+          f"KV-only upper bound ~{max_rows:,} full-context rows (excludes runtime overhead)")
     print("=" * 100)
 
     # Everything printed above also goes into the final JSON line for scripts
@@ -183,65 +274,95 @@ def main():
         "prompt_tokens": prompt_len,
         "decode_tokens": args.decode_tokens,
         "temperature": args.temperature,
+        "mode": args.mode,
         "sweep": [],
     }
 
     # ------------------------------------------------------------------------
-    # Prefill measurement: batch 1, a single decode step, so TTFT ~= prefill time.
-    # Prefill is compute-bound, so MFU (not MBU) is its distance from the roofline.
-    bench_generate(engine, prompt_tokens, 1, 2, args.temperature) # warmup
-    prefill_result = bench_generate(engine, prompt_tokens, 1, 2, args.temperature)
-    prefill_time = prefill_result["ttft"]
-    prefill_mfu = 100 * model.estimate_prefill_flops(prompt_len) / prefill_time / peak_flops
+    # Pure prefill: CUDA events bracket only the Engine's actual prompt forward.
+    # TTFT is measured separately below, without an observer or its event overhead.
+    bench_prefill_forward(engine, prompt_tokens) # warmup
+    prefill_time = bench_prefill_forward(engine, prompt_tokens)
+    prefill_flops = model.estimate_prefill_flops(prompt_len, logits_mode="last")
+    prefill_mfu = (100 * prefill_flops / prefill_time / peak_flops
+                   if peak_flops != float("inf") else None)
     prefill_tok_per_sec = prompt_len / prefill_time
-    print(f"Prefill (batch 1, {prompt_len} tokens): {prefill_tok_per_sec:,.0f} tok/s | MFU {prefill_mfu:.1f}%")
+    mfu_text = "n/a" if prefill_mfu is None else f"{prefill_mfu:.1f}%"
+    print(f"Pure prefill forward GPU time (batch 1, {prompt_len} tokens): "
+          f"{prefill_time*1e3:.2f} ms | {prefill_tok_per_sec:,.0f} tok/s | MFU {mfu_text}")
     payload["prefill"] = {
         "tok_per_sec": round(prefill_tok_per_sec, 1),
-        "mfu_percent": round(prefill_mfu, 2),
-        "time_sec": round(prefill_time, 6),
+        "mfu_percent": round(prefill_mfu, 2) if prefill_mfu is not None else None,
+        "gpu_forward_sec": round(prefill_time, 6),
+        "estimated_flops": prefill_flops,
     }
 
     # ------------------------------------------------------------------------
     # Measured sweep over batch sizes. Decode reads all weights + KV every step:
     # MBU is the distance from the bandwidth roofline (binds at small batch),
     # MFU the distance from the compute roofline (binds at large batch).
-    batch_sizes = [int(b) for b in args.batch_sizes.split(",")]
-    header = f"{'batch':>6} {'TTFT ms':>9} {'TPOT ms':>9} {'tok/s':>10} {'MBU %':>7} {'MFU %':>7} {'VRAM GiB':>9} {'steps':>6}"
+    modes = ("natural", "fixed") if args.mode == "both" else (args.mode,)
+    if "fixed" in modes:
+        print("note: fixed mode ignores terminal tokens and tools; its throughput is synthetic, not user-visible output")
+    header = (f"{'mode':>7} {'batch':>6} {'TTFT ms':>9} {'P50 ms':>8} {'P95 ms':>8} "
+              f"{'full ms':>9} {'valid/s':>9} {'decode/s':>9} {'VRAM GiB':>9} {'frames':>6}")
     print(header)
     print("-" * len(header))
     for batch_size in batch_sizes:
-        # warmup (cublas autotune, allocator warm, attention kernels)
-        bench_generate(engine, prompt_tokens, batch_size, 8, args.temperature)
-        # timed run
-        result = bench_generate(engine, prompt_tokens, batch_size, args.decode_tokens, args.temperature)
-        step_times = result["step_times"]
-        num_steps = len(step_times)
-        if num_steps == 0:
-            print(f"{batch_size:>6}  all rows terminated during warmup?! skipping")
-            continue
-        tpot = sorted(step_times)[num_steps // 2] # median decode step time
-        tok_per_sec = batch_size * num_steps / sum(step_times)
-        # MBU: bytes each decode step must move, over what the GPU can move
-        bytes_per_step = w_bytes + batch_size * kv_read
-        mbu = 100 * (bytes_per_step / tpot) / peak_bw
-        # MFU: FLOPs each decode step must do, over what the GPU can do
-        flops_per_step = batch_size * model.estimate_decode_flops(context_mid)
-        mfu = 100 * (flops_per_step / tpot) / peak_flops
-        vram_gib = result["peak_vram"] / 2**30
-        note = "" if num_steps == args.decode_tokens - 1 else f" (early stop @ {num_steps})"
-        print(f"{batch_size:>6} {result['ttft']*1e3:>9.1f} {tpot*1e3:>9.2f} {tok_per_sec:>10,.0f} "
-              f"{mbu:>7.1f} {mfu:>7.2f} {vram_gib:>9.2f} {num_steps:>6}{note}")
-        payload["sweep"].append({
-            "batch_size": batch_size,
-            "ttft_sec": round(result["ttft"], 6), # microsecond resolution, plenty for wall clock
-            "tpot_sec": round(tpot, 6),
-            "tok_per_sec": round(tok_per_sec, 1),
-            "mbu_percent": round(mbu, 2),
-            "mfu_percent": round(mfu, 4), # decode MFU is tiny at small batch, keep the signal
-
-            "peak_vram_bytes": result["peak_vram"],
-            "decode_steps": num_steps,
-        })
+        for mode in modes:
+            # Warm up each mode independently before timing its full request.
+            bench_generate(engine, prompt_tokens, batch_size, min(8, args.decode_tokens),
+                           args.temperature, mode=mode)
+            result = bench_generate(engine, prompt_tokens, batch_size, args.decode_tokens,
+                                    args.temperature, mode=mode)
+            step_times = result["step_times"]
+            p50 = percentile(step_times, 0.50)
+            p95 = percentile(step_times, 0.95)
+            valid_tps = result["valid_output_tokens"] / result["request_time"]
+            decode_tps = (result["decode_valid_tokens"] / sum(step_times)
+                          if step_times else None)
+            bytes_per_step = w_bytes + batch_size * kv_read
+            mbu = (100 * (bytes_per_step / p50) / peak_bw
+                   if p50 and peak_bw != float("inf") else None)
+            flops_per_step = batch_size * model.estimate_decode_flops(context_mid)
+            mfu = (100 * (flops_per_step / p50) / peak_flops
+                   if p50 and peak_flops != float("inf") else None)
+            p50_text = "n/a" if p50 is None else f"{p50*1e3:.2f}"
+            p95_text = "n/a" if p95 is None else f"{p95*1e3:.2f}"
+            decode_text = "n/a" if decode_tps is None else f"{decode_tps:,.0f}"
+            vram_gib = result["peak_vram_allocated"] / 2**30
+            note = "" if result["frames"] == args.decode_tokens else " (early stop)"
+            print(f"{mode:>7} {batch_size:>6} {result['ttft']*1e3:>9.1f} "
+                  f"{p50_text:>8} {p95_text:>8} {result['request_time']*1e3:>9.1f} "
+                  f"{valid_tps:>9,.0f} {decode_text:>9} {vram_gib:>9.2f} "
+                  f"{result['frames']:>6}{note}")
+            payload["sweep"].append({
+                "mode": mode,
+                "batch_size": batch_size,
+                "ttft_sec": round(result["ttft"], 6),
+                "request_sec": round(result["request_time"], 6),
+                "tpot_p50_sec": round(p50, 6) if p50 is not None else None,
+                "tpot_p95_sec": round(p95, 6) if p95 is not None else None,
+                "valid_output_tokens": result["valid_output_tokens"],
+                "visible_output_tokens": (result["visible_output_tokens"]
+                                          if mode == "natural" else None),
+                "terminal_tokens": result["terminal_tokens"],
+                "sampled_tokens": result["sampled_tokens"],
+                "forced_tokens": result["forced_tokens"],
+                "finish_reasons": result["finish_reasons"],
+                "valid_output_tok_per_sec": round(valid_tps, 1),
+                "visible_output_tok_per_sec": (round(
+                    result["visible_output_tokens"] / result["request_time"], 1)
+                    if mode == "natural" else None),
+                "decode_valid_tok_per_sec": round(decode_tps, 1) if decode_tps is not None else None,
+                "mbu_percent": round(mbu, 2) if mbu is not None else None,
+                "mfu_percent": round(mfu, 4) if mfu is not None else None,
+                "peak_vram_allocated_bytes": result["peak_vram_allocated"],
+                "peak_vram_reserved_bytes": result["peak_vram_reserved"],
+                "frames": result["frames"],
+                "decode_steps": len(step_times),
+                "synthetic": mode == "fixed",
+            })
 
     # The last line of stdout is the machine-readable version of the whole run
     print("-" * len(header))

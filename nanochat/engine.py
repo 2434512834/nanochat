@@ -17,6 +17,7 @@ import signal
 import warnings
 from contextlib import contextmanager
 from collections import deque
+from dataclasses import dataclass
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
 from nanochat.context_policy import resolve_context_policy
@@ -126,7 +127,8 @@ class KVCache:
                 or self.cache_seqlens.device != self.k_cache.device):
             raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
         pos = int(self.cache_seqlens[0].item())
-        if not bool(torch.all(self.cache_seqlens == pos)) or not 0 <= pos <= self.max_seq_len:
+        if ((self.batch_size > 1 and not bool(torch.all(self.cache_seqlens == pos)))
+                or not 0 <= pos <= self.max_seq_len):
             raise ValueError("KV cache positions must be equal and within capacity")
         return pos
 
@@ -142,9 +144,20 @@ class KVCache:
         """Return (k_cache, v_cache) views for a specific layer."""
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
 
-    def advance(self, num_tokens):
+    def advance(self, num_tokens, *, _validated_pos=None):
         """Advance the cache position by num_tokens."""
-        self.check_capacity(num_tokens)
+        if _validated_pos is None:
+            self.check_capacity(num_tokens)
+        else:
+            # GPT validated the device positions once before any layer wrote.
+            # All layers share this position until the final layer advances it.
+            if (isinstance(num_tokens, bool) or not isinstance(num_tokens, int)
+                    or num_tokens < 0):
+                raise ValueError("num_tokens must be a non-negative integer")
+            if (isinstance(_validated_pos, bool) or not isinstance(_validated_pos, int)
+                    or not 0 <= _validated_pos <= self.max_seq_len
+                    or _validated_pos + num_tokens > self.max_seq_len):
+                raise ValueError("Validated KV cache position exceeds capacity")
         self.cache_seqlens += num_tokens
 
     def prefill(self, other):
@@ -205,6 +218,19 @@ class RowState:
         self.in_python_block = False # Whether we are inside a python block
         self.python_expr_tokens = [] # Tokens of the current python expression
         self.completed = False # Whether this row has completed generation
+        self.generated_count = 0
+
+
+@dataclass(frozen=True)
+class GenerationStep:
+    """One generation step; only rows marked active_mask contain valid output."""
+
+    token_ids: list[int]
+    token_masks: list[int]
+    active_mask: list[bool]
+    next_active: list[bool]
+    finish_reason: list[str | None]
+    generated_count: list[int]
 
 class Engine:
 
@@ -214,14 +240,29 @@ class Engine:
         self.context_policy = context_policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
 
     @torch.inference_mode()
-    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
-        """Same as generate, but does single prefill and then clones the KV cache."""
+    def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
+                       top_k=None, seed=42, *, prefill_observer=None,
+                       stop_on_terminal=True, enable_tools=True):
+        """Generate structured steps from one prompt and ``num_samples`` candidates.
+
+        ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
+        benchmark mode. It must not be used to report user-visible throughput.
+        The optional observer wraps exactly the prompt forward and returns logits.
+        """
         if not isinstance(tokens, list) or not tokens or any(isinstance(t, bool) or not isinstance(t, int) for t in tokens):
             raise ValueError("tokens must be a non-empty list of integers")
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
             raise ValueError("num_samples must be a positive integer")
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
             raise ValueError("max_tokens must be a non-negative integer or None")
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        if prefill_observer is not None and not callable(prefill_observer):
+            raise TypeError("prefill_observer must be callable")
+        if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
+            raise TypeError("stop_on_terminal and enable_tools must be bool")
+        if not stop_on_terminal and enable_tools:
+            raise ValueError("fixed-step generation must disable tools")
         if max_tokens is None:
             max_tokens = self.context_policy.runtime_max_len - len(tokens)
             if max_tokens <= 0:
@@ -244,64 +285,76 @@ class Engine:
         assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
         bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
 
-        # 1) Run a batch 1 prefill of the prompt tokens
+        # Prefill a single prompt. A single candidate reuses this cache for
+        # decode; multiple candidates only copy the prompt if they continue.
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
         kv_cache_prefill = KVCache(
             batch_size=1,
-            seq_len=len(tokens),
+            seq_len=len(tokens) + max_tokens - 1 if num_samples == 1 else len(tokens),
             device=device,
             dtype=dtype,
             **kv_model_kwargs,
         )
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
-        logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
+        prefill_calls = 0
+
+        def forward_prefill():
+            nonlocal prefill_calls
+            if prefill_calls:
+                raise RuntimeError("prefill_observer may run the prompt forward only once")
+            prefill_calls += 1
+            return self.model.forward(ids, kv_cache=kv_cache_prefill, logits_mode="last")
+
+        logits = (forward_prefill() if prefill_observer is None
+                  else prefill_observer(forward_prefill))
+        if prefill_calls != 1:
+            raise RuntimeError("prefill_observer must run the prompt forward exactly once")
         logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
+        kv_cache_decode = kv_cache_prefill if num_samples == 1 else None
 
-        # 2) Replicate the KV cache for each sample/row
-        kv_length_hint = len(tokens) + max_tokens
-        kv_cache_decode = KVCache(
-            batch_size=num_samples,
-            seq_len=kv_length_hint,
-            device=device,
-            dtype=dtype,
-            **kv_model_kwargs,
-        )
-        kv_cache_decode.prefill(kv_cache_prefill)
-        del kv_cache_prefill # no need to keep this memory around
-
-        # 3) Initialize states for each sample
+        # One row state per candidate. The cache can still have fixed B while
+        # completed rows are logically frozen; batch compaction is separate.
         row_states = [RowState(tokens.copy()) for _ in range(num_samples)]
+        while any(not state.completed for state in row_states):
+            active_mask = [not state.completed for state in row_states]
+            sample_rows = [i for i, state in enumerate(row_states)
+                           if active_mask[i] and not (enable_tools and state.forced_tokens)]
+            sampled_tokens = {}
+            samples = None
+            if sample_rows:
+                sample_logits = logits if len(sample_rows) == num_samples else logits[sample_rows]
+                samples = sample_next_token(sample_logits, rng, temperature, top_k)
+                sampled_tokens = dict(zip(sample_rows, samples[:, 0].tolist()))
 
-        # 4) Main generation loop
-        num_generated = 0
-        while True:
-            # Stop condition: we've reached max tokens
-            if max_tokens is not None and num_generated >= max_tokens:
-                break
-            # Stop condition: all rows are completed
-            if all(state.completed for state in row_states):
-                break
-
-            # Sample the next token for each row
-            next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
-            sampled_tokens = next_ids[:, 0].tolist()
-
-            # Process each row: choose the next token, update state, optional tool use
-            token_column = [] # contains the next token id along each row
-            token_masks = [] # contains the mask (was it sampled (1) or forced (0)?) along each row
+            # A fixed B still needs valid token ids for completed rows. Their
+            # values are placeholders, not generation output.
+            token_column = [assistant_end] * num_samples
+            token_masks = [0] * num_samples
+            finish_reason = [None] * num_samples
             for i, state in enumerate(row_states):
-                # Select the next token in this row
-                is_forced = len(state.forced_tokens) > 0 # are there tokens waiting to be forced in deque?
-                token_masks.append(0 if is_forced else 1) # mask is 0 if forced, 1 if sampled
+                if not active_mask[i]:
+                    continue
+                is_forced = enable_tools and bool(state.forced_tokens)
                 next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
-                token_column.append(next_token)
-                # Update the state of this row to include the next token
+                token_column[i] = next_token
+                token_masks[i] = 0 if is_forced else 1
                 state.current_tokens.append(next_token)
-                # On <|assistant_end|> or <|bos|>, mark the row as completed
-                if next_token == assistant_end or next_token == bos:
+                state.generated_count += 1
+
+                if stop_on_terminal and next_token == assistant_end:
+                    finish_reason[i] = "eos"
+                elif stop_on_terminal and next_token == bos:
+                    finish_reason[i] = "bos"
+                elif state.generated_count >= max_tokens:
+                    finish_reason[i] = "length"
+
+                if finish_reason[i] is not None:
                     state.completed = True
-                # Handle tool logic
+                    state.forced_tokens.clear()
+                    continue
+                if not enable_tools:
+                    continue
                 if next_token == python_start:
                     state.in_python_block = True
                     state.python_expr_tokens = []
@@ -319,46 +372,55 @@ class Engine:
                 elif state.in_python_block:
                     state.python_expr_tokens.append(next_token)
 
-            # Yield the token column
-            yield token_column, token_masks
-            num_generated += 1
-
-            if num_generated >= max_tokens or all(state.completed for state in row_states):
+            next_active = [not state.completed for state in row_states]
+            yield GenerationStep(
+                token_column, token_masks, active_mask, next_active, finish_reason,
+                [state.generated_count for state in row_states],
+            )
+            if not any(next_active):
                 break
 
-            # Prepare logits for next iteration
-            ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
-            logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
+            # Sampling the first token changes no cache state. Only now do we
+            # replicate the prompt prefix for candidates that will decode.
+            if kv_cache_decode is None:
+                kv_cache_decode = KVCache(
+                    batch_size=num_samples,
+                    seq_len=len(tokens) + max_tokens - 1,
+                    device=device,
+                    dtype=dtype,
+                    **kv_model_kwargs,
+                )
+                kv_cache_decode.prefill(kv_cache_prefill)
+                del kv_cache_prefill
+            # The common path has no forced or inactive row: keep the sampled
+            # token tensor on-device instead of uploading its Python copy.
+            ids = (samples if len(sample_rows) == num_samples else
+                   torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1))
+            logits = self.model.forward(ids, kv_cache=kv_cache_decode, logits_mode="last")[:, -1, :]
 
     def generate_batch(self, tokens, num_samples=1, **kwargs):
         """
         Non-streaming batch generation that just returns the final token sequences.
         Returns a list of token sequences (list of lists of ints).
-        Terminal tokens (assistant_end, bos) are not included in the results.
+        Terminal tokens (assistant_end, bos) are omitted when they end a row.
         """
-        assistant_end = self.tokenizer.encode_special("<|assistant_end|>")
-        bos = self.tokenizer.get_bos_token_id()
         results = [tokens.copy() for _ in range(num_samples)]
         masks = [[0] * len(tokens) for _ in range(num_samples)]
-        completed = [False] * num_samples
-        for token_column, token_masks in self.generate(tokens, num_samples, **kwargs):
-            for i, (token, mask) in enumerate(zip(token_column, token_masks)):
-                if not completed[i]:
-                    if token == assistant_end or token == bos:
-                        completed[i] = True
-                    else:
-                        results[i].append(token)
-                        masks[i].append(mask)
-            # Stop if all rows are completed
-            if all(completed):
-                break
+        for step in self.generate_steps(tokens, num_samples, **kwargs):
+            for i, (token, mask) in enumerate(zip(step.token_ids, step.token_masks)):
+                if not step.active_mask[i]:
+                    continue
+                if step.finish_reason[i] in ("eos", "bos"):
+                    continue
+                results[i].append(token)
+                masks[i].append(mask)
         return results, masks
 
 
 if __name__ == "__main__":
     """
     Quick inline test to make sure that the naive/slow model.generate function
-    is equivalent to the faster Engine.generate function here.
+    is equivalent to the faster Engine.generate_steps function here.
     """
     import argparse
     import time
@@ -395,11 +457,13 @@ if __name__ == "__main__":
     # generate tokens with Engine
     generated_tokens = []
     engine = Engine(model, tokenizer)
-    stream = engine.generate(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
+    stream = engine.generate_steps(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
     torch.cuda.synchronize()
     t0 = time.time()
-    for token_column, token_masks in stream:
-        token = token_column[0] # only print out the first row
+    for step in stream:
+        if not step.active_mask[0]:
+            continue
+        token = step.token_ids[0] # only print out the first row
         generated_tokens.append(token)
         chunk = tokenizer.decode([token])
         print(chunk, end="", flush=True)

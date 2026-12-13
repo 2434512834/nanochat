@@ -6,6 +6,7 @@ python -m pytest tests/test_engine.py -v
 
 import pytest
 import torch
+import nanochat.engine as engine_module
 from nanochat.engine import KVCache, Engine
 from dataclasses import dataclass
 
@@ -37,7 +38,7 @@ class MockModel:
     def get_device(self):
         return self._device
 
-    def forward(self, ids, kv_cache=None):
+    def forward(self, ids, kv_cache=None, logits_mode="all"):
         """Return uniform logits so sampling is spread across vocab."""
         B, T = ids.shape
         # With FA3, flash_attn_with_kvcache updates cache in-place and we advance position
@@ -45,7 +46,7 @@ class MockModel:
             kv_cache.advance(T)
         # Uniform logits -> equal probability for all tokens
         logits = torch.zeros(B, T, self.vocab_size)
-        return logits
+        return logits[:, -1:, :] if logits_mode == "last" else logits
 
 
 class CountingModel(MockModel):
@@ -57,14 +58,14 @@ class CountingModel(MockModel):
         self.config.sequence_len = sequence_len
         self.forward_lengths = []
 
-    def forward(self, ids, kv_cache=None):
+    def forward(self, ids, kv_cache=None, logits_mode="all"):
         B, T = ids.shape
         self.forward_lengths.append(T)
         if kv_cache is not None:
             kv_cache.advance(T)
         logits = torch.full((B, T, self.vocab_size), -100.0)
         logits[..., self.next_token] = 100.0
-        return logits
+        return logits[:, -1:, :] if logits_mode == "last" else logits
 
 
 class ByteTokenizer:
@@ -278,15 +279,15 @@ def test_multi_sample_first_token_diversity():
 
     # Collect the first generated token from each sample
     first_tokens = []
-    gen = engine.generate(
+    gen = engine.generate_steps(
         prompt_tokens,
         num_samples=num_samples,
         max_tokens=1,  # We only need the first token
         temperature=1.0,
         seed=42,
     )
-    for token_column, token_masks in gen:
-        first_tokens = token_column  # This is the first (and only) yield
+    for step in gen:
+        first_tokens = step.token_ids  # This is the first (and only) yield
 
     # With uniform distribution and 16 samples, they should NOT all be identical
     # If they are all identical, the bug exists (broadcasting instead of sampling)
@@ -344,7 +345,7 @@ def test_zero_tokens_skips_cache_allocation_and_forward(monkeypatch):
         raise AssertionError("max_tokens=0 must not allocate a KV cache")
 
     monkeypatch.setattr("nanochat.engine.KVCache", fail_if_allocated)
-    assert list(engine.generate(prompt, max_tokens=0)) == []
+    assert list(engine.generate_steps(prompt, max_tokens=0)) == []
     assert model.forward_lengths == []
     assert engine.generate_batch(prompt, max_tokens=0) == ([prompt], [[0, 0]])
     assert model.forward_lengths == []
@@ -359,7 +360,7 @@ def test_explicit_generation_budget_rejected_before_cache_or_forward(monkeypatch
 
     monkeypatch.setattr("nanochat.engine.KVCache", fail_if_allocated)
     with pytest.raises(ValueError, match="above context limit"):
-        list(engine.generate([261, 72, 73], max_tokens=2))
+        list(engine.generate_steps([261, 72, 73], max_tokens=2))
     assert model.forward_lengths == []
 
 
@@ -367,7 +368,7 @@ def test_zero_budget_oversized_prompt_is_rejected_before_forward():
     model = CountingModel(sequence_len=2)
     engine = Engine(model, ByteTokenizer())
     with pytest.raises(ValueError, match="above context limit"):
-        list(engine.generate([261, 72, 73], max_tokens=0))
+        list(engine.generate_steps([261, 72, 73], max_tokens=0))
     assert model.forward_lengths == []
 
 
@@ -383,7 +384,7 @@ def test_stream_exhaustion_does_not_decode_after_last_token(max_tokens, next_tok
     model = CountingModel(next_token=next_token)
     engine = Engine(model, ByteTokenizer())
 
-    columns = list(engine.generate([261, 72], max_tokens=max_tokens, temperature=0.0))
+    columns = list(engine.generate_steps([261, 72], max_tokens=max_tokens, temperature=0.0))
 
     assert len(columns) == (1 if next_token == 260 else max_tokens)
     assert model.forward_lengths == expected_lengths
@@ -394,9 +395,9 @@ def test_default_generation_budget_stops_unterminated_stream():
     engine = Engine(model, ByteTokenizer())
     prompt = [261, 72]
 
-    columns = list(engine.generate(prompt, max_tokens=None, temperature=0.0))
+    columns = list(engine.generate_steps(prompt, max_tokens=None, temperature=0.0))
 
-    assert [column for column, _ in columns] == [[65], [65], [65]]
+    assert [step.token_ids for step in columns] == [[65], [65], [65]]
     assert model.forward_lengths == [2, 1, 1]
 
 
@@ -405,30 +406,30 @@ def test_default_generation_budget_rejects_full_prompt_without_forward():
     engine = Engine(model, ByteTokenizer())
 
     with pytest.raises(ValueError):
-        list(engine.generate([261, 72], max_tokens=None, temperature=0.0))
+        list(engine.generate_steps([261, 72], max_tokens=None, temperature=0.0))
 
     assert model.forward_lengths == []
 
 
 def test_forced_tool_token_counts_toward_generation_budget(monkeypatch):
     class ScriptedModel(CountingModel):
-        def forward(self, ids, kv_cache=None):
+        def forward(self, ids, kv_cache=None, logits_mode="all"):
             B, T = ids.shape
             next_token = [256, 49, 257, 65][min(len(self.forward_lengths), 3)]
             self.forward_lengths.append(T)
             kv_cache.advance(T)
             logits = torch.full((B, T, self.vocab_size), -100.0)
             logits[..., next_token] = 100.0
-            return logits
+            return logits[:, -1:, :] if logits_mode == "last" else logits
 
     monkeypatch.setattr("nanochat.engine.use_calculator", lambda expression: "7")
     model = ScriptedModel()
     engine = Engine(model, ByteTokenizer())
 
-    columns = list(engine.generate([261, 72], max_tokens=4, temperature=0.0))
+    columns = list(engine.generate_steps([261, 72], max_tokens=4, temperature=0.0))
 
-    assert [tokens for tokens, _ in columns] == [[256], [49], [257], [258]]
-    assert [masks for _, masks in columns] == [[1], [1], [1], [0]]
+    assert [step.token_ids for step in columns] == [[256], [49], [257], [258]]
+    assert [step.token_masks for step in columns] == [[1], [1], [1], [0]]
     assert model.forward_lengths == [2, 1, 1, 1]
 
 
@@ -462,3 +463,141 @@ def test_different_seeds_introduce_variation_when_temperature_nonzero():
 
     # Sanity check: sampling actually introduces variation
     assert len(outputs) > 1, "All seeds produced the same output which is statistically highly improbable."
+
+
+def test_all_candidates_end_on_first_token_without_decode_cache(monkeypatch):
+    allocations = []
+
+    class TrackingCache(KVCache):
+        def __init__(self, *args, **kwargs):
+            allocations.append((kwargs["batch_size"], kwargs["seq_len"]))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "KVCache", TrackingCache)
+    model = CountingModel(next_token=260)
+    steps = list(Engine(model, ByteTokenizer()).generate_steps(
+        [261, 72], num_samples=3, max_tokens=4, temperature=0.0,
+    ))
+
+    assert allocations == [(1, 2)]
+    assert model.forward_lengths == [2]
+    assert len(steps) == 1
+    assert steps[0].token_ids == [260, 260, 260]
+    assert steps[0].active_mask == [True, True, True]
+    assert steps[0].next_active == [False, False, False]
+    assert steps[0].finish_reason == ["eos", "eos", "eos"]
+    assert steps[0].generated_count == [1, 1, 1]
+
+
+def test_generate_batch_fixed_mode_does_not_treat_terminal_ids_as_stop():
+    model = CountingModel(next_token=260)
+    results, masks = Engine(model, ByteTokenizer()).generate_batch(
+        [261, 72], num_samples=2, max_tokens=3, temperature=0.0,
+        stop_on_terminal=False, enable_tools=False,
+    )
+
+    assert results == [[261, 72, 260, 260, 260]] * 2
+    assert masks == [[0, 0, 1, 1, 1]] * 2
+    assert model.forward_lengths == [2, 1, 1]
+
+
+def test_early_ended_candidate_freezes_while_other_continues(monkeypatch):
+    states = []
+
+    class TrackingState(engine_module.RowState):
+        def __init__(self, current_tokens=None):
+            super().__init__(current_tokens)
+            states.append(self)
+
+    draws = iter(([260, 65], [66]))
+
+    def scripted_sample(logits, *args, **kwargs):
+        tokens = next(draws)
+        assert logits.size(0) == len(tokens)
+        return torch.tensor(tokens, dtype=torch.long, device=logits.device).unsqueeze(1)
+
+    monkeypatch.setattr(engine_module, "RowState", TrackingState)
+    monkeypatch.setattr(engine_module, "sample_next_token", scripted_sample)
+    model = CountingModel()
+    steps = list(Engine(model, ByteTokenizer()).generate_steps(
+        [261, 72], num_samples=2, max_tokens=2,
+    ))
+
+    assert [step.active_mask for step in steps] == [[True, True], [False, True]]
+    assert [step.next_active for step in steps] == [[False, True], [False, False]]
+    assert [step.finish_reason for step in steps] == [["eos", None], [None, "length"]]
+    assert [step.generated_count for step in steps] == [[1, 1], [1, 2]]
+    assert states[0].current_tokens == [261, 72, 260]
+    assert states[1].current_tokens == [261, 72, 65, 66]
+    assert model.forward_lengths == [2, 1]
+
+
+def test_all_candidates_reach_length_without_extra_forward():
+    model = CountingModel(next_token=65)
+    steps = list(Engine(model, ByteTokenizer()).generate_steps(
+        [261, 72], num_samples=3, max_tokens=3, temperature=0.0,
+    ))
+
+    assert len(steps) == 3
+    assert model.forward_lengths == [2, 1, 1]
+    assert steps[-1].active_mask == [True, True, True]
+    assert steps[-1].next_active == [False, False, False]
+    assert steps[-1].finish_reason == ["length"] * 3
+    assert steps[-1].generated_count == [3] * 3
+
+
+def test_forced_terminal_in_one_candidate_does_not_end_other(monkeypatch):
+    states = []
+
+    class ForcedFirstState(engine_module.RowState):
+        def __init__(self, current_tokens=None):
+            super().__init__(current_tokens)
+            if not states:
+                self.forced_tokens.append(260)
+            states.append(self)
+
+    draws = iter(([65], [66]))
+
+    def scripted_sample(logits, *args, **kwargs):
+        tokens = next(draws)
+        assert logits.size(0) == len(tokens)
+        return torch.tensor(tokens, dtype=torch.long, device=logits.device).unsqueeze(1)
+
+    monkeypatch.setattr(engine_module, "RowState", ForcedFirstState)
+    monkeypatch.setattr(engine_module, "sample_next_token", scripted_sample)
+    steps = list(Engine(CountingModel(), ByteTokenizer()).generate_steps(
+        [261, 72], num_samples=2, max_tokens=2,
+    ))
+
+    assert steps[0].token_ids == [260, 65]
+    assert steps[0].token_masks == [0, 1]
+    assert steps[0].active_mask == [True, True]
+    assert steps[0].finish_reason == ["eos", None]
+    assert steps[1].active_mask == [False, True]
+    assert steps[1].token_ids[1] == 66
+    assert steps[1].finish_reason == [None, "length"]
+    assert states[0].current_tokens == [261, 72, 260]
+
+
+def test_single_sample_reuses_one_cache_and_prefill_observer_runs_once(monkeypatch):
+    allocations = []
+
+    class TrackingCache(KVCache):
+        def __init__(self, *args, **kwargs):
+            allocations.append((kwargs["batch_size"], kwargs["seq_len"]))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "KVCache", TrackingCache)
+    observer_calls = []
+
+    def observe(run_forward):
+        observer_calls.append(1)
+        return run_forward()
+
+    steps = list(Engine(CountingModel(), ByteTokenizer()).generate_steps(
+        [261, 72], max_tokens=3, temperature=0.0, prefill_observer=observe,
+    ))
+
+    assert len(steps) == 3
+    assert allocations == [(1, 4)]  # P + G - 1
+    assert observer_calls == [1]

@@ -12,6 +12,7 @@ from nanochat.fixed_eval import (
     load_train_hashes_file,
     load_train_hashes_from_dataset,
     score_completion,
+    score_case,
     sha256_file,
     summarize_results,
 )
@@ -110,3 +111,38 @@ def test_scoring_rules_are_explicit():
     assert score_completion("numeric_last", "2.0", "先算 1，再得到 2")
     assert not score_completion("numeric_last", "2", "答案是 3")
     assert not score_completion("numeric_last", "2", "没有数字")
+
+
+def test_versioned_task_rules_report_strict_and_normalized_separately(tmp_path):
+    cases = [
+        {**_case("copy", answer="Ab 01"), "scoring_rule": "literal_v2"},
+        {**_case("unicode", answer="é"), "scoring_rule": "nfc_trim_v2"},
+        {**_case("zh", answer="北京"), "scoring_rule": "zh_short_v2"},
+        {**_case("number", answer="-02.0"), "scoring_rule": "decimal_literal_v2"},
+    ]
+    suite = tmp_path / "rules.jsonl"
+    loaded, _ = load_suite(suite, expected_sha256=_write_suite(suite, cases))
+    report = summarize_results(loaded, {
+        "copy": "Ab 1", "unicode": " e\u0301 ", "zh": " 北京。 ", "number": "−２",
+    })
+    assert report["overall"] == {"correct": 3, "total": 4, "accuracy": 0.75}
+    assert report["scoring"]["rules_version"] == 2
+    assert report["scoring"]["strict"]["overall"]["correct"] == 0
+    assert report["scoring"]["normalized"]["overall"]["correct"] == 3
+    assert report["items"][0]["scoring_rule"] == "literal_v2"
+    assert not report["items"][0]["normalized_correct"]
+    assert score_case(cases[0], "ab 01")["normalized_correct"] is False
+    assert score_case(cases[0], "Ab01")["normalized_correct"] is False
+    assert score_case(cases[2], "北京。。")["normalized_correct"] is False
+    assert score_case(cases[3], "答案是 -2")["normalized_correct"] is False
+    assert score_case(cases[3], "2")["normalized_correct"] is False
+
+
+def test_versioned_scoring_rule_schema_rejects_unknown_and_bad_decimal(tmp_path):
+    suite = tmp_path / "rules.jsonl"
+    bad = {**_case("bad"), "scoring_rule": "remove_all_spaces_v2"}
+    with pytest.raises(ValueError, match="unknown scoring_rule"):
+        load_suite(suite, expected_sha256=_write_suite(suite, [bad]))
+    bad = {**_case("bad", answer="2 kg"), "scoring_rule": "decimal_literal_v2"}
+    with pytest.raises(ValueError, match="invalid decimal_literal_v2 answer"):
+        load_suite(suite, expected_sha256=_write_suite(suite, [bad]))

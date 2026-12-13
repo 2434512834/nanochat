@@ -1,0 +1,74 @@
+import json
+import tarfile
+
+import pytest
+
+from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, source_fingerprint
+
+
+def test_source_snapshot_is_recoverable_and_excludes_data_and_secrets(tmp_path):
+    root = tmp_path / "source"
+    (root / "nanochat").mkdir(parents=True)
+    (root / "data").mkdir()
+    (root / "runs").mkdir()
+    (root / "nanochat" / "model.py").write_text("answer = 42\n", encoding="utf-8")
+    (root / "data" / "train.parquet").write_bytes(b"private training bytes")
+    (root / "data" / "secret.py").write_text("PASSWORD='private'\n", encoding="utf-8")
+    (root / "runs" / "private.sh").write_text("export KEY=private\n", encoding="utf-8")
+    (root / "uv.lock").write_text("https://user:password@example.com/private\n", encoding="utf-8")
+    (root / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text("[project]\nname='toy'\n", encoding="utf-8")
+
+    original = source_fingerprint(root)
+    with RunRecorder(tmp_path / "output", "base", source_root=root,
+                     effective_config={"device_type": "cpu", "max_seq_len": 32,
+                                       "password": "should not appear"}) as recorder:
+        recorder.log("update", step=1, valid_targets=12)
+        manifest = json.loads((recorder.directory / "manifest.json").read_text(encoding="utf-8"))
+        events = [json.loads(line) for line in
+                  (recorder.directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        with tarfile.open(recorder.directory / "source.tar.gz") as snapshot:
+            names = snapshot.getnames()
+            assert names == ["nanochat/model.py", "pyproject.toml"]
+            assert snapshot.extractfile("nanochat/model.py").read() == b"answer = 42\n"
+
+    assert manifest["source_fingerprint"] == original["sha256"]
+    assert manifest["effective_config"] == {"device_type": "cpu", "max_seq_len": 32}
+    assert [row["event"] for row in events] == ["started", "update"]
+    assert events[1]["step"] == 1 and events[1]["valid_targets"] == 12
+    assert events[0]["run_id"] == events[1]["run_id"] == recorder.run_id
+    (root / "nanochat" / "model.py").write_text("answer = 43\n", encoding="utf-8")
+    assert source_fingerprint(root)["sha256"] != original["sha256"]
+
+
+def test_resume_keeps_run_id_and_creates_new_attempt(tmp_path):
+    root = tmp_path / "source"
+    (root / "nanochat").mkdir(parents=True)
+    (root / "nanochat" / "model.py").write_text("x = 1\n", encoding="utf-8")
+    first = RunRecorder(tmp_path / "output", "sft", source_root=root)
+    first.close()
+    second = RunRecorder(tmp_path / "output", "sft", source_root=root, run_id=first.run_id)
+    second.close()
+    assert second.run_id == first.run_id
+    assert second.attempt_id != first.attempt_id
+    with pytest.raises(ValueError, match="run_id"):
+        RunRecorder(tmp_path / "output", "sft", source_root=root, run_id="../escape")
+
+
+def test_task_fingerprint_preserves_manifest_shard_order(tmp_path):
+    (tmp_path / "a.parquet").write_bytes(b"first")
+    (tmp_path / "b.parquet").write_bytes(b"second")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"cache_version": 1, "repo_id": "toy/dataset",
+                                    "subset": "main", "split": "train",
+                                    "files": ["a.parquet", "b.parquet"]}), encoding="utf-8")
+    original = fingerprint_manifested_parquet(manifest)
+    manifest.write_text(json.dumps({"cache_version": 1, "repo_id": "toy/dataset",
+                                    "subset": "main", "split": "train",
+                                    "files": ["b.parquet", "a.parquet"]}), encoding="utf-8")
+    assert fingerprint_manifested_parquet(manifest) != original
+    manifest.write_text(json.dumps({"cache_version": 1, "repo_id": "toy/dataset",
+                                    "subset": "main", "split": "train",
+                                    "files": ["a.parquet", "b.parquet"]}), encoding="utf-8")
+    (tmp_path / "b.parquet").write_bytes(b"changed")
+    assert fingerprint_manifested_parquet(manifest) != original

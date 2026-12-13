@@ -20,14 +20,19 @@ import argparse
 from dataclasses import asdict
 import os
 import itertools
+from pathlib import Path
 import wandb
 import torch
 import torch.distributed as dist
-from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type
-from nanochat.checkpoint_manager import save_checkpoint, load_model
+from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type, COMPUTE_DTYPE
+from nanochat.checkpoint_manager import save_checkpoint, load_model, tokenizer_sha256
 from nanochat.engine import Engine
+from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
+from nanochat.offline import offline_enabled, preflight_offline
 from nanochat.context_policy import resolve_context_policy
-from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
+from nanochat.training_config import validate_distributed_launch
+from scripts.chat_rl_config import validate_sampling_config, validate_runtime_config
 from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
@@ -62,11 +67,47 @@ parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k 
 parser.add_argument("--eval-examples", type=int, default=400, help="number of examples for pass@k evaluation")
 parser.add_argument("--save-every", type=int, default=60, help="save checkpoint every N steps")
 args = parser.parse_args()
+try:
+    num_sampling_steps = validate_sampling_config(args.num_samples, args.device_batch_size)
+except ValueError as error:
+    parser.error(str(error))
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
 
 # Init compute/precision
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+if device_type not in ("cuda", "cpu", "mps"):
+    parser.error("--device-type must be cuda, cpu, or mps")
+try:
+    world_size = validate_distributed_launch(os.environ, device_type)
+    validate_runtime_config(args, world_size)
+except ValueError as error:
+    parser.error(str(error))
+requested_backend = args.attention_backend or os.environ.get(BACKEND_ENV, "auto")
+if requested_backend not in ATTENTION_BACKENDS:
+    parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
+if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
+    parser.error(f"attention backend {requested_backend} requires CUDA")
+if requested_backend in ("fa2", "fa2-torch", "fa3") and COMPUTE_DTYPE not in (torch.bfloat16, torch.float16):
+    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+if requested_backend == "fa3" and COMPUTE_DTYPE != torch.bfloat16:
+    parser.error("attention backend fa3 requires BF16 compute dtype")
+if offline_enabled():
+    offline_base = Path(get_base_dir())
+    offline_model_paths = []
+    if args.model_tag is not None and args.model_step is not None:
+        source_dir = offline_base / "chatsft_checkpoints" / args.model_tag
+        label = f"{args.model_step:06d}"
+        offline_model_paths = [source_dir / f"meta_{label}.json",
+                               source_dir / f"model_{label}.pt"]
+    missing = preflight_offline(
+        model_paths=offline_model_paths,
+        task_caches=(("openai/gsm8k", "main", "train"),
+                     ("openai/gsm8k", "main", "test")),
+        attention_backend=requested_backend, base_dir=offline_base,
+    )
+    if missing:
+        parser.error("Offline resources are missing:\n" + "\n".join(missing))
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 
@@ -88,6 +129,8 @@ engine = Engine(model, tokenizer) # for sampling rollouts
 train_task = GSM8K(subset="main", split="train")
 val_task = GSM8K(subset="main", split="test")
 num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
+if num_steps <= 0:
+    parser.error("RL schedule has zero updates; reduce --examples-per-step or increase --num-epochs")
 print0(f"Calculated number of steps: {num_steps}")
 
 @torch.no_grad()
@@ -108,7 +151,6 @@ def get_batch():
         model.eval() # ensure the model is in eval mode
         generated_token_sequences = []
         masks = []
-        num_sampling_steps = args.num_samples // args.device_batch_size # go sequentially to prevent OOMs
         for sampling_step in range(num_sampling_steps):
             seed = hash((step, example_idx, sampling_step)) & 0x7FFFFFFF # positive half of int32
             generated_token_sequences_batch, masks_batch = engine.generate_batch(
@@ -221,9 +263,66 @@ def get_lr_multiplier(it):
 
 # Calculate the number of examples each rank handles to achieve the desired examples_per_step
 print0(f"Total sequences per step: {args.examples_per_step * args.num_samples}") # total batch size in sequences/step
-assert args.examples_per_step % ddp_world_size == 0, "Desired examples per step must be divisible by the number of ranks"
 examples_per_rank = args.examples_per_step // ddp_world_size # per GPU
 print0(f"Calculated examples per rank: {examples_per_rank}")
+
+
+def cached_gsm8k_fingerprint(split):
+    cache_dir = Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / split
+    return fingerprint_manifested_parquet(cache_dir / "manifest.json")
+
+
+local_topology = local_device_topology(ddp_rank, ddp_local_rank, device)
+topology = [None] * ddp_world_size
+if ddp:
+    dist.all_gather_object(topology, local_topology)
+else:
+    topology[0] = local_topology
+output_dirname = args.model_tag if args.model_tag else f"d{model.config.n_layer}"
+checkpoint_dir = os.path.join(get_base_dir(), "chatrl_checkpoints", output_dirname)
+run_recorder = None
+run_identity_status = [None]
+if master_process:
+    try:
+        run_recorder = RunRecorder(
+            checkpoint_dir, "rl", source_root=Path(__file__).resolve().parents[1],
+            effective_config={
+                "device_type": device_type, "world_size": ddp_world_size,
+                "device_batch_size": args.device_batch_size,
+                "max_seq_len": model.config.sequence_len,
+                "compute_dtype": str(model.cos.dtype),
+                "attention_backend": model.attention_backend,
+                "num_iterations": num_steps, "train_context_len": model.config.sequence_len,
+                "model_tag": output_dirname,
+            },
+            data_fingerprints={"gsm8k_train": cached_gsm8k_fingerprint("train"),
+                               "gsm8k_test": cached_gsm8k_fingerprint("test")},
+            tokenizer_sha256=tokenizer_sha256(tokenizer),
+            source_checkpoint={"step": meta["step"], "checkpoint_id": meta.get("checkpoint_id")},
+            topology=topology,
+        )
+        run_identity_status[0] = ({"run_id": run_recorder.run_id,
+                                   "attempt_id": run_recorder.attempt_id}, None)
+    except Exception as error:
+        run_identity_status[0] = (None, f"{type(error).__name__}: {error}")
+if ddp:
+    dist.broadcast_object_list(run_identity_status, src=0)
+run_identity, run_identity_error = run_identity_status[0]
+if run_identity_error:
+    raise RuntimeError(f"Cannot initialize RL run record: {run_identity_error}")
+
+
+def log_run_event(event, *, step, **fields):
+    error_status = [None]
+    if master_process:
+        try:
+            run_recorder.log(event, step=step, **fields)
+        except Exception as error:
+            error_status[0] = f"{type(error).__name__}: {error}"
+    if ddp:
+        dist.broadcast_object_list(error_status, src=0)
+    if error_status[0]:
+        raise RuntimeError(f"RL run record write failed: {error_status[0]}")
 
 # Kick off the training loop
 batch_iterator = get_batch()
@@ -249,10 +348,13 @@ for step in range(num_steps):
             "step": step,
             **log_passk,
         })
+        log_run_event("evaluation", step=step, pass_k=log_passk,
+                      evaluated_examples=int(num_records.item()))
 
     # Forward/Backward on rollouts over multiple examples in the dataset
     rewards_list = []
     sequence_lengths = []
+    valid_targets_local = torch.zeros((), dtype=torch.int64, device=device)
     for example_step in range(examples_per_rank):
         # Get one batch corresponding to one example in the training dataset
         sequences_all, inputs_all, targets_all, rewards_all, advantages_all = next(batch_iterator)
@@ -273,7 +375,9 @@ for step in range(num_steps):
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
             # normalize by the number of valid tokens, number of passes, and examples_per_rank
-            num_valid = (targets >= 0).sum().clamp(min=1)
+            raw_num_valid = (targets >= 0).sum()
+            valid_targets_local += raw_num_valid
+            num_valid = raw_num_valid.clamp(min=1)
             pg_obj = pg_obj / (num_valid * num_passes * examples_per_rank)
             # Note, there is no need to add PPO ratio+clip because we are on policy
             # Finally, formulate the loss that we want to minimize (instead of objective we wish to maximize)
@@ -287,6 +391,8 @@ for step in range(num_steps):
     # A bunch of logging for how the rollouts went this step
     mean_reward = sum(rewards_list) / len(rewards_list)
     mean_sequence_length = sum(sequence_lengths) / len(sequence_lengths)
+    if ddp:
+        dist.all_reduce(valid_targets_local, op=dist.ReduceOp.SUM)
     if ddp: # aggregate across ranks
         mean_reward_tensor = torch.tensor(mean_reward, dtype=torch.float, device=device)
         mean_sequence_length_tensor = torch.tensor(mean_sequence_length, dtype=torch.float, device=device)
@@ -307,37 +413,48 @@ for step in range(num_steps):
         group["lr"] = group["initial_lr"] * lrm
     optimizer.step()
     model.zero_grad(set_to_none=True)
+    log_run_event("update", step=step + 1, valid_targets=int(valid_targets_local.item()),
+                  reward=mean_reward, mean_sequence_length=mean_sequence_length)
     wandb_run.log({
         "step": step,
         "lrm": lrm,
     })
 
     # Master process saves the model once in a while. Skip first step. Save last step.
-    if master_process and ((step > 0 and step % args.save_every == 0) or step == num_steps - 1):
-        base_dir = get_base_dir()
-        depth = model.config.n_layer
-        output_dirname = args.model_tag if args.model_tag else f"d{depth}" # base the model tag on the depth of the base model
-        checkpoint_dir = os.path.join(base_dir, "chatrl_checkpoints", output_dirname)
-        model_config_kwargs = asdict(model.config)
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            model.state_dict(),
-            None, # note: we don't bother to save the optimizer state
-            {
-                "model_config": model_config_kwargs,
-                "model_init_seed": meta.get("model_init_seed"),
-                "source_checkpoint_id": meta.get("checkpoint_id"),
-                "user_config": user_config,
-                "context_policy": {
-                    "train_context_len": model.config.sequence_len,
-                    "validated_context_len": None,
-                },
-            },
-            tokenizer=tokenizer,
-            tokenizer_verified=meta["tokenizer_verified"],
-        )
-        print(f"✅ Saved model checkpoint to {checkpoint_dir}")
+    if (step > 0 and step % args.save_every == 0) or step == num_steps - 1:
+        save_error = [None]
+        if master_process:
+            try:
+                save_checkpoint(
+                    checkpoint_dir,
+                    step,
+                    model.state_dict(),
+                    None, # model-only RL checkpoint
+                    {
+                        "model_config": asdict(model.config),
+                        "model_init_seed": meta.get("model_init_seed"),
+                        "source_checkpoint_id": meta.get("checkpoint_id"),
+                        "run_identity": run_identity,
+                        "user_config": user_config,
+                        "context_policy": {
+                            "train_context_len": model.config.sequence_len,
+                            "validated_context_len": None,
+                        },
+                    },
+                    tokenizer=tokenizer,
+                    tokenizer_verified=meta["tokenizer_verified"],
+                )
+                print(f"✅ Saved model checkpoint to {checkpoint_dir}")
+            except Exception as error:
+                save_error[0] = f"{type(error).__name__}: {error}"
+        if ddp:
+            dist.broadcast_object_list(save_error, src=0)
+        if save_error[0]:
+            raise RuntimeError(f"RL checkpoint save failed: {save_error[0]}")
+        log_run_event("checkpoint", step=step, checkpoint_dir=checkpoint_dir)
 
+log_run_event("finished", step=num_steps, status="complete")
+if run_recorder is not None:
+    run_recorder.close()
 wandb_run.finish() # wandb run finish
 compute_cleanup()

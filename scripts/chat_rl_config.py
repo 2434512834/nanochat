@@ -1,0 +1,34 @@
+"""Small, import-safe configuration checks for RL training."""
+
+
+def validate_sampling_config(num_samples: int, device_batch_size: int) -> int:
+    """Return the number of full generation passes for one reward group.
+
+    RL currently scores and trains on fixed-size generation passes. Reject a
+    partial final pass instead of silently generating fewer samples than asked.
+    """
+    if device_batch_size <= 0:
+        raise ValueError("--device-batch-size must be positive")
+    if num_samples <= 0:
+        raise ValueError("--num-samples must be positive")
+    if num_samples % device_batch_size:
+        raise ValueError("--num-samples must be divisible by --device-batch-size")
+    return num_samples // device_batch_size
+
+
+def validate_runtime_config(args, world_size: int) -> None:
+    """Reject RL schedules that would fail after loading a model or dataset."""
+    for name in ("num_epochs", "examples_per_step", "max_new_tokens", "eval_every",
+                 "eval_examples", "save_every"):
+        if getattr(args, name) <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.model_step is not None and args.model_step < 0:
+        raise ValueError("--model-step must be nonnegative")
+    if args.temperature <= 0:
+        raise ValueError("--temperature must be positive")
+    if args.top_k < 0:
+        raise ValueError("--top-k must be nonnegative")
+    if args.examples_per_step % world_size:
+        raise ValueError(
+            f"--examples-per-step must be divisible by world size ({world_size})"
+        )

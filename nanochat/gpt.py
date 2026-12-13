@@ -89,7 +89,8 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None, document_ids=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None,
+                document_ids=None, *, _validated_pos=None):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
@@ -128,10 +129,11 @@ class CausalSelfAttention(nn.Module):
                 causal=True,
                 window_size=window_size,
                 backend=attention_backend,
+                _validated_pos=_validated_pos,
             )
             # Advance position after last layer processes
             if self.layer_idx == kv_cache.n_layers - 1:
-                kv_cache.advance(T)
+                kv_cache.advance(T, _validated_pos=_validated_pos)
 
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
@@ -161,8 +163,10 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config, layer_idx)
         self.mlp = MLP(config)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None, document_ids=None):
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, attention_backend, document_ids)
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None,
+                document_ids=None, *, _validated_pos=None):
+        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache,
+                          attention_backend, document_ids, _validated_pos=_validated_pos)
         x = x + self.mlp(norm(x))
         return x
 
@@ -392,8 +396,10 @@ class GPT(nn.Module):
         decode_flops = 2 * self.num_matmul_params() + attn_flops
         return decode_flops
 
-    def estimate_prefill_flops(self, num_tokens):
-        """Forward FLOPs to prefill a prompt: causal, so token t attends to min(t, window)."""
+    def estimate_prefill_flops(self, num_tokens, logits_mode='all'):
+        """Forward FLOPs to prefill a prompt, including the requested LM Head positions."""
+        if logits_mode not in ('all', 'last'):
+            raise ValueError(f"Unknown prefill logits_mode: {logits_mode!r}")
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
         attn_flops = 0
@@ -402,6 +408,8 @@ class GPT(nn.Module):
             attended_tokens = w * (w + 1) // 2 + (num_tokens - w) * w # ramp up to w, then flat
             attn_flops += 4 * h * q * attended_tokens
         prefill_flops = 2 * self.num_matmul_params() * num_tokens + attn_flops
+        if logits_mode == 'last':
+            prefill_flops -= 2 * self.lm_head.weight.numel() * max(num_tokens - 1, 0)
         return prefill_flops
 
     def kv_bytes_per_token(self):
@@ -492,8 +500,17 @@ class GPT(nn.Module):
         return optimizer
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
-                document_ids=None, reset_document_positions=False):
+                document_ids=None, reset_document_positions=False, *, logits_mode='all'):
         B, T = idx.size()
+        if logits_mode not in ('all', 'last', 'none'):
+            raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
+        if logits_mode != 'all' and targets is not None:
+            raise ValueError(f"logits_mode={logits_mode!r} does not support targets")
+        if logits_mode == 'none':
+            # Import locally: engine imports checkpoint_manager, which imports GPT.
+            from nanochat.engine import KVCache
+            if not isinstance(kv_cache, KVCache):
+                raise TypeError("logits_mode='none' requires a KVCache")
         if reset_document_positions and document_ids is None:
             raise ValueError("reset_document_positions requires document_ids.")
         if kv_cache is not None and targets is not None:
@@ -531,7 +548,8 @@ class GPT(nn.Module):
             elif (prev is None or prev.shape != (B, 1, self.config.n_embd)
                     or prev.device != idx.device or prev.dtype != COMPUTE_DTYPE):
                 raise ValueError("Non-empty KV cache has invalid prev_embedding")
-            kv_cache.check_capacity(T)
+            if T0 + T > kv_cache.max_seq_len:
+                raise ValueError(f"KV cache capacity exceeded: pos={T0}, new={T}, capacity={kv_cache.max_seq_len}")
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
         if T0 + T > self.cos.size(1):
@@ -585,13 +603,20 @@ class GPT(nn.Module):
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, attention_backend, document_ids)
+            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache,
+                      attention_backend, document_ids, _validated_pos=T0 if kv_cache is not None else None)
             if i == backout_layer:
                 x_backout = x
+        # Intermediate prefill chunks need their KV and smear state, not logits.
+        if logits_mode == 'none':
+            return None
         # Subtract mid-layer residual to remove low-level features before logit projection
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
+
+        if logits_mode == 'last':
+            x = x[:, -1:, :]
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]

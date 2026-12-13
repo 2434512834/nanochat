@@ -42,9 +42,21 @@ class ContextPolicy:
                     and (not isinstance(self.checkpoint_id, str) or not self.checkpoint_id)):
                 raise ValueError("Longer default context requires a checkpoint_id")
 
-    def check_sequence_len(self, length: int, *, model: Any = None, purpose: str = "scoring") -> None:
-        """Reject an oversized sequence before model forward or KV mutation."""
+    def check_sequence_len(self, length: int, *, model: Any = None, purpose: str = "scoring",
+                           physical_length: int | None = None) -> None:
+        """Check the product limit and the positions the model must process.
+
+        Scoring processes every token, so its physical length defaults to the
+        requested length. Generation may emit its final token without feeding
+        it back into the model; its physical length is supplied separately.
+        """
         _positive_length(length, f"{purpose} sequence length")
+        if physical_length is None:
+            physical_length = length
+        else:
+            _positive_length(physical_length, f"{purpose} processed length")
+            if physical_length > length:
+                raise ValueError("processed length cannot exceed requested sequence length")
         if length > self.runtime_max_len:
             raise ValueError(
                 f"{purpose} requires {length} tokens, above context limit {self.runtime_max_len} "
@@ -56,19 +68,20 @@ class ContextPolicy:
             return
         for buffer_name in ("cos", "sin"):
             buffer = getattr(model, buffer_name, None)
-            if buffer is not None and length > buffer.size(1):
-                raise ValueError(f"{purpose} requires {length} tokens, above {buffer_name} capacity {buffer.size(1)}")
+            if buffer is not None and physical_length > buffer.size(1):
+                raise ValueError(f"{purpose} requires {physical_length} processed tokens, above {buffer_name} capacity {buffer.size(1)}")
         windows = getattr(model, "window_sizes", None)
         if windows:
             # The final L layer is the full-context anchor of this architecture.
             final_left = windows[-1][0]
-            if final_left >= 0 and length > final_left:
+            # A left window of N permits N earlier keys plus the current one.
+            if final_left >= 0 and physical_length > final_left + 1:
                 raise ValueError(
-                    f"{purpose} requires {length} tokens, above final full-attention window {final_left}"
+                    f"{purpose} requires {physical_length} processed tokens, above final full-attention window of {final_left + 1} positions"
                 )
         kv_max = getattr(model, "kv_cache_max_len", None)
-        if kv_max is not None and length > kv_max:
-            raise ValueError(f"{purpose} requires {length} tokens, above KV cache capacity {kv_max}")
+        if kv_max is not None and physical_length > kv_max:
+            raise ValueError(f"{purpose} requires {physical_length} processed tokens, above KV cache capacity {kv_max}")
         if self.validation_mode and length > self.train_context_len:
             if getattr(model, "attention_backend", None) is None:
                 raise ValueError("Long-context validation requires a configured attention backend")
@@ -106,7 +119,13 @@ class ContextPolicy:
         _positive_length(prompt_len, "prompt length")
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0:
             raise ValueError("max_tokens must be a non-negative integer")
-        self.check_sequence_len(prompt_len + max_tokens, model=model, purpose="generation")
+        # The product policy counts every emitted token, including a terminal
+        # or forced token. The last emitted token is not fed back into the model.
+        # A zero-token request still validates its prompt but runs no forward.
+        self.check_sequence_len(
+            prompt_len + max_tokens, model=model, purpose="generation",
+            physical_length=prompt_len + max(max_tokens - 1, 0),
+        )
 
 
 def resolve_context_policy(

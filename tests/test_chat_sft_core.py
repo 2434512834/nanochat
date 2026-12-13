@@ -1,16 +1,19 @@
 from collections import Counter, defaultdict
+import copy
 import json
 import os
 from pathlib import Path
+import random
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.chat_sft_core import (
-    ConversationPacker, effective_token_scale, lr_multiplier, validate_resume_metadata,
-    resolve_sft_value,
+    ConversationPacker, capture_training_rng, effective_token_scale, lr_multiplier,
+    record_sft_event, restore_training_rng, validate_resume_metadata, resolve_sft_value,
     supervision_labels,
 )
 
@@ -252,10 +255,130 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
     assert validate_resume_metadata(state, 4, "sha256", config, 1, True, optimizer_groups)
     with pytest.raises(ValueError, match="configuration"):
         validate_resume_metadata(state, 4, "sha256", {"world_size": 2}, 1, True, optimizer_groups)
+    with pytest.raises(ValueError, match="configuration"):
+        validate_resume_metadata(state, 4, "sha256", {**config, "max_seq_len": 6}, 1, True, optimizer_groups)
     with pytest.raises(ValueError, match="optimizer"):
         validate_resume_metadata(state, 4, "sha256", config, 1, True, [])
     with pytest.raises(ValueError, match="GradScaler"):
         validate_resume_metadata({**state, "scaler_state": None}, 4, "sha256", config, 1, True, optimizer_groups)
+
+
+def test_sft_rng_json_roundtrip_replays_random_training_updates():
+    original_rng = capture_training_rng("cpu")
+    try:
+        torch.manual_seed(1901)
+        random.seed(1902)
+        np.random.seed(1903)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Dropout(0.3), torch.nn.Linear(4, 1))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+
+        def update():
+            x = torch.randn(3, 4) + random.random() + np.random.random()
+            optimizer.zero_grad()
+            loss = model(x).square().mean()
+            loss.backward()
+            optimizer.step()
+            return loss.item()
+
+        for _ in range(2):
+            update()
+        model_state = copy.deepcopy(model.state_dict())
+        optimizer_state = copy.deepcopy(optimizer.state_dict())
+        saved_rng = json.loads(json.dumps(capture_training_rng("cpu")))
+        expected_losses = [update() for _ in range(3)]
+        expected_weights = copy.deepcopy(model.state_dict())
+
+        # Rebuilding objects and running diagnostics consumes RNG before resume.
+        torch.nn.Linear(4, 4)
+        torch.rand(5)
+        random.random()
+        np.random.random()
+        model.load_state_dict(model_state)
+        optimizer.load_state_dict(optimizer_state)
+        restore_training_rng(saved_rng, "cpu")
+        assert [update() for _ in range(3)] == expected_losses
+        for name, value in expected_weights.items():
+            assert torch.equal(model.state_dict()[name], value)
+    finally:
+        restore_training_rng(original_rng, "cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_sft_cuda_rng_json_roundtrip_restores_local_device():
+    device = torch.device("cuda:0")
+    original_rng = capture_training_rng(device)
+    try:
+        torch.cuda.manual_seed(5107)
+        saved_rng = json.loads(json.dumps(capture_training_rng(device)))
+        expected = torch.rand(16, device=device)
+        torch.rand(32, device=device)
+        restore_training_rng(saved_rng, device)
+        assert torch.equal(torch.rand(16, device=device), expected)
+    finally:
+        restore_training_rng(original_rng, device)
+
+
+def test_sft_v3_resume_validates_every_rank_rng_and_preserves_v2_compatibility():
+    packer = make_packer([conversation(0)])
+    config = {"world_size": 1, "max_seq_len": 7}
+    optimizer_groups = [{"kind": "muon", "initial_lr": 0.01, "weight_decay": 0.0}]
+    rank_state = {
+        "rank": 0, "packer": packer.state_dict(),
+        "backward_counts": {}, "committed_counts": {},
+        "task_target_counts": {}, "source_target_counts": {},
+        "rng": json.loads(json.dumps(capture_training_rng("cpu"))),
+    }
+    state = {
+        "format_version": 3, "step": 4, "data_fingerprint": "sha256",
+        "config": config, "optimizer_groups": optimizer_groups,
+        "scaler_state": None, "rank_states": [rank_state],
+        "rng_lineage_verified": True,
+    }
+    assert validate_resume_metadata(state, 4, "sha256", config, 1, False,
+                                    optimizer_groups, device="cpu")
+    legacy = copy.deepcopy(state)
+    legacy["format_version"] = 2
+    del legacy["rng_lineage_verified"]
+    del legacy["rank_states"][0]["rng"]
+    assert validate_resume_metadata(legacy, 4, "sha256", config, 1, False,
+                                    optimizer_groups, device="cpu")
+    malformed = copy.deepcopy(state)
+    malformed["rank_states"][0]["rng"]["torch_cpu"] = [1]
+    with pytest.raises(ValueError, match="rank 0 RNG"):
+        validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
+                                 optimizer_groups, device="cpu")
+    malformed = copy.deepcopy(state)
+    malformed["rank_states"][0]["rank"] = 1
+    with pytest.raises(ValueError, match="invalid rank state"):
+        validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
+                                 optimizer_groups, device="cpu")
+    malformed = copy.deepcopy(state)
+    del malformed["rank_states"][0]["rng"]
+    with pytest.raises(ValueError, match="rank 0 RNG"):
+        validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
+                                 optimizer_groups, device="cpu")
+    for rng_change in (
+        {"torch_cuda": [1, 2]},
+        {"python": [3, "bad", None]},
+        {"numpy": {"kind": "MT19937", "keys": [1]}},
+    ):
+        malformed = copy.deepcopy(state)
+        malformed["rank_states"][0]["rng"].update(rng_change)
+        with pytest.raises(ValueError, match="rank 0 RNG"):
+            validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
+                                     optimizer_groups, device="cpu")
+    two_rank = copy.deepcopy(state)
+    two_rank["config"] = {**config, "world_size": 2}
+    second_rank = copy.deepcopy(rank_state)
+    second_rank["rank"] = 1
+    second_rank["packer"] = make_packer([conversation(0)], rank=1, world_size=2).state_dict()
+    two_rank["rank_states"].append(second_rank)
+    assert validate_resume_metadata(two_rank, 4, "sha256", two_rank["config"], 2, False,
+                                    optimizer_groups, device="cpu")
+    two_rank["rank_states"][1]["rng"]["torch_cpu"] = [1]
+    with pytest.raises(ValueError, match="rank 1 RNG"):
+        validate_resume_metadata(two_rank, 4, "sha256", two_rank["config"], 2, False,
+                                 optimizer_groups, device="cpu")
 
 
 def test_resume_inherits_effective_context_and_batch_values():
@@ -324,3 +447,45 @@ def test_cpu_gloo_empty_rank_and_short_final_accumulation(tmp_path):
     assert [result["local_targets"] for result in results] == [1, 0]
     assert all(result["grad"] == pytest.approx(2.0) for result in results)
     assert all(result["weight"] == pytest.approx(0.8) for result in results)
+
+
+def _gloo_record_event_worker(rank, init_file, result_dir):
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    try:
+        class Recorder:
+            def __init__(self):
+                self.events = []
+
+            def log(self, event, *, step, **_fields):
+                if event == "broken":
+                    raise OSError("run log is full")
+                self.events.append((event, step))
+
+        recorder = Recorder() if rank == 0 else None
+        record_sft_event(recorder, "update", step=4, master_process=rank == 0, ddp=True,
+                         valid_targets=3)
+        try:
+            record_sft_event(recorder, "broken", step=4, master_process=rank == 0, ddp=True)
+        except RuntimeError as error:
+            failure = str(error)
+        else:
+            failure = None
+        Path(result_dir, f"event_rank{rank}.json").write_text(json.dumps({
+            "events": recorder.events if recorder is not None else [],
+            "failure": failure,
+        }))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="CPU Gloo worker test runs under Linux/WSL")
+def test_distributed_sft_record_error_reaches_every_rank(tmp_path):
+    mp.start_processes(
+        _gloo_record_event_worker,
+        args=(str(tmp_path / "gloo_event_init"), str(tmp_path)),
+        nprocs=2, start_method="spawn",
+    )
+    results = [json.loads((tmp_path / f"event_rank{rank}.json").read_text()) for rank in range(2)]
+    assert results[0]["events"] == [["update", 4]]
+    assert results[1]["events"] == []
+    assert all("run log is full" in result["failure"] for result in results)

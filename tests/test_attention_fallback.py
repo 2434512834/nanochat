@@ -446,6 +446,61 @@ def test_cached_attention_can_fill_last_slot_exactly():
     assert positions.item() == 2  # The model advances after all layers.
 
 
+def test_validated_cache_position_matches_strict_path_without_scalar_reads(monkeypatch):
+    q = torch.randn(2, 1, 2, 4)
+    k = torch.randn(2, 1, 1, 4)
+    v = torch.randn_like(k)
+    initial_k = torch.randn(2, 5, 1, 4)
+    initial_v = torch.randn_like(initial_k)
+    positions = torch.tensor([2, 2], dtype=torch.int32)
+    kwargs = dict(k=k, v=v, cache_seqlens=positions,
+                  causal=True, window_size=(-1, 0), backend=fa_module.SDPA)
+
+    strict_k, strict_v = initial_k.clone(), initial_v.clone()
+    strict_output = flash_attn.flash_attn_with_kvcache(q, strict_k, strict_v, **kwargs)
+
+    fast_k, fast_v = initial_k.clone(), initial_v.clone()
+    original_item = torch.Tensor.item
+    scalar_reads = []
+
+    def record_item(tensor, *args, **kwargs):
+        scalar_reads.append(1)
+        return original_item(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", record_item)
+        fast_output = flash_attn.flash_attn_with_kvcache(
+            q, fast_k, fast_v, **kwargs, _validated_pos=2,
+        )
+
+    assert not scalar_reads
+    torch.testing.assert_close(fast_output, strict_output)
+    torch.testing.assert_close(fast_k, strict_k)
+    torch.testing.assert_close(fast_v, strict_v)
+
+
+@pytest.mark.parametrize(("position", "window", "error"), [
+    (4, (-1, 0), ValueError),
+    (2, (1, 0), RuntimeError),
+])
+def test_validated_cache_position_still_checks_capacity_and_backend(position, window, error):
+    q = torch.randn(1, 2, 1, 4)
+    k_cache = torch.randn(1, 4, 1, 4)
+    v_cache = torch.randn_like(k_cache)
+    positions = torch.tensor([position], dtype=torch.int32)
+    before = k_cache.clone(), v_cache.clone(), positions.clone()
+
+    with pytest.raises(error):
+        flash_attn.flash_attn_with_kvcache(
+            q, k_cache, v_cache, k=q, v=q, cache_seqlens=positions,
+            causal=True, window_size=window,
+            backend=fa_module.TORCH_FA2 if error is RuntimeError else fa_module.SDPA,
+            _validated_pos=position,
+        )
+    for actual, original in zip((k_cache, v_cache, positions), before, strict=True):
+        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("invalid", (
     "missing_v", "wrong_v_length", "wrong_q_length", "divergent_positions",
     "position_shape", "position_dtype", "noncausal", "right_window",

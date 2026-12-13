@@ -7,6 +7,7 @@ import codecs
 import copy
 import json
 import os
+import threading
 from functools import cached_property, lru_cache
 from importlib.metadata import version
 
@@ -44,6 +45,9 @@ SPLIT_PATTERN = (
 import pickle
 import rustbpe
 import tiktoken
+from nanochat.offline import offline_enabled, require_local_resource
+
+_TIKTOKEN_OFFLINE_LOCK = threading.Lock()
 
 SNAPSHOT_FORMAT_VERSION = 2
 ENCODING_BEHAVIOR_VERSION = 2
@@ -223,7 +227,26 @@ class RustBPETokenizer:
     @classmethod
     def from_pretrained(cls, tiktoken_name):
         # https://github.com/openai/tiktoken/blob/eedc8563/tiktoken_ext/openai_public.py
-        enc = tiktoken.get_encoding(tiktoken_name)
+        if offline_enabled():
+            # tiktoken has no offline flag. Its cache loader calls read_file only
+            # on a miss, so guard that network path while constructing the codec.
+            import tiktoken.load as tiktoken_load
+
+            def reject_cache_miss(blobpath):
+                raise FileNotFoundError(
+                    f"tiktoken encoding {tiktoken_name!r} is missing cached resource {blobpath}; "
+                    "NANOCHAT_OFFLINE=1 forbids downloading it"
+                )
+
+            with _TIKTOKEN_OFFLINE_LOCK:
+                original = tiktoken_load.read_file
+                try:
+                    tiktoken_load.read_file = reject_cache_miss
+                    enc = tiktoken.get_encoding(tiktoken_name)
+                finally:
+                    tiktoken_load.read_file = original
+        else:
+            enc = tiktoken.get_encoding(tiktoken_name)
         # tiktoken calls the special document delimiter token "<|endoftext|>"
         # yes this is confusing because this token is almost always PREPENDED to the beginning of the document
         # it most often is used to signal the start of a new sequence to the LLM during inference etc.
@@ -434,6 +457,9 @@ def get_tokenizer():
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
+    if offline_enabled():
+        require_local_resource(os.path.join(tokenizer_dir, "tokenizer.pkl"),
+                               description="Trained tokenizer")
     return RustBPETokenizer.from_directory(tokenizer_dir)
 
 def get_token_bytes(device="cpu", *, tokenizer=None):
@@ -450,6 +476,8 @@ def get_token_bytes(device="cpu", *, tokenizer=None):
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
+    if offline_enabled():
+        require_local_resource(token_bytes_path, description="Tokenizer byte lengths")
     assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
     with open(token_bytes_path, "rb") as f:
         token_bytes = torch.load(f, map_location=device)

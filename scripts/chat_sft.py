@@ -11,6 +11,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 
 import gc
 import argparse
+import math
 from dataclasses import asdict
 import hashlib
 import os
@@ -23,10 +24,12 @@ import wandb
 import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, save_checkpoint
+from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, save_checkpoint, tokenizer_sha256
 from nanochat.loss_eval import evaluate_sft_metrics
+from nanochat.run_identity import RunRecorder, local_device_topology
 import torch.distributed as dist
-from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
+from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
 from nanochat.engine import Engine
 from nanochat.context_policy import resolve_context_policy
 from scripts.chat_eval import run_chat_eval
@@ -37,9 +40,11 @@ from tasks.lccc import LCCC
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from scripts.chat_sft_core import (
-    ConversationPacker, OversizedConversationError, effective_token_scale,
-    lr_multiplier, resolve_sft_value, supervision_labels, validate_resume_metadata,
+    ConversationPacker, OversizedConversationError, capture_training_rng,
+    effective_token_scale, lr_multiplier, record_sft_event, resolve_sft_value, restore_training_rng,
+    supervision_labels, validate_resume_metadata,
 )
+from scripts.chat_sft_offline import require_sft_offline_resources
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -54,7 +59,7 @@ parser.add_argument("--model-tag", type=str, default=None, help="model tag to lo
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
 parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
-parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
+parser.add_argument("--load-optimizer", type=int, choices=(0, 1), default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
 parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
@@ -114,13 +119,58 @@ if args.reject_cross_split_duplicates and not args.sft_dataset_path:
     parser.error("--reject-cross-split-duplicates requires --sft-dataset-path")
 if args.reset_conversation_positions and not args.isolate_conversations:
     parser.error("--reset-conversation-positions=1 requires --isolate-conversations=1")
+if args.model_step is not None and args.model_step < 0:
+    parser.error("--model-step must be nonnegative")
+for option in ("max_seq_len", "device_batch_size", "total_batch_size"):
+    value = getattr(args, option)
+    if value is not None and value <= 0:
+        parser.error(f"--{option.replace('_', '-')} must be positive")
+for option in ("embedding_lr", "unembedding_lr", "matrix_lr"):
+    value = getattr(args, option)
+    if value is not None and (not math.isfinite(value) or value < 0):
+        parser.error(f"--{option.replace('_', '-')} must be nonnegative and finite")
+if args.eval_tokens <= 0:
+    parser.error("--eval-tokens must be positive")
+for option in ("warmup_ratio", "warmdown_ratio", "init_lr_frac", "final_lr_frac"):
+    if not math.isfinite(getattr(args, option)):
+        parser.error(f"--{option.replace('_', '-')} must be finite")
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
 
 # Compute init
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+if device_type not in ("cuda", "cpu", "mps"):
+    parser.error("--device-type must be cuda, cpu, or mps")
+try:
+    validate_distributed_launch(os.environ, device_type)
+except ValueError as error:
+    parser.error(str(error))
+requested_backend = args.attention_backend or os.environ.get(BACKEND_ENV, "auto")
+if requested_backend not in ATTENTION_BACKENDS:
+    parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
+if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
+    parser.error(f"attention backend {requested_backend} requires CUDA")
+if requested_backend in ("fa2", "fa2-torch", "fa3") and COMPUTE_DTYPE not in (torch.bfloat16, torch.float16):
+    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+if requested_backend == "fa3" and COMPUTE_DTYPE != torch.bfloat16:
+    parser.error("attention backend fa3 requires BF16 compute dtype")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0
+offline_base_dir = os.environ.get("NANOCHAT_BASE_DIR") or str(Path.home() / ".cache" / "nanochat")
+require_sft_offline_resources(
+    rank=ddp_rank, world_size=ddp_world_size, ddp=ddp,
+    base_dir=offline_base_dir,
+    source="sft" if args.resume_step is not None else "base",
+    model_tag=args.model_tag,
+    step=args.resume_step if args.resume_step is not None else args.model_step,
+    load_optimizer=bool(args.load_optimizer),
+    dataset_path=args.sft_dataset_path,
+    need_test_split=bool(args.sft_test_tokens),
+    mmlu_epochs=args.mmlu_epochs,
+    gsm8k_epochs=args.gsm8k_epochs,
+    chatcore_enabled=args.chatcore_every > 0,
+    attention_backend=requested_backend,
+)
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
@@ -146,6 +196,9 @@ model.context_policy = resolve_context_policy(model.config)
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
+pretrain_total_batch_size = meta.get("training_schedule", {}).get(
+    "total_batch_size", meta.get("total_batch_size", pretrain_user_config.get("total_batch_size")),
+)
 saved_sft_state = meta.get("sft_resume") if resuming else None
 if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
@@ -165,7 +218,7 @@ if resuming:
 for name, fallback, source in [
     ("max_seq_len",       2048,  {"max_seq_len": meta.get("model_config", {}).get("sequence_len")}),
     ("device_batch_size", 32,    pretrain_user_config),
-    ("total_batch_size",  524288, pretrain_user_config),
+    ("total_batch_size",  524288, {"total_batch_size": pretrain_total_batch_size}),
     ("embedding_lr",      0.3,   pretrain_user_config),
     ("unembedding_lr",    0.004, pretrain_user_config),
     ("matrix_lr",         0.02,  pretrain_user_config),
@@ -184,11 +237,29 @@ for name, fallback, source in [
     else:
         print0(f"Using {name}={arg_val}")
 
-if args.max_seq_len != model.config.sequence_len:
-    parser.error(
-        f"--max-seq-len={args.max_seq_len} differs from checkpoint model context "
-        f"{model.config.sequence_len}; this model's windows and RoPE cache require the checkpoint length"
+try:
+    validate_sft_context_length(args.max_seq_len, model.config.sequence_len)
+except ValueError as error:
+    parser.error(str(error))
+for option in ("max_seq_len", "device_batch_size", "total_batch_size"):
+    if getattr(args, option) <= 0:
+        parser.error(f"effective --{option.replace('_', '-')} must be positive")
+for option in ("embedding_lr", "unembedding_lr", "matrix_lr"):
+    value = getattr(args, option)
+    if not math.isfinite(value) or value < 0:
+        parser.error(f"effective --{option.replace('_', '-')} must be nonnegative and finite")
+try:
+    tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps = accumulation_plan(
+        args.total_batch_size, args.device_batch_size, args.max_seq_len, ddp_world_size,
     )
+except ValueError as error:
+    parser.error(str(error))
+val_eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
+test_eval_steps = args.sft_test_tokens // world_tokens_per_fwdbwd
+if val_eval_steps == 0:
+    parser.error(f"--eval-tokens must cover at least one global batch ({world_tokens_per_fwdbwd} tokens)")
+if args.sft_test_tokens and test_eval_steps == 0:
+    parser.error(f"--sft-test-tokens must cover at least one batch ({world_tokens_per_fwdbwd} tokens)")
 user_config = vars(args).copy()  # include inherited, effective training values in checkpoint metadata
 if not use_dummy_wandb:
     wandb_run.config.update(user_config, allow_val_change=True)
@@ -197,16 +268,6 @@ orig_model = model
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
-tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
-world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
-assert args.total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({args.total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
-grad_accum_steps = args.total_batch_size // world_tokens_per_fwdbwd
-val_eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
-test_eval_steps = args.sft_test_tokens // world_tokens_per_fwdbwd
-if val_eval_steps == 0:
-    parser.error(f"--eval-tokens must cover at least one global batch ({world_tokens_per_fwdbwd} tokens)")
-if args.sft_test_tokens and test_eval_steps == 0:
-    parser.error(f"--sft-test-tokens must cover at least one batch ({world_tokens_per_fwdbwd} tokens)")
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {args.total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
@@ -345,6 +406,10 @@ resume_config = {
 resume_config["world_size"] = ddp_world_size
 resume_config["compute_dtype"] = str(COMPUTE_DTYPE)
 resume_meta = meta.get("sft_resume") if resuming else None
+if not resuming or resume_meta.get("format_version") == 3:
+    # v2 checkpoints predate these fields; preserve their original resume contract.
+    resume_config["device_type"] = device_type
+    resume_config["actual_attention_backend"] = orig_model.attention_backend
 optimizer_group_policy = [
     {
         "kind": group["kind"],
@@ -357,8 +422,19 @@ optimizer_group_policy = [
 if resuming:
     rank_states = validate_resume_metadata(
         resume_meta, meta["step"], data_fingerprint, resume_config,
-        ddp_world_size, scaler is not None, optimizer_group_policy,
+        ddp_world_size, scaler is not None, optimizer_group_policy, device=device,
     )
+    if resume_meta["format_version"] == 2:
+        print0("WARNING: SFT v2 checkpoint has no saved RNG; exact resumed trajectory is unverified")
+        # A newly written v3 checkpoint must carry the complete current config.
+        resume_config["device_type"] = device_type
+        resume_config["actual_attention_backend"] = orig_model.attention_backend
+    elif not resume_meta["rng_lineage_verified"]:
+        print0("WARNING: SFT checkpoint descends from an RNG-unverified v2 resume")
+rng_lineage_verified = not resuming or (
+    resume_meta["format_version"] == 3 and resume_meta["rng_lineage_verified"]
+)
+resume_rng_pending = resuming and resume_meta["format_version"] == 3
 
 # A logical SFT epoch is the task mixture's index range [0, len(dataset)).
 # Full-epoch mode uses r, r+world_size, ...; repeating mode shuffles each
@@ -537,6 +613,71 @@ if resuming:
     last_val_metrics = resume_meta.get("last_val_metrics")
     last_saved_step = step
 
+output_dirname = args.model_tag if args.model_tag else f"d{depth}"
+checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
+try:
+    local_topology_status = (local_device_topology(ddp_rank, ddp_local_rank, device), None)
+except Exception as error:
+    local_topology_status = (None, f"{type(error).__name__}: {error}")
+topology_status = [None] * ddp_world_size
+if ddp:
+    dist.all_gather_object(topology_status, local_topology_status)
+else:
+    topology_status[0] = local_topology_status
+topology_errors = [f"rank {rank}: {error}" for rank, (_, error) in enumerate(topology_status) if error]
+if topology_errors:
+    raise RuntimeError("Cannot inspect SFT device topology: " + "; ".join(topology_errors))
+topology = [entry for entry, _ in topology_status]
+run_recorder = None
+run_identity_status = [None]
+if master_process:
+    try:
+        prior_identity = meta.get("run_identity") if resuming else None
+        prior_run_id = prior_identity.get("run_id") if isinstance(prior_identity, dict) else None
+        run_recorder = RunRecorder(
+            checkpoint_dir, "sft", source_root=Path(__file__).resolve().parents[1],
+            run_id=prior_run_id,
+            effective_config={
+                "device_type": device_type, "world_size": ddp_world_size,
+                "device_batch_size": args.device_batch_size,
+                "total_batch_size": args.total_batch_size, "max_seq_len": args.max_seq_len,
+                "compute_dtype": str(COMPUTE_DTYPE),
+                "attention_backend": orig_model.attention_backend,
+                "num_iterations": args.num_iterations, "train_context_len": args.max_seq_len,
+                "model_tag": output_dirname,
+            },
+            data_fingerprints={"sft_source": data_fingerprint},
+            tokenizer_sha256=tokenizer_sha256(tokenizer),
+            source_checkpoint={
+                "checkpoint_dir": meta["checkpoint_dir"], "step": meta["step"],
+                "checkpoint_id": meta.get("checkpoint_id"),
+            },
+            topology=topology,
+        )
+        if resuming:
+            run_recorder.log(
+                "resumed", step=step, source_checkpoint=meta.get("checkpoint_id"),
+                rng_lineage_verified=rng_lineage_verified,
+            )
+        run_identity_status[0] = ({"run_id": run_recorder.run_id,
+                                   "attempt_id": run_recorder.attempt_id}, None)
+    except Exception as error:
+        if run_recorder is not None:
+            try:
+                run_recorder.close()
+            except Exception:
+                pass  # report the initialization failure to every rank
+        run_identity_status[0] = (None, f"{type(error).__name__}: {error}")
+if ddp:
+    dist.broadcast_object_list(run_identity_status, src=0)
+run_identity, run_identity_error = run_identity_status[0]
+if run_identity_error:
+    raise RuntimeError(f"Cannot initialize SFT run record: {run_identity_error}")
+
+
+def record_run_event(event, *, step, **fields):
+    record_sft_event(run_recorder, event, step=step, master_process=master_process, ddp=ddp, **fields)
+
 
 def supervised_source_labels(logical_index):
     """Use the logical mixture component and physical source for token accounting."""
@@ -646,8 +787,6 @@ while True:
         args.save_every > 0 and step > 0 and step % args.save_every == 0
     )) and step != last_saved_step
     if checkpoint_due:
-        output_dirname = args.model_tag if args.model_tag else f"d{depth}" # e.g. d12
-        checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
         test_metrics = {}
         if last_step and test_eval_steps:
             model.eval()
@@ -668,7 +807,9 @@ while True:
             test_metrics["test_bpb"] = test_bpb
             test_metrics["test_sft_metrics"] = test_sft_metrics
         local_state = {
+            "rank": ddp_rank,
             "packer": train_packer.state_dict(),
+            "rng": capture_training_rng(device),
             "backward_counts": dict(backward_counts),
             "committed_counts": dict(committed_counts),
             "task_target_counts": dict(task_target_counts),
@@ -764,12 +905,13 @@ while True:
                 "sft_tokens": token_summary,
                 "sft_rejected_reasons": dict(rejected_reasons),
                 "sft_resume": {
-                    "format_version": 2,
+                    "format_version": 3,
                     "step": step,
                     "data_fingerprint": data_fingerprint,
                     "config": resume_config,
                     "optimizer_groups": optimizer_group_policy,
                     "rank_states": rank_states,
+                    "rng_lineage_verified": rng_lineage_verified,
                     "scaler_state": scaler.state_dict() if scaler is not None else None,
                     "committed_examples": committed_examples,
                     "committed_targets": committed_targets,
@@ -786,6 +928,7 @@ while True:
                 "model_config": asdict(model.config),
                 "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
                 "source_checkpoint_id": meta.get("checkpoint_id"),
+                "run_identity": run_identity,
                 "context_policy": {
                     "train_context_len": model.config.sequence_len,
                     "validated_context_len": None,
@@ -796,10 +939,23 @@ while True:
             tokenizer=tokenizer,
             tokenizer_verified=meta["tokenizer_verified"],
         )
+        record_run_event(
+            "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
+            final=bool(last_step), committed_examples=committed_examples,
+            committed_targets=committed_targets,
+        )
+        # Saving must not shift the next training window's RNG sequence.
+        restore_training_rng(local_state["rng"], device)
         last_saved_step = step
 
     if last_step:
         break
+
+    if resume_rng_pending:
+        # Model/optimizer/data initialization and repeated step evaluation can
+        # consume RNG. Restore only now, before the first real resumed window.
+        restore_training_rng(rank_states[ddp_rank]["rng"], device)
+        resume_rng_pending = False
 
     # -------------------------------------------------------------------------
     # One update consumes one globally agreed accumulation window. In full-epoch
@@ -956,6 +1112,15 @@ while True:
     actual_input_tokens = len(window) * world_tokens_per_fwdbwd
     processed_input_tokens += actual_input_tokens
 
+    record_run_event(
+        "update", step=step, valid_targets=global_targets,
+        loss_nats_sum=loss_total.item(), loss_target_count=global_targets,
+        committed_examples=committed_examples,
+        committed_targets=committed_targets,
+        processed_input_tokens=processed_input_tokens,
+        skipped_empty_windows=skipped_empty_windows,
+    )
+
     # logging
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss.item() # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**step) # debias the EMA
@@ -1021,6 +1186,20 @@ print0(f"SFT rejected by reason: {dict(reason_summary)}")
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
 print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
+record_run_event(
+    "finished", step=step, status="complete", committed_examples=committed_examples,
+    committed_targets=committed_targets, processed_input_tokens=processed_input_tokens,
+)
+close_status = [None]
+if master_process:
+    try:
+        run_recorder.close()
+    except Exception as error:
+        close_status[0] = f"{type(error).__name__}: {error}"
+if ddp:
+    dist.broadcast_object_list(close_status, src=0)
+if close_status[0] is not None:
+    raise RuntimeError(f"Cannot close SFT run record: {close_status[0]}")
 
 # cleanup
 wandb_run.finish() # wandb run finish

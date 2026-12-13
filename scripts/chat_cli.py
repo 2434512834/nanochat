@@ -14,8 +14,10 @@ from nanochat.flash_attention import add_attention_backend_argument
 
 
 def collect_response_tokens(token_stream, response_tokens):
-    for token_column, _ in token_stream:
-        token = token_column[0]  # The CLI generates one sample at a time.
+    for step in token_stream:
+        if not step.active_mask[0]:
+            continue
+        token = step.token_ids[0]  # The CLI generates one sample at a time.
         response_tokens.append(token)
         yield token
 
@@ -109,7 +111,7 @@ while True:
     response_tokens = []
     print("\nAssistant: ", end="", flush=True)
     try:
-        token_stream = engine.generate(candidate_tokens, **generate_kwargs)
+        token_stream = engine.generate_steps(candidate_tokens, **generate_kwargs)
         response_token_ids = collect_response_tokens(token_stream, response_tokens)
         for text in tokenizer.decode_stream(response_token_ids):
             print(text, end="", flush=True)
