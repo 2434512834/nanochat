@@ -12,8 +12,7 @@ from nanochat.fixed_eval import (
     compare_reports,
     fingerprint_protocol,
     load_suite,
-    load_train_hashes_file,
-    load_train_hashes_from_dataset,
+    scan_unseen_train_hashes,
     score_completion,
     score_case,
     sha256_file,
@@ -95,12 +94,23 @@ def test_train_hash_inputs_and_protocol_identity(tmp_path):
     digest = hashlib.sha256(b"document").hexdigest()
     hash_file = tmp_path / "train.sha256"
     hash_file.write_text(digest + "\n", encoding="utf-8")
-    assert load_train_hashes_file(hash_file) == {digest}
     train = tmp_path / "converted" / "train"
     train.mkdir(parents=True)
     pq.write_table(pa.table({"raw_sha256": [digest], "normalized_sha256": [digest]}),
                    train / "part.parquet")
-    assert load_train_hashes_from_dataset(train.parent) == {digest}
+    unseen_hash = hashlib.sha256(b"held-out document").hexdigest()
+    cases = [_case("held-out", slice_name="unseen", source_hashes=[unseen_hash])]
+    scanned = scan_unseen_train_hashes(
+        cases, hash_file=hash_file, dataset_dirs=[train.parent],
+    )
+    assert scanned["exact_overlap_checked"] is True
+    assert scanned["unseen_cases_checked"] == 1
+    assert scanned["train_hash_count"] is None
+    assert scanned["train_hash_values_scanned"] == 3
+    assert len(scanned["train_hash_stream_sha256"]) == 64
+    hash_file.write_text(unseen_hash + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="exact train-source hash overlap"):
+        scan_unseen_train_hashes(cases, hash_file=hash_file, dataset_dirs=[train.parent])
 
     arguments = {"suite_sha256": digest, "tokenizer_sha256": "tokenizer",
                  "checkpoint_id": "model-a", "settings": {"max_new_tokens": 8}}
@@ -224,12 +234,41 @@ def test_split_audit_binds_manifest_and_requires_pass(tmp_path):
     dataset.mkdir()
     manifest = dataset / "manifest.json"
     manifest.write_text("{}", encoding="utf-8")
+    candidate_path = dataset / "near_duplicate_review.jsonl"
+    candidate_path.write_text('{"first_sample_id":"a","second_sample_id":"b"}\n', encoding="utf-8")
+    near_path = dataset / "near_duplicate_report.json"
+    near = {"source_manifest_sha256": sha256_file(manifest),
+            "method": "character-5gram-jaccard-prefix-full-scan-v1",
+            "threshold": 0.85, "review_file": candidate_path.name,
+            "review_candidates_sha256": sha256_file(candidate_path)}
+    near_path.write_text(json.dumps(near), encoding="utf-8")
+    review_path = tmp_path / "human_review.jsonl"
+    review_path.write_text('{"first_sample_id":"a","second_sample_id":"b","decision":"distinct"}\n',
+                           encoding="utf-8")
     report_path = tmp_path / "audit.json"
     audit = {"schema_version": 1, "source_manifest_sha256": sha256_file(manifest),
              "status": "pass", "passed": True, "group_audit_available": False,
-             "near_scope_complete": True}
+             "near_scope_complete": True, "near_method": near["method"],
+             "near_threshold": near["threshold"],
+             "near_report_sha256": sha256_file(near_path),
+             "near_cross_split_candidates": 1,
+             "review_file": str(review_path.resolve()),
+             "review_sha256": sha256_file(review_path)}
     report_path.write_text(json.dumps(audit), encoding="utf-8")
     assert validate_split_audit(dataset, report_path)["group_audit_available"] is False
+    review_path.write_text("changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="human review"):
+        validate_split_audit(dataset, report_path)
+    review_path.write_text('{"first_sample_id":"a","second_sample_id":"b","decision":"distinct"}\n',
+                           encoding="utf-8")
+    candidate_path.write_text("changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="candidates"):
+        validate_split_audit(dataset, report_path)
+    candidate_path.write_text('{"first_sample_id":"a","second_sample_id":"b"}\n', encoding="utf-8")
+    near_path.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="near-duplicate report"):
+        validate_split_audit(dataset, report_path)
+    near_path.write_text(json.dumps(near), encoding="utf-8")
     manifest.write_text("{ }", encoding="utf-8")
     with pytest.raises(ValueError, match="not bound"):
         validate_split_audit(dataset, report_path)

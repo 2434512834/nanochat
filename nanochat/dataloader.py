@@ -30,6 +30,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import pyarrow.parquet as pq
+from data.parquet.quality import remaining_cross_split_count
 
 from nanochat.common import get_dist_info
 from nanochat.dataset import get_parquet_paths
@@ -475,7 +476,8 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
         manifest = json.loads(manifest_bytes)
         if manifest.get("schema_version") != 2:
             raise ValueError(f"Unsupported dataset manifest schema in {manifest_path}.")
-        cross_split = manifest.get("quality_report", {}).get("exact_duplicates", {}).get("cross_split", 0)
+        cross_split = remaining_cross_split_count(
+            manifest.get("quality_report", {}).get("exact_duplicates", {}))
         if cross_split:
             message = (
                 f"Dataset manifest reports {cross_split} exact duplicates across splits: "

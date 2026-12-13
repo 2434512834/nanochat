@@ -5,6 +5,7 @@ split_ratios:
   test: 0.05
 rows_per_shard: 100000
 row_group_size: 128
+duplicate_policy: drop
 
 datasets:
   - name: lccc_base

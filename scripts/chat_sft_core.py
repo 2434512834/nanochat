@@ -83,6 +83,15 @@ def _decode_training_rng(state, device):
     return cpu, cuda, python_state, numpy_state
 
 
+def validate_training_rng_snapshot(state, *, requires_cuda=False):
+    """Check a saved SFT RNG snapshot on CPU, including CUDA bytes if present."""
+    _decode_training_rng({**state, "torch_cuda": None}, "cpu")
+    if requires_cuda:
+        _rng_byte_tensor(state.get("torch_cuda"), "torch_cuda")
+    elif state.get("torch_cuda") is not None:
+        raise ValueError("SFT RNG CUDA state disagrees with the saved device")
+
+
 def restore_training_rng(state, device):
     """Restore the saved state immediately before the next real SFT window."""
     cpu, cuda, python_state, numpy_state = _decode_training_rng(state, device)

@@ -104,8 +104,11 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     monkeypatch.setattr(GPT, "to_empty", unexpected_initialization)
     monkeypatch.setattr(GPT, "init_weights", unexpected_initialization)
     with pytest.raises(checkpoint_manager.CheckpointError, match="no tokenizer fingerprint"):
-        checkpoint_manager.build_model(tmp_path, 1, device, phase="eval")
-    model, _, meta = checkpoint_manager.build_model(tmp_path, 1, device, phase="eval", allow_unverified_tokenizer=True)
+        checkpoint_manager.build_model(tmp_path, 1, device, phase="eval", attention_backend="sdpa")
+    model, _, meta = checkpoint_manager.build_model(
+        tmp_path, 1, device, phase="eval", attention_backend="sdpa",
+        allow_unverified_tokenizer=True,
+    )
 
     assert meta["tokenizer_verified"] is False
     assert not model.training

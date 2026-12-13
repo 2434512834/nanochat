@@ -99,7 +99,8 @@ def test_fp8_preflight_reports_cpu_rejection_and_input_policy():
         layer(torch.randn(16, 16))
 
 
-def test_attention_auto_fallback_preserves_load_and_probe_failures(monkeypatch):
+def test_attention_auto_stops_after_kernel_probe_failure(monkeypatch):
+    probed = []
     def resolve(device, dtype, head_dim, requested):
         if requested == "fa3":
             raise ImportError("missing FA3")
@@ -108,19 +109,18 @@ def test_attention_auto_fallback_preserves_load_and_probe_failures(monkeypatch):
         return attention_module.SDPA
 
     def probe(backend, *args):
+        probed.append(backend.name)
         if backend.name == "fa2":
             raise RuntimeError("GQA backward failed")
         return [(8, 0)]
 
     monkeypatch.setattr(attention_module, "resolve_attention_backend", resolve)
     monkeypatch.setattr(attention_module, "preflight_attention_backend", probe)
-    selected, report = attention_module.resolve_preflighted_attention_backend(
-        "cuda:0", torch.bfloat16, 32, 2, 1, [(8, 0)], requested="auto",
-    )
-    assert selected.name == "sdpa"
-    assert [(item["backend"], item["stage"]) for item in report["attempts"]] == [
-        ("fa3", "load"), ("fa2", "probe"), ("sdpa", "passed"),
-    ]
+    with pytest.raises(RuntimeError, match="fa2 failed probe"):
+        attention_module.resolve_preflighted_attention_backend(
+            "cuda:0", torch.bfloat16, 32, 2, 1, [(8, 0)], requested="auto",
+        )
+    assert probed == ["fa2"]  # SDPA requires a fresh worker after a real probe failure.
     with pytest.raises(RuntimeError, match="failed probe"):
         attention_module.resolve_preflighted_attention_backend(
             "cuda:0", torch.bfloat16, 32, 2, 1, [(8, 0)], requested="fa2",

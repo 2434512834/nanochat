@@ -50,7 +50,8 @@ def _run(args, root, *, crash=False):
         SFT_CRASH_AFTER_STEP_ONE="1" if crash else "0",
     )
     return subprocess.run(
-        [sys.executable, "-c", _RUN_SFT, *args],
+        [sys.executable, "-c", _RUN_SFT, *args,
+         f"--train-profile-dir={root / 'profile'}"],
         cwd=Path(__file__).resolve().parents[1], env=environment,
         capture_output=True, text=True, timeout=180,
     )
@@ -135,6 +136,14 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     resume_args = [value for value in args if not value.startswith("--model-step=")]
     continued = _run([*resume_args, "--resume-step=1"], resumed_root)
     assert continued.returncode == 0, continued.stdout + continued.stderr
+
+    profile_paths = list((reference_root / "profile").glob("phase-summary-*.json"))
+    assert len(profile_paths) == 1
+    profiled_phases = json.loads(profile_paths[0].read_text())["phases"]
+    assert {"data_pack_h2d", "train_forward", "train_backward",
+            "optimizer_and_communication", "eval_validation", "checkpoint_save"}.issubset(
+                profiled_phases)
+    assert len(list((resumed_root / "profile").glob("phase-summary-*.json"))) == 1
 
     assert _updates(reference_root) == _updates(resumed_root)
     checkpoint = Path("chatsft_checkpoints") / "trajectory"

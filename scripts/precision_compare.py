@@ -1,12 +1,14 @@
-"""Compare full-vocabulary logits from one checkpoint on pinned prompt prefixes.
+"""Compare precision variants of one checkpoint on a pinned evaluation suite.
 
-This is a numerical measurement, not a quality or training acceptance gate.
-Run the ordinary fixed evaluation separately for generated-answer quality.
+The optional paired generation measures scored answers, answer BPB, latency,
+and peak memory alongside the full-vocabulary numerical diagnostics. This is
+a measurement report, not a model quality acceptance gate.
 
 Example (WSL):
     .venv/bin/python -m scripts.precision_compare --source sft \
       --model-tag my-run --step 200 --suite eval/zh_capability_dev_v1.jsonl \
       --suite-sha256 SHA256 --candidate bfloat16 --candidate fp8_tensorwise \
+      --paired-max-new-tokens 64 \
       --output paired_precision.json
 """
 
@@ -15,10 +17,12 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import inspect
 import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,7 +32,12 @@ import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, resolve_precision_policy
-from nanochat.fixed_eval import load_suite
+from nanochat.engine import Engine
+from nanochat.fixed_eval import (
+    SCORING_RULES_VERSION, collect_generation, compare_reports,
+    fingerprint_protocol, load_suite, score_case, sha256_file,
+    summarize_results,
+)
 from nanochat.flash_attention import add_attention_backend_argument
 
 
@@ -119,6 +128,137 @@ def _evaluate_prefixes(model, prompts: list[list[int]], device: torch.device) ->
     return outputs
 
 
+def _paired_generation(model, tokenizer, cases: list[dict], prompts: list[list[int]],
+                       prompt_hashes: list[str], device: torch.device, *,
+                       max_new_tokens: int, protocol: dict) -> dict:
+    """Score the same gold-history cases with real terminal events and timing."""
+    engine = Engine(model, tokenizer)
+    predictions, prompt_info, generations = {}, {}, {}
+    latency = {}
+    answer_nats, answer_bytes = 0.0, 0
+    answer_bpb = {}
+    model.eval()
+    # Prime the same generation path once per variant; timing and CUDA peak
+    # counters start afterward. Reserved allocator cache may persist.
+    with torch.inference_mode():
+        engine.context_policy.check_request(len(prompts[0]), max_new_tokens, model=model)
+        collect_generation(engine, prompts[0], tokenizer, max_tokens=max_new_tokens,
+                           enable_tools=False, seed=42)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    with torch.inference_mode():
+        for case, prompt, prompt_hash in zip(cases, prompts, prompt_hashes, strict=True):
+            case_id = case["id"]
+            engine.context_policy.check_request(len(prompt), max_new_tokens, model=model)
+            full, full_mask = tokenizer.render_conversation({
+                "messages": [*case["messages"],
+                             {"role": "assistant", "content": case["answer"]}],
+            }, max_tokens=None)
+            if (full[:len(prompt)] != prompt or
+                    full[-1] != tokenizer.encode_special("<|assistant_end|>")):
+                raise ValueError(f"Gold answer rendering disagrees with prompt: {case_id}")
+            answer_ids = full[len(prompt):-1]
+            if not answer_ids or any(value != 1 for value in full_mask[len(prompt):-1]):
+                raise ValueError(f"Gold answer has no supervised text tokens: {case_id}")
+            byte_count = len(case["answer"].encode("utf-8"))
+            scored = [*prompt, *answer_ids]
+            engine.context_policy.check_request(len(scored) - 1, 1, model=model)
+            ids = torch.tensor([scored[:-1]], dtype=torch.long, device=device)
+            targets = torch.tensor([[-1] * (len(prompt) - 1) + answer_ids],
+                                   dtype=torch.long, device=device)
+            nats = float(model(ids, targets=targets, loss_reduction="sum").float().item())
+            if not math.isfinite(nats) or nats < 0 or byte_count < 1:
+                raise ValueError(f"Gold answer BPB is invalid: {case_id}")
+            answer_nats += nats
+            answer_bytes += byte_count
+            answer_bpb[case_id] = nats / (math.log(2) * byte_count)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            start = time.perf_counter()
+            generation = collect_generation(
+                engine, prompt, tokenizer, max_tokens=max_new_tokens,
+                enable_tools=False, seed=42,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            elapsed = time.perf_counter() - start
+            if not math.isfinite(elapsed) or elapsed <= 0:
+                raise ValueError(f"Generation latency is invalid: {case_id}")
+            predictions[case_id] = generation["completion"]
+            prompt_info[case_id] = {"sha256": prompt_hash, "tokens": len(prompt),
+                                    "truncated": False}
+            generations[case_id] = generation
+            latency[case_id] = elapsed
+    quality = summarize_results(cases, predictions, prompt_info=prompt_info,
+                                generation_info=generations)
+    quality["protocol"] = protocol
+    for item in quality["items"]:
+        case_id = item["id"]
+        item["prompt_token_sha256"] = prompt_info[case_id]["sha256"]
+        item["gold_answer_bpb"] = answer_bpb[case_id]
+        item["generation_latency_seconds"] = latency[case_id]
+    durations = sorted(latency.values())
+    total_seconds = sum(durations)
+    generated_tokens = sum(row["generated_tokens"] for row in generations.values())
+    return {
+        "status": "measured", "quality": quality,
+        "gold_answer_bpb": {"bits_per_utf8_byte": answer_nats / (math.log(2) * answer_bytes),
+                            "nats_sum": answer_nats, "utf8_bytes": answer_bytes,
+                            "terminal_token_excluded": True},
+        "generation_latency": {
+            "scope": "sequential generation only; model load and gold-answer BPB excluded",
+            "total_seconds": total_seconds,
+            "p50_seconds": durations[math.ceil(0.50 * len(durations)) - 1],
+            "p95_seconds": durations[math.ceil(0.95 * len(durations)) - 1],
+            "generated_tokens": generated_tokens,
+            "generated_tokens_per_second": generated_tokens / total_seconds,
+            "warmup": "first case, one unmeasured full greedy generation per variant",
+        },
+        "peak_memory": {
+            "scope": "model resident plus gold-answer BPB and sequential generation",
+            "cuda_allocated_bytes": (torch.cuda.max_memory_allocated(device)
+                                     if device.type == "cuda" else None),
+            "cuda_reserved_bytes": (torch.cuda.max_memory_reserved(device)
+                                    if device.type == "cuda" else None),
+        },
+    }
+
+
+def _paired_generation_delta(reference: dict, candidate: dict) -> dict:
+    before, after = reference["quality"], candidate["quality"]
+    before_items = {item["id"]: item for item in before["items"]}
+    after_items = {item["id"]: item for item in after["items"]}
+    if set(before_items) != set(after_items) or any(
+            before_items[case_id]["prompt_token_sha256"] != after_items[case_id]["prompt_token_sha256"]
+            for case_id in before_items):
+        raise ValueError("Paired generation did not use identical prompt tokens")
+    if (reference["gold_answer_bpb"]["utf8_bytes"]
+            != candidate["gold_answer_bpb"]["utf8_bytes"]):
+        raise ValueError("Paired gold answers have different byte denominators")
+    before_latency = reference["generation_latency"]["total_seconds"]
+    after_latency = candidate["generation_latency"]["total_seconds"]
+    before_peak = reference["peak_memory"]["cuda_allocated_bytes"]
+    after_peak = candidate["peak_memory"]["cuda_allocated_bytes"]
+    return {
+        "quality": compare_reports(before, after),
+        "gold_answer_bpb_delta": (candidate["gold_answer_bpb"]["bits_per_utf8_byte"]
+                                  - reference["gold_answer_bpb"]["bits_per_utf8_byte"]),
+        "generation_latency_ratio_candidate_over_fp32": after_latency / before_latency,
+        "cuda_peak_allocated_ratio_candidate_over_fp32": (
+            after_peak / before_peak if before_peak and after_peak is not None else None),
+        "finish_reason_changes": [case_id for case_id in sorted(before_items)
+                                  if before_items[case_id]["generation"]["finish_reason"]
+                                  != after_items[case_id]["generation"]["finish_reason"]],
+        "new_degraded_answer_ids": [case_id for case_id in sorted(before_items)
+                                    if not before_items[case_id]["generation"]["degraded"]
+                                    and after_items[case_id]["generation"]["degraded"]],
+        "resolved_degraded_answer_ids": [case_id for case_id in sorted(before_items)
+                                         if before_items[case_id]["generation"]["degraded"]
+                                         and not after_items[case_id]["generation"]["degraded"]],
+    }
+
+
 def _write_report(path: Path, report: dict, *, overwrite: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and not overwrite:
@@ -136,9 +276,11 @@ def _write_report(path: Path, report: dict, *, overwrite: bool) -> None:
 
 
 def run(args: argparse.Namespace) -> dict:
+    paired_max_new_tokens = getattr(args, "paired_max_new_tokens", 0)
     if (args.step < 0 or args.top_k < 1 or args.max_cases < 1 or
+            type(paired_max_new_tokens) is not int or paired_max_new_tokens < 0 or
             not math.isfinite(args.small_margin) or args.small_margin < 0):
-        raise ValueError("step, top-k, max-cases and small-margin must be valid")
+        raise ValueError("step, top-k, max-cases, paired generation and small-margin must be valid")
     if len(set(args.candidate)) != len(args.candidate) or any(
             candidate not in VARIANTS for candidate in args.candidate):
         raise ValueError(f"candidates must be distinct members of {VARIANTS}")
@@ -170,6 +312,31 @@ def run(args: argparse.Namespace) -> dict:
     vocabulary_size = reference_logits[0].numel()
     if args.top_k > vocabulary_size:
         raise ValueError(f"--top-k exceeds checkpoint vocabulary size {vocabulary_size}")
+    paired_protocol = None
+    reference_paired = None
+    if paired_max_new_tokens:
+        paired_protocol = fingerprint_protocol(
+            suite_sha256=suite_hash, tokenizer_sha256=tokenizer_hash,
+            checkpoint_id=reference_id,
+            settings={
+                "selected_case_ids": [case["id"] for case in cases],
+                "renderer": "nanochat.render_for_completion",
+                "renderer_sha256": sha256_file(
+                    inspect.getfile(type(tokenizer).render_for_completion)),
+                "scorer_sha256": sha256_file(inspect.getfile(score_case)),
+                "scoring_rules_version": SCORING_RULES_VERSION,
+                "history": "gold", "tools": "off",
+                "generation": {"temperature": 0.0, "top_k": None, "seed": 42,
+                               "max_new_tokens": paired_max_new_tokens,
+                               "stop": "assistant_end_or_bos_or_length"},
+                "warmup": "first case, one unmeasured full greedy generation per variant",
+                "gold_answer_bpb": "assistant text tokens only; UTF-8 answer bytes",
+            },
+        )
+        reference_paired = _paired_generation(
+            reference_model, tokenizer, cases, prompts, prompt_hashes, device,
+            max_new_tokens=paired_max_new_tokens, protocol=paired_protocol,
+        )
     del reference_model
     gc.collect()
     if device.type == "cuda":
@@ -189,11 +356,17 @@ def run(args: argparse.Namespace) -> dict:
         "protocol": {"prefix": "fixed_eval gold-history assistant prefix; one next-token position per case",
                      "top_k": args.top_k, "small_reference_margin_logit": args.small_margin,
                      "kl_direction": "KL(reference FP32 || candidate) over full vocabulary",
-                     "tie_break": "ascending token ID", "generation_scoring": False,
+                     "tie_break": "ascending token ID",
+                     "generation_scoring": bool(paired_max_new_tokens),
                      "requested_attention_backend": backend,
                      "fp8_tensorwise": "existing tensorwise FP8 Linear compute; weights remain in checkpoint precision"},
         "candidates": {},
     }
+    if reference_paired is not None:
+        report["paired_generation"] = {"protocol": paired_protocol,
+                                        "reference": reference_paired,
+                                        "measurement_order": ["float32_reference", *candidates],
+                                        "latency_caveat": "sequential variants can differ in thermal state and allocator cache; use repeated counterbalanced runs before a performance decision"}
     for variant in candidates:
         candidate_dtype = "bfloat16" if variant == "fp8_tensorwise" else variant
         try:
@@ -221,13 +394,30 @@ def run(args: argparse.Namespace) -> dict:
                              "prompt_tokens": len(prompt),
                              **compare_logits(ref, actual, top_k=args.top_k,
                                               small_margin=args.small_margin)})
-            report["candidates"][variant] = {
+            candidate_report = {
                 "status": "measured", "precision_policy": policy.as_dict(),
                 "attention_backend": model.attention_backend,
                 "backend_matches_reference": model.attention_backend == reference_backend,
                 "fp8_tensorwise_linear_count": fp8_layers,
                 "summary": summarize_pairs(rows, top_k=args.top_k), "rows": rows,
             }
+            report["candidates"][variant] = candidate_report
+            if reference_paired is not None:
+                try:
+                    candidate_paired = _paired_generation(
+                        model, candidate_tokenizer, cases, prompts, prompt_hashes,
+                        device, max_new_tokens=paired_max_new_tokens,
+                        protocol=paired_protocol,
+                    )
+                    candidate_report["paired_generation"] = candidate_paired
+                    candidate_report["paired_generation_delta"] = _paired_generation_delta(
+                        reference_paired, candidate_paired,
+                    )
+                except Exception as error:
+                    candidate_report["status"] = "partial_technical_failure"
+                    candidate_report["paired_generation"] = {
+                        "status": "failed", "reason": f"{type(error).__name__}: {error}",
+                    }
         except Exception as error:
             report["candidates"][variant] = {
                 "status": "failed", "reason": f"{type(error).__name__}: {error}",
@@ -237,9 +427,11 @@ def run(args: argparse.Namespace) -> dict:
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-    if not any(item["status"] == "measured" for item in report["candidates"].values()):
+    if not any(item["status"] in ("measured", "partial_technical_failure")
+               for item in report["candidates"].values()):
         report["status"] = "no_measured_candidate"
-    elif any(item["status"] == "failed" for item in report["candidates"].values()):
+    elif any(item["status"] in ("failed", "partial_technical_failure")
+             for item in report["candidates"].values()):
         report["status"] = "partial_technical_failure"
     return report
 
@@ -257,6 +449,8 @@ def main(argv=None) -> int:
     parser.add_argument("--max-cases", type=int, default=32)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--small-margin", type=float, default=0.1)
+    parser.add_argument("--paired-max-new-tokens", type=int, default=0,
+                        help="also compare greedy gold-history answers, answer BPB, latency and peak memory")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)

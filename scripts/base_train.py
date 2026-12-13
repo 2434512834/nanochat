@@ -60,7 +60,8 @@ from nanochat.run_identity import RunRecorder, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.offline import offline_enabled, preflight_offline
-from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
+from scripts.optimization_profile import (BudgetGuard, TrainingPhaseProfiler,
+                                          TrainingStepProfiler, write_phase_summary)
 from nanochat.exposure_audit import ExposureAudit, rank_database_path
 from nanochat.engine import Engine
 from nanochat.context_policy import resolve_context_policy
@@ -870,6 +871,7 @@ if resuming:
     if meta_data["total_batch_size"] != total_batch_size:
         raise ValueError("Cannot restore the training data order with a different total_batch_size.")
     dataloader_resume_state_dict = saved_shuffle_states[ddp_rank]
+phase_profiler = None
 with measure_phase("data_init"):
     def make_train_loader(resume_state):
         return tokenizing_distributed_data_loader_with_state_bos_bestfit(
@@ -887,9 +889,12 @@ with measure_phase("data_init"):
 
     train_loader = make_train_loader(dataloader_resume_state_dict)
     def next_train_batch():
+        span = phase_profiler.start("data_pack_h2d", step + 1) if phase_profiler else None
         with (torch.profiler.record_function("nanochat.data.next_batch")
               if args.train_profile_dir else nullcontext()):
             batch = next(train_loader)
+        if span is not None:
+            phase_profiler.finish(span)
         if args.independent_documents:
             x, y, state, document_ids = batch
         else:
@@ -1210,6 +1215,12 @@ train_profiler = (
                          active_steps=args.train_profile_steps, use_cuda=device_type == "cuda")
     if args.train_profile_dir else None
 )
+phase_profiler = (
+    TrainingPhaseProfiler(Path(args.train_profile_dir) / f"rank{ddp_rank}",
+                          rank=ddp_rank, attempt_id=run_identity["attempt_id"],
+                          device=device, max_train_step=first_step + args.train_profile_steps)
+    if args.train_profile_dir else None
+)
 profile_started = False
 profile_closed = False
 report_timings(step, phase_seconds)
@@ -1280,6 +1291,7 @@ while True:
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if eval_now:
+        validation_span = phase_profiler.start("eval_validation", step) if phase_profiler else None
         if args.train_profile_dir:
             synchronize()
             validation_started = time.perf_counter()
@@ -1293,6 +1305,8 @@ while True:
                 val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes,
                                        reset_document_positions=args.reset_document_positions)
             model.train()
+        if validation_span is not None:
+            phase_profiler.finish(validation_span)
         if args.train_profile_dir:
             synchronize()
             report_timings(step, {"validation": time.perf_counter() - validation_started})
@@ -1317,6 +1331,7 @@ while True:
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
     if args.core_metric_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.core_metric_every == 0)):
+        core_span = phase_profiler.start("eval_core", step) if phase_profiler else None
         model.eval()
         with disable_fp8(orig_model):
             results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -1328,10 +1343,13 @@ while True:
             "centered_results": results["centered_results"],
         })
         model.train()
+        if core_span is not None:
+            phase_profiler.finish(core_span)
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
     if args.sample_every > 0 and master_process and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.sample_every == 0)):
+        sample_span = phase_profiler.start("eval_sample", step) if phase_profiler else None
         model.eval()
         prompts = [
             "The capital of France is",
@@ -1349,12 +1367,15 @@ while True:
                 sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
         model.train()
+        if sample_span is not None:
+            phase_profiler.finish(sample_span)
 
     # An eligible new best must be retained at the exact evaluated weights.
     if val_improved and step != last_checkpoint_saved_step:
         save_now = True
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if save_now:
+        save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
         # x and y are already prefetched. Each rank saves the state that replays its current batch.
         if ddp_world_size > 1:
             dataloader_states = [None] * ddp_world_size if master_process else None
@@ -1460,6 +1481,8 @@ while True:
             } if val_improved else None,
             final=bool(last_step and not budget_stopped and not signal_stopped),
         )
+        if save_span is not None:
+            phase_profiler.finish(save_span)
         if args.train_profile_dir:
             synchronize()
             report_timings(step, {"checkpoint_save": time.perf_counter() - checkpoint_save_started})
@@ -1564,6 +1587,7 @@ while True:
                         window_domain_tokens.get(domain, 0) + packed_ref["supervised_tokens"]
                     )
             try:
+                forward_span = phase_profiler.start("train_forward", step + 1) if phase_profiler else None
                 with (torch.profiler.record_function("nanochat.train.forward")
                       if args.train_profile_dir else nullcontext()):
                     if document_ids is None:
@@ -1571,15 +1595,20 @@ while True:
                     else:
                         loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
                                          reset_document_positions=args.reset_document_positions)
+                if forward_span is not None:
+                    phase_profiler.finish(forward_span)
                 window_nats += loss_sum.detach().to(torch.float64)
                 window_targets += (y != -1).sum()
                 loss = loss_sum / nominal_local_targets
+                backward_span = phase_profiler.start("train_backward", step + 1) if phase_profiler else None
                 with (torch.profiler.record_function("nanochat.train.backward")
                       if args.train_profile_dir else nullcontext()):
                     if scaler is not None:
                         scaler.scale(loss).backward()
                     else:
                         loss.backward()
+                if backward_span is not None:
+                    phase_profiler.finish(backward_span)
             except Exception as error:
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
@@ -1641,15 +1670,21 @@ while True:
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
+            optimizer_span = phase_profiler.start("optimizer_and_communication", step + 1) if phase_profiler else None
             with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
                   if args.train_profile_dir else nullcontext()):
                 scaler.step(optimizer)
+            if optimizer_span is not None:
+                phase_profiler.finish(optimizer_span)
             scaler.update()
         else:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
+            optimizer_span = phase_profiler.start("optimizer_and_communication", step + 1) if phase_profiler else None
             with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
                   if args.train_profile_dir else nullcontext()):
                 optimizer.step()
+            if optimizer_span is not None:
+                phase_profiler.finish(optimizer_span)
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
@@ -1826,6 +1861,26 @@ if train_profiler is not None and not profile_closed:
     train_profiler.close()
     if not profile_started:
         print0("Training-step profile was not collected: the run ended before the warmup boundary.")
+if phase_profiler is not None:
+    if distributed:
+        dist.barrier()
+    profile_error = [None]
+    if master_process:
+        try:
+            summary_path = write_phase_summary(
+                args.train_profile_dir,
+                [Path(args.train_profile_dir) / f"rank{rank}" /
+                 f"phases-{run_identity['attempt_id']}.jsonl"
+                 for rank in range(ddp_world_size)],
+                attempt_id=run_identity["attempt_id"],
+            )
+            print0(f"Base phase profile: {summary_path}")
+        except Exception as error:
+            profile_error[0] = f"{type(error).__name__}: {error}"
+    if distributed:
+        dist.broadcast_object_list(profile_error, src=0)
+    if profile_error[0]:
+        raise RuntimeError(f"Base phase profile summary failed: {profile_error[0]}")
 summary = {"step": step, "total_training_time": total_training_time}
 summary["optimization_run/status"] = run_status
 summary["optimization_run/eligible_for_full_schedule_ranking"] = run_status == "complete"

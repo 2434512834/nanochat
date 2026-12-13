@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from uuid import uuid4
 
 import torch
@@ -18,14 +19,32 @@ from filelock import FileLock, Timeout
 
 from nanochat.checkpoint_manager import (
     CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
+    load_optimizer_checkpoint,
 )
+from scripts.chat_sft_core import validate_training_rng_snapshot
 
 
 STAGES = ("base", "base_eval", "sft", "sft_eval")
+ACCEPTANCE_GATE_VERSION = 2
 
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+
+
+def _process_start_ticks(pid):
+    try:
+        # /proc stat field 22; the executable name can contain spaces.
+        return Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
 
 
 def _digest(path):
@@ -38,6 +57,33 @@ def _digest(path):
 
 def _is_sha256(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _valid_gpu_attempt(item, stages, *, training):
+    if (not isinstance(item, dict) or item.get("stage") not in stages
+            or item.get("status") not in ("running", "completed", "failed", "interrupted")
+            or type(item.get("gpu_count")) is not int or item["gpu_count"] < 1
+            or not isinstance(item.get("attempt_id"), str)
+            or type(item.get("started_monotonic_ns")) is not int
+            or not isinstance(item.get("started_at_utc"), str)):
+        return False
+    if training:
+        used = item.get("starting_used_gpu_seconds")
+        if (used is not None and (isinstance(used, bool) or not isinstance(used, (int, float))
+                                  or not math.isfinite(used) or used < 0)):
+            return False
+    if item["status"] != "running":
+        gpu_seconds = item.get("gpu_seconds")
+        if (isinstance(gpu_seconds, bool) or not isinstance(gpu_seconds, (int, float))
+                or not math.isfinite(gpu_seconds) or gpu_seconds < 0):
+            return False
+    for name in ("worker", "child"):
+        pid = item.get(f"{name}_pid")
+        ticks = item.get(f"{name}_start_ticks")
+        if pid is not None and (type(pid) is not int or pid < 1
+                                or ticks is not None and not isinstance(ticks, str)):
+            return False
+    return True
 
 
 def _quality_policy_digest(policy):
@@ -88,20 +134,53 @@ def _has_exact_resume_state(metadata, phase):
     if (metadata.get("checkpoint_format_version") != 2 or not isinstance(ranks, list)
             or not ranks or ranks != list(range(len(ranks)))):
         return False
+    requires_cuda = str((metadata.get("precision_policy") or {}).get("device", "cpu")).startswith("cuda")
     if phase == "base":
         states = (metadata.get("dataloader") or {}).get("states")
         rng = (metadata.get("loop_state") or {}).get("torch_rng_states")
-        return (isinstance(states, list) and len(states) == len(ranks)
-                and isinstance(rng, list) and len(rng) == len(ranks)
-                and all(isinstance(item, dict) and isinstance(item.get("cpu"), list)
-                        for item in rng))
+        if (not isinstance(states, list) or len(states) != len(ranks)
+                or any(not isinstance(item, dict) or not isinstance(item.get("config"), dict)
+                       for item in states)
+                or not isinstance(rng, list) or len(rng) != len(ranks)):
+            return False
+        try:
+            for item in rng:
+                cpu = item["cpu"]
+                if not isinstance(cpu, list) or not cpu:
+                    return False
+                torch.Generator(device="cpu").set_state(torch.tensor(cpu, dtype=torch.uint8))
+                cuda = item.get("cuda")
+                if requires_cuda and (not isinstance(cuda, list) or not cuda):
+                    return False
+                if not requires_cuda and cuda is not None:
+                    return False
+        except (KeyError, TypeError, ValueError, RuntimeError):
+            return False
+        return True
     state = metadata.get("sft_resume") or {}
     rows = state.get("rank_states")
-    return (state.get("format_version") == 3
-            and state.get("rng_lineage_verified") is True
-            and isinstance(rows, list) and len(rows) == len(ranks)
-            and all(isinstance(item, dict) and isinstance(item.get("rng"), dict)
-                    for item in rows))
+    if (state.get("format_version") != 3 or state.get("rng_lineage_verified") is not True
+            or type(state.get("step")) is not int or state["step"] != metadata.get("step")
+            or not isinstance(state.get("data_fingerprint"), str)
+            or not state["data_fingerprint"]
+            or not isinstance(state.get("config"), dict)
+            or not isinstance(state.get("optimizer_groups"), (dict, list))
+            or ("float16" in str((metadata.get("precision_policy") or {}).get("compute_dtype", "")).lower()
+                and not isinstance(state.get("scaler_state"), dict))
+            or not isinstance(rows, list) or len(rows) != len(ranks)):
+        return False
+    try:
+        for rank, item in enumerate(rows):
+            if (not isinstance(item, dict) or item.get("rank") != rank
+                    or any(not isinstance(item.get(key), dict) for key in (
+                        "packer", "backward_counts", "committed_counts",
+                        "task_target_counts", "source_target_counts",
+                    ))):
+                return False
+            validate_training_rng_snapshot(item["rng"], requires_cuda=requires_cuda)
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return False
+    return True
 
 
 class CampaignError(ValueError):
@@ -121,7 +200,7 @@ class Campaign:
 
     def open(self, *, mode, model_tag, base_steps, sft_steps,
              settings_sha256, dataset_sha256, tokenizer_sha256, quality_policy=None,
-             source_sha256=None):
+             source_sha256=None, gpu_budget_hours=None):
         """Call under ``locked``; fresh never adopts an existing checkpoint."""
         if mode not in {"fresh", "resume", "auto"}:
             raise CampaignError("campaign mode must be fresh, resume, or auto")
@@ -135,6 +214,11 @@ class Campaign:
                 raise CampaignError(f"{name} fingerprint must be lowercase SHA256")
         if source_sha256 is not None and not _is_sha256(source_sha256):
             raise CampaignError("source fingerprint must be lowercase SHA256")
+        if (gpu_budget_hours is not None
+                and (isinstance(gpu_budget_hours, bool)
+                     or not isinstance(gpu_budget_hours, (int, float))
+                     or not math.isfinite(gpu_budget_hours) or gpu_budget_hours <= 0)):
+            raise CampaignError("campaign GPU budget hours must be positive and finite")
         quality_policy_sha256 = _quality_policy_digest(quality_policy)
         if self.path.is_symlink():
             raise CampaignError("run manifest symbolic link is not allowed")
@@ -153,6 +237,13 @@ class Campaign:
             for key, value in expected.items():
                 if self.manifest.get(key) != value:
                     raise CampaignError(f"campaign {key} differs from its frozen manifest")
+            if "gpu_budget_hours" in self.manifest:
+                if self.manifest["gpu_budget_hours"] != gpu_budget_hours:
+                    raise CampaignError("campaign GPU budget differs from its frozen manifest")
+            else:
+                # An older manifest can adopt the cap already frozen in settings_sha256.
+                self.manifest["gpu_budget_hours"] = gpu_budget_hours
+                self._save()
             if (quality_policy is not None
                     and self.manifest.get("quality_policy_sha256") != quality_policy_sha256):
                 raise CampaignError("quality policy differs from its frozen manifest")
@@ -170,8 +261,12 @@ class Campaign:
                 "source_sha256": source_sha256,
                 "quality_policy": quality_policy,
                 "quality_policy_sha256": quality_policy_sha256,
+                "gpu_budget_hours": gpu_budget_hours,
                 "created_at_utc": _now(), "updated_at_utc": _now(),
                 "stages": {name: {"status": "pending"} for name in STAGES},
+                "base_training_attempts": [],
+                "external_evaluations": [],
+                "sft_training_attempts": [],
             }
             self._save()
         return self.manifest
@@ -194,6 +289,29 @@ class Campaign:
             raise CampaignError("run manifest quality policy digest does not match")
         if value.get("source_sha256") is not None and not _is_sha256(value["source_sha256"]):
             raise CampaignError("run manifest source fingerprint is invalid")
+        cap_hours = value.get("gpu_budget_hours")
+        if (cap_hours is not None
+                and (isinstance(cap_hours, bool) or not isinstance(cap_hours, (int, float))
+                     or not math.isfinite(cap_hours) or cap_hours <= 0)):
+            raise CampaignError("run manifest GPU budget is invalid")
+        attempt_ids = set()
+        for name, stages, training in (
+                ("base_training_attempts", ("base",), True),
+                ("external_evaluations", ("base_eval", "sft_eval"), False),
+                ("sft_training_attempts", ("sft",), True)):
+            attempts = value.setdefault(name, [])
+            if (not isinstance(attempts, list)
+                    or any(not _valid_gpu_attempt(item, stages, training=training)
+                           for item in attempts)):
+                raise CampaignError(f"run manifest has invalid {name}")
+            for item in attempts:
+                if item["attempt_id"] in attempt_ids:
+                    raise CampaignError("run manifest repeats a GPU attempt ID")
+                attempt_ids.add(item["attempt_id"])
+        seed = value.get("sft_seed_base_eval_gpu_seconds", 0.0)
+        if (isinstance(seed, bool) or not isinstance(seed, (int, float))
+                or not math.isfinite(seed) or seed < 0):
+            raise CampaignError("run manifest has an invalid SFT budget seed")
         return value
 
     def _save(self):
@@ -265,13 +383,19 @@ class Campaign:
                 raise CampaignError("SFT evaluation report has no protocol object")
             payload = {key: protocol.get(key) for key in
                        ("version", "suite_sha256", "tokenizer_sha256", "settings")}
-            expected_hash = hashlib.sha256(json.dumps(
-                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-            ).encode("utf-8")).hexdigest()
+            canonical = lambda value: json.dumps(
+                value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")
+            expected_hash = hashlib.sha256(canonical(payload)).hexdigest()
+            expected_run_hash = hashlib.sha256(canonical({
+                **payload, "checkpoint_id": checkpoint["checkpoint_id"],
+            })).hexdigest()
             overall = report.get("overall") or {}
             items = report.get("items")
             coverage = (report.get("generation") or {}).get("coverage") or {}
             if (protocol.get("protocol_sha256") != expected_hash
+                    or protocol.get("checkpoint_id") != checkpoint["checkpoint_id"]
+                    or protocol.get("run_sha256") != expected_run_hash
                     or protocol.get("tokenizer_sha256") != self.manifest["tokenizer_sha256"]
                     or not _is_sha256(protocol.get("suite_sha256"))
                     or not isinstance(items, list) or not items
@@ -281,8 +405,13 @@ class Campaign:
                     or overall.get("total") != len(items)
                     or coverage.get("completed") != len(items)
                     or coverage.get("expected") != len(items)
+                    or any(type(item.get("normalized_correct")) is not bool for item in items)
+                    or type(overall.get("correct")) is not int
+                    or overall["correct"] != sum(item["normalized_correct"] for item in items)
                     or not isinstance(overall.get("accuracy"), (int, float))
-                    or not math.isfinite(overall["accuracy"])):
+                    or not math.isfinite(overall["accuracy"])
+                    or not math.isclose(overall["accuracy"], overall["correct"] / len(items),
+                                        rel_tol=0.0, abs_tol=1e-12)):
                 raise CampaignError("SFT evaluation report lacks a valid protocol or full item coverage")
             policy = self.manifest.get("quality_policy")
             if policy is not None and (protocol["suite_sha256"] != policy["suite_sha256"]
@@ -290,10 +419,297 @@ class Campaign:
                 raise CampaignError("SFT evaluation report differs from the frozen quality policy")
         return True
 
+    def _evaluation_elapsed(self, attempt):
+        if attempt.get("boot_id") is not None and attempt["boot_id"] == _boot_id():
+            elapsed = (time.monotonic_ns() - attempt["started_monotonic_ns"]) / 1e9
+        else:
+            started = datetime.fromisoformat(attempt["started_at_utc"])
+            elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+        if not math.isfinite(elapsed) or elapsed < 0:
+            raise CampaignError("cannot settle external evaluation: clock moved backwards")
+        return elapsed
+
+    def _process_alive(self, attempt, name):
+        if attempt.get("boot_id") != _boot_id():
+            return False
+        pid = attempt.get(f"{name}_pid")
+        ticks = attempt.get(f"{name}_start_ticks")
+        return (type(pid) is int and pid > 0 and ticks is not None
+                and _process_start_ticks(pid) == ticks)
+
+    def _worker_alive(self, attempt):
+        return (self._process_alive(attempt, "worker")
+                or self._process_alive(attempt, "child"))
+
+    def _all_gpu_attempts(self):
+        for name in ("base_training_attempts", "external_evaluations", "sft_training_attempts"):
+            yield from self.manifest[name]
+
+    def _start_gpu_attempt(self, stage, gpu_count, checkpoint_id, worker_pid, *, used=None):
+        attempt = {
+            "attempt_id": uuid4().hex, "stage": stage, "gpu_count": gpu_count,
+            "checkpoint_id": checkpoint_id, "started_at_utc": _now(),
+            "started_monotonic_ns": time.monotonic_ns(), "boot_id": _boot_id(),
+            "worker_pid": worker_pid,
+            "worker_start_ticks": _process_start_ticks(worker_pid) if worker_pid else None,
+            "status": "running",
+        }
+        if stage in ("base", "sft"):
+            attempt["starting_used_gpu_seconds"] = used
+        name = ("base_training_attempts" if stage == "base" else
+                "sft_training_attempts" if stage == "sft" else "external_evaluations")
+        self.manifest[name].append(attempt)
+        self._save()
+        return attempt["attempt_id"]
+
+    def set_attempt_child_pid(self, attempt_id, child_pid):
+        """Keep an orphaned GPU child visible if its wrapper is killed externally."""
+        if type(child_pid) is not int or child_pid < 1:
+            raise CampaignError("GPU child PID must be positive")
+        matches = [item for item in self._all_gpu_attempts()
+                   if item["attempt_id"] == attempt_id]
+        if len(matches) != 1 or matches[0]["status"] != "running":
+            raise CampaignError("GPU attempt is not running")
+        attempt = matches[0]
+        if attempt.get("child_pid") is not None and attempt["child_pid"] != child_pid:
+            raise CampaignError("GPU attempt already binds a different child")
+        attempt["child_pid"] = child_pid
+        attempt["child_start_ticks"] = _process_start_ticks(child_pid)
+        self._save()
+
+    def _finish_evaluation_attempt(self, attempt, status):
+        if attempt["status"] != "running":
+            return attempt
+        elapsed = self._evaluation_elapsed(attempt)
+        attempt.update(status=status, finished_at_utc=_now(), elapsed_seconds=elapsed,
+                       gpu_seconds=elapsed * attempt["gpu_count"])
+        self._save()
+        return attempt
+
+    def _settle_interrupted_evaluations(self):
+        for attempt in self._all_gpu_attempts():
+            if attempt["status"] == "running" and not self._worker_alive(attempt):
+                self._finish_evaluation_attempt(attempt, "interrupted")
+
+    def _external_gpu_seconds(self, stage):
+        return sum(item["gpu_seconds"] for item in self.manifest["external_evaluations"]
+                   if item["stage"] == stage and item["status"] != "running")
+
+    def _checkpoint_budget(self, phase, checkpoint):
+        if checkpoint is None:
+            return None
+        metadata = checkpoint["metadata"]
+        budget = ((metadata.get("optimization_run") or {}).get("budget") if phase == "base"
+                  else metadata.get("sft_budget"))
+        if budget is None:
+            return None
+        if not isinstance(budget, dict):
+            raise CampaignError(f"{phase} checkpoint has an invalid GPU budget")
+        cap = budget.get("total_gpu_seconds")
+        used = budget.get("used_gpu_seconds")
+        if (isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap)
+                or cap <= 0 or isinstance(used, bool) or not isinstance(used, (int, float))
+                or not math.isfinite(used) or used < 0):
+            raise CampaignError(f"{phase} checkpoint has an invalid GPU budget")
+        if phase == "base":
+            ledger_path = checkpoint["directory"] / "budget_ledger.json"
+            if ledger_path.is_file():
+                try:
+                    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                    ledger_cap = ledger["total_gpu_seconds"]
+                    ledger_used = ledger["used_gpu_seconds"]
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    raise CampaignError("Base GPU budget sidecar is invalid") from error
+                if (not isinstance(ledger_cap, (int, float)) or not math.isfinite(ledger_cap)
+                        or not math.isclose(ledger_cap, cap, rel_tol=0, abs_tol=1e-6)
+                        or isinstance(ledger_used, bool)
+                        or not isinstance(ledger_used, (int, float)) or not math.isfinite(ledger_used)
+                        or ledger_used < 0):
+                    raise CampaignError("Base GPU budget sidecar disagrees with the checkpoint")
+                used = max(used, ledger_used)
+        return float(cap), float(used)
+
+    def _base_used_gpu_seconds(self, base):
+        checkpoint_budget = self._checkpoint_budget("base", base)
+        cap = self.manifest.get("gpu_budget_hours")
+        if cap is not None:
+            cap *= 3600.0
+            if checkpoint_budget is not None and not math.isclose(
+                    cap, checkpoint_budget[0], rel_tol=0, abs_tol=1e-6):
+                raise CampaignError("Base checkpoint budget differs from the frozen campaign cap")
+            if base is not None and checkpoint_budget is None:
+                raise CampaignError("budgeted Base checkpoint has no GPU budget")
+        elif checkpoint_budget is not None:
+            # Older manifests did not record the cap separately from settings.
+            cap = checkpoint_budget[0]
+        if cap is None:
+            return None
+        attempt_floor = max((item["starting_used_gpu_seconds"] + item["gpu_seconds"]
+                             for item in self.manifest["base_training_attempts"]
+                             if item["status"] != "running"
+                             and item["starting_used_gpu_seconds"] is not None),
+                            default=0.0)
+        return cap, max(checkpoint_budget[1] if checkpoint_budget else 0.0, attempt_floor)
+
+    def _evaluation_budget(self, stage, base, sft):
+        budget = (self._base_used_gpu_seconds(base) if stage == "base_eval"
+                  else self._sft_used_gpu_seconds(base, sft))
+        if budget is None:
+            return None
+        cap, used = budget
+        used += self._external_gpu_seconds(stage)
+        return cap, used
+
+    def _campaign_budget_summary(self, base, sft):
+        budget = self._evaluation_budget("sft_eval", base, sft)
+        if budget is None:
+            return None
+        cap, used = budget
+        if used > cap + 1e-6:
+            raise CampaignError("campaign GPU budget was exceeded; acceptance is blocked")
+        return {"total_gpu_seconds": cap, "charged_gpu_seconds": used,
+                "remaining_gpu_seconds": max(0.0, cap - used)}
+
+    def _sft_used_gpu_seconds(self, base, sft):
+        base_budget = self._base_used_gpu_seconds(base)
+        sft_budget = self._checkpoint_budget("sft", sft)
+        if base_budget is None:
+            if sft_budget is not None:
+                raise CampaignError("SFT checkpoint budget lacks a Base campaign cap")
+            return None
+        if (sft_budget is not None
+                and not math.isclose(base_budget[0], sft_budget[0], rel_tol=0, abs_tol=1e-6)):
+            raise CampaignError("SFT checkpoint budget differs from the Base campaign cap")
+        base_eval_seconds = self._external_gpu_seconds("base_eval")
+        seed = self.manifest.get("sft_seed_base_eval_gpu_seconds", 0.0)
+        late_base_eval_seconds = max(0.0, base_eval_seconds - seed)
+        attempt_floor = max((item["starting_used_gpu_seconds"] + item["gpu_seconds"]
+                             for item in self.manifest["sft_training_attempts"]
+                             if item["status"] != "running"
+                             and item["starting_used_gpu_seconds"] is not None),
+                            default=0.0)
+        used = max(base_budget[1] + base_eval_seconds,
+                   (sft_budget[1] if sft_budget else 0.0) + late_base_eval_seconds,
+                   attempt_floor + late_base_eval_seconds)
+        return base_budget[0], used
+
+    def start_external_evaluation(self, stage, gpu_count=1, *, worker_pid=None):
+        """Persist a charged attempt before the GPU process starts; call under lock."""
+        if stage not in ("base_eval", "sft_eval") or type(gpu_count) is not int or gpu_count < 1:
+            raise CampaignError("external evaluation needs a valid stage and positive GPU count")
+        base, sft = self.reconcile()
+        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
+            raise CampaignError("another GPU attempt is still running")
+        source = base if stage == "base_eval" else sft
+        phase = "base" if stage == "base_eval" else "sft"
+        if source is None or self.manifest["stages"][phase]["status"] != "completed":
+            raise CampaignError(f"{stage} has no completed source checkpoint")
+        limit = None
+        budget = self._evaluation_budget(stage, base, sft)
+        if budget is not None:
+            cap, used = budget
+            # Keep a small margin for process termination and ledger fsync.
+            limit = (cap - used) / gpu_count - 1.0
+            if limit <= 0:
+                raise CampaignError(f"{stage} has no remaining GPU budget for a new evaluation")
+        attempt_id = self._start_gpu_attempt(
+            stage, gpu_count, source["checkpoint_id"], worker_pid,
+        )
+        return attempt_id, limit
+
+    def start_sft_training(self, gpu_count=1, *, worker_pid=None):
+        """Persist a whole SFT invocation so failure before its first save is charged."""
+        if type(gpu_count) is not int or gpu_count < 1:
+            raise CampaignError("SFT training needs a positive GPU count")
+        base, sft = self.reconcile()
+        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
+            raise CampaignError("another GPU attempt is still running")
+        if (base is None or self.manifest["stages"]["base"]["status"] != "completed"
+                or self.manifest["stages"]["base_eval"]["status"] != "completed"
+                or self.manifest["stages"]["sft"]["status"] == "completed"):
+            raise CampaignError("SFT training needs completed Base/evaluation and an unfinished SFT")
+        budget = self._sft_used_gpu_seconds(base, sft)
+        used = None
+        limit = None
+        if budget is not None:
+            cap, used = budget
+            if not any(item["stage"] == "base_eval" and item["status"] == "completed"
+                       and item["checkpoint_id"] == base["checkpoint_id"]
+                       for item in self.manifest["external_evaluations"]):
+                raise CampaignError("budgeted Base evaluation lacks a successful charged attempt")
+            if cap - used <= 360.0 * gpu_count:
+                raise CampaignError("insufficient campaign GPU budget for SFT reserve and first step")
+            limit = (cap - used) / gpu_count - 1.0
+        self.manifest["sft_seed_base_eval_gpu_seconds"] = self._external_gpu_seconds("base_eval")
+        attempt_id = self._start_gpu_attempt(
+            "sft", gpu_count, sft["checkpoint_id"] if sft else base["checkpoint_id"],
+            worker_pid, used=used,
+        )
+        return attempt_id, limit, None if used is None else used / 3600.0
+
+    def start_base_training(self, gpu_count=1, *, worker_pid=None,
+                            minimum_gpu_seconds=0.0):
+        """Charge even a Base invocation that exits before its first checkpoint."""
+        if (type(gpu_count) is not int or gpu_count < 1
+                or not math.isfinite(minimum_gpu_seconds) or minimum_gpu_seconds < 0):
+            raise CampaignError("Base training needs a positive GPU count and valid minimum budget")
+        base, _ = self.reconcile()
+        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
+            raise CampaignError("another GPU attempt is still running")
+        if self.manifest["stages"]["base"]["status"] == "completed":
+            raise CampaignError("Base training is already complete")
+        budget = self._base_used_gpu_seconds(base)
+        used = None
+        limit = None
+        if budget is not None:
+            cap, used = budget
+            if cap - used <= minimum_gpu_seconds + gpu_count:
+                raise CampaignError("insufficient campaign GPU budget for another Base step and save")
+            limit = (cap - used) / gpu_count - 1.0
+        attempt_id = self._start_gpu_attempt(
+            "base", gpu_count, base["checkpoint_id"] if base else None,
+            worker_pid, used=used,
+        )
+        return attempt_id, limit, None if used is None else used / 3600.0
+
+    def finish_external_evaluation(self, attempt_id, *, succeeded):
+        """Idempotently settle one attempt, including failed evaluation time."""
+        if self.manifest is None:
+            self.load()
+        matches = [item for item in self._all_gpu_attempts()
+                   if item["attempt_id"] == attempt_id]
+        if len(matches) != 1:
+            raise CampaignError("unknown external evaluation attempt")
+        if matches[0]["status"] == "running" and self._process_alive(matches[0], "child"):
+            raise CampaignError("GPU child is still running; settle it before finishing the attempt")
+        return self._finish_evaluation_attempt(matches[0], "completed" if succeeded else "failed")
+
+    def spent_gpu_hours_for_sft(self, *, minimum_gpu_seconds=360.0):
+        """Return Base checkpoint plus all Base evaluation charges for fresh SFT."""
+        if not math.isfinite(minimum_gpu_seconds) or minimum_gpu_seconds < 0:
+            raise CampaignError("SFT minimum GPU seconds must be finite and nonnegative")
+        base, sft = self.reconcile()
+        if base is None or any(
+                self.manifest["stages"][stage]["status"] != "completed"
+                for stage in ("base", "base_eval")):
+            raise CampaignError("SFT needs a completed Base checkpoint and evaluation")
+        budget = self._sft_used_gpu_seconds(base, sft)
+        if budget is None:
+            return None
+        if not any(item["stage"] == "base_eval" and item["status"] == "completed"
+                   and item["checkpoint_id"] == base["checkpoint_id"]
+                   for item in self.manifest["external_evaluations"]):
+            raise CampaignError("budgeted Base evaluation lacks a successful charged attempt")
+        cap, used = budget
+        if cap - used <= minimum_gpu_seconds:
+            raise CampaignError("insufficient campaign GPU budget for SFT reserve and first step")
+        return used / 3600.0
+
     def reconcile(self):
         """Trust verified disk artifacts over a stale running marker."""
         if self.manifest is None:
             self.load()
+        self._settle_interrupted_evaluations()
         base = self._checkpoint("base")
         base_stage = self.manifest["stages"]["base"]
         base_stage.clear()
@@ -341,10 +757,18 @@ class Campaign:
             return ("sft_eval", sft["step"])
         if (self.root / "acceptance.json").is_file():
             accepted = json.loads((self.root / "acceptance.json").read_text(encoding="utf-8"))
+            budget_summary = self._campaign_budget_summary(base, sft)
             if (accepted.get("run_id") == self.manifest["run_id"]
+                    and accepted.get("acceptance_gate_version") == ACCEPTANCE_GATE_VERSION
+                    and accepted.get("quality_policy_sha256") == self.manifest.get("quality_policy_sha256")
                     and accepted.get("checkpoints", {}).get("base", {}).get("checkpoint_id") == base["checkpoint_id"]
                     and accepted.get("checkpoints", {}).get("sft", {}).get("checkpoint_id") == sft["checkpoint_id"]
-                    and accepted.get("resumable") is True and accepted.get("inferable") is True):
+                    and accepted.get("evaluation_reports") == {
+                        stage: stages[stage]["report"] for stage in ("base_eval", "sft_eval")}
+                    and accepted.get("gpu_budget") == budget_summary
+                    and not any(item["status"] == "running" for item in self._all_gpu_attempts())
+                    and accepted.get("resumable") is True and accepted.get("inferable") is True
+                    and accepted.get("quality_passed") is not False):
                 return ("done", None)
         return ("accept", None)
 
@@ -355,6 +779,11 @@ class Campaign:
         source = base if stage == "base_eval" else sft
         if source is None or self.manifest["stages"]["base" if stage == "base_eval" else "sft"]["status"] != "completed":
             raise CampaignError(f"{stage} has no completed source checkpoint")
+        if (self._checkpoint_budget("base" if stage == "base_eval" else "sft", source) is not None
+                and not any(item["stage"] == stage and item["status"] == "completed"
+                            and item["checkpoint_id"] == source["checkpoint_id"]
+                            for item in self.manifest["external_evaluations"])):
+            raise CampaignError(f"{stage} has no successful charged evaluation attempt")
         path = Path(report_path).resolve()
         if not path.is_relative_to(self.root):
             raise CampaignError("evaluation report must be inside the run directory")
@@ -388,6 +817,9 @@ class Campaign:
         base, sft = self.reconcile()
         if any(self.manifest["stages"][stage]["status"] != "completed" for stage in STAGES):
             raise CampaignError("all stages and their evaluation reports must complete before acceptance")
+        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
+            raise CampaignError("a GPU attempt is still running; acceptance is blocked")
+        budget_summary = self._campaign_budget_summary(base, sft)
         loaded = {}
         restore_errors = []
         inference_errors = []
@@ -401,6 +833,10 @@ class Campaign:
                 integrity = verified["checkpoint_file_integrity"]
                 if optimizer is None or not _has_exact_resume_state(verified, phase):
                     restore_errors.append(f"{phase}: optimizer or exact per-rank resume state is incomplete")
+                else:
+                    for rank in verified["optimizer_ranks"][1:]:
+                        load_optimizer_checkpoint(checkpoint["directory"], checkpoint["step"],
+                                                  "cpu", rank=rank)
             except Exception as error:
                 restore_errors.append(f"{phase}: {type(error).__name__}: {error}")
             loaded[phase] = {"step": checkpoint["step"],
@@ -433,21 +869,48 @@ class Campaign:
             scored = json.loads(report_path.read_text(encoding="utf-8"))
             total = scored["overall"]["total"]
             accuracy = scored["overall"]["accuracy"]
-            quality_passed = total >= policy["min_items"] and accuracy >= policy["min_accuracy"]
+            isolation = scored.get("split_isolation") or {}
+            audits = scored.get("split_audits")
+            isolation_ok = (isinstance(audits, list) and bool(audits)
+                            and isolation.get("all_audits_passed") is True
+                            and isolation.get("group_audit_complete") is True
+                            and isolation.get("audits_supplied") == len(audits)
+                            and isolation.get("datasets") == len(audits)
+                            and all(isinstance(row, dict) and row.get("status") == "pass"
+                                    and row.get("group_audit_available") is True
+                                    and row.get("near_scope_complete") is True
+                                    and _is_sha256(row.get("report_sha256"))
+                                    and _is_sha256(row.get("source_manifest_sha256"))
+                                    for row in audits))
+            overlap = scored.get("exact_overlap") or {}
+            unseen_items = sum(item.get("slice") == "unseen" for item in scored["items"])
+            overlap_ok = (overlap.get("exact_overlap_checked") is True
+                          and type(overlap.get("unseen_cases_checked")) is int
+                          and overlap["unseen_cases_checked"] == total
+                          and unseen_items == total)
+            quality_passed = (total >= policy["min_items"]
+                              and accuracy >= policy["min_accuracy"]
+                              and isolation_ok and overlap_ok)
             quality_reason = ("predeclared quality thresholds passed" if quality_passed
-                              else f"quality below predeclared threshold: items={total}, "
-                                   f"accuracy={accuracy:.6f}")
+                              else f"quality gate failed: items={total}, accuracy={accuracy:.6f}, "
+                                   f"split_isolation={isolation_ok}, unseen_items={unseen_items}, "
+                                   f"exact_overlap={overlap_ok}")
         existing_path = self.root / "acceptance.json"
         if existing_path.is_file():
             existing = json.loads(existing_path.read_text(encoding="utf-8"))
             if (existing.get("run_id") == self.manifest["run_id"]
+                    and existing.get("acceptance_gate_version") == ACCEPTANCE_GATE_VERSION
                     and existing.get("checkpoints") == loaded
                     and existing.get("evaluation_reports") == reports
+                    and existing.get("gpu_budget") == budget_summary
                     and existing.get("quality_policy_sha256") == self.manifest.get("quality_policy_sha256")
+                    and existing.get("quality_passed") == quality_passed
+                    and existing.get("quality_reason") == quality_reason
                     and existing.get("resumable") is True and existing.get("inferable") is True):
                 return existing
         result = {
             "schema_version": 1, "run_id": self.manifest["run_id"], "created_at_utc": _now(),
+            "acceptance_gate_version": ACCEPTANCE_GATE_VERSION,
             "settings_sha256": self.manifest["settings_sha256"],
             "source_sha256": self.manifest.get("source_sha256"),
             "dataset_sha256": self.manifest["dataset_sha256"],
@@ -459,6 +922,7 @@ class Campaign:
             "inference_errors": inference_errors,
             "quality_passed": quality_passed,
             "quality_reason": quality_reason,
+            "gpu_budget": budget_summary,
             "checkpoints": loaded, "evaluation_reports": reports,
         }
         _atomic_json(existing_path, result)

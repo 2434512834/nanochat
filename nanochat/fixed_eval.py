@@ -241,9 +241,7 @@ def case_groups(cases: list[dict], *, self_history: bool) -> list[list[dict]]:
     return list(groups.values())
 
 
-def load_train_hashes_file(path: str | Path) -> set[str]:
-    """Read one raw/normalized training document SHA256 per line."""
-    hashes = set()
+def _iter_train_hashes_file(path: str | Path):
     with Path(path).open("r", encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
             value = line.strip()
@@ -251,14 +249,10 @@ def load_train_hashes_file(path: str | Path) -> set[str]:
                 continue
             if not _valid_sha256(value):
                 raise ValueError(f"Train hashes line {line_number} is not a lowercase SHA256")
-            hashes.add(value)
-    if not hashes:
-        raise ValueError("Train hash file is empty")
-    return hashes
+            yield value
 
 
-def load_train_hashes_from_dataset(dataset_dir: str | Path) -> set[str]:
-    """Read exact source hashes from a converted dataset's train Parquet shards."""
+def _iter_train_hashes_from_dataset(dataset_dir: str | Path):
     dataset_dir = Path(dataset_dir)
     if (dataset_dir / "manifest.json").exists():
         from data.parquet.quality import verify_manifest
@@ -266,28 +260,59 @@ def load_train_hashes_from_dataset(dataset_dir: str | Path) -> set[str]:
     paths = sorted((dataset_dir / "train").rglob("*.parquet"))
     if not paths:
         raise ValueError(f"No train Parquet shards in {dataset_dir}")
-    hashes = set()
     for path in paths:
         with pq.ParquetFile(path) as parquet:
             columns = [name for name in ("raw_sha256", "normalized_sha256")
                        if name in parquet.schema_arrow.names]
             if not columns:
                 raise ValueError(f"Train shard has no source hash columns: {path}")
-            for group_index in range(parquet.num_row_groups):
-                for column in parquet.read_row_group(group_index, columns=columns).to_pydict().values():
+            for batch in parquet.iter_batches(batch_size=4096, columns=columns):
+                for column in batch.to_pydict().values():
                     for value in column:
                         if value is not None:
                             if not _valid_sha256(value):
                                 raise ValueError(f"Invalid source hash in {path}")
-                            hashes.add(value)
-    if not hashes:
-        raise ValueError(f"No source hashes in train shards of {dataset_dir}")
-    return hashes
+                            yield value
+
+
+def scan_unseen_train_hashes(cases, *, hash_file: str | Path | None = None,
+                             dataset_dirs=()) -> dict:
+    """Check only suite hashes while streaming every declared training source."""
+    dataset_dirs = tuple(dataset_dirs)
+    sources = bool(hash_file is not None or dataset_dirs)
+    wanted = {value for case in cases if case["slice"] == "unseen"
+              for value in case["source_hashes"]}
+    matched = set()
+    scanned = 0
+    stream_digest = hashlib.sha256() if sources else None
+    streams = ([_iter_train_hashes_file(hash_file)] if hash_file is not None else [])
+    streams.extend(_iter_train_hashes_from_dataset(path) for path in dataset_dirs)
+    for source_index, stream in enumerate(streams):
+        stream_digest.update(source_index.to_bytes(4, "big"))
+        source_count = 0
+        for value in stream:
+            source_count += 1
+            stream_digest.update(bytes.fromhex(value))
+            if value in wanted:
+                matched.add(value)
+        if source_count == 0:
+            raise ValueError("A declared training hash source is empty")
+        stream_digest.update(source_count.to_bytes(8, "big"))
+        scanned += source_count
+    result = check_unseen_exact_overlap(cases, matched if sources else None)
+    if sources:
+        # Unique corpus-hash cardinality would require materializing millions of
+        # hashes. Report the actual streaming work instead.
+        result["train_hash_count"] = None
+        result["train_hash_values_scanned"] = scanned
+        result["train_hash_stream_sha256"] = stream_digest.hexdigest()
+    return result
 
 
 def validate_split_audit(dataset_dir: str | Path, report_path: str | Path) -> dict:
     """Bind a completed split audit to the exact dataset manifest bytes."""
-    manifest = Path(dataset_dir) / "manifest.json"
+    directory = Path(dataset_dir)
+    manifest = directory / "manifest.json"
     with Path(report_path).open("r", encoding="utf-8") as stream:
         report = json.load(stream)
     if not isinstance(report, dict) or report.get("schema_version") != 1:
@@ -296,10 +321,45 @@ def validate_split_audit(dataset_dir: str | Path, report_path: str | Path) -> di
         raise ValueError(f"Split audit is not bound to the current manifest: {dataset_dir}")
     if report.get("status") != "pass" or report.get("passed") is not True:
         raise ValueError(f"Split audit has not passed: {report_path} ({report.get('status')})")
+    near_path = directory / "near_duplicate_report.json"
+    if (report.get("near_scope_complete") is not True
+            or not near_path.is_file()
+            or report.get("near_report_sha256") != sha256_file(near_path)):
+        raise ValueError("Split audit near-duplicate report has changed or is incomplete")
+    near = json.loads(near_path.read_text(encoding="utf-8"))
+    if (not isinstance(near, dict)
+            or near.get("source_manifest_sha256") != report["source_manifest_sha256"]
+            or near.get("method") != report.get("near_method")
+            or near.get("method") not in (
+                "character-5gram-jaccard-experimental",
+                "character-5gram-jaccard-prefix-full-scan-v1")
+            or near.get("threshold") != report.get("near_threshold")
+            or isinstance(near.get("threshold"), bool)
+            or not isinstance(near.get("threshold"), (int, float))
+            or not math.isfinite(near["threshold"])
+            or not 0 < near["threshold"] <= 0.85
+            or near.get("review_file") != "near_duplicate_review.jsonl"):
+        raise ValueError("Split audit near-duplicate method or threshold does not match")
+    candidate_path = directory / near["review_file"]
+    if (not candidate_path.is_file()
+            or near.get("review_candidates_sha256") != sha256_file(candidate_path)):
+        raise ValueError("Split audit near-duplicate candidates have changed")
+    review_file = report.get("review_file")
+    review_sha = report.get("review_sha256")
+    candidates = report.get("near_cross_split_candidates")
+    if type(candidates) is not int or candidates < 0 or (candidates > 0 and not review_sha):
+        raise ValueError("Split audit lacks required candidate review provenance")
+    if review_file is None or review_sha is None:
+        if review_file is not None or review_sha is not None:
+            raise ValueError("Split audit has incomplete review provenance")
+    elif (not isinstance(review_file, str) or not Path(review_file).is_absolute()
+          or not Path(review_file).is_file()
+          or review_sha != sha256_file(Path(review_file))):
+        raise ValueError("Split audit human review has changed or is missing")
     return {"report_sha256": sha256_file(report_path), "source_manifest_sha256":
             report["source_manifest_sha256"], "status": report["status"],
             "group_audit_available": report.get("group_audit_available") is True,
-            "near_scope_complete": report.get("near_scope_complete") is True}
+            "near_scope_complete": True}
 
 
 def check_unseen_exact_overlap(cases, train_hashes: set[str] | None) -> dict:

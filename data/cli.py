@@ -13,7 +13,8 @@ import yaml
 from data.dataset_reader import detect_format, iter_records
 from data.parquet.convert_to_parquet import DatasetFormatError, convert_datasets, iter_dataset_sources
 from data.parquet.quality import (
-    audit_split_contamination, near_duplicate_review, sample_quality_review, summarize_quality,
+    audit_split_contamination, near_duplicate_full_scan, near_duplicate_review,
+    sample_quality_review, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
 from data.parquet.token_cache import build_token_cache, verify_token_cache, benchmark_token_cache
@@ -158,13 +159,19 @@ def main(argv=None):
     verify_parser = commands.add_parser("verify", help="Read and verify every Parquet shard against its manifest")
     verify_parser.add_argument("--dataset-dir", required=True, type=Path, help="Converted dataset directory containing manifest.json")
     verify_parser.add_argument("--reject-cross-split", action="store_true", help="Fail if the exact duplicate audit found cross-split repeats")
-    near_parser = commands.add_parser("near-duplicates", help="Bounded experimental candidate report for manual review")
+    near_parser = commands.add_parser("near-duplicates", help="Candidate report for manual cross-split review")
     near_parser.add_argument("--dataset-dir", required=True, type=Path)
     near_parser.add_argument("--threshold", type=float, default=0.85)
-    near_parser.add_argument("--max-docs", type=_positive_int, default=1000)
+    near_parser.add_argument("--full-scan", action="store_true",
+                             help="Stream train against a bounded val/test prefix index; abort on resource limits")
+    near_parser.add_argument("--max-docs", type=_positive_int)
     near_parser.add_argument("--max-pairs", type=_positive_int, default=1000)
-    near_parser.add_argument("--min-chars", type=_positive_int, default=20)
-    near_parser.add_argument("--max-chars", type=_positive_int, default=10000)
+    near_parser.add_argument("--min-chars", type=_positive_int)
+    near_parser.add_argument("--max-chars", type=_positive_int)
+    near_parser.add_argument("--max-index-docs", type=_positive_int, default=50000)
+    near_parser.add_argument("--max-index-postings", type=_positive_int, default=5000000)
+    near_parser.add_argument("--max-index-shingles", type=_positive_int, default=5000000)
+    near_parser.add_argument("--max-candidate-comparisons", type=_positive_int, default=10000000)
     split_parser = commands.add_parser("split-audit", help="Verify split integrity and human near-duplicate review")
     split_parser.add_argument("--dataset-dir", required=True, type=Path)
     split_parser.add_argument("--review-file", type=Path, help="JSONL candidate pairs with decision=distinct/leakage")
@@ -202,10 +209,24 @@ def main(argv=None):
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         if args.command == "near-duplicates":
-            report = near_duplicate_review(
-                args.dataset_dir, threshold=args.threshold, max_docs=args.max_docs, max_pairs=args.max_pairs,
-                min_chars=args.min_chars, max_chars=args.max_chars,
-            )
+            if args.full_scan:
+                if args.min_chars not in (None, 1):
+                    raise ValueError("--full-scan must include short texts; --min-chars must be 1")
+                report = near_duplicate_full_scan(
+                    args.dataset_dir, threshold=args.threshold,
+                    max_docs=args.max_docs or 10_000_000, max_pairs=args.max_pairs,
+                    max_chars=args.max_chars or 100_000,
+                    max_index_docs=args.max_index_docs,
+                    max_index_postings=args.max_index_postings,
+                    max_index_shingles=args.max_index_shingles,
+                    max_candidate_comparisons=args.max_candidate_comparisons,
+                )
+            else:
+                report = near_duplicate_review(
+                    args.dataset_dir, threshold=args.threshold,
+                    max_docs=args.max_docs or 1000, max_pairs=args.max_pairs,
+                    min_chars=args.min_chars or 20, max_chars=args.max_chars or 10000,
+                )
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         if args.command == "split-audit":

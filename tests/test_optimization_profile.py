@@ -5,7 +5,10 @@ import json
 import pytest
 import torch
 
-from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler, summarize_training_events
+from scripts.optimization_profile import (
+    BudgetGuard, TrainingPhaseProfiler, TrainingStepProfiler,
+    summarize_phase_profiles, summarize_training_events, write_phase_summary,
+)
 
 
 def test_budget_guard_reserve_and_resume_accounting():
@@ -57,6 +60,62 @@ def test_profiler_trace_covers_successful_optimizer_steps(tmp_path):
     assert summary["trace_saved"] is True
     assert (tmp_path / "trace.json").stat().st_size > 0
     assert "Optimizer.step" in (tmp_path / "operators.txt").read_text()
+
+
+def test_phase_profile_records_spans_and_summarizes_slowest_rank(tmp_path):
+    paths = []
+    for rank in (0, 1):
+        profile = TrainingPhaseProfiler(tmp_path / f"rank{rank}", rank=rank,
+                                        attempt_id="attempt-1", device=torch.device("cpu"))
+        paths.append(profile.path)
+        span = profile.start("data_pack_h2d", 1)
+        profile.finish(span)
+        row = json.loads(profile.path.read_text().strip())
+        assert row["rank"] == rank and row["phase"] == "data_pack_h2d"
+        assert row["duration_s"] >= 0
+
+    report = summarize_phase_profiles(paths)
+    assert report["ranks"] == [0, 1]
+    assert report["phases"]["data_pack_h2d"]["slowest_rank_seconds"]["count"] == 1
+    assert report["slowest_rank_step_envelope_seconds"]["count"] == 1
+    assert "must not be added" in report["timing_note"]
+    destination = write_phase_summary(tmp_path, paths, attempt_id="attempt-1")
+    assert json.loads(destination.read_text()) == report
+    with pytest.raises(FileExistsError):
+        TrainingPhaseProfiler(tmp_path / "rank0", rank=0,
+                              attempt_id="attempt-1", device=torch.device("cpu"))
+
+
+def test_phase_profile_combines_microbatches_and_reports_incomplete_steps(tmp_path):
+    paths = []
+    for rank, spans in ((0, [("train_forward", 1, 0, 1),
+                            ("train_forward", 1, 1, 3),
+                            ("checkpoint_save", 1, 4, 5),
+                            ("eval_validation", 2, 6, 7)]),
+                        (1, [("train_forward", 1, 0, 4),
+                             ("checkpoint_save", 1, 5, 8)])):
+        path = tmp_path / f"rank{rank}.jsonl"
+        path.write_text("\n".join(json.dumps({
+            "attempt_id": "a", "rank": rank, "step": step, "phase": phase,
+            "started_s": start, "finished_s": end, "duration_s": end - start,
+        }) for phase, step, start, end in spans) + "\n")
+        paths.append(path)
+    report = summarize_phase_profiles(paths)
+    forward = report["phases"]["train_forward"]
+    assert forward["rank_seconds"]["0"]["max"] == 3
+    assert forward["rank_seconds"]["1"]["max"] == 4
+    assert forward["slowest_rank_seconds"]["max"] == 4
+    assert report["slowest_rank_step_envelope_seconds"]["max"] == 8
+    assert report["incomplete_step_ids"] == [2]
+
+
+def test_phase_profile_bounds_train_sampling_but_keeps_later_save(tmp_path):
+    profile = TrainingPhaseProfiler(tmp_path, rank=0, attempt_id="bounded",
+                                    device=torch.device("cpu"), max_train_step=1)
+    assert profile.start("train_forward", 2) is None
+    save = profile.start("checkpoint_save", 2)
+    profile.finish(save)
+    assert json.loads(profile.path.read_text())["phase"] == "checkpoint_save"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")

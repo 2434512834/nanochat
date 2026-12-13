@@ -61,7 +61,8 @@ from scripts.chat_sft_core import (
     supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
-from scripts.optimization_profile import BudgetGuard
+from scripts.optimization_profile import (BudgetGuard, TrainingPhaseProfiler,
+                                          write_phase_summary)
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -80,6 +81,10 @@ parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT
 parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
 parser.add_argument("--save-every-seconds", type=float, default=0.0,
                     help="also save after this many wall seconds since the last published checkpoint (0=off)")
+parser.add_argument("--train-profile-dir", type=str, default=None,
+                    help="write optional per-rank SFT phase timings and a combined summary here")
+parser.add_argument("--train-profile-steps", type=int, default=3,
+                    help="number of successful SFT updates sampled for train phases")
 parser.add_argument("--gpu-budget-hours", type=float, default=None,
                     help="total Base and SFT campaign device-hours (inherits a Base checkpoint cap)")
 parser.add_argument("--budget-spent-gpu-hours", type=float, default=None,
@@ -158,6 +163,8 @@ if args.sft_test_tokens < 0 or (args.sft_test_tokens and not (args.sft_dataset_p
     parser.error("--sft-test-tokens requires a local SFT corpus and a nonnegative token count")
 if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
     parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
+if args.train_profile_steps < 1:
+    parser.error("--train-profile-steps must be positive")
 if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0):
     parser.error("--max-grad-norm must be positive and finite")
 if args.max_empty_windows_per_update < 1:
@@ -1006,6 +1013,12 @@ def report_sft_timings(step, phases):
 
 mark_startup_phase("data_and_run_ready")
 report_sft_timings(step, startup_phases)
+phase_profiler = (
+    TrainingPhaseProfiler(Path(args.train_profile_dir) / f"rank{ddp_rank}",
+                          rank=ddp_rank, attempt_id=run_identity["attempt_id"],
+                          device=device, max_train_step=step + args.train_profile_steps)
+    if args.train_profile_dir else None
+)
 first_validation_reported = False
 first_update_reported = False
 first_update_memory = None
@@ -1077,6 +1090,7 @@ while True:
     # once in a while: evaluate the val bpb (all ranks participate)
     early_stop_improved = False
     if not budget_stopped and (last_step or (args.eval_every > 0 and step % args.eval_every == 0)):
+        validation_span = phase_profiler.start("eval_validation", step) if phase_profiler else None
         timing_first_validation = not first_validation_reported
         if timing_first_validation:
             synchronize()
@@ -1124,6 +1138,8 @@ while True:
             "val/answer_target_count": val_metrics["answer_target_count"],
         })
         model.train()
+        if validation_span is not None:
+            phase_profiler.finish(validation_span)
         if timing_first_validation:
             synchronize()
             report_sft_timings(step, {
@@ -1136,6 +1152,7 @@ while True:
     # use the original uncompiled model because the inputs keep changing shape
     chatcore_results = {}
     if not budget_stopped and args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
+        chatcore_span = phase_profiler.start("eval_chatcore", step) if phase_profiler else None
         model.eval()
         engine = Engine(orig_model, tokenizer)
         all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
@@ -1166,6 +1183,8 @@ while True:
             **{f"chatcore/{task_name}": acc for task_name, acc in task_results.items()},
         })
         model.train()
+        if chatcore_span is not None:
+            phase_profiler.finish(chatcore_span)
 
     # Save only at committed update boundaries. There is no prefetched training
     # batch outside a window, so loader state identifies the exact next example.
@@ -1177,6 +1196,7 @@ while True:
     if checkpoint_due:
         test_metrics = {}
         if last_step and not budget_stopped and test_eval_steps:
+            test_span = phase_profiler.start("eval_test", step) if phase_profiler else None
             model.eval()
             test_loader = build_test_loader()
             test_sft_metrics = evaluate_sft_metrics(
@@ -1194,6 +1214,9 @@ while True:
             })
             test_metrics["test_bpb"] = test_bpb
             test_metrics["test_sft_metrics"] = test_sft_metrics
+            if test_span is not None:
+                phase_profiler.finish(test_span)
+        save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
         local_state = {
             "rank": ddp_rank,
             "packer": train_packer.state_dict(),
@@ -1385,6 +1408,8 @@ while True:
             } if early_stop_improved else None,
             final=bool(last_step and not budget_stopped),
         )
+        if save_span is not None:
+            phase_profiler.finish(save_span)
         record_run_event(
             "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
             final=bool(last_step and not budget_stopped), committed_examples=committed_examples,
@@ -1430,6 +1455,7 @@ while True:
     synchronize()
     t0 = time.monotonic()
     compile_before_update = compile_timer.seconds
+    data_span = phase_profiler.start("data_pack_h2d", step + 1) if phase_profiler else None
     empty_attempts = 0
     while True:
         packer_before = (
@@ -1502,6 +1528,8 @@ while True:
                 f"at committed step {step}; rank {ddp_rank} epoch={train_packer.epoch} "
                 f"position={train_packer.epoch_position} rejected={dict(train_packer.rejected)}"
             )
+    if data_span is not None:
+        phase_profiler.finish(data_span)
     if not window or not global_targets:
         continue
 
@@ -1525,16 +1553,22 @@ while True:
         compute_error = None
         for x, y, exposures, docs in window:
             try:
+                forward_span = phase_profiler.start("train_forward", step + 1) if phase_profiler else None
                 loss_sum = model(
                     x, y, loss_reduction="sum", document_ids=docs,
                     reset_document_positions=bool(args.reset_conversation_positions),
                 )
+                if forward_span is not None:
+                    phase_profiler.finish(forward_span)
                 local_loss_sum += loss_sum.detach()
                 loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
+                backward_span = phase_profiler.start("train_backward", step + 1) if phase_profiler else None
                 if scaler is None:
                     loss.backward()
                 else:
                     scaler.scale(loss).backward()
+                if backward_span is not None:
+                    phase_profiler.finish(backward_span)
                 backward_counts.update(index for _, index, _ in exposures)
             except Exception as error:
                 compute_error = f"{type(error).__name__}: {error}"
@@ -1546,6 +1580,8 @@ while True:
             raise RuntimeError("SFT accumulation failed before update: " + "; ".join(
                 f"rank {rank}: {error}" for rank, error in enumerate(compute_errors) if error
             ))
+        optimizer_span = (phase_profiler.start("optimizer_and_communication", step + 1)
+                          if phase_profiler else None)
         if scaler is not None:
             scaler.unscale_(optimizer)
             overflow = False
@@ -1555,6 +1591,8 @@ while True:
                 overflow |= bool(found_inf.item())
             if overflow:
                 scaler.update()  # all ranks lower the same scale
+                if optimizer_span is not None:
+                    phase_profiler.finish(optimizer_span)
                 if attempt == args.max_fp16_retries:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("FP16 overflow persisted after whole-window SFT retries")
@@ -1565,6 +1603,8 @@ while True:
         else:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
             optimizer.step()
+        if optimizer_span is not None:
+            phase_profiler.finish(optimizer_span)
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
@@ -1751,6 +1791,27 @@ if ddp:
     dist.broadcast_object_list(close_status, src=0)
 if close_status[0] is not None:
     raise RuntimeError(f"Cannot close SFT run record: {close_status[0]}")
+
+if phase_profiler is not None:
+    if ddp:
+        dist.barrier()
+    profile_error = [None]
+    if master_process:
+        try:
+            summary_path = write_phase_summary(
+                args.train_profile_dir,
+                [Path(args.train_profile_dir) / f"rank{rank}" /
+                 f"phases-{run_identity['attempt_id']}.jsonl"
+                 for rank in range(ddp_world_size)],
+                attempt_id=run_identity["attempt_id"],
+            )
+            print0(f"SFT phase profile: {summary_path}")
+        except Exception as error:
+            profile_error[0] = f"{type(error).__name__}: {error}"
+    if ddp:
+        dist.broadcast_object_list(profile_error, src=0)
+    if profile_error[0]:
+        raise RuntimeError(f"SFT phase profile summary failed: {profile_error[0]}")
 
 # cleanup
 wandb_run.finish() # wandb run finish

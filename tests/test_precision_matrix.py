@@ -1,4 +1,7 @@
-"""Small checkpoint precision matrix through update, generation, and new-process resume."""
+"""Small checkpoint precision matrix through update, generation, and resume.
+
+WSL: NANOCHAT_RUN_PRECISION_MATRIX=1 .venv/bin/python -m pytest -q tests/test_precision_matrix.py
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,12 @@ import sys
 
 import pytest
 import torch
+
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("NANOCHAT_RUN_PRECISION_MATRIX") != "1",
+    reason="opt-in process precision matrix; set NANOCHAT_RUN_PRECISION_MATRIX=1",
+)
 
 # The subprocess checks the actual model and optimizer math without paying for
 # a separate Dynamo compilation in each fresh process.

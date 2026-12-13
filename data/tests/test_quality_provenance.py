@@ -1,4 +1,5 @@
 import json
+from itertools import combinations
 
 import pyarrow.parquet as pq
 import pytest
@@ -6,13 +7,25 @@ import pytest
 from data.cli import main
 from data.parquet.convert_to_parquet import convert_datasets
 from data.parquet.quality import (
-    audit_split_contamination, near_duplicate_review, sample_quality_review, summarize_quality,
+    _shingle_prefix,
+    audit_split_contamination, near_duplicate_full_scan, near_duplicate_review,
+    sample_quality_review, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
 
 
 def _write_jsonl(path, values):
     path.write_text("".join(json.dumps({"text": value}, ensure_ascii=False) + "\n" for value in values), encoding="utf-8")
+
+
+def test_jaccard_prefix_filter_keeps_every_true_pair():
+    symbols = "abcde"
+    shingles = [set(group) for size in range(1, len(symbols) + 1)
+                for group in combinations(symbols, size)]
+    for threshold in (0.25, 0.5, 0.75, 1.0):
+        for left, right in combinations(shingles, 2):
+            if len(left & right) / len(left | right) >= threshold:
+                assert set(_shingle_prefix(left, threshold)) & set(_shingle_prefix(right, threshold))
 
 
 def test_conversion_provenance_rejections_duplicates_and_integrity(tmp_path):
@@ -121,8 +134,16 @@ def test_split_audit_requires_complete_near_review_and_binds_manifest(tmp_path):
     assert audit_split_contamination(directory)["status"] == "needs_review"
     near_duplicate_review(directory, threshold=0.5)
     pending = audit_split_contamination(directory)
+    assert pending["near_scope_complete"] is True
     assert pending["near_cross_split_candidates"] >= 1
     assert pending["near_pending_review"] == pending["near_cross_split_candidates"]
+    report_path = directory / "near_duplicate_report.json"
+    original_report = report_path.read_text(encoding="utf-8")
+    for changed in ({"compared_documents": 2}, {"method": "unknown"},
+                    {"max_docs": 0}, {"threshold": 1.0}):
+        report_path.write_text(json.dumps({**json.loads(original_report), **changed}), encoding="utf-8")
+        assert audit_split_contamination(directory)["near_scope_complete"] is False
+    report_path.write_text(original_report, encoding="utf-8")
     candidates = [json.loads(line) for line in (directory / "near_duplicate_review.jsonl").read_text().splitlines()]
     review_file = tmp_path / "review.jsonl"
     decisions = [{**row, "decision": "distinct"} for row in candidates if row["cross_split"]]
@@ -155,6 +176,60 @@ def test_split_audit_rejects_shared_source_group_across_explicit_splits(tmp_path
     assert report["status"] == "fail"
 
 
+def test_full_near_scan_covers_cross_split_pairs_and_closes_on_limits(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    texts = {
+        "train": "A long paragraph about the brown fox crossing a quiet forest path.",
+        "val": "A long paragraph about the brown fox crossing a quiet forest road.",
+        "test": "A long paragraph about the brown fox crossing a quiet forest lane.",
+    }
+    for split, value in texts.items():
+        (source / f"{split}.jsonl").write_text(
+            json.dumps({"text": value, "family": split}) + "\n", encoding="utf-8")
+    entry = {"name": "sample", "path": "source", "group_field": "family",
+             "split_files": {split: f"{split}.jsonl" for split in texts}}
+    config = {"datasets": [entry]}
+    convert_datasets(config, tmp_path, tmp_path / "complete")
+    directory = tmp_path / "complete" / "sample"
+    assert main(["near-duplicates", "--dataset-dir", str(directory), "--full-scan",
+                 "--threshold", "0.5", "--max-docs", "3",
+                 "--max-index-docs", "2", "--max-pairs", "10"]) == 0
+    report = json.loads((directory / "near_duplicate_report.json").read_text())
+    assert report["compared_documents"] == 3
+    assert report["heldout_index_docs"] == 2
+    assert 0 < report["heldout_index_shingles"] <= report["max_index_shingles"]
+    assert report["candidate_pairs"] == report["review_pairs"] >= 1
+    pending = audit_split_contamination(directory)
+    assert pending["near_scope_complete"] is True
+    assert pending["near_method"] == report["method"]
+    assert pending["near_threshold"] == report["threshold"]
+    review_file = tmp_path / "full-review.jsonl"
+    review_file.write_text("".join(
+        json.dumps({**json.loads(line), "decision": "distinct"}) + "\n"
+        for line in (directory / "near_duplicate_review.jsonl").read_text().splitlines()
+    ), encoding="utf-8")
+    assert audit_split_contamination(directory, review_file=review_file)["status"] == "pass"
+
+    convert_datasets(config, tmp_path, tmp_path / "bounded")
+    bounded = tmp_path / "bounded" / "sample"
+    with pytest.raises(ValueError, match="max_index_postings"):
+        near_duplicate_full_scan(bounded, threshold=0.5, max_index_postings=1)
+    assert not (bounded / "near_duplicate_report.json").exists()
+    assert not (bounded / "near_duplicate_review.jsonl").exists()
+
+    with pytest.raises(ValueError, match="max_index_shingles"):
+        near_duplicate_full_scan(bounded, threshold=0.5, max_index_shingles=1)
+    assert not (bounded / "near_duplicate_report.json").exists()
+
+    convert_datasets(config, tmp_path, tmp_path / "truncated")
+    truncated = tmp_path / "truncated" / "sample"
+    limited = near_duplicate_full_scan(truncated, threshold=0.5, max_pairs=1)
+    assert limited["candidate_pairs"] > limited["review_pairs"] == 1
+    assert limited["review_truncated"] is True
+    assert audit_split_contamination(truncated)["status"] == "needs_review"
+
+
 def test_exact_dedup_drop_prefers_validation_and_traces_rejections(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -180,7 +255,11 @@ def test_exact_dedup_drop_prefers_validation_and_traces_rejections(tmp_path):
     assert len(rejections) == 2
     assert all(row["reason_codes"] == ["normalized_exact_duplicate"] for row in rejections)
     assert any(row["kept_sample_id"] == val_sample and row["split"] == "train" for row in rejections)
-    assert verify_manifest(directory)["status"] == "ok"
+    assert verify_manifest(directory, reject_cross_split=True)["status"] == "ok"
+    split_audit = audit_split_contamination(directory)
+    assert split_audit["exact_cross_split_count"] == 0
+    assert split_audit["exact_cross_split_detected_count"] == 1
+    assert split_audit["status"] == "needs_review"
 
     [audit] = convert_datasets({"datasets": [{**entry, "duplicate_policy": "audit"}], "rows_per_shard": 2}, tmp_path, tmp_path / "audit")
     assert audit["quality_report"]["rows_accepted"] == 6

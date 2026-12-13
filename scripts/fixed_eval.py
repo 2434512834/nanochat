@@ -27,14 +27,12 @@ from nanochat.engine import Engine
 from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from nanochat.fixed_eval import (
     SCORING_RULES_VERSION,
-    check_unseen_exact_overlap,
     case_groups,
     collect_generation,
     compare_reports,
     fingerprint_protocol,
     load_suite,
-    load_train_hashes_file,
-    load_train_hashes_from_dataset,
+    scan_unseen_train_hashes,
     score_case,
     sha256_file,
     summarize_results,
@@ -111,20 +109,18 @@ def main(argv=None):
     device_type = args.device_type or autodetect_device_type()
     distributed, rank, _, world_size, device = compute_init(device_type)
     try:
-        cases = suite_hash = overlap = train_hashes = None
+        cases = suite_hash = overlap = None
         split_audits = []
         local_error = None
         try:
             cases, suite_hash = load_suite(args.suite, expected_sha256=args.suite_sha256)
-            if args.train_hashes is not None:
-                train_hashes = load_train_hashes_file(args.train_hashes)
-            for directory in args.train_dataset_dir:
-                values = load_train_hashes_from_dataset(directory)
-                train_hashes = values if train_hashes is None else train_hashes | values
             for directory, audit_path in zip(args.train_dataset_dir, args.split_audit_report):
                 split_audits.append({"dataset_dir": str(directory),
                                      **validate_split_audit(directory, audit_path)})
-            overlap = check_unseen_exact_overlap(cases, train_hashes)
+            overlap = scan_unseen_train_hashes(
+                cases, hash_file=args.train_hashes,
+                dataset_dirs=args.train_dataset_dir,
+            )
             if rank == 0:
                 if args.output.resolve() == args.suite.resolve():
                     raise ValueError("Evaluation report cannot replace the input suite")
@@ -181,10 +177,7 @@ def main(argv=None):
                 },
                 "attention_backend": model.attention_backend,
                 "compute_dtype": str(model.cos.dtype),
-                "train_source_hashes_sha256": (
-                    hashlib.sha256("\n".join(sorted(train_hashes)).encode("ascii")).hexdigest()
-                    if train_hashes is not None else None
-                ),
+                "train_hash_stream_sha256": overlap.get("train_hash_stream_sha256"),
             }
             protocol = fingerprint_protocol(
                 suite_sha256=suite_hash, tokenizer_sha256=tokenizer_sha256(tokenizer),

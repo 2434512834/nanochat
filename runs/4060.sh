@@ -19,6 +19,22 @@ fi
 base_steps=${BASE_STEPS:-20}
 sft_steps=${SFT_STEPS:-8}
 [[ $base_steps =~ ^[1-9][0-9]*$ && $sft_steps =~ ^[1-9][0-9]*$ ]] || fail 'BASE_STEPS and SFT_STEPS must be positive integers.'
+budget_args=()
+campaign_budget_args=()
+if [[ -n ${NANOCHAT_GPU_BUDGET_HOURS:-} ]]; then
+    campaign_budget_args=(--gpu-budget-hours="$NANOCHAT_GPU_BUDGET_HOURS")
+    budget_args=(--gpu-budget-hours="$NANOCHAT_GPU_BUDGET_HOURS"
+                 --budget-reserve-seconds="${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}"
+                 --budget-expected-step-seconds="${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}")
+fi
+convert_config_args=()
+convert_config_sha=none
+if [[ -n ${NANOCHAT_4060_CONVERT_CONFIG:-} ]]; then
+    convert_config=$(realpath -e -- "$NANOCHAT_4060_CONVERT_CONFIG")
+    [[ -f $convert_config ]] || fail 'NANOCHAT_4060_CONVERT_CONFIG must name a YAML file.'
+    convert_config_sha=$(sha256sum "$convert_config" | cut -d' ' -f1)
+    convert_config_args=(--config="$convert_config")
+fi
 
 context=512
 eval_tokens=4096
@@ -61,7 +77,7 @@ PY
 if [[ ! -f $parquet_dir/manifest.json ]]; then
     stage 'Convert LCCC to Parquet with text and dialogue turns'
     "$uv" run --no-project --with-requirements data/requirements.txt python -m data.cli convert \
-        --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns \
+        "${convert_config_args[@]}" --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns \
         >"$NANOCHAT_BASE_DIR/convert.log" 2>&1 || {
             tail -n 30 "$NANOCHAT_BASE_DIR/convert.log" >&2
             fail 'LCCC conversion failed.'
@@ -69,7 +85,7 @@ if [[ ! -f $parquet_dir/manifest.json ]]; then
 else
     stage "Verify source bytes, settings, and existing LCCC Parquet at $parquet_dir"
     "$uv" run --no-project --with-requirements data/requirements.txt python -m data.cli convert \
-        --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns --reuse-existing \
+        "${convert_config_args[@]}" --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns --reuse-existing \
         >"$NANOCHAT_BASE_DIR/convert.log" 2>&1 || {
             tail -n 30 "$NANOCHAT_BASE_DIR/convert.log" >&2
             fail 'LCCC source or converted data changed; use a new output version.'
@@ -83,12 +99,20 @@ from pathlib import Path
 import sys
 
 import pyarrow.parquet as pq
+from data.parquet.quality import remaining_cross_split_count
 
 root, source = map(Path, sys.argv[1:])
 manifest_bytes = (root / "manifest.json").read_bytes()
 manifest = json.loads(manifest_bytes)
 if Path(manifest["source"]).resolve() != source:
     raise SystemExit(f"{root} was built from a different LCCC source.")
+exact_report = manifest.get("quality_report", {}).get("exact_duplicates")
+if not isinstance(exact_report, dict) or exact_report.get("policy") != manifest.get("duplicate_policy"):
+    raise SystemExit("LCCC exact duplicate report disagrees with its conversion policy.")
+remaining_cross_split = remaining_cross_split_count(exact_report)
+if remaining_cross_split != 0:
+    raise SystemExit(f"LCCC retains {remaining_cross_split!r} exact cross-split duplicates; "
+                     "publish a corrected data version before training.")
 signature = hashlib.sha256(manifest_bytes)
 for split in ("train", "val", "test"):
     entry = manifest["splits"][split]
@@ -127,6 +151,16 @@ if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} && -z ${NANOCHAT_4060_EVAL_SUITE:-} ]
 fi
 suite=$(realpath -e -- "$suite")
 suite_sha=$(sha256sum "$suite" | cut -d' ' -f1)
+split_audit_args=()
+split_audit_sha=none
+if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} && -z ${NANOCHAT_4060_SPLIT_AUDIT_REPORT:-} ]]; then
+    fail 'A quality policy requires NANOCHAT_4060_SPLIT_AUDIT_REPORT for the training dataset.'
+fi
+if [[ -n ${NANOCHAT_4060_SPLIT_AUDIT_REPORT:-} ]]; then
+    split_audit=$(realpath -e -- "$NANOCHAT_4060_SPLIT_AUDIT_REPORT")
+    split_audit_sha=$(sha256sum "$split_audit" | cut -d' ' -f1)
+    split_audit_args=(--split-audit-report="$split_audit")
+fi
 quality_policy_args=()
 if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} ]]; then
     quality_policy=$(realpath -e -- "$NANOCHAT_4060_QUALITY_POLICY")
@@ -143,7 +177,13 @@ fi
 settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d2/head64/context$context" \
     "tokenizer-pattern-$tokenizer_pattern_hash" \
     "tokenizer-8192/2000000" "base-$base_steps/sft-$sft_steps" "suite-$suite_sha" \
-    "dependency-$dependency_sha")
+    "split-audit-$split_audit_sha" \
+    "dependency-$dependency_sha" "budget-${NANOCHAT_GPU_BUDGET_HOURS:-none}" \
+    "reserve-${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}" \
+    "expected-step-${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}")
+if [[ $convert_config_sha != none ]]; then
+    settings+=$'\n'"convert-config-$convert_config_sha"
+fi
 if [[ -f $config_file ]]; then
     [[ $(<"$config_file") == "$settings" ]] || fail 'Dataset or run settings changed. Set NANOCHAT_4060_RUN_DIR to a new directory.'
 else
@@ -174,7 +214,7 @@ run_id=$("$python" -m scripts.campaign init --run-dir "$NANOCHAT_BASE_DIR" \
     --base-steps="$base_steps" --sft-steps="$sft_steps" \
     --settings-sha256="$settings_sha" --dataset-sha256="$dataset_hash" \
     --tokenizer-sha256="$tokenizer_sha" --source-sha256="$source_sha" \
-    "${quality_policy_args[@]}")
+    "${quality_policy_args[@]}" "${campaign_budget_args[@]}")
 export NANOCHAT_RUN_ID=$run_id NANOCHAT_DATASET_SHA256=$dataset_hash
 stage "Campaign run_id $run_id in $NANOCHAT_BASE_DIR"
 
@@ -194,7 +234,12 @@ for ((transition=0; transition<12; transition++)); do
             else
                 stage "Train fresh BASE for $base_steps updates"
             fi
-            "$python" -m scripts.base_train "${gpu_args[@]}" "${resume[@]}" --dataset-path "$parquet_dir" \
+            "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=base --gpus=1 \
+                --reserve-seconds="${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}" \
+                --expected-step-seconds="${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}" \
+                -- "$python" -m scripts.base_train "${gpu_args[@]}" "${resume[@]}" --dataset-path "$parquet_dir" \
+                "${budget_args[@]}" \
                 --depth=2 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len="$context" \
                 --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
                 --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \
@@ -205,8 +250,10 @@ for ((transition=0; transition<12; transition++)); do
             stage "Evaluate BASE step $action_step on train, validation, and test"
             base_eval_args=("${gpu_args[@]}" --step="$action_step" --dataset-path "$parquet_dir" \
                 --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown)
-            "$python" -m scripts.base_eval "${base_eval_args[@]}"
-            "$python" -m scripts.base_eval "${base_eval_args[@]}" --split=test
+            "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=base_eval --gpus=1 -- "$python" -m scripts.base_eval "${base_eval_args[@]}"
+            "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=base_eval --gpus=1 -- "$python" -m scripts.base_eval "${base_eval_args[@]}" --split=test
             base_report=$("$python" -m scripts.campaign find-base-report --run-dir "$NANOCHAT_BASE_DIR" --split=test)
             "$python" -m scripts.campaign record-eval --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=base_eval --report="$base_report"
@@ -219,7 +266,9 @@ for ((transition=0; transition<12; transition++)); do
             else
                 stage "Fine-tune fresh SFT for up to $sft_steps updates"
             fi
-            "$python" -m scripts.chat_sft "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" \
+            "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=sft --gpus=1 -- "$python" -m scripts.chat_sft \
+                "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" \
                 --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" \
                 --num-iterations="$sft_steps" --eval-tokens="$eval_tokens" --sft-test-tokens="$eval_tokens" \
                 --chatcore-every=-1 --save-every=2 --save-every-seconds=900 --run="${WANDB_RUN:-dummy}"
@@ -227,8 +276,11 @@ for ((transition=0; transition<12; transition++)); do
         sft_eval)
             report="$NANOCHAT_BASE_DIR/eval/sft_dev_step${action_step}.json"
             stage "Run diagnostic Chinese development suite on SFT step $action_step"
-            "$python" -m scripts.fixed_eval "${gpu_args[@]}" --source=sft --step="$action_step" \
+            "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=sft_eval --gpus=1 -- "$python" -m scripts.fixed_eval \
+                "${gpu_args[@]}" --source=sft --step="$action_step" \
                 --suite="$suite" --suite-sha256="$suite_sha" --train-dataset-dir="$parquet_dir" \
+                "${split_audit_args[@]}" \
                 --max-new-tokens=64 --tools=off --output="$report" --overwrite
             "$python" -m scripts.campaign record-eval --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=sft_eval --report="$report"

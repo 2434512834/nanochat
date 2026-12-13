@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
 import time
 from pathlib import Path
@@ -155,6 +156,151 @@ class TrainingStepProfiler:
         (self.output_dir / "summary.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
+
+
+class TrainingPhaseProfiler:
+    """Record rank-local, synchronization-bounded phase spans when enabled.
+
+    CUDA synchronization makes each span's completed device work visible in
+    its wall time. This deliberately perturbs overlap, so these samples are
+    diagnostic timings, never unprofiled throughput estimates.
+    """
+
+    def __init__(self, directory: str | Path, *, rank: int, attempt_id: str,
+                 device: torch.device, max_train_step: int | None = None) -> None:
+        if max_train_step is not None and (type(max_train_step) is not int or max_train_step < 0):
+            raise ValueError("max_train_step must be nonnegative")
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.rank = rank
+        self.attempt_id = attempt_id
+        self.device = device
+        self.max_train_step = max_train_step
+        self.path = self.directory / f"phases-{attempt_id}.jsonl"
+        if self.path.exists():
+            raise FileExistsError(f"phase profile already exists: {self.path}")
+        self.path.touch()
+
+    def _synchronize(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def start(self, phase: str, step: int):
+        if not phase or type(step) is not int or step < 0:
+            raise ValueError("phase must be named and step must be nonnegative")
+        if (self.max_train_step is not None and step > self.max_train_step
+                and phase in {"data_pack_h2d", "train_forward", "train_backward",
+                              "optimizer_and_communication"}):
+            return None
+        self._synchronize()
+        started = time.perf_counter()
+        trace = torch.profiler.record_function(f"nanochat.{phase}")
+        trace.__enter__()
+        return phase, step, started, trace
+
+    def finish(self, span) -> None:
+        phase, step, started, trace = span
+        trace.__exit__(None, None, None)
+        self._synchronize()
+        finished = time.perf_counter()
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "attempt_id": self.attempt_id, "rank": self.rank,
+                "step": step, "phase": phase,
+                "started_s": started, "finished_s": finished,
+                "duration_s": finished - started,
+            }, sort_keys=True) + "\n")
+
+
+def summarize_phase_profiles(paths) -> dict:
+    """Summarize each phase and the slowest rank's observed step envelope."""
+    by_rank = {}
+    attempt_ids = set()
+    for path in paths:
+        rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+        if not rows:
+            raise ValueError(f"empty phase profile: {path}")
+        rank = rows[0]["rank"]
+        if type(rank) is not int or rank < 0 or rank in by_rank:
+            raise ValueError("phase profiles need distinct nonnegative ranks")
+        for row in rows:
+            attempt_ids.add(row["attempt_id"])
+            if (row["rank"] != rank or type(row["step"]) is not int or row["step"] < 0
+                    or not isinstance(row["phase"], str) or not row["phase"]
+                    or any(not isinstance(row[key], (int, float)) or not math.isfinite(row[key])
+                           for key in ("started_s", "finished_s", "duration_s"))
+                    or row["started_s"] > row["finished_s"] or row["duration_s"] < 0):
+                raise ValueError(f"invalid phase profile row: {path}")
+        by_rank[rank] = rows
+    if not by_rank or len(attempt_ids) != 1:
+        raise ValueError("phase profiles need one shared attempt")
+
+    def distribution(values):
+        ordered = sorted(values)
+        def percentile(frac):
+            position = frac * (len(ordered) - 1)
+            low, high = math.floor(position), math.ceil(position)
+            return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+        return {"count": len(ordered), "p50": percentile(0.5),
+                "p95": percentile(0.95), "max": ordered[-1]}
+
+    phase_rank_steps = {}
+    rank_envelopes = {}
+    for rank, rows in by_rank.items():
+        for row in rows:
+            key = (row["phase"], rank, row["step"])
+            phase_rank_steps[key] = phase_rank_steps.get(key, 0.0) + row["duration_s"]
+            envelope = rank_envelopes.setdefault((rank, row["step"]),
+                                                 [row["started_s"], row["finished_s"]])
+            envelope[0] = min(envelope[0], row["started_s"])
+            envelope[1] = max(envelope[1], row["finished_s"])
+    phase_steps = {}
+    for (phase, rank, step), duration in phase_rank_steps.items():
+        phase_steps.setdefault(phase, {}).setdefault(step, {})[rank] = duration
+    phases = {}
+    for phase, steps in sorted(phase_steps.items()):
+        rank_values = {}
+        critical = []
+        for durations in steps.values():
+            critical.append(max(durations.values()))
+            for rank, duration in durations.items():
+                rank_values.setdefault(str(rank), []).append(duration)
+        phases[phase] = {
+            "rank_seconds": {rank: distribution(values)
+                             for rank, values in sorted(rank_values.items())},
+            "slowest_rank_seconds": distribution(critical),
+        }
+    common_steps = set.intersection(*(
+        {step for row_rank, step in rank_envelopes if row_rank == rank}
+        for rank in by_rank
+    ))
+    critical_path = [max(rank_envelopes[(rank, step)][1] - rank_envelopes[(rank, step)][0]
+                         for rank in by_rank) for step in common_steps]
+    return {
+        "attempt_id": next(iter(attempt_ids)), "ranks": sorted(by_rank),
+        "phases": phases,
+        "slowest_rank_step_envelope_seconds": distribution(critical_path)
+        if critical_path else None,
+        "incomplete_step_ids": sorted({step for _, step in rank_envelopes} - common_steps),
+        "timing_note": (
+            "CUDA was synchronized at phase boundaries. Profiling changes overlap; "
+            "CPU/data and GPU work may otherwise overlap. Phase durations and per-rank "
+            "maxima must not be added to infer unprofiled step time. The step envelope "
+            "is the slowest rank's first-to-last measured phase, including gaps."
+        ),
+    }
+
+
+def write_phase_summary(directory: str | Path, paths, *, attempt_id: str) -> Path:
+    summary = summarize_phase_profiles(paths)
+    if summary["attempt_id"] != attempt_id:
+        raise ValueError("phase summary attempt does not match current training")
+    destination = Path(directory) / f"phase-summary-{attempt_id}.json"
+    staged = destination.with_suffix(".json.tmp")
+    staged.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    os.replace(staged, destination)
+    return destination
 
 
 def summarize_training_events(paths, *, warmup_per_attempt=0) -> dict:

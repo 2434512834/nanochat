@@ -8,6 +8,7 @@ import pytest
 
 import nanochat.campaign as campaign_module
 from nanochat.campaign import Campaign, CampaignError, choose_resumable
+from scripts.chat_sft_core import capture_training_rng
 
 
 HASH = "a" * 64
@@ -70,22 +71,37 @@ def test_fresh_run_ids_are_unique_and_resume_is_frozen(tmp_path):
                     tokenizer_sha256=TOKENIZER, source_sha256="c" * 64)
 
 
-@pytest.mark.parametrize("minimum_accuracy, expected", [
-    (None, None), (0.0, True), (0.5, False),
+@pytest.mark.parametrize("minimum_accuracy, expected, isolation_passed, all_unseen, reported_unseen", [
+    (None, None, True, True, 1), (0.0, True, True, True, 1),
+    (0.5, False, True, True, 1), (0.0, False, False, True, 1),
+    (0.0, False, True, False, 0), (0.0, False, True, True, 0),
 ])
 def test_resume_routes_every_stage_and_acceptance_binds_reports(
-        tmp_path, monkeypatch, minimum_accuracy, expected):
+        tmp_path, monkeypatch, minimum_accuracy, expected, isolation_passed,
+        all_unseen, reported_unseen):
     monkeypatch.setattr(campaign_module, "find_last_step", fake_latest)
-    monkeypatch.setattr(campaign_module, "load_checkpoint_with_tokenizer",
-                        lambda *args, **kwargs: (None, {"state": 1}, {
-                            "tokenizer": {"sha256": TOKENIZER},
-                            "checkpoint_file_integrity": "sha256_model_and_optimizer",
-                            "checkpoint_format_version": 2, "optimizer_ranks": [0],
-                            "dataloader": {"states": [{}]},
-                            "loop_state": {"torch_rng_states": [{"cpu": []}]},
-                            "sft_resume": {"format_version": 3, "rng_lineage_verified": True,
-                                           "rank_states": [{"rng": {}}]},
-                        }, None))
+    def fake_checkpoint(_directory, step, *_args, **_kwargs):
+        return None, {"state": 1}, {
+            "step": step,
+            "tokenizer": {"sha256": TOKENIZER},
+            "checkpoint_file_integrity": "sha256_model_and_optimizer",
+            "checkpoint_format_version": 2, "optimizer_ranks": [0],
+            "dataloader": {"states": [{"config": {}}]},
+            "loop_state": {"torch_rng_states": [{"cpu": torch.get_rng_state().tolist(),
+                                                  "cuda": None}]},
+            "sft_resume": {
+                "format_version": 3, "rng_lineage_verified": True,
+                "step": step, "data_fingerprint": HASH,
+                "config": {}, "optimizer_groups": [],
+                "rank_states": [{
+                    "rank": 0, "rng": capture_training_rng("cpu"),
+                    "packer": {}, "backward_counts": {}, "committed_counts": {},
+                    "task_target_counts": {}, "source_target_counts": {},
+                }],
+            },
+        }, None
+
+    monkeypatch.setattr(campaign_module, "load_checkpoint_with_tokenizer", fake_checkpoint)
     class FakeModel:
         config = SimpleNamespace(vocab_size=2)
         def eval(self):
@@ -134,21 +150,60 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
         report = campaign.root / "sft_report.json"
         protocol = {"version": 1, "suite_sha256": HASH,
                     "tokenizer_sha256": TOKENIZER, "settings": {}}
-        protocol["protocol_sha256"] = hashlib.sha256(json.dumps(
+        protocol_hash = hashlib.sha256(json.dumps(
             protocol, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ).encode()).hexdigest()
+        run_hash = hashlib.sha256(json.dumps(
+            {**protocol, "checkpoint_id": "sft2"}, ensure_ascii=False,
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        protocol.update(protocol_sha256=protocol_hash, run_sha256=run_hash,
+                        checkpoint_id="sft2")
         report.write_text(json.dumps({
             "model": {"checkpoint_id": "sft2", "run_identity": {"run_id": run_id}},
-            "protocol": protocol, "overall": {"total": 1, "accuracy": 0.0},
-            "items": [{"id": "one"}], "generation": {"coverage": {"completed": 1, "expected": 1}},
+            "protocol": protocol, "overall": {"total": 1, "correct": 0, "accuracy": 0.0},
+            "items": [{"id": "one", "slice": "unseen" if all_unseen else "fixed",
+                       "normalized_correct": False}],
+            "generation": {"coverage": {"completed": 1, "expected": 1}},
+            "exact_overlap": {"exact_overlap_checked": True,
+                              "unseen_cases_checked": reported_unseen},
+            "split_audits": [{"status": "pass", "group_audit_available": True,
+                              "near_scope_complete": True, "report_sha256": HASH,
+                              "source_manifest_sha256": HASH}],
+            "split_isolation": {"all_audits_passed": isolation_passed,
+                                "group_audit_complete": isolation_passed,
+                                "audits_supplied": 1, "datasets": 1},
         }), encoding="utf-8")
+        if minimum_accuracy is None:
+            original_report = report.read_text(encoding="utf-8")
+            wrong_identity = json.loads(original_report)
+            wrong_identity["protocol"]["checkpoint_id"] = "different"
+            report.write_text(json.dumps(wrong_identity), encoding="utf-8")
+            with pytest.raises(CampaignError, match="valid protocol"):
+                campaign.record_evaluation("sft_eval", report)
+            wrong_score = json.loads(original_report)
+            wrong_score["overall"]["accuracy"] = 1.0
+            report.write_text(json.dumps(wrong_score), encoding="utf-8")
+            with pytest.raises(CampaignError, match="valid protocol"):
+                campaign.record_evaluation("sft_eval", report)
+            report.write_text(original_report, encoding="utf-8")
         campaign.record_evaluation("sft_eval", report)
         assert campaign.next_action() == ("accept", None)
         accepted = campaign.accept()
         assert accepted["experiment_completed"] and accepted["resumable"]
         assert accepted["quality_passed"] is expected
-        assert campaign.next_action() == ("done", None)
+        assert campaign.next_action() == (("accept", None) if expected is False else ("done", None))
         assert campaign.accept() == accepted
+        acceptance_path = campaign.root / "acceptance.json"
+        stale = {**accepted, "acceptance_gate_version": 1}
+        acceptance_path.write_text(json.dumps(stale), encoding="utf-8")
+        assert campaign.next_action() == ("accept", None)
+        acceptance_path.write_text(json.dumps({**accepted, "quality_reason": "stale gate"}),
+                                   encoding="utf-8")
+        refreshed = campaign.accept()
+        assert refreshed["acceptance_gate_version"] == 2
+        assert refreshed["quality_passed"] is expected
+        assert refreshed["quality_reason"] == accepted["quality_reason"]
     report.write_text("{}", encoding="utf-8")
     with campaign.locked(), pytest.raises(CampaignError, match="changed"):
         campaign.next_action()

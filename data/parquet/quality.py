@@ -9,10 +9,16 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import math
+import os
 import random
+import sqlite3
+import tempfile
 import unicodedata
+from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
+from uuid import uuid4
 
 
 NORMALIZATION_VERSION = "nfc-newlines-v1"
@@ -30,6 +36,39 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def remaining_cross_split_count(exact_report: Mapping) -> int:
+    """Distinguish duplicates found during conversion from rows left in shards."""
+    if not isinstance(exact_report, Mapping):
+        raise ValueError("manifest has invalid exact duplicate audit")
+    detected = exact_report.get("cross_split", 0)
+    if type(detected) is not int or detected < 0:
+        raise ValueError("manifest has invalid exact cross-split audit")
+    if exact_report.get("policy") == "drop":
+        total, dropped = exact_report.get("total"), exact_report.get("dropped")
+        if (type(total) is not int or type(dropped) is not int or total < detected
+                or dropped != total or
+                ("remaining_cross_split" in exact_report
+                 and exact_report["remaining_cross_split"] != 0)):
+            raise ValueError("manifest has incomplete exact duplicate removal")
+        return 0
+    if ("remaining_cross_split" in exact_report
+            and exact_report["remaining_cross_split"] != detected):
+        raise ValueError("manifest has inconsistent exact cross-split audit")
+    return detected
+
+
+def _character_shingles(text: str) -> set[str]:
+    normalized = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+    return {normalized[index:index + 5] for index in range(max(1, len(normalized) - 4))}
+
+
+def _shingle_prefix(shingles: set[str], threshold: float) -> list[str]:
+    # If Jaccard >= t, the first shared shingle must occur within both
+    # globally ordered prefixes of length |S| - ceil(t*|S|) + 1.
+    ordered = sorted(shingles)
+    return ordered[:len(ordered) - math.ceil(threshold * len(ordered)) + 1]
 
 
 def raw_hash(raw: object) -> str:
@@ -123,7 +162,8 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
             raise ValueError(f"invalid audit path: {relative}")
         if candidate.stat().st_size != metadata["size_bytes"] or sha256_file(candidate) != metadata["sha256"]:
             raise ValueError(f"audit integrity mismatch: {relative}")
-    cross_split = manifest.get("quality_report", {}).get("exact_duplicates", {}).get("cross_split", 0)
+    cross_split = remaining_cross_split_count(
+        manifest.get("quality_report", {}).get("exact_duplicates", {}))
     if reject_cross_split and cross_split:
         raise ValueError(f"{cross_split} exact duplicates cross dataset splits")
     return {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}
@@ -166,7 +206,7 @@ def near_duplicate_review(
                         continue
                     if len(documents) >= max_docs:
                         raise ValueError("near-duplicate pilot exceeds max_docs; use a smaller input dataset")
-                    shingles = {text[index:index + 5] for index in range(max(1, len(text) - 4))}
+                    shingles = _character_shingles(text)
                     documents.append((row["sample_id"], row["normalized_sha256"], split, shingles))
     top_pairs = []
     candidates = 0
@@ -196,7 +236,9 @@ def near_duplicate_review(
     report = {
         "method": "character-5gram-jaccard-experimental",
         "source_manifest_sha256": sha256_file(directory / "manifest.json"),
-        "threshold": threshold, "compared_documents": len(documents),
+        "threshold": threshold, "max_docs": max_docs, "max_pairs": max_pairs,
+        "min_chars": min_chars, "max_chars": max_chars,
+        "compared_documents": len(documents),
         "skipped_short": skipped_short, "skipped_long": skipped_long,
         "candidate_pairs": candidates, "review_pairs": len(top_pairs),
         "review_truncated": candidates > len(top_pairs),
@@ -208,6 +250,150 @@ def near_duplicate_review(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
     )
     return report
+
+
+def near_duplicate_full_scan(
+    dataset_dir: str | Path, *, threshold: float = 0.85,
+    max_docs: int = 10_000_000, max_pairs: int = 1000,
+    max_chars: int = 100_000, max_index_docs: int = 50_000,
+    max_index_postings: int = 5_000_000,
+    max_index_shingles: int = 5_000_000,
+    max_candidate_comparisons: int = 10_000_000,
+) -> dict:
+    """Scan all cross-split pairs using an exact-recall Jaccard prefix filter.
+
+    Only val/test shingles are retained; train rows stream through the index.
+    Every accepted candidate is scored with exact 5-gram Jaccard. Any resource
+    ceiling aborts before a report is published, so a partial scan cannot pass
+    split-audit. The candidate list itself may be capped for manual review;
+    that is reported as truncated and likewise cannot pass split-audit.
+    """
+    import pyarrow.parquet as pq
+
+    if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+            or not math.isfinite(threshold) or not 0 < threshold <= 1):
+        raise ValueError("threshold must be in (0, 1]")
+    limits = (max_docs, max_pairs, max_chars, max_index_docs,
+              max_index_postings, max_index_shingles, max_candidate_comparisons)
+    if any(type(value) is not int or value < 1 for value in limits):
+        raise ValueError("full-scan resource limits must be positive integers")
+    directory = Path(dataset_dir).resolve()
+    verify_manifest(directory)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not {"train", "val", "test"}.issubset(manifest["splits"]):
+        raise ValueError("full-scan requires train, val and test splits")
+    candidate_path = directory / "near_duplicate_review.jsonl"
+    report_path = directory / "near_duplicate_report.json"
+    if candidate_path.exists() or report_path.exists():
+        raise FileExistsError("near-duplicate report already exists for this dataset version")
+
+    heldout = []
+    postings = defaultdict(list)
+    posting_count = shingle_count = compared = comparisons = candidates = written = 0
+    temporary = directory / f".near_duplicate_review.{uuid4().hex}.tmp"
+    report_temporary = directory / f".near_duplicate_report.{uuid4().hex}.tmp"
+    candidate_published = report_published = False
+    try:
+        with temporary.open("x", encoding="utf-8") as review_stream:
+            for split in ("val", "test", "train"):
+                for shard in manifest["splits"][split]["shards"]:
+                    for batch in pq.ParquetFile(directory / shard).iter_batches(
+                            batch_size=1024, columns=["text", "sample_id", "normalized_sha256"]):
+                        for row in batch.to_pylist():
+                            compared += 1
+                            if compared > max_docs:
+                                raise ValueError("full-scan exceeds max_docs")
+                            text = row["text"]
+                            if not isinstance(text, str) or not text or len(text) > max_chars:
+                                raise ValueError("full-scan encountered empty or oversized text")
+                            shingles = _character_shingles(text)
+                            prefix = _shingle_prefix(shingles, threshold)
+                            candidate_ids = set()
+                            for shingle in prefix:
+                                candidate_ids.update(postings.get(shingle, ()))
+                            for index in sorted(candidate_ids):
+                                other = heldout[index]
+                                if other["split"] == split or other["digest"] == row["normalized_sha256"]:
+                                    continue  # Same-split and exact repeats have separate audits.
+                                comparisons += 1
+                                if comparisons > max_candidate_comparisons:
+                                    raise ValueError("full-scan exceeds max_candidate_comparisons")
+                                other_size = len(other["shingles"])
+                                size = len(shingles)
+                                if min(size, other_size) / max(size, other_size) < threshold:
+                                    continue
+                                overlap = len(shingles & other["shingles"])
+                                similarity = overlap / (size + other_size - overlap)
+                                if similarity < threshold:
+                                    continue
+                                candidates += 1
+                                if written < max_pairs:
+                                    review_stream.write(json.dumps({
+                                        "first_sample_id": other["sample_id"],
+                                        "second_sample_id": row["sample_id"],
+                                        "first_split": other["split"], "second_split": split,
+                                        "cross_split": True,
+                                        "character_5gram_jaccard": similarity,
+                                        "manual_review_required": True,
+                                    }) + "\n")
+                                    written += 1
+                            if split != "train":
+                                if len(heldout) >= max_index_docs:
+                                    raise ValueError("full-scan exceeds max_index_docs")
+                                shingle_count += len(shingles)
+                                if shingle_count > max_index_shingles:
+                                    raise ValueError("full-scan exceeds max_index_shingles")
+                                index = len(heldout)
+                                heldout.append({"sample_id": row["sample_id"],
+                                                "digest": row["normalized_sha256"],
+                                                "split": split, "shingles": shingles})
+                                for shingle in prefix:
+                                    posting_count += 1
+                                    if posting_count > max_index_postings:
+                                        raise ValueError("full-scan exceeds max_index_postings")
+                                    postings[shingle].append(index)
+            review_stream.flush()
+            os.fsync(review_stream.fileno())
+        expected_rows = sum(info["rows"] for info in manifest["splits"].values())
+        if compared != expected_rows:
+            raise ValueError("full-scan did not cover every manifest row")
+        os.link(temporary, candidate_path)  # Publish without replacing another report.
+        candidate_published = True
+        report = {
+            "method": "character-5gram-jaccard-prefix-full-scan-v1",
+            "source_manifest_sha256": sha256_file(manifest_path),
+            "threshold": threshold, "max_docs": max_docs, "max_pairs": max_pairs,
+            "min_chars": 1, "max_chars": max_chars,
+            "max_index_docs": max_index_docs,
+            "max_index_postings": max_index_postings,
+            "max_index_shingles": max_index_shingles,
+            "max_candidate_comparisons": max_candidate_comparisons,
+            "compared_documents": compared, "heldout_index_docs": len(heldout),
+            "heldout_index_postings": posting_count,
+            "heldout_index_shingles": shingle_count,
+            "candidate_comparisons": comparisons,
+            "skipped_short": 0, "skipped_long": 0,
+            "candidate_pairs": candidates, "review_pairs": written,
+            "review_truncated": candidates > written,
+            "auto_removed": 0, "manual_review_required": True,
+            "review_file": candidate_path.name,
+            "review_candidates_sha256": sha256_file(candidate_path),
+        }
+        with report_temporary.open("x", encoding="utf-8") as report_stream:
+            report_stream.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            report_stream.flush()
+            os.fsync(report_stream.fileno())
+        os.link(report_temporary, report_path)
+        report_published = True
+        return report
+    except Exception:
+        if candidate_published and not report_published:
+            candidate_path.unlink(missing_ok=True)
+        raise
+    finally:
+        temporary.unlink(missing_ok=True)
+        report_temporary.unlink(missing_ok=True)
 
 
 def audit_split_contamination(
@@ -226,52 +412,72 @@ def audit_split_contamination(
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     fingerprint = sha256_file(manifest_path)
-    exact = manifest.get("quality_report", {}).get("exact_duplicates", {}).get("cross_split", 0)
-    if type(exact) is not int or exact < 0:
-        raise ValueError("manifest has invalid exact cross-split audit")
+    exact_report = manifest.get("quality_report", {}).get("exact_duplicates", {})
+    exact = remaining_cross_split_count(exact_report)
 
     # Optional group_id binds a complete source document, dialogue or question
     # family. No group identity is inferred from matching answers alone.
-    groups: dict[str, str] = {}
-    group_conflicts: set[str] = set()
     group_rows = 0
     group_rows_total = 0
     group_columns_missing = []
-    for split, info in manifest["splits"].items():
-        for shard in info["shards"]:
-            parquet = pq.ParquetFile(directory / shard)
-            if "group_id" not in parquet.schema_arrow.names:
-                group_columns_missing.append(shard)
-                continue
-            for batch in parquet.iter_batches(batch_size=4096, columns=["group_id"]):
-                for group_id in batch.column(0).to_pylist():
-                    group_rows_total += 1
-                    if not group_id:
-                        continue
-                    group_rows += 1
-                    previous = groups.setdefault(str(group_id), split)
-                    if previous != split:
-                        group_conflicts.add(str(group_id))
+    with tempfile.TemporaryDirectory(prefix="nanochat-split-audit-") as temporary_dir:
+        connection = sqlite3.connect(Path(temporary_dir) / "groups.sqlite3")
+        try:
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("PRAGMA cache_size=-16384")
+            connection.execute("CREATE TABLE source_groups (group_id TEXT PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID")
+            connection.execute("CREATE TABLE group_conflicts (group_id TEXT PRIMARY KEY) WITHOUT ROWID")
+            with connection:
+                for split, info in manifest["splits"].items():
+                    for shard in info["shards"]:
+                        parquet = pq.ParquetFile(directory / shard)
+                        if "group_id" not in parquet.schema_arrow.names:
+                            group_columns_missing.append(shard)
+                            continue
+                        for batch in parquet.iter_batches(batch_size=4096, columns=["group_id"]):
+                            for group_id in batch.column(0).to_pylist():
+                                group_rows_total += 1
+                                if not group_id:
+                                    continue
+                                group_rows += 1
+                                group_id = str(group_id)
+                                inserted = connection.execute(
+                                    "INSERT OR IGNORE INTO source_groups VALUES (?, ?)", (group_id, split))
+                                if not inserted.rowcount:
+                                    previous = connection.execute(
+                                        "SELECT split FROM source_groups WHERE group_id = ?", (group_id,)).fetchone()[0]
+                                    if previous != split:
+                                        connection.execute(
+                                            "INSERT OR IGNORE INTO group_conflicts VALUES (?)", (group_id,))
+            group_conflicts_count = connection.execute("SELECT COUNT(*) FROM group_conflicts").fetchone()[0]
+        finally:
+            connection.close()
 
     near_report_path = directory / "near_duplicate_report.json"
     near_available = near_report_path.is_file()
     candidates: dict[tuple[str, str], dict] = {}
     near_report = None
+    review_file_rows = 0
     if near_available:
         near_report = json.loads(near_report_path.read_text(encoding="utf-8"))
+        if not isinstance(near_report, dict) or near_report.get("review_file") != "near_duplicate_review.jsonl":
+            raise ValueError("near-duplicate report has an invalid candidate file")
         if near_report.get("source_manifest_sha256") != fingerprint:
             raise ValueError("near-duplicate report is stale for this dataset manifest")
         candidate_path = directory / near_report.get("review_file", "")
         if not candidate_path.is_file() or sha256_file(candidate_path) != near_report.get("review_candidates_sha256"):
             raise ValueError("near-duplicate candidate file does not match its report")
-        for line in candidate_path.read_text(encoding="utf-8").splitlines():
-            candidate = json.loads(line)
-            if not candidate["cross_split"]:
-                continue
-            key = (candidate["first_sample_id"], candidate["second_sample_id"])
-            if key in candidates:
-                raise ValueError("near-duplicate report repeats a candidate pair")
-            candidates[key] = candidate
+        with candidate_path.open("r", encoding="utf-8") as candidate_stream:
+            for line in candidate_stream:
+                review_file_rows += 1
+                candidate = json.loads(line)
+                if not candidate["cross_split"]:
+                    continue
+                key = (candidate["first_sample_id"], candidate["second_sample_id"])
+                if key in candidates:
+                    raise ValueError("near-duplicate report repeats a candidate pair")
+                candidates[key] = candidate
 
     decisions: dict[tuple[str, str], str] = {}
     review_hash = None
@@ -282,42 +488,94 @@ def audit_split_contamination(
         if review_path == (directory / near_report["review_file"]).resolve():
             raise ValueError("keep human review labels separate from generated candidates")
         review_hash = sha256_file(review_path)
-        for line in review_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            key = (row.get("first_sample_id"), row.get("second_sample_id"))
-            if key not in candidates or key in decisions:
-                raise ValueError(f"unknown or duplicate near-duplicate review pair: {key}")
-            decision = row.get("decision")
-            if decision not in ("distinct", "leakage"):
-                raise ValueError("review decision must be 'distinct' or 'leakage'")
-            decisions[key] = decision
+        with review_path.open("r", encoding="utf-8") as review_stream:
+            for line in review_stream:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                key = (row.get("first_sample_id"), row.get("second_sample_id"))
+                if key not in candidates or key in decisions:
+                    raise ValueError(f"unknown or duplicate near-duplicate review pair: {key}")
+                decision = row.get("decision")
+                if decision not in ("distinct", "leakage"):
+                    raise ValueError("review decision must be 'distinct' or 'leakage'")
+                decisions[key] = decision
     reviewed_distinct = sum(value == "distinct" for value in decisions.values())
     reviewed_leakage = sum(value == "leakage" for value in decisions.values())
     pending = len(candidates) - len(decisions)
     group_audit_available = bool(group_rows) and group_rows == group_rows_total and not group_columns_missing
+    near_method = near_report.get("method") if near_report is not None else None
+    near_parameters_valid = bool(
+        near_report is not None
+        and near_method in ("character-5gram-jaccard-experimental",
+                            "character-5gram-jaccard-prefix-full-scan-v1")
+        and isinstance(near_report.get("threshold"), (int, float))
+        and not isinstance(near_report["threshold"], bool)
+        and math.isfinite(near_report["threshold"])
+        and 0 < near_report["threshold"] <= 0.85
+        and all(type(near_report.get(key)) is int and near_report[key] > 0
+                for key in ("max_docs", "max_pairs", "min_chars", "max_chars"))
+        and near_report["min_chars"] <= near_report["max_chars"]
+        and type(near_report.get("compared_documents")) is int
+        and 0 < near_report["compared_documents"] <= near_report["max_docs"]
+        and type(near_report.get("candidate_pairs")) is int
+        and type(near_report.get("review_pairs")) is int
+        and near_report["candidate_pairs"] >= 0
+        and near_report["review_pairs"] >= 0
+        and near_report["review_pairs"] <= near_report["max_pairs"]
+        and near_report["review_pairs"] == review_file_rows
+        and (
+            (near_method == "character-5gram-jaccard-experimental"
+             and near_report["max_docs"] <= 5000
+             and near_report["max_chars"] <= 100000)
+            or
+            (near_method == "character-5gram-jaccard-prefix-full-scan-v1"
+             and near_report["min_chars"] == 1
+             and all(type(near_report.get(key)) is int and near_report[key] > 0
+                     for key in ("max_index_docs", "max_index_postings", "max_index_shingles",
+                                 "max_candidate_comparisons"))
+             and type(near_report.get("heldout_index_docs")) is int
+             and near_report["heldout_index_docs"] == sum(
+                 info["rows"] for split, info in manifest["splits"].items()
+                 if split in ("val", "test"))
+             and near_report["heldout_index_docs"] <= near_report["max_index_docs"]
+             and type(near_report.get("heldout_index_postings")) is int
+             and 0 <= near_report["heldout_index_postings"] <= near_report["max_index_postings"]
+             and type(near_report.get("heldout_index_shingles")) is int
+             and 0 <= near_report["heldout_index_shingles"] <= near_report["max_index_shingles"]
+             and type(near_report.get("candidate_comparisons")) is int
+             and 0 <= near_report["candidate_comparisons"] <= near_report["max_candidate_comparisons"])
+        )
+    )
     near_scope_complete = bool(
         near_report is not None
+        and near_parameters_valid
+        and near_report.get("compared_documents") == sum(
+            info["rows"] for info in manifest["splits"].values())
+        and near_report["candidate_pairs"] == near_report["review_pairs"]
         and not near_report.get("review_truncated")
         and near_report.get("skipped_short") == 0
         and near_report.get("skipped_long") == 0
     )
-    failed = bool(exact or group_conflicts or reviewed_leakage)
+    failed = bool(exact or group_conflicts_count or reviewed_leakage)
     status = "fail" if failed else ("pass" if near_scope_complete and group_audit_available and pending == 0 else "needs_review")
     return {
         "schema_version": 1,
         "dataset": manifest["name"],
         "source_manifest_sha256": fingerprint,
         "exact_cross_split_count": exact,
-        "group_cross_split_count": len(group_conflicts),
+        "exact_cross_split_detected_count": exact_report.get("cross_split", 0),
+        "group_cross_split_count": group_conflicts_count,
         "group_audit_available": group_audit_available,
         "near_cross_split_candidates": len(candidates),
         "near_reviewed_distinct": reviewed_distinct,
         "near_reviewed_leakage": reviewed_leakage,
         "near_pending_review": pending,
         "near_scope_complete": near_scope_complete,
+        "near_method": near_method,
+        "near_threshold": near_report.get("threshold") if near_report is not None else None,
         "near_report_sha256": sha256_file(near_report_path) if near_available else None,
+        "review_file": str(review_path) if review_file is not None else None,
         "review_sha256": review_hash,
         "status": status,
         "passed": status == "pass",

@@ -12,6 +12,7 @@ import tiktoken
 import torch
 
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
+from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
 
 
@@ -56,8 +57,8 @@ def _make_tokenizer(directory):
 
 def _write_shard(path, *, offset):
     path.parent.mkdir(parents=True)
-    texts = [f"training example {offset + index} has enough ordinary characters"
-             for index in range(16)]
+    # Several short documents fit in one sequence, exercising target masks.
+    texts = [f"e{offset + index}" for index in range(16)]
     pq.write_table(pa.table({"text": texts}), path, row_group_size=4)
 
 
@@ -71,7 +72,9 @@ def _run_training(args, *, base_dir, send_signal):
         NANOCHAT_TEST_SIGNAL_AFTER_UPDATE="1" if send_signal else "0",
     )
     return subprocess.run(
-        [sys.executable, "-c", _RUN_BASE, *args], cwd=Path(__file__).resolve().parents[1],
+        [sys.executable, "-c", _RUN_BASE, *args,
+         f"--train-profile-dir={base_dir / 'profile'}"],
+        cwd=Path(__file__).resolve().parents[1],
         env=env, capture_output=True, text=True, timeout=180,
     )
 
@@ -80,6 +83,64 @@ def _events(directory):
     return [json.loads(line) for line in (directory / "events.jsonl").read_text(
         encoding="utf-8",
     ).splitlines()]
+
+
+def _assert_same_state(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        assert isinstance(actual, torch.Tensor)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    elif isinstance(expected, dict):
+        assert isinstance(actual, dict)
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_same_state(actual[key], expected[key])
+    elif isinstance(expected, (list, tuple)):
+        assert isinstance(actual, type(expected))
+        assert len(actual) == len(expected)
+        for current, reference in zip(actual, expected):
+            _assert_same_state(current, reference)
+    else:
+        assert actual == expected
+
+
+def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
+    """Read the checkpoint's first unconsumed batch through the real loader."""
+    saved = meta["dataloader"]["states"][0]
+    config = saved["config"]
+    loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        tokenizer, config["batch_size"], config["sequence_length"],
+        split="train", device=torch.device("cpu"), resume_state_dict=saved,
+        data_dir=dataset_dir, shuffle_seed=config["shuffle_seed"],
+        buffer_size=config["buffer_size"],
+        tokenizer_batch_size=config["tokenizer_batch_size"],
+        independent_documents=config["independent_documents"],
+        row_group_cache_bytes=config["row_group_cache_bytes"],
+        bad_sample_policy=config["bad_sample_policy"],
+        max_document_chars=config["max_document_chars"],
+        max_document_tokens=config["max_document_tokens"],
+        track_packed_refs=config["track_packed_refs"],
+        reject_cross_split_duplicates=config["reject_cross_split_duplicates"],
+        legacy_full_shard_sha256=config.get("legacy_full_shard_sha256"),
+    )
+    try:
+        batch = next(loader)
+        return tuple(value.clone() for value in (batch[0], batch[1], batch[3]))
+    finally:
+        loader.close()
+
+
+def _assert_trajectory_state(actual, expected):
+    def stable_loader_states(metadata):
+        # Wall timings are diagnostic observations, not replay state.
+        return [{key: value for key, value in state.items() if key != "profile_timing"}
+                for state in metadata["dataloader"]["states"]]
+
+    _assert_same_state(stable_loader_states(actual), stable_loader_states(expected))
+    _assert_same_state(actual["amp_scaler"], expected["amp_scaler"])
+    for key in ("min_val_bpb", "smooth_train_loss", "total_overflows",
+                "cumulative_data_metrics", "source_supervised_tokens",
+                "domain_supervised_tokens", "torch_rng_states"):
+        _assert_same_state(actual["loop_state"][key], expected["loop_state"][key])
 
 
 def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_path):
@@ -93,6 +154,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
         "--embedding-precision=C", "--device-batch-size=1",
+        "--independent-documents",
         "--max-grad-norm=0.1",
         "--total-batch-size=8", "--num-iterations=2",
         "--packing-buffer-size=4", "--eval-every=-1", "--eval-tokens=0",
@@ -109,7 +171,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     assert first_metadata["training_schedule"]["num_iterations"] == 2
     assert first_metadata["training_policy"]["max_grad_norm"] == 0.1
     assert first_metadata["checkpoint_format_version"] == 2
-    _, first_optimizer, restored_meta, _ = load_checkpoint_with_tokenizer(
+    first_weights, first_optimizer, restored_meta, first_tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, 1, torch.device("cpu"), load_optimizer=True,
     )
     assert first_optimizer is not None
@@ -124,6 +186,10 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
 
     resumed = _run_training([*args, "--resume-from-step=1"], base_dir=base_dir, send_signal=False)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    phase_summaries = sorted((base_dir / "profile").glob("phase-summary-*.json"))
+    assert len(phase_summaries) == 2
+    assert {"train_forward", "train_backward", "optimizer_and_communication",
+            "checkpoint_save"}.issubset(json.loads(phase_summaries[-1].read_text())["phases"])
     assert sorted(path.name for path in checkpoint_dir.glob("meta_*.json")) == [
         "meta_000001.json", "meta_000002.json",
     ]
@@ -140,7 +206,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
             if event["event"] in {"resumed", "update", "checkpoint", "finished"}] == [
                 ("resumed", 1), ("update", 2), ("checkpoint", 2), ("finished", 2),
             ]
-    final_weights, final_optimizer, final_meta, _ = load_checkpoint_with_tokenizer(
+    final_weights, final_optimizer, final_meta, final_tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, 2, torch.device("cpu"), load_optimizer=True,
     )
     assert final_optimizer is not None
@@ -153,11 +219,34 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     reference = _run_training(args, base_dir=reference_base, send_signal=False)
     assert reference.returncode == 0, reference.stdout + reference.stderr
     reference_dir = reference_base / "base_checkpoints" / "signal-test"
-    reference_weights, reference_optimizer, reference_meta, _ = load_checkpoint_with_tokenizer(
+    reference_weights, reference_optimizer, reference_meta, reference_tokenizer = load_checkpoint_with_tokenizer(
         reference_dir, 2, torch.device("cpu"), load_optimizer=True,
     )
     assert reference_optimizer is not None
     assert reference_meta["training_schedule"] == final_meta["training_schedule"]
+    reference_first_weights, reference_first_optimizer, reference_first_meta, _ = load_checkpoint_with_tokenizer(
+        reference_dir, 1, torch.device("cpu"), load_optimizer=True,
+    )
+    _assert_same_state(first_weights, reference_first_weights)
+    _assert_same_state(first_optimizer, reference_first_optimizer)
+    _assert_trajectory_state(restored_meta, reference_first_meta)
+    _assert_same_state(final_optimizer, reference_optimizer)
+    _assert_trajectory_state(final_meta, reference_meta)
+    # Optimizer param groups include the effective LR and Muon momentum at each update.
+    for resumed_state, uninterrupted_state in ((first_optimizer, reference_first_optimizer),
+                                                (final_optimizer, reference_optimizer)):
+        _assert_same_state(
+            [(group["lr"], group.get("momentum")) for group in resumed_state["param_groups"]],
+            [(group["lr"], group.get("momentum")) for group in uninterrupted_state["param_groups"]],
+        )
+    for resumed_meta, resumed_tokenizer, reference_at_step, reference_tok in (
+        (restored_meta, first_tokenizer, reference_first_meta, reference_tokenizer),
+        (final_meta, final_tokenizer, reference_meta, reference_tokenizer),
+    ):
+        resumed_batch = _replay_prefetched_batch(resumed_meta, resumed_tokenizer, dataset_dir)
+        reference_batch = _replay_prefetched_batch(reference_at_step, reference_tok, dataset_dir)
+        _assert_same_state(resumed_batch, reference_batch)
+        assert (resumed_batch[1] == -1).any(), "short packed documents must exercise target masking"
     assert final_weights.keys() == reference_weights.keys()
     for name in final_weights:
         torch.testing.assert_close(final_weights[name], reference_weights[name], atol=0, rtol=0)
