@@ -36,7 +36,7 @@ from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from scripts.chat_sft_core import (
     ConversationPacker, OversizedConversationError, effective_token_scale,
-    lr_multiplier, resolve_sft_value, validate_resume_metadata,
+    lr_multiplier, resolve_sft_value, supervision_labels, validate_resume_metadata,
 )
 
 # -----------------------------------------------------------------------------
@@ -501,13 +501,7 @@ if resuming:
 
 def supervised_source_labels(logical_index):
     """Use the logical mixture component and physical source for token accounting."""
-    source = train_packer.source_info(logical_index)
-    if "task" in source:
-        task = source["task"]
-        return task, f"{task}:mixture_instance={source['task_instance']}"
-    if "path" in source:
-        return "LCCC", source["path"]
-    return "unlabeled", str(source)
+    return supervision_labels(train_packer.source_info(logical_index))
 
 
 while True:

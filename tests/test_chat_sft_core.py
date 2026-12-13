@@ -11,6 +11,7 @@ import torch.multiprocessing as mp
 from scripts.chat_sft_core import (
     ConversationPacker, effective_token_scale, lr_multiplier, validate_resume_metadata,
     resolve_sft_value,
+    supervision_labels,
 )
 
 
@@ -77,6 +78,7 @@ def test_packing_audit_tracks_targets_padding_crop_and_rejection_source():
     )
     batch = next(packer)
     assert batch.item_ids == (1,)
+    assert batch.item_target_counts == (2,)
     assert packer.input_tokens == 3
     assert packer.padding_tokens == 5
     assert packer.padding_input_tokens == 4
@@ -86,6 +88,19 @@ def test_packing_audit_tracks_targets_padding_crop_and_rejection_source():
         "epoch": 0, "logical_id": 0, "reason": "no_complete_reply",
         "source": {"source_row": 0},
     }]
+
+
+def test_per_item_supervised_tokens_match_final_packed_targets_and_source_labels():
+    data = [([1, 2, 3], [0, 1, 1]), ([1, 4], [0, 1])]
+    batch = next(make_packer(data, batch_size=1, buffer_size=2))
+    assert sorted(batch.item_target_counts) == [1, 2]
+    assert sum(batch.item_target_counts) == sum(batch.masks[0][1:]) == 3
+    assert supervision_labels({"task": "MMLU", "task_instance": 3}) == (
+        "MMLU", "MMLU:mixture_instance=3",
+    )
+    assert supervision_labels({"path": "/data/train.parquet"}) == (
+        "LCCC", "/data/train.parquet",
+    )
 
 
 def test_packer_state_roundtrip_preserves_buffer_order():
@@ -180,13 +195,15 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
     config = {"world_size": 1, "max_seq_len": 7}
     optimizer_groups = [{"kind": "muon", "initial_lr": 0.01, "weight_decay": 0.0}]
     state = {
-        "format_version": 1, "step": 4, "data_fingerprint": "sha256",
+        "format_version": 2, "step": 4, "data_fingerprint": "sha256",
         "config": config, "optimizer_groups": optimizer_groups,
         "scaler_state": {"scale": 128.0},
         "rank_states": [{
             "packer": packer.state_dict(),
             "backward_counts": {},
             "committed_counts": {},
+            "task_target_counts": {},
+            "source_target_counts": {},
         }],
     }
     assert validate_resume_metadata(state, 4, "sha256", config, 1, True, optimizer_groups)
@@ -257,7 +274,7 @@ def test_cpu_gloo_empty_rank_and_short_final_accumulation(tmp_path):
     mp.start_processes(
         _gloo_short_window_worker,
         args=(str(init_file), str(tmp_path)),
-        nprocs=2, start_method="fork",
+        nprocs=2, start_method="spawn",
     )
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert [result["window_length"] for result in results] == [1, 1]

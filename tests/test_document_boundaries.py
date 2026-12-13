@@ -111,7 +111,7 @@ def test_legacy_batches_and_unstated_mode_in_v2_resume(tiny_shard):
     assert val_batch[2].shape == val_batch[0].shape
 
 
-def test_manifest_bytes_and_cleaning_policy_bind_loader_resume(tiny_shard):
+def test_manifest_bytes_and_cleaning_policy_bind_loader_resume(tiny_shard, caplog):
     shard = tiny_shard / "train" / "data.parquet"
     relative = "train/data.parquet"
     manifest_path = tiny_shard / "manifest.json"
@@ -139,6 +139,18 @@ def test_manifest_bytes_and_cleaning_policy_bind_loader_resume(tiny_shard):
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="SHA256 mismatch"):
         next(packed_loader(tiny_shard, independent_documents=False))
+
+    manifest["shard_integrity"][relative]["sha256"] = hashlib.sha256(shard.read_bytes()).hexdigest()
+    manifest["quality_report"] = {"exact_duplicates": {"cross_split": 2}}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    next(packed_loader(tiny_shard, independent_documents=False))
+    assert "2 exact duplicates across splits" in caplog.text
+    with pytest.raises(ValueError, match="exact duplicates across splits"):
+        next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
+            tokenizer_batch_size=2, buffer_size=2,
+            reject_cross_split_duplicates=True,
+        ))
 
 
 def test_row_group_cache_is_bounded_optional_and_preserves_batches(tiny_shard):

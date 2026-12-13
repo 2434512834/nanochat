@@ -48,6 +48,16 @@ def effective_token_scale(world_size, global_targets):
     return world_size / global_targets
 
 
+def supervision_labels(source_info):
+    """Return stable task and source labels for a committed logical item."""
+    if "task" in source_info:
+        task = source_info["task"]
+        return task, f"{task}:mixture_instance={source_info['task_instance']}"
+    if "path" in source_info:
+        return "LCCC", source_info["path"]
+    return "unlabeled", str(source_info)
+
+
 def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
                              fp16, optimizer_groups):
     """Reject a resume that would replay a different stream or optimizer policy."""

@@ -404,7 +404,8 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
-def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True):
+def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
+                                reject_cross_split_duplicates=False):
     """Verify manifest-backed corpus bytes once at stateful loader startup.
 
     Legacy directories without a manifest keep their metadata-only identity.
@@ -430,6 +431,15 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True):
         manifest = json.loads(manifest_bytes)
         if manifest.get("schema_version") != 2:
             raise ValueError(f"Unsupported dataset manifest schema in {manifest_path}.")
+        cross_split = manifest.get("quality_report", {}).get("exact_duplicates", {}).get("cross_split", 0)
+        if cross_split:
+            message = (
+                f"Dataset manifest reports {cross_split} exact duplicates across splits: "
+                f"{manifest_path}"
+            )
+            if reject_cross_split_duplicates:
+                raise ValueError(message)
+            logger.warning("%s", message)
         splits = manifest.get("splits")
         expected = manifest.get("shard_integrity")
         if not isinstance(splits, dict) or not isinstance(expected, dict):
@@ -494,7 +504,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     independent_documents=False,
     row_group_cache_bytes=0, bad_sample_policy="error",
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
-    token_cache_bindings=None, _track_state=True,
+    token_cache_bindings=None, reject_cross_split_duplicates=False,
+    _track_state=True,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -563,6 +574,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         dataset_signature = _dataset_signature(parquet_paths)
         dataset_manifests, verified_hashes = _verified_dataset_manifests(
             parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
+            reject_cross_split_duplicates=reject_cross_split_duplicates,
         )
         if dataset_manifests:
             dataset_signature = hashlib.sha256(json.dumps(
@@ -591,6 +603,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "token_cache_fingerprint": (
                 token_cache_reader.fingerprint if token_cache_reader is not None else None
             ),
+            "reject_cross_split_duplicates": reject_cross_split_duplicates,
         }
         if dataset_manifests:
             config["dataset_manifests"] = dataset_manifests
@@ -624,6 +637,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "bad_sample_policy": "error", "max_document_chars": None,
                 "max_document_tokens": None, "track_packed_refs": False,
                 "token_cache_bindings": None, "token_cache_fingerprint": None,
+                "reject_cross_split_duplicates": False,
             }
             saved_value = saved_config.get(key, legacy_defaults.get(key))
             if saved_value != value:
@@ -920,16 +934,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 end = pos + len(doc)
                 if packed_refs is not None:
                     input_count = max(0, min(end, T) - pos)
-                    supervised_count = (
-                        max(0, min(end - 1, T) - pos)
-                        if independent_documents else input_count
-                    )
                     packed_entry = {
                         "ref": list(ref), "file": parquet_paths[ref[1]],
                         "row": row_idx, "start": pos,
                         "original_tokens": original_length,
                         "placed_tokens": len(doc), "input_tokens": input_count,
-                        "supervised_tokens": supervised_count,
+                        "supervised_tokens": 0,
                         "cropped_tokens": original_length - len(doc),
                     }
                     packed_entry.update(provenance_by_ref(ref))
@@ -959,6 +969,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 boundary_targets & real_token_buffer[:, :-1] & real_token_buffer[:, 1:]
             ).sum().item())
             cpu_targets.masked_fill_(boundary_targets, -1)
+
+        if packed_refs is not None:
+            for packed_entry in packed_refs:
+                row_idx = packed_entry["row"]
+                start = packed_entry["start"]
+                end = min(start + packed_entry["placed_tokens"], T)
+                packed_entry["supervised_tokens"] = int(
+                    (cpu_targets[row_idx, start:end] != -1).sum().item()
+                )
 
         batch_metrics.update({
             "input_tokens": B * T,
