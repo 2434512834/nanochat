@@ -5,11 +5,13 @@ HubDataset parquet wrapper (in-memory, no network).
 python -m pytest tests/test_tasks.py -v
 """
 
+import json
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from tasks.common import Task, TaskMixture, HubDataset, render_mc
-from tasks.lccc import LCCC
+from tasks.lccc import LCCC, classify_lccc_turns
 
 
 class ToyTask(Task):
@@ -106,3 +108,35 @@ def test_lccc_reads_row_groups_and_keeps_complete_replies(tmp_path):
     assert lccc[1] is None
     assert lccc[2]["messages"][-1]["content"] == "明天见"
     assert lccc[0]["messages"][0]["content"] == "你好"
+
+
+def test_lccc_decisions_trace_tail_trim_and_rejections(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    pq.write_table(pa.table({
+        "turns": [
+            ["你好", "你好呀", "后续提问"],
+            ["问题", ""],
+            ["仅有提问"],
+            ["用户", "助手"],
+        ],
+        "sample_id": ["one", "two", "three", "four"],
+    }), train / "part.parquet", row_group_size=2)
+    dataset = LCCC(tmp_path, "train")
+    assert dataset.get_example_decision(0)["reason_code"] == "trimmed_unanswered_user"
+    assert dataset.get_example_decision(0)["retained_turns"] == 2
+    assert dataset.get_example_decision(0)["sample_id"] == "one"
+    assert dataset.get_example_decision(1)["reason_code"] == "empty_message"
+    assert dataset.get_example_decision(2)["reason_code"] == "no_complete_pair"
+    assert dataset.get_example_decision(3)["reason_code"] == "complete"
+    report_path = tmp_path / "lccc-decisions.jsonl"
+    summary = dataset.audit_examples(report_path)
+    assert summary["rows"] == 4
+    assert summary["accepted"] == 2
+    assert summary["rejected"] == 2
+    assert summary["original_turns"] == 8
+    assert summary["retained_turns"] == 4
+    records = [json.loads(line) for line in report_path.read_text(encoding="utf-8").splitlines()]
+    assert [record["sample_id"] for record in records] == ["one", "two", "three", "four"]
+    assert all("messages" not in record for record in records)
+    assert classify_lccc_turns(["user", None])["reason_code"] == "invalid_turn_type"

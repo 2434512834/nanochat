@@ -647,6 +647,10 @@ class GPT(nn.Module):
             raise ValueError("Prompt must contain at least one token")
         if max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
+        # Keep the reference generator's candidate set and numerical policy in
+        # sync with Engine without importing Engine during module initialization.
+        from nanochat.engine import sample_next_token, validate_sampling_config
+        temperature, top_k = validate_sampling_config(temperature, top_k)
         # This direct generator has no checkpoint metadata. An unvalidated model
         # follows the same conservative default as Engine.
         context_policy = getattr(self, "context_policy", None) or resolve_context_policy(self.config)
@@ -662,15 +666,7 @@ class GPT(nn.Module):
         for _ in range(max_tokens):
             logits = self.forward(ids) # (B, T, vocab_size)
             logits = logits[:, -1, :] # (B, vocab_size)
-            if top_k is not None and top_k > 0:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
-            if temperature > 0:
-                logits = logits / temperature
-                probs = F.softmax(logits, dim=-1)
-                next_ids = torch.multinomial(probs, num_samples=1, generator=rng)
-            else:
-                next_ids = torch.argmax(logits, dim=-1, keepdim=True)
+            next_ids = sample_next_token(logits, rng, temperature, top_k)
             ids = torch.cat((ids, next_ids), dim=1)
             token = next_ids.item()
             yield token

@@ -26,6 +26,7 @@ import random
 import zipfile
 import tempfile
 import argparse
+import math
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 import torch
@@ -108,7 +109,9 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 
     with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
-    tasks = config['icl_tasks']
+    tasks = config.get('icl_tasks') if isinstance(config, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("CORE bundle has no evaluation tasks")
     missing_tasks = [os.path.join(data_base_path, task["dataset_uri"]) for task in tasks
                      if not os.path.isfile(os.path.join(data_base_path, task["dataset_uri"]))]
     if missing_tasks:
@@ -121,7 +124,10 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         for row in reader:
             task_name = row['Eval Task']
             random_baseline = row['Random baseline']
-            random_baselines[task_name] = float(random_baseline)
+            value = float(random_baseline)
+            if not math.isfinite(value) or not 0 <= value < 100:
+                raise ValueError(f"CORE task {task_name!r} has an invalid random baseline")
+            random_baselines[task_name] = value
 
     # Evaluate each task
     results = {}
@@ -129,6 +135,10 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     for task in tasks:
         start_time = time.time()
         label = task['label']
+        if label in results:
+            raise ValueError(f"CORE bundle repeats task label {label!r}")
+        if label not in random_baselines:
+            raise ValueError(f"CORE task {label!r} has no random baseline")
         task_meta = {
             'task_type': task['icl_task_type'],
             'dataset_uri': task['dataset_uri'],
@@ -138,8 +148,22 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         print0(f"Evaluating: {label} ({task_meta['num_fewshot']}-shot, type: {task_meta['task_type']})... ", end='')
 
         data_path = os.path.join(data_base_path, task_meta['dataset_uri'])
-        with open(data_path, 'r', encoding='utf-8') as f:
-            data = [json.loads(line.strip()) for line in f]
+        local_error = None
+        data = None
+        try:
+            with open(data_path, 'r', encoding='utf-8') as f:
+                data = [json.loads(line) for line in f if line.strip()]
+        except Exception as error:
+            local_error = f"{type(error).__name__}: {error}"
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            errors = [None] * dist.get_world_size()
+            dist.all_gather_object(errors, local_error)
+        else:
+            errors = [local_error]
+        if any(errors):
+            raise ValueError(f"CORE task {label!r} could not be loaded on all ranks: {errors}")
+        if not data:
+            raise ValueError(f"CORE task {label!r} has no examples")
 
         # Shuffle for consistent subsampling when using max_per_task
         shuffle_rng = random.Random(1337)
@@ -148,9 +172,13 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
             data = data[:max_per_task]
 
         accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
+        if not math.isfinite(accuracy):
+            raise ValueError(f"CORE task {label!r} produced a nonfinite accuracy")
         results[label] = accuracy
         random_baseline = random_baselines[label]
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
+        if not math.isfinite(centered_result):
+            raise ValueError(f"CORE task {label!r} produced a nonfinite centered result")
         centered_results[label] = centered_result
         elapsed = time.time() - start_time
         print0(f"accuracy: {accuracy:.4f} | centered: {centered_result:.4f} | time: {elapsed:.2f}s")

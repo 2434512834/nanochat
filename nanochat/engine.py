@@ -13,6 +13,8 @@ The whole thing is made as efficient as possible.
 
 import torch
 import torch.nn.functional as F
+import math
+from numbers import Integral, Real
 import signal
 import warnings
 from contextlib import contextmanager
@@ -193,20 +195,69 @@ class KVCache:
 @torch.inference_mode()
 def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
-    assert temperature >= 0.0, "temperature must be non-negative"
+    temperature, top_k = validate_sampling_config(temperature, top_k)
+    candidate_ids, candidate_logits = sampling_candidates(logits, top_k)
     if temperature == 0.0:
-        return torch.argmax(logits, dim=-1, keepdim=True)
-    if top_k is not None and top_k > 0:
-        k = min(top_k, logits.size(-1))
-        vals, idx = torch.topk(logits, k, dim=-1)
-        vals = vals / temperature
-        probs = F.softmax(vals, dim=-1)
-        choice = torch.multinomial(probs, num_samples=1, generator=rng)
-        return idx.gather(1, choice)
-    else:
-        logits = logits / temperature
-        probs = F.softmax(logits, dim=-1)
-        return torch.multinomial(probs, num_samples=1, generator=rng)
+        return candidate_ids.gather(1, candidate_logits.argmax(dim=-1, keepdim=True))
+    centered = (candidate_logits - candidate_logits.max(dim=-1, keepdim=True).values) / temperature
+    probs = F.softmax(centered, dim=-1)
+    choice = torch.multinomial(probs, num_samples=1, generator=rng)
+    return candidate_ids.gather(1, choice)
+
+
+def validate_sampling_config(temperature, top_k):
+    """Reject invalid sampling settings before a model forward or KV mutation."""
+    if isinstance(temperature, bool) or not isinstance(temperature, Real):
+        raise TypeError("temperature must be a finite non-negative number")
+    temperature = float(temperature)
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and non-negative")
+    if top_k is not None:
+        if isinstance(top_k, bool) or not isinstance(top_k, Integral):
+            raise TypeError("top_k must be a non-negative integer or None")
+        top_k = int(top_k)
+        if top_k < 0:
+            raise ValueError("top_k must be non-negative")
+    return temperature, top_k
+
+
+def sampling_candidates(logits, top_k=None):
+    """Return at most K finite candidates, resolving all cutoff ties by token ID.
+
+    Candidate columns are ordered by token ID. If a row has fewer than K finite
+    tokens, trailing columns have -inf logits and zero sampling probability.
+    ``top_k=0`` and ``None`` both mean the full finite vocabulary.
+    """
+    if logits.ndim != 2 or not logits.is_floating_point() or not logits.shape[0] or not logits.shape[1]:
+        raise ValueError("logits must be a non-empty floating BxV tensor")
+    _, top_k = validate_sampling_config(1.0, top_k)
+    work = logits.float()
+    invalid = torch.isnan(work) | torch.isposinf(work)
+    if invalid.any():
+        rows = torch.nonzero(invalid.any(dim=-1), as_tuple=False).flatten().tolist()
+        raise ValueError(f"logits contain NaN or positive infinity in rows {rows}")
+    finite = torch.isfinite(work)
+    if (~finite.any(dim=-1)).any():
+        rows = torch.nonzero(~finite.any(dim=-1), as_tuple=False).flatten().tolist()
+        raise ValueError(f"all logits are masked in rows {rows}")
+    batch, vocab = work.shape
+    token_ids = torch.arange(vocab, device=work.device).expand(batch, -1)
+    if not top_k or top_k >= vocab:
+        return token_ids, work
+
+    k = top_k
+    cutoff = torch.topk(work, k, dim=-1).values[:, -1:]
+    above = (work > cutoff) & finite
+    tied = (work == cutoff) & finite
+    tie_slots = (k - above.sum(dim=-1, keepdim=True)).clamp_min(0)
+    chosen = above | (tied & (tied.cumsum(dim=-1) <= tie_slots))
+    # Unique rank scores put selected IDs in ascending order on both CPU and
+    # CUDA. Zero-score padding only occurs when a row has fewer than K finite
+    # logits and is masked out before softmax.
+    rank = torch.where(chosen, vocab - token_ids, 0)
+    scores, ids = torch.topk(rank, k, dim=-1)
+    values = torch.where(scores > 0, work.gather(1, ids), -torch.inf)
+    return ids, values
 
 # -----------------------------------------------------------------------------
 
@@ -255,8 +306,7 @@ class Engine:
             raise ValueError("num_samples must be a positive integer")
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
             raise ValueError("max_tokens must be a non-negative integer or None")
-        if temperature < 0:
-            raise ValueError("temperature must be non-negative")
+        temperature, top_k = validate_sampling_config(temperature, top_k)
         if prefill_observer is not None and not callable(prefill_observer):
             raise TypeError("prefill_observer must be callable")
         if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
@@ -398,23 +448,38 @@ class Engine:
                    torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1))
             logits = self.model.forward(ids, kv_cache=kv_cache_decode, logits_mode="last")[:, -1, :]
 
-    def generate_batch(self, tokens, num_samples=1, **kwargs):
+    def generate_batch(self, tokens, num_samples=1, *, return_metadata=False, **kwargs):
         """
         Non-streaming batch generation that just returns the final token sequences.
         Returns a list of token sequences (list of lists of ints).
         Terminal tokens (assistant_end, bos) are omitted when they end a row.
         """
+        if not isinstance(return_metadata, bool):
+            raise TypeError("return_metadata must be bool")
         results = [tokens.copy() for _ in range(num_samples)]
         masks = [[0] * len(tokens) for _ in range(num_samples)]
+        metadata = ([dict(finish_reason=None, generated_count=0, last_token_id=None,
+                          terminal_token_id=None, generated_token_ids=[], generated_sample_masks=[])
+                     for _ in range(num_samples)] if return_metadata else None)
         for step in self.generate_steps(tokens, num_samples, **kwargs):
             for i, (token, mask) in enumerate(zip(step.token_ids, step.token_masks)):
                 if not step.active_mask[i]:
                     continue
+                if metadata is not None:
+                    entry = metadata[i]
+                    entry["generated_token_ids"].append(token)
+                    entry["generated_sample_masks"].append(mask)
+                    entry["generated_count"] = step.generated_count[i]
+                    entry["last_token_id"] = token
+                    if step.finish_reason[i] is not None:
+                        entry["finish_reason"] = step.finish_reason[i]
+                        if step.finish_reason[i] in ("eos", "bos"):
+                            entry["terminal_token_id"] = token
                 if step.finish_reason[i] in ("eos", "bos"):
                     continue
                 results[i].append(token)
                 masks[i].append(mask)
-        return results, masks
+        return (results, masks, metadata) if return_metadata else (results, masks)
 
 
 if __name__ == "__main__":

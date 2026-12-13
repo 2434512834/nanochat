@@ -195,6 +195,10 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     else:
         raise ValueError(f"Unsupported task type: {task_type}")
 
+    if (not tokens or len(tokens) != len(start_idxs) or len(tokens) != len(end_idxs)
+            or any(not sequence for sequence in tokens)):
+        raise ValueError("CORE example has no valid scoring candidates")
+
     # NanoChat checkpoints must reject oversized scoring examples before any
     # optional generic-model truncation or forward pass changes their meaning.
     if hasattr(getattr(model, "config", None), "sequence_len"):
@@ -222,6 +226,10 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
                 new_end_idxs.append(e)
         tokens, start_idxs, end_idxs = new_tokens, new_start_idxs, new_end_idxs
 
+    for candidate, (sequence, start, end) in enumerate(zip(tokens, start_idxs, end_idxs)):
+        if not (1 <= start < end <= len(sequence)):
+            raise ValueError(f"CORE example {idx} candidate {candidate} has an empty or invalid scoring span")
+
     # Stack up all the sequences into a batch
     pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
     input_ids = stack_sequences(tokens, pad_token_id)
@@ -229,6 +237,10 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 
     # Forward the model, get the autoregressive loss and argmax prediction at each token
     losses, predictions = forward_model(model, input_ids)
+    scored_losses = [losses[i, start-1:end-1]
+                     for i, (start, end) in enumerate(zip(start_idxs, end_idxs))]
+    if any(not torch.isfinite(scored).all().item() for scored in scored_losses):
+        raise ValueError(f"CORE example {idx} has NaN or Inf at a scored position")
 
     # See if the losses/predictions come out correctly
     if task_type == 'language_modeling':
@@ -241,8 +253,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         is_correct = torch.all(predicted_tokens == actual_tokens).item()
     elif task_type in ['multiple_choice', 'schema']:
         # For MC/schema: find the option with lowest average loss
-        mean_losses = [losses[i, si-1:ei-1].mean().item()
-                        for i, (si, ei) in enumerate(zip(start_idxs, end_idxs))]
+        mean_losses = [scored.mean().item() for scored in scored_losses]
         pred_idx = mean_losses.index(min(mean_losses))
         is_correct = pred_idx == item['gold']
     else:
@@ -258,15 +269,30 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
+    if not data:
+        raise ValueError("CORE task has no examples")
     correct = torch.zeros(len(data), dtype=torch.float32, device=device)
     # stride the examples to each rank
+    local_error = None
     for idx in range(rank, len(data), world_size):
-        is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
-        correct[idx] = float(is_correct)
+        try:
+            is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
+            correct[idx] = float(is_correct)
+        except Exception as error:
+            local_error = f"example {idx}: {type(error).__name__}: {error}"
+            break
     # sync results across all the processes if running distributed
     if world_size > 1:
-        dist.barrier()
+        statuses = [None] * world_size
+        dist.all_gather_object(statuses, (len(data), local_error))
+        if any(length != len(data) for length, _ in statuses):
+            raise ValueError("CORE ranks disagree on task size")
+        errors = [f"rank {i}: {error}" for i, (_, error) in enumerate(statuses) if error]
+        if errors:
+            raise ValueError("CORE scoring failed: " + "; ".join(errors))
         dist.all_reduce(correct, op=dist.ReduceOp.SUM)
+    elif local_error:
+        raise ValueError("CORE scoring failed: " + local_error)
     # compute the mean
     mean_correct = correct.mean().item()
     return mean_correct

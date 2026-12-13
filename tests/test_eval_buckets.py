@@ -1,11 +1,14 @@
 import math
 import json
 import sys
+from datetime import timedelta
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from nanochat.dataloader import (
     tokenizing_distributed_data_loader_bos_bestfit,
@@ -145,11 +148,7 @@ def test_base_eval_breakdown_cli_publishes_checkpoint_bound_artifact(tmp_path, m
     assert artifact["evaluation"]["evaluation_id"] in output_files[0].name
 
 
-def test_source_preflight_propagates_remote_rank_failure_before_model(monkeypatch):
-    class NoModelCall:
-        def __call__(self, *_args, **_kwargs):
-            raise AssertionError("source failure must stop before model forward")
-
+def test_remote_rank_failure_reaches_all_after_local_evaluation(monkeypatch):
     monkeypatch.setattr("nanochat.eval_buckets.dist.is_initialized", lambda: True)
     monkeypatch.setattr("nanochat.eval_buckets.dist.get_world_size", lambda: 2)
 
@@ -159,7 +158,50 @@ def test_source_preflight_propagates_remote_rank_failure_before_model(monkeypatc
     monkeypatch.setattr("nanochat.eval_buckets.dist.all_gather_object", report_remote_failure)
     batch = [(torch.tensor([[0]]), torch.tensor([[-1]]), {"packed_refs": []})]
     with pytest.raises(ValueError, match="missing shard"):
-        evaluate_grouped_bpb(NoModelCall(), batch, 1, torch.tensor([0, 1]))
+        evaluate_grouped_bpb(_ConstantLossModel(), batch, 1, torch.tensor([0, 1]))
+
+
+def _gloo_grouped_failure_worker(rank, directory, store_uri, failure_stage):
+    dist.init_process_group("gloo", init_method=store_uri, rank=rank,
+                            world_size=2, timeout=timedelta(seconds=15))
+    try:
+        class Model:
+            def __call__(self, x, y, *, loss_reduction):
+                if rank == 1 and failure_stage == "model":
+                    raise ValueError("rank one model failure")
+                return torch.ones_like(y, dtype=torch.float32)
+
+        if rank == 1 and failure_stage == "next":
+            def failing_batches():
+                raise OSError("rank one data failure")
+                yield
+            batches = failing_batches()
+        else:
+            target = 1 if rank == 1 and failure_stage == "attribution" else -1
+            batches = [(torch.tensor([[0]]), torch.tensor([[target]]),
+                        {"packed_refs": []})]
+        try:
+            evaluate_grouped_bpb(Model(), batches, 1, torch.tensor([0, 1]))
+            result = "unexpected success"
+        except ValueError as error:
+            result = str(error)
+        (Path(directory) / f"{failure_stage}_rank{rank}.txt").write_text(
+            result, encoding="utf-8",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("failure_stage", ["next", "model", "attribution"])
+def test_two_rank_local_failures_are_reported_to_both_ranks(tmp_path, failure_stage):
+    store = (tmp_path / f"{failure_stage}_gloo_store").as_uri()
+    mp.spawn(_gloo_grouped_failure_worker,
+             args=(str(tmp_path), store, failure_stage), nprocs=2, join=True)
+    expected = {"next": "rank one data failure", "model": "rank one model failure",
+                "attribution": "without a source document"}[failure_stage]
+    for rank in range(2):
+        result = (tmp_path / f"{failure_stage}_rank{rank}.txt").read_text(encoding="utf-8")
+        assert expected in result
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")

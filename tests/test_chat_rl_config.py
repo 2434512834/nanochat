@@ -27,12 +27,15 @@ def test_invalid_sampling_groups_fail_before_training(num_samples, device_batch_
 def test_runtime_config_rejects_invalid_schedule_before_loading():
     valid = dict(num_epochs=1, examples_per_step=16, max_new_tokens=256,
                  eval_every=60, eval_examples=400, save_every=60,
-                 model_step=None, temperature=1.0, top_k=50)
+                 model_step=None, temperature=1.0, top_k=0)
     validate_runtime_config(SimpleNamespace(**valid), world_size=8)
     for changed, message in (
         ({"examples_per_step": 15}, "divisible"),
         ({"save_every": 0}, "save-every"),
         ({"temperature": 0}, "temperature"),
+        ({"temperature": float("nan")}, "finite"),
+        ({"temperature": 0.8}, "full-policy"),
+        ({"top_k": 50}, "full-policy"),
         ({"model_step": -1}, "model-step"),
     ):
         with pytest.raises(ValueError, match=message):

@@ -47,3 +47,10 @@ def test_ablation_rejects_changed_controls_or_multiple_factors():
     with pytest.raises(ValueError, match="paired seed"):
         compare_paired_runs([baseline, candidate, run("baseline", 2, 0.5)],
                             changed_factor="attention_backend", metric="accuracy")
+    second_base = run("baseline", 2, 0.5)
+    second_candidate = run("candidate", 2, 0.6)
+    second_base["controls"]["evaluation_protocol_sha256"] = "other-eval"
+    second_candidate["controls"]["evaluation_protocol_sha256"] = "other-eval"
+    with pytest.raises(ValueError, match="across paired repetitions"):
+        compare_paired_runs([baseline, candidate, second_base, second_candidate],
+                            changed_factor="attention_backend", metric="accuracy")

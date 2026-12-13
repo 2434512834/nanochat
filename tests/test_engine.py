@@ -601,3 +601,65 @@ def test_single_sample_reuses_one_cache_and_prefill_observer_runs_once(monkeypat
     assert len(steps) == 3
     assert allocations == [(1, 4)]  # P + G - 1
     assert observer_calls == [1]
+
+
+def test_top_k_cutoff_ties_use_lowest_token_ids():
+    logits = torch.tensor([[5.0, 4.0, 4.0, 4.0, -torch.inf],
+                           [1.0, -torch.inf, -torch.inf, -torch.inf, -torch.inf]])
+    ids, values = engine_module.sampling_candidates(logits, top_k=2)
+    assert ids[0].tolist() == [0, 1]
+    assert values[0].tolist() == [5.0, 4.0]
+    assert ids[1, 0].item() == 0
+    assert torch.isneginf(values[1, 1])
+
+
+@pytest.mark.parametrize("temperature,top_k", [
+    (float("nan"), None), (float("inf"), None), (-1.0, None),
+    (True, None), (1.0, -1), (1.0, 1.5),
+])
+def test_invalid_sampling_config_rejected_before_model_forward(temperature, top_k):
+    model = CountingModel()
+    with pytest.raises((TypeError, ValueError)):
+        list(Engine(model, ByteTokenizer()).generate_steps(
+            [261, 72], max_tokens=1, temperature=temperature, top_k=top_k,
+        ))
+    assert model.forward_lengths == []
+
+
+@pytest.mark.parametrize("logits", [
+    torch.tensor([[0.0, float("nan")]]),
+    torch.tensor([[0.0, float("inf")]]),
+    torch.tensor([[-torch.inf, -torch.inf]]),
+])
+def test_nonfinite_or_all_masked_sampling_logits_fail(logits):
+    with pytest.raises(ValueError):
+        engine_module.sample_next_token(logits, torch.Generator(), 1.0, 1)
+
+
+def test_tiny_temperature_has_finite_normalized_probabilities():
+    logits = torch.tensor([[2.0, 1.0, -torch.inf]])
+    ids, values = engine_module.sampling_candidates(logits, top_k=0)
+    probs = torch.softmax((values - values.max(dim=-1, keepdim=True).values) / 1e-45, dim=-1)
+    assert torch.isfinite(probs).all()
+    torch.testing.assert_close(probs.sum(dim=-1), torch.ones(1))
+    sampled = engine_module.sample_next_token(logits, torch.Generator().manual_seed(7), 1e-45, 0)
+    assert ids.gather(1, probs.argmax(dim=-1, keepdim=True)).item() == sampled.item() == 0
+
+
+def test_generate_batch_metadata_keeps_terminal_and_forced_tokens(monkeypatch):
+    class ForcedFirstState(engine_module.RowState):
+        def __init__(self, current_tokens=None):
+            super().__init__(current_tokens)
+            self.forced_tokens.append(65)
+
+    monkeypatch.setattr(engine_module, "RowState", ForcedFirstState)
+    results, masks, metadata = Engine(CountingModel(next_token=260), ByteTokenizer()).generate_batch(
+        [261, 72], max_tokens=2, temperature=0.0, return_metadata=True,
+    )
+    assert results == [[261, 72, 65]]
+    assert masks == [[0, 0, 0]]
+    assert metadata == [dict(
+        finish_reason="eos", generated_count=2, last_token_id=260,
+        terminal_token_id=260, generated_token_ids=[65, 260],
+        generated_sample_masks=[0, 1],
+    )]

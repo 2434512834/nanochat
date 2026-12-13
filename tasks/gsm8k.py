@@ -14,23 +14,25 @@ Working 50 minutes, she earned 0.2 x 50 = $<<0.2*50=10>>10.
 Notice that GSM8K uses tool calls inside << >> tags.
 """
 
+from decimal import Decimal
 import re
 from tasks.common import Task, load_hub_dataset
 
 
-GSM_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
+GSM_RE = re.compile(r"####[ \t]*(-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)")
 def extract_answer(completion):
     """
-    Extract the numerical answer after #### marker.
-    Follows official code for normalization:
-    https://github.com/openai/grade-school-math/blob/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/dataset.py#L28
+    Read one unambiguous final-answer line. An earlier ``####`` followed by a
+    different conclusion is not a valid final answer for reward purposes.
     """
-    match = GSM_RE.search(completion)
-    if match:
-        match_str = match.group(1).strip()
-        match_str = match_str.replace(",", "")
-        return match_str
-    return None
+    lines = completion.strip().splitlines()
+    if not lines:
+        return None
+    markers = [line.strip() for line in lines if line.lstrip().startswith("####")]
+    if len(markers) != 1 or markers[0] != lines[-1].strip():
+        return None
+    match = GSM_RE.fullmatch(markers[0])
+    return Decimal(match.group(1).replace(",", "")) if match else None
 
 
 class GSM8K(Task):
@@ -102,8 +104,11 @@ class GSM8K(Task):
         # Extract both the ground truth answer and the predicted answer
         ref_num = extract_answer(last_text_part)
         pred_num = extract_answer(assistant_response)
-        # Compare and return the success as int
-        is_correct = int(pred_num == ref_num)
+        if ref_num is None:
+            raise ValueError("GSM8K reference has no valid final numeric answer")
+        # A missing prediction is an ordinary wrong answer, never equal to a
+        # malformed reference by accident.
+        is_correct = int(pred_num is not None and pred_num == ref_num)
         return is_correct
 
     def reward(self, conversation, assistant_response):

@@ -67,9 +67,10 @@ class LCCC(Task):
         row = self._cached_table.slice(local_row, 1).to_pylist()[0]
         decision = classify_lccc_turns(row["turns"])
         decision.update(
-            sample_id=row.get("sample_id") or f"{Path(path).name}:{group_index}:{local_row}",
+            sample_id=row.get("sample_id") or f"{path}:{group_index}:{local_row}",
             source_file=row.get("source_file") or str(path),
-            source_position=row.get("source_position") or {"row_group": group_index, "row": local_row},
+            source_position=(row.get("source_position") if row.get("source_position") is not None
+                             else {"row_group": group_index, "row": local_row}),
         )
         return decision
 

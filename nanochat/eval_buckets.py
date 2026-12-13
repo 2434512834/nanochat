@@ -176,19 +176,9 @@ def _merge_partials(partials: list[dict]) -> dict:
     return merged
 
 
-@torch.no_grad()
-def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, *,
-                         reset_document_positions=False, language_map=None,
-                         length_edges=DEFAULT_LENGTH_EDGES_BYTES) -> dict:
-    """Evaluate BPB by frozen original text length, language, and domain.
-
-    ``sample_count`` counts packed document exposures with score-bearing text.
-    ``observed_documents`` also includes documents whose targets contribute zero
-    bytes. The packing crop ratio excludes tokenizer or preprocessing rejection.
-    """
-    if steps <= 0:
-        raise ValueError("Grouped BPB requires at least one batch")
-    length_edges = validate_length_edges(length_edges)
+def _evaluate_grouped_local(model, batches, steps, token_bytes, *,
+                            reset_document_positions, language_map, length_edges):
+    """Run the local model/data path without distributed collectives."""
     raw_documents = _RawDocumentLookup(language_map)
     token_bytes_cpu = token_bytes.detach().to(device="cpu", dtype=torch.int64)
     local = {"overall": _Counter(),
@@ -197,33 +187,21 @@ def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, 
              "direct_target_count": 0}
     batch_iter = iter(batches)
     for _ in range(steps):
-        # Resolve every raw document before the model call. A missing Parquet
-        # row on one rank must fail the entire group at the same collective.
         batch = next(batch_iter)
-        preflight_error = None
-        try:
-            if len(batch) == 3:
-                x, y, state = batch
-                document_ids = None
-            elif len(batch) == 4:
-                x, y, state, document_ids = batch
-            else:
-                raise ValueError("Grouped BPB requires stateful batches with packed_refs")
-            if reset_document_positions and document_ids is None:
-                raise ValueError("RoPE position reset requires document IDs")
-            packed_refs = state.get("packed_refs")
-            if not isinstance(packed_refs, list):
-                raise ValueError("Grouped BPB requires track_packed_refs=True")
-            owners = target_owners(packed_refs, tuple(y.shape))
-            raw_infos = [raw_documents.get(packed_ref) for packed_ref in packed_refs]
-        except Exception as error:
-            preflight_error = f"{type(error).__name__}: {error}"
-        errors = [preflight_error]
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            errors = [None] * dist.get_world_size()
-            dist.all_gather_object(errors, preflight_error)
-        if any(errors):
-            raise ValueError(f"Grouped BPB source preflight failed by rank: {errors}")
+        if len(batch) == 3:
+            x, y, state = batch
+            document_ids = None
+        elif len(batch) == 4:
+            x, y, state, document_ids = batch
+        else:
+            raise ValueError("Grouped BPB requires stateful batches with packed_refs")
+        if reset_document_positions and document_ids is None:
+            raise ValueError("RoPE position reset requires document IDs")
+        packed_refs = state.get("packed_refs")
+        if not isinstance(packed_refs, list):
+            raise ValueError("Grouped BPB requires track_packed_refs=True")
+        owners = target_owners(packed_refs, tuple(y.shape))
+        raw_infos = [raw_documents.get(packed_ref) for packed_ref in packed_refs]
         kwargs = {"loss_reduction": "none"}
         if document_ids is not None:
             kwargs["document_ids"] = document_ids
@@ -259,6 +237,49 @@ def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, 
             local["overall"].add_document(*values)
             for dimension, label in labels.items():
                 local["dimensions"][dimension].setdefault(label, _Counter()).add_document(*values)
+    return local
+
+
+@torch.no_grad()
+def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, *,
+                         reset_document_positions=False, language_map=None,
+                         length_edges=DEFAULT_LENGTH_EDGES_BYTES) -> dict:
+    """Evaluate BPB by frozen original text length, language, and domain.
+
+    Each rank runs its local loader/model path without per-batch collectives.
+    A safe local failure is gathered once before bucket reduction, so a corrupt
+    row or a failed CPU model call does not strand another rank in a collective.
+    CUDA RuntimeError/OOM aborts the process; the launcher must stop its group.
+
+    ``sample_count`` counts packed document exposures with score-bearing text.
+    ``observed_documents`` also includes documents whose targets contribute zero
+    bytes. The packing crop ratio excludes tokenizer or preprocessing rejection.
+    """
+    if steps <= 0:
+        raise ValueError("Grouped BPB requires at least one batch")
+    length_edges = validate_length_edges(length_edges)
+    local = None
+    local_exception = None
+    try:
+        local = _evaluate_grouped_local(
+            model, batches, steps, token_bytes,
+            reset_document_positions=reset_document_positions,
+            language_map=language_map, length_edges=length_edges,
+        )
+    except Exception as error:
+        # After an arbitrary CUDA runtime error, collective calls on this
+        # process may be unsafe. Exit and let torchrun terminate its peers.
+        if token_bytes.device.type == "cuda" and isinstance(error, RuntimeError):
+            raise
+        local_exception = error
+    rank_error = (f"{type(local_exception).__name__}: {local_exception}"
+                  if local_exception is not None else None)
+    rank_errors = [rank_error]
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        rank_errors = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_errors, rank_error)
+    if any(rank_errors):
+        raise ValueError(f"Grouped BPB local evaluation failed by rank: {rank_errors}") from local_exception
     partials = [local]
     if dist.is_initialized() and dist.get_world_size() > 1:
         partials = [None] * dist.get_world_size()

@@ -47,14 +47,23 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
         raise ValueError("baseline and candidate must have identical paired seed sets")
     differences = []
     conditions = []
+    reference_controls = None
+    reference_configs = None
     for seed, pair in sorted(pairs.items()):
         baseline, candidate = pair["baseline"], pair["candidate"]
         base_controls, candidate_controls = baseline.get("controls", {}), candidate.get("controls", {})
         for name in CONTROL_FIELDS:
             if name not in base_controls or base_controls[name] != candidate_controls.get(name):
                 raise ValueError(f"seed {seed}: controlled field {name} differs or is missing")
+        if type(base_controls["budget_tokens"]) is not int or base_controls["budget_tokens"] <= 0:
+            raise ValueError(f"seed {seed}: budget_tokens must be a positive integer")
         base_config = baseline.get("effective_config", {})
         candidate_config = candidate.get("effective_config", {})
+        if reference_controls is None:
+            reference_controls = base_controls
+            reference_configs = (base_config, candidate_config)
+        elif base_controls != reference_controls or (base_config, candidate_config) != reference_configs:
+            raise ValueError(f"seed {seed}: conditions differ across paired repetitions")
         changed = {name for name in set(base_config) | set(candidate_config)
                    if base_config.get(name) != candidate_config.get(name)}
         if changed != {changed_factor}:
@@ -74,6 +83,9 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
                            "stage": base_controls["stage"]})
     return {
         "metric": metric, "changed_factor": changed_factor,
+        "controlled_conditions": reference_controls,
+        "baseline_effective_config": reference_configs[0],
+        "candidate_effective_config": reference_configs[1],
         "pairs": len(differences), "paired_results": conditions,
         "mean_difference": statistics.mean(differences),
         "stdev_difference": statistics.stdev(differences) if len(differences) > 1 else 0.0,
