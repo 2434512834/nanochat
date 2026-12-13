@@ -54,6 +54,42 @@ def assert_close(t1, t2, name, atol=1e-2, rtol=1e-2):
     return max_diff, mean_diff
 
 
+@pytest.mark.parametrize("backend_name", ["sdpa", "fa2-torch", "fa3"])
+def test_gpu_cached_read_only_sliding_window(backend_name):
+    backend = require_cuda_backend(backend_name, torch.bfloat16, 64)
+    q = torch.zeros(1, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.zeros(1, 4, 1, 64, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.zeros_like(k_cache)
+    v_cache[:, 0] = 10
+    v_cache[:, 1] = 20
+    v_cache[:, 2] = 30
+    positions = torch.tensor([3], device="cuda", dtype=torch.int32)
+    output = flash_attn.flash_attn_with_kvcache(
+        q, k_cache, v_cache, cache_seqlens=positions,
+        causal=True, window_size=(1, 0), backend=backend,
+    )
+    torch.testing.assert_close(output, torch.full_like(output, 25), atol=0, rtol=0)
+    assert positions.item() == 3
+    assert torch.all(v_cache[:, 3] == 0)
+
+
+@pytest.mark.parametrize("backend_name", ["sdpa", "fa2-torch", "fa3"])
+def test_gpu_cached_overflow_preserves_state(backend_name):
+    backend = require_cuda_backend(backend_name, torch.bfloat16, 64)
+    q = torch.zeros(1, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.zeros(1, 2, 1, 64, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.zeros_like(k_cache)
+    positions = torch.tensor([2], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="capacity exceeded"):
+        flash_attn.flash_attn_with_kvcache(
+            q, k_cache, v_cache, k=q, v=q, cache_seqlens=positions,
+            causal=True, window_size=(-1, 0), backend=backend,
+        )
+    assert positions.item() == 2
+    assert torch.all(k_cache == 0)
+    assert torch.all(v_cache == 0)
+
+
 # =============================================================================
 # Flash Attention vs SDPA comparison tests
 # =============================================================================
@@ -371,6 +407,129 @@ class TestSDPAOnly:
         assert cache.get_pos() == T_prefill + 1
 
 
+def test_cached_attention_rejects_full_cache_before_backend_dispatch():
+    """A full cache must not silently drop a write or enter an external kernel."""
+    q = torch.randn(1, 1, 1, 4)
+    k_cache = torch.randn(1, 2, 1, 4)
+    v_cache = torch.randn_like(k_cache)
+    positions = torch.tensor([2], dtype=torch.int32)
+    before = k_cache.clone(), v_cache.clone(), positions.clone()
+
+    def forbidden_kernel(*args, **kwargs):
+        pytest.fail("invalid write reached the backend")
+
+    fake_backend = fa_module.AttentionBackend(
+        "fa3", SimpleNamespace(flash_attn_with_kvcache=forbidden_kernel)
+    )
+    with pytest.raises((ValueError, RuntimeError)):
+        flash_attn.flash_attn_with_kvcache(
+            q, k_cache, v_cache, k=q, v=q, cache_seqlens=positions,
+            causal=True, window_size=(-1, 0), backend=fake_backend,
+        )
+    for actual, original in zip((k_cache, v_cache, positions), before, strict=True):
+        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
+def test_cached_attention_can_fill_last_slot_exactly():
+    q = torch.zeros(1, 1, 1, 4)
+    k = torch.ones_like(q)
+    v = torch.full_like(q, 7)
+    k_cache = torch.zeros(1, 3, 1, 4)
+    v_cache = torch.zeros_like(k_cache)
+    positions = torch.tensor([2], dtype=torch.int32)
+    flash_attn.flash_attn_with_kvcache(
+        q, k_cache, v_cache, k=k, v=v, cache_seqlens=positions,
+        causal=True, window_size=(-1, 0), backend=fa_module.SDPA,
+    )
+    torch.testing.assert_close(k_cache[:, 2:3], k)
+    torch.testing.assert_close(v_cache[:, 2:3], v)
+    assert positions.item() == 2  # The model advances after all layers.
+
+
+@pytest.mark.parametrize("invalid", (
+    "missing_v", "wrong_v_length", "wrong_q_length", "divergent_positions",
+    "position_shape", "position_dtype", "noncausal", "right_window",
+    "empty_read", "multitoken_read",
+))
+def test_cached_attention_prevalidates_inputs_without_mutation(invalid):
+    """Predictable input errors should leave both KV tensors and positions intact."""
+    backend = fa_module.SDPA
+    q = torch.randn(2, 1, 2, 4)
+    k = torch.randn(2, 1, 1, 4)
+    v = torch.randn_like(k)
+    k_cache = torch.randn(2, 4, 1, 4)
+    v_cache = torch.randn_like(k_cache)
+    positions = torch.tensor([2, 2], dtype=torch.int32)
+    kwargs = dict(k=k, v=v, cache_seqlens=positions, causal=True,
+                  window_size=(-1, 0), backend=backend)
+    if invalid == "missing_v":
+        kwargs["v"] = None
+    elif invalid == "wrong_v_length":
+        kwargs["v"] = torch.randn(2, 2, 1, 4)
+    elif invalid == "wrong_q_length":
+        q = torch.randn(2, 2, 2, 4)
+    elif invalid == "divergent_positions":
+        positions[1] = 1
+    elif invalid == "position_shape":
+        positions = positions[:, None]
+        kwargs["cache_seqlens"] = positions
+    elif invalid == "position_dtype":
+        positions = positions.to(torch.int64)
+        kwargs["cache_seqlens"] = positions
+    elif invalid == "noncausal":
+        kwargs["causal"] = False
+    elif invalid == "right_window":
+        kwargs["window_size"] = (-1, 1)
+    elif invalid == "empty_read":
+        kwargs["k"] = kwargs["v"] = None
+        positions.zero_()
+    elif invalid == "multitoken_read":
+        kwargs["k"] = kwargs["v"] = None
+        q = torch.randn(2, 2, 2, 4)
+
+    before = k_cache.clone(), v_cache.clone(), positions.clone()
+    with pytest.raises((ValueError, TypeError, RuntimeError)):
+        flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, **kwargs)
+    for actual, original in zip((k_cache, v_cache, positions), before, strict=True):
+        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
+def test_cached_attention_read_only_uses_valid_prefix_and_left_window():
+    """Read-only Q is aligned with the last valid KV position."""
+    backend = fa_module.SDPA
+    q = torch.zeros(1, 1, 1, 4)
+    k_cache = torch.zeros(1, 5, 1, 4)
+    v_cache = torch.zeros_like(k_cache)
+    v_cache[0, :3, 0, :] = torch.tensor([2.0, 4.0, 12.0])[:, None]
+    positions = torch.tensor([3], dtype=torch.int32)
+    before = k_cache.clone(), v_cache.clone(), positions.clone()
+
+    for window, expected in ((-1, 6.0), (1, 8.0), (0, 12.0)):
+        output = flash_attn.flash_attn_with_kvcache(
+            q, k_cache, v_cache, cache_seqlens=positions, causal=True,
+            window_size=(window, 0), backend=backend,
+        )
+        torch.testing.assert_close(output, torch.full_like(output, expected))
+    for actual, original in zip((k_cache, v_cache, positions), before, strict=True):
+        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
+def test_torch_fa2_late_window_rejection_does_not_write_cache():
+    """Reject an unsupported multi-token window before the PyTorch FA2 path writes KV."""
+    q = torch.randn(1, 2, 1, 4)
+    k_cache = torch.randn(1, 5, 1, 4)
+    v_cache = torch.randn_like(k_cache)
+    positions = torch.tensor([2], dtype=torch.int32)
+    before = k_cache.clone(), v_cache.clone(), positions.clone()
+    with pytest.raises((ValueError, RuntimeError)):
+        flash_attn.flash_attn_with_kvcache(
+            q, k_cache, v_cache, k=q, v=q, cache_seqlens=positions,
+            causal=True, window_size=(1, 0), backend=fa_module.TORCH_FA2,
+        )
+    for actual, original in zip((k_cache, v_cache, positions), before, strict=True):
+        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
 def test_torch_fa2_training():
     backend = require_cuda_backend("fa2-torch", torch.bfloat16, 64)
     sdpa = resolve_attention_backend("cuda", torch.bfloat16, 64, requested="sdpa")
@@ -402,7 +561,7 @@ def test_torch_fa2_cached_decode():
         positions = torch.full((q.size(0),), start, device=q.device, dtype=torch.int32)
         output = flash_attn.flash_attn_with_kvcache(
             q[:, start:end], k_cache, v_cache, k=k[:, start:end], v=v[:, start:end],
-            cache_seqlens=positions, causal=True, backend=backend,
+            cache_seqlens=positions, causal=True, window_size=(-1, 0), backend=backend,
         )
         assert_close(output, expected[:, start:end], "torch FA2 cached decode")
     torch.testing.assert_close(k_cache, k)

@@ -4,6 +4,7 @@ Test Engine class. Example run:
 python -m pytest tests/test_engine.py -v
 """
 
+import pytest
 import torch
 from nanochat.engine import KVCache, Engine
 from dataclasses import dataclass
@@ -44,6 +45,25 @@ class MockModel:
             kv_cache.advance(T)
         # Uniform logits -> equal probability for all tokens
         logits = torch.zeros(B, T, self.vocab_size)
+        return logits
+
+
+class CountingModel(MockModel):
+    """Deterministic model for checking streaming decode and cache use."""
+
+    def __init__(self, next_token=65, sequence_len=128):
+        super().__init__()
+        self.next_token = next_token
+        self.config.sequence_len = sequence_len
+        self.forward_lengths = []
+
+    def forward(self, ids, kv_cache=None):
+        B, T = ids.shape
+        self.forward_lengths.append(T)
+        if kv_cache is not None:
+            kv_cache.advance(T)
+        logits = torch.full((B, T, self.vocab_size), -100.0)
+        logits[..., self.next_token] = 100.0
         return logits
 
 
@@ -155,6 +175,86 @@ def test_kv_cache_prefill():
     assert (dst_cache.v_cache[0, 0, :16, :, :] == 2.0).all()
 
 
+@pytest.mark.parametrize("num_tokens", [-1, 1.5, "1", True, 5])
+def test_kv_cache_advance_rejects_invalid_input_without_mutation(num_tokens):
+    cache = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
+    cache.advance(1)
+    before = cache.cache_seqlens.clone()
+
+    with pytest.raises((TypeError, ValueError)):
+        cache.advance(num_tokens)
+
+    torch.testing.assert_close(cache.cache_seqlens, before)
+
+
+@pytest.mark.parametrize("invalid_pos", [-1, 5])
+def test_kv_cache_advance_rejects_invalid_current_position(invalid_pos):
+    cache = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
+    cache.cache_seqlens.fill_(invalid_pos)
+    before = cache.cache_seqlens.clone()
+
+    with pytest.raises((TypeError, ValueError)):
+        cache.advance(0)
+
+    torch.testing.assert_close(cache.cache_seqlens, before)
+
+
+def test_kv_cache_prefill_validates_all_source_state_before_copy():
+    src = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
+    dst = KVCache(3, 2, 6, 8, 2, "cpu", torch.float32)
+    src.advance(2)
+    src.k_cache.fill_(1.0)
+    src.v_cache.fill_(2.0)
+    dst.k_cache.fill_(3.0)
+    dst.v_cache.fill_(4.0)
+    # The source cache claims batch size 1, but its smear state has batch size 2.
+    src.prev_embedding = torch.ones(2, 1, 16)
+    dst.prev_embedding = None
+    before_k = dst.k_cache.clone()
+    before_v = dst.v_cache.clone()
+    before_pos = dst.cache_seqlens.clone()
+
+    with pytest.raises((AssertionError, RuntimeError, TypeError, ValueError)):
+        dst.prefill(src)
+
+    torch.testing.assert_close(dst.k_cache, before_k)
+    torch.testing.assert_close(dst.v_cache, before_v)
+    torch.testing.assert_close(dst.cache_seqlens, before_pos)
+    assert dst.prev_embedding is None
+
+
+def test_kv_cache_prefill_rejects_short_value_cache_before_copy():
+    src = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
+    dst = KVCache(1, 2, 6, 8, 2, "cpu", torch.float32)
+    src.advance(2)
+    src.v_cache = src.v_cache[:, :, :1]
+    dst.k_cache.fill_(3.0)
+    dst.v_cache.fill_(4.0)
+    before_k, before_v = dst.k_cache.clone(), dst.v_cache.clone()
+    before_pos = dst.cache_seqlens.clone()
+
+    with pytest.raises((AssertionError, RuntimeError, TypeError, ValueError)):
+        dst.prefill(src)
+
+    torch.testing.assert_close(dst.k_cache, before_k)
+    torch.testing.assert_close(dst.v_cache, before_v)
+    torch.testing.assert_close(dst.cache_seqlens, before_pos)
+    assert dst.prev_embedding is None
+
+
+def test_kv_cache_prefill_expands_smear_state():
+    src = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
+    dst = KVCache(3, 2, 6, 8, 2, "cpu", torch.float32)
+    src.advance(2)
+    src.prev_embedding = torch.arange(16, dtype=torch.float32).reshape(1, 1, 16)
+
+    dst.prefill(src)
+
+    assert dst.prev_embedding.shape == (3, 1, 16)
+    torch.testing.assert_close(dst.prev_embedding, src.prev_embedding.expand(3, -1, -1))
+    assert dst.prev_embedding.data_ptr() != src.prev_embedding.data_ptr()
+
+
 def test_multi_sample_first_token_diversity():
     """
     Test that when generating multiple samples, each sample gets an independently
@@ -233,6 +333,82 @@ def test_max_tokens_respected():
         results, _ = engine.generate_batch(prompt, max_tokens=max_tokens)
         num_generated_tokens = len(results[0]) - len(prompt)
         assert num_generated_tokens <= max_tokens, f"Generated {num_generated_tokens} tokens, expected max_tokens={max_tokens} or less."
+
+
+def test_zero_tokens_skips_cache_allocation_and_forward(monkeypatch):
+    model = CountingModel()
+    engine = Engine(model, ByteTokenizer())
+    prompt = [261, 72]
+
+    def fail_if_allocated(*args, **kwargs):
+        raise AssertionError("max_tokens=0 must not allocate a KV cache")
+
+    monkeypatch.setattr("nanochat.engine.KVCache", fail_if_allocated)
+    assert list(engine.generate(prompt, max_tokens=0)) == []
+    assert model.forward_lengths == []
+    assert engine.generate_batch(prompt, max_tokens=0) == ([prompt], [[0, 0]])
+    assert model.forward_lengths == []
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "next_token", "expected_lengths"),
+    [
+        (1, 65, [2]),
+        (4, 65, [2, 1, 1, 1]),
+        (4, 260, [2]),
+    ],
+)
+def test_stream_exhaustion_does_not_decode_after_last_token(max_tokens, next_token, expected_lengths):
+    model = CountingModel(next_token=next_token)
+    engine = Engine(model, ByteTokenizer())
+
+    columns = list(engine.generate([261, 72], max_tokens=max_tokens, temperature=0.0))
+
+    assert len(columns) == (1 if next_token == 260 else max_tokens)
+    assert model.forward_lengths == expected_lengths
+
+
+def test_default_generation_budget_stops_unterminated_stream():
+    model = CountingModel(sequence_len=5)
+    engine = Engine(model, ByteTokenizer())
+    prompt = [261, 72]
+
+    columns = list(engine.generate(prompt, max_tokens=None, temperature=0.0))
+
+    assert [column for column, _ in columns] == [[65], [65], [65]]
+    assert model.forward_lengths == [2, 1, 1]
+
+
+def test_default_generation_budget_rejects_full_prompt_without_forward():
+    model = CountingModel(sequence_len=2)
+    engine = Engine(model, ByteTokenizer())
+
+    with pytest.raises(ValueError):
+        list(engine.generate([261, 72], max_tokens=None, temperature=0.0))
+
+    assert model.forward_lengths == []
+
+
+def test_forced_tool_token_counts_toward_generation_budget(monkeypatch):
+    class ScriptedModel(CountingModel):
+        def forward(self, ids, kv_cache=None):
+            B, T = ids.shape
+            next_token = [256, 49, 257, 65][min(len(self.forward_lengths), 3)]
+            self.forward_lengths.append(T)
+            kv_cache.advance(T)
+            logits = torch.full((B, T, self.vocab_size), -100.0)
+            logits[..., next_token] = 100.0
+            return logits
+
+    monkeypatch.setattr("nanochat.engine.use_calculator", lambda expression: "7")
+    model = ScriptedModel()
+    engine = Engine(model, ByteTokenizer())
+
+    columns = list(engine.generate([261, 72], max_tokens=4, temperature=0.0))
+
+    assert [tokens for tokens, _ in columns] == [[256], [49], [257], [258]]
+    assert [masks for _, masks in columns] == [[1], [1], [1], [0]]
+    assert model.forward_lengths == [2, 1, 1, 1]
 
 
 def test_num_samples_count():

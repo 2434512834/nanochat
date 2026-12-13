@@ -4,6 +4,8 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -17,11 +19,25 @@ import pyarrow.parquet as pq
 from filelock import FileLock
 
 from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
+from data.parquet.quality import (
+    NORMALIZATION_VERSION, RULESET_VERSION, evaluate_quality, normalized_hash,
+    raw_hash, sample_identity, sha256_file, source_identity, validate_quality_rules,
+    sha256_bytes,
+)
 
 
 SPLITS = ("train", "val", "test")
 DEFAULT_SPLIT_RATIOS = {"train": 0.90, "val": 0.05, "test": 0.05}
-TEXT_SCHEMA = pa.schema([("text", pa.string())])
+TEXT_SCHEMA = pa.schema([
+    ("text", pa.string()),
+    ("source_id", pa.string()),
+    ("sample_id", pa.string()),
+    ("source_file", pa.string()),
+    ("source_position", pa.int64()),
+    ("domain", pa.string()),
+    ("raw_sha256", pa.string()),
+    ("normalized_sha256", pa.string()),
+])
 DIALOGUE_SCHEMA = TEXT_SCHEMA.append(pa.field("turns", pa.list_(pa.string())))
 
 
@@ -39,6 +55,10 @@ class _DatasetPlan:
     boundaries: tuple[int, int] | None
     rows_per_shard: int
     row_group_size: int
+    domain: str
+    quality_rules: dict
+    duplicate_policy: str
+    cleaning_fingerprint: str
 
 
 @dataclass
@@ -52,6 +72,10 @@ class _FileJob:
     rows_per_shard: int
     row_group_size: int
     preserve_turns: bool
+    source_file: str
+    source_id: str
+    domain: str
+    quality_rules: dict
 
 
 def _resolve_path(root, value):
@@ -197,10 +221,30 @@ def _plan_datasets(config, dataset_path):
         for key, limit in (("rows_per_shard", rows_per_shard), ("row_group_size", row_group_size)):
             if type(limit) is not int or limit < 1:
                 raise ValueError(f"{name}: {key} must be a positive integer")
+        domain = options.get("domain", "general")
+        if not isinstance(domain, str) or not domain or domain != domain.strip():
+            raise ValueError(f"{name}: domain must be a non-empty string")
+        domain_rules = config.get("domain_quality_rules", {})
+        if not isinstance(domain_rules, Mapping):
+            raise ValueError("domain_quality_rules must be a mapping")
+        quality_rules = validate_quality_rules(options.get("quality_rules", domain_rules.get(domain)))
+        duplicate_policy = options.get("duplicate_policy", config.get("duplicate_policy", "audit"))
+        if duplicate_policy not in ("audit", "drop", "error_cross_split"):
+            raise ValueError(f"{name}: duplicate_policy must be audit, drop, or error_cross_split")
+        cleaning_fingerprint = sha256_bytes(json.dumps({
+            "normalization_version": NORMALIZATION_VERSION,
+            "ruleset_version": RULESET_VERSION,
+            "domain": domain,
+            "quality_rules": quality_rules,
+            "duplicate_policy": duplicate_policy,
+        }, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         reader_options = dict(options)
-        for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size"):
+        for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size", "domain", "quality_rules", "duplicate_policy"):
             reader_options.pop(key, None)
-        yield _DatasetPlan(name, path, reader_options, files, seed, boundaries, rows_per_shard, row_group_size)
+        yield _DatasetPlan(
+            name, path, reader_options, files, seed, boundaries, rows_per_shard,
+            row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint,
+        )
 
 
 def iter_dataset_sources(config, dataset_path) -> Iterator[tuple[str, str | None, Path, dict]]:
@@ -234,10 +278,12 @@ class _ShardWriter:
         finally:
             self._close_shard()
 
-    def add(self, record):
+    def add(self, record, metadata):
         self._pending["text"].append(record.text)
         if "turns" in self._pending:
             self._pending["turns"].append(record.turns)
+        for name, value in metadata.items():
+            self._pending[name].append(value)
         if len(self._pending["text"]) >= min(self.row_group_size, self.rows_per_shard - self._part_rows):
             self._flush()
 
@@ -281,8 +327,13 @@ def _convert_file(job):
     seed_key = hashlib.sha256(str(job.seed).encode("ascii")).digest()
     errors = []
     read = skipped = 0
+    rejection_counts = Counter()
+    rejection_splits = Counter()
     schema = DIALOGUE_SCHEMA if job.preserve_turns else TEXT_SCHEMA
+    job.directory.mkdir(parents=True, exist_ok=True)
+    rejection_path = job.directory / "rejections.jsonl"
     with ExitStack() as stack:
+        rejection_stream = stack.enter_context(rejection_path.open("w", encoding="utf-8"))
         writers = {
             split: stack.enter_context(_ShardWriter(
                 job.directory / split, job.rows_per_shard, job.row_group_size, schema,
@@ -291,27 +342,185 @@ def _convert_file(job):
         }
         for record in iter_records(job.path, job.options):
             read += 1
+            sample_id = sample_identity(job.source_id, record.position if record.position is not None else read)
             if record.fatal:
                 raise ValueError(f"{job.path}:{record.position or '?'}: {record.error}")
-            if record.error or not record.text:
+            raw_sha256 = raw_hash(record.raw)
+            assigned_split = job.split or (
+                _choose_split(record.text, seed_key, job.boundaries) if record.text else None
+            )
+            reasons = []
+            if record.error:
+                reasons.append({"rule_id": "reader_error", "detail": record.error})
+            elif not record.text:
+                reasons.append({"rule_id": "empty_text", "detail": "No training text to export"})
+            else:
+                reasons.extend(evaluate_quality(record.text, job.quality_rules))
+            if reasons:
                 skipped += 1
+                rejection_counts.update(reason["rule_id"] for reason in reasons)
+                rejection_splits[assigned_split or "unassigned"] += 1
+                rejection_stream.write(json.dumps({
+                    "sample_id": sample_id, "source_id": job.source_id,
+                    "source_file": job.source_file, "source_position": record.position,
+                    "domain": job.domain, "split": assigned_split, "raw_sha256": raw_sha256,
+                    "normalized_sha256": normalized_hash(record.text) if record.text else None,
+                    "reason_codes": [reason["rule_id"] for reason in reasons],
+                    "reasons": reasons,
+                }, ensure_ascii=False) + "\n")
                 if len(errors) < 10:
-                    errors.append({"position": record.position, "error": record.error or "Empty text"})
+                    errors.append({"position": record.position, "error": record.error or ", ".join(reason["rule_id"] for reason in reasons)})
                 continue
-            split = job.split or _choose_split(record.text, seed_key, job.boundaries)
-            writers[split].add(record)
+            split = assigned_split
+            writers[split].add(record, {
+                "source_id": job.source_id, "sample_id": sample_id,
+                "source_file": job.source_file, "source_position": record.position,
+                "domain": job.domain, "raw_sha256": raw_sha256,
+                "normalized_sha256": normalized_hash(record.text),
+            })
     return {
         "path": str(job.path),
         "split": job.split,
         "rows_read": read,
         "rows_skipped": skipped,
+        "source_file": job.source_file,
+        "domain": job.domain,
+        "source_size_bytes": job.path.stat().st_size,
+        "source_sha256": sha256_file(job.path),
+        "rejection_counts": dict(rejection_counts),
+        "rejection_splits": dict(rejection_splits),
+        "rejections_path": rejection_path,
         "errors": errors,
         "shards": {split: (writer.rows, writer.files) for split, writer in writers.items()},
     }
 
 
+def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
+    """Rewrite only shards with duplicate IDs, retaining the original schema."""
+    for split in SPLITS:
+        info = split_info[split]
+        for shard in list(info["shards"]):
+            drop_count = connection.execute("SELECT COUNT(*) FROM drops WHERE shard = ?", (shard,)).fetchone()[0]
+            if not drop_count:
+                continue
+            path = directory / shard
+            temporary = path.with_suffix(".filtered")
+            parquet = pq.ParquetFile(path)
+            writer = None
+            kept = 0
+            try:
+                for batch in parquet.iter_batches(batch_size=1024):
+                    rows = [
+                        row for row in batch.to_pylist()
+                        if connection.execute("SELECT 1 FROM drops WHERE sample_id = ?", (row["sample_id"],)).fetchone() is None
+                    ]
+                    if rows:
+                        if writer is None:
+                            writer = pq.ParquetWriter(
+                                temporary, parquet.schema_arrow, compression="zstd", compression_level=3,
+                                use_dictionary=False, write_statistics=False,
+                            )
+                        writer.write_table(pa.Table.from_pylist(rows, schema=parquet.schema_arrow))
+                        kept += len(rows)
+            finally:
+                if writer is not None:
+                    writer.close()
+            info["rows"] -= drop_count
+            if kept:
+                temporary.replace(path)
+                shard_integrity[shard] = {"size_bytes": path.stat().st_size, "sha256": sha256_file(path)}
+            else:
+                path.unlink()
+                info["shards"].remove(shard)
+                shard_integrity.pop(shard)
+
+
+def _audit_exact_duplicates(directory, split_info, shard_integrity, policy):
+    """Audit normalized repeats and optionally exclude all but one sample.
+
+    Drop mode keeps validation before test before training, protecting held-out
+    examples when the same document also occurs in training. The disk-backed
+    index and bounded Parquet batches avoid loading the corpus into memory.
+    """
+    index_path = directory / ".exact-duplicate-index.sqlite3"
+    duplicates_path = directory / "exact_duplicates.jsonl"
+    connection = sqlite3.connect(index_path)
+    duplicates = Counter()
+    dropped_by_source = Counter()
+    dropped_by_split = Counter()
+    dropped_by_source_split = Counter()
+    try:
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("CREATE TABLE seen (digest TEXT PRIMARY KEY, sample_id TEXT, split TEXT, raw_digest TEXT)")
+        connection.execute("CREATE TABLE drops (sample_id TEXT PRIMARY KEY, shard TEXT)")
+        order = ("val", "test", "train") if policy == "drop" else SPLITS
+        with duplicates_path.open("w", encoding="utf-8") as stream, (directory / "rejections.jsonl").open("a", encoding="utf-8") as rejected, connection:
+            for split in order:
+                for shard in split_info[split]["shards"]:
+                    parquet = pq.ParquetFile(directory / shard)
+                    fields = ["sample_id", "source_id", "source_file", "source_position", "domain", "raw_sha256", "normalized_sha256"]
+                    for batch in parquet.iter_batches(batch_size=4096, columns=fields):
+                        for row in batch.to_pylist():
+                            digest = row["normalized_sha256"]
+                            cursor = connection.execute(
+                                "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)",
+                                (digest, row["sample_id"], split, row["raw_sha256"]),
+                            )
+                            if cursor.rowcount:
+                                continue
+                            first_id, first_split, first_raw = connection.execute(
+                                "SELECT sample_id, split, raw_digest FROM seen WHERE digest = ?", (digest,),
+                            ).fetchone()
+                            cross_split = first_split != split
+                            duplicates["total"] += 1
+                            duplicates["cross_split" if cross_split else "within_split"] += 1
+                            duplicates[f"split:{split}"] += 1
+                            duplicate = {
+                                **row, "split": split, "first_sample_id": first_id,
+                                "first_split": first_split, "cross_split": cross_split,
+                                "raw_exact": row["raw_sha256"] == first_raw,
+                                "dropped": policy == "drop",
+                            }
+                            stream.write(json.dumps(duplicate, ensure_ascii=False) + "\n")
+                            if policy == "drop":
+                                connection.execute("INSERT INTO drops VALUES (?, ?)", (row["sample_id"], shard))
+                                dropped_by_source[row["source_file"]] += 1
+                                dropped_by_split[split] += 1
+                                dropped_by_source_split[(row["source_file"], split)] += 1
+                                rejected.write(json.dumps({
+                                    **row, "split": split, "kept_sample_id": first_id,
+                                    "kept_split": first_split,
+                                    "reason_codes": ["normalized_exact_duplicate"],
+                                    "reasons": [{"rule_id": "normalized_exact_duplicate", "detail": "Repeated normalized SHA256"}],
+                                }, ensure_ascii=False) + "\n")
+        if policy == "error_cross_split" and duplicates["cross_split"]:
+            raise ValueError(f"{duplicates['cross_split']} normalized exact duplicates cross dataset splits")
+        if policy == "drop":
+            _drop_exact_duplicates(directory, split_info, shard_integrity, connection)
+    finally:
+        connection.close()
+        index_path.unlink(missing_ok=True)
+    return {
+        "policy": policy, "dropped": sum(dropped_by_split.values()),
+        "total": duplicates["total"], "cross_split": duplicates["cross_split"],
+        "within_split": duplicates["within_split"],
+        "by_split": {split: duplicates[f"split:{split}"] for split in SPLITS},
+        "records_file": duplicates_path.name,
+    }, dropped_by_source, dropped_by_split, dropped_by_source_split
+
+
 def _finalize_dataset(plan, results, directory):
     split_info = {split: {"rows": 0, "shards": []} for split in SPLITS}
+    shard_integrity = {}
+    rejection_counts = Counter()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "rejections.jsonl").open("w", encoding="utf-8") as rejected:
+        for result in results:
+            rejection_counts.update(result["rejection_counts"])
+            with result.pop("rejections_path").open("r", encoding="utf-8") as source:
+                for line in source:
+                    rejected.write(line)
     for result in results:
         for split, (rows, shards) in result.pop("shards").items():
             info = split_info[split]
@@ -322,6 +531,9 @@ def _finalize_dataset(plan, results, directory):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shard.rename(target)
                 info["shards"].append(relative.as_posix())
+                shard_integrity[relative.as_posix()] = {
+                    "size_bytes": target.stat().st_size, "sha256": sha256_file(target),
+                }
     empty_splits = [split for split in SPLITS if split_info[split]["rows"] == 0]
     if empty_splits:
         raise ValueError(
@@ -329,13 +541,98 @@ def _finalize_dataset(plan, results, directory):
             "Check the inputs or adjust the split ratios for unsplit data."
         )
 
+    rows_after_quality = sum(info["rows"] for info in split_info.values())
+    rows_by_split_after_quality = {split: split_info[split]["rows"] for split in SPLITS}
+    duplicate_report, dropped_by_source, dropped_by_split, dropped_by_source_split = _audit_exact_duplicates(
+        directory, split_info, shard_integrity, plan.duplicate_policy,
+    )
+    for result in results:
+        dropped = dropped_by_source[result["source_file"]]
+        result["duplicates_dropped"] = dropped
+        result["rows_skipped"] += dropped
+        if dropped:
+            result["rejection_counts"]["normalized_exact_duplicate"] = dropped
+            rejection_counts["normalized_exact_duplicate"] += dropped
+            for split in SPLITS:
+                count = dropped_by_source_split[(result["source_file"], split)]
+                if count:
+                    result["rejection_splits"][split] = result["rejection_splits"].get(split, 0) + count
+    empty_splits = [split for split in SPLITS if split_info[split]["rows"] == 0]
+    if empty_splits:
+        raise ValueError(f"{plan.name}: no usable records in {', '.join(empty_splits)} after exact deduplication")
+    rejected_by_split = Counter()
+    for result in results:
+        rejected_by_split.update(result["rejection_splits"])
+    by_split = {
+        split: {
+            "rows_after_quality_rules": rows_by_split_after_quality[split],
+            "rows_accepted": split_info[split]["rows"],
+            "rows_rejected": rejected_by_split[split],
+        }
+        for split in SPLITS
+    }
+    if rejected_by_split["unassigned"]:
+        by_split["unassigned"] = {"rows_accepted": 0, "rows_rejected": rejected_by_split["unassigned"]}
+    by_source = {
+        result["source_file"]: {
+            "rows_read": result["rows_read"],
+            "rows_accepted": result["rows_read"] - result["rows_skipped"],
+            "rows_rejected": result["rows_skipped"],
+            "rejection_counts": result["rejection_counts"],
+        }
+        for result in results
+    }
+    quality_report = {
+        "domain": plan.domain,
+        "quality_rules": plan.quality_rules,
+        "duplicate_policy": plan.duplicate_policy,
+        "cleaning_fingerprint": plan.cleaning_fingerprint,
+        "ruleset_version": RULESET_VERSION,
+        "rows_read": sum(result["rows_read"] for result in results),
+        "rows_after_quality_rules": rows_after_quality,
+        "rows_after_exact_dedup": sum(info["rows"] for info in split_info.values()),
+        "rows_accepted": sum(info["rows"] for info in split_info.values()),
+        "rows_rejected": sum(result["rows_skipped"] for result in results),
+        "by_domain": {plan.domain: {
+            "rows_read": sum(result["rows_read"] for result in results),
+            "rows_after_quality_rules": rows_after_quality,
+            "rows_accepted": sum(info["rows"] for info in split_info.values()),
+            "rows_rejected": sum(result["rows_skipped"] for result in results),
+        }},
+        "by_split": by_split,
+        "by_source": by_source,
+        "rejection_counts": dict(sorted(rejection_counts.items())),
+        "rejections_file": "rejections.jsonl",
+        "exact_duplicates": duplicate_report,
+    }
+    (directory / "quality_report.json").write_text(
+        json.dumps(quality_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+    )
+    audit_integrity = {
+        name: {"size_bytes": (directory / name).stat().st_size, "sha256": sha256_file(directory / name)}
+        for name in ("rejections.jsonl", "exact_duplicates.jsonl", "quality_report.json")
+    }
+    source_fingerprint = sha256_bytes(json.dumps(
+        sorted(
+            (result["source_file"], result["source_size_bytes"], result["source_sha256"])
+            for result in results
+        ), separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8"))
     manifest = {
+        "schema_version": 2,
+        "normalization_version": NORMALIZATION_VERSION,
+        "cleaning_fingerprint": plan.cleaning_fingerprint,
+        "source_fingerprint": source_fingerprint,
+        "duplicate_policy": plan.duplicate_policy,
         "name": plan.name,
         "source": str(plan.path),
         "seed": plan.seed,
         "rows_read": sum(result["rows_read"] for result in results),
         "rows_skipped": sum(result["rows_skipped"] for result in results),
         "splits": split_info,
+        "shard_integrity": shard_integrity,
+        "audit_integrity": audit_integrity,
+        "quality_report": quality_report,
         "files": results,
     }
     (directory / "manifest.json").write_text(
@@ -372,6 +669,12 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
                 path, split, stage / "jobs" / str(index) / str(file_index), plan.options,
                 plan.seed, plan.boundaries, plan.rows_per_shard, plan.row_group_size,
                 preserve_turns and plan.options.get("record_type") == "dialogue_turns",
+                path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name,
+                source_identity(
+                    plan.name,
+                    path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name,
+                ),
+                plan.domain, plan.quality_rules,
             )
             for index, plan in enumerate(plans)
             for file_index, (split, path) in enumerate(plan.files)

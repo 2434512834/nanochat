@@ -18,11 +18,16 @@ https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L11
 
 import hashlib
 import json
+import logging
+import numbers
 import os
 import random
+import sys
 from collections import OrderedDict, defaultdict
+from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import pyarrow.parquet as pq
 
 from nanochat.common import get_dist_info
@@ -31,6 +36,13 @@ from nanochat.dataset import get_parquet_paths
 _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
 DEFAULT_DATA_SHUFFLE_SEED = 42
+_TRAIN_DATA_IDENTITY_FIELDS = (
+    "dataset_signature",
+    "manifest_signature",
+    "shuffle_seed",
+    "shuffle_algorithm",
+)
+logger = logging.getLogger(__name__)
 
 
 def _training_row_groups(parquet_paths):
@@ -47,6 +59,40 @@ def _training_row_groups(parquet_paths):
 
 def _manifest_signature(groups):
     return hashlib.sha256(json.dumps(groups, separators=(",", ":")).encode()).hexdigest()
+
+
+def assert_distributed_train_loader_consistent(state):
+    """Check rank-invariant training data settings after every rank has joined the collective."""
+    if not dist.is_available() or not dist.is_initialized():
+        raise RuntimeError("Training data consistency check requires an initialized process group.")
+
+    config = state.get("config") if isinstance(state, dict) else None
+    config = config if isinstance(config, dict) else {}
+    local = {field: config[field] for field in _TRAIN_DATA_IDENTITY_FIELDS if field in config}
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, local)
+
+    for field in _TRAIN_DATA_IDENTITY_FIELDS:
+        missing = [rank for rank, peer in enumerate(gathered) if field not in peer]
+        if missing:
+            ranks = ", ".join(f"rank {rank}" for rank in missing)
+            raise ValueError(f"Training ranks are missing {field}: {ranks}.")
+
+    for field in _TRAIN_DATA_IDENTITY_FIELDS:
+        values = [peer[field] for peer in gathered]
+        if field == "shuffle_seed":
+            invalid = [rank for rank, value in enumerate(values) if type(value) is not int]
+        else:
+            invalid = [rank for rank, value in enumerate(values) if not isinstance(value, str) or not value]
+        if invalid:
+            details = ", ".join(f"rank {rank}={values[rank]!r}" for rank in invalid)
+            raise ValueError(f"Training ranks have invalid {field}: {details}.")
+
+    for field in _TRAIN_DATA_IDENTITY_FIELDS:
+        values = [peer[field] for peer in gathered]
+        if any(value != values[0] for value in values[1:]):
+            details = ", ".join(f"rank {rank}={value!r}" for rank, value in enumerate(values))
+            raise ValueError(f"Training ranks disagree on {field}: {details}.")
 
 
 def _shuffle_seed(seed, epoch, *parts):
@@ -79,7 +125,65 @@ class _ParquetFileCache:
         self.open_files.clear()
 
 
-def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_batch_size, shuffle_seed):
+class DatasetChangedError(ValueError):
+    """A shard changed after its identity was established for this loader."""
+
+
+class _RowGroupTextCache:
+    """Optional decoded-text LRU with an approximate Python-memory byte bound."""
+
+    def __init__(self, parquet_paths, fingerprints, max_bytes):
+        self.paths = parquet_paths
+        self.fingerprints = fingerprints
+        self.stats_at_open = []
+        for path in parquet_paths:
+            stat = os.stat(path)
+            self.stats_at_open.append((stat.st_size, stat.st_mtime_ns))
+        self.max_bytes = max_bytes
+        self.entries = OrderedDict()
+        self.current_bytes = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.oversized = 0
+
+    def get(self, pq_idx, rg_idx, parquet_file):
+        stat = os.stat(self.paths[pq_idx])
+        if (stat.st_size, stat.st_mtime_ns) != self.stats_at_open[pq_idx]:
+            raise DatasetChangedError(f"Parquet shard changed during cached reading: {self.paths[pq_idx]}")
+        key = (self.fingerprints[pq_idx], rg_idx)
+        entry = self.entries.pop(key, None)
+        if entry is not None:
+            self.entries[key] = entry
+            self.hits += 1
+            return entry[0]
+
+        self.misses += 1
+        texts = parquet_file.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+        size_bytes = sys.getsizeof(texts) + sum(sys.getsizeof(text) for text in texts)
+        if size_bytes > self.max_bytes:
+            self.oversized += 1
+            return texts
+        while self.current_bytes + size_bytes > self.max_bytes:
+            _, (_, evicted_bytes) = self.entries.popitem(last=False)
+            self.current_bytes -= evicted_bytes
+            self.evictions += 1
+        self.entries[key] = (texts, size_bytes)
+        self.current_bytes += size_bytes
+        return texts
+
+    def stats(self):
+        return {
+            "hits": self.hits, "misses": self.misses,
+            "evictions": self.evictions, "oversized": self.oversized,
+            "entries": len(self.entries), "bytes": self.current_bytes,
+            "capacity_bytes": self.max_bytes,
+        }
+
+
+def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_batch_size,
+                               shuffle_seed, row_group_cache=None, bad_sample_policy="error",
+                               token_cache_reader=None):
     """Yield shuffled training documents with physical refs and a logical next-read cursor."""
     _, rank, _, world_size = get_dist_info()
     if len(groups) < world_size:
@@ -116,10 +220,42 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
                     raise ValueError("Shuffled dataloader cursor is past its row group.")
                 row_order = list(range(row_count))
                 random.Random(_shuffle_seed(shuffle_seed, epoch, "rows", pq_idx, rg_idx)).shuffle(row_order)
-                pf = file_cache.get(pq_idx)
-                texts = pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                try:
+                    if token_cache_reader is not None:
+                        texts = token_cache_reader.read_row_group(pq_idx, rg_idx)
+                    else:
+                        pf = file_cache.get(pq_idx)
+                        texts = (
+                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None
+                            else pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                        )
+                except Exception as error:
+                    if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
+                            or bad_sample_policy == "error"):
+                        raise ValueError(
+                            f"Cannot read Parquet row group {parquet_paths[pq_idx]}#{rg_idx} "
+                            f"at epoch {epoch}: {error}"
+                        ) from error
+                    next_group_pos = group_pos + world_size
+                    next_cursor = (
+                        {"epoch": epoch, "group_pos": next_group_pos, "row_pos": 0}
+                        if next_group_pos < len(groups)
+                        else {"epoch": epoch + 1, "group_pos": rank, "row_pos": 0}
+                    )
+                    yield [], {
+                        "pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch,
+                        "refs": [], "cursor": next_cursor,
+                        "rejection": {
+                            "reason": "row_group_read_error", "error": str(error)[:300],
+                            "count": row_count - row_pos,
+                        },
+                    }
+                    continue
                 if len(texts) != row_count:
-                    raise ValueError("Training row group changed after its manifest was built.")
+                    raise DatasetChangedError(
+                        f"Training row group {parquet_paths[pq_idx]}#{rg_idx} "
+                        "changed after its manifest was built."
+                    )
                 for i in range(row_pos, row_count, tokenizer_batch_size):
                     selected_rows = row_order[i:i + tokenizer_batch_size]
                     next_row_pos = i + len(selected_rows)
@@ -149,6 +285,8 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
 def _document_batches(
     split, resume_state_dict, tokenizer_batch_size, data_dir=None, *,
     parquet_paths=None, include_row_offset=False, shuffle_seed=None, row_groups=None,
+    row_group_cache=None, bad_sample_policy="error", token_cache_reader=None,
+    allow_empty_rank=False,
 ):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
@@ -165,7 +303,8 @@ def _document_batches(
         if row_groups is None:
             row_groups = _training_row_groups(parquet_paths)
         yield from _shuffled_document_batches(
-            parquet_paths, row_groups, resume_state_dict, tokenizer_batch_size, shuffle_seed,
+            parquet_paths, row_groups, resume_state_dict, tokenizer_batch_size,
+            shuffle_seed, row_group_cache, bad_sample_policy, token_cache_reader,
         )
         return
 
@@ -200,7 +339,33 @@ def _document_batches(
                         row_offset = resume_state_dict.get("row_offset", 0)
                         if row_offset == pf.metadata.row_group(rg_idx).num_rows:
                             continue
-                    batch = pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                    try:
+                        batch = (
+                            token_cache_reader.read_row_group(pq_idx, rg_idx)
+                            if token_cache_reader is not None else
+                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None
+                            else pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                        )
+                    except Exception as error:
+                        if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
+                                or bad_sample_policy == "error"):
+                            raise ValueError(
+                                f"Cannot read Parquet row group {filepath}#{rg_idx} "
+                                f"at epoch {epoch}: {error}"
+                            ) from error
+                        row_count = pf.metadata.row_group(rg_idx).num_rows
+                        yield [], {
+                            "pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch,
+                            "refs": [],
+                            "cursor": {"pq_idx": pq_idx, "rg_idx": rg_idx,
+                                       "epoch": epoch, "row_offset": row_count},
+                            "rejection": {
+                                "reason": "row_group_read_error", "error": str(error)[:300],
+                                "count": row_count - row_offset,
+                            },
+                        }
+                        yielded = True
+                        continue
                     for i in range(row_offset, len(batch), tokenizer_batch_size):
                         yielded = True
                         position = (pq_idx, rg_idx, epoch)
@@ -208,7 +373,12 @@ def _document_batches(
                             position += (i,)
                         yield batch[i:i+tokenizer_batch_size], position
         # A partial resumed epoch may be empty. A full epoch must supply data.
-        if not yielded and resume_state_dict is None:
+        if not yielded and resume_state_dict is None and allow_empty_rank:
+            yield [], {
+                "pq_idx": 0, "rg_idx": 0, "epoch": epoch, "refs": [],
+                "cursor": None, "empty_rank": True,
+            }
+        elif not yielded and resume_state_dict is None:
             raise ValueError(
                 f"The '{split}' split produced no rows for rank {ddp_rank} of {ddp_world_size}. "
                 "Check the dataset and use fewer ranks or create more nonempty Parquet row groups."
@@ -218,12 +388,85 @@ def _document_batches(
 
 
 def _dataset_signature(parquet_paths):
-    # Detect common changes to the ordered dataset without reading every training row.
+    # Legacy metadata-only identity. Manifest-backed data adds verified bytes below.
     shards = []
     for path in parquet_paths:
         info = os.stat(path)
         shards.append((os.path.abspath(path), info.st_size, info.st_mtime_ns))
     return hashlib.sha256(json.dumps(shards).encode()).hexdigest()
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True):
+    """Verify manifest-backed corpus bytes once at stateful loader startup.
+
+    Legacy directories without a manifest keep their metadata-only identity.
+    A manifest and its shards are not an authenticity guarantee against an actor
+    able to rewrite both, but bind resume to the exact converted corpus version.
+    """
+    if data_dir is None:
+        data_dir = os.environ.get("NANOCHAT_DATASET_DIR")
+    if isinstance(data_dir, (str, os.PathLike)):
+        data_dir = [data_dir]
+    if not data_dir:
+        return [], {}
+
+    selected_paths = {Path(path).resolve() for path in parquet_paths}
+    identities = []
+    verified_hashes = {}
+    for dataset_path in data_dir:
+        directory = Path(dataset_path).expanduser().resolve()
+        manifest_path = directory / "manifest.json"
+        if not manifest_path.is_file():
+            continue
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+        if manifest.get("schema_version") != 2:
+            raise ValueError(f"Unsupported dataset manifest schema in {manifest_path}.")
+        splits = manifest.get("splits")
+        expected = manifest.get("shard_integrity")
+        if not isinstance(splits, dict) or not isinstance(expected, dict):
+            raise ValueError(f"Dataset manifest lacks splits or shard_integrity: {manifest_path}")
+        listed = {
+            relative
+            for split_info in splits.values()
+            for relative in split_info["shards"]
+        }
+        if set(expected) != listed:
+            raise ValueError(f"Dataset manifest shard index differs from its split lists: {manifest_path}")
+        actual = {path.relative_to(directory).as_posix() for path in directory.rglob("*.parquet")}
+        if actual != listed:
+            raise ValueError(f"Parquet files differ from dataset manifest: {manifest_path}")
+        for selected in selected_paths:
+            if selected.is_relative_to(directory) and selected.relative_to(directory).as_posix() not in listed:
+                raise ValueError(f"Selected Parquet shard is absent from dataset manifest: {selected}")
+        for relative, metadata in expected.items():
+            candidate = (directory / relative).resolve()
+            if not candidate.is_relative_to(directory) or candidate.suffix != ".parquet":
+                raise ValueError(f"Invalid dataset manifest shard path: {relative}")
+            if candidate.stat().st_size != metadata["size_bytes"]:
+                raise ValueError(f"Dataset manifest shard size mismatch: {candidate}")
+            # TokenCacheReader has already called verify_token_cache(), which
+            # checks every source shard byte. Avoid hashing the corpus twice.
+            actual_sha256 = _sha256_file(candidate) if verify_bytes else metadata["sha256"]
+            if actual_sha256 != metadata["sha256"]:
+                raise ValueError(f"Dataset manifest shard SHA256 mismatch: {candidate}")
+            verified_hashes[candidate] = actual_sha256
+        identities.append({
+            "directory": str(directory),
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "normalization_version": manifest.get("normalization_version"),
+            "cleaning_fingerprint": manifest.get("cleaning_fingerprint"),
+            "source_fingerprint": manifest.get("source_fingerprint"),
+        })
+    return identities, verified_hashes
 
 
 def _restore_buffer_texts(parquet_paths, doc_refs):
@@ -247,7 +490,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000, data_dir=None, *, shuffle_seed=DEFAULT_DATA_SHUFFLE_SEED, _track_state=True,
+    buffer_size=1000, data_dir=None, *, shuffle_seed=DEFAULT_DATA_SHUFFLE_SEED,
+    independent_documents=False,
+    row_group_cache_bytes=0, bad_sample_policy="error",
+    max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
+    token_cache_bindings=None, _track_state=True,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -262,27 +509,65 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
     Key properties:
     - Every row starts with BOS
-    - 100% utilization (no padding, every token is trained on)
+    - No padding; independent_documents masks cross-document BOS targets
     - Approximately 35% of all tokens are discarded due to cropping
 
     The state yielded with a batch replays that batch on resume. This lets the
     trainer save its prefetched, unconsumed batch without copying tokens off the device.
+    With independent_documents=True, yield a fourth B x T document_ids tensor.
+    The IDs identify the document containing each input position; targets whose
+    shifted token belongs to the next document are set to -1.
     """
     if tokenizer_batch_size <= 0 or buffer_size <= 0:
         raise ValueError("tokenizer_batch_size and buffer_size must be positive.")
+    if type(row_group_cache_bytes) is not int or row_group_cache_bytes < 0:
+        raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
+    if bad_sample_policy not in ("error", "skip"):
+        raise ValueError("bad_sample_policy must be 'error' or 'skip'.")
+    for name, limit in (("max_document_chars", max_document_chars),
+                        ("max_document_tokens", max_document_tokens)):
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError(f"{name} must be a positive integer or None.")
+    if token_cache_bindings and row_group_cache_bytes:
+        raise ValueError("Row Group text caching cannot be combined with the offline Token cache.")
+    if token_cache_bindings and max_document_chars is not None:
+        raise ValueError("max_document_chars requires online text; rebuild/filter the Token cache first.")
     row_capacity = T + 1
     parquet_paths = get_parquet_paths(split, data_dir)
     bos_token = tokenizer.get_bos_token_id()
+    get_vocab_size = getattr(tokenizer, "get_vocab_size", None)
+    vocab_size = get_vocab_size() if callable(get_vocab_size) else None
     shuffle_enabled = split == "train"
     if shuffle_enabled and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
         raise ValueError("shuffle_seed must be an integer for the train split.")
     row_groups = _training_row_groups(parquet_paths) if shuffle_enabled else None
+    token_cache_reader = None
+    canonical_cache_bindings = None
+    if token_cache_bindings is not None:
+        if not token_cache_bindings:
+            raise ValueError("token_cache_bindings must be nonempty when enabled.")
+        canonical_cache_bindings = [
+            [str(Path(dataset).expanduser().resolve()), str(Path(cache).expanduser().resolve())]
+            for dataset, cache in token_cache_bindings
+        ]
+        from nanochat.token_cache_reader import TokenCacheReader
+        token_cache_reader = TokenCacheReader(
+            canonical_cache_bindings, tokenizer, split, parquet_paths,
+        )
     exact_resume = resume_state_dict is not None and "version" in resume_state_dict
     if resume_state_dict is not None and not exact_resume:
         raise ValueError("Unsupported dataloader state without a version.")
-    if shuffle_enabled or _track_state or exact_resume:
-        _, rank, _, world_size = get_dist_info()
+    _, rank, _, world_size = get_dist_info()
+    verified_hashes = {}
     if _track_state or exact_resume:
+        dataset_signature = _dataset_signature(parquet_paths)
+        dataset_manifests, verified_hashes = _verified_dataset_manifests(
+            parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
+        )
+        if dataset_manifests:
+            dataset_signature = hashlib.sha256(json.dumps(
+                [dataset_signature, dataset_manifests], sort_keys=True,
+            ).encode()).hexdigest()
         config = {
             "rank": rank,
             "world_size": world_size,
@@ -292,45 +577,147 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "buffer_size": buffer_size,
             "tokenizer_batch_size": tokenizer_batch_size,
             "bos_token": bos_token,
-            "dataset_signature": _dataset_signature(parquet_paths),
+            "dataset_signature": dataset_signature,
             "manifest_signature": _manifest_signature(row_groups) if shuffle_enabled else None,
             "shuffle_seed": shuffle_seed if shuffle_enabled else None,
             "shuffle_algorithm": _SHUFFLE_ALGORITHM if shuffle_enabled else "sequential",
+            "independent_documents": independent_documents,
+            "row_group_cache_bytes": row_group_cache_bytes,
+            "bad_sample_policy": bad_sample_policy,
+            "max_document_chars": max_document_chars,
+            "max_document_tokens": max_document_tokens,
+            "track_packed_refs": track_packed_refs,
+            "token_cache_bindings": canonical_cache_bindings,
+            "token_cache_fingerprint": (
+                token_cache_reader.fingerprint if token_cache_reader is not None else None
+            ),
         }
+        if dataset_manifests:
+            config["dataset_manifests"] = dataset_manifests
+
+    row_group_cache = None
+    if row_group_cache_bytes:
+        # A cache key is the actual shard byte hash plus row group index. A
+        # metadata-only signature would be too weak for decoded data reuse.
+        fingerprints = [
+            verified_hashes.get(Path(path).resolve()) or _sha256_file(path)
+            for path in parquet_paths
+        ]
+        row_group_cache = _RowGroupTextCache(
+            parquet_paths, fingerprints, row_group_cache_bytes,
+        )
 
     cursor = {"epoch": 1, "group_pos": rank, "row_pos": 0} if shuffle_enabled else None
     doc_refs = []
     doc_buffer = []
     pq_idx, rg_idx, epoch = 0, 0, 1
+    empty_rank = False
+    bad_sample_stats = {"rejected_rows": 0, "by_reason": {}, "recent": []}
     if exact_resume:
         if resume_state_dict["version"] != _STATE_VERSION:
             raise ValueError(f"Unsupported dataloader state version {resume_state_dict['version']}.")
         saved_config = resume_state_dict["config"]
         for key, value in config.items():
-            if saved_config.get(key) != value:
+            # Older v2 checkpoints predate this opt-in mode and mean False.
+            legacy_defaults = {
+                "independent_documents": False, "row_group_cache_bytes": 0,
+                "bad_sample_policy": "error", "max_document_chars": None,
+                "max_document_tokens": None, "track_packed_refs": False,
+                "token_cache_bindings": None, "token_cache_fingerprint": None,
+            }
+            saved_value = saved_config.get(key, legacy_defaults.get(key))
+            if saved_value != value:
                 raise ValueError(
-                    f"Dataloader resume mismatch for {key}: checkpoint has {saved_config.get(key)!r}, current value is {value!r}."
+                    f"Dataloader resume mismatch for {key}: checkpoint has {saved_value!r}, current value is {value!r}."
                 )
         cursor = resume_state_dict["cursor"]
         pq_idx = resume_state_dict.get("pq_idx", pq_idx)
         rg_idx = resume_state_dict.get("rg_idx", rg_idx)
         epoch = resume_state_dict.get("epoch", epoch)
         doc_refs = [tuple(ref) for ref in resume_state_dict["buffer"]]
-        texts = _restore_buffer_texts(parquet_paths, doc_refs)
-        for i in range(0, len(texts), tokenizer_batch_size):
-            doc_buffer.extend(tokenizer.encode(
-                texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
-            ))
-        del texts
+        empty_rank = bool(resume_state_dict.get("empty_rank", False))
+        if "bad_sample_stats" in resume_state_dict:
+            bad_sample_stats = json.loads(json.dumps(resume_state_dict["bad_sample_stats"]))
+        if token_cache_reader is not None:
+            doc_buffer = [token_cache_reader.get_document_by_ref(ref) for ref in doc_refs]
+        else:
+            texts = _restore_buffer_texts(parquet_paths, doc_refs)
+            for i in range(0, len(texts), tokenizer_batch_size):
+                doc_buffer.extend(tokenizer.encode(
+                    texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
+                ))
+            del texts
     batches = _document_batches(
         split, cursor, tokenizer_batch_size, parquet_paths=parquet_paths, include_row_offset=True,
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
+        row_group_cache=row_group_cache, bad_sample_policy=bad_sample_policy,
+        token_cache_reader=token_cache_reader,
+        allow_empty_rank=(world_size > 1 and split != "train" and not _track_state),
     )
 
+    def reject_sample(ref, reason, error=None, *, count=1):
+        source_epoch, source_pq, source_rg, source_row = ref
+        record = {
+            "epoch": source_epoch, "file": parquet_paths[source_pq],
+            "row_group": source_rg, "row": source_row,
+            "reason": reason, "count": count,
+        }
+        if error is not None:
+            record["error"] = str(error)[:300]
+        message = (
+            f"Rejected {count} row(s) at {record['file']} "
+            f"row_group={source_rg} row={source_row} epoch={source_epoch}: {reason}"
+        )
+        if error is not None:
+            message += f" ({record['error']})"
+        if bad_sample_policy == "error":
+            raise ValueError(message)
+        bad_sample_stats["rejected_rows"] += count
+        reasons = bad_sample_stats["by_reason"]
+        reasons[reason] = reasons.get(reason, 0) + count
+        bad_sample_stats["recent"] = (bad_sample_stats["recent"] + [record])[-32:]
+        logger.warning("%s", message)
+
+    def validate_tokens(tokens, ref):
+        if not isinstance(tokens, (list, tuple)) or not tokens:
+            reject_sample(ref, "invalid_token_sequence", "Tokenizer returned no tokens")
+            return False
+        if tokens[0] != bos_token:
+            reject_sample(ref, "invalid_token_sequence", "Tokenizer omitted the requested BOS")
+            return False
+        if max_document_tokens is not None and len(tokens) > max_document_tokens:
+            reject_sample(ref, "overlong_tokens", f"{len(tokens)} > {max_document_tokens}")
+            return False
+        for token in tokens:
+            if (not isinstance(token, numbers.Integral) or isinstance(token, bool)
+                    or token < 0 or (vocab_size is not None and token >= vocab_size)):
+                reject_sample(ref, "invalid_token_sequence", "Token ID is outside the tokenizer vocabulary")
+                return False
+        return True
+
+    def encode_one(text_value, ref):
+        try:
+            result = tokenizer.encode([text_value], prepend=bos_token, num_threads=tokenizer_threads)
+            if len(result) != 1:
+                raise ValueError("Tokenizer returned a different number of documents")
+        except Exception as error:
+            reject_sample(ref, "tokenizer_exception", error)
+            return None
+        return result[0] if validate_tokens(result[0], ref) else None
+
+    read_epoch = None
+    accepted_in_epoch = 0
+    epoch_check_armed = not exact_resume
+    pending_batch = None
+
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch, cursor
-        doc_batch, position = next(batches)
-        if shuffle_enabled:
+        nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, epoch_check_armed, empty_rank, pending_batch
+        if pending_batch is None:
+            doc_batch, position = next(batches)
+        else:
+            doc_batch, position = pending_batch
+            pending_batch = None
+        if isinstance(position, dict):
             pq_idx, rg_idx, epoch = position["pq_idx"], position["rg_idx"], position["epoch"]
             refs = position["refs"]
             next_cursor = position["cursor"]
@@ -339,24 +726,133 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             next_row = row_offset + len(doc_batch)
             refs = [(epoch, pq_idx, rg_idx, row_idx) for row_idx in range(row_offset, next_row)]
             next_cursor = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch, "row_offset": next_row}
-        token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
-        if len(token_lists) != len(refs):
-            raise ValueError("Tokenizer returned a different number of documents than the data reader.")
-        doc_buffer.extend(token_lists)
+
+        if isinstance(position, dict) and position.get("empty_rank"):
+            empty_rank = True
+            logger.warning(
+                "Rank %s has no row groups for '%s'; yielding zero-target batches for global evaluation.",
+                rank, split,
+            )
+            return
+
+        if read_epoch is None:
+            read_epoch = epoch
+        elif epoch != read_epoch:
+            if epoch < read_epoch:
+                raise ValueError("Dataloader read epoch moved backwards.")
+            if epoch_check_armed and accepted_in_epoch == 0:
+                if bad_sample_policy == "skip" and world_size > 1:
+                    empty_rank = True
+                    pending_batch = (doc_batch, position)
+                    read_epoch = epoch
+                    accepted_in_epoch = 0
+                    logger.warning(
+                        "Rank %s had no valid documents in complete read epoch %s; "
+                        "yielding zero-target batches for global training.", rank, read_epoch,
+                    )
+                    return
+                raise ValueError(
+                    f"The '{split}' split had no valid documents in complete read epoch {read_epoch} "
+                    f"on rank {rank}; rejected {bad_sample_stats['rejected_rows']} rows."
+                )
+            read_epoch = epoch
+            accepted_in_epoch = 0
+            epoch_check_armed = True
+
+        if isinstance(position, dict) and "rejection" in position:
+            rejected = position["rejection"]
+            batch_metrics["documents_read"] += rejected["count"]
+            reject_sample((epoch, pq_idx, rg_idx, None), rejected["reason"],
+                          rejected.get("error"), count=rejected["count"])
+        else:
+            batch_metrics["documents_read"] += len(refs)
+            if token_cache_reader is not None:
+                valid_refs = refs
+                token_lists = [tokens if validate_tokens(tokens, ref) else None
+                               for tokens, ref in zip(doc_batch, refs)]
+            else:
+                valid_texts, valid_refs = [], []
+                for text_value, ref in zip(doc_batch, refs):
+                    if not isinstance(text_value, str):
+                        reject_sample(ref, "invalid_text_type", type(text_value).__name__)
+                    elif max_document_chars is not None and len(text_value) > max_document_chars:
+                        reject_sample(ref, "overlong_characters", f"{len(text_value)} > {max_document_chars}")
+                    else:
+                        valid_texts.append(text_value)
+                        valid_refs.append(ref)
+                token_lists = []
+                if valid_texts:
+                    try:
+                        token_lists = tokenizer.encode(
+                            valid_texts, prepend=bos_token, num_threads=tokenizer_threads,
+                        )
+                        if len(token_lists) != len(valid_refs):
+                            raise ValueError("Tokenizer returned a different number of documents")
+                    except Exception:
+                        # A batch failure has no row identity; retry one row at
+                        # a time only on this rare path to isolate the source.
+                        token_lists = [encode_one(text_value, ref)
+                                       for text_value, ref in zip(valid_texts, valid_refs)]
+                    else:
+                        token_lists = [tokens if validate_tokens(tokens, ref) else None
+                                       for tokens, ref in zip(token_lists, valid_refs)]
+            for tokens, ref in zip(token_lists, valid_refs):
+                if tokens is not None:
+                    doc_buffer.append(tokens)
+                    if _track_state:
+                        doc_refs.append(ref)
+                    accepted_in_epoch += 1
+                    batch_metrics["documents_accepted"] += 1
         if _track_state:
-            doc_refs.extend(refs)
             cursor = next_cursor
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
     use_cuda = device == "cuda"
     row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
+    real_token_buffer = torch.empty((B, row_capacity), dtype=torch.bool)
+    document_buffer = (
+        torch.empty((B, row_capacity), dtype=torch.int32, pin_memory=use_cuda)
+        if independent_documents else None
+    )
     cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda) # staging area (CPU)
     gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device) # on-device buffer
     cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
     cpu_targets = cpu_buffer[B * T:].view(B, T)
     inputs = gpu_buffer[:B * T].view(B, T)
     targets = gpu_buffer[B * T:].view(B, T)
+    document_ids = torch.empty((B, T), dtype=torch.int32, device=device) if independent_documents else None
+    provenance_groups = OrderedDict()
+    provenance_bytes = 0
+    provenance_limit = 16 * 1024 * 1024
+
+    def provenance_by_ref(ref):
+        nonlocal provenance_bytes
+        if token_cache_reader is not None:
+            return token_cache_reader.get_provenance_by_ref(ref)
+        _, source_pq, source_rg, source_row = ref
+        key = source_pq, source_rg
+        cached = provenance_groups.pop(key, None)
+        if cached is None:
+            with pq.ParquetFile(parquet_paths[source_pq]) as parquet_file:
+                columns = [name for name in ("sample_id", "source_id", "domain")
+                           if name in parquet_file.schema_arrow.names]
+                rows = (parquet_file.read_row_group(source_rg, columns=columns).to_pylist()
+                        if columns else None)
+            size_bytes = (sys.getsizeof(rows) + sum(
+                sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
+                for row in rows
+            )) if rows is not None else 0
+            if size_bytes <= provenance_limit:
+                while provenance_bytes + size_bytes > provenance_limit:
+                    _, (_, evicted_bytes) = provenance_groups.popitem(last=False)
+                    provenance_bytes -= evicted_bytes
+                provenance_groups[key] = rows, size_bytes
+                provenance_bytes += size_bytes
+        else:
+            rows, size_bytes = cached
+            provenance_groups[key] = cached
+        return rows[source_row] if rows is not None else {}
 
     while True:
         # Snapshot the cursor and ordered buffer before packing the unconsumed batch.
@@ -367,13 +863,33 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "config": config.copy(),
                 "cursor": None if cursor is None else cursor.copy(),
                 "buffer": doc_refs.copy(),
+                "bad_sample_stats": json.loads(json.dumps(bad_sample_stats)),
+                "empty_rank": empty_rank,
             }
+        rejected_before = bad_sample_stats["rejected_rows"]
+        batch_metrics = {
+            "documents_read": 0, "documents_accepted": 0,
+            "documents_packed": 0, "documents_cropped": 0,
+            "cropped_tokens": 0,
+        }
+        packed_refs = [] if track_packed_refs and _track_state else None
+        real_token_buffer.zero_()
         for row_idx in range(B):
             pos = 0
+            document_index = 0
             while pos < row_capacity:
+                if empty_rank:
+                    row_buffer[row_idx, pos:] = bos_token
+                    if document_buffer is not None:
+                        document_buffer[row_idx, pos:] = -1
+                    break
                 # Ensure buffer has documents
                 while len(doc_buffer) < buffer_size:
                     refill_buffer()
+                    if empty_rank:
+                        break
+                if empty_rank:
+                    continue
 
                 remaining = row_capacity - pos
 
@@ -390,27 +906,101 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     # No doc fits: crop the shortest document to fill the remaining space.
                     best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                 doc = doc_buffer.pop(best_idx)
+                ref = None
                 if _track_state:
-                    doc_refs.pop(best_idx)
+                    ref = doc_refs.pop(best_idx)
+                original_length = len(doc)
+                batch_metrics["documents_packed"] += 1
                 if len(doc) > remaining:
+                    batch_metrics["documents_cropped"] += 1
+                    batch_metrics["cropped_tokens"] += len(doc) - remaining
                     doc = doc[:remaining]
+                if not doc:
+                    raise ValueError("Tokenizer produced an empty document; packing cannot advance.")
                 end = pos + len(doc)
+                if packed_refs is not None:
+                    input_count = max(0, min(end, T) - pos)
+                    supervised_count = (
+                        max(0, min(end - 1, T) - pos)
+                        if independent_documents else input_count
+                    )
+                    packed_entry = {
+                        "ref": list(ref), "file": parquet_paths[ref[1]],
+                        "row": row_idx, "start": pos,
+                        "original_tokens": original_length,
+                        "placed_tokens": len(doc), "input_tokens": input_count,
+                        "supervised_tokens": supervised_count,
+                        "cropped_tokens": original_length - len(doc),
+                    }
+                    packed_entry.update(provenance_by_ref(ref))
+                    packed_refs.append(packed_entry)
                 row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
+                real_token_buffer[row_idx, pos:end] = True
+                if independent_documents:
+                    document_buffer[row_idx, pos:end] = document_index
+                    document_index += 1
                 pos = end
+
+        if empty_rank:
+            batch_metrics["dummy_no_valid_data"] = True
 
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
+        cpu_targets.masked_fill_(
+            ~(real_token_buffer[:, :-1] & real_token_buffer[:, 1:]), -1,
+        )
+        boundary_count = 0
+        if independent_documents:
+            # A target at a boundary predicts the next document's BOS from
+            # the previous document. It is not a valid independent-doc target.
+            boundary_targets = document_buffer[:, :-1] != document_buffer[:, 1:]
+            boundary_count = int((
+                boundary_targets & real_token_buffer[:, :-1] & real_token_buffer[:, 1:]
+            ).sum().item())
+            cpu_targets.masked_fill_(boundary_targets, -1)
+
+        batch_metrics.update({
+            "input_tokens": B * T,
+            "supervised_tokens": int((cpu_targets != -1).sum().item()),
+            "boundary_targets_masked": boundary_count,
+            "input_bos_tokens": int((cpu_inputs == bos_token).sum().item()),
+            "target_bos_tokens": int((cpu_targets == bos_token).sum().item()),
+            "padding_tokens": int((~real_token_buffer[:, :-1]).sum().item()),
+            "synthetic_targets_masked": int((~(
+                real_token_buffer[:, :-1] & real_token_buffer[:, 1:]
+            )).sum().item()),
+            "rejected_rows_during_batch": bad_sample_stats["rejected_rows"] - rejected_before,
+        })
 
         state_dict.update(pq_idx=pq_idx, rg_idx=rg_idx, epoch=epoch)
+        state_dict["batch_metrics"] = batch_metrics
+        state_dict["bad_sample_stats_after"] = json.loads(json.dumps(bad_sample_stats))
+        if packed_refs is not None:
+            state_dict["packed_refs"] = packed_refs
+        if row_group_cache is not None:
+            state_dict["row_group_cache_stats"] = row_group_cache.stats()
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
-        yield inputs, targets, state_dict
+        if independent_documents:
+            document_ids.copy_(document_buffer[:, :-1], non_blocking=use_cuda)
+            yield inputs, targets, state_dict, document_ids
+        else:
+            yield inputs, targets, state_dict
+        if empty_rank and split == "train":
+            # Retry the next read epoch after this synchronized zero-target
+            # batch; shuffled group ownership can change between epochs.
+            empty_rank = False
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""
-    for inputs, targets, _ in tokenizing_distributed_data_loader_with_state_bos_bestfit(
+    for batch in tokenizing_distributed_data_loader_with_state_bos_bestfit(
         *args, **kwargs, _track_state=False,
     ):
-        yield inputs, targets
+        if len(batch) == 4:
+            inputs, targets, _, document_ids = batch
+            yield inputs, targets, document_ids
+        else:
+            inputs, targets, _ = batch
+            yield inputs, targets

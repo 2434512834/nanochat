@@ -1,0 +1,167 @@
+"""Model-level KV cache regressions, including failures before any layer writes."""
+
+import pytest
+import torch
+
+import nanochat.gpt as gpt_module
+from nanochat.engine import KVCache
+from nanochat.flash_attention import TORCH_FA2
+from nanochat.gpt import GPT, GPTConfig
+
+
+@pytest.fixture
+def model(monkeypatch):
+    # Keep the numerical comparison precise and runnable on CPU/SDPA.
+    monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.float32)
+    torch.manual_seed(1907)
+    config = GPTConfig(
+        sequence_len=8, vocab_size=32, n_layer=3, n_head=4,
+        n_kv_head=2, n_embd=32, window_pattern="L",
+    )
+    result = GPT(config)
+    result.init_weights()
+    result.configure_attention_backend("cpu", "sdpa")
+    result.eval()
+    with torch.no_grad():
+        result.smear_lambda.fill_(0.8)
+        for block in result.transformer.h:
+            torch.nn.init.normal_(block.attn.c_proj.weight, std=0.1)
+    return result
+
+
+def make_cache(model, *, seq_len=16, batch_size=1, num_layers=None, num_heads=None, head_dim=None):
+    config = model.config
+    return KVCache(
+        batch_size=batch_size,
+        num_heads=config.n_kv_head if num_heads is None else num_heads,
+        seq_len=seq_len,
+        head_dim=config.n_embd // config.n_head if head_dim is None else head_dim,
+        num_layers=config.n_layer if num_layers is None else num_layers,
+        device="cpu",
+        dtype=torch.float32,
+    )
+
+
+def cache_state(cache):
+    return (
+        cache.k_cache.clone(), cache.v_cache.clone(), cache.cache_seqlens.clone(),
+        None if cache.prev_embedding is None else cache.prev_embedding.clone(),
+    )
+
+
+def assert_cache_unchanged(cache, before):
+    torch.testing.assert_close(cache.k_cache, before[0], atol=0, rtol=0)
+    torch.testing.assert_close(cache.v_cache, before[1], atol=0, rtol=0)
+    torch.testing.assert_close(cache.cache_seqlens, before[2], atol=0, rtol=0)
+    if before[3] is None:
+        assert cache.prev_embedding is None
+    else:
+        torch.testing.assert_close(cache.prev_embedding, before[3], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("cache_kwargs", [
+    {"num_layers": 2},
+    {"num_heads": 3},
+    {"head_dim": 10},
+    {"batch_size": 2},
+])
+@torch.inference_mode()
+def test_model_rejects_incompatible_cache_before_writing(model, cache_kwargs):
+    cache = make_cache(model, **cache_kwargs)
+    before = cache_state(cache)
+    with pytest.raises((TypeError, ValueError)):
+        model(torch.tensor([[1, 2, 3]]), kv_cache=cache)
+    assert_cache_unchanged(cache, before)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda cache: setattr(cache, "k_cache", cache.k_cache[:-1]),
+    lambda cache: setattr(cache, "cache_seqlens", cache.cache_seqlens.to(torch.int64)),
+    lambda cache: setattr(cache, "cache_seqlens", torch.zeros(2, dtype=torch.int32)),
+    lambda cache: setattr(cache, "prev_embedding", torch.zeros(1, 1, 32)),
+])
+@torch.inference_mode()
+def test_model_rejects_invalid_cache_state_before_writing(model, mutate):
+    cache = make_cache(model)
+    mutate(cache)
+    before = cache_state(cache)
+    with pytest.raises((TypeError, ValueError)):
+        model(torch.tensor([[1, 2, 3]]), kv_cache=cache)
+    assert_cache_unchanged(cache, before)
+
+
+@torch.inference_mode()
+def test_model_rejects_mixed_batch_positions_and_targets_before_writing(model):
+    cache = make_cache(model, batch_size=2)
+    cache.cache_seqlens[1] = 1
+    before = cache_state(cache)
+    with pytest.raises((TypeError, ValueError)):
+        model(torch.tensor([[1, 2], [3, 4]]), kv_cache=cache)
+    assert_cache_unchanged(cache, before)
+
+    cache.reset()
+    before = cache_state(cache)
+    with pytest.raises((TypeError, ValueError)):
+        model(
+            torch.tensor([[1, 2], [3, 4]]),
+            targets=torch.tensor([[2, 3], [4, 5]]),
+            kv_cache=cache,
+        )
+    assert_cache_unchanged(cache, before)
+
+
+@torch.inference_mode()
+def test_rope_overflow_keeps_cache_unchanged(model):
+    cache = make_cache(model)
+    model(torch.tensor([[1, 2, 3]]), kv_cache=cache)
+    # The history fits, but the next two positions no longer fit in RoPE.
+    model.cos = model.cos[:, :4]
+    model.sin = model.sin[:, :4]
+    before = cache_state(cache)
+    with pytest.raises((TypeError, ValueError)):
+        model(torch.tensor([[4, 5]]), kv_cache=cache)
+    assert_cache_unchanged(cache, before)
+    # Exactly reaching the last available RoPE position remains valid.
+    model(torch.tensor([[4]]), kv_cache=cache)
+    assert cache.get_pos() == 4
+
+
+@torch.inference_mode()
+def test_later_unsupported_fa2_torch_window_rejects_before_first_layer(model, monkeypatch):
+    cache = make_cache(model)
+    model.window_sizes = [(8, 0), (1, 0), (8, 0)]
+    model._attention_backend = TORCH_FA2
+    calls = []
+
+    def unexpected_backend_call(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("A layer ran before the model-level compatibility check")
+
+    monkeypatch.setattr(gpt_module.flash_attn, "flash_attn_with_kvcache", unexpected_backend_call)
+    before = cache_state(cache)
+    with pytest.raises((TypeError, ValueError, RuntimeError)):
+        model(torch.tensor([[1, 2, 3]]), kv_cache=cache)
+    assert not calls
+    assert_cache_unchanged(cache, before)
+
+
+@torch.inference_mode()
+def test_chunked_and_single_token_cached_logits_match_full_sequence(model):
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    full = model(ids)
+
+    chunk_cache = make_cache(model)
+    chunks = [
+        model(ids[:, :3], kv_cache=chunk_cache),
+        model(ids[:, 3:], kv_cache=chunk_cache),
+    ]
+    chunked = torch.cat(chunks, dim=1)
+
+    token_cache = make_cache(model)
+    tokenwise = torch.cat([
+        model(ids[:, index:index + 1], kv_cache=token_cache)
+        for index in range(ids.size(1))
+    ], dim=1)
+
+    torch.testing.assert_close(tokenwise, full, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(chunked, full, atol=1e-5, rtol=1e-5)

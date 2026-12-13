@@ -138,4 +138,11 @@ def test_cli_direct_lccc_folder_keeps_preset_split_files(tmp_path, capsys, prese
         expected = {"text": ["\n".join(turns)]}
         if preserve_turns:
             expected["turns"] = [turns]
-        assert pq.read_table(destination / shard).to_pydict() == expected
+        actual = pq.read_table(destination / shard).to_pydict()
+        for column, values in expected.items():
+            assert actual[column] == values
+        assert actual["domain"] == ["general"]
+        for column in ("sample_id", "source_id", "source_file", "source_position",
+                       "raw_sha256", "normalized_sha256"):
+            assert len(actual[column]) == 1
+            assert actual[column][0]

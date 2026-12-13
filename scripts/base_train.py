@@ -14,6 +14,8 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
+import copy
+import hashlib
 import json
 import time
 import math
@@ -30,6 +32,7 @@ from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
+    assert_distributed_train_loader_consistent,
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
@@ -45,6 +48,7 @@ from nanochat.checkpoint_manager import (
 )
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow
+from nanochat.exposure_audit import ExposureAudit, rank_database_path
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
 from scripts.base_eval import evaluate_core
@@ -64,6 +68,22 @@ parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (e
 parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
 parser.add_argument("--profile-compile", action="store_true", help="log PyTorch compilation and CUDA graph capture time by phase")
 parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
+parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
+parser.add_argument("--row-group-cache-mib", type=int, default=None, help="decoded Parquet row-group LRU capacity in MiB (default: 0; checkpoint value on resume)")
+parser.add_argument("--token-cache-dir", action="append", default=None,
+                    help="verified offline Token cache directory; repeat once per --dataset-path")
+parser.add_argument("--bad-sample-policy", choices=("error", "skip"), default=None,
+                    help="how to handle invalid Parquet text/tokenizer rows (default: error; checkpoint value on resume)")
+parser.add_argument("--max-document-chars", type=int, default=None, help="optional character limit before tokenization")
+parser.add_argument("--max-document-tokens", type=int, default=None, help="optional encoded document length limit")
+parser.add_argument("--track-packed-refs", action=argparse.BooleanOptionalAction, default=None,
+                    help="record physical document references and per-source supervised tokens in checkpoints")
+parser.add_argument("--exposure-audit-dir", type=str, default=None,
+                    help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
+parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
+                    help="isolate packed documents in attention and Smear, and mask cross-document BOS targets (default: off; checkpoint policy on resume)")
+parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
+                    help="experimental: restart RoPE positions at each packed document (requires independent documents)")
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
@@ -90,6 +110,7 @@ parser.add_argument("--warmup-steps", type=int, default=40, help="number of step
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -102,6 +123,10 @@ parser.add_argument("--model-tag", type=str, default=None, help="override model 
 args = parser.parse_args()
 if args.timing_warmup_steps < 0:
     parser.error("--timing-warmup-steps must be nonnegative")
+if args.max_fp16_retries < 0:
+    parser.error("--max-fp16-retries must be nonnegative")
+if args.exposure_audit_dir and args.track_packed_refs is False:
+    parser.error("--exposure-audit-dir requires tracking packed references")
 # -----------------------------------------------------------------------------
 # Compute init
 
@@ -203,6 +228,101 @@ if resuming:
 else:
     args.data_shuffle_seed = DEFAULT_DATA_SHUFFLE_SEED if args.data_shuffle_seed is None else args.data_shuffle_seed
 
+if resuming:
+    saved_user_config = meta_data.get("user_config", {})
+    if args.dataset_path is None:
+        args.dataset_path = saved_user_config.get("dataset_path")
+    saved_token_caches = saved_user_config.get("token_cache_dir")
+    if args.token_cache_dir is not None and args.token_cache_dir != saved_token_caches:
+        parser.error("--token-cache-dir conflicts with the checkpoint data policy.")
+    args.token_cache_dir = saved_token_caches
+if args.token_cache_dir:
+    data_directories = args.dataset_path or [os.environ.get("NANOCHAT_DATASET_DIR")]
+    if not all(data_directories) or len(data_directories) != len(args.token_cache_dir):
+        parser.error("Provide one --token-cache-dir for each dataset directory.")
+    token_cache_bindings = list(zip(data_directories, args.token_cache_dir))
+else:
+    token_cache_bindings = None
+
+if resuming:
+    saved_buffer_sizes = {state["config"].get("buffer_size") for state in saved_shuffle_states}
+    if len(saved_buffer_sizes) != 1 or None in saved_buffer_sizes:
+        raise ValueError("Checkpoint ranks disagree on the packing buffer size.")
+    saved_buffer_size = saved_buffer_sizes.pop()
+    if args.packing_buffer_size is not None and args.packing_buffer_size != saved_buffer_size:
+        parser.error("--packing-buffer-size conflicts with the checkpoint dataloader state.")
+    args.packing_buffer_size = saved_buffer_size
+else:
+    args.packing_buffer_size = 1000 if args.packing_buffer_size is None else args.packing_buffer_size
+if args.packing_buffer_size <= 0:
+    parser.error("--packing-buffer-size must be positive")
+if resuming:
+    saved_cache_sizes = {state["config"].get("row_group_cache_bytes", 0) for state in saved_shuffle_states}
+    if len(saved_cache_sizes) != 1:
+        raise ValueError("Checkpoint ranks disagree on the row-group cache capacity.")
+    saved_cache_bytes = saved_cache_sizes.pop()
+    if args.row_group_cache_mib is not None and args.row_group_cache_mib * 1024**2 != saved_cache_bytes:
+        parser.error("--row-group-cache-mib conflicts with the checkpoint dataloader state.")
+    args.row_group_cache_bytes = saved_cache_bytes
+else:
+    args.row_group_cache_bytes = 0 if args.row_group_cache_mib is None else args.row_group_cache_mib * 1024**2
+if args.row_group_cache_bytes < 0:
+    parser.error("--row-group-cache-mib must be nonnegative")
+for option, default in (("bad_sample_policy", "error"),
+                        ("max_document_chars", None), ("max_document_tokens", None),
+                        ("track_packed_refs", False)):
+    if resuming:
+        saved_values = {state["config"].get(option, default) for state in saved_shuffle_states}
+        if len(saved_values) != 1:
+            raise ValueError(f"Checkpoint ranks disagree on {option}.")
+        saved_value = saved_values.pop()
+        requested = getattr(args, option)
+        if requested is not None and requested != saved_value:
+            parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint dataloader state.")
+        setattr(args, option, saved_value)
+    elif getattr(args, option) is None:
+        setattr(args, option, default)
+for option in ("max_document_chars", "max_document_tokens"):
+    value = getattr(args, option)
+    if value is not None and value <= 0:
+        parser.error(f"--{option.replace('_', '-')} must be positive")
+if token_cache_bindings and (args.row_group_cache_bytes or args.max_document_chars is not None):
+    parser.error("Offline Token cache cannot be combined with Row Group decode cache or a character limit.")
+
+# The packed-document objective is part of the training policy, not a property of
+# the model architecture. Never silently switch it when continuing a run.
+if resuming:
+    saved_policy = meta_data.get("training_policy", {})
+    saved_independent = bool(saved_policy.get(
+        "independent_documents",
+        meta_data.get("user_config", {}).get("independent_documents", False),
+    ))
+    if args.independent_documents is not None and args.independent_documents != saved_independent:
+        parser.error("--independent-documents conflicts with the checkpoint training policy.")
+    args.independent_documents = saved_independent
+else:
+    args.independent_documents = False if args.independent_documents is None else args.independent_documents
+if resuming:
+    saved_reset = bool(meta_data.get("training_policy", {}).get(
+        "reset_document_positions", meta_data.get("user_config", {}).get("reset_document_positions", False)
+    ))
+    if args.reset_document_positions is not None and args.reset_document_positions != saved_reset:
+        parser.error("--reset-document-positions conflicts with the checkpoint training policy.")
+    args.reset_document_positions = saved_reset
+else:
+    args.reset_document_positions = False if args.reset_document_positions is None else args.reset_document_positions
+if args.reset_document_positions and not args.independent_documents:
+    parser.error("--reset-document-positions requires --independent-documents")
+if resuming:
+    saved_audit_dir = meta_data.get("user_config", {}).get("exposure_audit_dir")
+    if args.exposure_audit_dir is not None and args.exposure_audit_dir != saved_audit_dir:
+        parser.error("--exposure-audit-dir conflicts with the checkpoint audit path.")
+    args.exposure_audit_dir = saved_audit_dir
+if args.exposure_audit_dir:
+    if resuming and not args.track_packed_refs:
+        parser.error("Checkpoint did not track packed references; cannot resume exact exposure audit.")
+    args.track_packed_refs = True
+
 token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
 vocab_size = tokenizer.get_vocab_size()
 print0(f"Vocab size: {vocab_size:,}")
@@ -266,6 +386,8 @@ else:
 
 backend = model.configure_attention_backend(device, args.attention_backend)
 print0(f"Attention backend: {backend}")
+if args.independent_documents:
+    print0("Independent packed documents enabled: segmented attention uses SDPA; measure throughput for this policy.")
 if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pattern.upper():
     print0("SDPA uses an explicit mask for sliding-window attention, which may reduce training throughput.")
 
@@ -440,6 +562,11 @@ if resuming:
 scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
+    if resuming:
+        saved_scaler = meta_data.get("amp_scaler")
+        if saved_scaler is None:
+            raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
+        scaler.load_state_dict(saved_scaler)
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
@@ -449,23 +576,92 @@ if resuming:
         raise ValueError("Cannot restore the training data order with a different total_batch_size.")
     dataloader_resume_state_dict = saved_shuffle_states[ddp_rank]
 with measure_phase("data_init"):
-    train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
-        tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
-        resume_state_dict=dataloader_resume_state_dict, data_dir=args.dataset_path,
-        shuffle_seed=args.data_shuffle_seed,
-    )
-    x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+    def make_train_loader(resume_state):
+        return tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
+            resume_state_dict=resume_state, data_dir=args.dataset_path,
+            shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
+            buffer_size=args.packing_buffer_size, row_group_cache_bytes=args.row_group_cache_bytes,
+            bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
+            max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
+            token_cache_bindings=token_cache_bindings,
+        )
+
+    train_loader = make_train_loader(dataloader_resume_state_dict)
+    def next_train_batch():
+        batch = next(train_loader)
+        if args.independent_documents:
+            x, y, state, document_ids = batch
+        else:
+            x, y, state = batch
+            document_ids = None
+        return x, y, state, document_ids
+
+    initialization_error = None
+    try:
+        x, y, dataloader_state_dict, document_ids = next_train_batch() # kick off first batch
+    except Exception as error:
+        initialization_error = f"{type(error).__name__}: {error}"
     if distributed:
-        manifest_signatures = [None] * ddp_world_size
-        loader_config = dataloader_state_dict["config"]
-        data_identity = (loader_config["dataset_signature"], loader_config["manifest_signature"])
-        dist.all_gather_object(manifest_signatures, data_identity)
-        if len(set(manifest_signatures)) != 1:
-            raise ValueError("Training ranks have different datasets or data manifests.")
+        initialization_errors = [None] * ddp_world_size
+        dist.all_gather_object(initialization_errors, initialization_error)
+        if any(initialization_errors):
+            raise RuntimeError(f"Base dataloader initialization failed on ranks: {initialization_errors}")
+    elif initialization_error:
+        raise RuntimeError(f"Base dataloader initialization failed: {initialization_error}")
+    if distributed:
+        assert_distributed_train_loader_consistent(dataloader_state_dict)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device,
-    data_dir=args.dataset_path,
+    data_dir=args.dataset_path, independent_documents=args.independent_documents,
+    buffer_size=args.packing_buffer_size,
+    bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
+    max_document_tokens=args.max_document_tokens,
+    token_cache_bindings=token_cache_bindings,
 )
+
+exposure_audit = None
+if args.exposure_audit_dir:
+    audit_identity = {
+        "format_version": 1,
+        "dataloader": dataloader_state_dict["config"],
+        "tokenizer_sha256": tokenizer_sha256(tokenizer),
+        "model_config": model_config_kwargs,
+        "total_batch_size": total_batch_size,
+        "reset_document_positions": args.reset_document_positions,
+    }
+    audit_fingerprint = hashlib.sha256(
+        json.dumps(audit_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    audit_error = None
+    try:
+        exposure_audit = ExposureAudit(
+            rank_database_path(args.exposure_audit_dir, ddp_rank), rank=ddp_rank,
+            run_fingerprint=audit_fingerprint,
+            resume_step=args.resume_from_step if resuming else None,
+        )
+    except Exception as error:
+        audit_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    if distributed:
+        audit_errors = [None] * ddp_world_size
+        dist.all_gather_object(audit_errors, audit_error)
+        if any(audit_errors):
+            if exposure_audit is not None:
+                exposure_audit.close()
+            raise RuntimeError(f"Exposure audit initialization failed: {audit_errors}")
+    elif audit_error:
+        raise RuntimeError(f"Exposure audit initialization failed: {audit_error}")
+    if resuming:
+        audit_summary = exposure_audit.summary()
+        local_step_mismatch = audit_summary["successful_steps"] != args.resume_from_step
+        mismatch = torch.tensor(int(local_step_mismatch), dtype=torch.int32, device=device)
+        supervised_count = torch.tensor(audit_summary["supervised_tokens"], dtype=torch.int64, device=device)
+        if distributed:
+            dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
+            dist.all_reduce(supervised_count, op=dist.ReduceOp.SUM)
+        expected_supervised = meta_data.get("loop_state", {}).get("cumulative_data_metrics", {}).get("supervised_tokens")
+        if mismatch.item() or expected_supervised != int(supervised_count.item()):
+            raise ValueError("Exposure audit rows do not match the resumed checkpoint's successful updates.")
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
@@ -530,6 +726,10 @@ if not resuming:
     min_val_bpb = float("inf")
     smooth_train_loss = 0 # EMA of training loss
     total_training_time = 0 # cumulative measured training time across launches
+    total_overflows = 0
+    cumulative_data_metrics = {}
+    source_supervised_tokens = {}
+    domain_supervised_tokens = {}
 else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
@@ -537,15 +737,26 @@ else:
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
+    total_overflows = loop_state.get("total_overflows", 0)
+    cumulative_data_metrics = loop_state.get("cumulative_data_metrics", {})
+    source_supervised_tokens = loop_state.get("source_supervised_tokens", {})
+    domain_supervised_tokens = loop_state.get("domain_supervised_tokens", {})
 
 # Figure out the needed gradient accumulation micro-steps to reach the desired total batch size per step
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
 world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
 assert total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
+if args.eval_every > 0 and args.eval_tokens < world_tokens_per_fwdbwd:
+    parser.error(f"--eval-tokens must be at least {world_tokens_per_fwdbwd} for the current batch and world size.")
 grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
+DATA_METRIC_NAMES = (
+    "documents_read", "documents_accepted", "documents_packed", "documents_cropped",
+    "cropped_tokens", "input_tokens", "supervised_tokens", "boundary_targets_masked",
+    "input_bos_tokens", "target_bos_tokens", "padding_tokens", "rejected_rows_during_batch",
+)
 
 first_step = step
 first_timing_report = first_step + args.timing_warmup_steps + 1
@@ -587,7 +798,8 @@ while True:
             val_loader = build_val_loader()
             eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
             with disable_fp8(model):
-                val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+                val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes,
+                                       reset_document_positions=args.reset_document_positions)
             model.train()
         if first_validation:
             timings = {"first_validation": phase_seconds["first_validation"]}
@@ -663,6 +875,13 @@ while True:
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
+                "training_policy": {
+                    "independent_documents": args.independent_documents,
+                    "reset_document_positions": args.reset_document_positions,
+                    "target_weighting": "global_valid_token",
+                    "exposure_audit": bool(exposure_audit),
+                },
+                "amp_scaler": scaler.state_dict() if scaler is not None else None,
                 "dataloader": {
                     "states": dataloader_states,
                 },
@@ -670,6 +889,10 @@ while True:
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
                     "total_training_time": total_training_time,
+                    "total_overflows": total_overflows,
+                    "cumulative_data_metrics": cumulative_data_metrics,
+                    "source_supervised_tokens": source_supervised_tokens,
+                    "domain_supervised_tokens": domain_supervised_tokens,
                 },
             },
             rank=ddp_rank,
@@ -688,16 +911,14 @@ while True:
     synchronize()
     compile_before_step = compile_timer.seconds
     t0 = time.perf_counter()
-    for micro_step in range(grad_accum_steps):
-        loss = model(x, y)
-        train_loss = loss.detach() # for logging
-        loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
-        if scaler is not None:
-            scaler.scale(loss).backward()
-        else:
-            loss.backward()
-        x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-    # step the optimizer
+    window_start_state = copy.deepcopy(dataloader_state_dict)
+    cpu_rng_before_window = torch.get_rng_state()
+    cuda_rng_before_window = torch.cuda.get_rng_state(device) if device_type == "cuda" else None
+    # Backpropagate a nominal per-token mean, then correct for ignored targets
+    # over the complete accumulation window. The optimizer averages gradients
+    # across ranks, so nominal_global / actual_global yields equal weight for
+    # every valid target even when document boundaries make counts unequal.
+    nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
     muon_weight_decay = get_weight_decay(step)
@@ -706,20 +927,125 @@ while True:
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
-    if scaler is not None:
-        scaler.unscale_(optimizer)
-        # In distributed training, all ranks must agree on whether to skip the step.
-        # Each rank may independently encounter inf/nan gradients, so we all-reduce
-        # the found_inf flag (MAX = if any rank found inf, all ranks skip).
-        if is_ddp_initialized():
-            for v in scaler._found_inf_per_device(optimizer).values():
-                dist.all_reduce(v, op=dist.ReduceOp.MAX)
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
+    for attempt in range(args.max_fp16_retries + 1):
+        if attempt:
+            # The state replays the first unconsumed batch of this window. This
+            # also reconstructs its prefetched successor in the same order.
+            train_loader.close()
+            train_loader = make_train_loader(window_start_state)
+            x, y, dataloader_state_dict, document_ids = next_train_batch()
+            torch.set_rng_state(cpu_rng_before_window)
+            if cuda_rng_before_window is not None:
+                torch.cuda.set_rng_state(cuda_rng_before_window, device)
+        model.zero_grad(set_to_none=True)
+        window_nats = torch.zeros((), dtype=torch.float64, device=device)
+        window_targets = torch.zeros((), dtype=torch.int64, device=device)
+        window_data_metrics = {}
+        window_source_tokens = {}
+        window_domain_tokens = {}
+        window_packed_refs_by_micro = []
+        for micro_step in range(grad_accum_steps):
+            for name, value in dataloader_state_dict.get("batch_metrics", {}).items():
+                if isinstance(value, int):
+                    window_data_metrics[name] = window_data_metrics.get(name, 0) + value
+            if args.track_packed_refs:
+                packed_refs = dataloader_state_dict.get("packed_refs", ())
+                if exposure_audit is not None:
+                    window_packed_refs_by_micro.append(packed_refs)
+                for packed_ref in packed_refs:
+                    source = packed_ref.get("source_id") or packed_ref["file"]
+                    domain = packed_ref.get("domain") or "unlabeled"
+                    window_source_tokens[source] = (
+                        window_source_tokens.get(source, 0) + packed_ref["supervised_tokens"]
+                    )
+                    window_domain_tokens[domain] = (
+                        window_domain_tokens.get(domain, 0) + packed_ref["supervised_tokens"]
+                    )
+            if document_ids is None:
+                loss_sum = model(x, y, loss_reduction="sum")
+            else:
+                loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
+                                 reset_document_positions=args.reset_document_positions)
+            window_nats += loss_sum.detach().to(torch.float64)
+            window_targets += (y != -1).sum()
+            loss = loss_sum / nominal_local_targets
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+            x, y, dataloader_state_dict, document_ids = next_train_batch() # prefetch while the GPU is busy
+        if distributed:
+            dist.all_reduce(window_nats, op=dist.ReduceOp.SUM)
+            dist.all_reduce(window_targets, op=dist.ReduceOp.SUM)
+        valid_targets = int(window_targets.item())
+        if valid_targets == 0:
+            model.zero_grad(set_to_none=True)
+            raise ValueError("Base training accumulation window has zero valid targets across all ranks.")
+        metric_values = torch.tensor(
+            [window_data_metrics.get(name, 0) for name in DATA_METRIC_NAMES],
+            dtype=torch.int64, device=device,
+        )
+        if distributed:
+            dist.all_reduce(metric_values, op=dist.ReduceOp.SUM)
+        if int(metric_values[DATA_METRIC_NAMES.index("supervised_tokens")].item()) != valid_targets:
+            raise ValueError("Dataloader supervised-token metrics disagree with final Base targets.")
+        if args.track_packed_refs:
+            local_maps = (window_source_tokens, window_domain_tokens)
+            source_maps = [None] * ddp_world_size if distributed else [local_maps]
+            if distributed:
+                dist.all_gather_object(source_maps, local_maps)
+            if sum(sum(source_map.values()) for source_map, _ in source_maps) != valid_targets:
+                raise ValueError("Packed source token totals disagree with final Base targets.")
+        valid_scale = (ddp_world_size * nominal_local_targets) / valid_targets
+        if valid_scale != 1.0:
+            for param in orig_model.parameters():
+                if param.grad is not None:
+                    param.grad.mul_(valid_scale)
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+        if scaler is not None:
+            # The overflow decision must be identical on all ranks. A failed
+            # attempt never advances the data or learning-rate progress.
+            overflow = False
+            for found_inf in scaler._found_inf_per_device(optimizer).values():
+                if distributed:
+                    dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
+                overflow |= bool(found_inf.item())
+            if overflow:
+                total_overflows += 1
+                scaler.update()
+                if attempt == args.max_fp16_retries:
+                    model.zero_grad(set_to_none=True)
+                    raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
+                continue
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        break
     model.zero_grad(set_to_none=True)
-    train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+    if exposure_audit is not None:
+        audit_step_error = None
+        try:
+            exposure_audit.record_step(step, window_packed_refs_by_micro)
+        except Exception as error:
+            audit_step_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+        if distributed:
+            audit_step_errors = [None] * ddp_world_size
+            dist.all_gather_object(audit_step_errors, audit_step_error)
+            if any(audit_step_errors):
+                raise RuntimeError(f"Exposure audit write failed: {audit_step_errors}")
+        elif audit_step_error:
+            raise RuntimeError(f"Exposure audit write failed: {audit_step_error}")
+    for name, value in zip(DATA_METRIC_NAMES, metric_values.tolist()):
+        cumulative_data_metrics[name] = cumulative_data_metrics.get(name, 0) + value
+    if args.track_packed_refs:
+        for source_map, domain_map in source_maps:
+            for source, value in source_map.items():
+                source_supervised_tokens[source] = source_supervised_tokens.get(source, 0) + value
+            for domain, value in domain_map.items():
+                domain_supervised_tokens[domain] = domain_supervised_tokens.get(domain, 0) + value
+    train_loss_f = (window_nats / window_targets).item()
     synchronize()
     dt = time.perf_counter() - t0
     step_compile_seconds = compile_timer.seconds - compile_before_step
@@ -737,6 +1063,7 @@ while True:
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
     pct_done = 100 * step / num_iterations
     tok_per_sec = int(total_batch_size / dt)
+    supervised_tok_per_sec = int(valid_targets / dt)
     flops_per_sec = num_flops_per_token * total_batch_size / dt
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
     if steady_steps:
@@ -747,7 +1074,8 @@ while True:
         eta_str = ""
     read_epoch = dataloader_state_dict["epoch"] # last refilled document, not every document in the packed batch
     read_position = f"{read_epoch} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
-    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
+    cache_stats = dataloader_state_dict.get("row_group_cache_stats", {})
+    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | input tok/sec: {tok_per_sec:,} | valid tok/sec: {supervised_tok_per_sec:,} | bf16_mfu: {mfu:.2f} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {
             "step": step,
@@ -757,9 +1085,28 @@ while True:
             "train/lrm": lrm,
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
+            "train/valid_targets": valid_targets,
+            "train/valid_tok_per_sec": supervised_tok_per_sec,
+            "train/fp16_overflows": total_overflows,
+            "data/input_tokens": cumulative_data_metrics.get("input_tokens", 0),
+            "data/supervised_tokens": cumulative_data_metrics.get("supervised_tokens", 0),
+            "data/cropped_tokens": cumulative_data_metrics.get("cropped_tokens", 0),
+            "data/documents_packed": cumulative_data_metrics.get("documents_packed", 0),
+            "data/rejected_rows": cumulative_data_metrics.get("rejected_rows_during_batch", 0),
             "train/mfu": mfu,
             "train/read_epoch": read_epoch,
         }
+        if cache_stats:
+            cache_lookups = cache_stats.get("hits", 0) + cache_stats.get("misses", 0)
+            log_data.update({
+                "data/row_group_cache_hits": cache_stats.get("hits", 0),
+                "data/row_group_cache_misses": cache_stats.get("misses", 0),
+                "data/row_group_cache_evictions": cache_stats.get("evictions", 0),
+                "data/row_group_cache_hit_rate": cache_stats.get("hits", 0) / cache_lookups if cache_lookups else 0.0,
+                "data/row_group_cache_bytes": cache_stats.get("bytes", 0),
+            })
+        if args.track_packed_refs:
+            log_data["data/domain_supervised_tokens"] = dict(domain_supervised_tokens)
         wandb_run.log(log_data)
 
     # state update
@@ -777,6 +1124,7 @@ while True:
 
 # print a few more stats
 summary = {"step": step, "total_training_time": total_training_time}
+summary["train/fp16_overflows"] = total_overflows
 if steady_steps:
     throughput = steady_steps * total_batch_size / steady_seconds
     print0(f"Run steady-state throughput: {throughput:,.0f} tok/s | steps: {steady_steps}")
@@ -796,6 +1144,9 @@ if device_type == "cuda":
     summary["memory/peak_allocated_mib"] = allocated / mib
     summary["memory/peak_reserved_mib"] = reserved / mib
 print0(f"Cumulative measured training time: {total_training_time/60:.2f}m")
+if exposure_audit is not None:
+    summary["data/exposure_audit"] = exposure_audit.summary()
+    exposure_audit.close()
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 wandb_run.log(summary)

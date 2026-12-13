@@ -32,6 +32,10 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
     device = model.get_device()
 
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
+    if num_problems <= 0:
+        raise ValueError("Generative evaluation has no problems in the selected dataset or budget.")
+    if num_samples <= 0:
+        raise ValueError("Generative evaluation requires at least one sample per problem.")
 
     # Run the evaluation
     num_passed, total = 0, 0
@@ -93,6 +97,10 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 
     # We'll process batches of independent problems at a time because there is no sampling needed
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
+    if num_problems <= 0:
+        raise ValueError("Categorical evaluation has no problems in the selected dataset or budget.")
+    if batch_size <= 0:
+        raise ValueError("Categorical evaluation batch size must be positive.")
     ceil_div = lambda x, y: -(-x // y)
     num_batches = ceil_div(num_problems, batch_size)
 

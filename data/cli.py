@@ -12,6 +12,8 @@ import yaml
 
 from data.dataset_reader import detect_format, iter_records
 from data.parquet.convert_to_parquet import DatasetFormatError, convert_datasets, iter_dataset_sources
+from data.parquet.quality import near_duplicate_review, summarize_quality, verify_manifest
+from data.parquet.token_cache import build_token_cache, verify_token_cache, benchmark_token_cache
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "parquet" / "datasets.example.yaml"
@@ -148,9 +150,67 @@ def main(argv=None):
         "--preserve-turns", action="store_true",
         help="Also write the original dialogue turns for datasets with record_type: dialogue_turns",
     )
+    verify_parser = commands.add_parser("verify", help="Read and verify every Parquet shard against its manifest")
+    verify_parser.add_argument("--dataset-dir", required=True, type=Path, help="Converted dataset directory containing manifest.json")
+    verify_parser.add_argument("--reject-cross-split", action="store_true", help="Fail if the exact duplicate audit found cross-split repeats")
+    near_parser = commands.add_parser("near-duplicates", help="Bounded experimental candidate report for manual review")
+    near_parser.add_argument("--dataset-dir", required=True, type=Path)
+    near_parser.add_argument("--threshold", type=float, default=0.85)
+    near_parser.add_argument("--max-docs", type=_positive_int, default=1000)
+    near_parser.add_argument("--max-pairs", type=_positive_int, default=1000)
+    summary_parser = commands.add_parser("quality-summary", help="Report domain mix before and after cleaning")
+    summary_parser.add_argument("--output-dir", required=True, type=Path, help="One dataset directory or its containing output directory")
+    cache_build = commands.add_parser("token-cache-build", help="Build versioned offline Token ID shards")
+    cache_build.add_argument("--dataset-dir", required=True, type=Path)
+    cache_build.add_argument("--output-dir", required=True, type=Path)
+    cache_build.add_argument("--tokenizer-dir", required=True, type=Path)
+    cache_build.add_argument("--batch-size", type=_positive_int, default=256)
+    cache_build.add_argument("--tokenizer-threads", type=_positive_int, default=8)
+    cache_verify = commands.add_parser("token-cache-verify", help="Verify cache bytes and source/tokenizer versions")
+    cache_verify.add_argument("--cache-dir", required=True, type=Path)
+    cache_verify.add_argument("--dataset-dir", required=True, type=Path)
+    cache_verify.add_argument("--tokenizer-dir", required=True, type=Path)
+    cache_bench = commands.add_parser("token-cache-benchmark", help="Compare CPU source encoding and cache read")
+    cache_bench.add_argument("--cache-dir", required=True, type=Path)
+    cache_bench.add_argument("--dataset-dir", required=True, type=Path)
+    cache_bench.add_argument("--tokenizer-dir", required=True, type=Path)
+    cache_bench.add_argument("--repeats", type=_positive_int, default=3)
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "verify":
+            report = verify_manifest(args.dataset_dir, reject_cross_split=args.reject_cross_split)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "near-duplicates":
+            report = near_duplicate_review(
+                args.dataset_dir, threshold=args.threshold, max_docs=args.max_docs, max_pairs=args.max_pairs,
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "quality-summary":
+            report = summarize_quality(args.output_dir)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        if args.command in ("token-cache-build", "token-cache-verify", "token-cache-benchmark"):
+            from nanochat.tokenizer import RustBPETokenizer
+            tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
+            if args.command == "token-cache-build":
+                manifest = build_token_cache(
+                    args.dataset_dir, args.output_dir, tokenizer,
+                    batch_size=args.batch_size, tokenizer_threads=args.tokenizer_threads,
+                )
+                report = {
+                    "cache_fingerprint": manifest["cache_fingerprint"],
+                    "splits": {name: {"documents": value["documents"], "tokens": value["tokens"]}
+                               for name, value in manifest["splits"].items()},
+                }
+            elif args.command == "token-cache-verify":
+                report = verify_token_cache(args.cache_dir, args.dataset_dir, tokenizer)
+            else:
+                report = benchmark_token_cache(args.cache_dir, args.dataset_dir, tokenizer, repeats=args.repeats)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
         config = _input_config(args.config, args.dataset_path)
         dataset_path = args.dataset_path or DEFAULT_DATASET_PATH
         if args.command == "convert":

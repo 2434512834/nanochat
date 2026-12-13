@@ -109,7 +109,33 @@ class KVCache:
 
     def get_pos(self):
         """Get current position (assumes all batch elements at same position)."""
-        return self.cache_seqlens[0].item()
+        return self.validate_layout()
+
+    def validate_layout(self):
+        """Validate the cache tensors and return their shared valid length."""
+        if self.batch_size < 1 or self.n_layers < 1 or self.max_seq_len < 0:
+            raise ValueError("Invalid KV cache dimensions")
+        shape = (self.n_layers, self.batch_size, self.max_seq_len, self.n_heads, self.head_dim)
+        if self.k_cache.shape != shape or self.v_cache.shape != shape:
+            raise ValueError("KV cache tensor shapes do not match their recorded dimensions")
+        if self.k_cache.device != self.v_cache.device or self.k_cache.dtype != self.v_cache.dtype:
+            raise ValueError("K and V cache device/dtype must match")
+        if (self.cache_seqlens.shape != (self.batch_size,)
+                or self.cache_seqlens.dtype != torch.int32
+                or self.cache_seqlens.device != self.k_cache.device):
+            raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
+        pos = int(self.cache_seqlens[0].item())
+        if not bool(torch.all(self.cache_seqlens == pos)) or not 0 <= pos <= self.max_seq_len:
+            raise ValueError("KV cache positions must be equal and within capacity")
+        return pos
+
+    def check_capacity(self, num_tokens):
+        if isinstance(num_tokens, bool) or not isinstance(num_tokens, int) or num_tokens < 0:
+            raise ValueError("num_tokens must be a non-negative integer")
+        pos = self.validate_layout()
+        if pos + num_tokens > self.max_seq_len:
+            raise ValueError(f"KV cache capacity exceeded: pos={pos}, new={num_tokens}, capacity={self.max_seq_len}")
+        return pos
 
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
@@ -117,6 +143,7 @@ class KVCache:
 
     def advance(self, num_tokens):
         """Advance the cache position by num_tokens."""
+        self.check_capacity(num_tokens)
         self.cache_seqlens += num_tokens
 
     def prefill(self, other):
@@ -124,10 +151,23 @@ class KVCache:
         Copy cached KV from another cache into this one.
         Used when we do batch=1 prefill and then want to generate multiple samples in parallel.
         """
-        assert self.get_pos() == 0, "Cannot prefill a non-empty KV cache"
-        assert self.n_layers == other.n_layers and self.n_heads == other.n_heads and self.head_dim == other.head_dim
-        assert self.max_seq_len >= other.max_seq_len
-        other_pos = other.get_pos()
+        if not isinstance(other, KVCache):
+            raise TypeError("prefill source must be a KVCache")
+        if self.validate_layout() != 0 or self.prev_embedding is not None:
+            raise ValueError("Cannot prefill a non-empty KV cache")
+        other_pos = other.validate_layout()
+        if (self.n_layers != other.n_layers or self.n_heads != other.n_heads
+                or self.head_dim != other.head_dim or self.max_seq_len < other_pos):
+            raise ValueError("Incompatible KV cache dimensions for prefill")
+        if other.batch_size not in (1, self.batch_size):
+            raise ValueError("Source batch must be one row or match destination batch")
+        if (self.k_cache.device != other.k_cache.device or self.k_cache.dtype != other.k_cache.dtype):
+            raise ValueError("Source and destination cache device/dtype must match")
+        if other.prev_embedding is not None:
+            prev = other.prev_embedding
+            if (prev.ndim != 3 or prev.shape[:2] != (other.batch_size, 1)
+                    or prev.device != self.k_cache.device or prev.dtype != self.k_cache.dtype):
+                raise ValueError("Invalid source prev_embedding for prefill")
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
@@ -174,7 +214,21 @@ class Engine:
     @torch.inference_mode()
     def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
         """Same as generate, but does single prefill and then clones the KV cache."""
-        assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
+        if not isinstance(tokens, list) or not tokens or any(isinstance(t, bool) or not isinstance(t, int) for t in tokens):
+            raise ValueError("tokens must be a non-empty list of integers")
+        if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
+            raise ValueError("num_samples must be a positive integer")
+        if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
+            raise ValueError("max_tokens must be a non-negative integer or None")
+        if max_tokens == 0:
+            return
+        if max_tokens is None:
+            max_tokens = self.model.config.sequence_len - len(tokens)
+            if max_tokens <= 0:
+                raise ValueError("Prompt leaves no room in the default generation budget")
+        rotary_capacity = getattr(self.model, "cos", None)
+        if rotary_capacity is not None and len(tokens) + max_tokens > rotary_capacity.size(1):
+            raise ValueError("Requested generation exceeds the model's RoPE capacity")
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE
@@ -205,7 +259,7 @@ class Engine:
         logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
 
         # 2) Replicate the KV cache for each sample/row
-        kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        kv_length_hint = len(tokens) + max_tokens
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
@@ -268,6 +322,9 @@ class Engine:
             # Yield the token column
             yield token_column, token_masks
             num_generated += 1
+
+            if num_generated >= max_tokens or all(state.completed for state in row_states):
+                break
 
             # Prepare logits for next iteration
             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)

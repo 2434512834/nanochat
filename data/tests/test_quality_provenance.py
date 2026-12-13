@@ -1,0 +1,155 @@
+import json
+
+import pyarrow.parquet as pq
+import pytest
+
+from data.cli import main
+from data.parquet.convert_to_parquet import convert_datasets
+from data.parquet.quality import near_duplicate_review, summarize_quality, verify_manifest
+
+
+def _write_jsonl(path, values):
+    path.write_text("".join(json.dumps({"text": value}, ensure_ascii=False) + "\n" for value in values), encoding="utf-8")
+
+
+def test_conversion_provenance_rejections_duplicates_and_integrity(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_jsonl(source / "train.jsonl", ["共同文本", "train only", "", "坏\ufffd字"])
+    _write_jsonl(source / "val.jsonl", ["共同文本", "val only"])
+    _write_jsonl(source / "test.jsonl", ["test only"])
+    config = {"datasets": [{
+        "name": "sample", "path": "source", "domain": "zh_web",
+        "quality_rules": {"max_replacement_ratio": 0},
+        "split_files": {"train": "train.jsonl", "val": "val.jsonl", "test": "test.jsonl"},
+    }]}
+    [manifest] = convert_datasets(config, tmp_path, tmp_path / "output")
+    dataset = tmp_path / "output" / "sample"
+    rows = pq.read_table(dataset / "train" / "part-00000.parquet").to_pylist()
+    assert len(rows) == 2
+    assert all(row["sample_id"] and row["source_id"] and row["normalized_sha256"] for row in rows)
+    assert {row["domain"] for row in rows} == {"zh_web"}
+    assert {row["source_file"] for row in rows} == {"train.jsonl"}
+    rejections = [json.loads(line) for line in (dataset / "rejections.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rejections) == 2
+    assert {reason for entry in rejections for reason in entry["reason_codes"]} == {"reader_error", "max_replacement_ratio"}
+    assert manifest["quality_report"]["rows_rejected"] == 2
+    assert manifest["quality_report"]["by_domain"]["zh_web"]["rows_accepted"] == 5
+    assert manifest["quality_report"]["by_source"]["train.jsonl"]["rows_rejected"] == 2
+    assert manifest["quality_report"]["by_split"]["train"]["rows_rejected"] == 2
+    repeats = [json.loads(line) for line in (dataset / "exact_duplicates.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(repeats) == 1
+    assert repeats[0]["cross_split"] is True
+    assert repeats[0]["raw_exact"] is True
+    assert repeats[0]["first_split"] == "train"
+    assert verify_manifest(dataset)["verified_shards"] == 3
+    assert main(["verify", "--dataset-dir", str(dataset)]) == 0
+    with pytest.raises(ValueError, match="cross dataset splits"):
+        verify_manifest(dataset, reject_cross_split=True)
+    assert main(["verify", "--dataset-dir", str(dataset), "--reject-cross-split"]) == 1
+
+    [second] = convert_datasets(config, tmp_path, tmp_path / "output2")
+    second_rows = pq.read_table(tmp_path / "output2" / "sample" / "train" / "part-00000.parquet").to_pylist()
+    assert [row["sample_id"] for row in rows] == [row["sample_id"] for row in second_rows]
+    assert manifest["shard_integrity"] == second["shard_integrity"]
+
+    shard = dataset / "train" / "part-00000.parquet"
+    with shard.open("ab") as stream:
+        stream.write(b"tampered")
+    with pytest.raises(ValueError, match="integrity mismatch"):
+        verify_manifest(dataset)
+
+
+def test_quality_rules_are_explicit_and_validated(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    for split in ("train", "val", "test"):
+        _write_jsonl(source / f"{split}.jsonl", [split])
+    entry = {"name": "sample", "path": "source", "split_files": {
+        split: f"{split}.jsonl" for split in ("train", "val", "test")
+    }}
+    with pytest.raises(ValueError, match="quality_rules.min_chars"):
+        convert_datasets({"datasets": [{**entry, "quality_rules": {"min_chars": -1}}]}, tmp_path, tmp_path / "out")
+
+
+def test_near_duplicate_review_is_opt_in_bounded_and_does_not_remove_rows(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    first = "A detailed paragraph about a small brown fox running through the forest."
+    second = "A detailed paragraph about a small brown fox walking through the forest."
+    _write_jsonl(source / "train.jsonl", [first])
+    _write_jsonl(source / "val.jsonl", [second])
+    _write_jsonl(source / "test.jsonl", ["A very different long text about mathematics and proofs in a classroom."])
+    config = {"datasets": [{"name": "sample", "path": "source", "split_files": {
+        split: f"{split}.jsonl" for split in ("train", "val", "test")
+    }}]}
+    [manifest] = convert_datasets(config, tmp_path, tmp_path / "output")
+    directory = tmp_path / "output" / "sample"
+    assert not (directory / "near_duplicate_review.jsonl").exists()
+    report = near_duplicate_review(directory, threshold=0.5)
+    assert report["candidate_pairs"] >= 1
+    assert report["auto_removed"] == 0
+    assert report["manual_review_required"] is True
+    assert manifest["splits"]["train"]["rows"] == 1
+    with pytest.raises(ValueError, match="max_docs"):
+        near_duplicate_review(directory, max_docs=1)
+
+
+def test_exact_dedup_drop_prefers_validation_and_traces_rejections(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_jsonl(source / "train.jsonl", ["shared", "train only", "train only"])
+    _write_jsonl(source / "val.jsonl", ["shared", "val only"])
+    _write_jsonl(source / "test.jsonl", ["test only"])
+    entry = {"name": "sample", "path": "source", "duplicate_policy": "drop", "split_files": {
+        split: f"{split}.jsonl" for split in ("train", "val", "test")
+    }}
+    [manifest] = convert_datasets({"datasets": [entry], "rows_per_shard": 2}, tmp_path, tmp_path / "output")
+    directory = tmp_path / "output" / "sample"
+    assert manifest["quality_report"]["rows_after_quality_rules"] == 6
+    assert manifest["quality_report"]["rows_after_exact_dedup"] == 4
+    assert manifest["quality_report"]["exact_duplicates"]["dropped"] == 2
+    assert manifest["quality_report"]["by_split"]["train"]["rows_accepted"] == 1
+    assert manifest["quality_report"]["by_domain"]["general"]["rows_rejected"] == 2
+    assert manifest["rows_skipped"] == 2
+    assert manifest["files"][0]["rejection_splits"]["train"] == 2
+    assert manifest["splits"]["train"]["shards"] == ["train/part-00000.parquet"]
+    assert pq.read_table(directory / "train" / "part-00000.parquet")["text"].to_pylist() == ["train only"]
+    val_sample = pq.read_table(directory / "val" / "part-00000.parquet").to_pylist()[0]["sample_id"]
+    rejections = [json.loads(line) for line in (directory / "rejections.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rejections) == 2
+    assert all(row["reason_codes"] == ["normalized_exact_duplicate"] for row in rejections)
+    assert any(row["kept_sample_id"] == val_sample and row["split"] == "train" for row in rejections)
+    assert verify_manifest(directory)["status"] == "ok"
+
+    [audit] = convert_datasets({"datasets": [{**entry, "duplicate_policy": "audit"}], "rows_per_shard": 2}, tmp_path, tmp_path / "audit")
+    assert audit["quality_report"]["rows_accepted"] == 6
+    assert audit["cleaning_fingerprint"] != manifest["cleaning_fingerprint"]
+    with pytest.raises(ValueError, match="cross dataset splits"):
+        convert_datasets({"datasets": [{**entry, "duplicate_policy": "error_cross_split"}], "rows_per_shard": 2}, tmp_path, tmp_path / "blocked")
+    assert not (tmp_path / "blocked" / "sample").exists()
+
+
+def test_quality_summary_measures_domain_mix_before_and_after_filtering(tmp_path):
+    datasets = []
+    for domain, values in (("zh_web", ["a", "long text"]), ("code", ["print(1)"])):
+        source = tmp_path / domain
+        source.mkdir()
+        _write_jsonl(source / "train.jsonl", values)
+        _write_jsonl(source / "val.jsonl", [f"{domain} validation"])
+        _write_jsonl(source / "test.jsonl", [f"{domain} testing"])
+        datasets.append({"name": domain, "path": domain, "domain": domain, "split_files": {
+            split: f"{split}.jsonl" for split in ("train", "val", "test")
+        }})
+    output = tmp_path / "output"
+    convert_datasets({
+        "datasets": datasets,
+        "domain_quality_rules": {"zh_web": {"min_chars": 3}},
+    }, tmp_path, output)
+    summary = summarize_quality(output)
+    assert summary["totals"] == {
+        "rows_before_filter": 7, "rows_after_quality_rules": 6, "rows_after_exact_dedup": 6,
+    }
+    assert summary["domains"]["zh_web"]["share_before_filter"] == pytest.approx(4 / 7)
+    assert summary["domains"]["zh_web"]["share_after_quality_rules"] == pytest.approx(0.5)
+    assert main(["quality-summary", "--output-dir", str(output)]) == 0

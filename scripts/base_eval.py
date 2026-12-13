@@ -33,7 +33,7 @@ from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import load_model
 from nanochat.core_eval import evaluate_task
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
-from nanochat.dataset import DATASET_SPLITS, add_dataset_path_argument
+from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_path_argument
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
@@ -139,6 +139,18 @@ def main():
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
+    parser.add_argument('--packing-buffer-size', type=int, default=1000, help='Best-Fit buffer size for the BPB protocol')
+    parser.add_argument('--token-cache-dir', action='append', help='verified offline Token cache; repeat once per --dataset-path')
+    parser.add_argument('--bad-sample-policy', choices=('error', 'skip'), default=None,
+                        help='invalid row policy for BPB (default: saved training policy)')
+    parser.add_argument('--max-document-chars', type=int, default=None,
+                        help='optional pre-tokenization character limit for BPB')
+    parser.add_argument('--max-document-tokens', type=int, default=None,
+                        help='optional encoded document length limit for BPB')
+    parser.add_argument('--independent-documents', action=argparse.BooleanOptionalAction, default=None,
+                        help='BPB document boundary policy (default: saved training policy)')
+    parser.add_argument('--reset-document-positions', action=argparse.BooleanOptionalAction, default=None,
+                        help='experimental BPB RoPE position policy (default: saved training policy)')
     parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
     args = parser.parse_args()
 
@@ -150,6 +162,8 @@ def main():
         parser.error(f"Invalid eval modes: {invalid}. Valid: {valid_modes}")
     if args.split and 'bpb' not in eval_modes:
         parser.error('--split requires BPB evaluation')
+    if args.packing_buffer_size <= 0 or args.device_batch_size <= 0:
+        parser.error('--packing-buffer-size and --device-batch-size must be positive')
 
     # Distributed / precision setup
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type
@@ -161,6 +175,25 @@ def main():
         allow_unverified_tokenizer=args.allow_unverified_tokenizer,
     )
     sequence_len = meta["model_config"]["sequence_len"]
+    if args.independent_documents is None:
+        args.independent_documents = bool(meta.get("training_policy", {}).get(
+            "independent_documents", meta.get("user_config", {}).get("independent_documents", False)
+        ))
+    if args.reset_document_positions is None:
+        args.reset_document_positions = bool(meta.get("training_policy", {}).get(
+            "reset_document_positions", meta.get("user_config", {}).get("reset_document_positions", False)
+        ))
+    if args.reset_document_positions and not args.independent_documents:
+        parser.error('--reset-document-positions requires --independent-documents')
+    saved_data_policy = meta.get('user_config', {})
+    if args.bad_sample_policy is None:
+        args.bad_sample_policy = saved_data_policy.get('bad_sample_policy') or 'error'
+    for option in ('max_document_chars', 'max_document_tokens'):
+        if getattr(args, option) is None:
+            setattr(args, option, saved_data_policy.get(option))
+        value = getattr(args, option)
+        if value is not None and value <= 0:
+            parser.error(f'--{option.replace("_", "-")} must be positive')
     model_name = f"base_model (step {meta['step']})"
     model_slug = f"base_model_{meta['step']:06d}"
 
@@ -209,6 +242,19 @@ def main():
 
     # --- BPB evaluation ---
     if 'bpb' in eval_modes:
+        data_directories = list(_dataset_directories(args.dataset_path))
+        if args.token_cache_dir:
+            if len(args.token_cache_dir) != len(data_directories):
+                parser.error('Provide one --token-cache-dir for each dataset directory.')
+            token_cache_bindings = list(zip(data_directories, args.token_cache_dir))
+            if args.max_document_chars is not None:
+                parser.error('--max-document-chars cannot be used with offline Token cache')
+        else:
+            token_cache_bindings = None
+            from data.parquet.quality import verify_manifest
+            for directory in data_directories:
+                if (directory / "manifest.json").is_file():
+                    verify_manifest(directory)
         token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
         print0("\n" + "="*80)
         print0("BPB Evaluation")
@@ -219,14 +265,25 @@ def main():
             args.split_tokens = (args.split_tokens // tokens_per_step) * tokens_per_step
             print0(f"Adjusted split_tokens to {args.split_tokens} (must be divisible by {tokens_per_step})")
         steps = args.split_tokens // tokens_per_step
+        if steps <= 0:
+            parser.error(f"--split-tokens must be at least {tokens_per_step} for the current batch and world size.")
+        print0(f"BPB document policy: {'independent' if args.independent_documents else 'legacy causal'}")
+        print0(f"BPB RoPE position policy: {'reset per document' if args.reset_document_positions else 'continuous'}")
+        print0(f"BPB packing buffer: {args.packing_buffer_size}")
 
         splits = (args.split,) if args.split else ("train", "val")
         for split_name in splits:
             loader = tokenizing_distributed_data_loader_bos_bestfit(
                 tokenizer, args.device_batch_size, sequence_len, split_name, device=device,
-                data_dir=args.dataset_path,
+                data_dir=args.dataset_path, independent_documents=args.independent_documents,
+                buffer_size=args.packing_buffer_size,
+                token_cache_bindings=token_cache_bindings,
+                bad_sample_policy=args.bad_sample_policy,
+                max_document_chars=args.max_document_chars,
+                max_document_tokens=args.max_document_tokens,
             )
-            bpb = evaluate_bpb(model, loader, steps, token_bytes)
+            bpb = evaluate_bpb(model, loader, steps, token_bytes,
+                               reset_document_positions=args.reset_document_positions)
             bpb_results[split_name] = bpb
             print0(f"{split_name} bpb: {bpb:.6f}")
 

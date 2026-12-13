@@ -20,7 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
-from nanochat.flash_attention import flash_attn, resolve_attention_backend
+from nanochat.flash_attention import flash_attn, resolve_attention_backend, check_cached_attention_backend
 from nanochat.optim import MuonAdamW
 
 @dataclass
@@ -79,7 +79,7 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None, document_ids=None):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
@@ -106,6 +106,7 @@ class CausalSelfAttention(nn.Module):
             # Training: causal attention with optional sliding window
             y = flash_attn.flash_attn_func(
                 q, k, v, causal=True, window_size=window_size, backend=attention_backend,
+                document_ids=document_ids,
             )
         else:
             # Inference: use flash_attn_with_kvcache which handles cache management
@@ -147,8 +148,8 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config, layer_idx)
         self.mlp = MLP(config)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None):
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, attention_backend)
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None, document_ids=None):
+        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, attention_backend, document_ids)
         x = x + self.mlp(norm(x))
         return x
 
@@ -469,11 +470,24 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
+                document_ids=None, reset_document_positions=False):
         B, T = idx.size()
+        if reset_document_positions and document_ids is None:
+            raise ValueError("reset_document_positions requires document_ids.")
+        if kv_cache is not None and targets is not None:
+            raise ValueError("Cached forward is inference-only; targets must be None")
+        if document_ids is not None:
+            if kv_cache is not None:
+                raise ValueError("document_ids are supported for full-sequence training/evaluation only.")
+            if document_ids.shape != idx.shape or document_ids.device != idx.device:
+                raise ValueError("document_ids must match the shape and device of idx.")
+            if document_ids.dtype not in (torch.int32, torch.int64):
+                raise TypeError("document_ids must have an integer dtype.")
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
-        assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
+        if T < 1:
+            raise ValueError("Input must contain at least one token")
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
         attention_backend = self._attention_backend
@@ -481,8 +495,44 @@ class GPT(nn.Module):
             head_dim = self.config.n_embd // self.config.n_head
             attention_backend = resolve_attention_backend(idx.device, self.cos.dtype, head_dim)
         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        T0 = 0 if kv_cache is None else kv_cache.get_pos()
+        T0 = 0
+        if kv_cache is not None:
+            T0 = kv_cache.validate_layout()
+            head_dim = self.config.n_embd // self.config.n_head
+            if (kv_cache.n_layers != self.config.n_layer or kv_cache.batch_size != B
+                    or kv_cache.n_heads != self.config.n_kv_head or kv_cache.head_dim != head_dim
+                    or kv_cache.k_cache.device != idx.device or kv_cache.k_cache.dtype != COMPUTE_DTYPE):
+                raise ValueError("KV cache is incompatible with this model and input")
+            prev = kv_cache.prev_embedding
+            if T0 == 0:
+                if prev is not None:
+                    raise ValueError("Empty KV cache must not have prev_embedding")
+            elif (prev is None or prev.shape != (B, 1, self.config.n_embd)
+                    or prev.device != idx.device or prev.dtype != COMPUTE_DTYPE):
+                raise ValueError("Non-empty KV cache has invalid prev_embedding")
+            kv_cache.check_capacity(T)
+            for window_size in self.window_sizes:
+                check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
+        if T0 + T > self.cos.size(1):
+            raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        if reset_document_positions:
+            # Each packed document starts its RoPE positions at zero. Together
+            # with the attention and Smear boundaries, this makes a document's
+            # representation independent of where Best Fit placed it in a row.
+            positions = torch.arange(T, device=idx.device)
+            starts = torch.cat((
+                torch.ones((B, 1), dtype=torch.bool, device=idx.device),
+                document_ids[:, 1:] != document_ids[:, :-1],
+            ), dim=1)
+            last_start = torch.cummax(
+                torch.where(starts, positions.unsqueeze(0), 0), dim=1,
+            ).values
+            local_positions = positions.unsqueeze(0) - last_start
+            cos_sin = (
+                self.cos[0, local_positions, 0, :].unsqueeze(2),
+                self.sin[0, local_positions, 0, :].unsqueeze(2),
+            )
 
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
@@ -494,19 +544,17 @@ class GPT(nn.Module):
             # Training / naive generate: full sequence available, use fast slice
             assert T > 1, "Training forward pass should have T > 1"
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
+            if document_ids is not None:
+                gate = gate * (document_ids[:, 1:] == document_ids[:, :-1]).unsqueeze(-1)
             x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
             # KV cache inference: read prev embedding from cache, store current for next step
             x_pre_smear = kv_cache.prev_embedding
+            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
+            first = x[:, :1] if x_pre_smear is None else x[:, :1] + gate[:, :1] * x_pre_smear
+            x_smear = torch.cat([first, x[:, 1:] + gate[:, 1:] * x[:, :-1]], dim=1)
             kv_cache.prev_embedding = x[:, -1:, :]
-            if T > 1:
-                # Prefill: apply smear to positions 1+, same as training
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-                x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
-            elif x_pre_smear is not None:
-                # Decode: single token, use cached prev embedding
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
-                x = x + gate * x_pre_smear
+            x = x_smear
 
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
@@ -516,7 +564,7 @@ class GPT(nn.Module):
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, attention_backend)
+            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, attention_backend, document_ids)
             if i == backout_layer:
                 x_backout = x
         # Subtract mid-layer residual to remove low-level features before logit projection

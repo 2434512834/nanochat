@@ -157,6 +157,44 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
 
+def _segmented_sdpa_attention(q, k, v, document_ids, window_size):
+    """Causal SDPA whose keys are restricted to the query's packed document."""
+    batch_size, sequence_length, query_heads, _ = q.shape
+    if k.size(1) != sequence_length or v.size(1) != sequence_length:
+        raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
+    if document_ids.shape != (batch_size, sequence_length) or document_ids.device != q.device:
+        raise ValueError("document_ids must match the query batch, length, and device.")
+    if document_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("document_ids must have an integer dtype.")
+
+    # A query can see only earlier positions of its own document. This also
+    # handles a BOS at the first position of a newly packed document.
+    positions = torch.arange(sequence_length, device=q.device)
+    query_positions = positions[:, None]
+    key_positions = positions[None, :]
+    visible = key_positions <= query_positions
+    left = window_size[0]
+    if left >= 0:
+        visible = visible & (query_positions - key_positions <= left)
+    # Derive segments from transitions rather than comparing raw IDs: even a
+    # caller that reuses an ID later in the row cannot reconnect documents.
+    boundaries = torch.cat((
+        torch.zeros((batch_size, 1), dtype=torch.int32, device=q.device),
+        (document_ids[:, 1:] != document_ids[:, :-1]).to(torch.int32),
+    ), dim=1)
+    segments = torch.cumsum(boundaries, dim=1)
+    visible = visible.unsqueeze(0) & (
+        segments[:, :, None] == segments[:, None, :]
+    )
+
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    output = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=visible.unsqueeze(1),
+        enable_gqa=query_heads != k.size(1),
+    )
+    return output.transpose(1, 2)
+
+
 def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa):
     """Run the fused PyTorch FlashAttention-2 kernel, including cached decode."""
     query_length = q.size(2)
@@ -189,10 +227,61 @@ def _pytorch_attention(q, k, v, causal, window_size, backend):
     return output.transpose(1, 2)
 
 
+def check_cached_attention_backend(backend, query_len, key_len, window_size, causal=True):
+    """Reject cached-attention modes that a selected backend cannot execute."""
+    if not causal or not isinstance(window_size, tuple) or len(window_size) != 2:
+        raise ValueError("Cached attention requires causal=True and window_size=(left, 0)")
+    left, right = window_size
+    if isinstance(left, bool) or not isinstance(left, int) or left < -1 or right != 0:
+        raise ValueError("Cached attention requires window_size=(left, 0), left >= -1")
+    if backend.name == TORCH_FA2.name and query_len > 1 and 0 <= left < key_len - 1:
+        raise RuntimeError("fa2-torch requires full attention for multi-token queries. Use --window-pattern=L.")
+
+
+def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
+                               causal, window_size, backend):
+    """Validate the complete request before any backend can modify the cache."""
+    if q.ndim != 4 or k_cache.ndim != 4 or v_cache.ndim != 4:
+        raise ValueError("Q and KV cache must be four-dimensional")
+    if k_cache.shape != v_cache.shape or q.size(0) != k_cache.size(0) or q.size(3) != k_cache.size(3):
+        raise ValueError("Q and KV cache dimensions are incompatible")
+    if (q.size(0) < 1 or q.size(1) < 1 or q.size(2) < 1
+            or k_cache.size(2) < 1 or q.size(2) % k_cache.size(2)):
+        raise ValueError("Invalid query length or grouped-query head dimensions")
+    if (q.device != k_cache.device or v_cache.device != k_cache.device
+            or q.dtype != k_cache.dtype or v_cache.dtype != k_cache.dtype):
+        raise ValueError("Q, K and V cache device/dtype must match")
+    batch = q.size(0)
+    if (cache_seqlens is None or cache_seqlens.shape != (batch,)
+            or cache_seqlens.dtype != torch.int32 or cache_seqlens.device != q.device):
+        raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
+    pos = int(cache_seqlens[0].item())
+    if not bool(torch.all(cache_seqlens == pos)) or not 0 <= pos <= k_cache.size(1):
+        raise ValueError("Cache positions must be equal and within capacity")
+    if (k is None) != (v is None):
+        raise ValueError("K and V must be provided together")
+    new_len = 0 if k is None else k.size(1)
+    if new_len:
+        expected = (batch, q.size(1), k_cache.size(2), q.size(3))
+        if (k.shape != expected or v.shape != expected or k.device != q.device or v.device != q.device
+                or k.dtype != q.dtype or v.dtype != q.dtype):
+            raise ValueError("New K and V must match query length and cache dimensions")
+    elif k is not None:
+        raise ValueError("New K and V must contain at least one token")
+    elif q.size(1) != 1 or pos == 0:
+        raise ValueError("Read-only cache queries require one token and a non-empty cache")
+    end_pos = pos + new_len
+    if end_pos > k_cache.size(1):
+        raise ValueError(f"KV cache capacity exceeded: pos={pos}, new={new_len}, capacity={k_cache.size(1)}")
+    check_cached_attention_backend(backend, q.size(1), end_pos, window_size, causal)
+    return pos, end_pos
+
+
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
-def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None):
+def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None,
+                    document_ids=None):
     """
     Flash Attention for training (no KV cache).
 
@@ -200,10 +289,17 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
         q, k, v: Tensors of shape (B, T, H, D)
         causal: Whether to use causal masking
         window_size: (left, right) sliding window. -1 means unlimited.
+        document_ids: Optional B x T packed-document identifiers. When supplied,
+            causal attention is isolated by document using SDPA's explicit mask.
+            This may use more memory and a slower kernel than unmasked FA2/FA3.
 
     Returns:
         Output tensor of shape (B, T, H, D)
     """
+    if document_ids is not None:
+        if not causal:
+            raise ValueError("Document-isolated attention currently requires causal=True.")
+        return _segmented_sdpa_attention(q, k, v, document_ids, window_size)
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     if backend.implementation is not None:
@@ -213,7 +309,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
-                            causal=False, window_size=(-1, -1), *, backend=None):
+                            causal=True, window_size=(-1, 0), *, backend=None):
     """
     Flash Attention with KV cache for inference.
 
@@ -232,6 +328,9 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     """
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
+    pos, end_pos = _validate_cached_attention(
+        q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size, backend,
+    )
     if backend.implementation is not None:
         return backend.implementation.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
@@ -239,16 +338,12 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         )
 
     # The PyTorch implementations manage the KV cache explicitly.
-    T_new = q.size(1)
-    pos = cache_seqlens[0].item()  # assume uniform position across batch
-
     # Insert new k, v into cache (in-place, matching FA3 behavior)
     if k is not None and v is not None:
-        k_cache[:, pos:pos+T_new, :, :] = k
-        v_cache[:, pos:pos+T_new, :, :] = v
+        k_cache[:, pos:end_pos, :, :] = k
+        v_cache[:, pos:end_pos, :, :] = v
 
     # Get full cache up to current position + new tokens
-    end_pos = pos + T_new
     k_full = k_cache[:, :end_pos, :, :]
     v_full = v_cache[:, :end_pos, :, :]
 

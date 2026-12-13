@@ -1,0 +1,343 @@
+"""Bounded, testable conversation packing for supervised fine tuning.
+
+The logical identity of an example is its index in the task mixture. Repeated
+mixture entries are therefore distinct training examples even when their text is
+identical. In epoch mode each index belongs to exactly one rank and is fetched
+once; the packing buffer never reads into the next epoch.
+"""
+
+from collections import Counter
+from dataclasses import dataclass
+import random
+
+
+class OversizedConversationError(ValueError):
+    """A source record exceeds the configured pre-tokenization character cap."""
+
+
+def resolve_sft_value(explicit_value, fallback, source, saved_resume_config=None, key=None):
+    """Resolve a CLI value, including effective values saved in an SFT checkpoint."""
+    if explicit_value is not None:
+        return explicit_value
+    if saved_resume_config is not None:
+        if key not in saved_resume_config:
+            raise ValueError(f"SFT resume configuration is missing {key}")
+        return saved_resume_config[key]
+    return source if source is not None else fallback
+
+
+def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac):
+    """Nonnegative schedule evaluated at committed progress in [0, 1]."""
+    if not 0 <= warmup_ratio <= 1 or not 0 <= warmdown_ratio <= 1:
+        raise ValueError("SFT schedule ratios must be in [0, 1]")
+    if warmup_ratio + warmdown_ratio > 1 or final_lr_frac < 0:
+        raise ValueError("SFT schedule needs nonoverlapping phases and nonnegative final LR")
+    progress = min(max(progress, 0.0), 1.0)
+    if progress < warmup_ratio:
+        return (progress + 1e-8) / warmup_ratio
+    if progress <= 1.0 - warmdown_ratio or warmdown_ratio == 0:
+        return 1.0
+    decay = (progress - (1.0 - warmdown_ratio)) / warmdown_ratio
+    return 1.0 + decay * (final_lr_frac - 1.0)
+
+
+def effective_token_scale(world_size, global_targets):
+    """Scale local summed loss before an AVG gradient all-reduce."""
+    if world_size < 1 or global_targets < 1:
+        raise ValueError("Global effective target count must be positive")
+    return world_size / global_targets
+
+
+def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
+                             fp16, optimizer_groups):
+    """Reject a resume that would replay a different stream or optimizer policy."""
+    if not isinstance(state, dict) or state.get("format_version") != 2:
+        raise ValueError("SFT checkpoint has no supported resumable training state")
+    if state.get("step") != step:
+        raise ValueError("SFT checkpoint step and loader state disagree")
+    if state.get("data_fingerprint") != data_fingerprint:
+        raise ValueError("SFT training data changed since the checkpoint")
+    if state.get("config") != config:
+        raise ValueError("SFT training configuration or distributed layout differs")
+    if state.get("optimizer_groups") != optimizer_groups:
+        raise ValueError("SFT optimizer group policy differs from the checkpoint")
+    if fp16 and not state.get("scaler_state"):
+        raise ValueError("SFT FP16 checkpoint is missing GradScaler state")
+    rank_states = state.get("rank_states")
+    if not isinstance(rank_states, list) or len(rank_states) != world_size:
+        raise ValueError("SFT checkpoint has incomplete per-rank loader states")
+    if any(not isinstance(item, dict) or not all(
+        key in item for key in (
+            "packer", "backward_counts", "committed_counts",
+            "task_target_counts", "source_target_counts",
+        )
+    ) for item in rank_states):
+        raise ValueError("SFT checkpoint has malformed per-rank loader states")
+    return rank_states
+
+
+@dataclass
+class PackedBatch:
+    rows: list[list[int]]
+    masks: list[list[int]]
+    item_ids: tuple[int, ...]
+    epoch_ids: tuple[int, ...]
+    item_target_counts: tuple[int, ...]
+    document_ids: list[list[int]]
+
+
+class ConversationPacker:
+    def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
+                 rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
+                 source_info=None):
+        if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
+            raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
+        if not 0 <= rank < world_size:
+            raise ValueError("SFT rank must be in [0, world_size)")
+        self.dataset = dataset
+        self.render = render
+        self.source_info = source_info or (lambda index: {"logical_index": index})
+        self.bos_token = bos_token
+        self.row_capacity = row_capacity
+        self.batch_size = batch_size
+        self.rank = rank
+        self.world_size = world_size
+        self.buffer_size = buffer_size
+        self.repeat = repeat
+        self.seed = seed
+        self.epoch = 0
+        self.epoch_position = 0
+        self._epoch_valid_count = 0
+        self._empty_epoch_reported = False
+        self._emit_empty = False
+        self._local_order = self._make_local_order() if repeat else None
+        self.cursor = rank
+        self.buffer = []
+        self.rejected = Counter()
+        self.rejection_records = []
+        self.read_counts = Counter()
+        self.packed_counts = Counter()
+        self.input_tokens = 0
+        self.padding_tokens = 0
+        self.padding_input_tokens = 0
+        self.supervised_targets = 0
+        self.cropped_tokens = 0
+        self.emitted_batches = 0
+        self.emitted = 0
+        self.fetched = 0
+        self._bad_cycle = 0
+
+    def __iter__(self):
+        return self
+
+    def _record_rejection(self, epoch, index, reason):
+        self.rejected[reason] += 1
+        self.rejection_records.append({
+            "epoch": epoch,
+            "logical_id": index,
+            "reason": reason,
+            "source": self.source_info(index),
+        })
+
+    def _make_local_order(self):
+        order = list(range(len(self.dataset)))
+        random.Random(self.seed + self.epoch).shuffle(order)
+        return order[self.rank::self.world_size]
+
+    def _fill(self):
+        size = len(self.dataset)
+        while len(self.buffer) < self.buffer_size:
+            if self.repeat:
+                if not self._local_order:
+                    self._emit_empty = True
+                    return
+                if self.epoch_position >= len(self._local_order):
+                    if self.buffer:
+                        return
+                    if self._epoch_valid_count == 0 and not self._empty_epoch_reported:
+                        self._empty_epoch_reported = True
+                        self._emit_empty = True
+                        return
+                    self.epoch += 1
+                    self.epoch_position = 0
+                    self._epoch_valid_count = 0
+                    self._empty_epoch_reported = False
+                    self._local_order = self._make_local_order()
+                index = self._local_order[self.epoch_position]
+                self.epoch_position += 1
+                item_epoch = self.epoch
+            else:
+                if self.cursor >= size:
+                    return
+                index = self.cursor
+                self.cursor += self.world_size
+                item_epoch = 0
+            self.fetched += 1
+            self.read_counts[index] += 1
+            try:
+                conversation = self.dataset[index]
+            except (AssertionError, IndexError, KeyError, TypeError):
+                conversation = None
+                reason = "invalid_example"
+            else:
+                reason = "empty"
+            if conversation is None:
+                self._record_rejection(item_epoch, index, reason)
+                self._bad_cycle += 1
+            else:
+                try:
+                    rendered = self.render(conversation)
+                except OversizedConversationError:
+                    rendered = None
+                    reason = "character_limit"
+                except (AssertionError, IndexError, KeyError, TypeError, ValueError):
+                    rendered = None
+                    reason = "invalid_conversation"
+                else:
+                    reason = "no_complete_reply"
+                if rendered is None:
+                    self._record_rejection(item_epoch, index, reason)
+                    self._bad_cycle += 1
+                else:
+                    if len(rendered) == 2:
+                        ids, mask = rendered
+                        cropped = 0
+                    else:
+                        ids, mask, cropped = rendered
+                    if len(ids) > self.row_capacity:
+                        self._record_rejection(item_epoch, index, "overlong")
+                        self._bad_cycle += 1
+                    elif len(ids) < 2 or len(ids) != len(mask) or mask[0] or not any(mask[1:]):
+                        self._record_rejection(item_epoch, index, "zero_target")
+                        self._bad_cycle += 1
+                    else:
+                        self.buffer.append((item_epoch, index, ids, mask))
+                        self._epoch_valid_count += 1
+                        self.cropped_tokens += cropped
+                        self._bad_cycle = 0
+
+    def __next__(self):
+        rows, masks, doc_rows, item_ids, epoch_ids, item_target_counts = [], [], [], [], [], []
+        batch_input_tokens = batch_padding_tokens = batch_padding_input_tokens = batch_targets = 0
+        active_epoch = None
+        for _ in range(self.batch_size):
+            row, mask_row, doc_row = [], [], []
+            while len(row) < self.row_capacity:
+                if self._emit_empty:
+                    break
+                self._fill()
+                if self._emit_empty:
+                    break
+                if self.repeat and active_epoch is not None and self.buffer and self.buffer[0][0] != active_epoch:
+                    break
+                remaining = self.row_capacity - len(row)
+                best = max(
+                    (i for i, (_, _, ids, _) in enumerate(self.buffer) if len(ids) <= remaining),
+                    key=lambda i: len(self.buffer[i][2]), default=None,
+                )
+                if best is None:
+                    break
+                item_epoch, index, ids, mask = self.buffer.pop(best)
+                active_epoch = item_epoch
+                document = len(item_ids)
+                row.extend(ids)
+                mask_row.extend(mask)
+                doc_row.extend([document] * len(ids))
+                item_ids.append(index)
+                epoch_ids.append(item_epoch)
+                item_target_counts.append(sum(mask[1:]))
+                self.emitted += 1
+                self.packed_counts[index] += 1
+            real_length = len(row)
+            missing = self.row_capacity - real_length
+            if missing:
+                row.extend([self.bos_token] * missing)
+                mask_row.extend([0] * missing)
+                doc_row.extend([-1] * missing)
+            rows.append(row)
+            masks.append(mask_row)
+            doc_rows.append(doc_row)
+            batch_input_tokens += min(real_length, self.row_capacity - 1)
+            batch_padding_tokens += missing
+            batch_padding_input_tokens += max(self.row_capacity - 1 - real_length, 0)
+            batch_targets += sum(mask_row[1:])
+        if not item_ids and not self.repeat:
+            raise StopIteration
+        self._emit_empty = False
+        self.input_tokens += batch_input_tokens
+        self.padding_tokens += batch_padding_tokens
+        self.padding_input_tokens += batch_padding_input_tokens
+        self.supervised_targets += batch_targets
+        self.emitted_batches += 1
+        if sum(item_target_counts) != batch_targets:
+            raise RuntimeError("SFT per-item supervision counts disagree with final targets")
+        return PackedBatch(rows, masks, tuple(item_ids), tuple(epoch_ids),
+                           tuple(item_target_counts), doc_rows)
+
+    def state_dict(self):
+        """State needed to resume at a committed batch boundary."""
+        return {
+            "dataset_size": len(self.dataset),
+            "rank": self.rank,
+            "world_size": self.world_size,
+            "row_capacity": self.row_capacity,
+            "batch_size": self.batch_size,
+            "buffer_size": self.buffer_size,
+            "repeat": self.repeat,
+            "seed": self.seed,
+            "epoch": self.epoch,
+            "epoch_position": self.epoch_position,
+            "epoch_valid_count": self._epoch_valid_count,
+            "empty_epoch_reported": self._empty_epoch_reported,
+            "emit_empty": self._emit_empty,
+            "cursor": self.cursor,
+            "buffer": [(e, i, list(ids), list(mask)) for e, i, ids, mask in self.buffer],
+            "rejected": dict(self.rejected),
+            "rejection_records": list(self.rejection_records),
+            "read_counts": dict(self.read_counts),
+            "packed_counts": dict(self.packed_counts),
+            "input_tokens": self.input_tokens,
+            "padding_tokens": self.padding_tokens,
+            "padding_input_tokens": self.padding_input_tokens,
+            "supervised_targets": self.supervised_targets,
+            "cropped_tokens": self.cropped_tokens,
+            "emitted_batches": self.emitted_batches,
+            "emitted": self.emitted,
+            "fetched": self.fetched,
+            "bad_cycle": self._bad_cycle,
+        }
+
+    def load_state_dict(self, state):
+        expected = {
+            "dataset_size": len(self.dataset),
+            "rank": self.rank,
+            "world_size": self.world_size,
+            "row_capacity": self.row_capacity,
+            "batch_size": self.batch_size,
+            "buffer_size": self.buffer_size,
+            "repeat": self.repeat,
+            "seed": self.seed,
+        }
+        if any(state.get(key) != value for key, value in expected.items()):
+            raise ValueError("SFT packing state does not match this dataset or distributed layout")
+        self.cursor = state["cursor"]
+        self.epoch = state["epoch"]
+        self.epoch_position = state["epoch_position"]
+        self._epoch_valid_count = state["epoch_valid_count"]
+        self._empty_epoch_reported = state["empty_epoch_reported"]
+        self._emit_empty = state["emit_empty"]
+        self._local_order = self._make_local_order() if self.repeat else None
+        self.buffer = [(e, i, list(ids), list(mask)) for e, i, ids, mask in state["buffer"]]
+        self.rejected = Counter(state["rejected"])
+        self.rejection_records = list(state["rejection_records"])
+        self.read_counts = Counter({int(k): v for k, v in state["read_counts"].items()})
+        self.packed_counts = Counter({int(k): v for k, v in state["packed_counts"].items()})
+        self.input_tokens = state["input_tokens"]
+        self.padding_tokens = state["padding_tokens"]
+        self.padding_input_tokens = state["padding_input_tokens"]
+        self.supervised_targets = state["supervised_targets"]
+        self.cropped_tokens = state["cropped_tokens"]
+        self.emitted_batches = state["emitted_batches"]
+        self.emitted = state["emitted"]
+        self.fetched = state["fetched"]
+        self._bad_cycle = state["bad_cycle"]
