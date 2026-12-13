@@ -75,6 +75,7 @@ def _bind_attention_in_disposable_worker(model: GPT, device: torch.device,
     backend, report = resolve_preflighted_attention_backend(
         device, model.cos.dtype, head_dim, model.config.n_head,
         model.config.n_kv_head, model.window_sizes, requested=requested_backend,
+        sequence_len=model.config.sequence_len,
     )
     model._attention_backend = backend
     model.attention_preflight = report

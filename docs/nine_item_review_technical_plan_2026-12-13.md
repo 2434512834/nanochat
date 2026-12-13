@@ -1,18 +1,18 @@
 # 九项优化复核与实施方案
 
-日期：2026-12-13（Asia/Shanghai）。本文是实施设计及验收清单，不代表九项已经完成。
+初稿：2026-12-13；复核修订：2026-12-14（Asia/Shanghai）。本文是实施设计及验收清单，不代表九项已经完成。
 
 ## 1. 基线与核查结论
 
-公开仓库 [`2434512834/nanochat` 的 `main`](https://github.com/2434512834/nanochat/commit/1016a54bc2af76edcb56c953ec07b5ed9b68818e) 在本次核查时指向 `1016a54bc2af76edcb56c953ec07b5ed9b68818e`。本地 `D:\Python\nanochat` 的 `HEAD` 为 `92d63d4`，`origin` 指向 `karpathy/nanochat`，并有大量未提交文件。公开仓库和本地工作树是不同的 Git 基线；实施与测试以所选代码快照为准，不混用两者的行号或通过记录。Python 项目在 WSL Linux 下运行。
+本次按附件指定的公开仓库 [`2434512834/nanochat` 固定提交](https://github.com/2434512834/nanochat/commit/1016a54bc2af76edcb56c953ec07b5ed9b68818e) `1016a54bc2af76edcb56c953ec07b5ed9b68818e` 复核，不依赖 `main` 之后是否移动。本地 `D:\Python\nanochat` 的 `HEAD` 为 `92d63d4`，`origin` 指向 `karpathy/nanochat`，并有大量未提交文件。公开仓库和本地工作树是不同的 Git 基线；实施与测试以所选代码快照为准，不混用两者的行号或通过记录。Python 项目在 WSL Linux 下运行。
 
-第二份附件的技术判断总体成立；“85%”是主观评分，且审查者明确没有读过本地这份方案，不能当作本方案的逐条验收。它提出的多数要求已在前一版方案中，以下保留已有实现并补齐可验证的边界。原第 1 项“独立 SIGINT/SIGTERM 优化项目”维持拒绝，安全退出并入现有训练中断主项目。
+此前审查的大部分技术判断成立；新一轮审查指出的 SFT 信号缺口、已有 RNG 与训练搜索边界也与代码相符，且已是本方案的实施前提。新审查唯独混淆了两处同名参数：`tokenizer.render_for_completion(max_tokens=...)` 控制**输入 Prompt 截断**，`engine.generate_batch(max_tokens=...)` 控制**输出生成上限**；因此完整评测 Prompt 必须继续显式传 `max_tokens=None`。原第 1 项“独立 SIGINT/SIGTERM 优化项目”维持拒绝，安全退出并入现有训练中断主项目。
 
 | 项目 | 核查结果 | 需要做的事 |
 | --- | --- | --- |
 | SFT 信号退出 | SFT 未接入 `StopSignals`；Base 已接入。 | SFT 步边界协同停止、保存、故障演练；设置外部退出宽限。 |
 | 精确续训 | Base 与 SFT 已有真实新进程的两步轨迹对照；SFT 已保存并恢复每 rank 的 PyTorch CPU/CUDA、Python、NumPy RNG，但测试是 opt-in。 | 纳入正式门禁并扩充逐步输入、多步、随机性、多 rank、目标 GPU 验证。 |
-| Chat Eval 上下文 | 预检、生成和类别打分都使用默认 2048 Token 截断，并重复取题/渲染。 | 一次生成完整题目与 Token，校验后原样复用。 |
+| Chat Eval 上下文 | 预检、生成和类别打分都使用 Tokenizer 默认 2048 Token **输入截断**，并重复取题/渲染。 | 用 `render_for_completion(..., max_tokens=None)` 完整渲染一次，校验后原样复用；生成预算另由 Engine 控制。 |
 | BPB/CE 分母 | 当前 BPB 已使用普通 Token 原始字节长度、有效目标和跨 rank 原始量汇总。 | 写清指标契约，补原始分子/分母报告及跨入口逐 Token 测试。 |
 | 未见样本 | v1 的字母/数值范围、模板一同随 split 变化；`template_family` 含 split。 | v2 加单因素对照与按切片定义的重叠审计。不能把 v1 的不交检查当成语义隔离证明。 |
 | 固定 FLOPs 搜索 | 候选/预检存在，完整训练执行器与排名不存在。 | 复用 Base 训练，记录实际预算、优化日程与质量，隔离不完整结果。 |
@@ -36,11 +36,13 @@ Checkpoint Manager 已有同目录暂存、文件完整性校验、最后发布�
 
 运行清单另记 Git 提交与未提交源码快照、WSL/Python/PyTorch/CUDA/驱动版本、GPU 型号与数量、world size、dtype、attention backend、所有种子、命令行与生效配置。内容指纹和环境字段分开保存；环境变化默认标为不可直接比较，是否阻止恢复由兼容策略决定。训练前验证输入、恢复前重验兼容性、结束前重验未变化，并把 `run_id` 贯穿训练、评测、性能和搜索报告。验收是改动任一已声明题集、配置、分片或启动脚本都不能复用原试验身份，同时已有白名单文件能继续被原指纹识别。
 
+恢复前采用两层校验：先复用 Base/SFT 现有数据、Tokenizer、训练配置、world size 与优化器策略兼容性校验，再找到来源 Checkpoint 对应的 `run_records/<run_id>/<attempt_id>/manifest.json`，逐项对比 `source_fingerprint`、依赖锁、实际外部输入清单、数据/Tokenizer 指纹，以及影响数学轨迹的生效配置、dtype、后端、拓扑和种子。Checkpoint 元数据应绑定来源 Manifest 的摘要；来源记录缺失或任一精确重放必需字段不匹配时，拒绝 `exact_resume`，不得直接沿用旧 `run_id` 宣称同一轨迹。允许显式 `migration_resume` 时创建新 `run_id`，保留父 Checkpoint/旧运行身份与变更清单，并标记 `exact_replay_verified=false`。所有 rank 在进入首个训练窗口前得到相同的校验结论；只允许日志、报告路径等预声明的非数学配置差异。
+
 ## 3. P1：训练安全退出
 
 ### 3.1 SFT 信号状态机
 
-改动 `scripts/chat_sft.py`，复用 `nanochat/cooperative_stop.py`：
+**实施状态：尚未实现。** Base 已接入协同信号停止，SFT 已有检查点与每 rank RNG 保存，但 `scripts/chat_sft.py` 尚未接入 `StopSignals` 和跨 rank 统一退出决策。以下是新增实现，复用 `nanochat/cooperative_stop.py`：
 
 1. 在 `compute_init` 后安装 SIGINT/SIGTERM handler。handler 只设本地标志及信号名，不做 CUDA、分布式通信或文件写入。
 2. 所有 rank 在主循环顶部，以及验证/保存后开始下一累计窗口前，按相同顺序调用 `stop_requested_across_ranks`。收到信号时不再开始新更新。若信号到达累计窗口中间，尽可能完成该窗口；如果更新因故失败，不推进 step。
@@ -83,7 +85,7 @@ Checkpoint Manager 已有同目录暂存、文件完整性校验、最后发布�
 
 改 `scripts/chat_eval.py` 的生成和类别评测三处调用。建立单题结构 `{task_id, index, conversation, prompt_ids, prompt_sha256, prompt_len}`：
 
-1. 从任务对象读取一次完整 conversation，调用 `render_for_completion(..., max_tokens=None)` 一次。
+1. 从任务对象读取一次完整 conversation，调用 `render_for_completion(..., max_tokens=None)` 一次。这里的 `max_tokens` 是 **Tokenizer 输入截断上限**：默认 2048，传 `None` 则不在渲染时截断；它不是生成预算。生成预算独立使用 `max_new_tokens`，传给 Engine 的生成接口。
 2. 对同一份 `prompt_ids` 检查模型上下文；生成题使用 `prompt_len + max_new_tokens`，类别题检查候选打分所需的实际位置。
 3. 预检先确定全部选中题的有效性与总数；任一题超限，所有 rank 一致失败并列出题号。实际生成/打分直接复用缓存，不再次调用任务索引或渲染器。
 4. 将 Tokenizer SHA、模板版本、完整 prompt 长度与 Token 哈希、上下文策略、生成长度、停止标记、工具/历史模式写入逐题报告。大题集可按 rank 缓存本 rank 的题，跨 rank 汇总失败和计数，避免在每个 rank 重复保留全量内容。
@@ -178,4 +180,4 @@ FFN 搜索沿用同一执行器，冻结 depth/width/head dimension，只改变�
 | P3（依赖 P0–P2 的身份与评测契约） | 推理双计时模式、训练阶段诊断 | 正式吞吐不受额外诊断同步污染；CPU/GPU 时间标注正确；无 Profiler 稳态基线可复算 |
 | P4（依赖 P0–P3） | Base 联合结构与 FFN 搜索 | 固定协议、独立产物、失败隔离、完整训练资格、配对种子排名与封存测试 |
 
-此前对本地工作树运行的定向 WSL 测试（`data/tests/test_verifiable_tasks.py`、`tests/test_loss_eval.py`、`tests/test_chat_eval_report.py`、`tests/test_infer_bench.py`）为 **24 passed**。本次只复核并更新方案，没有重跑测试；该结果只说明既有用例通过，上表新增的故障、跨入口 Token、正交题组和双计时契约尚需实现与验收。
+此前对本地工作树运行的定向 WSL 测试（`data/tests/test_verifiable_tasks.py`、`tests/test_loss_eval.py`、`tests/test_chat_eval_report.py`、`tests/test_infer_bench.py`）为 **24 passed**。2026-12-14 在 WSL 单独执行 `tests/test_tokenizer.py -k preserve_long_fixed_eval_prompt`，结果 **1 passed**，验证 Tokenizer `max_tokens=None` 可保留长 Prompt。该结果只说明既有用例通过；上表新增的故障、跨入口 Token、正交题组和双计时契约尚需实现与验收。

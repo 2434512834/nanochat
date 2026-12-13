@@ -201,15 +201,17 @@ def test_disposable_gpu_worker_probes_directly_without_nested_process(monkeypatc
     calls = []
     report = {"selected": "sdpa", "windows": [[8, 0]]}
     model = SimpleNamespace(
-        config=SimpleNamespace(n_embd=128, n_head=2, n_kv_head=2),
+        config=SimpleNamespace(n_embd=128, n_head=2, n_kv_head=2, sequence_len=8),
         cos=SimpleNamespace(dtype=torch.bfloat16), window_sizes=[(8, 0)],
         _attention_backend=None, attention_preflight=None,
         configure_attention_backend=lambda *_args: (_ for _ in ()).throw(
             AssertionError("nested GPT.configure spawned a worker")),
     )
 
-    def direct_resolver(device, dtype, head_dim, n_head, n_kv_head, windows, requested):
-        calls.append((device, dtype, head_dim, n_head, n_kv_head, windows, requested))
+    def direct_resolver(device, dtype, head_dim, n_head, n_kv_head, windows,
+                        requested, sequence_len):
+        calls.append((device, dtype, head_dim, n_head, n_kv_head,
+                      windows, requested, sequence_len))
         return AttentionBackend("sdpa"), report
 
     monkeypatch.setattr("scripts.optimization_preflight_worker.resolve_preflighted_attention_backend",
@@ -221,7 +223,7 @@ def test_disposable_gpu_worker_probes_directly_without_nested_process(monkeypatc
     assert model._attention_backend.name == "sdpa"
     assert model.attention_preflight is report
     assert calls == [(torch.device("cuda:0"), torch.bfloat16, 64, 2, 2,
-                      [(8, 0)], "sdpa")]
+                      [(8, 0)], "sdpa", 8)]
 
 
 def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkeypatch):
@@ -235,6 +237,12 @@ def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkey
 
     monkeypatch.setattr("scripts.optimization_experiments.gpu_preflight", fake_probe)
     monkeypatch.setattr("scripts.optimization_experiments.torch.cuda.device_count", lambda: 1)
+    # The probe is synthetic; allow precision policy resolution when the CPU
+    # acceptance runner deliberately hides every real CUDA device.
+    monkeypatch.setattr("scripts.optimization_experiments.torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("scripts.optimization_experiments.torch.cuda.get_device_capability",
+                        lambda _device=None: (8, 9))
+    monkeypatch.setenv("NANOCHAT_DTYPE", "bfloat16")
     output = tmp_path / "report.json"
     assert experiments_main([
         "--depth", "1", "--aspect-ratio", "128", "--head-dim", "64",

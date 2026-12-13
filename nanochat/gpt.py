@@ -239,7 +239,7 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         self._attention_backend, self.attention_preflight = resolve_isolated_attention_backend(
             device, self.cos.dtype, head_dim, self.config.n_head, self.config.n_kv_head,
-            self.window_sizes, requested,
+            self.window_sizes, requested, sequence_len=self.config.sequence_len,
         )
         return self._attention_backend.name
 

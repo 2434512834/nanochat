@@ -93,6 +93,41 @@ def test_auto_wrapped_cuda_load_failure_does_not_retry(monkeypatch):
     assert visited == ["fa3"]
 
 
+def test_preflight_cached_chunk_stays_within_model_context(monkeypatch):
+    calls = []
+
+    def fake_forward(q, k, v, **_kwargs):
+        return q + k + v
+
+    def fake_cached(q, k_cache, v_cache, *, k, v, cache_seqlens, **_kwargs):
+        position = int(cache_seqlens[0].item())
+        calls.append((k_cache.size(1), position, q.size(1), k.size(1)))
+        k_cache[:, position:position + k.size(1)].copy_(k)
+        v_cache[:, position:position + v.size(1)].copy_(v)
+        return q
+
+    monkeypatch.setattr(fa_module, "flash_attn_func", fake_forward)
+    monkeypatch.setattr(fa_module, "flash_attn_with_kvcache", fake_cached)
+    fa2_torch = fa_module.AttentionBackend("fa2-torch")
+
+    assert fa_module.preflight_attention_backend(
+        fa2_torch, "cpu", torch.float32, 64, 1, 1, [(512, 0)],
+        sequence_len=512,
+    ) == [(512, 0)]
+    assert calls == [(9, 0, 8, 8), (9, 8, 1, 1)]
+    calls.clear()
+    assert fa_module.preflight_attention_backend(
+        fa2_torch, "cpu", torch.float32, 64, 1, 1, [(8, 0)],
+        sequence_len=8,
+    ) == [(8, 0)]
+    assert calls == [(8, 0, 7, 7), (8, 7, 1, 1)]
+    with pytest.raises(RuntimeError, match="full attention for multi-token"):
+        fa_module.preflight_attention_backend(
+            fa2_torch, "cpu", torch.float32, 64, 1, 1, [(128, 0)],
+            sequence_len=512,
+        )
+
+
 @pytest.fixture(params=["fa2", "fa3"])
 def compare_flash_with_sdpa(request):
     if not torch.cuda.is_available():

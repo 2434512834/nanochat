@@ -36,6 +36,7 @@ def probe(spec: dict) -> dict:
         backend, preflight = resolve_preflighted_attention_backend(
             device, dtype, spec["head_dim"], spec["n_head"],
             spec["n_kv_head"], windows, requested=name,
+            sequence_len=spec.get("sequence_len"),
         )
         if device.type == "cuda":
             torch.cuda.synchronize(device)

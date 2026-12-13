@@ -32,6 +32,7 @@ def test_cuda_parent_only_loads_backend_after_child_passes(monkeypatch):
 
     def child(spec, **_kwargs):
         calls.append(("worker", spec["backend"]))
+        assert spec["sequence_len"] == 512
         return {"status": "ok", "pid": 123, "checked_windows": [[8, 0]]}
 
     def load(_device, _dtype, _head_dim, requested):
@@ -44,6 +45,7 @@ def test_cuda_parent_only_loads_backend_after_child_passes(monkeypatch):
                         lambda *_args: pytest.fail("parent ran an Attention kernel probe"))
     backend, report = attention.resolve_isolated_attention_backend(
         "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="sdpa",
+        sequence_len=512,
     )
     assert backend.name == "sdpa"
     assert report["isolated"] is True
@@ -123,5 +125,25 @@ def test_gpt_configures_sdpa_from_a_real_isolated_cuda_probe():
     assert model.attention_preflight["isolated"] is True
     assert model.attention_preflight["attempts"][0]["pid"] != os.getpid()
     assert model.attention_preflight["windows"] == [[8, 0]]
+    assert model.attention_preflight["sequence_len"] == 8
     assert torch.equal(torch.get_rng_state(), cpu_rng)
     assert torch.equal(torch.cuda.get_rng_state("cuda:0"), cuda_rng)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU unavailable")
+def test_fa2_torch_full_context_uses_bounded_real_cuda_probe():
+    if not torch.backends.cuda.is_flash_attention_available():
+        pytest.skip("PyTorch CUDA FlashAttention is unavailable")
+    config = GPTConfig(
+        sequence_len=512, vocab_size=128, n_layer=1, n_head=2,
+        n_kv_head=2, n_embd=128, window_pattern="L",
+        compute_dtype="bfloat16",
+    )
+    with torch.device("meta"):
+        model = GPT(config)
+    model.to_empty(device="cuda:0")
+    model.init_weights()
+    assert model.configure_attention_backend("cuda:0", "fa2-torch") == "fa2-torch"
+    assert model.attention_preflight["sequence_len"] == 512
+    assert model.attention_preflight["windows"] == [[512, 0]]
+    assert model.attention_preflight["attempts"][0]["pid"] != os.getpid()

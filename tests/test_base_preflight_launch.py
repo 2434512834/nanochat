@@ -6,7 +6,7 @@ from dataclasses import asdict
 
 import pytest
 
-from nanochat.common import COMPUTE_DTYPE
+from nanochat.common import COMPUTE_DTYPE, compute_dtype_name
 from scripts.base_preflight_launch import build_base_command, main
 from scripts.optimization_experiments import main as experiments_main
 
@@ -64,6 +64,13 @@ def report(tmp_path, monkeypatch):
 
     monkeypatch.setattr("scripts.optimization_experiments.gpu_preflight", fake_probe)
     monkeypatch.setattr("scripts.optimization_experiments.torch.cuda.device_count", lambda: 2)
+    # This fixture validates a saved two-GPU report without launching kernels.
+    # Keep precision resolution deterministic when the CPU acceptance runner
+    # hides CUDA devices from pytest.
+    monkeypatch.setattr("nanochat.common.torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("nanochat.common.torch.cuda.get_device_capability",
+                        lambda _device=None: (8, 9))
+    monkeypatch.setenv("NANOCHAT_DTYPE", compute_dtype_name(COMPUTE_DTYPE))
     path = tmp_path / "report.json"
     assert experiments_main([
         "--depth", "1", "--aspect-ratio", "128", "--head-dim", "64",

@@ -146,9 +146,16 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None):
     return SDPA
 
 
-def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes):
-    """Check the selected kernel on the model's head layout before training."""
+def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head,
+                                window_sizes, *, sequence_len=None):
+    """Check model head/window shapes without probing beyond its context length."""
     device = torch.device(device)
+    if sequence_len is not None and (isinstance(sequence_len, bool)
+                                     or not isinstance(sequence_len, int)
+                                     or sequence_len < 1):
+        raise ValueError("sequence_len must be a positive integer")
+    prefill_len = 8 if sequence_len is None else min(8, max(1, sequence_len - 1))
+    cache_capacity = 9 if sequence_len is None else min(sequence_len, prefill_len + 1)
     generator = torch.Generator(device=device).manual_seed(1730)
     checked = []
     for window_size in dict.fromkeys(window_sizes):
@@ -156,9 +163,11 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
         # before a backend has a chance to mutate a real model cache.
         left = window_size[0]
         if left >= 0:
-            check_cached_attention_backend(backend, 2, left + 2, window_size)
-        shape_q = (1, 8, n_head, head_dim)
-        shape_kv = (1, 8, n_kv_head, head_dim)
+            query_len = 2 if sequence_len is None else min(2, sequence_len)
+            key_len = left + 2 if sequence_len is None else min(left + 2, sequence_len)
+            check_cached_attention_backend(backend, query_len, key_len, window_size)
+        shape_q = (1, prefill_len, n_head, head_dim)
+        shape_kv = (1, prefill_len, n_kv_head, head_dim)
         with torch.enable_grad():
             q = torch.randn(shape_q, device=device, dtype=dtype, generator=generator, requires_grad=True)
             k = torch.randn(shape_kv, device=device, dtype=dtype, generator=generator, requires_grad=True)
@@ -168,7 +177,7 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
             if not all(torch.isfinite(value).all().item() for value in (output, *grads)):
                 raise RuntimeError(f"nonfinite attention output/gradient for window {window_size}")
         with torch.no_grad():
-            k_cache = torch.zeros((1, 9, n_kv_head, head_dim), device=device, dtype=dtype)
+            k_cache = torch.zeros((1, cache_capacity, n_kv_head, head_dim), device=device, dtype=dtype)
             v_cache = torch.zeros_like(k_cache)
             lengths = torch.zeros(1, device=device, dtype=torch.int32)
             cached = flash_attn_with_kvcache(
@@ -178,18 +187,19 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
             )
             if not torch.isfinite(cached).all().item():
                 raise RuntimeError(f"nonfinite cached attention output for window {window_size}")
-            if not torch.equal(k_cache[:, :8], k.detach()):
+            if not torch.equal(k_cache[:, :prefill_len], k.detach()):
                 raise RuntimeError(f"cache write failed for window {window_size}")
-            lengths.fill_(8)
-            q1 = q[:, :1].detach()
-            k1 = k[:, :1].detach()
-            v1 = v[:, :1].detach()
-            cached = flash_attn_with_kvcache(
-                q1, k_cache, v_cache, k=k1, v=v1, cache_seqlens=lengths,
-                causal=True, window_size=window_size, backend=backend,
-            )
-            if not torch.isfinite(cached).all().item():
-                raise RuntimeError(f"nonfinite cached decode for window {window_size}")
+            if cache_capacity > prefill_len:
+                lengths.fill_(prefill_len)
+                q1 = q[:, :1].detach()
+                k1 = k[:, :1].detach()
+                v1 = v[:, :1].detach()
+                cached = flash_attn_with_kvcache(
+                    q1, k_cache, v_cache, k=k1, v=v1, cache_seqlens=lengths,
+                    causal=True, window_size=window_size, backend=backend,
+                )
+                if not torch.isfinite(cached).all().item():
+                    raise RuntimeError(f"nonfinite cached decode for window {window_size}")
         checked.append(window_size)
     return checked
 
@@ -250,7 +260,7 @@ def _gather_attention_reports(local):
 
 
 def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
-                                        window_sizes, effective):
+                                        window_sizes, effective, sequence_len=None):
     """Make every Rank choose a backend only after all isolated probes pass."""
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
@@ -259,6 +269,7 @@ def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_he
         "requested": effective, "dtype": str(dtype), "head_dim": head_dim,
         "n_head": n_head, "n_kv_head": n_kv_head,
         "window_sizes": [list(window) for window in window_sizes],
+        "sequence_len": sequence_len,
     }
     signatures = _gather_attention_reports(signature)
     if any(item != signature for item in signatures):
@@ -298,6 +309,7 @@ def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_he
         return backend, {
             "selected": backend.name, "device": str(device), "dtype": str(dtype),
             "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
+            "sequence_len": sequence_len,
             "windows": local["checked_windows"], "attempts": attempts,
             "isolated": True, "torch_version": torch.__version__,
             "cuda_version": torch.version.cuda,
@@ -306,7 +318,7 @@ def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_he
 
 
 def resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
-                                       window_sizes, requested=None):
+                                       window_sizes, requested=None, *, sequence_len=None):
     """Bind a backend; CUDA kernels are probed only in disposable workers."""
     effective = os.environ.get(BACKEND_ENV, "auto") if requested is None else requested
     if effective not in ATTENTION_BACKENDS:
@@ -315,15 +327,23 @@ def resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_hea
     if device.type == "cuda":
         return _resolve_isolated_attention_backend(
             device, dtype, head_dim, n_head, n_kv_head, window_sizes, effective,
+            sequence_len=sequence_len,
         )
     name = "sdpa" if effective == "auto" else effective
     backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
-    checked = preflight_attention_backend(
-        backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
-    )
+    if sequence_len is None:
+        checked = preflight_attention_backend(
+            backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
+        )
+    else:
+        checked = preflight_attention_backend(
+            backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
+            sequence_len=sequence_len,
+        )
     return backend, {
         "selected": backend.name, "device": str(device), "dtype": str(dtype),
         "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
+        "sequence_len": sequence_len,
         "windows": checked, "attempts": [
             {"backend": name, "stage": "passed", "error": None}],
         "isolated": False, "torch_version": torch.__version__,
@@ -358,7 +378,7 @@ def _safe_auto_load_failure(error):
 
 
 def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
-                                         window_sizes, requested=None):
+                                         window_sizes, requested=None, *, sequence_len=None):
     """Direct probe API for disposable workers and existing callers.
 
     Production GPT configuration uses ``resolve_isolated_attention_backend``.
@@ -374,13 +394,20 @@ def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_
         backend = None
         try:
             backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
-            checked = preflight_attention_backend(
-                backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
-            )
+            if sequence_len is None:
+                checked = preflight_attention_backend(
+                    backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
+                )
+            else:
+                checked = preflight_attention_backend(
+                    backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
+                    sequence_len=sequence_len,
+                )
             attempts.append({"backend": name, "stage": "passed", "error": None})
             return backend, {
                 "selected": backend.name, "device": str(device), "dtype": str(dtype),
                 "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
+                "sequence_len": sequence_len,
                 "windows": checked, "attempts": attempts,
                 "torch_version": torch.__version__, "cuda_version": torch.version.cuda,
             }
