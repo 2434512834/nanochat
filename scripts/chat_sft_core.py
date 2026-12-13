@@ -99,11 +99,13 @@ class PackedBatch:
 class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
-                 source_info=None):
+                 source_info=None, packing_policy="best_fit"):
         if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
             raise ValueError("SFT rank must be in [0, world_size)")
+        if packing_policy not in ("best_fit", "epoch_first"):
+            raise ValueError("Unknown SFT packing policy")
         self.dataset = dataset
         self.render = render
         self.source_info = source_info or (lambda index: {"logical_index": index})
@@ -115,6 +117,7 @@ class ConversationPacker:
         self.buffer_size = buffer_size
         self.repeat = repeat
         self.seed = seed
+        self.packing_policy = packing_policy
         self.epoch = 0
         self.epoch_position = 0
         self._epoch_valid_count = 0
@@ -241,10 +244,13 @@ class ConversationPacker:
                 if self.repeat and active_epoch is not None and self.buffer and self.buffer[0][0] != active_epoch:
                     break
                 remaining = self.row_capacity - len(row)
-                best = max(
-                    (i for i, (_, _, ids, _) in enumerate(self.buffer) if len(ids) <= remaining),
-                    key=lambda i: len(self.buffer[i][2]), default=None,
-                )
+                if self.packing_policy == "epoch_first" and self.repeat and not row and self.buffer:
+                    best = 0
+                else:
+                    best = max(
+                        (i for i, (_, _, ids, _) in enumerate(self.buffer) if len(ids) <= remaining),
+                        key=lambda i: len(self.buffer[i][2]), default=None,
+                    )
                 if best is None:
                     break
                 item_epoch, index, ids, mask = self.buffer.pop(best)
@@ -295,6 +301,7 @@ class ConversationPacker:
             "buffer_size": self.buffer_size,
             "repeat": self.repeat,
             "seed": self.seed,
+            "packing_policy": self.packing_policy,
             "epoch": self.epoch,
             "epoch_position": self.epoch_position,
             "epoch_valid_count": self._epoch_valid_count,
@@ -318,6 +325,8 @@ class ConversationPacker:
         }
 
     def load_state_dict(self, state):
+        if "packing_policy" not in state and self.packing_policy == "best_fit":
+            state = {**state, "packing_policy": "best_fit"}
         expected = {
             "dataset_size": len(self.dataset),
             "rank": self.rank,
@@ -327,6 +336,7 @@ class ConversationPacker:
             "buffer_size": self.buffer_size,
             "repeat": self.repeat,
             "seed": self.seed,
+            "packing_policy": self.packing_policy,
         }
         if any(state.get(key) != value for key, value in expected.items()):
             raise ValueError("SFT packing state does not match this dataset or distributed layout")

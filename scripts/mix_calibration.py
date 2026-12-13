@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from itertools import zip_longest
 from pathlib import Path
 
 from nanochat.mix_calibration import calibrate_mixture
@@ -52,6 +53,8 @@ def counts_from_audit(paths: list[str], field: str) -> tuple[dict[str, int], dic
     try:
         relations = []
         seen_paths = set()
+        seen_ranks = set()
+        run_fingerprint = None
         for index, raw_path in enumerate(paths):
             path = Path(raw_path).resolve()
             if not path.is_file():
@@ -61,9 +64,27 @@ def counts_from_audit(paths: list[str], field: str) -> tuple[dict[str, int], dic
             seen_paths.add(path)
             alias = f"rank{index}"
             connection.execute(f"ATTACH DATABASE ? AS {alias}", (path.as_uri() + "?mode=ro",))
+            metadata = dict(connection.execute(f"SELECT key, value FROM {alias}.metadata"))
+            if metadata.get("schema_version") != "2":
+                raise ValueError(f"audit database has an unsupported schema: {path}")
+            fingerprint = metadata.get("run_fingerprint")
+            if not fingerprint or (run_fingerprint is not None and fingerprint != run_fingerprint):
+                raise ValueError("audit databases belong to different training runs")
+            run_fingerprint = fingerprint
+            rank = metadata.get("rank")
+            if rank is None or not rank.isdecimal() or rank in seen_ranks:
+                raise ValueError("audit databases have missing or duplicate rank identities")
+            seen_ranks.add(rank)
             relations.append(
                 f"SELECT {field} AS label, sample_id, supervised_tokens FROM {alias}.exposures"
             )
+        for alias_index in range(1, len(paths)):
+            first_steps = connection.execute("SELECT step FROM rank0.committed_steps ORDER BY step")
+            other_steps = connection.execute(
+                f"SELECT step FROM rank{alias_index}.committed_steps ORDER BY step"
+            )
+            if any(a != b for a, b in zip_longest(first_steps, other_steps)):
+                raise ValueError("audit databases have different committed optimizer steps")
         union = " UNION ALL ".join(relations)
         rows = connection.execute(f"""
             SELECT label, SUM(supervised_tokens), COUNT(*), COUNT(DISTINCT sample_id)

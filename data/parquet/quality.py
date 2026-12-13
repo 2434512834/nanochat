@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import random
 import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
@@ -205,6 +206,146 @@ def near_duplicate_review(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
     )
     return report
+
+
+def sample_quality_review(
+    dataset_dir: str | Path, output_file: str | Path, *, per_group: int = 20,
+    seed: int = 42, include_accepted_text: bool = False,
+) -> dict:
+    """Sample accepted and rejected rows independently within each domain.
+
+    Rejected rows retain a source position and hashes, but the converter does
+    not store their text. Reviewers can find the original record by source
+    file and position. No error rate is inferred before human labels exist.
+    """
+    import pyarrow.parquet as pq
+
+    if type(per_group) is not int or per_group < 1:
+        raise ValueError("per_group must be a positive integer")
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    directory = Path(dataset_dir).resolve()
+    output = Path(output_file).resolve()
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    protected = {
+        directory / "manifest.json", directory / "rejections.jsonl",
+        directory / "exact_duplicates.jsonl", directory / "quality_report.json",
+    }
+    protected.update(directory / shard for split in manifest["splits"].values()
+                     for shard in split["shards"])
+    if output in protected:
+        raise ValueError("review output cannot overwrite a converted dataset or audit file")
+    if output.exists():
+        raise FileExistsError(f"review output already exists: {output}")
+    verify_manifest(directory)
+
+    rng = random.Random(seed)
+    strata: dict[tuple[str, str], dict] = {}
+
+    def consider(row: dict) -> None:
+        key = (row["domain"], row["decision"])
+        stratum = strata.setdefault(key, {"population": 0, "selected": []})
+        stratum["population"] += 1
+        count = stratum["population"]
+        selected = stratum["selected"]
+        if len(selected) < per_group:
+            selected.append(row)
+        else:
+            index = rng.randrange(count)
+            if index < per_group:
+                selected[index] = row
+
+    for split, info in sorted(manifest["splits"].items()):
+        for shard in info["shards"]:
+            for batch in pq.ParquetFile(directory / shard).iter_batches(
+                batch_size=1024,
+                columns=["text", "source_id", "sample_id", "source_file",
+                         "source_position", "domain", "raw_sha256", "normalized_sha256"],
+            ):
+                for source in batch.to_pylist():
+                    row = {
+                        "sample_id": source["sample_id"], "source_id": source["source_id"],
+                        "source_file": source["source_file"],
+                        "source_position": source["source_position"],
+                        "domain": source["domain"], "split": split,
+                        "decision": "accepted", "reason_codes": [],
+                        "raw_sha256": source["raw_sha256"],
+                        "normalized_sha256": source["normalized_sha256"],
+                        "should_keep": None,
+                    }
+                    if include_accepted_text:
+                        row["text"] = source["text"]
+                    consider(row)
+    with (directory / "rejections.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            source = json.loads(line)
+            consider({
+                "sample_id": source["sample_id"], "source_id": source["source_id"],
+                "source_file": source["source_file"],
+                "source_position": source["source_position"],
+                "domain": source["domain"], "split": source["split"],
+                "decision": "rejected", "reason_codes": source["reason_codes"],
+                "raw_sha256": source["raw_sha256"],
+                "normalized_sha256": source["normalized_sha256"],
+                "should_keep": None,
+            })
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as stream:
+        for key, stratum in sorted(strata.items()):
+            for row in sorted(stratum["selected"], key=lambda item: item["sample_id"]):
+                row["stratum_population"] = stratum["population"]
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {
+        "review_file": str(output),
+        "per_group": per_group,
+        "seed": seed,
+        "strata": [
+            {"domain": domain, "decision": decision,
+             "population": stratum["population"], "sampled": len(stratum["selected"])}
+            for (domain, decision), stratum in sorted(strata.items())
+        ],
+        "sampled_rows": sum(len(stratum["selected"]) for stratum in strata.values()),
+        "manual_label_required": True,
+    }
+
+
+def summarize_quality_review_labels(review_file: str | Path) -> dict:
+    """Estimate review error rates from explicit human ``should_keep`` labels.
+
+    Rates are fractions of *labeled samples* in each domain and decision
+    stratum. The report exposes their denominators and does not extrapolate
+    to unlabeled strata or claim a whole-corpus error rate.
+    """
+    counts: dict[tuple[str, str], dict[str, int]] = {}
+    with Path(review_file).open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            domain, decision = row.get("domain"), row.get("decision")
+            if not isinstance(domain, str) or not domain or decision not in ("accepted", "rejected"):
+                raise ValueError(f"review row {line_number} has invalid domain or decision")
+            label = row.get("should_keep")
+            if label is not None and type(label) is not bool:
+                raise ValueError(f"review row {line_number} should_keep must be true, false, or null")
+            bucket = counts.setdefault((domain, decision), {"sampled": 0, "labeled": 0, "errors": 0})
+            bucket["sampled"] += 1
+            if label is not None:
+                bucket["labeled"] += 1
+                if (decision == "rejected" and label) or (decision == "accepted" and not label):
+                    bucket["errors"] += 1
+    return {
+        "review_file": str(Path(review_file).resolve()),
+        "strata": [
+            {"domain": domain, "decision": decision, **bucket,
+             "sample_error_rate": bucket["errors"] / bucket["labeled"] if bucket["labeled"] else None}
+            for (domain, decision), bucket in sorted(counts.items())
+        ],
+        "interpretation": "Rejected-row errors estimate false deletions; accepted-row errors estimate false acceptances among labeled samples only.",
+    }
 
 
 def summarize_quality(output_dir: str | Path) -> dict:

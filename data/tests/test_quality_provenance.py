@@ -5,7 +5,10 @@ import pytest
 
 from data.cli import main
 from data.parquet.convert_to_parquet import convert_datasets
-from data.parquet.quality import near_duplicate_review, summarize_quality, verify_manifest
+from data.parquet.quality import (
+    near_duplicate_review, sample_quality_review, summarize_quality,
+    summarize_quality_review_labels, verify_manifest,
+)
 
 
 def _write_jsonl(path, values):
@@ -153,3 +156,57 @@ def test_quality_summary_measures_domain_mix_before_and_after_filtering(tmp_path
     assert summary["domains"]["zh_web"]["share_before_filter"] == pytest.approx(4 / 7)
     assert summary["domains"]["zh_web"]["share_after_quality_rules"] == pytest.approx(0.5)
     assert main(["quality-summary", "--output-dir", str(output)]) == 0
+
+
+def test_quality_review_is_stratified_and_requires_human_labels(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_jsonl(source / "train.jsonl", ["a", "train one", "train two", "train three"])
+    _write_jsonl(source / "val.jsonl", ["validation"])
+    _write_jsonl(source / "test.jsonl", ["testing"])
+    config = {"datasets": [{
+        "name": "review", "path": "source", "domain": "zh_web",
+        "quality_rules": {"min_chars": 3},
+        "split_files": {split: f"{split}.jsonl" for split in ("train", "val", "test")},
+    }]}
+    convert_datasets(config, tmp_path, tmp_path / "output")
+    dataset = tmp_path / "output" / "review"
+    first = tmp_path / "review.jsonl"
+    second = tmp_path / "review2.jsonl"
+    report = sample_quality_review(dataset, first, per_group=2, seed=7, include_accepted_text=True)
+    sample_quality_review(dataset, second, per_group=2, seed=7, include_accepted_text=True)
+    assert first.read_bytes() == second.read_bytes()
+    assert report["strata"] == [
+        {"domain": "zh_web", "decision": "accepted", "population": 5, "sampled": 2},
+        {"domain": "zh_web", "decision": "rejected", "population": 1, "sampled": 1},
+    ]
+    rows = [json.loads(line) for line in first.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 3
+    assert all(row["sample_id"] and row["source_id"] and row["raw_sha256"] for row in rows)
+    assert all(row["should_keep"] is None for row in rows)
+    accepted = [row for row in rows if row["decision"] == "accepted"]
+    rejected = [row for row in rows if row["decision"] == "rejected"]
+    assert all(row["text"] for row in accepted)
+    assert len(rejected) == 1 and "text" not in rejected[0]
+    assert rejected[0]["source_file"] == "train.jsonl"
+    assert rejected[0]["reason_codes"] == ["min_chars"]
+    assert summarize_quality_review_labels(first)["strata"][1]["sample_error_rate"] is None
+    accepted[0]["should_keep"] = False
+    rejected[0]["should_keep"] = True
+    first.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    summary = summarize_quality_review_labels(first)
+    assert summary["strata"][0]["sample_error_rate"] == 1.0
+    assert summary["strata"][0]["labeled"] == 1
+    assert summary["strata"][1]["sample_error_rate"] == 1.0
+    assert main(["quality-review-labels", "--review-file", str(first)]) == 0
+    third = tmp_path / "review3.jsonl"
+    assert main(["quality-review", "--dataset-dir", str(dataset), "--output", str(third),
+                 "--per-group", "2", "--seed", "7"]) == 0
+    with pytest.raises(FileExistsError, match="already exists"):
+        sample_quality_review(dataset, first)
+    with pytest.raises(ValueError, match="cannot overwrite"):
+        sample_quality_review(dataset, dataset / "rejections.jsonl")
+    rows[0]["should_keep"] = "yes"
+    first.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    with pytest.raises(ValueError, match="should_keep"):
+        summarize_quality_review_labels(first)

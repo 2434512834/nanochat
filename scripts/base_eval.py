@@ -27,13 +27,14 @@ import zipfile
 import tempfile
 import argparse
 import torch
+import torch.distributed as dist
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import load_model
 from nanochat.core_eval import evaluate_task
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
-from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_path_argument
+from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
@@ -147,6 +148,10 @@ def main():
                         help='optional pre-tokenization character limit for BPB')
     parser.add_argument('--max-document-tokens', type=int, default=None,
                         help='optional encoded document length limit for BPB')
+    parser.add_argument('--reject-cross-split-duplicates', action='store_true',
+                        help='fail when a verified manifest reports normalized exact duplicates across splits')
+    parser.add_argument('--allow-different-val-data', action='store_true',
+                        help='allow validation on data other than the checkpoint-bound validation split')
     parser.add_argument('--independent-documents', action=argparse.BooleanOptionalAction, default=None,
                         help='BPB document boundary policy (default: saved training policy)')
     parser.add_argument('--reset-document-positions', action=argparse.BooleanOptionalAction, default=None,
@@ -254,7 +259,7 @@ def main():
             from data.parquet.quality import verify_manifest
             for directory in data_directories:
                 if (directory / "manifest.json").is_file():
-                    verify_manifest(directory)
+                    verify_manifest(directory, reject_cross_split=args.reject_cross_split_duplicates)
         token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
         print0("\n" + "="*80)
         print0("BPB Evaluation")
@@ -273,6 +278,24 @@ def main():
 
         splits = (args.split,) if args.split else ("train", "val")
         for split_name in splits:
+            if split_name == "val" and not args.allow_different_val_data:
+                saved_fingerprint = meta.get("validation_data_fingerprint")
+                if saved_fingerprint is not None:
+                    fingerprint_status = [None]
+                    if ddp_rank == 0:
+                        try:
+                            fingerprint_status[0] = (
+                                fingerprint_parquet_files(get_parquet_paths("val", args.dataset_path)), None,
+                            )
+                        except Exception as error:
+                            fingerprint_status[0] = (None, f"{type(error).__name__}: {error}")
+                    if ddp_world_size > 1:
+                        dist.broadcast_object_list(fingerprint_status, src=0)
+                    current_fingerprint, fingerprint_error = fingerprint_status[0]
+                    if fingerprint_error:
+                        raise ValueError(f"Cannot fingerprint validation data: {fingerprint_error}")
+                    if current_fingerprint != saved_fingerprint:
+                        raise ValueError("Validation shard bytes differ from the checkpoint protocol; use --allow-different-val-data for a separate evaluation.")
             loader = tokenizing_distributed_data_loader_bos_bestfit(
                 tokenizer, args.device_batch_size, sequence_len, split_name, device=device,
                 data_dir=args.dataset_path, independent_documents=args.independent_documents,
@@ -281,6 +304,7 @@ def main():
                 bad_sample_policy=args.bad_sample_policy,
                 max_document_chars=args.max_document_chars,
                 max_document_tokens=args.max_document_tokens,
+                reject_cross_split_duplicates=args.reject_cross_split_duplicates,
             )
             bpb = evaluate_bpb(model, loader, steps, token_bytes,
                                reset_document_positions=args.reset_document_positions)

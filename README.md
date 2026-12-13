@@ -295,6 +295,10 @@ I've published a number of guides that might contain helpful information, most r
 └── uv.lock
 ```
 
+## Data and training optimization
+
+See [implementation and acceptance guide](docs/optimization_implementation.md) for document-boundary training, data integrity, SFT resume, optional Token cache, effective-token accounting, and WSL test commands.
+
 ## Contributing
 
 The goal of nanochat is to improve the state of the art in micro models that are accessible to work with end to end on budgets of < $1000 dollars. Accessibility is about overall cost but also about cognitive complexity - nanochat is not an exhaustively configurable LLM "framework"; there are no giant configuration objects, model factories, or if-then-else monsters in the code base. It is a single, cohesive, minimal, readable, hackable, maximally-forkable "strong baseline" codebase designed to run start to end and produce a ChatGPT model you can talk to. Currently, the most interesting part personally is speeding up the latency to GPT-2 (i.e. getting a CORE score above 0.256525). Currently this takes ~1.5 hours (down from 3h), but by improving the pretraining stage we can improve this further.

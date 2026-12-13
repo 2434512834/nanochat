@@ -33,10 +33,11 @@ from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
     assert_distributed_train_loader_consistent,
+    raise_if_distributed_loader_error,
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
-from nanochat.dataset import add_dataset_path_argument
+from nanochat.dataset import add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import (
@@ -80,6 +81,10 @@ parser.add_argument("--track-packed-refs", action=argparse.BooleanOptionalAction
                     help="record physical document references and per-source supervised tokens in checkpoints")
 parser.add_argument("--exposure-audit-dir", type=str, default=None,
                     help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
+parser.add_argument("--reject-cross-split-duplicates", action=argparse.BooleanOptionalAction, default=None,
+                    help="fail when a verified dataset manifest reports exact normalized duplicates across splits")
+parser.add_argument("--legacy-full-shard-sha256", action=argparse.BooleanOptionalAction, default=None,
+                    help="bind unmanifested Parquet shards by full bytes (default: on for new runs, checkpoint policy on resume)")
 parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
                     help="isolate packed documents in attention and Smear, and mask cross-document BOS targets (default: off; checkpoint policy on resume)")
 parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
@@ -270,7 +275,7 @@ if args.row_group_cache_bytes < 0:
     parser.error("--row-group-cache-mib must be nonnegative")
 for option, default in (("bad_sample_policy", "error"),
                         ("max_document_chars", None), ("max_document_tokens", None),
-                        ("track_packed_refs", False)):
+                        ("track_packed_refs", False), ("reject_cross_split_duplicates", False)):
     if resuming:
         saved_values = {state["config"].get(option, default) for state in saved_shuffle_states}
         if len(saved_values) != 1:
@@ -585,6 +590,8 @@ with measure_phase("data_init"):
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
             token_cache_bindings=token_cache_bindings,
+            reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+            legacy_full_shard_sha256=args.legacy_full_shard_sha256,
         )
 
     train_loader = make_train_loader(dataloader_resume_state_dict)
@@ -602,13 +609,7 @@ with measure_phase("data_init"):
         x, y, dataloader_state_dict, document_ids = next_train_batch() # kick off first batch
     except Exception as error:
         initialization_error = f"{type(error).__name__}: {error}"
-    if distributed:
-        initialization_errors = [None] * ddp_world_size
-        dist.all_gather_object(initialization_errors, initialization_error)
-        if any(initialization_errors):
-            raise RuntimeError(f"Base dataloader initialization failed on ranks: {initialization_errors}")
-    elif initialization_error:
-        raise RuntimeError(f"Base dataloader initialization failed: {initialization_error}")
+    raise_if_distributed_loader_error(initialization_error, "Base dataloader initialization failed")
     if distributed:
         assert_distributed_train_loader_consistent(dataloader_state_dict)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
@@ -618,13 +619,38 @@ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
     max_document_tokens=args.max_document_tokens,
     token_cache_bindings=token_cache_bindings,
+    reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+    legacy_full_shard_sha256=args.legacy_full_shard_sha256,
 )
+
+def fingerprint_validation_files():
+    return fingerprint_parquet_files(get_parquet_paths("val", args.dataset_path))
+
+validation_status = [None]
+if master_process:
+    try:
+        validation_status[0] = (fingerprint_validation_files(), None)
+    except Exception as error:
+        validation_status[0] = (None, f"{type(error).__name__}: {error}")
+if distributed:
+    dist.broadcast_object_list(validation_status, src=0)
+validation_data_fingerprint, validation_error = validation_status[0]
+if validation_error:
+    raise ValueError(f"Cannot fingerprint Base validation data: {validation_error}")
+if resuming:
+    saved_validation_fingerprint = meta_data.get("validation_data_fingerprint")
+    if saved_validation_fingerprint is not None and saved_validation_fingerprint != validation_data_fingerprint:
+        raise ValueError("Base validation data bytes changed since the checkpoint.")
+    if saved_validation_fingerprint is None:
+        print0("Resuming an older Base checkpoint without a validation-data fingerprint.")
 
 exposure_audit = None
 if args.exposure_audit_dir:
+    shared_loader_config = dict(dataloader_state_dict["config"])
+    shared_loader_config.pop("rank", None)
     audit_identity = {
-        "format_version": 1,
-        "dataloader": dataloader_state_dict["config"],
+        "format_version": 2,
+        "dataloader": shared_loader_config,
         "tokenizer_sha256": tokenizer_sha256(tokenizer),
         "model_config": model_config_kwargs,
         "total_batch_size": total_batch_size,
@@ -870,6 +896,7 @@ while True:
             { # metadata saved as json
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
+                "validation_data_fingerprint": validation_data_fingerprint,
                 "model_config": model_config_kwargs,
                 "user_config": user_config, # inputs to the training script
                 "device_batch_size": args.device_batch_size,
@@ -927,13 +954,21 @@ while True:
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
+    window_audit_attempts = []
     for attempt in range(args.max_fp16_retries + 1):
         if attempt:
             # The state replays the first unconsumed batch of this window. This
             # also reconstructs its prefetched successor in the same order.
-            train_loader.close()
-            train_loader = make_train_loader(window_start_state)
-            x, y, dataloader_state_dict, document_ids = next_train_batch()
+            reload_error = None
+            try:
+                train_loader.close()
+                train_loader = make_train_loader(window_start_state)
+                x, y, dataloader_state_dict, document_ids = next_train_batch()
+            except Exception as error:
+                reload_error = f"{type(error).__name__}: {error}"
+            raise_if_distributed_loader_error(
+                reload_error, f"Base dataloader retry failed at step {step}",
+            )
             torch.set_rng_state(cpu_rng_before_window)
             if cuda_rng_before_window is not None:
                 torch.cuda.set_rng_state(cuda_rng_before_window, device)
@@ -944,6 +979,8 @@ while True:
         window_source_tokens = {}
         window_domain_tokens = {}
         window_packed_refs_by_micro = []
+        window_read_refs_by_micro = []
+        window_loader_error = None
         for micro_step in range(grad_accum_steps):
             for name, value in dataloader_state_dict.get("batch_metrics", {}).items():
                 if isinstance(value, int):
@@ -952,6 +989,7 @@ while True:
                 packed_refs = dataloader_state_dict.get("packed_refs", ())
                 if exposure_audit is not None:
                     window_packed_refs_by_micro.append(packed_refs)
+                    window_read_refs_by_micro.append(dataloader_state_dict.get("read_refs", ()))
                 for packed_ref in packed_refs:
                     source = packed_ref.get("source_id") or packed_ref["file"]
                     domain = packed_ref.get("domain") or "unlabeled"
@@ -973,7 +1011,19 @@ while True:
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
-            x, y, dataloader_state_dict, document_ids = next_train_batch() # prefetch while the GPU is busy
+            try:
+                x, y, dataloader_state_dict, document_ids = next_train_batch() # prefetch while the GPU is busy
+            except Exception as error:
+                window_loader_error = f"{type(error).__name__}: {error}"
+                break
+        raise_if_distributed_loader_error(
+            window_loader_error, f"Base dataloader failed at step {step}",
+        )
+        if exposure_audit is not None:
+            window_audit_attempts.append({
+                "read_refs_by_microbatch": window_read_refs_by_micro,
+                "packed_refs_by_microbatch": window_packed_refs_by_micro,
+            })
         if distributed:
             dist.all_reduce(window_nats, op=dist.ReduceOp.SUM)
             dist.all_reduce(window_targets, op=dist.ReduceOp.SUM)
@@ -1027,7 +1077,9 @@ while True:
     if exposure_audit is not None:
         audit_step_error = None
         try:
-            exposure_audit.record_step(step, window_packed_refs_by_micro)
+            exposure_audit.record_step(
+                step, window_packed_refs_by_micro, attempts=window_audit_attempts,
+            )
         except Exception as error:
             audit_step_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
         if distributed:
@@ -1097,13 +1149,20 @@ while True:
             "train/read_epoch": read_epoch,
         }
         if cache_stats:
-            cache_lookups = cache_stats.get("hits", 0) + cache_stats.get("misses", 0)
+            cache_values = torch.tensor(
+                [cache_stats.get(name, 0) for name in ("hits", "misses", "evictions", "bytes")],
+                dtype=torch.int64, device=device,
+            )
+            if distributed:
+                dist.all_reduce(cache_values, op=dist.ReduceOp.SUM)
+            cache_hits, cache_misses, cache_evictions, cache_bytes = cache_values.tolist()
+            cache_lookups = cache_hits + cache_misses
             log_data.update({
-                "data/row_group_cache_hits": cache_stats.get("hits", 0),
-                "data/row_group_cache_misses": cache_stats.get("misses", 0),
-                "data/row_group_cache_evictions": cache_stats.get("evictions", 0),
-                "data/row_group_cache_hit_rate": cache_stats.get("hits", 0) / cache_lookups if cache_lookups else 0.0,
-                "data/row_group_cache_bytes": cache_stats.get("bytes", 0),
+                "data/row_group_cache_hits": cache_hits,
+                "data/row_group_cache_misses": cache_misses,
+                "data/row_group_cache_evictions": cache_evictions,
+                "data/row_group_cache_hit_rate": cache_hits / cache_lookups if cache_lookups else 0.0,
+                "data/row_group_cache_bytes": cache_bytes,
             })
         if args.track_packed_refs:
             log_data["data/domain_supervised_tokens"] = dict(domain_supervised_tokens)

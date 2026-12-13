@@ -5,7 +5,21 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from nanochat.dataset import add_dataset_path_argument, get_parquet_paths, list_parquet_files, parquets_iter_batched
+from nanochat.dataset import (
+    add_dataset_path_argument, fingerprint_parquet_files, get_parquet_paths,
+    list_parquet_files, parquets_iter_batched,
+)
+
+
+def test_validation_fingerprint_detects_same_size_byte_change(tmp_path):
+    shard = tmp_path / "val.parquet"
+    shard.write_bytes(b"first bytes")
+    before = fingerprint_parquet_files([shard])
+    original_time = shard.stat().st_mtime_ns
+    shard.write_bytes(b"other bytes")
+    import os
+    os.utime(shard, ns=(original_time, original_time))
+    assert fingerprint_parquet_files([shard]) != before
 
 
 def test_reads_local_parquet_splits(tmp_path, monkeypatch):

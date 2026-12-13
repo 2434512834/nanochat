@@ -79,3 +79,63 @@ def test_rejected_or_failed_attempts_do_not_create_exposures(tmp_path):
                                               supervised_tokens=2)]])
         assert audit.summary()["successful_steps"] == 1
     assert path.exists()
+
+
+def test_stage_report_counts_retries_and_read_only_rejections_atomically(tmp_path):
+    path = rank_database_path(tmp_path, 0)
+    good = _document((1, 0, 0, 1), sample_id="good", source_id="source", domain="zh")
+    bad_ref = (1, 0, 0, 2)
+    zero = _document((1, 0, 0, 3), sample_id="zero", source_id="source", domain="zh",
+                     input_tokens=1, supervised_tokens=0)
+    failed_then_success = [
+        {"read_refs_by_microbatch": [[good["ref"], bad_ref]],
+         "packed_refs_by_microbatch": [[good]]},
+        {"read_refs_by_microbatch": [[good["ref"], bad_ref]],
+         "packed_refs_by_microbatch": [[good]]},
+    ]
+
+    with ExposureAudit(path, rank=0, run_fingerprint="run") as audit:
+        assert audit.record_step(0, [[good]], attempts=failed_then_success)
+        assert not audit.record_step(0, [[good]], attempts=failed_then_success)
+        with pytest.raises(ValueError, match="final attempt"):
+            audit.record_step(1, [[good]], attempts=[{
+                "read_refs_by_microbatch": [[good["ref"]]],
+                "packed_refs_by_microbatch": [[zero]],
+            }])
+        assert audit.summary()["successful_steps"] == 1
+        assert audit.record_step(1, [[good, zero]], attempts=[{
+            "read_refs_by_microbatch": [[good["ref"], zero["ref"]]],
+            "packed_refs_by_microbatch": [[good, zero]],
+        }])
+        assert audit.stage_report() == [
+            {"physical_ref": "0:0:1", "sample_id": "good", "source_id": "source", "domain": "zh",
+             "reads": 3, "packed": 3, "backprop_attempts": 3,
+             "successful_update_exposures": 2, "effective_updates": 2,
+             "successful_supervised_tokens": 6},
+            {"physical_ref": "0:0:2", "sample_id": None, "source_id": None, "domain": None,
+             "reads": 2, "packed": 0, "backprop_attempts": 0,
+             "successful_update_exposures": 0, "effective_updates": 0,
+             "successful_supervised_tokens": 0},
+            {"physical_ref": "0:0:3", "sample_id": "zero", "source_id": "source", "domain": "zh",
+             "reads": 1, "packed": 1, "backprop_attempts": 1,
+             "successful_update_exposures": 1, "effective_updates": 0,
+             "successful_supervised_tokens": 0},
+        ]
+
+    with ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=1) as audit:
+        report = audit.stage_report()
+        assert report[0]["reads"] == 2
+        assert report[0]["backprop_attempts"] == 2
+        assert report[0]["successful_update_exposures"] == 1
+        assert [row["physical_ref"] for row in report] == ["0:0:1", "0:0:2"]
+
+
+def test_stage_report_distinguishes_repeated_exposures_from_distinct_updates(tmp_path):
+    document = _document((1, 0, 0, 1), sample_id="repeated")
+    with ExposureAudit(rank_database_path(tmp_path, 0), rank=0, run_fingerprint="run") as audit:
+        audit.record_step(0, [[document, document]])
+        audit.record_step(1, [[document]])
+        row = audit.stage_report()[0]
+        assert row["successful_update_exposures"] == 3
+        assert row["effective_updates"] == 2
+        assert row["successful_supervised_tokens"] == 9

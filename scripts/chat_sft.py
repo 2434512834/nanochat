@@ -56,6 +56,8 @@ parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start op
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
 parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
+parser.add_argument("--max-empty-windows-per-update", type=int, default=64,
+                    help="maximum consecutive globally empty candidate windows")
 parser.add_argument("--isolate-conversations", type=int, choices=(0, 1), default=0,
                     help="isolate packed conversations in attention and smear (1=yes)")
 parser.add_argument("--reset-conversation-positions", type=int, choices=(0, 1), default=0,
@@ -81,15 +83,21 @@ parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max proble
 parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
 # Data mixture
 parser.add_argument("--sft-dataset-path", help="Use local LCCC Parquet train/ and val/ shards with a turns column")
+parser.add_argument("--reject-cross-split-duplicates", action="store_true",
+                    help="require a local converted manifest and reject normalized exact duplicates across splits")
 parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
 parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
 parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for reproducible fixed-step SFT epoch permutations")
+parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first"), default=None,
+                    help="packing policy (new fixed-step runs default to epoch_first)")
 parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
 args = parser.parse_args()
 if args.sft_test_tokens < 0 or (args.sft_test_tokens and not args.sft_dataset_path):
     parser.error("--sft-test-tokens requires --sft-dataset-path and a nonnegative token count")
 if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
     parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
+if args.max_empty_windows_per_update < 1:
+    parser.error("--max-empty-windows-per-update must be positive")
 if args.save_every < 0 or (args.resume_step is not None and (args.resume_step < 0 or args.model_step is not None)):
     parser.error("--save-every must be nonnegative; --resume-step requires a nonnegative step and no --model-step")
 if not 0 <= args.warmup_ratio <= 1 or not 0 <= args.warmdown_ratio <= 1 or args.warmup_ratio + args.warmdown_ratio > 1:
@@ -100,6 +108,8 @@ if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
     parser.error("SFT task repeat counts must be nonnegative")
 if args.max_sft_chars < 1:
     parser.error("--max-sft-chars must be positive")
+if args.reject_cross_split_duplicates and not args.sft_dataset_path:
+    parser.error("--reject-cross-split-duplicates requires --sft-dataset-path")
 if args.reset_conversation_positions and not args.isolate_conversations:
     parser.error("--reset-conversation-positions=1 requires --isolate-conversations=1")
 user_config = vars(args).copy()
@@ -138,6 +148,17 @@ if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
     raise ValueError("SFT checkpoint is missing effective resume configuration")
 saved_sft_config = saved_sft_state["config"] if resuming else {}
+if resuming:
+    saved_sft_config.setdefault("sft_packing_policy", "best_fit")
+    saved_sft_config.setdefault("max_empty_windows_per_update", 64)
+if args.sft_packing_policy is None:
+    args.sft_packing_policy = (
+        saved_sft_config.get("sft_packing_policy", "best_fit") if resuming
+        else "epoch_first" if args.num_iterations > 0 else "best_fit"
+    )
+if resuming:
+    # Checkpoints created before this optional leakage gate used False.
+    saved_sft_config.setdefault("reject_cross_split_duplicates", False)
 for name, fallback, source in [
     ("max_seq_len",       2048,  {"max_seq_len": meta.get("model_config", {}).get("sequence_len")}),
     ("device_batch_size", 32,    pretrain_user_config),
@@ -260,6 +281,9 @@ def training_data_fingerprint():
             path for dataset in datasets.values() for path, _ in dataset._groups
         }]
         root = Path(args.sft_dataset_path).resolve()
+        if args.reject_cross_split_duplicates:
+            from data.parquet.quality import verify_manifest
+            verify_manifest(root, reject_cross_split=True)
     else:
         root = (Path(base_dir) / "task_data").resolve()
         source_dirs = [root / "HuggingFaceTB--smol-smoltalk" / "default" / "train"]
@@ -309,6 +333,8 @@ resume_config = {
         "sft_dataset_path", "mmlu_epochs", "gsm8k_epochs",
         "isolate_conversations", "reset_conversation_positions",
         "attention_backend", "sft_shuffle_seed", "max_sft_chars",
+        "sft_packing_policy", "max_empty_windows_per_update",
+        "reject_cross_split_duplicates",
         "eval_tokens", "sft_test_tokens", "eval_every",
         "chatcore_every", "chatcore_max_cat", "chatcore_max_sample",
     )
@@ -333,7 +359,7 @@ if resuming:
 # A logical SFT epoch is the task mixture's index range [0, len(dataset)).
 # Full-epoch mode uses r, r+world_size, ...; repeating mode shuffles each
 # epoch first and then gives disjoint permutation slices to the ranks.
-def build_packer(split, buffer_size=100, repeat=None):
+def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
     dataset = datasets[split]
     capacity = args.max_seq_len + 1
     assistant_end = assistant_end_id
@@ -376,6 +402,7 @@ def build_packer(split, buffer_size=100, repeat=None):
         repeat=(split == "train" and args.num_iterations > 0) if repeat is None else repeat,
         seed=args.sft_shuffle_seed,
         source_info=source_info,
+        packing_policy=packing_policy or (args.sft_packing_policy if split == "train" else "best_fit"),
     )
 
 
@@ -408,7 +435,7 @@ if args.num_iterations > 0:
     preflight_error = None
     preflight_has_data = False
     try:
-        preflight_has_data = bool(next(build_packer("train")).item_ids)
+        preflight_has_data = bool(next(build_packer("train", repeat=False, packing_policy="best_fit")).item_ids)
     except StopIteration:
         pass  # the dataset can have fewer items than ranks
     except Exception as error:
@@ -471,6 +498,10 @@ epoch_exhausted = False
 committed_examples = 0
 committed_targets = 0
 skipped_empty_windows = 0
+skipped_packer_input_tokens = 0
+skipped_packer_padding_input_tokens = 0
+skipped_packer_padding_tokens = 0
+skipped_packer_batches = 0
 processed_input_tokens = 0
 rejected_examples = 0
 backward_counts = Counter()
@@ -490,6 +521,10 @@ if resuming:
     committed_targets = resume_meta["committed_targets"]
     processed_input_tokens = resume_meta["processed_input_tokens"]
     skipped_empty_windows = resume_meta["skipped_empty_windows"]
+    skipped_packer_input_tokens = rank_states[ddp_rank].get("skipped_packer_input_tokens", 0)
+    skipped_packer_padding_input_tokens = rank_states[ddp_rank].get("skipped_packer_padding_input_tokens", 0)
+    skipped_packer_padding_tokens = rank_states[ddp_rank].get("skipped_packer_padding_tokens", 0)
+    skipped_packer_batches = rank_states[ddp_rank].get("skipped_packer_batches", 0)
     epoch_exhausted = resume_meta["epoch_exhausted"]
     smooth_train_loss = resume_meta["smooth_train_loss"]
     total_training_time = resume_meta["total_training_time"]
@@ -634,6 +669,10 @@ while True:
             "committed_counts": dict(committed_counts),
             "task_target_counts": dict(task_target_counts),
             "source_target_counts": dict(source_target_counts),
+            "skipped_packer_input_tokens": skipped_packer_input_tokens,
+            "skipped_packer_padding_input_tokens": skipped_packer_padding_input_tokens,
+            "skipped_packer_padding_tokens": skipped_packer_padding_tokens,
+            "skipped_packer_batches": skipped_packer_batches,
         }
         rank_states = [None] * ddp_world_size
         if ddp:
@@ -653,9 +692,18 @@ while True:
         }
         token_summary["cropped_tokens_seen"] = token_summary.pop("cropped_tokens")
         token_summary["processed_input_slots"] = processed_input_tokens
+        skipped_input = sum(state["skipped_packer_input_tokens"] for state in rank_states)
+        skipped_padding_input = sum(state["skipped_packer_padding_input_tokens"] for state in rank_states)
+        token_summary["skipped_packer_input_tokens"] = skipped_input
+        token_summary["skipped_packer_padding_input_tokens"] = skipped_padding_input
+        token_summary["skipped_packer_padding_tokens"] = sum(state["skipped_packer_padding_tokens"] for state in rank_states)
+        token_summary["skipped_packer_batches"] = sum(state["skipped_packer_batches"] for state in rank_states)
         token_summary["dummy_input_slots"] = (
-            processed_input_tokens - token_summary["input_tokens"] - token_summary["padding_input_tokens"]
+            processed_input_tokens - (token_summary["input_tokens"] - skipped_input)
+            - (token_summary["padding_input_tokens"] - skipped_padding_input)
         )
+        if token_summary["dummy_input_slots"] < 0:
+            raise RuntimeError("SFT trained input slots disagree with packer and skipped-window counts")
         if token_summary["supervised_targets"] != committed_targets:
             raise RuntimeError("SFT packed targets and committed target count disagree")
         def exposure_summary(key):
@@ -757,56 +805,79 @@ while True:
     # finish their own unique logical examples.
     synchronize()
     t0 = time.time()
-    window = []
-    for _ in range(grad_accum_steps):
-        loader_error = None
-        try:
-            batch = next(train_loader, None)
-        except Exception as error:
-            batch = None
-            loader_error = f"rank {ddp_rank}: {error}"
-        loader_status = torch.tensor(
-            [int(batch is not None), int(loader_error is not None)],
-            dtype=torch.int32, device=device,
+    empty_attempts = 0
+    while True:
+        packer_before = (
+            train_packer.input_tokens, train_packer.padding_input_tokens,
+            train_packer.padding_tokens, train_packer.emitted_batches,
         )
-        if ddp:
-            dist.all_reduce(loader_status, op=dist.ReduceOp.MAX)
-        if loader_status[1].item():
-            loader_errors = [loader_error] if not ddp else [None] * ddp_world_size
+        window = []
+        for _ in range(grad_accum_steps):
+            loader_error = None
+            try:
+                batch = next(train_loader, None)
+            except Exception as error:
+                batch = None
+                loader_error = f"rank {ddp_rank}: {error}"
+            loader_status = torch.tensor(
+                [int(batch is not None), int(loader_error is not None)],
+                dtype=torch.int32, device=device,
+            )
             if ddp:
-                dist.all_gather_object(loader_errors, loader_error)
-            raise RuntimeError("SFT data source failed: " +
-                               "; ".join(error for error in loader_errors if error))
-        if args.num_iterations == -1:
-            if not loader_status[0].item():
-                epoch_exhausted = True
-                break
-            if batch is None:
+                dist.all_reduce(loader_status, op=dist.ReduceOp.MAX)
+            if loader_status[1].item():
+                loader_errors = [loader_error] if not ddp else [None] * ddp_world_size
+                if ddp:
+                    dist.all_gather_object(loader_errors, loader_error)
+                raise RuntimeError("SFT data source failed: " +
+                                   "; ".join(error for error in loader_errors if error))
+            if args.num_iterations == -1:
+                if not loader_status[0].item():
+                    epoch_exhausted = True
+                    break
+                if batch is None:
+                    batch = empty_batch()
+            elif batch is None:
                 batch = empty_batch()
-        elif batch is None:
-            batch = empty_batch()
-        window.append(batch)
-    if not window:
-        continue
+            window.append(batch)
+        if not window:
+            break
 
-    local_targets = sum(int((y != -1).sum().item()) for _, y, _, _ in window)
-    local_item_targets = sum(
-        targets for _, _, exposures, _ in window for _, _, targets in exposures
-    )
-    target_mismatch = torch.tensor(int(local_item_targets != local_targets), dtype=torch.int32, device=device)
-    if ddp:
-        dist.all_reduce(target_mismatch, op=dist.ReduceOp.MAX)
-    if target_mismatch.item():
-        raise RuntimeError("SFT logical-item supervision counts disagree with final targets")
-    local_examples = sum(len(exposures) for _, _, exposures, _ in window)
-    counts = torch.tensor([local_targets, local_examples], dtype=torch.int64, device=device)
-    if ddp:
-        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-    global_targets, global_examples = (int(v) for v in counts.tolist())
-    if global_targets == 0:
+        local_targets = sum(int((y != -1).sum().item()) for _, y, _, _ in window)
+        local_item_targets = sum(
+            targets for _, _, exposures, _ in window for _, _, targets in exposures
+        )
+        target_mismatch = torch.tensor(int(local_item_targets != local_targets), dtype=torch.int32, device=device)
+        if ddp:
+            dist.all_reduce(target_mismatch, op=dist.ReduceOp.MAX)
+        if target_mismatch.item():
+            raise RuntimeError("SFT logical-item supervision counts disagree with final targets")
+        local_examples = sum(len(exposures) for _, _, exposures, _ in window)
+        counts = torch.tensor([local_targets, local_examples], dtype=torch.int64, device=device)
+        if ddp:
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        global_targets, global_examples = (int(v) for v in counts.tolist())
+        if global_targets:
+            break
         skipped_empty_windows += 1
-        if args.num_iterations > 0:
-            raise ValueError("Fixed-step SFT produced a window with no supervised targets")
+        packer_after = (
+            train_packer.input_tokens, train_packer.padding_input_tokens,
+            train_packer.padding_tokens, train_packer.emitted_batches,
+        )
+        skipped_packer_input_tokens += packer_after[0] - packer_before[0]
+        skipped_packer_padding_input_tokens += packer_after[1] - packer_before[1]
+        skipped_packer_padding_tokens += packer_after[2] - packer_before[2]
+        skipped_packer_batches += packer_after[3] - packer_before[3]
+        if args.num_iterations == -1:
+            break
+        empty_attempts += 1
+        if empty_attempts >= args.max_empty_windows_per_update:
+            raise RuntimeError(
+                f"No effective global SFT window within {empty_attempts} candidate windows "
+                f"at committed step {step}; rank {ddp_rank} epoch={train_packer.epoch} "
+                f"position={train_packer.epoch_position} rejected={dict(train_packer.rejected)}"
+            )
+    if not window or not global_targets:
         continue
 
     # The custom optimizer averages gradients across ranks. Scaling each local

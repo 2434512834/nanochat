@@ -64,7 +64,7 @@ def test_rank_audit_aggregation_deduplicates_samples_globally(tmp_path):
     for rank, entries in enumerate(((packed("same", 4), packed("other", 2)),
                                      (packed("same", 3),))):
         with ExposureAudit(rank_database_path(tmp_path, rank), rank=rank,
-                           run_fingerprint=f"run-rank-{rank}") as audit:
+                           run_fingerprint="shared-run") as audit:
             audit.record_step(0, [entries])
     paths = [str(rank_database_path(tmp_path, rank)) for rank in (0, 1)]
     counts, exposures, unique = counts_from_audit(paths, "domain")
@@ -73,6 +73,18 @@ def test_rank_audit_aggregation_deduplicates_samples_globally(tmp_path):
     assert unique == {"中文": 2}
     with pytest.raises(ValueError, match="supplied twice"):
         counts_from_audit([paths[0], paths[0]], "domain")
+
+    incompatible = tmp_path / "incompatible" / "exposures_rank2.sqlite3"
+    with ExposureAudit(incompatible, rank=2, run_fingerprint="other-run") as audit:
+        audit.record_step(0, [[packed("other", 1)]])
+    with pytest.raises(ValueError, match="different training runs"):
+        counts_from_audit([paths[0], str(incompatible)], "domain")
+
+    missing_step = tmp_path / "missing_step" / "exposures_rank2.sqlite3"
+    with ExposureAudit(missing_step, rank=2, run_fingerprint="shared-run") as audit:
+        audit.record_step(1, [[packed("other", 1)]])
+    with pytest.raises(ValueError, match="different committed optimizer steps"):
+        counts_from_audit([paths[0], str(missing_step)], "domain")
 
 
 def test_cli_reads_committed_base_checkpoint_counts(tmp_path, capsys):

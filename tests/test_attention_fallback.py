@@ -54,7 +54,7 @@ def assert_close(t1, t2, name, atol=1e-2, rtol=1e-2):
     return max_diff, mean_diff
 
 
-@pytest.mark.parametrize("backend_name", ["sdpa", "fa2-torch", "fa3"])
+@pytest.mark.parametrize("backend_name", ["sdpa", "fa2", "fa2-torch", "fa3"])
 def test_gpu_cached_read_only_sliding_window(backend_name):
     backend = require_cuda_backend(backend_name, torch.bfloat16, 64)
     q = torch.zeros(1, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
@@ -73,7 +73,7 @@ def test_gpu_cached_read_only_sliding_window(backend_name):
     assert torch.all(v_cache[:, 3] == 0)
 
 
-@pytest.mark.parametrize("backend_name", ["sdpa", "fa2-torch", "fa3"])
+@pytest.mark.parametrize("backend_name", ["sdpa", "fa2", "fa2-torch", "fa3"])
 def test_gpu_cached_overflow_preserves_state(backend_name):
     backend = require_cuda_backend(backend_name, torch.bfloat16, 64)
     q = torch.zeros(1, 1, 1, 64, device="cuda", dtype=torch.bfloat16)

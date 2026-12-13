@@ -12,7 +12,10 @@ import yaml
 
 from data.dataset_reader import detect_format, iter_records
 from data.parquet.convert_to_parquet import DatasetFormatError, convert_datasets, iter_dataset_sources
-from data.parquet.quality import near_duplicate_review, summarize_quality, verify_manifest
+from data.parquet.quality import (
+    near_duplicate_review, sample_quality_review, summarize_quality,
+    summarize_quality_review_labels, verify_manifest,
+)
 from data.parquet.token_cache import build_token_cache, verify_token_cache, benchmark_token_cache
 
 
@@ -160,6 +163,14 @@ def main(argv=None):
     near_parser.add_argument("--max-pairs", type=_positive_int, default=1000)
     summary_parser = commands.add_parser("quality-summary", help="Report domain mix before and after cleaning")
     summary_parser.add_argument("--output-dir", required=True, type=Path, help="One dataset directory or its containing output directory")
+    review_parser = commands.add_parser("quality-review", help="Stratified accepted/rejected sample for human quality review")
+    review_parser.add_argument("--dataset-dir", required=True, type=Path)
+    review_parser.add_argument("--output", required=True, type=Path, help="Review JSONL; add should_keep=true/false by hand")
+    review_parser.add_argument("--per-group", type=_positive_int, default=20, help="Maximum rows per domain and decision")
+    review_parser.add_argument("--seed", type=int, default=42)
+    review_parser.add_argument("--include-accepted-text", action="store_true", help="Include accepted text; rejected rows retain hashes and source position")
+    labels_parser = commands.add_parser("quality-review-labels", help="Summarize human quality review labels")
+    labels_parser.add_argument("--review-file", required=True, type=Path, help="JSONL with should_keep=true/false/null")
     cache_build = commands.add_parser("token-cache-build", help="Build versioned offline Token ID shards")
     cache_build.add_argument("--dataset-dir", required=True, type=Path)
     cache_build.add_argument("--output-dir", required=True, type=Path)
@@ -190,6 +201,17 @@ def main(argv=None):
             return 0
         if args.command == "quality-summary":
             report = summarize_quality(args.output_dir)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "quality-review":
+            report = sample_quality_review(
+                args.dataset_dir, args.output, per_group=args.per_group,
+                seed=args.seed, include_accepted_text=args.include_accepted_text,
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "quality-review-labels":
+            report = summarize_quality_review_labels(args.review_file)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         if args.command in ("token-cache-build", "token-cache-verify", "token-cache-benchmark"):

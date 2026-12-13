@@ -41,8 +41,41 @@ _TRAIN_DATA_IDENTITY_FIELDS = (
     "manifest_signature",
     "shuffle_seed",
     "shuffle_algorithm",
+    "batch_size",
+    "sequence_length",
+    "buffer_size",
+    "bos_token",
+    "independent_documents",
+    "bad_sample_policy",
+    "max_document_chars",
+    "max_document_tokens",
+    "track_packed_refs",
+    "token_cache_fingerprint",
+    "reject_cross_split_duplicates",
 )
 logger = logging.getLogger(__name__)
+
+
+def raise_if_distributed_loader_error(local_error, context):
+    """Report a loader failure on every rank before the next training collective."""
+    if dist.is_available() and dist.is_initialized():
+        # A scalar reduction is cheap on the hot path. Exchange Python error
+        # strings only when at least one rank actually failed.
+        flag_device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend() == "nccl" else torch.device("cpu")
+        )
+        failed = torch.tensor(int(bool(local_error)), dtype=torch.int32, device=flag_device)
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+        if not failed.item():
+            return
+        gathered = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, local_error)
+    else:
+        gathered = [local_error]
+    if any(gathered):
+        details = [f"rank {rank}: {error}" for rank, error in enumerate(gathered) if error]
+        raise RuntimeError(f"{context}: {'; '.join(details)}")
 
 
 def _training_row_groups(parquet_paths):
@@ -82,8 +115,10 @@ def assert_distributed_train_loader_consistent(state):
         values = [peer[field] for peer in gathered]
         if field == "shuffle_seed":
             invalid = [rank for rank, value in enumerate(values) if type(value) is not int]
-        else:
+        elif field in {"dataset_signature", "manifest_signature", "shuffle_algorithm"}:
             invalid = [rank for rank, value in enumerate(values) if not isinstance(value, str) or not value]
+        else:
+            invalid = []
         if invalid:
             details = ", ".join(f"rank {rank}={values[rank]!r}" for rank in invalid)
             raise ValueError(f"Training ranks have invalid {field}: {details}.")
@@ -245,6 +280,10 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
                     yield [], {
                         "pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch,
                         "refs": [], "cursor": next_cursor,
+                        "read_refs": [
+                            (epoch, pq_idx, rg_idx, row_idx)
+                            for row_idx in row_order[row_pos:]
+                        ],
                         "rejection": {
                             "reason": "row_group_read_error", "error": str(error)[:300],
                             "count": row_count - row_pos,
@@ -357,6 +396,10 @@ def _document_batches(
                         yield [], {
                             "pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch,
                             "refs": [],
+                            "read_refs": [
+                                (epoch, pq_idx, rg_idx, row_idx)
+                                for row_idx in range(row_offset, row_count)
+                            ],
                             "cursor": {"pq_idx": pq_idx, "rg_idx": rg_idx,
                                        "epoch": epoch, "row_offset": row_count},
                             "rejection": {
@@ -505,6 +548,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     row_group_cache_bytes=0, bad_sample_policy="error",
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
     token_cache_bindings=None, reject_cross_split_duplicates=False,
+    legacy_full_shard_sha256=None,
     _track_state=True,
 ):
     """
@@ -535,6 +579,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
     if bad_sample_policy not in ("error", "skip"):
         raise ValueError("bad_sample_policy must be 'error' or 'skip'.")
+    if legacy_full_shard_sha256 is not None and type(legacy_full_shard_sha256) is not bool:
+        raise ValueError("legacy_full_shard_sha256 must be True, False, or None.")
     for name, limit in (("max_document_chars", max_document_chars),
                         ("max_document_tokens", max_document_tokens)):
         if limit is not None and (type(limit) is not int or limit < 1):
@@ -570,6 +616,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         raise ValueError("Unsupported dataloader state without a version.")
     _, rank, _, world_size = get_dist_info()
     verified_hashes = {}
+    legacy_verified_hashes = {}
     if _track_state or exact_resume:
         dataset_signature = _dataset_signature(parquet_paths)
         dataset_manifests, verified_hashes = _verified_dataset_manifests(
@@ -580,6 +627,36 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             dataset_signature = hashlib.sha256(json.dumps(
                 [dataset_signature, dataset_manifests], sort_keys=True,
             ).encode()).hexdigest()
+        legacy_paths = [
+            Path(path).resolve() for path in parquet_paths
+            if Path(path).resolve() not in verified_hashes
+        ]
+        effective_legacy_hash = None
+        if legacy_paths:
+            if legacy_full_shard_sha256 is None:
+                saved_mode = (
+                    resume_state_dict.get("config", {}).get("legacy_full_shard_sha256")
+                    if exact_resume else None
+                )
+                effective_legacy_hash = saved_mode if saved_mode is not None else not exact_resume
+                if exact_resume and saved_mode is None:
+                    logger.warning(
+                        "Resuming an older dataloader checkpoint using metadata-only identity "
+                        "for legacy Parquet shards; same-size, same-mtime content changes cannot be detected."
+                    )
+            else:
+                effective_legacy_hash = legacy_full_shard_sha256
+            if effective_legacy_hash:
+                shard_hashes = [(str(path), _sha256_file(path)) for path in legacy_paths]
+                legacy_verified_hashes = {Path(path): digest for path, digest in shard_hashes}
+                dataset_signature = hashlib.sha256(json.dumps(
+                    [dataset_signature, shard_hashes], sort_keys=True,
+                ).encode()).hexdigest()
+            elif not exact_resume:
+                logger.warning(
+                    "Legacy Parquet shard identity is metadata-only; content-preserving size/mtime "
+                    "changes will not be detected on resume."
+                )
         config = {
             "rank": rank,
             "world_size": world_size,
@@ -607,13 +684,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         }
         if dataset_manifests:
             config["dataset_manifests"] = dataset_manifests
+        if legacy_paths:
+            config["legacy_full_shard_sha256"] = effective_legacy_hash
 
     row_group_cache = None
     if row_group_cache_bytes:
         # A cache key is the actual shard byte hash plus row group index. A
         # metadata-only signature would be too weak for decoded data reuse.
         fingerprints = [
-            verified_hashes.get(Path(path).resolve()) or _sha256_file(path)
+            verified_hashes.get(Path(path).resolve())
+            or legacy_verified_hashes.get(Path(path).resolve())
+            or _sha256_file(path)
             for path in parquet_paths
         ]
         row_group_cache = _RowGroupTextCache(
@@ -638,6 +719,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "max_document_tokens": None, "track_packed_refs": False,
                 "token_cache_bindings": None, "token_cache_fingerprint": None,
                 "reject_cross_split_duplicates": False,
+                "legacy_full_shard_sha256": False,
             }
             saved_value = saved_config.get(key, legacy_defaults.get(key))
             if saved_value != value:
@@ -776,10 +858,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         if isinstance(position, dict) and "rejection" in position:
             rejected = position["rejection"]
             batch_metrics["documents_read"] += rejected["count"]
+            if batch_read_refs is not None:
+                batch_read_refs.extend([list(ref) for ref in position.get("read_refs", [])])
             reject_sample((epoch, pq_idx, rg_idx, None), rejected["reason"],
                           rejected.get("error"), count=rejected["count"])
         else:
             batch_metrics["documents_read"] += len(refs)
+            if batch_read_refs is not None:
+                batch_read_refs.extend([list(ref) for ref in refs])
             if token_cache_reader is not None:
                 valid_refs = refs
                 token_lists = [tokens if validate_tokens(tokens, ref) else None
@@ -887,6 +973,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "cropped_tokens": 0,
         }
         packed_refs = [] if track_packed_refs and _track_state else None
+        batch_read_refs = [] if track_packed_refs and _track_state else None
         real_token_buffer.zero_()
         for row_idx in range(B):
             pos = 0
@@ -997,6 +1084,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         state_dict["bad_sample_stats_after"] = json.loads(json.dumps(bad_sample_stats))
         if packed_refs is not None:
             state_dict["packed_refs"] = packed_refs
+            state_dict["read_refs"] = batch_read_refs
         if row_group_cache is not None:
             state_dict["row_group_cache_stats"] = row_group_cache.stats()
 

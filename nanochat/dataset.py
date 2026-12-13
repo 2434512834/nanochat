@@ -1,12 +1,27 @@
 """Utilities for reading locally prepared pretraining dataset shards."""
 
 import os
+import hashlib
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
 
 DATASET_SPLITS = ("train", "val", "test")
+
+
+def fingerprint_parquet_files(paths):
+    """Bind an ordered validation split to file paths and complete file bytes."""
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        name = os.path.abspath(path).encode("utf-8")
+        digest.update(len(name).to_bytes(4, "big"))
+        digest.update(name)
+        digest.update(os.path.getsize(path).to_bytes(8, "big"))
+        with open(path, "rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+    return digest.hexdigest()
 
 
 def add_dataset_path_argument(parser):

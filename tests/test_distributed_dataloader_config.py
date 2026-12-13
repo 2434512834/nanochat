@@ -51,14 +51,24 @@ def _gloo_config_worker(rank, init_file, data_dir, result_dir, case):
                 state["config"]["dataset_signature"] = "another_dataset"
             if rank == 1 and case == "different_manifest":
                 state["config"]["manifest_signature"] = "another_manifest"
+            if rank == 1 and case == "different_token_cache":
+                state["config"]["token_cache_fingerprint"] = "another_cache"
+            if rank == 1 and case == "different_target_policy":
+                state["config"]["independent_documents"] = True
             if (case == "missing_one" and rank == 1) or case == "missing_both":
                 del state["config"]["shuffle_seed"]
             if case == "missing_config" and rank == 1:
                 del state["config"]
 
             try:
-                dataloader.assert_distributed_train_loader_consistent(state)
-            except ValueError as exc:
+                if case == "local_loader_error":
+                    dataloader.raise_if_distributed_loader_error(
+                        "synthetic bad row" if rank == 1 else None,
+                        "training loader failed",
+                    )
+                else:
+                    dataloader.assert_distributed_train_loader_consistent(state)
+            except (ValueError, RuntimeError) as exc:
                 result.update(outcome="error", message=str(exc))
             else:
                 result.update(outcome="ok", continued=True)
@@ -119,6 +129,9 @@ def _run_gloo_case(tmp_path, case):
     ("different_algorithm", "shuffle_algorithm"),
     ("different_dataset", "dataset_signature"),
     ("different_manifest", "manifest_signature"),
+    ("different_token_cache", "token_cache_fingerprint"),
+    ("different_target_policy", "independent_documents"),
+    ("local_loader_error", "synthetic bad row"),
     ("missing_one", "shuffle_seed"),
     ("missing_both", "shuffle_seed"),
     ("missing_config", "dataset_signature"),

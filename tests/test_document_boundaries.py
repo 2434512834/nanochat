@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -41,12 +42,13 @@ def tiny_shard(tmp_path):
 
 
 def packed_loader(data_dir, *, independent_documents, state=None, cache_bytes=0,
-                  track_packed_refs=False):
+                  track_packed_refs=False, legacy_full_shard_sha256=None):
     return tokenizing_distributed_data_loader_with_state_bos_bestfit(
         TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=data_dir,
         tokenizer_batch_size=2, buffer_size=2, shuffle_seed=19,
         resume_state_dict=state, independent_documents=independent_documents,
         row_group_cache_bytes=cache_bytes, track_packed_refs=track_packed_refs,
+        legacy_full_shard_sha256=legacy_full_shard_sha256,
     )
 
 
@@ -82,6 +84,7 @@ def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
                                 track_packed_refs=True))[2]
     packed_refs = traced["packed_refs"]
     metrics = traced["batch_metrics"]
+    assert len(traced["read_refs"]) == metrics["documents_read"]
     assert len(packed_refs) == metrics["documents_packed"]
     assert sum(item["input_tokens"] for item in packed_refs) == metrics["input_tokens"]
     assert sum(item["supervised_tokens"] for item in packed_refs) == metrics["supervised_tokens"]
@@ -128,6 +131,7 @@ def test_manifest_bytes_and_cleaning_policy_bind_loader_resume(tiny_shard, caplo
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     _, _, state = next(packed_loader(tiny_shard, independent_documents=False))
     assert state["config"]["dataset_manifests"][0]["cleaning_fingerprint"] == "rule-set-a"
+    assert "legacy_full_shard_sha256" not in state["config"]
 
     manifest["cleaning_fingerprint"] = "rule-set-b"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -151,6 +155,36 @@ def test_manifest_bytes_and_cleaning_policy_bind_loader_resume(tiny_shard, caplo
             tokenizer_batch_size=2, buffer_size=2,
             reject_cross_split_duplicates=True,
         ))
+
+
+def test_legacy_full_shard_hash_detects_same_size_same_mtime_change(tmp_path, caplog):
+    train = tmp_path / "train"
+    train.mkdir()
+    shard = train / "data.parquet"
+    pq.write_table(pa.table({"text": ["1", "2", "3", "4"]}), shard,
+                   row_group_size=2, compression="NONE")
+    _, _, state = next(packed_loader(tmp_path, independent_documents=False))
+    assert state["config"]["legacy_full_shard_sha256"] is True
+    metadata_signature = dataloader._dataset_signature([str(shard)])
+    original_stat = shard.stat()
+
+    pq.write_table(pa.table({"text": ["9", "2", "3", "4"]}), shard,
+                   row_group_size=2, compression="NONE")
+    os.utime(shard, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    assert shard.stat().st_size == original_stat.st_size
+    assert shard.stat().st_mtime_ns == original_stat.st_mtime_ns
+    assert dataloader._dataset_signature([str(shard)]) == metadata_signature
+    with pytest.raises(ValueError, match="dataset_signature"):
+        next(packed_loader(tmp_path, independent_documents=False, state=state))
+
+    old_state = copy.deepcopy(state)
+    old_state["config"].pop("legacy_full_shard_sha256")
+    old_state["config"]["dataset_signature"] = metadata_signature
+    next(packed_loader(tmp_path, independent_documents=False, state=old_state))
+    assert "metadata-only identity" in caplog.text
+    with pytest.raises(ValueError, match="dataset_signature"):
+        next(packed_loader(tmp_path, independent_documents=False, state=old_state,
+                           legacy_full_shard_sha256=True))
 
 
 def test_row_group_cache_is_bounded_optional_and_preserves_batches(tiny_shard):
@@ -311,7 +345,7 @@ def test_bad_row_group_can_be_isolated_when_policy_skips(tmp_path, monkeypatch):
     loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tmp_path,
         tokenizer_batch_size=2, buffer_size=2, bad_sample_policy="skip",
-        row_group_cache_bytes=1_000_000,
+        row_group_cache_bytes=1_000_000, track_packed_refs=True,
     )
     state = None
     for _ in range(10):
@@ -319,6 +353,7 @@ def test_bad_row_group_can_be_isolated_when_policy_skips(tmp_path, monkeypatch):
         if state["bad_sample_stats_after"]["by_reason"].get("row_group_read_error"):
             break
     assert state["bad_sample_stats_after"]["by_reason"]["row_group_read_error"] >= 4
+    assert len(state["read_refs"]) == state["batch_metrics"]["documents_read"]
     assert any(record["row"] is None and record["row_group"] == 0
                for record in state["bad_sample_stats_after"]["recent"])
 
@@ -376,12 +411,14 @@ def test_offline_tokens_reuse_online_shuffle_packing_resume_and_provenance(tmp_p
         cx, cy, cache_state, cd = next(offline)
         assert torch.equal(ox, cx) and torch.equal(oy, cy) and torch.equal(od, cd)
         assert online_state["packed_refs"] == cache_state["packed_refs"]
+        assert online_state["read_refs"] == cache_state["read_refs"]
         assert all({"sample_id", "source_id", "domain"} <= set(item)
                    for item in cache_state["packed_refs"])
         if index == 4:
             saved = cache_state
             saved_x, saved_y, saved_ids = cx.clone(), cy.clone(), cd.clone()
     assert saved["config"]["token_cache_fingerprint"]
+    assert "legacy_full_shard_sha256" not in saved["config"]
     rx, ry, _, rd = next(loader(cache_enabled=True, state=saved))
     assert torch.equal(rx, saved_x) and torch.equal(ry, saved_y)
     assert torch.equal(rd, saved_ids)

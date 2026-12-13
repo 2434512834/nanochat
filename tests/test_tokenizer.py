@@ -296,3 +296,18 @@ def test_render_for_completion(tokenizer):
     # the assistant response itself must not be present
     stripped = tokenizer.encode("this gets stripped")
     assert not any(ids[i:i + len(stripped)] == stripped for i in range(len(ids)))
+
+
+def test_render_for_completion_can_preserve_long_fixed_eval_prompt(tokenizer):
+    conversation = {"messages": [
+        {"role": "user", "content": "x" * 3000},
+        {"role": "assistant", "content": "answer is stripped"},
+    ]}
+    default_ids = tokenizer.render_for_completion(conversation)
+    full_ids = tokenizer.render_for_completion(conversation, max_tokens=None)
+    assert len(default_ids) == 2049
+    assert len(full_ids) > 2049
+    assert full_ids[-2:] == [
+        tokenizer.encode_special("<|user_end|>"),
+        tokenizer.encode_special("<|assistant_start|>"),
+    ]

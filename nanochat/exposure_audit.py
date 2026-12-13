@@ -1,7 +1,8 @@
 """Optional, resumable audit of documents in successful optimizer updates.
 
 Create one database per training rank. ``record_step`` is called only after a
-successful optimizer update; failed FP16 attempts never create exposure rows.
+successful optimizer update. The call can include all FP16 attempts, so failed
+attempts contribute read/packed/backprop counts but no successful exposure.
 The checkpoint step is the number of updates already committed. On resume,
 rows with ``step >= checkpoint_step`` are removed before replay so an update
 that finished after the checkpoint cannot be counted twice.
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
 
 
 def rank_database_path(directory: str | Path, rank: int) -> Path:
@@ -56,6 +57,25 @@ def _normalize_packed_ref(packed: Mapping) -> tuple[str, str, str, int, int, int
     if supervised_tokens > input_tokens:
         raise ValueError("supervised_tokens cannot exceed input_tokens")
     return sample_id, source_id, domain, input_tokens, supervised_tokens, cropped_tokens
+
+
+def _physical_key(ref) -> str:
+    if not isinstance(ref, (list, tuple)) or len(ref) != 4:
+        raise ValueError("document needs a four-part physical ref")
+    _, shard, group, row = ref
+    for name, value in (("shard", shard), ("group", group), ("row", row)):
+        _nonnegative_int(value, name)
+    return f"{shard}:{group}:{row}"
+
+
+def _packed_physical_key(packed: Mapping) -> str:
+    ref = packed.get("ref")
+    if ref is not None:
+        return _physical_key(ref)
+    sample_id = packed.get("sample_id")
+    if not isinstance(sample_id, str) or not sample_id:
+        raise ValueError("packed document needs a physical ref or sample_id")
+    return f"sample:{sample_id}"
 
 
 class ExposureAudit:
@@ -132,6 +152,21 @@ class ExposureAudit:
                 CREATE INDEX IF NOT EXISTS exposures_by_sample ON exposures(sample_id);
                 CREATE INDEX IF NOT EXISTS exposures_by_source ON exposures(source_id);
                 CREATE INDEX IF NOT EXISTS exposures_by_domain ON exposures(domain);
+                CREATE TABLE IF NOT EXISTS stage_events (
+                    step INTEGER NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    micro_step INTEGER NOT NULL,
+                    stage TEXT NOT NULL CHECK(stage IN ('read', 'packed', 'backprop', 'updated')),
+                    event_index INTEGER NOT NULL,
+                    physical_ref TEXT NOT NULL,
+                    sample_id TEXT,
+                    source_id TEXT,
+                    domain TEXT,
+                    supervised_tokens INTEGER NOT NULL,
+                    PRIMARY KEY (step, attempt, micro_step, stage, event_index),
+                    FOREIGN KEY (step) REFERENCES committed_steps(step) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS stage_by_physical_ref ON stage_events(physical_ref);
             """)
 
     def rewind(self, checkpoint_step: int) -> None:
@@ -140,20 +175,61 @@ class ExposureAudit:
         with self._connection:
             self._connection.execute("DELETE FROM committed_steps WHERE step >= ?", (checkpoint_step,))
 
-    def record_step(self, step: int, packed_refs_by_microbatch: Sequence[Sequence[Mapping]]) -> bool:
+    def record_step(self, step: int, packed_refs_by_microbatch: Sequence[Sequence[Mapping]], *,
+                    attempts: Sequence[Mapping] | None = None) -> bool:
         """Atomically record one successful update; return False on exact replay.
 
         ``step`` is zero-based, so checkpoint ``step=S`` has committed updates
         numbered ``0..S-1``. The nested sequence preserves both microbatch and
         packing order. A global update with no local documents is recorded as
-        an empty committed step for that rank.
+        an empty committed step for that rank. ``attempts`` may provide read
+        and packed refs for each FP16 attempt, including failed attempts; they
+        become durable only when this successful update is recorded.
         """
         _nonnegative_int(step, "step")
         rows = []
         for micro_step, packed_refs in enumerate(packed_refs_by_microbatch):
             for document_index, packed in enumerate(packed_refs):
                 rows.append((step, micro_step, document_index, *_normalize_packed_ref(packed)))
-        digest = hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if attempts is None:
+            attempts = [{
+                "read_refs_by_microbatch": [[] for _ in packed_refs_by_microbatch],
+                "packed_refs_by_microbatch": packed_refs_by_microbatch,
+            }]
+        if not attempts:
+            raise ValueError("a successful step requires at least one attempt")
+        stage_rows = []
+        final_rows = None
+        for attempt_index, attempt in enumerate(attempts):
+            try:
+                read_batches = attempt["read_refs_by_microbatch"]
+                packed_batches = attempt["packed_refs_by_microbatch"]
+            except (KeyError, TypeError) as error:
+                raise ValueError("each attempt needs read_refs_by_microbatch and packed_refs_by_microbatch") from error
+            if len(read_batches) != len(packed_batches):
+                raise ValueError("attempt read and packed microbatch counts differ")
+            current_rows = []
+            for micro_step, (read_refs, packed_refs) in enumerate(zip(read_batches, packed_batches)):
+                for event_index, ref in enumerate(read_refs):
+                    stage_rows.append((step, attempt_index, micro_step, "read", event_index,
+                                       _physical_key(ref), None, None, None, 0))
+                for event_index, packed in enumerate(packed_refs):
+                    normalized = _normalize_packed_ref(packed)
+                    current_rows.append((step, micro_step, event_index, *normalized))
+                    physical = _packed_physical_key(packed)
+                    for stage in ("packed", "backprop"):
+                        stage_rows.append((step, attempt_index, micro_step, stage, event_index,
+                                           physical, normalized[0], normalized[1], normalized[2], normalized[4]))
+                    if attempt_index == len(attempts) - 1:
+                        stage_rows.append((step, attempt_index, micro_step, "updated", event_index,
+                                           physical, normalized[0], normalized[1], normalized[2], normalized[4]))
+            final_rows = current_rows
+        if final_rows != rows:
+            raise ValueError("final attempt does not match successful packed documents")
+        digest_payload = {"exposures": rows, "stages": stage_rows}
+        digest = hashlib.sha256(json.dumps(
+            digest_payload, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
         connection = self._connection
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -175,6 +251,12 @@ class ExposureAudit:
                     input_tokens, supervised_tokens, cropped_tokens
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, rows)
+            connection.executemany("""
+                INSERT INTO stage_events(
+                    step, attempt, micro_step, stage, event_index, physical_ref,
+                    sample_id, source_id, domain, supervised_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, stage_rows)
             connection.commit()
             return True
         except BaseException:
@@ -208,6 +290,31 @@ class ExposureAudit:
                       "supervised_tokens", "cropped_tokens"), row))
             for row in self._connection.execute(query)
         ]
+
+    def stage_report(self) -> list[dict]:
+        """Count read, packed, backprop, and committed exposure by physical row.
+
+        The physical key excludes the read epoch so repeated reads of the same
+        document can be compared. A read-only invalid row has no sample/source
+        labels and zero counts in later stages. ``effective_updates`` counts
+        only committed exposures with at least one supervised target.
+        """
+        query = """
+            SELECT physical_ref, MAX(sample_id), MAX(source_id), MAX(domain),
+                   SUM(CASE WHEN stage = 'read' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN stage = 'packed' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN stage = 'backprop' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN stage = 'updated' THEN 1 ELSE 0 END),
+                   COUNT(DISTINCT CASE WHEN stage = 'updated' AND supervised_tokens > 0 THEN step END),
+                   SUM(CASE WHEN stage = 'updated' THEN supervised_tokens ELSE 0 END)
+            FROM stage_events GROUP BY physical_ref ORDER BY physical_ref
+        """
+        fields = (
+            "physical_ref", "sample_id", "source_id", "domain", "reads", "packed",
+            "backprop_attempts", "successful_update_exposures", "effective_updates",
+            "successful_supervised_tokens",
+        )
+        return [dict(zip(fields, row)) for row in self._connection.execute(query)]
 
     def close(self) -> None:
         self._connection.close()

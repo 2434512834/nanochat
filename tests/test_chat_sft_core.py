@@ -20,11 +20,12 @@ def conversation(index):
     return [index + 10] * length, [0] + [1] * (length - 1)
 
 
-def make_packer(data, rank=0, world_size=1, batch_size=2, buffer_size=3, repeat=False):
+def make_packer(data, rank=0, world_size=1, batch_size=2, buffer_size=3, repeat=False,
+                packing_policy="best_fit"):
     return ConversationPacker(
         data, lambda item: item, bos_token=1, row_capacity=8,
         batch_size=batch_size, rank=rank, world_size=world_size,
-        buffer_size=buffer_size, repeat=repeat,
+        buffer_size=buffer_size, repeat=repeat, packing_policy=packing_policy,
     )
 
 
@@ -165,6 +166,48 @@ def test_repeating_state_roundtrip_preserves_epoch_permutation():
     assert actual == expected
     assert restored.read_counts == original.read_counts
     assert restored.packed_counts == original.packed_counts
+
+
+def test_epoch_first_changes_update_windows_and_resumes_with_buffer():
+    data = [([10 + i] * (i + 2), [0] + [1] * (i + 1)) for i in range(6)]
+
+    def update_windows(policy):
+        packer = make_packer(data, batch_size=1, buffer_size=100, repeat=True,
+                             packing_policy=policy)
+        by_epoch = defaultdict(list)
+        for _ in range(20):
+            window = [next(packer), next(packer)]
+            epochs = {epoch for batch in window for epoch in batch.epoch_ids}
+            for epoch in epochs:
+                by_epoch[epoch].append(tuple(
+                    item for batch in window for batch_epoch, item in
+                    zip(batch.epoch_ids, batch.item_ids) if batch_epoch == epoch
+                ))
+            if all(sum(map(len, by_epoch[e])) >= 6 for e in (0, 1)):
+                break
+        return by_epoch
+
+    old = update_windows("best_fit")
+    new = update_windows("epoch_first")
+    assert old[0] == old[1]
+    assert new[0] != new[1]
+
+    original = make_packer(data, batch_size=1, buffer_size=100, repeat=True,
+                           packing_policy="epoch_first")
+    next(original)
+    state = json.loads(json.dumps(original.state_dict()))
+    restored = make_packer(data, batch_size=1, buffer_size=100, repeat=True,
+                           packing_policy="epoch_first")
+    restored.load_state_dict(state)
+    assert [(b.epoch_ids, b.item_ids) for b in (next(original) for _ in range(8))] == [
+        (b.epoch_ids, b.item_ids) for b in (next(restored) for _ in range(8))
+    ]
+    with pytest.raises(ValueError, match="packing state"):
+        make_packer(data, repeat=True, packing_policy="best_fit").load_state_dict(state)
+    legacy = make_packer(data, repeat=True, packing_policy="best_fit")
+    legacy_state = legacy.state_dict()
+    del legacy_state["packing_policy"]
+    make_packer(data, repeat=True, packing_policy="best_fit").load_state_dict(legacy_state)
 
 
 def test_interrupted_resume_replays_identical_rank_windows():
