@@ -1,4 +1,6 @@
 import json
+import random
+from collections import defaultdict
 from itertools import islice
 
 import pyarrow as pa
@@ -31,11 +33,82 @@ def read_batches(loader, count):
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
 
 
-def make_loader(data_dir, state=None):
+def make_loader(data_dir, state=None, *, shuffle_seed=42):
     return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
         SyntheticTokenizer(), 2, 6, "train", tokenizer_batch_size=2,
         device="cpu", resume_state_dict=state, buffer_size=4, data_dir=data_dir,
+        shuffle_seed=shuffle_seed,
     )
+
+
+def read_document_epochs(data_dir, monkeypatch, rank, world_size, *, seed=42, epochs=2):
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (world_size > 1, rank, rank, world_size))
+    batches = dataloader._document_batches(
+        "train", None, 2, data_dir=data_dir, shuffle_seed=seed,
+    )
+    reads = defaultdict(list)
+    while True:
+        documents, info = next(batches)
+        if info["epoch"] > epochs:
+            break
+        assert len(documents) == len(info["refs"])
+        reads[info["epoch"]].extend(
+            (document, tuple(ref)) for document, ref in zip(documents, info["refs"])
+        )
+    return dict(reads)
+
+
+def expected_physical_ref(document):
+    document_id = int(document)
+    if document_id <= 15:
+        offset = document_id - 1
+        return 0, offset // 5, offset % 5
+    offset = document_id - 16
+    return 1, offset // 5, offset % 5
+
+
+def test_shuffled_raw_reads_cover_each_epoch_once_across_ranks(training_shards, monkeypatch):
+    rank_reads = [
+        read_document_epochs(training_shards, monkeypatch, rank, 2, epochs=3)
+        for rank in range(2)
+    ]
+    expected_documents = {str(document) for document in range(1, 26)}
+    for epoch in (1, 2, 3):
+        combined = [item for reads in rank_reads for item in reads[epoch]]
+        assert len(combined) == len(expected_documents)
+        assert {document for document, _ in combined} == expected_documents
+        assert len({ref for _, ref in combined}) == len(expected_documents)
+        for document, ref in combined:
+            assert ref == (epoch, *expected_physical_ref(document))
+
+    # Reconstruct global group order from the round-robin rank allocation.
+    global_group_orders = []
+    for epoch in (1, 2, 3):
+        groups_by_rank = []
+        for reads in rank_reads:
+            groups = list(dict.fromkeys((ref[1], ref[2]) for _, ref in reads[epoch]))
+            groups_by_rank.append(groups)
+        global_group_orders.append([
+            groups_by_rank[position % 2][position // 2] for position in range(5)
+        ])
+    assert any(
+        [file_index for file_index, _ in groups]
+        != sorted(file_index for file_index, _ in groups)
+        for groups in global_group_orders
+    )
+
+    # Each rank reproduces its own order; changing the epoch or seed changes it.
+    repeat = read_document_epochs(training_shards, monkeypatch, 0, 2, epochs=3)
+    assert repeat == rank_reads[0]
+    assert any(
+        [document for document, _ in rank_reads[rank][1]]
+        != [document for document, _ in rank_reads[rank][2]]
+        for rank in range(2)
+    )
+    different_seed = read_document_epochs(training_shards, monkeypatch, 0, 2, seed=99)
+    assert [document for document, _ in different_seed[1]] != [
+        document for document, _ in rank_reads[0][1]
+    ]
 
 
 @pytest.mark.parametrize(("rank", "world_size"), [(0, 1), (0, 2), (1, 2)])
@@ -57,23 +130,114 @@ def test_resume_replays_current_batch_and_following_batches(training_shards, mon
         assert [batch[:2] for batch in resumed_again] == [batch[:2] for batch in continuous[start + 2:start + 5]]
 
 
-@pytest.mark.parametrize(("rank", "first_token"), [(0, 11), (1, 16)])
-def test_resume_legacy_cursor_starts_at_next_round(training_shards, monkeypatch, rank, first_token):
-    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (True, rank, rank, 2))
+def test_resume_rejects_older_dataloader_states(training_shards, monkeypatch):
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (False, 0, 0, 1))
+    _, _, state = next(make_loader(training_shards))
 
-    def make_small_loader(state):
+    for old_state in ({"pq_idx": 0, "rg_idx": 0, "epoch": 1}, {**state, "version": 1}):
+        with pytest.raises(ValueError):
+            next(make_loader(training_shards, old_state))
+
+
+def test_resume_replays_buffer_with_cross_epoch_duplicate_refs(tmp_path, monkeypatch):
+    train = tmp_path / "train"
+    train.mkdir()
+    pq.write_table(pa.table({"text": ["1", "2"]}), train / "tiny.parquet", row_group_size=2)
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (False, 0, 0, 1))
+
+    def tiny_loader(state=None):
         return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
             SyntheticTokenizer(), 1, 1, "train", tokenizer_batch_size=1,
-            device="cpu", resume_state_dict=state, buffer_size=1, data_dir=training_shards,
+            device="cpu", resume_state_dict=state, buffer_size=5,
+            data_dir=tmp_path, shuffle_seed=42,
         )
 
-    legacy_state = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
-    batches = read_batches(make_small_loader(legacy_state), 3)
-    assert batches[0][:2] == ([[0]], [[first_token]])
-    state = json.loads(json.dumps(batches[0][2]))
-    assert state["version"] >= 1
-    resumed = read_batches(make_small_loader(state), 3)
-    assert [batch[:2] for batch in resumed] == [batch[:2] for batch in batches]
+    continuous = read_batches(tiny_loader(), 12)
+    duplicate_index = None
+    for index, (_, _, state) in enumerate(continuous):
+        epochs_by_physical_ref = defaultdict(set)
+        for source_epoch, pq_idx, rg_idx, row_idx in state["buffer"]:
+            epochs_by_physical_ref[pq_idx, rg_idx, row_idx].add(source_epoch)
+        if any(len(epochs) > 1 for epochs in epochs_by_physical_ref.values()):
+            duplicate_index = index
+            break
+    assert duplicate_index is not None
+
+    state = json.loads(json.dumps(continuous[duplicate_index][2]))
+    resumed = read_batches(tiny_loader(state), 6)
+    assert [batch[:2] for batch in resumed] == [
+        batch[:2] for batch in continuous[duplicate_index:duplicate_index + 6]
+    ]
+
+    # The next unread row may already belong to a new epoch while older
+    # documents are still waiting in the Best Fit buffer.
+    boundary_index = next((
+        index for index, (_, _, candidate) in enumerate(continuous[:-3])
+        if candidate["buffer"]
+        and candidate["cursor"]["row_pos"] == 0
+        and candidate["cursor"]["epoch"] > min(ref[0] for ref in candidate["buffer"])
+    ), None)
+    assert boundary_index is not None
+    boundary_state = json.loads(json.dumps(continuous[boundary_index][2]))
+    boundary_resumed = read_batches(tiny_loader(boundary_state), 4)
+    assert [batch[:2] for batch in boundary_resumed] == [
+        batch[:2] for batch in continuous[boundary_index:boundary_index + 4]
+    ]
+
+
+def test_resume_rejects_changed_shuffle_seed(training_shards, monkeypatch):
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (False, 0, 0, 1))
+    _, _, state = next(make_loader(training_shards, shuffle_seed=42))
+
+    with pytest.raises(ValueError, match="shuffle_seed"):
+        next(make_loader(training_shards, state, shuffle_seed=99))
+
+
+def test_train_shuffle_does_not_advance_global_rng(training_shards, monkeypatch):
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (False, 0, 0, 1))
+    python_state = random.getstate()
+    torch_state = dataloader.torch.random.get_rng_state().clone()
+
+    batches = dataloader._document_batches(
+        "train", None, 2, data_dir=training_shards, shuffle_seed=42,
+    )
+    list(islice(batches, 10))
+
+    assert random.getstate() == python_state
+    assert dataloader.torch.equal(dataloader.torch.random.get_rng_state(), torch_state)
+
+
+def test_validation_documents_keep_original_order_for_all_seeds(tmp_path, monkeypatch):
+    val = tmp_path / "val"
+    val.mkdir()
+    pq.write_table(pa.table({"text": ["1", "2", "3", "4"]}), val / "first.parquet", row_group_size=2)
+    pq.write_table(pa.table({"text": ["5", "6"]}), val / "second.parquet", row_group_size=2)
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (False, 0, 0, 1))
+
+    def first_epoch(seed):
+        batches = dataloader._document_batches(
+            "val", None, 2, data_dir=tmp_path, shuffle_seed=seed,
+        )
+        return [next(batches) for _ in range(3)]
+
+    first = first_epoch(42)
+    assert first == first_epoch(99)
+    assert [document for batch, _ in first for document in batch] == [
+        "1", "2", "3", "4", "5", "6",
+    ]
+
+
+def test_train_requires_a_nonempty_group_per_rank(tmp_path, monkeypatch):
+    train = tmp_path / "train"
+    train.mkdir()
+    pq.write_table(pa.table({"text": ["1", "2"]}), train / "only.parquet", row_group_size=2)
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (True, 1, 1, 2))
+
+    batches = dataloader._document_batches(
+        "train", None, 2, data_dir=tmp_path, shuffle_seed=42,
+    )
+    with pytest.raises(ValueError):
+        next(batches)
 
 
 @pytest.mark.parametrize(("rank", "world_size", "field"), [(1, 2, "rank"), (0, 1, "world_size")])

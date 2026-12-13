@@ -28,7 +28,11 @@ import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
 from nanochat.gpt import GPT, GPTConfig, Linear
-from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
+from nanochat.dataloader import (
+    DEFAULT_DATA_SHUFFLE_SEED,
+    tokenizing_distributed_data_loader_bos_bestfit,
+    tokenizing_distributed_data_loader_with_state_bos_bestfit,
+)
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
@@ -59,6 +63,7 @@ parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('d
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
 parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
 parser.add_argument("--profile-compile", action="store_true", help="log PyTorch compilation and CUDA graph capture time by phase")
+parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
@@ -171,6 +176,32 @@ else:
         dist.all_gather_object(fingerprints, fingerprint)
         if len(set(fingerprints)) != 1:
             raise ValueError("Training ranks loaded different tokenizers.")
+
+# Keep the data permutation independent from the model's global RNG state.
+# A checkpoint must provide the seed for every rank so the same data stream can be replayed.
+saved_shuffle_states = None
+if resuming:
+    saved_data = meta_data.get("dataloader")
+    saved_shuffle_states = saved_data.get("states") if isinstance(saved_data, dict) else None
+    if not isinstance(saved_shuffle_states, list) or len(saved_shuffle_states) != ddp_world_size:
+        raise ValueError("Checkpoint is missing the per-rank shuffled dataloader states for this world_size.")
+    saved_seeds = set()
+    for rank, state in enumerate(saved_shuffle_states):
+        config = state.get("config") if isinstance(state, dict) else None
+        if not isinstance(state, dict) or state.get("version") != 2 or not isinstance(config, dict):
+            raise ValueError(f"Checkpoint has no supported shuffled dataloader state for rank {rank}.")
+        seed = config.get("shuffle_seed")
+        if type(seed) is not int:
+            raise ValueError(f"Checkpoint has no data shuffle seed for rank {rank}.")
+        saved_seeds.add(seed)
+    if len(saved_seeds) != 1:
+        raise ValueError("Checkpoint ranks disagree on the data shuffle seed.")
+    saved_seed = saved_seeds.pop()
+    if args.data_shuffle_seed is not None and args.data_shuffle_seed != saved_seed:
+        parser.error(f"--data-shuffle-seed={args.data_shuffle_seed} conflicts with checkpoint seed {saved_seed}.")
+    args.data_shuffle_seed = saved_seed
+else:
+    args.data_shuffle_seed = DEFAULT_DATA_SHUFFLE_SEED if args.data_shuffle_seed is None else args.data_shuffle_seed
 
 token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
 vocab_size = tokenizer.get_vocab_size()
@@ -414,24 +445,23 @@ if scaler is not None:
 # Initialize the DataLoaders for train/val
 dataloader_resume_state_dict = None
 if resuming:
-    if "dataloader" in meta_data:
-        saved_data = meta_data["dataloader"]
-        if len(saved_data["states"]) != ddp_world_size:
-            raise ValueError("Cannot restore the training data order with a different world_size.")
-        if meta_data["total_batch_size"] != total_batch_size:
-            raise ValueError("Cannot restore the training data order with a different total_batch_size.")
-        dataloader_resume_state_dict = saved_data["states"][ddp_rank]
-        if not isinstance(dataloader_resume_state_dict, dict) or "version" not in dataloader_resume_state_dict:
-            raise ValueError(f"Checkpoint is missing the exact dataloader state for rank {ddp_rank}.")
-    else:
-        print0("Checkpoint contains only a row-group cursor. Resuming approximately from the next round of row groups.")
-        dataloader_resume_state_dict = meta_data["dataloader_state_dict"]
+    if meta_data["total_batch_size"] != total_batch_size:
+        raise ValueError("Cannot restore the training data order with a different total_batch_size.")
+    dataloader_resume_state_dict = saved_shuffle_states[ddp_rank]
 with measure_phase("data_init"):
     train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
         resume_state_dict=dataloader_resume_state_dict, data_dir=args.dataset_path,
+        shuffle_seed=args.data_shuffle_seed,
     )
     x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+    if distributed:
+        manifest_signatures = [None] * ddp_world_size
+        loader_config = dataloader_state_dict["config"]
+        data_identity = (loader_config["dataset_signature"], loader_config["manifest_signature"])
+        dist.all_gather_object(manifest_signatures, data_identity)
+        if len(set(manifest_signatures)) != 1:
+            raise ValueError("Training ranks have different datasets or data manifests.")
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device,
     data_dir=args.dataset_path,
@@ -715,8 +745,9 @@ while True:
         eta_str = f" | eta: {eta_seconds/60:.1f}m"
     else:
         eta_str = ""
-    epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
-    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
+    read_epoch = dataloader_state_dict["epoch"] # last refilled document, not every document in the packed batch
+    read_position = f"{read_epoch} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {
             "step": step,
@@ -727,7 +758,7 @@ while True:
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
-            "train/epoch": epoch,
+            "train/read_epoch": read_epoch,
         }
         wandb_run.log(log_data)
 
