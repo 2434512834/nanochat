@@ -17,6 +17,7 @@ Examples:
     python -m scripts.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
 """
 import os
+import hashlib
 import csv
 import time
 import json
@@ -25,7 +26,8 @@ import random
 import zipfile
 import tempfile
 import argparse
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from uuid import uuid4
 import torch
 import torch.distributed as dist
 from filelock import FileLock
@@ -34,9 +36,12 @@ from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir,
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import load_model
 from nanochat.core_eval import evaluate_task
-from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
+from nanochat.dataloader import (tokenizing_distributed_data_loader_bos_bestfit,
+                                 tokenizing_distributed_data_loader_with_state_bos_bestfit)
 from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
 from nanochat.loss_eval import evaluate_bpb
+from nanochat.eval_buckets import (DEFAULT_LENGTH_EDGES_BYTES, evaluate_grouped_bpb,
+                                   validate_length_edges)
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.disk_preflight import check_free_space
@@ -173,6 +178,13 @@ def main():
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
+    parser.add_argument('--bpb-breakdown', action='store_true',
+                        help='Report BPB by original text byte length, language, and domain')
+    parser.add_argument('--bpb-length-edges-bytes', type=str,
+                        default=','.join(str(edge) for edge in DEFAULT_LENGTH_EDGES_BYTES),
+                        help='Increasing original UTF-8 byte boundaries for BPB length buckets')
+    parser.add_argument('--bpb-language-map', type=str, default=None,
+                        help='Optional JSON source_id-to-language map for rows without a language column')
     parser.add_argument('--packing-buffer-size', type=int, default=1000, help='Best-Fit buffer size for the BPB protocol')
     parser.add_argument('--token-cache-dir', action='append', help='verified offline Token cache; repeat once per --dataset-path')
     parser.add_argument('--bad-sample-policy', choices=('error', 'skip'), default=None,
@@ -200,6 +212,16 @@ def main():
         parser.error(f"Invalid eval modes: {invalid}. Valid: {valid_modes}")
     if args.split and 'bpb' not in eval_modes:
         parser.error('--split requires BPB evaluation')
+    if args.bpb_breakdown and 'bpb' not in eval_modes:
+        parser.error('--bpb-breakdown requires BPB evaluation')
+    if args.bpb_language_map and not args.bpb_breakdown:
+        parser.error('--bpb-language-map requires --bpb-breakdown')
+    try:
+        length_edges = validate_length_edges(
+            int(part.strip()) for part in args.bpb_length_edges_bytes.split(',')
+        )
+    except ValueError as error:
+        parser.error(f'--bpb-length-edges-bytes: {error}')
     if args.packing_buffer_size <= 0 or args.device_batch_size <= 0:
         parser.error('--packing-buffer-size and --device-batch-size must be positive')
 
@@ -283,6 +305,27 @@ def main():
 
     # --- BPB evaluation ---
     if 'bpb' in eval_modes:
+        language_map = {}
+        language_map_sha256 = None
+        if args.bpb_breakdown and args.bpb_language_map:
+            map_status = [None]
+            if ddp_rank == 0:
+                try:
+                    map_bytes = Path(args.bpb_language_map).read_bytes()
+                    language_map_sha256 = hashlib.sha256(map_bytes).hexdigest()
+                    language_map = json.loads(map_bytes)
+                    if (not isinstance(language_map, dict)
+                            or any(not isinstance(key, str) or not isinstance(value, str)
+                                   or not value for key, value in language_map.items())):
+                        raise ValueError('language map must be a JSON object of source IDs to nonempty labels')
+                    map_status[0] = (language_map, language_map_sha256, None)
+                except Exception as error:
+                    map_status[0] = (None, None, f'{type(error).__name__}: {error}')
+            if ddp_world_size > 1:
+                dist.broadcast_object_list(map_status, src=0)
+            language_map, language_map_sha256, map_error = map_status[0]
+            if map_error:
+                raise ValueError(f'Cannot load BPB language map: {map_error}')
         data_directories = list(_dataset_directories(args.dataset_path))
         if args.token_cache_dir:
             if len(args.token_cache_dir) != len(data_directories):
@@ -332,7 +375,9 @@ def main():
                         raise ValueError(f"Cannot fingerprint validation data: {fingerprint_error}")
                     if current_fingerprint != saved_fingerprint:
                         raise ValueError("Validation shard bytes differ from the checkpoint protocol; use --allow-different-val-data for a separate evaluation.")
-            loader = tokenizing_distributed_data_loader_bos_bestfit(
+            loader_function = (tokenizing_distributed_data_loader_with_state_bos_bestfit
+                               if args.bpb_breakdown else tokenizing_distributed_data_loader_bos_bestfit)
+            loader = loader_function(
                 tokenizer, args.device_batch_size, sequence_len, split_name, device=device,
                 data_dir=args.dataset_path, independent_documents=args.independent_documents,
                 buffer_size=args.packing_buffer_size,
@@ -341,9 +386,70 @@ def main():
                 max_document_chars=args.max_document_chars,
                 max_document_tokens=args.max_document_tokens,
                 reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+                **({'track_packed_refs': True, 'allow_empty_eval_rank': True}
+                   if args.bpb_breakdown else {}),
             )
-            bpb = evaluate_bpb(model, loader, steps, token_bytes,
-                               reset_document_positions=args.reset_document_positions)
+            if args.bpb_breakdown:
+                breakdown = evaluate_grouped_bpb(
+                    model, loader, steps, token_bytes,
+                    reset_document_positions=args.reset_document_positions,
+                    language_map=language_map, length_edges=length_edges,
+                )
+                bpb = breakdown['overall']['bpb']
+                artifact_status = [None]
+                if ddp_rank == 0:
+                    try:
+                        data_fingerprint = fingerprint_parquet_files(
+                            get_parquet_paths(split_name, args.dataset_path)
+                        )
+                        output_dir = Path(get_base_dir()) / 'base_eval'
+                        output_dir.mkdir(parents=True, exist_ok=True)
+                        evaluation_id = uuid4().hex
+                        output_path = output_dir / f'{model_slug}_{split_name}_bpb_{evaluation_id}.json'
+                        staged_path = output_path.with_suffix('.json.tmp')
+                        artifact = {
+                            **breakdown,
+                            'checkpoint': {
+                                'directory': meta.get('checkpoint_dir'),
+                                'step': meta['step'],
+                                'checkpoint_id': meta.get('checkpoint_id'),
+                                'run_identity': meta.get('run_identity'),
+                                'file_integrity': meta.get('checkpoint_file_integrity'),
+                            },
+                            'evaluation': {
+                                'evaluation_id': evaluation_id,
+                                'split': split_name,
+                                'data_fingerprint_sha256': data_fingerprint,
+                                'tokenizer_sha256': (meta.get('tokenizer') or {}).get('sha256'),
+                                'language_map_sha256': language_map_sha256,
+                                'device_batch_size': args.device_batch_size,
+                                'sequence_len': sequence_len,
+                                'steps': steps,
+                                'independent_documents': args.independent_documents,
+                                'reset_document_positions': args.reset_document_positions,
+                                'packing_buffer_size': args.packing_buffer_size,
+                                'max_document_chars': args.max_document_chars,
+                                'max_document_tokens': args.max_document_tokens,
+                            },
+                        }
+                        with staged_path.open('w', encoding='utf-8') as stream:
+                            json.dump(artifact, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                            stream.write('\n')
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(staged_path, output_path)
+                        artifact_status[0] = (str(output_path), None)
+                    except Exception as error:
+                        artifact_status[0] = (None, f'{type(error).__name__}: {error}')
+                if ddp_world_size > 1:
+                    dist.broadcast_object_list(artifact_status, src=0)
+                output_path, artifact_error = artifact_status[0]
+                if artifact_error:
+                    raise RuntimeError(f'Cannot publish BPB breakdown: {artifact_error}')
+                print0(f'{split_name} BPB breakdown: {output_path}')
+            else:
+                bpb = evaluate_bpb(model, loader, steps, token_bytes,
+                                   reset_document_positions=args.reset_document_positions)
             bpb_results[split_name] = bpb
             print0(f"{split_name} bpb: {bpb:.6f}")
 

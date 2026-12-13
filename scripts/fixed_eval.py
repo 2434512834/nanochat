@@ -21,6 +21,7 @@ from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import Engine
+from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from nanochat.fixed_eval import (
     SCORING_RULES_VERSION,
     check_unseen_exact_overlap,
@@ -131,6 +132,11 @@ def main(argv=None):
                     "zh_short_v2": "NFC, outer trim, at most one final Chinese sentence mark",
                     "decimal_literal_v2": "whole numeric literal with limited fullwidth translation",
                 },
+                "length_grouping": {
+                    "source": "last user message raw UTF-8 bytes",
+                    "edges_bytes": list(DEFAULT_LENGTH_EDGES_BYTES),
+                    "truncation": "error before generation",
+                },
                 "attention_backend": model.attention_backend,
                 "train_source_hashes_sha256": (
                     hashlib.sha256("\n".join(sorted(train_hashes)).encode("ascii")).hexdigest()
@@ -155,7 +161,7 @@ def main(argv=None):
 
         engine = Engine(model, tokenizer, context_policy)
         local_predictions = {}
-        prompt_hashes = {}
+        prompt_info = {}
         local_error = None
         try:
             for index in range(rank, len(cases), world_size):
@@ -167,9 +173,12 @@ def main(argv=None):
                     context_policy.check_request(len(prompt), args.max_new_tokens, model=model)
                 except ValueError as error:
                     raise ValueError(f"Case {case['id']!r}: {error}") from error
-                prompt_hashes[case["id"]] = hashlib.sha256(
-                    json.dumps(prompt, separators=(",", ":")).encode("ascii")
-                ).hexdigest()
+                prompt_info[case["id"]] = {
+                    "sha256": hashlib.sha256(
+                        json.dumps(prompt, separators=(",", ":")).encode("ascii")
+                    ).hexdigest(),
+                    "tokens": len(prompt), "truncated": False,
+                }
                 results, _ = engine.generate_batch(
                     prompt, num_samples=1, max_tokens=args.max_new_tokens,
                     temperature=0.0, top_k=None, seed=42,
@@ -181,20 +190,20 @@ def main(argv=None):
 
         per_rank = [None] * world_size
         if distributed:
-            dist.all_gather_object(per_rank, (local_predictions, prompt_hashes))
+            dist.all_gather_object(per_rank, (local_predictions, prompt_info))
         else:
-            per_rank[0] = (local_predictions, prompt_hashes)
+            per_rank[0] = (local_predictions, prompt_info)
         if rank == 0:
             predictions = {}
-            all_prompt_hashes = {}
-            for rank_predictions, rank_prompt_hashes in per_rank:
+            all_prompt_info = {}
+            for rank_predictions, rank_prompt_info in per_rank:
                 if set(predictions) & set(rank_predictions):
                     raise ValueError("Evaluation ranks produced duplicate case IDs")
                 predictions.update(rank_predictions)
-                all_prompt_hashes.update(rank_prompt_hashes)
-            report = summarize_results(cases, predictions)
+                all_prompt_info.update(rank_prompt_info)
+            report = summarize_results(cases, predictions, prompt_info=all_prompt_info)
             for item in report["items"]:
-                item["prompt_token_sha256"] = all_prompt_hashes[item["id"]]
+                item["prompt_token_sha256"] = all_prompt_info[item["id"]]["sha256"]
             report.update({"protocol": protocol, "exact_overlap": overlap,
                            "model": {"source": args.source, "step": meta.get("step"),
                                      "checkpoint_id": meta["checkpoint_id"],

@@ -37,7 +37,10 @@ def test_bpb_keeps_rank_with_zero_local_bytes_in_global_evaluation():
     batch = [(torch.tensor([[0]]), torch.tensor([[-1]]))]
 
     def add_other_rank(tensor, *, op):
-        tensor.add_(10 if tensor.dtype == torch.int64 else 2)
+        if tensor.dtype == torch.int64:
+            tensor.add_(10)
+        elif tensor.dtype == torch.float64:
+            tensor.add_(2)
 
     with patch("nanochat.loss_eval.dist.is_initialized", return_value=True), \
          patch("nanochat.loss_eval.dist.get_world_size", return_value=2), \
@@ -54,6 +57,38 @@ def test_bpb_passes_document_boundaries_to_model():
     assert result == pytest.approx(1 / math.log(2))
     assert model.seen_document_ids is document_ids
     assert model.seen_position_reset
+
+
+def test_bpb_ignores_nonfinite_unscored_loss_but_rejects_scored_loss():
+    class Model(_ConstantLossModel):
+        def __init__(self, scored_nan):
+            super().__init__()
+            self.scored_nan = scored_nan
+
+        def __call__(self, x, y, **kwargs):
+            losses = torch.tensor([[1.0, float("nan")]])
+            return losses.flip(1) if self.scored_nan else losses
+
+    batch = [(torch.tensor([[0, 0]]), torch.tensor([[1, -1]]))]
+    token_bytes = torch.tensor([0, 1])
+    assert evaluate_bpb(Model(False), batch, 1, token_bytes) == pytest.approx(1 / math.log(2))
+    with pytest.raises(ValueError, match="NaN or Inf at a scored target"):
+        evaluate_bpb(Model(True), batch, 1, token_bytes)
+
+
+def test_bpb_fails_all_ranks_for_remote_nonfinite_loss():
+    model = _ConstantLossModel()
+    batch = [(torch.tensor([[0]]), torch.tensor([[1]]))]
+
+    def remote_failure(tensor, *, op):
+        if tensor.dtype == torch.int32:
+            tensor.fill_(1)
+
+    with patch("nanochat.loss_eval.dist.is_initialized", return_value=True), \
+         patch("nanochat.loss_eval.dist.get_world_size", return_value=2), \
+         patch("nanochat.loss_eval.dist.all_reduce", side_effect=remote_failure):
+        with pytest.raises(ValueError, match="NaN or Inf at a scored target"):
+            evaluate_bpb(model, batch, 1, torch.tensor([0, 1]))
 
 
 class _FixedLogitsModel:
@@ -84,3 +119,15 @@ def test_sft_metrics_reject_global_zero_targets():
     batch = [(torch.tensor([[0, 1]]), torch.tensor([[-1, -1]]), (), None)]
     with pytest.raises(ValueError, match="across all ranks"):
         evaluate_sft_metrics(model, batch, 1, torch.tensor([0, 1, 0]), 2)
+
+
+def test_sft_metrics_reject_nonfinite_supervised_loss():
+    class NonfiniteModel(_FixedLogitsModel):
+        def __call__(self, x, **kwargs):
+            logits = super().__call__(x, **kwargs)
+            logits[0, 0, 1] = float("nan")
+            return logits
+
+    batch = [(torch.tensor([[0, 1]]), torch.tensor([[1, -1]]), (), None)]
+    with pytest.raises(ValueError, match="NaN or Inf at a scored target"):
+        evaluate_sft_metrics(NonfiniteModel(), batch, 1, torch.tensor([0, 1, 0]), 2)

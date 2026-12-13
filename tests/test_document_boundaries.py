@@ -53,6 +53,27 @@ def packed_loader(data_dir, *, independent_documents, state=None, cache_bytes=0,
     )
 
 
+def test_optional_loader_phase_timing_preserves_batch_and_resume_state(tiny_shard):
+    plain_x, plain_y, plain_state = next(packed_loader(tiny_shard, independent_documents=False))
+    profiled_x, profiled_y, profiled_state = next(
+        tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
+            tokenizer_batch_size=2, buffer_size=2, shuffle_seed=19,
+            independent_documents=False, profile_phases=True,
+        )
+    )
+    assert torch.equal(profiled_x, plain_x)
+    assert torch.equal(profiled_y, plain_y)
+    assert profiled_state["config"] == plain_state["config"]
+    assert {"read_wait_s", "tokenize_s", "pack_s", "cpu_build_s", "h2d_s"} == set(
+        profiled_state["profile_timing"]
+    )
+    assert all(value >= 0 for value in profiled_state["profile_timing"].values())
+    replayed = next(packed_loader(tiny_shard, independent_documents=False, state=profiled_state))
+    assert torch.equal(replayed[0], plain_x)
+    assert torch.equal(replayed[1], plain_y)
+
+
 def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
     x, y, state, document_ids = next(packed_loader(tiny_shard, independent_documents=True))
     x, y, document_ids = x.clone(), y.clone(), document_ids.clone()

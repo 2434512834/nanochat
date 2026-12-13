@@ -146,3 +146,24 @@ def test_versioned_scoring_rule_schema_rejects_unknown_and_bad_decimal(tmp_path)
     bad = {**_case("bad", answer="2 kg"), "scoring_rule": "decimal_literal_v2"}
     with pytest.raises(ValueError, match="invalid decimal_literal_v2 answer"):
         load_suite(suite, expected_sha256=_write_suite(suite, [bad]))
+
+
+def test_free_generation_accuracy_groups_by_original_question_bytes():
+    short = _case("short", answer="答案")
+    long = _case("long", answer="答案")
+    long["messages"][-1]["content"] = "中" * 100  # 300 UTF-8 bytes, not 100.
+    report = summarize_results(
+        [short, long], {"short": "答案", "long": " 答案。"},
+        prompt_info={"short": {"tokens": 20, "truncated": False},
+                     "long": {"tokens": 145, "truncated": False}},
+    )
+    assert report["by_length"]["0-255"]["total"] == 1
+    assert report["by_length"]["256-1023"]["total"] == 1
+    assert report["by_length"]["256-1023"]["question_utf8_bytes"] == 300
+    assert report["by_length"]["256-1023"]["accuracy"] == 0.0
+    assert report["scoring"]["strict"]["by_length"]["0-255"]["accuracy"] == 1.0
+    assert report["items"][1]["rendered_prompt_tokens"] == 145
+    assert report["items"][1]["truncated"] is False
+    with pytest.raises(ValueError, match="Prompt info"):
+        summarize_results([short, long], {"short": "答案", "long": "答案"},
+                          prompt_info={"short": {"tokens": 20}})

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES, length_bucket
+
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _NUMBER = re.compile(r"(?<![\w.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?![\w.])")
@@ -232,29 +234,44 @@ def score_case(case: dict, completion: str) -> dict:
     return {"strict_correct": strict, "normalized_correct": normalized, "scoring_rule": rule}
 
 
-def summarize_results(cases, predictions: dict[str, str]) -> dict:
+def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict | None = None) -> dict:
     """Produce backward-compatible normalized and explicit dual-score reports."""
     if set(predictions) != {case["id"] for case in cases}:
         raise ValueError("Predictions must match the suite's case IDs exactly")
+    if prompt_info is not None and set(prompt_info) != set(predictions):
+        raise ValueError("Prompt info must match the suite's case IDs exactly")
     items = []
     for case in cases:
         completion = predictions[case["id"]]
         if not isinstance(completion, str):
             raise ValueError(f"Completion for {case['id']!r} must be text")
         scores = score_case(case, completion)
+        question_bytes = len(case["messages"][-1]["content"].encode("utf-8"))
+        prompt = prompt_info.get(case["id"], {}) if prompt_info is not None else {}
+        truncated = bool(prompt.get("truncated", False))
         items.append({"id": case["id"], "domain": case["domain"], "slice": case["slice"],
                       "metric": case["metric"], "correct": scores["normalized_correct"],
-                      **scores, "answer": case["answer"], "completion": completion})
+                      **scores, "answer": case["answer"], "completion": completion,
+                      "question_utf8_bytes": question_bytes,
+                      "length_bucket": length_bucket(question_bytes),
+                      "rendered_prompt_tokens": prompt.get("tokens"),
+                      "truncated": truncated})
 
     def aggregate(score_field):
         by_domain = defaultdict(lambda: [0, 0])
         by_slice = defaultdict(lambda: [0, 0])
         by_domain_slice = defaultdict(lambda: [0, 0])
+        by_length = defaultdict(lambda: [0, 0, 0, 0])
         for item in items:
             for bucket in (by_domain[item["domain"]], by_slice[item["slice"]],
                            by_domain_slice[(item["domain"], item["slice"])]):
                 bucket[0] += int(item[score_field])
                 bucket[1] += 1
+            length_counts = by_length[item["length_bucket"]]
+            length_counts[0] += int(item[score_field])
+            length_counts[1] += 1
+            length_counts[2] += item["question_utf8_bytes"]
+            length_counts[3] += int(item["truncated"])
 
         def rows(values):
             return {key: {"correct": counts[0], "total": counts[1],
@@ -262,9 +279,20 @@ def summarize_results(cases, predictions: dict[str, str]) -> dict:
                     for key, counts in sorted(values.items())}
 
         total_correct = sum(item[score_field] for item in items)
+        length_labels = [length_bucket(0), *(length_bucket(edge) for edge in DEFAULT_LENGTH_EDGES_BYTES)]
         return {"overall": {"correct": total_correct, "total": len(items),
                             "accuracy": total_correct / len(items)},
                 "by_domain": rows(by_domain), "by_slice": rows(by_slice),
+                "by_length": {
+                    label: {"correct": by_length[label][0], "total": by_length[label][1],
+                            "accuracy": (by_length[label][0] / by_length[label][1]
+                                         if by_length[label][1] else None),
+                            "question_utf8_bytes": by_length[label][2],
+                            "truncated": by_length[label][3],
+                            "truncated_ratio": (by_length[label][3] / by_length[label][1]
+                                                if by_length[label][1] else None)}
+                    for label in length_labels
+                },
                 "by_domain_slice": {
                     domain: {slice_name: rows({slice_name: by_domain_slice[(domain, slice_name)]})[slice_name]
                              for candidate_domain, slice_name in sorted(by_domain_slice)

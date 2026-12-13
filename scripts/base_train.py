@@ -808,11 +808,14 @@ with measure_phase("data_init"):
             token_cache_bindings=token_cache_bindings,
             reject_cross_split_duplicates=args.reject_cross_split_duplicates,
             legacy_full_shard_sha256=args.legacy_full_shard_sha256,
+            profile_phases=bool(args.train_profile_dir),
         )
 
     train_loader = make_train_loader(dataloader_resume_state_dict)
     def next_train_batch():
-        batch = next(train_loader)
+        with (torch.profiler.record_function("nanochat.data.next_batch")
+              if args.train_profile_dir else nullcontext()):
+            batch = next(train_loader)
         if args.independent_documents:
             x, y, state, document_ids = batch
         else:
@@ -1184,6 +1187,9 @@ while True:
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if eval_now:
+        if args.train_profile_dir:
+            synchronize()
+            validation_started = time.perf_counter()
         first_validation = "first_validation" not in phase_seconds
         compile_before_validation = compile_timer.seconds
         with measure_phase("first_validation") if first_validation else nullcontext():
@@ -1194,6 +1200,9 @@ while True:
                 val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes,
                                        reset_document_positions=args.reset_document_positions)
             model.train()
+        if args.train_profile_dir:
+            synchronize()
+            report_timings(step, {"validation": time.perf_counter() - validation_started})
         if first_validation:
             timings = {"first_validation": phase_seconds["first_validation"]}
             if args.profile_compile:
@@ -1265,6 +1274,9 @@ while True:
         else:
             torch_rng_states = [local_rng_state]
         persist_budget_ledger(run_status, reserve_save=True)
+        if args.train_profile_dir:
+            synchronize()
+            checkpoint_save_started = time.perf_counter()
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -1333,6 +1345,9 @@ while True:
             tokenizer=tokenizer,
             tokenizer_verified=tokenizer_verified,
         )
+        if args.train_profile_dir:
+            synchronize()
+            report_timings(step, {"checkpoint_save": time.perf_counter() - checkpoint_save_started})
         last_checkpoint_saved_step = step
         log_run_event("checkpoint", step=step, checkpoint_dir=checkpoint_dir,
                       status=run_status)
@@ -1406,12 +1421,15 @@ while True:
         window_nats = torch.zeros((), dtype=torch.float64, device=device)
         window_targets = torch.zeros((), dtype=torch.int64, device=device)
         window_data_metrics = {}
+        window_loader_timing = {}
         window_source_tokens = {}
         window_domain_tokens = {}
         window_packed_refs_by_micro = []
         window_read_refs_by_micro = []
         window_loader_error = None
         for micro_step in range(grad_accum_steps):
+            for name, value in dataloader_state_dict.get("profile_timing", {}).items():
+                window_loader_timing[name] = window_loader_timing.get(name, 0.0) + value
             for name, value in dataloader_state_dict.get("batch_metrics", {}).items():
                 if isinstance(value, int):
                     window_data_metrics[name] = window_data_metrics.get(name, 0) + value
@@ -1429,18 +1447,22 @@ while True:
                     window_domain_tokens[domain] = (
                         window_domain_tokens.get(domain, 0) + packed_ref["supervised_tokens"]
                     )
-            if document_ids is None:
-                loss_sum = model(x, y, loss_reduction="sum")
-            else:
-                loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
-                                 reset_document_positions=args.reset_document_positions)
+            with (torch.profiler.record_function("nanochat.train.forward")
+                  if args.train_profile_dir else nullcontext()):
+                if document_ids is None:
+                    loss_sum = model(x, y, loss_reduction="sum")
+                else:
+                    loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
+                                     reset_document_positions=args.reset_document_positions)
             window_nats += loss_sum.detach().to(torch.float64)
             window_targets += (y != -1).sum()
             loss = loss_sum / nominal_local_targets
-            if scaler is not None:
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
+            with (torch.profiler.record_function("nanochat.train.backward")
+                  if args.train_profile_dir else nullcontext()):
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
             try:
                 x, y, dataloader_state_dict, document_ids = next_train_batch() # prefetch while the GPU is busy
             except Exception as error:
@@ -1498,10 +1520,14 @@ while True:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue
-            scaler.step(optimizer)
+            with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
+                  if args.train_profile_dir else nullcontext()):
+                scaler.step(optimizer)
             scaler.update()
         else:
-            optimizer.step()
+            with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
+                  if args.train_profile_dir else nullcontext()):
+                optimizer.step()
         break
     model.zero_grad(set_to_none=True)
     if exposure_audit is not None:
@@ -1611,6 +1637,8 @@ while True:
         "update", step=step, valid_targets=valid_targets,
         loss_nats_sum=window_nats.item(), loss_target_count=valid_targets,
         fp16_overflows=total_overflows,
+        step_seconds=dt, nominal_tokens=total_batch_size,
+        loader_timing_s=window_loader_timing if args.train_profile_dir else None,
     )
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
@@ -1693,7 +1721,10 @@ if distributed:
 if final_record_error[0]:
     raise RuntimeError(f"Base final run record write failed: {final_record_error[0]}")
 log_run_event("finished", step=step, status=run_status,
-              checkpoint_saved_this_launch=bool(save_now))
+              checkpoint_saved_this_launch=bool(save_now),
+              attempt_updates=step - first_step,
+              attempt_wall_seconds=time.monotonic() - launch_started,
+              nominal_tokens=(step - first_step) * total_batch_size)
 
 # cleanup
 wandb_run.finish() # wandb run finish

@@ -1,0 +1,146 @@
+"""Isolation, fallback, and least-free-rank admission for GPU probes."""
+
+import json
+import subprocess
+
+import torch
+
+from scripts.optimization_experiments import (
+    assess_memory_margin, preflight_command, preflight_with_auto_fallback,
+    run_isolated_preflight,
+)
+from scripts.optimization_preflight_worker import classify_error
+
+
+def success(rank, *, total=16000, peak=1000, free=13000):
+    return {"status": "ok", "rank": rank, "resolved_backend": "sdpa",
+            "total_memory_mib": total, "peak_reserved_mib": peak,
+            "min_observed_free_mib": free}
+
+
+def test_tightest_rank_controls_batch_admission():
+    attempt = {"status": "ok", "rank_reports": [success(0, free=5000),
+                                               success(1, free=1100)]}
+    result = assess_memory_margin(attempt, reserve_mib=1200, reserve_fraction=0.05)
+    assert not result["admitted"]
+    assert result["tightest_rank"] == 1
+    assert result["slack_mib"] == 1100
+    assert result["required_reserve_mib"] == 1200
+
+
+def test_auto_runtime_failure_retries_sdpa_in_a_new_launch():
+    launched = []
+
+    def runner(spec, *, world_size, timeout_seconds):
+        launched.append((spec["attention_backend"], len(launched) + 100))
+        if spec["attention_backend"] == "auto":
+            return {"status": "error", "kind": "cuda_runtime", "process_pid": launched[-1][1],
+                    "rank_reports": [{"status": "error", "rank": 0,
+                                      "stage": "warmup_update", "resolved_backend": "fa3"}]}
+        return {"status": "ok", "kind": None, "process_pid": launched[-1][1],
+                "rank_reports": [success(0)]}
+
+    report = preflight_with_auto_fallback(
+        {"attention_backend": "auto", "batch_size": 2},
+        world_size=1, timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
+        runner=runner,
+    )
+    assert launched == [("auto", 100), ("sdpa", 101)]
+    assert report["status"] == "ok" and report["memory_margin"]["admitted"]
+    assert report["selected_backend"] == "sdpa"
+
+
+def test_explicit_backend_and_oom_never_retry_in_same_process():
+    calls = []
+
+    def runner(spec, *, world_size, timeout_seconds):
+        calls.append(spec["attention_backend"])
+        return {"status": "error", "kind": "oom", "process_pid": len(calls),
+                "rank_reports": [{"status": "error", "rank": 0,
+                                  "stage": "warmup_update", "resolved_backend": "fa3"}]}
+
+    for backend in ("auto", "fa3"):
+        report = preflight_with_auto_fallback(
+            {"attention_backend": backend, "batch_size": 8}, world_size=1,
+            timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
+            runner=runner,
+        )
+        assert len(report["attempts"]) == 1
+    assert calls == ["auto", "fa3"]
+
+
+def test_mixed_rank_backends_are_not_admitted():
+    def runner(spec, *, world_size, timeout_seconds):
+        rank0 = success(0)
+        rank1 = {**success(1), "resolved_backend": "fa2"}
+        return {"status": "ok", "kind": None, "rank_reports": [rank0, rank1]}
+
+    report = preflight_with_auto_fallback(
+        {"attention_backend": "sdpa", "batch_size": 2}, world_size=2,
+        timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1, runner=runner,
+    )
+    assert report["status"] == "error"
+    assert report["failure_kind"] == "backend_mismatch"
+    assert not report["memory_margin"]["admitted"]
+
+
+def test_isolated_launch_collects_each_rank_and_uses_torchrun_for_multigpu():
+    seen = []
+
+    class Process:
+        def __init__(self, command, **_kwargs):
+            self.pid = 1234 + len(seen)
+            self.returncode = None
+            self.command = command
+            seen.append(self.pid)
+
+        def communicate(self, timeout):
+            prefix = self.command[self.command.index("--result-prefix") + 1]
+            for rank in range(2):
+                with open(f"{prefix}.rank{rank}.json", "w", encoding="utf-8") as stream:
+                    json.dump(success(rank), stream)
+            self.returncode = 0
+
+    for _ in range(2):
+        report = run_isolated_preflight(
+            {"batch_size": 2, "attention_backend": "sdpa"},
+            world_size=2, timeout_seconds=5, process_factory=Process,
+        )
+        assert report["status"] == "ok"
+        assert len(report["rank_reports"]) == 2
+    assert seen == [1234, 1235]
+    command = preflight_command("spec.json", "result", 2)
+    assert "torch.distributed.run" in command
+    assert "--nproc_per_node=2" in command
+
+
+def test_timeout_kills_process_group(monkeypatch):
+    killed = []
+
+    class HungProcess:
+        pid = 9999
+        returncode = None
+
+        def __init__(self, command, **_kwargs):
+            self.command = command
+
+        def communicate(self, timeout):
+            raise subprocess.TimeoutExpired(self.command, timeout)
+
+        def wait(self, timeout):
+            self.returncode = -15
+
+    monkeypatch.setattr("scripts.optimization_experiments.os.killpg",
+                        lambda pid, number: killed.append((pid, number)))
+    report = run_isolated_preflight(
+        {"batch_size": 1}, world_size=1, timeout_seconds=0.01,
+        process_factory=HungProcess,
+    )
+    assert killed and killed[0][0] == 9999
+    assert report["status"] == "error" and report["kind"] == "timeout"
+
+
+def test_cuda_faults_are_reported_without_reusing_the_worker():
+    assert classify_error(torch.cuda.OutOfMemoryError("CUDA out of memory")) == "oom"
+    assert classify_error(RuntimeError("CUDA error: device-side assert triggered")) == "cuda_runtime"
+    assert classify_error(RuntimeError("an illegal memory access was encountered")) == "cuda_runtime"

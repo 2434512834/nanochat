@@ -1,8 +1,8 @@
 """Plan and preflight small, fixed-budget nanochat architecture experiments.
 
-Run ``python -m scripts.optimization_experiments`` from WSL. The static report uses meta tensors and does not
-predict peak VRAM; ``--gpu-preflight`` runs one complete optimizer step on the
-target GPU with the selected training shape and backend.
+Run ``python -m scripts.optimization_experiments`` from WSL. Static reports use
+meta tensors. ``--gpu-preflight`` launches a fresh process or torchrun process
+group for each candidate and measures real updates on the target GPU(s).
 """
 
 from __future__ import annotations
@@ -10,15 +10,21 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import time
+import os
+import signal
+import subprocess
+import sys
 from dataclasses import asdict, fields
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
 from nanochat.common import COMPUTE_DTYPE
+from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.training_config import accumulation_plan
 
 
 GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
@@ -176,60 +182,170 @@ def optimizer_storage_report(optimizer: torch.optim.Optimizer) -> dict:
     }
 
 
-def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
-                  attention_backend: str, compile_model: bool,
-                  model_seed: int = 42) -> dict:
-    """Measure a real forward/backward/optimizer update, including state creation.
+def preflight_command(spec_path: Path, result_prefix: Path, world_size: int) -> list[str]:
+    """Build an argv array; every invocation starts a new Python process."""
+    worker = ["-m", "scripts.optimization_preflight_worker", "--spec", str(spec_path),
+              "--result-prefix", str(result_prefix)]
+    if world_size == 1:
+        return [sys.executable, *worker]
+    return [sys.executable, "-m", "torch.distributed.run", "--standalone",
+            f"--nproc_per_node={world_size}", "--max_restarts=0", *worker]
 
-    Synthetic tokens suffice for shape and peak-memory admission. The result is
-    not a quality or production-throughput benchmark.
-    """
-    if not torch.cuda.is_available():
-        raise RuntimeError("GPU preflight requires CUDA in the WSL environment")
-    if batch_size <= 0 or grad_accum_steps <= 0:
-        raise ValueError("batch_size and grad_accum_steps must be positive")
-    if model_seed < 0:
-        raise ValueError("model_seed must be nonnegative")
-    torch.manual_seed(model_seed)
-    torch.cuda.manual_seed(model_seed)
-    with torch.device("meta"):
-        model = GPT(config)
-    model.to_empty(device="cuda")
-    model.init_weights()
-    backend = model.configure_attention_backend("cuda", attention_backend)
-    optimizer = model.setup_optimizer()
-    scaler = torch.amp.GradScaler("cuda") if COMPUTE_DTYPE == torch.float16 else None
-    train_model = torch.compile(model, dynamic=False) if compile_model else model
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    started = time.perf_counter()
-    valid_targets = batch_size * config.sequence_len * grad_accum_steps
-    for _ in range(grad_accum_steps):
-        x = torch.randint(config.vocab_size, (batch_size, config.sequence_len), device="cuda")
-        y = torch.randint(config.vocab_size, (batch_size, config.sequence_len), device="cuda")
-        loss_sum = train_model(x, y, loss_reduction="sum")
-        normalized_loss = loss_sum / valid_targets
-        (scaler.scale(normalized_loss) if scaler is not None else normalized_loss).backward()
-    if scaler is not None:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
-    optimizer.zero_grad(set_to_none=True)
-    torch.cuda.synchronize()
-    result = {
-        "attention_backend": backend,
-        "compile_model": compile_model,
-        "batch_size": batch_size,
-        "grad_accum_steps": grad_accum_steps,
-        "first_step_seconds_including_compile": time.perf_counter() - started,
-        "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
-        "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
-        "gpu_name": torch.cuda.get_device_name(),
-        "model_seed": model_seed,
-        "optimizer_storage": optimizer_storage_report(optimizer),
+
+def _terminate_process_group(process) -> None:
+    """A timed out torchrun must not leave CUDA children behind."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=5)
+
+
+def run_isolated_preflight(spec: dict, *, world_size: int, timeout_seconds: float,
+                           process_factory=None) -> dict:
+    """Launch one disposable candidate and collect all rank-local reports."""
+    if world_size < 1 or timeout_seconds <= 0:
+        raise ValueError("world_size and timeout_seconds must be positive")
+    factory = subprocess.Popen if process_factory is None else process_factory
+    with TemporaryDirectory(prefix="nanochat-preflight-") as directory_name:
+        directory = Path(directory_name)
+        spec_path = directory / "spec.json"
+        prefix = directory / "result"
+        log_path = directory / "worker.log"
+        spec_path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
+        command = preflight_command(spec_path, prefix, world_size)
+        timed_out = False
+        with log_path.open("wb") as log:
+            process = factory(command, cwd=Path(__file__).resolve().parents[1],
+                              env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                              stdout=log, stderr=subprocess.STDOUT,
+                              start_new_session=True)
+            try:
+                process.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_group(process)
+        output = log_path.read_bytes()[-8192:].decode("utf-8", errors="replace")
+        ranks = []
+        for rank in range(world_size):
+            path = Path(f"{prefix}.rank{rank}.json")
+            if path.is_file():
+                try:
+                    ranks.append(json.loads(path.read_text(encoding="utf-8")))
+                except (OSError, ValueError) as error:
+                    ranks.append({"rank": rank, "status": "error", "kind": "invalid_report",
+                                  "message": str(error)})
+            else:
+                ranks.append({"rank": rank, "status": "error", "kind": "missing_report",
+                              "message": "worker did not publish a rank report"})
+        for expected_rank, entry in enumerate(ranks):
+            if (entry.get("status") == "ok" and
+                    (entry.get("rank") != expected_rank
+                     or entry.get("world_size", world_size) != world_size)):
+                ranks[expected_rank] = {"rank": expected_rank, "status": "error",
+                                        "kind": "rank_report_mismatch",
+                                        "message": "worker report has the wrong rank or world size"}
+        successful = (not timed_out and process.returncode == 0
+                      and all(entry.get("status") == "ok" for entry in ranks))
+        failures = [entry for entry in ranks if entry.get("status") != "ok"]
+        kind = ("timeout" if timed_out else
+                failures[0].get("kind", "process_exit") if failures else
+                "process_exit" if process.returncode != 0 else None)
+        return {
+            "status": "ok" if successful else "error", "kind": kind,
+            "process_pid": process.pid, "exit_code": process.returncode,
+            "timed_out": timed_out, "command": command[:4],
+            "rank_reports": ranks, "output_tail": output,
+        }
+
+
+def assess_memory_margin(attempt: dict, *, reserve_mib: float,
+                         reserve_fraction: float) -> dict:
+    """Admit a candidate only if the least-free rank meets both reserve rules."""
+    if attempt["status"] != "ok":
+        return {"admitted": False, "tightest_rank": None, "slack_mib": None,
+                "required_reserve_mib": None}
+    margins = []
+    for rank in attempt["rank_reports"]:
+        total = rank["total_memory_mib"]
+        required = max(reserve_mib, total * reserve_fraction)
+        slack = min(rank["min_observed_free_mib"], total - rank["peak_reserved_mib"])
+        margins.append((slack - required, rank["rank"], slack, required))
+    _, tightest, slack, required = min(margins)
+    return {"admitted": all(net >= 0 for net, *_ in margins),
+            "tightest_rank": tightest, "slack_mib": slack,
+            "required_reserve_mib": required}
+
+
+def preflight_with_auto_fallback(spec: dict, *, world_size: int, timeout_seconds: float,
+                                  reserve_mib: float, reserve_fraction: float,
+                                  runner=run_isolated_preflight) -> dict:
+    """Retry a real backend-call failure only in a new process group."""
+    primary = runner(spec, world_size=world_size, timeout_seconds=timeout_seconds)
+    attempts = [primary]
+    failure_stages = {rank.get("stage") for rank in primary["rank_reports"]
+                      if rank.get("status") != "ok"}
+    resolved = {rank.get("resolved_backend") for rank in primary["rank_reports"]
+                if rank.get("resolved_backend")}
+    retryable = primary["kind"] in {"cuda_runtime", "runtime", "process_exit", "missing_report", "timeout"}
+    runtime_stage = bool(failure_stages & {"attention_resolve", "compile", "warmup_update", "steady_update"})
+    if (spec["attention_backend"] == "auto" and not spec.get("independent_documents")
+            and primary["status"] != "ok" and retryable and
+            (runtime_stage or primary["kind"] in {"process_exit", "missing_report", "timeout"})
+            and resolved != {"sdpa"}):
+        fallback = {**spec, "attention_backend": "sdpa"}
+        attempts.append(runner(fallback, world_size=world_size,
+                               timeout_seconds=timeout_seconds))
+    selected = attempts[-1]
+    actual_backends = {rank.get("resolved_backend") for rank in selected["rank_reports"]
+                       if rank.get("resolved_backend")}
+    selected_backend = (next(iter(actual_backends)) if len(actual_backends) == 1
+                        else "mixed" if actual_backends else None)
+    backend_mismatch = selected["status"] == "ok" and len(actual_backends) != 1
+    selected_status = "error" if backend_mismatch else selected["status"]
+    margin = assess_memory_margin({**selected, "status": selected_status}, reserve_mib=reserve_mib,
+                                  reserve_fraction=reserve_fraction)
+    return {"status": selected_status, "batch_size": spec["batch_size"],
+            "requested_backend": spec["attention_backend"],
+            "selected_backend": selected_backend,
+            "failure_kind": "backend_mismatch" if backend_mismatch else selected.get("kind"),
+            "configuration": spec, "attempts": attempts, "memory_margin": margin}
+
+
+def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
+                  attention_backend: str, compile_model: bool, model_seed: int = 42,
+                  fp8: bool = False, fp8_recipe: str = "tensorwise",
+                  independent_documents: bool = False, reset_document_positions: bool = False,
+                  optimizer: dict | None = None, warmup_updates: int = 2,
+                  steady_updates: int = 2, world_size: int = 1,
+                  timeout_seconds: float = 900, reserve_mib: float = 512,
+                  reserve_fraction: float = 0.1) -> dict:
+    """Isolated synthetic-update probe; formal training RNG and data stay untouched."""
+    if batch_size <= 0 or grad_accum_steps <= 0 or model_seed < 0:
+        raise ValueError("batch_size/grad_accum_steps must be positive and model_seed nonnegative")
+    if warmup_updates < 1 or steady_updates < 2:
+        raise ValueError("preflight requires at least one warmup and two steady updates")
+    if world_size < 1 or timeout_seconds <= 0 or reserve_mib < 0 or not 0 <= reserve_fraction < 1:
+        raise ValueError("world size, timeout, or memory reserve is invalid")
+    if attention_backend not in ATTENTION_BACKENDS or fp8_recipe != "tensorwise":
+        raise ValueError("unsupported attention backend or FP8 recipe")
+    optimizer = optimizer or {
+        "embedding_lr": 0.3, "unembedding_lr": 0.008, "scalar_lr": 0.5,
+        "matrix_lr": 0.02, "weight_decay": 0.28,
     }
-    return result
+    spec = {
+        "model_config": asdict(config), "batch_size": batch_size,
+        "grad_accum_steps": grad_accum_steps, "attention_backend": attention_backend,
+        "compile_model": compile_model, "model_seed": model_seed, "fp8": fp8,
+        "fp8_recipe": fp8_recipe, "independent_documents": independent_documents,
+        "reset_document_positions": reset_document_positions,
+        "optimizer": optimizer, "warmup_updates": warmup_updates,
+        "steady_updates": steady_updates,
+    }
+    return preflight_with_auto_fallback(
+        spec, world_size=world_size, timeout_seconds=timeout_seconds,
+        reserve_mib=reserve_mib, reserve_fraction=reserve_fraction,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -252,22 +368,55 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-shuffle-seed", type=int, default=42)
     parser.add_argument("--gpu-preflight", action="store_true")
     parser.add_argument("--device-batch-size", type=int, default=1)
+    parser.add_argument("--batch-candidate", type=int, action="append", default=[],
+                        help="additional per-device Batch size; each runs in a fresh process group")
     parser.add_argument("--grad-accum-steps", type=int, default=1)
-    parser.add_argument("--attention-backend", default="auto")
+    parser.add_argument("--total-batch-size", type=int,
+                        help="fixed effective token Batch; derive accumulation for each candidate")
+    parser.add_argument("--nproc-per-node", type=int, default=1)
+    parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS, default="auto")
+    parser.add_argument("--fp8", action="store_true")
+    parser.add_argument("--fp8-recipe", choices=("tensorwise",), default="tensorwise")
+    parser.add_argument("--independent-documents", action="store_true")
+    parser.add_argument("--reset-document-positions", action="store_true")
+    parser.add_argument("--embedding-lr", type=float, default=0.3)
+    parser.add_argument("--unembedding-lr", type=float, default=0.008)
+    parser.add_argument("--scalar-lr", type=float, default=0.5)
+    parser.add_argument("--matrix-lr", type=float, default=0.02)
+    parser.add_argument("--weight-decay", type=float, default=0.28)
+    parser.add_argument("--warmup-updates", type=int, default=2)
+    parser.add_argument("--steady-updates", type=int, default=2)
+    parser.add_argument("--reserve-mib", type=float, default=512)
+    parser.add_argument("--reserve-fraction", type=float, default=0.1)
+    parser.add_argument("--timeout-seconds", type=float, default=900)
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.model_seed < 0 or args.data_shuffle_seed < 0:
         parser.error("model and data shuffle seeds must be nonnegative")
+    if (args.device_batch_size <= 0 or any(batch <= 0 for batch in args.batch_candidate)
+            or args.grad_accum_steps <= 0 or args.nproc_per_node <= 0
+            or args.warmup_updates < 1 or args.steady_updates < 2
+            or args.reserve_mib < 0 or not 0 <= args.reserve_fraction < 1
+            or args.timeout_seconds <= 0):
+        parser.error("Batch, process count, update counts, reserve, or timeout is invalid")
+    if args.total_batch_size is not None and args.total_batch_size <= 0:
+        parser.error("--total-batch-size must be positive")
+    if args.gpu_preflight and torch.cuda.device_count() < args.nproc_per_node:
+        parser.error(f"--nproc-per-node={args.nproc_per_node} exceeds visible CUDA devices")
 
     requested = [(args.depth, args.aspect_ratio, args.head_dim)]
     requested.extend(parse_candidate(candidate) for candidate in args.candidate)
     if len(requested) > MAX_CANDIDATES:
         parser.error(f"at most {MAX_CANDIDATES} candidates, including baseline, are allowed")
-    if args.gpu_preflight and len(requested) != 1:
-        parser.error("GPU preflight accepts one candidate per process")
     seen = set()
     reports = []
+    batch_candidates = sorted(set((args.device_batch_size, *args.batch_candidate)), reverse=True)
+    optimizer_options = {
+        "embedding_lr": args.embedding_lr, "unembedding_lr": args.unembedding_lr,
+        "scalar_lr": args.scalar_lr, "matrix_lr": args.matrix_lr,
+        "weight_decay": args.weight_decay,
+    }
     for depth, aspect_ratio, head_dim in requested:
         config, report = build_candidate(
             depth, aspect_ratio, head_dim, vocab_size=args.vocab_size,
@@ -286,17 +435,51 @@ def main(argv: list[str] | None = None) -> int:
             "data_shuffle_seed": args.data_shuffle_seed,
         }
         if args.gpu_preflight:
-            report["gpu_preflight"] = gpu_preflight(
-                config, batch_size=args.device_batch_size,
-                grad_accum_steps=args.grad_accum_steps,
-                attention_backend=args.attention_backend,
-                compile_model=not args.no_compile,
-                model_seed=args.model_seed,
-            )
+            trials = []
+            for batch_size in batch_candidates:
+                if args.total_batch_size is None:
+                    grad_accum_steps = args.grad_accum_steps
+                else:
+                    try:
+                        _, _, grad_accum_steps = accumulation_plan(
+                            args.total_batch_size, batch_size, config.sequence_len,
+                            args.nproc_per_node,
+                        )
+                    except ValueError as error:
+                        parser.error(str(error))
+                trials.append(gpu_preflight(
+                    config, batch_size=batch_size, grad_accum_steps=grad_accum_steps,
+                    attention_backend=args.attention_backend,
+                    compile_model=not args.no_compile, model_seed=args.model_seed,
+                    fp8=args.fp8, fp8_recipe=args.fp8_recipe,
+                    independent_documents=args.independent_documents,
+                    reset_document_positions=args.reset_document_positions,
+                    optimizer=optimizer_options, warmup_updates=args.warmup_updates,
+                    steady_updates=args.steady_updates, world_size=args.nproc_per_node,
+                    timeout_seconds=args.timeout_seconds,
+                    reserve_mib=args.reserve_mib, reserve_fraction=args.reserve_fraction,
+                ))
+            admitted = [trial["batch_size"] for trial in trials
+                        if trial["status"] == "ok" and trial["memory_margin"]["admitted"]]
+            report["gpu_preflight"] = {
+                "world_size": args.nproc_per_node,
+                "requested_batch_sizes": batch_candidates,
+                "recommended_device_batch_size": max(admitted) if admitted else None,
+                "reserve_mib": args.reserve_mib,
+                "reserve_fraction": args.reserve_fraction,
+                "trials": trials,
+            }
         reports.append(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    staged = args.output.with_name(args.output.name + ".tmp")
+    staged.write_text(json.dumps(reports, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(staged, args.output)
     print(f"Wrote {len(reports)} candidate(s) to {args.output}")
+    if args.gpu_preflight and any(
+        report["gpu_preflight"]["recommended_device_batch_size"] is None for report in reports
+    ):
+        print("At least one architecture had no safe measured Batch size", file=sys.stderr)
+        return 2
     return 0
 
 

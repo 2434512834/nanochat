@@ -5,7 +5,7 @@ import json
 import pytest
 import torch
 
-from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
+from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler, summarize_training_events
 
 
 def test_budget_guard_reserve_and_resume_accounting():
@@ -57,4 +57,29 @@ def test_profiler_trace_covers_successful_optimizer_steps(tmp_path):
     assert summary["trace_saved"] is True
     assert (tmp_path / "trace.json").stat().st_size > 0
     assert "Optimizer.step" in (tmp_path / "operators.txt").read_text()
+
+
+def test_event_summary_separates_steady_step_and_end_to_end_time(tmp_path):
+    path = tmp_path / "events.jsonl"
+    rows = [
+        {"attempt_id": "a", "event": "update", "step_seconds": 10.0,
+         "nominal_tokens": 100, "valid_targets": 80, "loader_timing_s": None},
+        {"attempt_id": "a", "event": "update", "step_seconds": 2.0,
+         "nominal_tokens": 100, "valid_targets": 90, "loader_timing_s": None},
+        {"attempt_id": "a", "event": "update", "step_seconds": 4.0,
+         "nominal_tokens": 100, "valid_targets": 70, "loader_timing_s": None},
+        {"attempt_id": "a", "event": "finished", "status": "complete",
+         "attempt_wall_seconds": 20.0, "nominal_tokens": 300},
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    result = summarize_training_events([path], warmup_per_attempt=1)
+    assert result["measured_updates"] == 2
+    assert result["step_seconds_mean"] == 3.0
+    assert result["steady_nominal_tokens_per_second"] == 200 / 6
+    assert result["steady_valid_tokens_per_second"] == 160 / 6
+    assert result["end_to_end_nominal_tokens_per_second"] == 15.0
+    rows[2]["loader_timing_s"] = {"h2d_s": 0.1}
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="separately"):
+        summarize_training_events([path], warmup_per_attempt=1)
 

@@ -1,6 +1,9 @@
 """Local LCCC dialogues read from the structured Parquet turns column."""
 
 from bisect import bisect_right
+from collections import Counter
+import json
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -23,7 +26,9 @@ class LCCC(Task):
                     raise ValueError(f"{path} needs a list<string> turns column. Convert LCCC with --preserve-turns.")
                 for group_index in range(parquet.num_row_groups):
                     num_rows += parquet.metadata.row_group(group_index).num_rows
-                    self._groups.append((path, group_index))
+                    columns = [name for name in ("turns", "sample_id", "source_file", "source_position")
+                               if name in schema.names]
+                    self._groups.append((path, group_index, columns))
                     self._group_ends.append(num_rows)
         if not num_rows:
             raise ValueError(f"The local LCCC {split} split has no rows: {dataset_path}")
@@ -31,37 +36,86 @@ class LCCC(Task):
         self._file = None
         self._file_path = None
         self._cached_group = None
-        self._cached_turns = None
+        self._cached_table = None
 
     def num_examples(self):
         return self._group_ends[-1]
 
     def get_example(self, index):
         """Return complete prompt/reply pairs, or None for an unusable row."""
+        decision = self.get_example_decision(index)
+        return {"messages": decision["messages"]} if decision["status"] == "accepted" else None
+
+    def get_example_decision(self, index):
+        """Return a traceable accept/trim/reject decision for one raw dialogue."""
         if not 0 <= index < self.num_examples():
             raise IndexError(index)
         group = bisect_right(self._group_ends, index)
         if group != self._cached_group:
-            path, group_index = self._groups[group]
+            path, group_index, columns = self._groups[group]
             if path != self._file_path:
                 if self._file is not None:
                     self._file.close()
                 self._file = pq.ParquetFile(path)
                 self._file_path = path
-            self._cached_turns = self._file.read_row_group(group_index, columns=["turns"]).column("turns")
+            self._cached_table = self._file.read_row_group(group_index, columns=columns)
             self._cached_group = group
 
         start = self._group_ends[group - 1] if group else 0
-        turns = self._cached_turns[index - start].as_py()
-        if not turns:
-            return None
-        complete_turns = turns[:len(turns) - len(turns) % 2]
-        if not complete_turns or any(turn is None or not turn.strip() for turn in complete_turns):
-            return None
-        return {"messages": [
-            {"role": "user" if i % 2 == 0 else "assistant", "content": turn}
-            for i, turn in enumerate(complete_turns)
-        ]}
+        local_row = index - start
+        path, group_index, _ = self._groups[group]
+        row = self._cached_table.slice(local_row, 1).to_pylist()[0]
+        decision = classify_lccc_turns(row["turns"])
+        decision.update(
+            sample_id=row.get("sample_id") or f"{Path(path).name}:{group_index}:{local_row}",
+            source_file=row.get("source_file") or str(path),
+            source_position=row.get("source_position") or {"row_group": group_index, "row": local_row},
+        )
+        return decision
+
+    def audit_examples(self, output_file=None):
+        """Count every raw dialogue and optionally save per-sample decisions."""
+        counts = Counter()
+        stream = Path(output_file).open("w", encoding="utf-8") if output_file is not None else None
+        try:
+            for index in range(self.num_examples()):
+                decision = self.get_example_decision(index)
+                counts["rows"] += 1
+                counts[decision["status"]] += 1
+                counts[decision["reason_code"]] += 1
+                counts["original_turns"] += decision["original_turns"]
+                counts["retained_turns"] += decision["retained_turns"]
+                if stream is not None:
+                    record = {key: value for key, value in decision.items() if key != "messages"}
+                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        finally:
+            if stream is not None:
+                stream.close()
+        return dict(counts)
+
+
+def classify_lccc_turns(turns):
+    """Keep complete User/Assistant pairs; never supervise an unfinished reply."""
+    if not isinstance(turns, list) or not turns:
+        return {"status": "rejected", "reason_code": "empty_dialogue", "original_turns": 0,
+                "retained_turns": 0, "messages": []}
+    original = len(turns)
+    kept = original - original % 2
+    if kept == 0:
+        return {"status": "rejected", "reason_code": "no_complete_pair", "original_turns": original,
+                "retained_turns": 0, "messages": []}
+    if any(not isinstance(turn, str) for turn in turns[:kept]):
+        return {"status": "rejected", "reason_code": "invalid_turn_type", "original_turns": original,
+                "retained_turns": 0, "messages": []}
+    if any(not turn.strip() for turn in turns[:kept]):
+        return {"status": "rejected", "reason_code": "empty_message", "original_turns": original,
+                "retained_turns": 0, "messages": []}
+    messages = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": turn}
+        for i, turn in enumerate(turns[:kept])
+    ]
+    return {"status": "accepted", "reason_code": "trimmed_unanswered_user" if kept < original else "complete",
+            "original_turns": original, "retained_turns": kept, "messages": messages}
 
 
 def render_lccc_conversation(tokenizer, conversation, max_tokens, assistant_end):

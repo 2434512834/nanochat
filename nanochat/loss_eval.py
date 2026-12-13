@@ -6,6 +6,15 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+
+def _require_finite_scored_losses(losses, label):
+    """Fail every evaluation rank together when a scored loss is nonfinite."""
+    failed = (~torch.isfinite(losses).all()).to(dtype=torch.int32)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if bool(failed.item()):
+        raise ValueError(f"{label} has NaN or Inf at a scored target position")
+
 @torch.no_grad()
 def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions=False):
     """
@@ -28,7 +37,7 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     if steps <= 0:
         raise ValueError("BPB evaluation requires at least one batch; increase the evaluation token budget.")
     # record the losses
-    total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
+    total_nats = torch.tensor(0.0, dtype=torch.float64, device=model.get_device())
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
     for _ in range(steps):
@@ -54,24 +63,16 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
             loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
         loss2d = loss2d.view(-1) # flatten
         y = y.view(-1) # flatten
-        if (y.int() < 0).any(): # mps does not currently have kernel for < 0 for int64, only int32
-            # slightly more complex code path if some target tokens are ignore_index (e.g. -1)
-            # any target token < 0 is to be ignored: do NOT index token_bytes with negatives
-            valid = y >= 0
-            y_safe = torch.where(valid, y, torch.zeros_like(y))
-            # map valid targets to their byte length; ignored targets contribute 0 bytes
-            num_bytes2d = torch.where(
-                valid,
-                token_bytes[y_safe],
-                torch.zeros_like(y, dtype=token_bytes.dtype)
-            )
-            total_nats += (loss2d * (num_bytes2d > 0)).sum()
-            total_bytes += num_bytes2d.sum()
-        else:
-            # fast path: no ignored targets, safe to index directly
-            num_bytes2d = token_bytes[y]
-            total_nats += (loss2d * (num_bytes2d > 0)).sum()
-            total_bytes += num_bytes2d.sum()
+        # Select score-bearing positions *before* reduction. NaN multiplied by
+        # a zero mask remains NaN, so a masked multiplication is not sufficient.
+        valid = y >= 0
+        y_safe = torch.where(valid, y, torch.zeros_like(y))
+        num_bytes2d = torch.where(valid, token_bytes[y_safe], 0)
+        scored = num_bytes2d > 0
+        selected = loss2d[scored]
+        _require_finite_scored_losses(selected, "BPB evaluation")
+        total_nats += selected.sum(dtype=torch.float64)
+        total_bytes += num_bytes2d.sum(dtype=torch.int64)
     # sum reduce across all ranks
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     if world_size > 1:
@@ -124,6 +125,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
         text_targets = byte_lengths > 0
         stop_targets = y == assistant_end_id
+        _require_finite_scored_losses(losses[valid], "SFT evaluation")
         nats[0] += losses[text_targets].sum(dtype=torch.float64)
         nats[1] += losses[valid].sum(dtype=torch.float64)
         counts[0] += byte_lengths.sum()

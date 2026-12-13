@@ -9,8 +9,10 @@ snapshot must be persisted with each run to account for resume and later runs.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import statistics
 import time
 from pathlib import Path
 from typing import Callable
@@ -153,4 +155,84 @@ class TrainingStepProfiler:
         (self.output_dir / "summary.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
+
+
+def summarize_training_events(paths, *, warmup_per_attempt=0) -> dict:
+    """Summarize local JSONL updates and whole-attempt wall time.
+
+    Step time excludes logging, validation and checkpointing; end-to-end time
+    includes them. Profiled and unprofiled updates are never mixed.
+    """
+    if warmup_per_attempt < 0:
+        raise ValueError("warmup_per_attempt must be nonnegative")
+    attempts = []
+    for path in paths:
+        rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+        attempt_ids = {row.get("attempt_id") for row in rows}
+        if len(attempt_ids) != 1:
+            raise ValueError(f"event file must contain exactly one attempt_id: {path}")
+        updates = [row for row in rows if row.get("event") == "update"]
+        finished = [row for row in rows if row.get("event") == "finished"]
+        if len(finished) > 1:
+            raise ValueError(f"event file has multiple finished events: {path}")
+        attempts.append((updates[warmup_per_attempt:], finished[0] if finished else None))
+    selected = [row for updates, _ in attempts for row in updates]
+    if not selected:
+        raise ValueError("no measured updates remain after warmup")
+    profiled = {isinstance(row.get("loader_timing_s"), dict) for row in selected}
+    if len(profiled) != 1:
+        raise ValueError("profiled and unprofiled updates must be reported separately")
+    seconds = [float(row["step_seconds"]) for row in selected]
+    tokens = [int(row["nominal_tokens"]) for row in selected]
+    valid = [int(row["valid_targets"]) for row in selected]
+    if any(not math.isfinite(value) or value <= 0 for value in seconds):
+        raise ValueError("measured step seconds must be positive and finite")
+    if any(value < 0 for value in tokens + valid):
+        raise ValueError("token counts must be nonnegative")
+    ordered = sorted(seconds)
+    p95_position = 0.95 * (len(ordered) - 1)
+    lower = math.floor(p95_position)
+    upper = math.ceil(p95_position)
+    p95 = ordered[lower] + (ordered[upper] - ordered[lower]) * (p95_position - lower)
+    finished_rows = [row for _, row in attempts if row is not None]
+    complete_wall = len(finished_rows) == len(attempts) and all(
+        isinstance(row.get("attempt_wall_seconds"), (int, float))
+        and row["attempt_wall_seconds"] > 0
+        and isinstance(row.get("nominal_tokens"), int)
+        for row in finished_rows
+    )
+    end_to_end = (
+        sum(row["nominal_tokens"] for row in finished_rows)
+        / sum(row["attempt_wall_seconds"] for row in finished_rows)
+        if complete_wall else None
+    )
+    phase_means = {}
+    if True in profiled:
+        names = set.intersection(*(set(row["loader_timing_s"]) for row in selected))
+        phase_means = {name: statistics.mean(row["loader_timing_s"][name] for row in selected)
+                       for name in sorted(names)}
+    return {
+        "attempts": len(attempts), "measured_updates": len(selected),
+        "warmup_per_attempt": warmup_per_attempt, "profiled": True in profiled,
+        "step_seconds_mean": statistics.mean(seconds),
+        "step_seconds_stdev": statistics.stdev(seconds) if len(seconds) > 1 else 0.0,
+        "step_seconds_p95": p95,
+        "steady_nominal_tokens_per_second": sum(tokens) / sum(seconds),
+        "steady_valid_tokens_per_second": sum(valid) / sum(seconds),
+        "end_to_end_nominal_tokens_per_second": end_to_end,
+        "finished_statuses": [row.get("status") for row in finished_rows],
+        "loader_phase_seconds_mean": phase_means,
+        "phase_timing_note": "CPU spans can overlap GPU compute; do not add phase means to infer total step time",
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Summarize Base training JSONL event files")
+    parser.add_argument("events", nargs="+", type=Path)
+    parser.add_argument("--warmup-per-attempt", type=int, default=11)
+    options = parser.parse_args()
+    print(json.dumps(summarize_training_events(
+        options.events, warmup_per_attempt=options.warmup_per_attempt,
+    ), indent=2))
 

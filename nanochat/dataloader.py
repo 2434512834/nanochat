@@ -550,6 +550,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
     token_cache_bindings=None, reject_cross_split_duplicates=False,
     legacy_full_shard_sha256=None,
+    allow_empty_eval_rank=False,
     _track_state=True,
     profile_phases=False,
 ):
@@ -583,6 +584,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         raise ValueError("tokenizer_batch_size and buffer_size must be positive.")
     if type(row_group_cache_bytes) is not int or row_group_cache_bytes < 0:
         raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
+    if type(allow_empty_eval_rank) is not bool:
+        raise ValueError("allow_empty_eval_rank must be a boolean.")
     if bad_sample_policy not in ("error", "skip"):
         raise ValueError("bad_sample_policy must be 'error' or 'skip'.")
     if legacy_full_shard_sha256 is not None and type(legacy_full_shard_sha256) is not bool:
@@ -754,7 +757,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
         row_group_cache=row_group_cache, bad_sample_policy=bad_sample_policy,
         token_cache_reader=token_cache_reader,
-        allow_empty_rank=(world_size > 1 and split != "train" and not _track_state),
+        allow_empty_rank=(world_size > 1 and split != "train"
+                          and (not _track_state or allow_empty_eval_rank)),
     )
 
     def reject_sample(ref, reason, error=None, *, count=1):

@@ -1,0 +1,49 @@
+import copy
+
+import pytest
+
+from nanochat.experiment_comparison import compare_paired_runs
+
+
+def run(condition, seed, score):
+    return {
+        "condition": condition, "seed": seed,
+        "controls": {
+            "data_sha256": "data", "tokenizer_sha256": "tok",
+            "budget_tokens": 1000, "schedule_sha256": "schedule",
+            "evaluation_protocol_sha256": "eval", "stage": "screening",
+        },
+        "effective_config": {
+            "attention_backend": "sdpa" if condition == "baseline" else "fa2",
+            "compute_dtype": "bfloat16", "world_size": 1,
+        },
+        "metrics": {"accuracy": score},
+    }
+
+
+def test_paired_ablation_reports_differences_and_exploratory_scope():
+    records = [run("baseline", 1, 0.4), run("candidate", 1, 0.5),
+               run("baseline", 2, 0.6), run("candidate", 2, 0.7)]
+    result = compare_paired_runs(records, changed_factor="attention_backend", metric="accuracy")
+    assert result["pairs"] == 2
+    assert result["mean_difference"] == pytest.approx(0.1)
+    assert result["interpretation"] == "screening only"
+    assert result["bootstrap_95pct_mean_interval"] is None
+
+
+def test_ablation_rejects_changed_controls_or_multiple_factors():
+    baseline = run("baseline", 1, 0.4)
+    candidate = run("candidate", 1, 0.5)
+    changed_budget = copy.deepcopy(candidate)
+    changed_budget["controls"]["budget_tokens"] = 2000
+    with pytest.raises(ValueError, match="budget_tokens"):
+        compare_paired_runs([baseline, changed_budget],
+                            changed_factor="attention_backend", metric="accuracy")
+    changed_precision = copy.deepcopy(candidate)
+    changed_precision["effective_config"]["compute_dtype"] = "float16"
+    with pytest.raises(ValueError, match="expected only"):
+        compare_paired_runs([baseline, changed_precision],
+                            changed_factor="attention_backend", metric="accuracy")
+    with pytest.raises(ValueError, match="paired seed"):
+        compare_paired_runs([baseline, candidate, run("baseline", 2, 0.5)],
+                            changed_factor="attention_backend", metric="accuracy")
