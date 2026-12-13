@@ -44,6 +44,7 @@ from scripts.chat_rl_state import (
     capture_parameter_samples, capture_policy_logits, derive_rollout_seed,
     example_index, full_policy_kl, parameter_sample_update_ratio,
     policy_probe_hash, update_decision, validate_resume_state,
+    parse_resume_launch_hint,
 )
 from tasks.gsm8k import GSM8K
 
@@ -106,10 +107,9 @@ if args.resume_from_step >= 0:
                      / f"meta_{args.resume_from_step:06d}.json")
     try:
         metadata_hint = json.loads(metadata_path.read_text(encoding="utf-8"))
+        saved_policy_hint, saved_rl_hint = parse_resume_launch_hint(metadata_hint)
     except (OSError, ValueError) as error:
         parser.error(f"cannot read RL resume metadata: {error}")
-    saved_policy_hint = metadata_hint.get("precision_policy", {})
-    saved_rl_hint = metadata_hint.get("rl_resume", {})
     if args.compute_dtype is None:
         args.compute_dtype = saved_policy_hint.get("compute_dtype")
     if not cli_supplied("strict_fp32"):
@@ -251,11 +251,15 @@ examples_per_rank = args.examples_per_step // ddp_world_size
 train_data_fingerprint = fingerprint_manifested_parquet(
     Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / "train" / "manifest.json"
 )
+test_data_fingerprint = fingerprint_manifested_parquet(
+    Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / "test" / "manifest.json"
+)
 if resuming:
-    validate_resume_state(
+    eval_fingerprint_lineage_verified = validate_resume_state(
         saved_rl_resume, step=args.resume_from_step, world_size=ddp_world_size,
         num_attempts=num_steps, examples_per_rank=examples_per_rank,
         data_fingerprint=train_data_fingerprint,
+        eval_data_fingerprint=test_data_fingerprint,
     )
     local_resume_state = saved_rl_resume["rank_states"][ddp_rank]
     attempt_start = saved_rl_resume["attempt_step"]
@@ -263,6 +267,7 @@ if resuming:
     local_example_cursor = local_resume_state["local_example_cursor"]
 else:
     attempt_start = successful_update_step = local_example_cursor = 0
+    eval_fingerprint_lineage_verified = True
 
 fixed_policy_probes = []
 for probe_index in range(min(args.policy_probe_examples, len(val_task))):
@@ -440,7 +445,7 @@ if master_process:
             },
             run_id=saved_rl_resume["run_id"] if resuming else meta.get("run_identity", {}).get("run_id"),
             data_fingerprints={"gsm8k_train": train_data_fingerprint,
-                               "gsm8k_test": cached_gsm8k_fingerprint("test")},
+                               "gsm8k_test": test_data_fingerprint},
             tokenizer_sha256=tokenizer_sha256(tokenizer),
             source_checkpoint={"step": meta["step"], "checkpoint_id": meta.get("checkpoint_id")},
             topology=topology,
@@ -467,6 +472,15 @@ def log_run_event(event, *, step, **fields):
         dist.broadcast_object_list(error_status, src=0)
     if error_status[0]:
         raise RuntimeError(f"RL run record write failed: {error_status[0]}")
+
+
+if resuming and not eval_fingerprint_lineage_verified:
+    print0("RL resume: earlier validation data fingerprint was not verified; "
+           "this attempt binds the current test manifest, but historical evaluation "
+           "results are not reproducible from the checkpoint alone.")
+    log_run_event("resume_eval_fingerprint_unverified", step=attempt_start,
+                  successful_update_step=successful_update_step,
+                  current_test_fingerprint=test_data_fingerprint)
 
 
 def raise_if_rank_failed(stage, local_error, *, attempt_step):
@@ -522,6 +536,8 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
             "num_attempts": num_steps,
             "base_seed": args.sampling_base_seed,
             "data_fingerprint": train_data_fingerprint,
+            "eval_data_fingerprint": test_data_fingerprint,
+            "eval_fingerprint_lineage_verified": eval_fingerprint_lineage_verified,
             "policy_probe_sha256": fixed_probe_sha256,
             "no_signal_windows": no_signal_windows,
             "compute_dtype": str(model.cos.dtype),

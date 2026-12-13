@@ -1,15 +1,22 @@
 """Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
 import logging
 import os
+import json
+import signal
+import subprocess
+import sys
 from nanochat.offline import configure_offline_environment, offline_enabled
 
 configure_offline_environment()
 
 from dataclasses import dataclass
 from functools import cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
@@ -18,6 +25,7 @@ from torch.nn.attention.bias import causal_lower_right
 logger = logging.getLogger(__name__)
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
 ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
+ATTENTION_PREFLIGHT_TIMEOUT_SECONDS = 480  # below NCCL's usual 600 s collective timeout
 
 
 @dataclass(frozen=True)
@@ -186,12 +194,145 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
     return checked
 
 
-def _safe_auto_load_failure(error):
-    """Only known availability failures may select another backend in this process.
+def _run_isolated_attention_probe(spec, *, timeout_seconds=ATTENTION_PREFLIGHT_TIMEOUT_SECONDS):
+    """Probe one explicit backend in a disposable Python process."""
+    with TemporaryDirectory(prefix="nanochat-attention-preflight-") as directory_name:
+        directory = Path(directory_name)
+        spec_path = directory / "spec.json"
+        result_path = directory / "result.json"
+        log_path = directory / "worker.log"
+        spec_path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
+        command = [sys.executable, "-m", "nanochat.attention_preflight_worker",
+                   "--spec", str(spec_path), "--result", str(result_path)]
+        environment = os.environ.copy()
+        for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
+            environment.pop(key, None)
+        timed_out = False
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(
+                command, cwd=Path(__file__).resolve().parents[1], env=environment,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            try:
+                process.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=10)
+        try:
+            worker = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            worker = None
+        success = (not timed_out and process.returncode == 0
+                   and isinstance(worker, dict) and worker.get("status") == "ok"
+                   and worker.get("pid") == process.pid
+                   and worker.get("backend") == spec["backend"])
+        return {
+            "status": "ok" if success else "error", "pid": process.pid,
+            "exit_code": process.returncode, "timed_out": timed_out,
+            "stage": worker.get("stage") if isinstance(worker, dict) else "process",
+            "error": (None if success else
+                      worker.get("message") if isinstance(worker, dict) else
+                      log_path.read_bytes()[-4096:].decode("utf-8", errors="replace")),
+            "checked_windows": worker.get("checked_windows") if success else None,
+        }
 
-    A failed kernel invocation may leave CUDA unusable, so it is never safe to
-    continue probing here. Unknown loader failures get the same treatment.
-    """
+
+def _gather_attention_reports(local):
+    if not (dist.is_available() and dist.is_initialized()):
+        return [local]
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, local)
+    return gathered
+
+
+def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
+                                        window_sizes, effective):
+    """Make every Rank choose a backend only after all isolated probes pass."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    signature = {
+        "requested": effective, "dtype": str(dtype), "head_dim": head_dim,
+        "n_head": n_head, "n_kv_head": n_kv_head,
+        "window_sizes": [list(window) for window in window_sizes],
+    }
+    signatures = _gather_attention_reports(signature)
+    if any(item != signature for item in signatures):
+        raise RuntimeError(f"Attention preflight configuration differs across ranks: {signatures}")
+    candidates = ("fa3", "fa2", "sdpa") if effective == "auto" else (effective,)
+    attempts = []
+    for name in candidates:
+        spec = {**signature, "backend": name, "device": str(device)}
+        try:
+            local = _run_isolated_attention_probe(spec)
+        except Exception as error:
+            local = {"status": "error", "pid": None, "stage": "launch",
+                     "error": f"{type(error).__name__}: {error}"}
+        ranks = _gather_attention_reports(local)
+        failures = [f"rank {index} worker {item.get('pid')}: "
+                    f"{item.get('stage')}: {item.get('error')}"
+                    for index, item in enumerate(ranks) if item.get("status") != "ok"]
+        attempts.append({
+            "backend": name, "stage": "passed" if not failures else "isolated_probe",
+            "pid": local.get("pid"), "rank_reports": ranks,
+            "error": "; ".join(failures) if failures else None,
+        })
+        if failures:
+            if effective != "auto":
+                raise RuntimeError(f"Attention backend {name} isolated probe failed: {'; '.join(failures)}")
+            logger.warning("Attention backend %s failed isolated probe: %s", name, "; ".join(failures))
+            continue
+        try:
+            # Only safe loading and capability checks run in the training process.
+            backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
+        except Exception as error:
+            # Even a loader error can have an unknown CUDA side effect. Never
+            # run a distributed collective in this parent after such an error.
+            raise RuntimeError(
+                f"Attention backend {name} changed after isolated probe: {error}"
+            ) from error
+        return backend, {
+            "selected": backend.name, "device": str(device), "dtype": str(dtype),
+            "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
+            "windows": local["checked_windows"], "attempts": attempts,
+            "isolated": True, "torch_version": torch.__version__,
+            "cuda_version": torch.version.cuda,
+        }
+    raise RuntimeError(f"No Attention backend passed isolated preflight: {attempts}")
+
+
+def resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
+                                       window_sizes, requested=None):
+    """Bind a backend; CUDA kernels are probed only in disposable workers."""
+    effective = os.environ.get(BACKEND_ENV, "auto") if requested is None else requested
+    if effective not in ATTENTION_BACKENDS:
+        raise ValueError(f"Invalid attention backend {effective!r}")
+    device = torch.device(device)
+    if device.type == "cuda":
+        return _resolve_isolated_attention_backend(
+            device, dtype, head_dim, n_head, n_kv_head, window_sizes, effective,
+        )
+    name = "sdpa" if effective == "auto" else effective
+    backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
+    checked = preflight_attention_backend(
+        backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
+    )
+    return backend, {
+        "selected": backend.name, "device": str(device), "dtype": str(dtype),
+        "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
+        "windows": checked, "attempts": [
+            {"backend": name, "stage": "passed", "error": None}],
+        "isolated": False, "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
+    }
+
+
+def _safe_auto_load_failure(error):
+    """Only known availability failures may be retried in this direct probe API."""
     chain = []
     current = error
     while current is not None and current not in chain:
@@ -209,8 +350,7 @@ def _safe_auto_load_failure(error):
     cause = chain[-1]
     if isinstance(cause, (ImportError, FileNotFoundError)):
         return True
-    message = str(cause).lower()
-    return any(fragment in message for fragment in (
+    return any(fragment in str(cause).lower() for fragment in (
         "unsupported gpu compute capability", "unsupported dtype",
         "head dimension", "no compatible kernel build was found",
         "missing the required attention interfaces",
@@ -219,7 +359,10 @@ def _safe_auto_load_failure(error):
 
 def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
                                          window_sizes, requested=None):
-    """Resolve and probe; a failed kernel probe must exit this CUDA process."""
+    """Direct probe API for disposable workers and existing callers.
+
+    Production GPT configuration uses ``resolve_isolated_attention_backend``.
+    """
     effective = os.environ.get(BACKEND_ENV, "auto") if requested is None else requested
     if effective not in ATTENTION_BACKENDS:
         raise ValueError(f"Invalid attention backend {effective!r}")
@@ -251,8 +394,7 @@ def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_
                     f"heads={n_head}/{n_kv_head}, head_dim={head_dim}: {summary}"
                 ) from error
             logger.warning("Attention backend %s is unavailable on %s: %s; trying next backend", name, device, summary)
-            backend = None
-    raise RuntimeError(f"No attention backend passed preflight on {device}: {attempts}")
+    raise RuntimeError(f"No Attention backend passed preflight on {device}: {attempts}")
 
 
 # =============================================================================

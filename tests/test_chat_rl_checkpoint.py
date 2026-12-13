@@ -29,10 +29,13 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
         metadata = {
             "model_config": asdict(small_config(tokenizer)),
             "rl_resume": {
-                "format_version": 1, "step": 1,
+                "format_version": 2, "step": 1,
                 "attempt_step": 1, "successful_update_step": 1,
                 "num_attempts": 3, "base_seed": 42,
-                "data_fingerprint": "fixture", "rank_states": rank_states,
+                "data_fingerprint": "fixture",
+                "eval_data_fingerprint": "validation",
+                "eval_fingerprint_lineage_verified": True,
+                "rank_states": rank_states,
             },
         }
         save_checkpoint(
@@ -50,6 +53,7 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
         validate_resume_state(
             loaded["rl_resume"], step=1, world_size=2,
             num_attempts=3, examples_per_rank=2, data_fingerprint="fixture",
+            eval_data_fingerprint="validation",
         )
     finally:
         dist.destroy_process_group()

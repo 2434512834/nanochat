@@ -1,0 +1,127 @@
+"""CUDA Attention probes run in disposable processes before GPT binds a backend."""
+
+import os
+
+import pytest
+import torch
+
+import nanochat.flash_attention as attention
+from nanochat.gpt import GPT, GPTConfig
+
+
+def test_auto_failed_candidates_use_distinct_real_worker_pids():
+    # FA3 and FA2 cannot load on CPU, which gives two deterministic failures
+    # without requiring a FlashAttention installation or risking the test GPU.
+    backend, report = attention._resolve_isolated_attention_backend(
+        "cpu", torch.float32, 64, 1, 1, [(-1, 0)], "auto",
+    )
+    assert backend.name == "sdpa"
+    attempts = report["attempts"]
+    assert [entry["backend"] for entry in attempts] == ["fa3", "fa2", "sdpa"]
+    assert [entry["stage"] for entry in attempts] == [
+        "isolated_probe", "isolated_probe", "passed",
+    ]
+    pids = [entry["pid"] for entry in attempts]
+    assert len(set(pids)) == 3
+    assert os.getpid() not in pids
+    assert all(entry["rank_reports"][0]["pid"] == entry["pid"] for entry in attempts)
+
+
+def test_cuda_parent_only_loads_backend_after_child_passes(monkeypatch):
+    calls = []
+
+    def child(spec, **_kwargs):
+        calls.append(("worker", spec["backend"]))
+        return {"status": "ok", "pid": 123, "checked_windows": [[8, 0]]}
+
+    def load(_device, _dtype, _head_dim, requested):
+        calls.append(("safe_load", requested))
+        return attention.AttentionBackend(requested)
+
+    monkeypatch.setattr(attention, "_run_isolated_attention_probe", child)
+    monkeypatch.setattr(attention, "resolve_attention_backend", load)
+    monkeypatch.setattr(attention, "preflight_attention_backend",
+                        lambda *_args: pytest.fail("parent ran an Attention kernel probe"))
+    backend, report = attention.resolve_isolated_attention_backend(
+        "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="sdpa",
+    )
+    assert backend.name == "sdpa"
+    assert report["isolated"] is True
+    assert calls == [("worker", "sdpa"), ("safe_load", "sdpa")]
+
+
+def test_explicit_backend_failure_does_not_try_another_candidate(monkeypatch):
+    calls = []
+
+    def child(spec, **_kwargs):
+        calls.append(spec["backend"])
+        return {"status": "error", "pid": 101, "stage": "probe",
+                "error": "device-side assert"}
+
+    monkeypatch.setattr(attention, "_run_isolated_attention_probe", child)
+    with pytest.raises(RuntimeError, match="fa3 isolated probe failed"):
+        attention.resolve_isolated_attention_backend(
+            "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="fa3",
+        )
+    assert calls == ["fa3"]
+
+
+def test_all_ranks_must_pass_same_candidate_before_parent_load(monkeypatch):
+    calls = []
+
+    def child(spec, **_kwargs):
+        calls.append(spec["backend"])
+        return {"status": "ok", "pid": 100 + len(calls),
+                "checked_windows": [[8, 0]]}
+
+    def gather(local):
+        if "status" not in local:
+            return [local, local]
+        if calls[-1] == "fa3":
+            return [local, {"status": "error", "pid": 202,
+                            "stage": "probe", "error": "rank 1 kernel failure"}]
+        return [local, {**local, "pid": 203}]
+
+    monkeypatch.setattr(attention, "_run_isolated_attention_probe", child)
+    monkeypatch.setattr(attention, "_gather_attention_reports", gather)
+    monkeypatch.setattr(attention, "resolve_attention_backend",
+                        lambda _device, _dtype, _head_dim, requested:
+                        attention.AttentionBackend(requested))
+    backend, report = attention.resolve_isolated_attention_backend(
+        "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
+    )
+    assert backend.name == "fa2"
+    assert calls == ["fa3", "fa2"]
+    assert "rank 1" in report["attempts"][0]["error"]
+
+
+def test_mismatched_rank_configuration_fails_before_workers_start(monkeypatch):
+    monkeypatch.setattr(attention, "_gather_attention_reports",
+                        lambda local: [local, {**local, "n_kv_head": 4}])
+    monkeypatch.setattr(attention, "_run_isolated_attention_probe",
+                        lambda *_args: pytest.fail("worker started despite rank mismatch"))
+    with pytest.raises(RuntimeError, match="differs across ranks"):
+        attention.resolve_isolated_attention_backend(
+            "cuda:0", torch.bfloat16, 64, 4, 2, [(8, 0)], requested="auto",
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU unavailable")
+def test_gpt_configures_sdpa_from_a_real_isolated_cuda_probe():
+    config = GPTConfig(
+        sequence_len=8, vocab_size=128, n_layer=1, n_head=2,
+        n_kv_head=2, n_embd=128, window_pattern="L",
+        compute_dtype="bfloat16",
+    )
+    with torch.device("meta"):
+        model = GPT(config)
+    model.to_empty(device="cuda:0")
+    model.init_weights()
+    cpu_rng = torch.get_rng_state().clone()
+    cuda_rng = torch.cuda.get_rng_state("cuda:0").clone()
+    assert model.configure_attention_backend("cuda:0", "sdpa") == "sdpa"
+    assert model.attention_preflight["isolated"] is True
+    assert model.attention_preflight["attempts"][0]["pid"] != os.getpid()
+    assert model.attention_preflight["windows"] == [[8, 0]]
+    assert torch.equal(torch.get_rng_state(), cpu_rng)
+    assert torch.equal(torch.cuda.get_rng_state("cuda:0"), cuda_rng)

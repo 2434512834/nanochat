@@ -12,8 +12,19 @@ import torch.nn.functional as F
 from scripts.chat_sft_core import capture_training_rng, restore_training_rng
 
 
-RL_RESUME_VERSION = 1
+RL_RESUME_VERSION = 2
 ROLLOUT_SEED_MODULUS = 2**31
+
+
+def parse_resume_launch_hint(metadata: object) -> tuple[dict, dict]:
+    """Check metadata shape before using unverified launch policy hints."""
+    if not isinstance(metadata, dict):
+        raise ValueError("RL resume metadata must be a JSON object")
+    precision = metadata.get("precision_policy")
+    rl_resume = metadata.get("rl_resume")
+    if not isinstance(precision, dict) or not isinstance(rl_resume, dict):
+        raise ValueError("RL resume precision_policy and rl_resume must be JSON objects")
+    return precision, rl_resume
 
 
 def derive_rollout_seed(base_seed: int, attempt_step: int,
@@ -52,9 +63,15 @@ def update_decision(global_valid_targets: int, global_mixed_reward_groups: int) 
 
 def validate_resume_state(state: dict, *, step: int, world_size: int,
                           num_attempts: int, examples_per_rank: int,
-                          data_fingerprint: str) -> dict:
-    """Validate a committed RL boundary before restoring optimizer or RNG."""
-    if not isinstance(state, dict) or state.get("format_version") != RL_RESUME_VERSION:
+                          data_fingerprint: str,
+                          eval_data_fingerprint: str) -> bool:
+    """Validate a boundary; return whether its evaluation lineage is verified.
+
+    Version 1 has no validation-set fingerprint. It remains loadable, but its
+    historical evaluation data cannot be claimed reproducible. Version 2 binds
+    the current test manifest and carries that lineage status forward.
+    """
+    if not isinstance(state, dict) or state.get("format_version") not in (1, RL_RESUME_VERSION):
         raise ValueError("RL checkpoint has no supported exact-resume state")
     attempt = state.get("attempt_step")
     successful = state.get("successful_update_step")
@@ -77,7 +94,19 @@ def validate_resume_state(state: dict, *, step: int, world_size: int,
                 item.get("local_example_cursor") != attempt * examples_per_rank or
                 not isinstance(item.get("rng"), dict)):
             raise ValueError(f"RL checkpoint data/RNG state is invalid for rank {rank}")
-    return state
+    if not isinstance(eval_data_fingerprint, str) or not eval_data_fingerprint:
+        raise ValueError("RL validation data fingerprint is invalid")
+    if state["format_version"] == 1:
+        return False
+    saved_eval = state.get("eval_data_fingerprint")
+    if not isinstance(saved_eval, str) or not saved_eval:
+        raise ValueError("RL checkpoint has no validation data fingerprint")
+    if saved_eval != eval_data_fingerprint:
+        raise ValueError("RL validation data fingerprint differs from checkpoint")
+    lineage_verified = state.get("eval_fingerprint_lineage_verified")
+    if type(lineage_verified) is not bool:
+        raise ValueError("RL checkpoint evaluation fingerprint lineage marker is invalid")
+    return lineage_verified
 
 
 def policy_probe_hash(probes: list[list[int]]) -> str:

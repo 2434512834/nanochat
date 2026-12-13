@@ -1,7 +1,9 @@
 """Isolation, fallback, and least-free-rank admission for GPU probes."""
 
 import json
+import inspect
 import subprocess
+from types import SimpleNamespace
 
 import torch
 
@@ -11,6 +13,9 @@ from scripts.optimization_experiments import (
 )
 from scripts.optimization_experiments import main as experiments_main
 from scripts.optimization_preflight_worker import classify_error
+from scripts.optimization_preflight_worker import _bind_attention_in_disposable_worker
+from nanochat.flash_attention import ATTENTION_PREFLIGHT_TIMEOUT_SECONDS, AttentionBackend
+import nanochat.flash_attention as attention_module
 
 
 def success(rank, *, total=16000, peak=1000, free=13000):
@@ -183,6 +188,40 @@ def test_cuda_faults_are_reported_without_reusing_the_worker():
     assert classify_error(torch.cuda.OutOfMemoryError("CUDA out of memory")) == "oom"
     assert classify_error(RuntimeError("CUDA error: device-side assert triggered")) == "cuda_runtime"
     assert classify_error(RuntimeError("an illegal memory access was encountered")) == "cuda_runtime"
+
+
+def test_inner_attention_timeout_leaves_margin_for_nccl_collective():
+    assert ATTENTION_PREFLIGHT_TIMEOUT_SECONDS == 480
+    assert ATTENTION_PREFLIGHT_TIMEOUT_SECONDS < 600
+    assert (inspect.signature(attention_module._run_isolated_attention_probe)
+            .parameters["timeout_seconds"].default == ATTENTION_PREFLIGHT_TIMEOUT_SECONDS)
+
+
+def test_disposable_gpu_worker_probes_directly_without_nested_process(monkeypatch):
+    calls = []
+    report = {"selected": "sdpa", "windows": [[8, 0]]}
+    model = SimpleNamespace(
+        config=SimpleNamespace(n_embd=128, n_head=2, n_kv_head=2),
+        cos=SimpleNamespace(dtype=torch.bfloat16), window_sizes=[(8, 0)],
+        _attention_backend=None, attention_preflight=None,
+        configure_attention_backend=lambda *_args: (_ for _ in ()).throw(
+            AssertionError("nested GPT.configure spawned a worker")),
+    )
+
+    def direct_resolver(device, dtype, head_dim, n_head, n_kv_head, windows, requested):
+        calls.append((device, dtype, head_dim, n_head, n_kv_head, windows, requested))
+        return AttentionBackend("sdpa"), report
+
+    monkeypatch.setattr("scripts.optimization_preflight_worker.resolve_preflighted_attention_backend",
+                        direct_resolver)
+    monkeypatch.setattr(attention_module, "_run_isolated_attention_probe",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                            AssertionError("disposable worker spawned an inner process")))
+    assert _bind_attention_in_disposable_worker(model, torch.device("cuda:0"), "sdpa") == "sdpa"
+    assert model._attention_backend.name == "sdpa"
+    assert model.attention_preflight is report
+    assert calls == [(torch.device("cuda:0"), torch.bfloat16, 64, 2, 2,
+                      [(8, 0)], "sdpa")]
 
 
 def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkeypatch):

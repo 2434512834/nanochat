@@ -284,6 +284,8 @@ def test_acceptance_rechecks_budget_and_rejects_live_attempts(tmp_path, monkeypa
         monkeypatch.setattr(campaign, "_evaluation_budget", lambda *_args: (100.0, spent[0]))
         accepted = {
             "run_id": campaign.manifest["run_id"],
+            "acceptance_gate_version": campaign_module.ACCEPTANCE_GATE_VERSION,
+            "quality_policy_sha256": campaign.manifest.get("quality_policy_sha256"),
             "checkpoints": {"base": {"checkpoint_id": "base2"},
                             "sft": {"checkpoint_id": "sft2"}},
             "evaluation_reports": reports,

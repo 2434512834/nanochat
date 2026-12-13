@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE, compute_dtype_from_name, compute_dtype_name
 from nanochat.flash_attention import (
-    flash_attn, resolve_attention_backend, resolve_preflighted_attention_backend,
+    flash_attn, resolve_attention_backend, resolve_isolated_attention_backend,
     check_cached_attention_backend,
 )
 from nanochat.optim import MuonAdamW
@@ -237,7 +237,7 @@ class GPT(nn.Module):
     def configure_attention_backend(self, device, requested=None):
         """Bind the runtime backend after model initialization and before compilation."""
         head_dim = self.config.n_embd // self.config.n_head
-        self._attention_backend, self.attention_preflight = resolve_preflighted_attention_backend(
+        self._attention_backend, self.attention_preflight = resolve_isolated_attention_backend(
             device, self.cos.dtype, head_dim, self.config.n_head, self.config.n_kv_head,
             self.window_sizes, requested,
         )

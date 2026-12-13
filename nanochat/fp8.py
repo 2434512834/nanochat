@@ -74,7 +74,6 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.distributed as dist
 
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
@@ -339,51 +338,39 @@ def preflight_float8_training(module, device, compute_dtype):
     """Exercise every converted Linear shape's FP8 forward/backward on each rank.
 
     The probe uses real weights and a bounded 16-row activation. It does not
-    change model parameters or accumulate gradients on them. Every rank
-    participates in the result exchange so one failure cannot strand peers.
+    change model parameters or accumulate gradients on them. A CUDA kernel
+    failure may poison the process, so it must propagate immediately rather
+    than enter a distributed collective from the failed rank.
     """
     device = torch.device(device)
     layers = [(name, layer) for name, layer in module.named_modules() if isinstance(layer, Float8Linear)]
-    error = None
     checked_shapes = []
     diagnostics = {}
-    try:
-        if device.type != "cuda":
-            raise RuntimeError(f"FP8 training requires CUDA, got {device}")
-        if compute_dtype not in (torch.bfloat16, torch.float16):
-            raise RuntimeError(f"FP8 training requires bfloat16 or float16 compute, got {compute_dtype}")
-        capability = torch.cuda.get_device_capability(device)
-        if capability < (8, 9):
-            raise RuntimeError(f"FP8 scaled matmul requires SM 8.9 or newer, got SM {capability[0]}.{capability[1]}")
-        if not layers:
-            raise RuntimeError("FP8 was requested but no Linear layers were converted")
-        generator = torch.Generator(device=device).manual_seed(1729)
-        with torch.enable_grad():
-            for name, layer in layers:
-                shape = (layer.in_features, layer.out_features)
-                if shape in checked_shapes:
-                    continue
-                actual_device = torch.device("cuda", torch.cuda.current_device()) if device.index is None else device
-                if layer.weight.device != actual_device:
-                    raise RuntimeError(f"{name} weight is on {layer.weight.device}, expected {actual_device}")
-                x = torch.randn((16, shape[0]), device=device, dtype=compute_dtype,
-                                generator=generator)
-                comparison = compare_float8_linear(layer, x)
-                if any(comparison[key]["nonfinite_count"] for key in ("forward", "grad_input", "grad_weight")):
-                    raise RuntimeError(f"{name} produced nonfinite FP8 output or gradients")
-                diagnostics[name] = comparison
-                checked_shapes.append(shape)
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-
-    if dist.is_available() and dist.is_initialized():
-        errors = [None] * dist.get_world_size()
-        dist.all_gather_object(errors, error)
-        failures = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message is not None]
-    else:
-        failures = [error] if error is not None else []
-    if failures:
-        raise RuntimeError(f"FP8 forward/backward preflight failed on {device}: {'; '.join(failures)}")
+    if device.type != "cuda":
+        raise RuntimeError(f"FP8 training requires CUDA, got {device}")
+    if compute_dtype not in (torch.bfloat16, torch.float16):
+        raise RuntimeError(f"FP8 training requires bfloat16 or float16 compute, got {compute_dtype}")
+    capability = torch.cuda.get_device_capability(device)
+    if capability < (8, 9):
+        raise RuntimeError(f"FP8 scaled matmul requires SM 8.9 or newer, got SM {capability[0]}.{capability[1]}")
+    if not layers:
+        raise RuntimeError("FP8 was requested but no Linear layers were converted")
+    generator = torch.Generator(device=device).manual_seed(1729)
+    with torch.enable_grad():
+        for name, layer in layers:
+            shape = (layer.in_features, layer.out_features)
+            if shape in checked_shapes:
+                continue
+            actual_device = torch.device("cuda", torch.cuda.current_device()) if device.index is None else device
+            if layer.weight.device != actual_device:
+                raise RuntimeError(f"{name} weight is on {layer.weight.device}, expected {actual_device}")
+            x = torch.randn((16, shape[0]), device=device, dtype=compute_dtype,
+                            generator=generator)
+            comparison = compare_float8_linear(layer, x)
+            if any(comparison[key]["nonfinite_count"] for key in ("forward", "grad_input", "grad_weight")):
+                raise RuntimeError(f"{name} produced nonfinite FP8 output or gradients")
+            diagnostics[name] = comparison
+            checked_shapes.append(shape)
     return {"converted_layers": len(layers), "checked_shapes": checked_shapes,
             "device": str(device), "compute_dtype": str(compute_dtype),
             "diagnostics": diagnostics, "activation_source": "synthetic normal"}

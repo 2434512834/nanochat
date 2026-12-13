@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 import json
+from pathlib import Path
 import runpy
 import sys
 
@@ -117,8 +118,10 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
                         nanochat_optim.muon_step_fused.__wrapped__)
     monkeypatch.setattr("tasks.gsm8k.GSM8K", TinyTask)
     monkeypatch.setattr("nanochat.engine.Engine", TinyEngine)
-    monkeypatch.setattr("nanochat.run_identity.fingerprint_manifested_parquet",
-                        lambda _path: "fixture-data")
+    test_fingerprint = {"value": "fixture-data"}
+    def fingerprint(path):
+        return test_fingerprint["value"] if Path(path).parent.name == "test" else "fixture-data"
+    monkeypatch.setattr("nanochat.run_identity.fingerprint_manifested_parquet", fingerprint)
 
     reference = tmp_path / "reference"
     TinyEngine.fail_second_attempt = False
@@ -129,6 +132,9 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     )
     assert reference_meta["rl_resume"]["attempt_step"] == 2
     assert reference_meta["rl_resume"]["successful_update_step"] == 1
+    assert reference_meta["rl_resume"]["format_version"] == 2
+    assert reference_meta["rl_resume"]["eval_data_fingerprint"] == "fixture-data"
+    assert reference_meta["rl_resume"]["eval_fingerprint_lineage_verified"] is True
 
     interrupted = tmp_path / "interrupted"
     TinyEngine.fail_second_attempt = True
@@ -144,6 +150,10 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     assert step_one_optimizer["state"] == {}
 
     TinyEngine.fail_second_attempt = False
+    test_fingerprint["value"] = "changed-validation"
+    with pytest.raises(ValueError, match="RL validation data fingerprint differs"):
+        _run_rl(monkeypatch, interrupted, resume_step=1)
+    test_fingerprint["value"] = "fixture-data"
     _run_rl(monkeypatch, interrupted, resume_step=1)
     resumed_weights, _, resumed_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(
         interrupted_dir, 2, "cpu", load_optimizer=True,
