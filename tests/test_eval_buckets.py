@@ -2,6 +2,7 @@ import math
 import json
 import sys
 from datetime import timedelta
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq

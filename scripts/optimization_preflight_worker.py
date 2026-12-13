@@ -13,7 +13,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from nanochat.common import COMPUTE_DTYPE, compute_cleanup, compute_init
+from nanochat.common import (apply_precision_policy, compute_cleanup, compute_init,
+                             resolve_precision_policy)
 from nanochat.context_policy import resolve_context_policy
 from nanochat.gpt import GPT, GPTConfig
 from scripts.optimization_experiments import optimizer_storage_report
@@ -66,6 +67,28 @@ def _memory(device: torch.device) -> dict:
     }
 
 
+def _all_ranks_finite(values: list[torch.Tensor], device: torch.device) -> bool:
+    """Check scalars across every rank before proceeding to the next update."""
+    local = torch.stack([value.to(device=device, dtype=torch.int32) for value in values])
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(local, op=dist.ReduceOp.MIN)
+    return bool(local.all().item())
+
+
+def _watch_parameters(optimizer) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """A few small slices detect an optimizer skip without copying large weights."""
+    watched = []
+    for group in optimizer.param_groups[:6]:  # AdamW output, embeddings and scalars
+        if not group["params"]:
+            continue
+        param = group["params"][0]
+        flat = param.detach().flatten()
+        if flat.numel():
+            watched.append((flat[:min(flat.numel(), 256)],
+                            flat[:min(flat.numel(), 256)].clone()))
+    return watched
+
+
 def _one_update(model, optimizer, scaler, generator, spec, device):
     batch_size = spec["batch_size"]
     sequence_len = spec["model_config"]["sequence_len"]
@@ -73,6 +96,7 @@ def _one_update(model, optimizer, scaler, generator, spec, device):
     accum = spec["grad_accum_steps"]
     nominal_targets = batch_size * sequence_len * accum
     model.zero_grad(set_to_none=True)
+    loss_checks = []
     for _ in range(accum):
         x = torch.randint(vocab_size, (batch_size, sequence_len), generator=generator,
                           device=device, dtype=torch.int32)
@@ -86,14 +110,30 @@ def _one_update(model, optimizer, scaler, generator, spec, device):
                              reset_document_positions=spec.get("reset_document_positions", False))
         else:
             loss_sum = model(x, y, loss_reduction="sum")
+        loss_checks.append(torch.isfinite(loss_sum).all())
         loss = loss_sum / nominal_targets
         (scaler.scale(loss) if scaler is not None else loss).backward()
     if scaler is not None:
         scaler.unscale_(optimizer)
+    params = [param for group in optimizer.param_groups for param in group["params"]]
+    grads = [param.grad for param in params if param.grad is not None]
+    if not _all_ranks_finite(
+        [*loss_checks, *(torch.isfinite(grad).all() for grad in grads),
+         torch.tensor(bool(grads), device=device)], device
+    ):
+        raise ArithmeticError("nonfinite loss/gradient or no gradients before optimizer update")
+    watched = _watch_parameters(optimizer)
+    if not watched:
+        raise ArithmeticError("no parameters available to verify the optimizer update")
+    if scaler is not None:
         scaler.step(optimizer)
         scaler.update()
     else:
         optimizer.step()
+    checks = [torch.isfinite(param).all() for param in params]
+    changed = [torch.ne(current, previous).any() for current, previous in watched]
+    if not _all_ranks_finite([*checks, torch.stack(changed).any()], device):
+        raise ArithmeticError("nonfinite parameter or optimizer did not update watched parameters")
     model.zero_grad(set_to_none=True)
     torch.cuda.synchronize(device)
 
@@ -105,7 +145,28 @@ def probe(spec: dict) -> dict:
     resolved_backend = None
     try:
         ddp, rank, local_rank, world_size, device = compute_init("cuda")
+        stage = "precision_policy"
+        saved_precision = spec.get("precision_policy") or {}
+        requested_dtype = saved_precision.get("compute_dtype", spec["model_config"].get("compute_dtype"))
+        local_precision_error = None
+        try:
+            precision = resolve_precision_policy(
+                device, requested_dtype, strict_fp32=bool(saved_precision.get("strict_fp32", False)),
+            )
+        except Exception as error:
+            local_precision_error = f"{type(error).__name__}: {error}"
+        precision_errors = [local_precision_error] if not ddp else [None] * world_size
+        if ddp:
+            dist.all_gather_object(precision_errors, local_precision_error)
+        if any(precision_errors):
+            raise RuntimeError("precision preflight failed: " + "; ".join(
+                f"rank {index}: {error}" for index, error in enumerate(precision_errors) if error
+            ))
+        apply_precision_policy(precision)
         config = GPTConfig(**spec["model_config"])
+        if config.compute_dtype not in (None, precision.dtype_name):
+            raise ValueError("preflight model config conflicts with resolved compute dtype")
+        config.compute_dtype = precision.dtype_name
         torch.manual_seed(spec["model_seed"])
         torch.cuda.manual_seed_all(spec["model_seed"])
 
@@ -119,9 +180,17 @@ def probe(spec: dict) -> dict:
         model.context_policy = resolve_context_policy(model.config)
         stage = "fp8_conversion"
         fp8_linear_count = _convert_fp8(model, spec["fp8_recipe"]) if spec.get("fp8") else 0
+        if spec.get("fp8") and fp8_linear_count == 0:
+            raise ValueError("FP8 requested but no eligible Linear layers were converted")
+        fp8_preflight = None
+        if spec.get("fp8"):
+            stage = "fp8_preflight"
+            from nanochat.fp8 import preflight_float8_training
+            fp8_preflight = preflight_float8_training(model, device, model.compute_dtype)
         stage = "optimizer_init"
         optimizer = model.setup_optimizer(**spec["optimizer"])
-        scaler = torch.amp.GradScaler("cuda") if COMPUTE_DTYPE == torch.float16 else None
+        optimizer.set_gradient_policy(spec.get("max_grad_norm"))
+        scaler = torch.amp.GradScaler("cuda") if precision.dtype == torch.float16 else None
         stage = "compile"
         train_model = torch.compile(model, dynamic=False) if spec["compile_model"] else model
         generator = torch.Generator(device=device).manual_seed(spec["model_seed"] + 1_000_003 + rank)
@@ -155,12 +224,18 @@ def probe(spec: dict) -> dict:
             "status": "ok", "rank": rank, "local_rank": local_rank,
             "world_size": world_size, "pid": os.getpid(), "gpu_name": torch.cuda.get_device_name(device),
             "compute_capability": list(torch.cuda.get_device_capability(device)),
-            "compute_dtype": str(COMPUTE_DTYPE), "requested_backend": spec["attention_backend"],
+            "compute_dtype": str(precision.dtype), "precision_policy": precision.as_dict(),
+            "requested_backend": spec["attention_backend"],
             "resolved_backend": resolved_backend,
             "effective_training_backend": "segmented_sdpa" if spec.get("independent_documents") else resolved_backend,
             "fp8": bool(spec.get("fp8")), "fp8_linear_count": fp8_linear_count,
+            "fp8_preflight": fp8_preflight,
+            "max_grad_norm": optimizer.max_grad_norm,
+            "last_gradient_step": optimizer.last_step_stats,
             "batch_size": spec["batch_size"], "grad_accum_steps": spec["grad_accum_steps"],
             "warmup_updates": spec["warmup_updates"], "steady_updates": spec["steady_updates"],
+            "successful_updates": spec["warmup_updates"] + spec["steady_updates"],
+            "finite_loss_grad_and_parameters": True,
             "warmup_seconds": warmup_seconds, "steady_seconds": steady_seconds,
             "first_update_peak_reserved_mib": first_memory["peak_reserved_mib"],
             "first_update_peak_allocated_mib": first_memory["peak_allocated_mib"],

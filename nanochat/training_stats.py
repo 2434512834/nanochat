@@ -3,7 +3,6 @@
 import math
 import time
 
-
 class CompileTimer:
     """Measure PyTorch's outer compile and graph capture events."""
 

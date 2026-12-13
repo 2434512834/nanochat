@@ -8,12 +8,34 @@ import torch.nn.functional as F
 
 
 def _require_finite_scored_losses(losses, label):
-    """Fail every evaluation rank together when a scored loss is nonfinite."""
-    failed = (~torch.isfinite(losses).all()).to(dtype=torch.int32)
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
-    if bool(failed.item()):
+    """Check only this rank; the caller synchronizes all batch failures."""
+    if not bool(torch.isfinite(losses).all().item()):
         raise ValueError(f"{label} has NaN or Inf at a scored target position")
+
+
+def _synchronize_eval_error(error, context, *, steps=None):
+    """Collect local failures before another rank enters a model or reduction."""
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        statuses = [None] * dist.get_world_size()
+        message = None if error is None else f"{type(error).__name__}: {error}"
+        dist.all_gather_object(statuses, (steps, message))
+        if steps is not None and any(other_steps != steps for other_steps, _ in statuses):
+            raise ValueError(f"{context}: evaluation ranks disagree on the step budget")
+        failures = [f"rank {rank}: {message}" for rank, (_, message) in enumerate(statuses)
+                    if message is not None]
+        if failures:
+            raise ValueError(f"{context}: {'; '.join(failures)}")
+    elif error is not None:
+        raise error
+
+
+def _validate_eval_batch_tensors(x, y, document_ids):
+    if (not torch.is_tensor(x) or not torch.is_tensor(y)
+            or x.ndim != 2 or y.shape != x.shape):
+        raise ValueError("Evaluation inputs and targets must be aligned 2D tensors")
+    if document_ids is not None and (not torch.is_tensor(document_ids)
+                                     or document_ids.shape != x.shape):
+        raise ValueError("Evaluation document_ids must align with inputs")
 
 @torch.no_grad()
 def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions=False):
@@ -34,45 +56,58 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     It is a 1D tensor of shape (vocab_size,), indicating the number of bytes for
     each token id, or 0 if the token is to not be counted (e.g. special tokens).
     """
-    if steps <= 0:
-        raise ValueError("BPB evaluation requires at least one batch; increase the evaluation token budget.")
+    setup_error = None
+    try:
+        if steps <= 0:
+            raise ValueError("BPB evaluation requires at least one batch; increase the evaluation token budget.")
+        device = model.get_device()
+        batch_iter = iter(batches)
+    except Exception as error:
+        setup_error = error
+    _synchronize_eval_error(setup_error, "BPB setup failed", steps=steps)
     # record the losses
-    total_nats = torch.tensor(0.0, dtype=torch.float64, device=model.get_device())
-    total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
-    batch_iter = iter(batches)
-    for _ in range(steps):
-        batch = next(batch_iter)
-        if len(batch) == 2:
-            x, y = batch
-            document_ids = None
-        elif len(batch) == 3:
-            x, y, document_ids = batch
-        elif len(batch) == 4:
-            # SFT evaluation also carries logical exposure IDs for coverage.
-            x, y, _, document_ids = batch
-        else:
-            raise ValueError("BPB batches must contain (x, y), (x, y, document_ids), or SFT (x, y, count, document_ids).")
-        if document_ids is None and reset_document_positions:
-            raise ValueError("RoPE position reset requires document_ids in every BPB batch.")
-        if document_ids is None:
-            loss2d = model(x, y, loss_reduction='none') # (B, T)
-        elif reset_document_positions:
-            loss2d = model(x, y, loss_reduction='none', document_ids=document_ids,
-                           reset_document_positions=True)
-        else:
-            loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
-        loss2d = loss2d.view(-1) # flatten
-        y = y.view(-1) # flatten
-        # Select score-bearing positions *before* reduction. NaN multiplied by
-        # a zero mask remains NaN, so a masked multiplication is not sufficient.
-        valid = y >= 0
-        y_safe = torch.where(valid, y, torch.zeros_like(y))
-        num_bytes2d = torch.where(valid, token_bytes[y_safe], 0)
-        scored = num_bytes2d > 0
-        selected = loss2d[scored]
-        _require_finite_scored_losses(selected, "BPB evaluation")
-        total_nats += selected.sum(dtype=torch.float64)
-        total_bytes += num_bytes2d.sum(dtype=torch.int64)
+    total_nats = torch.tensor(0.0, dtype=torch.float64, device=device)
+    total_bytes = torch.tensor(0, dtype=torch.int64, device=device)
+    for batch_index in range(steps):
+        batch_error = None
+        try:
+            batch = next(batch_iter)
+            if len(batch) == 2:
+                x, y = batch
+                document_ids = None
+            elif len(batch) == 3:
+                x, y, document_ids = batch
+            elif len(batch) == 4:
+                x, y, _, document_ids = batch
+            else:
+                raise ValueError("BPB batches must contain (x, y), (x, y, document_ids), or SFT (x, y, count, document_ids).")
+            _validate_eval_batch_tensors(x, y, document_ids)
+            if document_ids is None and reset_document_positions:
+                raise ValueError("RoPE position reset requires document_ids in every BPB batch.")
+        except Exception as error:
+            batch_error = error
+        _synchronize_eval_error(batch_error, f"BPB batch {batch_index} input failed")
+        batch_error = None
+        try:
+            if document_ids is None:
+                loss2d = model(x, y, loss_reduction='none')
+            elif reset_document_positions:
+                loss2d = model(x, y, loss_reduction='none', document_ids=document_ids,
+                               reset_document_positions=True)
+            else:
+                loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
+            loss2d = loss2d.view(-1)
+            targets = y.view(-1)
+            valid = targets >= 0
+            safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
+            byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
+            selected = loss2d[byte_lengths > 0]
+            _require_finite_scored_losses(selected, "BPB evaluation")
+            total_nats += selected.sum(dtype=torch.float64)
+            total_bytes += byte_lengths.sum(dtype=torch.int64)
+        except Exception as error:
+            batch_error = error
+        _synchronize_eval_error(batch_error, f"BPB batch {batch_index} scoring failed")
     # sum reduce across all ranks
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     if world_size > 1:
@@ -89,53 +124,119 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
 
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
-                         reset_document_positions=False):
+                         reset_document_positions=False, task_for_index=None):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
-    A local rank may have no examples. All validity checks happen only after
-    global reduction so that unequal finite SFT splits remain synchronized.
+    A local rank may have no examples. Input and scoring failures are shared
+    after each batch; only valid batches contribute to global reductions.
     """
-    if steps <= 0:
-        raise ValueError("SFT evaluation requires at least one batch.")
-    nats = torch.zeros(2, dtype=torch.float64, device=model.get_device())
-    counts = torch.zeros(4, dtype=torch.int64, device=model.get_device())
-    batch_iter = iter(batches)
-    for _ in range(steps):
-        batch = next(batch_iter)
-        if len(batch) == 4:
-            x, y, _, document_ids = batch
-        elif len(batch) == 3:
-            x, y, document_ids = batch
-        else:
-            raise ValueError("SFT evaluation batches require targets and document IDs.")
-        if document_ids is None and reset_document_positions:
-            raise ValueError("RoPE position reset requires document IDs in every SFT batch.")
-        kwargs = {}
-        if document_ids is not None:
-            kwargs["document_ids"] = document_ids
-        if reset_document_positions:
-            kwargs["reset_document_positions"] = True
-        logits = model(x, **kwargs)
-        losses = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)), y.reshape(-1),
-            ignore_index=-1, reduction="none",
-        ).reshape_as(y)
-        valid = y >= 0
-        safe_targets = torch.where(valid, y, torch.zeros_like(y))
-        byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
-        text_targets = byte_lengths > 0
-        stop_targets = y == assistant_end_id
-        _require_finite_scored_losses(losses[valid], "SFT evaluation")
-        nats[0] += losses[text_targets].sum(dtype=torch.float64)
-        nats[1] += losses[valid].sum(dtype=torch.float64)
-        counts[0] += byte_lengths.sum()
-        counts[1] += valid.sum()
-        counts[2] += stop_targets.sum()
-        counts[3] += ((logits.argmax(dim=-1) == assistant_end_id) & stop_targets).sum()
+    setup_error = None
+    try:
+        if steps <= 0:
+            raise ValueError("SFT evaluation requires at least one batch.")
+        device = model.get_device()
+        batch_iter = iter(batches)
+    except Exception as error:
+        setup_error = error
+    _synchronize_eval_error(setup_error, "SFT evaluation setup failed", steps=steps)
+    nats = torch.zeros(3, dtype=torch.float64, device=device)
+    counts = torch.zeros(5, dtype=torch.int64, device=device)
+    local_example_ids = set()
+    local_exposure_verified = True
+    local_answer_mask_verified = True
+    for batch_index in range(steps):
+        batch_error = None
+        try:
+            batch = next(batch_iter)
+            if len(batch) == 5:
+                x, y, exposures, document_ids, answer_mask = batch
+            elif len(batch) == 4:
+                x, y, exposures, document_ids = batch
+                answer_mask = None
+            elif len(batch) == 3:
+                x, y, document_ids = batch
+                exposures = None
+                answer_mask = None
+            else:
+                raise ValueError("SFT evaluation batches require targets and document IDs.")
+            _validate_eval_batch_tensors(x, y, document_ids)
+            if answer_mask is None:
+                local_answer_mask_verified = False
+            elif (not torch.is_tensor(answer_mask) or answer_mask.dtype != torch.bool
+                  or answer_mask.shape != y.shape):
+                raise ValueError("SFT answer_mask must be a bool tensor aligned with target IDs")
+            elif (answer_mask & (y < 0)).any():
+                raise ValueError("SFT answer_mask includes ignored target positions")
+            if exposures is None:
+                local_exposure_verified = False
+            else:
+                for exposure in exposures:
+                    if (not isinstance(exposure, (tuple, list)) or len(exposure) != 3
+                            or type(exposure[1]) is not int or type(exposure[2]) is not int
+                            or exposure[2] <= 0):
+                        local_exposure_verified = False
+                        continue
+                    local_example_ids.add(exposure[1])
+            if document_ids is None and reset_document_positions:
+                raise ValueError("RoPE position reset requires document IDs in every SFT batch.")
+        except Exception as error:
+            batch_error = error
+        _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed")
+        batch_error = None
+        try:
+            kwargs = {}
+            if document_ids is not None:
+                kwargs["document_ids"] = document_ids
+            if reset_document_positions:
+                kwargs["reset_document_positions"] = True
+            logits = model(x, **kwargs)
+            losses = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                ignore_index=-1, reduction="none",
+            ).reshape_as(y)
+            valid = y >= 0
+            if exposures is not None:
+                declared_targets = sum(exposure[2] for exposure in exposures
+                                       if isinstance(exposure, (tuple, list)) and len(exposure) == 3
+                                       and type(exposure[2]) is int and exposure[2] > 0)
+                if declared_targets != int(valid.sum().item()):
+                    local_exposure_verified = False
+            safe_targets = torch.where(valid, y, torch.zeros_like(y))
+            byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
+            text_targets = byte_lengths > 0
+            stop_targets = y == assistant_end_id
+            _require_finite_scored_losses(losses[valid], "SFT evaluation")
+            nats[0] += losses[text_targets].sum(dtype=torch.float64)
+            nats[1] += losses[valid].sum(dtype=torch.float64)
+            if answer_mask is not None:
+                nats[2] += losses[answer_mask].sum(dtype=torch.float64)
+            counts[0] += byte_lengths.sum()
+            counts[1] += valid.sum()
+            counts[2] += stop_targets.sum()
+            counts[3] += ((logits.argmax(dim=-1) == assistant_end_id) & stop_targets).sum()
+            if answer_mask is not None:
+                counts[4] += answer_mask.sum(dtype=torch.int64)
+        except Exception as error:
+            batch_error = error
+        _synchronize_eval_error(batch_error, f"SFT batch {batch_index} scoring failed")
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.all_reduce(nats, op=dist.ReduceOp.SUM)
         dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-    bytes_total, targets_total, stop_total, stop_correct = (int(value) for value in counts.tolist())
+        per_rank = [None] * dist.get_world_size()
+        dist.all_gather_object(per_rank, (local_example_ids, local_exposure_verified,
+                                          local_answer_mask_verified))
+    else:
+        per_rank = [(local_example_ids, local_exposure_verified,
+                     local_answer_mask_verified)]
+    example_ids = set().union(*(entry[0] for entry in per_rank))
+    coverage_verified = all(entry[1] for entry in per_rank)
+    answer_mask_verified = all(entry[2] for entry in per_rank)
+    task_counts = {}
+    if task_for_index is not None and coverage_verified:
+        from collections import Counter
+        task_counts = dict(sorted(Counter(task_for_index(index) for index in example_ids).items()))
+    bytes_total, targets_total, stop_total, stop_correct, answer_total = (
+        int(value) for value in counts.tolist())
     if bytes_total <= 0 or targets_total <= 0:
         raise ValueError("SFT evaluation has zero valid target bytes or supervised targets across all ranks.")
     return {
@@ -145,4 +246,14 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         "assistant_end_count": stop_total,
         "valid_targets": targets_total,
         "valid_bytes": bytes_total,
+        "evaluated_examples": len(example_ids) if coverage_verified else None,
+        "coverage_verified": coverage_verified,
+        "task_counts": task_counts,
+        "answer_mask_coverage_verified": answer_mask_verified,
+        "answer_target_count": answer_total if answer_mask_verified else None,
+        "answer_nll_nats": float(nats[2].item()) if answer_mask_verified else None,
+        "answer_target_ce": (
+            float(nats[2].item() / answer_total)
+            if answer_mask_verified and answer_total else None
+        ),
     }

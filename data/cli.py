@@ -13,7 +13,7 @@ import yaml
 from data.dataset_reader import detect_format, iter_records
 from data.parquet.convert_to_parquet import DatasetFormatError, convert_datasets, iter_dataset_sources
 from data.parquet.quality import (
-    near_duplicate_review, sample_quality_review, summarize_quality,
+    audit_split_contamination, near_duplicate_review, sample_quality_review, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
 from data.parquet.token_cache import build_token_cache, verify_token_cache, benchmark_token_cache
@@ -149,6 +149,8 @@ def main(argv=None):
         "--output-dir", type=Path, help=f"Output root, overriding YAML (default: {DEFAULT_OUTPUT_DIR})",
     )
     convert_parser.add_argument("--workers", type=_positive_int, default=1, help="Number of conversion processes")
+    convert_parser.add_argument("--reuse-existing", action="store_true", help="Verify source bytes, settings and output before reusing")
+    convert_parser.add_argument("--rebuild", action="store_true", help="Force a new explicitly named --output-dir; never overwrite an existing version")
     convert_parser.add_argument(
         "--preserve-turns", action="store_true",
         help="Also write the original dialogue turns for datasets with record_type: dialogue_turns",
@@ -161,6 +163,12 @@ def main(argv=None):
     near_parser.add_argument("--threshold", type=float, default=0.85)
     near_parser.add_argument("--max-docs", type=_positive_int, default=1000)
     near_parser.add_argument("--max-pairs", type=_positive_int, default=1000)
+    near_parser.add_argument("--min-chars", type=_positive_int, default=20)
+    near_parser.add_argument("--max-chars", type=_positive_int, default=10000)
+    split_parser = commands.add_parser("split-audit", help="Verify split integrity and human near-duplicate review")
+    split_parser.add_argument("--dataset-dir", required=True, type=Path)
+    split_parser.add_argument("--review-file", type=Path, help="JSONL candidate pairs with decision=distinct/leakage")
+    split_parser.add_argument("--output", type=Path, help="Write a machine-readable audit report")
     summary_parser = commands.add_parser("quality-summary", help="Report domain mix before and after cleaning")
     summary_parser.add_argument("--output-dir", required=True, type=Path, help="One dataset directory or its containing output directory")
     review_parser = commands.add_parser("quality-review", help="Stratified accepted/rejected sample for human quality review")
@@ -196,9 +204,18 @@ def main(argv=None):
         if args.command == "near-duplicates":
             report = near_duplicate_review(
                 args.dataset_dir, threshold=args.threshold, max_docs=args.max_docs, max_pairs=args.max_pairs,
+                min_chars=args.min_chars, max_chars=args.max_chars,
             )
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "split-audit":
+            report = audit_split_contamination(args.dataset_dir, review_file=args.review_file)
+            serialized = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+            if args.output:
+                with args.output.open("x", encoding="utf-8") as stream:
+                    stream.write(serialized)
+            print(serialized, end="")
+            return 0 if report["passed"] else 1
         if args.command == "quality-summary":
             report = summarize_quality(args.output_dir)
             print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -236,6 +253,8 @@ def main(argv=None):
         config = _input_config(args.config, args.dataset_path)
         dataset_path = args.dataset_path or DEFAULT_DATASET_PATH
         if args.command == "convert":
+            if args.rebuild and (args.output_dir is None or args.reuse_existing):
+                raise ValueError("--rebuild requires a new explicit --output-dir and cannot combine with --reuse-existing")
             output_dir = args.output_dir
             if output_dir is None:
                 output_dir = config.get("output_dir", DEFAULT_OUTPUT_DIR)
@@ -243,6 +262,7 @@ def main(argv=None):
                 raise ValueError("output_dir must be a non-empty path")
             report = convert_datasets(
                 config, dataset_path, output_dir, workers=args.workers, preserve_turns=args.preserve_turns,
+                reuse_existing=args.reuse_existing,
             )
             exit_code = 0
         else:

@@ -69,10 +69,12 @@ subtly different floating-point rounding paths under torch.compile, since Induct
 generates a different graph. Numerics are bitwise identical in eager mode.
 """
 
+import math
+
 import torch
 import torch.nn as nn
-
-from nanochat.common import COMPUTE_DTYPE
+import torch.nn.functional as F
+import torch.distributed as dist
 
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
@@ -105,6 +107,56 @@ def _to_fp8(x, fp8_dtype):
     # convert FP8 values back to the original range during the matmul)
     inv_scale = scale.reciprocal()
     return x_fp8, inv_scale
+
+
+@torch.no_grad()
+def tensorwise_scale_diagnostics(x: torch.Tensor, fp8_dtype: torch.dtype) -> dict:
+    """Read-only diagnostics for one operand of the tensorwise FP8 recipe.
+
+    This does not modify x or any training Scale state. Dynamic Scale is
+    recomputed from each operand in this recipe, so no persistent Scale exists.
+    Invalid/empty inputs are reported without invoking the quantizer.
+    """
+    if fp8_dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise ValueError(f"unsupported FP8 dtype: {fp8_dtype}")
+    detached = x.detach()
+    count = detached.numel()
+    finite = torch.isfinite(detached)
+    nonfinite = count - int(finite.sum().item())
+    zero_count = int(((detached == 0) & finite).sum().item())
+    result = {
+        "dtype": str(fp8_dtype),
+        "elements": count,
+        "input_nonfinite": nonfinite,
+        "zero_count": zero_count,
+        "zero_fraction": zero_count / count if count else None,
+        "amax": None,
+        "inverse_scale": None,
+        "scale": None,
+        "scale_finite_positive": False,
+        "nonfinite_quantized": None,
+        "saturated_fraction": None,
+        "nonzero_underflow_fraction": None,
+    }
+    if count == 0 or nonfinite:
+        return result
+    original = detached.float()
+    quantized, inverse_scale = _to_fp8(detached, fp8_dtype)
+    decoded = quantized.float()
+    maximum = torch.finfo(fp8_dtype).max
+    nonzero = original != 0
+    inverse = float(inverse_scale.item())
+    result.update({
+        "amax": float(original.abs().max().item()),
+        "inverse_scale": inverse,
+        "scale": 1.0 / inverse if inverse > 0 and math.isfinite(inverse) else None,
+        "scale_finite_positive": bool(math.isfinite(inverse) and inverse > 0),
+        "nonfinite_quantized": int((~torch.isfinite(decoded)).sum().item()),
+        "saturated_fraction": float((decoded.abs() >= maximum).sum().item() / count),
+        "nonzero_underflow_fraction": float(((decoded == 0) & nonzero).sum().item()
+                                            / max(1, int(nonzero.sum().item()))),
+    })
+    return result
 
 
 def _to_col_major(x):
@@ -200,9 +252,8 @@ class Float8Linear(nn.Linear):
     """
 
     def forward(self, input):
-        # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
-        # reduced precision input, and we no longer rely on autocast to do this.
-        input = input.to(COMPUTE_DTYPE)
+        if input.dtype not in (torch.bfloat16, torch.float16):
+            raise TypeError(f"Float8Linear requires bfloat16 or float16 activations, got {input.dtype}")
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
@@ -211,6 +262,7 @@ class Float8Linear(nn.Linear):
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)
         return output
+
 
     @classmethod
     def from_float(cls, mod):
@@ -225,6 +277,116 @@ class Float8Linear(nn.Linear):
         new_mod.weight = mod.weight
         new_mod.bias = mod.bias
         return new_mod
+
+
+def compare_float8_linear(layer, activations):
+    """Compare one real activation batch with BF16/FP16 Linear and FP8 GEMMs.
+
+    Relative error uses a 1e-3 denominator floor. Quantiles use at most 4096
+    evenly spaced values so diagnostics remain bounded for large layers.
+    """
+    if not isinstance(layer, Float8Linear):
+        raise TypeError("layer must be a converted Float8Linear")
+    if activations.dtype not in (torch.bfloat16, torch.float16):
+        raise TypeError("activations must be bfloat16 or float16")
+    if activations.ndim != 2 or activations.shape[1] != layer.in_features:
+        raise ValueError("activations must have shape (rows, layer.in_features)")
+
+    def metrics(actual, reference):
+        a, b = actual.float(), reference.float()
+        abs_error = (a - b).abs().flatten()
+        relative = abs_error / b.abs().flatten().clamp_min(1e-3)
+        stride = max(1, (abs_error.numel() + 4095) // 4096)
+        return {
+            "max_abs_error": abs_error.max().item(),
+            "sample_p95_abs_error": torch.quantile(abs_error[::stride], 0.95).item(),
+            "max_relative_error": relative.max().item(),
+            "sample_p95_relative_error": torch.quantile(relative[::stride], 0.95).item(),
+            "nonfinite_count": int((~torch.isfinite(a)).sum().item()),
+        }
+
+    def saturation_ratio(value):
+        flat = value.detach().flatten()
+        stride = max(1, (flat.numel() + 4095) // 4096)
+        sample = flat[::stride].float()
+        maximum = torch.finfo(torch.float8_e4m3fn).max
+        scale = maximum / value.detach().float().abs().max().clamp_min(EPS)
+        return ((sample * scale).abs() >= maximum).float().mean().item()
+
+    with torch.enable_grad():
+        x = activations.detach().requires_grad_()
+        weight = layer.weight.detach().requires_grad_()
+        fp8_output = _Float8Matmul.apply(x, weight)
+        fp8_grad_x, fp8_grad_weight = torch.autograd.grad(
+            fp8_output.float().square().mean(), (x, weight),
+        )
+        reference_output = F.linear(x, weight.to(x.dtype))
+        reference_grad_x, reference_grad_weight = torch.autograd.grad(
+            reference_output.float().square().mean(), (x, weight),
+        )
+    return {
+        "forward": metrics(fp8_output, reference_output),
+        "grad_input": metrics(fp8_grad_x, reference_grad_x),
+        "grad_weight": metrics(fp8_grad_weight, reference_grad_weight),
+        "sampled_activation_saturation_ratio": saturation_ratio(x),
+        "sampled_weight_saturation_ratio": saturation_ratio(weight),
+        "sampled_rows": x.shape[0],
+        "reference_dtype": str(x.dtype),
+    }
+
+
+def preflight_float8_training(module, device, compute_dtype):
+    """Exercise every converted Linear shape's FP8 forward/backward on each rank.
+
+    The probe uses real weights and a bounded 16-row activation. It does not
+    change model parameters or accumulate gradients on them. Every rank
+    participates in the result exchange so one failure cannot strand peers.
+    """
+    device = torch.device(device)
+    layers = [(name, layer) for name, layer in module.named_modules() if isinstance(layer, Float8Linear)]
+    error = None
+    checked_shapes = []
+    diagnostics = {}
+    try:
+        if device.type != "cuda":
+            raise RuntimeError(f"FP8 training requires CUDA, got {device}")
+        if compute_dtype not in (torch.bfloat16, torch.float16):
+            raise RuntimeError(f"FP8 training requires bfloat16 or float16 compute, got {compute_dtype}")
+        capability = torch.cuda.get_device_capability(device)
+        if capability < (8, 9):
+            raise RuntimeError(f"FP8 scaled matmul requires SM 8.9 or newer, got SM {capability[0]}.{capability[1]}")
+        if not layers:
+            raise RuntimeError("FP8 was requested but no Linear layers were converted")
+        generator = torch.Generator(device=device).manual_seed(1729)
+        with torch.enable_grad():
+            for name, layer in layers:
+                shape = (layer.in_features, layer.out_features)
+                if shape in checked_shapes:
+                    continue
+                actual_device = torch.device("cuda", torch.cuda.current_device()) if device.index is None else device
+                if layer.weight.device != actual_device:
+                    raise RuntimeError(f"{name} weight is on {layer.weight.device}, expected {actual_device}")
+                x = torch.randn((16, shape[0]), device=device, dtype=compute_dtype,
+                                generator=generator)
+                comparison = compare_float8_linear(layer, x)
+                if any(comparison[key]["nonfinite_count"] for key in ("forward", "grad_input", "grad_weight")):
+                    raise RuntimeError(f"{name} produced nonfinite FP8 output or gradients")
+                diagnostics[name] = comparison
+                checked_shapes.append(shape)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+
+    if dist.is_available() and dist.is_initialized():
+        errors = [None] * dist.get_world_size()
+        dist.all_gather_object(errors, error)
+        failures = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message is not None]
+    else:
+        failures = [error] if error is not None else []
+    if failures:
+        raise RuntimeError(f"FP8 forward/backward preflight failed on {device}: {'; '.join(failures)}")
+    return {"converted_layers": len(layers), "checked_shapes": checked_shapes,
+            "device": str(device), "compute_dtype": str(compute_dtype),
+            "diagnostics": diagnostics, "activation_source": "synthetic normal"}
 
 
 class Float8LinearConfig:

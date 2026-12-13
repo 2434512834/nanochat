@@ -15,36 +15,53 @@ import math
 from dataclasses import asdict
 import hashlib
 import os
+import random
+import sys
 from pathlib import Path
 from collections import Counter
 from bisect import bisect_right
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
+launch_started = time.monotonic()
 import wandb
 import torch
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+import numpy as np
+from torch._dynamo.callback import on_compile_end, on_compile_start
+from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
+                             autodetect_device_type,
+                             resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, save_checkpoint, tokenizer_sha256
+from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
 from nanochat.loss_eval import evaluate_sft_metrics
 from nanochat.run_identity import RunRecorder, local_device_topology
+from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
+from nanochat.runtime_consistency import validate_runtime_signature
 import torch.distributed as dist
 from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
 from nanochat.engine import Engine
 from nanochat.context_policy import resolve_context_policy
+from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
+                                       training_memory_components)
+from nanochat.training_stats import CompileTimer
 from scripts.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
-from tasks.gsm8k import GSM8K
+from tasks.gsm8k import GSM8K, extract_answer
 from tasks.lccc import LCCC
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
+from data.verifiable_tasks import load_split as load_verifiable_split
+from nanochat.mix_calibration import (normalized_content_hash, summarize_content_exposures,
+                                      weighted_index_map)
 from scripts.chat_sft_core import (
-    ConversationPacker, OversizedConversationError, capture_training_rng,
+    ConversationPacker, OversizedConversationError, advance_early_stopping,
+    capture_training_rng, initial_early_stop_state,
     effective_token_scale, lr_multiplier, record_sft_event, resolve_sft_value, restore_training_rng,
-    supervision_labels, validate_resume_metadata,
+    supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
+from scripts.optimization_profile import BudgetGuard
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -54,11 +71,23 @@ add_attention_backend_argument(parser)
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None)
+parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 for FP32 execution")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
 parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
+parser.add_argument("--save-every-seconds", type=float, default=0.0,
+                    help="also save after this many wall seconds since the last published checkpoint (0=off)")
+parser.add_argument("--gpu-budget-hours", type=float, default=None,
+                    help="total Base and SFT campaign device-hours (inherits a Base checkpoint cap)")
+parser.add_argument("--budget-spent-gpu-hours", type=float, default=None,
+                    help="prior campaign device-hours, required only for an external ledger override")
+parser.add_argument("--budget-reserve-seconds", type=float, default=300.0,
+                    help="wall seconds reserved for a final resumable checkpoint")
+parser.add_argument("--budget-expected-step-seconds", type=float, default=60.0,
+                    help="conservative initial wall-time bound for one SFT update")
 parser.add_argument("--load-optimizer", type=int, choices=(0, 1), default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
@@ -77,6 +106,8 @@ parser.add_argument("--total-batch-size", type=int, default=None, help="total ba
 parser.add_argument("--embedding-lr", type=float, default=None, help="learning rate for embedding parameters (Adam) (default: inherit from pretrain)")
 parser.add_argument("--unembedding-lr", type=float, default=None, help="learning rate for unembedding parameters (Adam) (default: inherit from pretrain)")
 parser.add_argument("--matrix-lr", type=float, default=None, help="learning rate for matrix parameters (Muon) (default: inherit from pretrain)")
+parser.add_argument("--max-grad-norm", type=float, default=None,
+                    help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
 parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
 parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
@@ -84,12 +115,24 @@ parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR a
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")
+parser.add_argument("--early-stop-patience", type=int, default=0,
+                    help="stop after this many valid non-improving validations (0=disabled)")
+parser.add_argument("--early-stop-min-delta", type=float, default=0.0,
+                    help="minimum validation BPB improvement")
+parser.add_argument("--min-val-examples", type=int, default=128,
+                    help="minimum distinct validation examples eligible for early stopping")
+parser.add_argument("--min-val-targets", type=int, default=4096,
+                    help="minimum supervised validation targets eligible for early stopping")
+parser.add_argument("--min-val-task-examples", type=int, default=8,
+                    help="minimum distinct examples of each validation task")
 parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
 parser.add_argument("--chatcore-every", type=int, default=200, help="evaluate ChatCORE metric every N steps (-1 = disable)")
 parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")
 parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
 # Data mixture
 parser.add_argument("--sft-dataset-path", help="Use local LCCC Parquet train/ and val/ shards with a turns column")
+parser.add_argument("--verifiable-task-dir", help="Use a generated, split-isolated JSONL task corpus")
+parser.add_argument("--sft-sampling-recipe", help="Frozen next-run task sampling recipe JSON")
 parser.add_argument("--reject-cross-split-duplicates", action="store_true",
                     help="require a local converted manifest and reject normalized exact duplicates across splits")
 parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
@@ -99,12 +142,36 @@ parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first"),
                     help="packing policy (new fixed-step runs default to epoch_first)")
 parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
 args = parser.parse_args()
-if args.sft_test_tokens < 0 or (args.sft_test_tokens and not args.sft_dataset_path):
-    parser.error("--sft-test-tokens requires --sft-dataset-path and a nonnegative token count")
+def cli_supplied(name):
+    option = "--" + name.replace("_", "-")
+    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+if args.sft_dataset_path and args.verifiable_task_dir:
+    parser.error("--sft-dataset-path and --verifiable-task-dir are mutually exclusive")
+if args.sft_sampling_recipe and (args.sft_dataset_path or args.verifiable_task_dir):
+    parser.error("--sft-sampling-recipe requires the built-in TaskMixture")
+if args.verifiable_task_dir:
+    args.mmlu_epochs = 0
+    args.gsm8k_epochs = 0
+    if not cli_supplied("chatcore_every"):
+        args.chatcore_every = -1
+if args.sft_test_tokens < 0 or (args.sft_test_tokens and not (args.sft_dataset_path or args.verifiable_task_dir)):
+    parser.error("--sft-test-tokens requires a local SFT corpus and a nonnegative token count")
 if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
     parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
+if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0):
+    parser.error("--max-grad-norm must be positive and finite")
 if args.max_empty_windows_per_update < 1:
     parser.error("--max-empty-windows-per-update must be positive")
+if (not math.isfinite(args.save_every_seconds) or args.save_every_seconds < 0
+        or args.gpu_budget_hours is not None and (not math.isfinite(args.gpu_budget_hours) or args.gpu_budget_hours <= 0)
+        or args.budget_spent_gpu_hours is not None and (not math.isfinite(args.budget_spent_gpu_hours) or args.budget_spent_gpu_hours < 0)
+        or not math.isfinite(args.budget_reserve_seconds) or args.budget_reserve_seconds < 0
+        or not math.isfinite(args.budget_expected_step_seconds) or args.budget_expected_step_seconds <= 0):
+    parser.error("SFT time and campaign-budget values must be finite and within their documented bounds")
+if (args.early_stop_patience < 0 or not math.isfinite(args.early_stop_min_delta)
+        or args.early_stop_min_delta < 0 or args.min_val_examples < 1
+        or args.min_val_targets < 1 or args.min_val_task_examples < 1):
+    parser.error("SFT early-stopping thresholds must be finite and nonnegative; validation counts must be positive")
 if args.save_every < 0 or (args.resume_step is not None and (args.resume_step < 0 or args.model_step is not None)):
     parser.error("--save-every must be nonnegative; --resume-step requires a nonnegative step and no --model-step")
 if not 0 <= args.warmup_ratio <= 1 or not 0 <= args.warmdown_ratio <= 1 or args.warmup_ratio + args.warmdown_ratio > 1:
@@ -150,11 +217,16 @@ if requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
-if requested_backend in ("fa2", "fa2-torch", "fa3") and COMPUTE_DTYPE not in (torch.bfloat16, torch.float16):
-    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
-if requested_backend == "fa3" and COMPUTE_DTYPE != torch.bfloat16:
-    parser.error("attention backend fa3 requires BF16 compute dtype")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+try:
+    precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
+    apply_precision_policy(precision)
+except (ValueError, RuntimeError) as error:
+    parser.error(str(error))
+if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
+    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
+    parser.error("attention backend fa3 requires BF16 compute dtype")
 master_process = ddp_rank == 0
 offline_base_dir = os.environ.get("NANOCHAT_BASE_DIR") or str(Path.home() / ".cache" / "nanochat")
 require_sft_offline_resources(
@@ -165,34 +237,100 @@ require_sft_offline_resources(
     step=args.resume_step if args.resume_step is not None else args.model_step,
     load_optimizer=bool(args.load_optimizer),
     dataset_path=args.sft_dataset_path,
+    verifiable_task_dir=args.verifiable_task_dir,
     need_test_split=bool(args.sft_test_tokens),
     mmlu_epochs=args.mmlu_epochs,
     gsm8k_epochs=args.gsm8k_epochs,
     chatcore_enabled=args.chatcore_every > 0,
     attention_backend=requested_backend,
 )
-print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
-get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+startup_phases = {}
+startup_previous = launch_started
+compile_timer = CompileTimer()
+on_compile_start(compile_timer.start)
+on_compile_end(compile_timer.stop)
+
+
+def mark_startup_phase(name):
+    global startup_previous
+    synchronize()
+    now = time.monotonic()
+    startup_phases[name] = now - startup_previous
+    startup_previous = now
+
+
 if device_type == "cuda":
-    gpu_device_name = torch.cuda.get_device_name(0)
-    gpu_peak_flops = get_peak_flops(gpu_device_name)
-    print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
+    gpu_device_name = torch.cuda.get_device_name(device)
 else:
-    gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
+    gpu_device_name = None
+gpu_peaks = None
+gpu_peak_flops = None
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config)
+mark_startup_phase("process_and_resources")
 
 # Load the model and tokenizer
 resuming = args.resume_step is not None
+explicit_precision = args.compute_dtype is not None or args.strict_fp32
 model, tokenizer, meta = load_model(
     "sft" if resuming else "base", device, phase="train", model_tag=args.model_tag,
     step=args.resume_step if resuming else args.model_step,
     attention_backend=args.attention_backend,
+    precision_policy=precision if explicit_precision or not resuming else None,
+    allow_precision_change=not resuming,
 )
+if resuming and not explicit_precision:
+    effective_policy = meta["effective_precision_policy"]
+    precision = resolve_precision_policy(
+        device, effective_policy["compute_dtype"],
+        strict_fp32=effective_policy["strict_fp32"],
+    )
+    args.compute_dtype = precision.dtype_name
+    args.strict_fp32 = precision.strict_fp32
+print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
 model.context_policy = resolve_context_policy(model.config)
+validate_runtime_signature({
+    "compute_dtype": str(precision.dtype),
+    "strict_fp32": precision.strict_fp32,
+    "tf32_enabled": precision.tf32_enabled,
+    "attention_backend": model.attention_backend,
+    "fp8_recipe": None,
+}, world_size=ddp_world_size, label="SFT runtime")
+if device_type == "cuda":
+    gpu_peaks = nominal_peaks(gpu_device_name, precision.dtype)
+    gpu_peak_flops = gpu_peaks["peak_flops_per_sec"]
+    print0(f"GPU: {gpu_device_name} | matching nominal compute peak: "
+           f"{gpu_peak_flops:.2e}" if gpu_peak_flops is not None
+           else f"GPU: {gpu_device_name} | matching nominal compute peak: N/A")
+source_budget = (meta.get("sft_budget") if resuming
+                 else meta.get("optimization_run", {}).get("budget"))
+if source_budget is not None:
+    if not resuming:
+        ledger_path = Path(meta["checkpoint_dir"]) / "budget_ledger.json"
+        if ledger_path.exists():
+            import json
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if not math.isclose(ledger["total_gpu_seconds"], source_budget["total_gpu_seconds"]):
+                raise ValueError("Base checkpoint and campaign budget ledger disagree")
+            source_budget["used_gpu_seconds"] = max(
+                source_budget["used_gpu_seconds"], ledger["used_gpu_seconds"],
+            )
+    saved_cap_hours = source_budget["total_gpu_seconds"] / 3600
+    if args.gpu_budget_hours is not None and args.gpu_budget_hours != saved_cap_hours:
+        parser.error("--gpu-budget-hours conflicts with the source campaign cap")
+    args.gpu_budget_hours = saved_cap_hours
+    saved_spent_hours = source_budget["used_gpu_seconds"] / 3600
+    if (args.budget_spent_gpu_hours is not None
+            and args.budget_spent_gpu_hours < saved_spent_hours):
+        parser.error("--budget-spent-gpu-hours cannot reduce charged source usage")
+    args.budget_spent_gpu_hours = max(args.budget_spent_gpu_hours or 0.0, saved_spent_hours)
+if args.budget_spent_gpu_hours is not None and args.gpu_budget_hours is None:
+    parser.error("--budget-spent-gpu-hours requires a campaign cap")
+user_config.update(vars(args))
+mark_startup_phase("model_and_checkpoint")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
@@ -207,6 +345,11 @@ saved_sft_config = saved_sft_state["config"] if resuming else {}
 if resuming:
     saved_sft_config.setdefault("sft_packing_policy", "best_fit")
     saved_sft_config.setdefault("max_empty_windows_per_update", 64)
+    saved_grad_norm = saved_sft_config.setdefault("max_grad_norm", None)
+    if args.max_grad_norm is not None and args.max_grad_norm != saved_grad_norm:
+        parser.error("--max-grad-norm conflicts with the SFT checkpoint training policy")
+    args.max_grad_norm = saved_grad_norm
+    user_config["max_grad_norm"] = args.max_grad_norm
 if args.sft_packing_policy is None:
     args.sft_packing_policy = (
         saved_sft_config.get("sft_packing_policy", "best_fit") if resuming
@@ -215,6 +358,28 @@ if args.sft_packing_policy is None:
 if resuming:
     # Checkpoints created before this optional leakage gate used False.
     saved_sft_config.setdefault("reject_cross_split_duplicates", False)
+    for name in ("verifiable_task_dir", "sft_sampling_recipe"):
+        saved_value = saved_sft_config.setdefault(name, None)
+        if cli_supplied(name) and getattr(args, name) != saved_value:
+            parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint")
+        setattr(args, name, saved_value)
+    saved_sft_config.setdefault("sampling_recipe_sha256", None)
+    saved_sft_config.setdefault("content_cluster_map_sha256", None)
+    for name, default in (
+        ("early_stop_patience", 0), ("early_stop_min_delta", 0.0),
+        ("min_val_examples", 128), ("min_val_targets", 4096),
+        ("min_val_task_examples", 8),
+        ("budget_reserve_seconds", 300.0),
+        ("budget_expected_step_seconds", 60.0),
+        ("strict_fp32", False), ("tf32_enabled", device_type == "cuda"),
+    ):
+        saved_value = saved_sft_config.setdefault(name, default)
+        if name in ("strict_fp32", "tf32_enabled"):
+            continue
+        if cli_supplied(name) and getattr(args, name) != saved_value:
+            parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint training policy")
+        setattr(args, name, saved_value)
+    user_config.update(vars(args))
 for name, fallback, source in [
     ("max_seq_len",       2048,  {"max_seq_len": meta.get("model_config", {}).get("sequence_len")}),
     ("device_batch_size", 32,    pretrain_user_config),
@@ -302,9 +467,10 @@ if resuming or args.load_optimizer:
             print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, SFT LRs and weight decay restored)")
     else:
         print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
+optimizer.set_gradient_policy(args.max_grad_norm)
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
-scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
+scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 
@@ -316,18 +482,28 @@ if not resuming:
 else:
     if not all("initial_lr" in group for group in optimizer.param_groups):
         raise ValueError("SFT resume optimizer is missing its initial learning rates")
+mark_startup_phase("optimizer_restore")
 
 # SFT data mixture and DataLoader
-if args.sft_dataset_path:
+if args.verifiable_task_dir:
+    train_dataset = load_verifiable_split(args.verifiable_task_dir, "train", for_training=True)
+    val_dataset = load_verifiable_split(args.verifiable_task_dir, "dev")
+    print0(f"Verifiable SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} dev rows")
+elif args.sft_dataset_path:
     train_dataset = LCCC(args.sft_dataset_path, "train")
     val_dataset = LCCC(args.sft_dataset_path, "val")
     print0(f"Local LCCC SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} validation rows")
 else:
-    train_dataset = TaskMixture([
-        SmolTalk(split="train"), # 460K rows of general conversations
-        *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
-        *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
-    ])
+    train_tasks = [SmolTalk(split="train")]
+    if args.sft_sampling_recipe:
+        if args.mmlu_epochs:
+            train_tasks.append(MMLU(subset="all", split="auxiliary_train"))
+        if args.gsm8k_epochs:
+            train_tasks.append(GSM8K(subset="main", split="train"))
+    else:
+        train_tasks.extend(MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs))
+        train_tasks.extend(GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs))
+    train_dataset = TaskMixture(train_tasks)
     print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
     val_dataset = TaskMixture([
         SmolTalk(split="test"), # 24K rows in test set
@@ -335,12 +511,25 @@ else:
         GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
     ]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
 datasets = {"train": train_dataset, "val": val_dataset}
+if isinstance(val_dataset, TaskMixture):
+    val_task_names = {type(task).__name__ for task in val_dataset.tasks}
+    def val_task_for_index(index):
+        return type(val_dataset.tasks[val_dataset.index_map[index][0]]).__name__
+else:
+    val_task_names = ({row["task"] for row in val_dataset}
+                      if args.verifiable_task_dir else {type(val_dataset).__name__})
+    def val_task_for_index(index):
+        return val_dataset[index]["task"] if args.verifiable_task_dir else type(val_dataset).__name__
 if test_eval_steps:
-    datasets["test"] = LCCC(args.sft_dataset_path, "test")
+    datasets["test"] = (load_verifiable_split(args.verifiable_task_dir, "test")
+                        if args.verifiable_task_dir else LCCC(args.sft_dataset_path, "test"))
 
 def training_data_fingerprint():
     """Hash train and active evaluation shards plus their manifests."""
-    if args.sft_dataset_path:
+    if args.verifiable_task_dir:
+        root = Path(args.verifiable_task_dir).resolve()
+        paths = [root / name for name in ("manifest.json", "train.jsonl", "dev.jsonl", "test.jsonl")]
+    elif args.sft_dataset_path:
         paths = [Path(path) for path in {
             path for dataset in datasets.values() for path, _ in dataset._groups
         }]
@@ -389,22 +578,51 @@ data_fingerprint, fingerprint_error = fingerprint_status[0]
 if fingerprint_error:
     raise ValueError(f"Could not fingerprint SFT training data: {fingerprint_error}")
 
+sampling_recipe_sha256 = None
+content_cluster_map_sha256 = None
+if args.sft_sampling_recipe:
+    import json
+    recipe = json.loads(Path(args.sft_sampling_recipe).read_text(encoding="utf-8"))
+    labels = [type(task).__name__ for task in train_dataset.tasks]
+    cluster_ids = [
+        [normalized_content_hash(task[index]) for index in range(len(task))]
+        for task in train_dataset.tasks
+    ]
+    content_cluster_map_sha256 = hashlib.sha256(json.dumps(
+        cluster_ids, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    train_dataset.index_map = weighted_index_map(
+        train_dataset.lengths, labels, recipe, source_fingerprint=data_fingerprint,
+        cluster_ids=cluster_ids,
+    )
+    train_dataset.num_conversations = len(train_dataset.index_map)
+    sampling_recipe_sha256 = recipe["recipe_sha256"]
+    print0(f"Frozen task recipe {sampling_recipe_sha256[:12]}: {len(train_dataset):,} logical exposures")
+
 resume_config = {
     name: getattr(args, name) for name in (
         "max_seq_len", "device_batch_size", "total_batch_size",
-        "num_iterations", "embedding_lr", "unembedding_lr", "matrix_lr",
+        "num_iterations", "embedding_lr", "unembedding_lr", "matrix_lr", "max_grad_norm",
         "init_lr_frac", "warmup_ratio", "warmdown_ratio", "final_lr_frac",
-        "sft_dataset_path", "mmlu_epochs", "gsm8k_epochs",
+        "sft_dataset_path", "verifiable_task_dir", "sft_sampling_recipe",
+        "mmlu_epochs", "gsm8k_epochs",
         "isolate_conversations", "reset_conversation_positions",
         "attention_backend", "sft_shuffle_seed", "max_sft_chars",
         "sft_packing_policy", "max_empty_windows_per_update",
         "reject_cross_split_duplicates",
         "eval_tokens", "sft_test_tokens", "eval_every",
+        "early_stop_patience", "early_stop_min_delta", "min_val_examples",
+        "min_val_targets", "min_val_task_examples",
+        "budget_reserve_seconds", "budget_expected_step_seconds",
         "chatcore_every", "chatcore_max_cat", "chatcore_max_sample",
     )
 }
 resume_config["world_size"] = ddp_world_size
-resume_config["compute_dtype"] = str(COMPUTE_DTYPE)
+resume_config["sampling_recipe_sha256"] = sampling_recipe_sha256
+resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256
+resume_config["compute_dtype"] = str(precision.dtype)
+resume_config["strict_fp32"] = precision.strict_fp32
+resume_config["tf32_enabled"] = precision.tf32_enabled
 resume_meta = meta.get("sft_resume") if resuming else None
 if not resuming or resume_meta.get("format_version") == 3:
     # v2 checkpoints predate these fields; preserve their original resume contract.
@@ -435,6 +653,7 @@ rng_lineage_verified = not resuming or (
     resume_meta["format_version"] == 3 and resume_meta["rng_lineage_verified"]
 )
 resume_rng_pending = resuming and resume_meta["format_version"] == 3
+fresh_rng_pending = not resuming
 
 # A logical SFT epoch is the task mixture's index range [0, len(dataset)).
 # Full-epoch mode uses r, r+world_size, ...; repeating mode shuffles each
@@ -458,6 +677,10 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
                 return ids[:end], mask[:end], len(ids) - end
         return None
     def source_info(index):
+        if args.verifiable_task_dir:
+            row = dataset[index]
+            return {"task": row["task"], "task_instance": row["task"],
+                    "sample_id": row["sample_id"], "source_index": index}
         if isinstance(dataset, TaskMixture):
             task_index, source_index = dataset.index_map[index]
             return {
@@ -503,6 +726,62 @@ def packed_to_tensors(packed):
     return inputs, targets, exposures, document_ids
 
 
+def packed_answer_mask(split, packed):
+    """Align verifiable final answers to the same packed target positions."""
+    dataset = datasets[split]
+    doc_tokens = [[] for _ in packed.item_ids]
+    for row, doc_row in zip(packed.rows, packed.document_ids):
+        for token_id, document in zip(row, doc_row):
+            if document >= 0:
+                doc_tokens[document].append(token_id)
+    doc_flags = []
+    for document, index in enumerate(packed.item_ids):
+        task = (type(dataset.tasks[dataset.index_map[index][0]]).__name__
+                if isinstance(dataset, TaskMixture) else
+                dataset[index]["task"] if args.verifiable_task_dir else type(dataset).__name__)
+        flags = [False] * len(doc_tokens[document])
+        if task in {"MMLU", "GSM8K", "copy", "extract", "add_3digit"}:
+            content = dataset[index]["messages"][-1]["content"]
+            if task != "GSM8K":
+                if not isinstance(content, str) or not content:
+                    raise ValueError("MMLU validation answer is missing")
+                text, start, end = content, 0, len(content)
+            else:
+                if (not isinstance(content, list) or not content
+                        or content[-1].get("type") != "text"):
+                    raise ValueError("GSM8K validation answer has no final text part")
+                text = content[-1]["text"]
+                if extract_answer(text) is None:
+                    raise ValueError("GSM8K validation answer has no valid final number")
+                start = text.rfind("####") + 4
+                while start < len(text) and text[start] in " \t":
+                    start += 1
+                end = len(text.rstrip())
+            flags = suffix_answer_token_mask(
+                doc_tokens[document], tokenizer, assistant_end_id, text, start, end,
+            )
+        doc_flags.append(flags)
+    cursors = [0] * len(doc_flags)
+    answer_rows = []
+    for doc_row, supervision in zip(packed.document_ids, packed.masks):
+        answer_row = []
+        for document, target_allowed in zip(doc_row, supervision):
+            answer = False
+            if document >= 0:
+                answer = doc_flags[document][cursors[document]]
+                cursors[document] += 1
+            if answer and not target_allowed:
+                raise ValueError("answer span is outside supervised targets")
+            answer_row.append(answer)
+        answer_rows.append(answer_row)
+    if any(cursor != len(flags) for cursor, flags in zip(cursors, doc_flags)):
+        raise ValueError("packed answer span did not cover its source document")
+    use_cuda = device_type == "cuda"
+    return torch.tensor(answer_rows, dtype=torch.bool, pin_memory=use_cuda)[:, 1:].to(
+        device=device, non_blocking=use_cuda,
+    )
+
+
 train_packer = build_packer("train")
 if resuming:
     train_packer.load_state_dict(rank_states[ddp_rank]["packer"])
@@ -541,9 +820,10 @@ def evaluation_batches(split):
     # The requested step budget may exceed a rank's finite split. Masked
     # placeholders keep collectives aligned without evaluating samples twice.
     for packed in build_packer(split, repeat=False):
-        yield packed_to_tensors(packed)
+        yield (*packed_to_tensors(packed), packed_answer_mask(split, packed))
     while True:
-        yield empty_batch()
+        x, y, exposures, docs = empty_batch()
+        yield x, y, exposures, docs, torch.zeros_like(y, dtype=torch.bool)
 
 def build_val_loader():
     return evaluation_batches("val")
@@ -570,6 +850,7 @@ def get_muon_momentum(it):
 min_val_bpb = float("inf")
 last_val_bpb = None
 last_val_metrics = None
+early_stop_state = initial_early_stop_state()
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
@@ -586,12 +867,22 @@ processed_input_tokens = 0
 rejected_examples = 0
 backward_counts = Counter()
 committed_counts = Counter()
+committed_item_targets = Counter()
+content_exposure_complete = True
 task_target_counts = Counter()
 source_target_counts = Counter()
 last_saved_step = -1
+last_checkpoint_saved_at = time.monotonic()
 if resuming:
     backward_counts = Counter({int(k): v for k, v in rank_states[ddp_rank]["backward_counts"].items()})
     committed_counts = Counter({int(k): v for k, v in rank_states[ddp_rank]["committed_counts"].items()})
+    committed_item_targets = Counter({
+        int(k): v for k, v in rank_states[ddp_rank].get("committed_item_targets", {}).items()
+    })
+    content_exposure_complete = (
+        resume_meta.get("content_exposure_complete", True)
+        and all("committed_item_targets" in state for state in rank_states)
+    )
     task_target_counts = Counter(rank_states[ddp_rank]["task_target_counts"])
     source_target_counts = Counter(rank_states[ddp_rank]["source_target_counts"])
     step = resume_meta["step"]
@@ -611,7 +902,26 @@ if resuming:
     min_val_bpb = resume_meta["min_val_bpb"] if resume_meta["min_val_bpb"] is not None else float("inf")
     last_val_bpb = resume_meta["last_val_bpb"]
     last_val_metrics = resume_meta.get("last_val_metrics")
+    early_stop_state = initial_early_stop_state() | resume_meta.get("early_stop_state", {})
     last_saved_step = step
+    if args.save_every_seconds > 0:
+        saved_wall_time = meta.get("checkpoint_saved_wall_time")
+        if isinstance(saved_wall_time, (int, float)) and math.isfinite(saved_wall_time):
+            last_checkpoint_saved_at -= min(
+                args.save_every_seconds, max(0.0, time.time() - saved_wall_time),
+            )
+
+budget_guard = None
+max_observed_step_seconds = args.budget_expected_step_seconds
+if args.gpu_budget_hours is not None:
+    charged_seconds = (args.budget_spent_gpu_hours or 0.0) * 3600
+    charged_seconds += (time.monotonic() - launch_started) * ddp_world_size
+    if charged_seconds >= args.gpu_budget_hours * 3600:
+        raise RuntimeError("SFT campaign budget was exhausted during initialization")
+    budget_guard = BudgetGuard(
+        args.gpu_budget_hours * 3600, spent_gpu_seconds=charged_seconds,
+        gpu_count=ddp_world_size, reserve_seconds=args.budget_reserve_seconds,
+    )
 
 output_dirname = args.model_tag if args.model_tag else f"d{depth}"
 checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
@@ -632,7 +942,7 @@ run_recorder = None
 run_identity_status = [None]
 if master_process:
     try:
-        prior_identity = meta.get("run_identity") if resuming else None
+        prior_identity = meta.get("run_identity")
         prior_run_id = prior_identity.get("run_id") if isinstance(prior_identity, dict) else None
         run_recorder = RunRecorder(
             checkpoint_dir, "sft", source_root=Path(__file__).resolve().parents[1],
@@ -641,12 +951,13 @@ if master_process:
                 "device_type": device_type, "world_size": ddp_world_size,
                 "device_batch_size": args.device_batch_size,
                 "total_batch_size": args.total_batch_size, "max_seq_len": args.max_seq_len,
-                "compute_dtype": str(COMPUTE_DTYPE),
+                "compute_dtype": str(precision.dtype),
                 "attention_backend": orig_model.attention_backend,
                 "num_iterations": args.num_iterations, "train_context_len": args.max_seq_len,
                 "model_tag": output_dirname,
             },
-            data_fingerprints={"sft_source": data_fingerprint},
+            data_fingerprints={"sft_source": data_fingerprint,
+                               "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256")},
             tokenizer_sha256=tokenizer_sha256(tokenizer),
             source_checkpoint={
                 "checkpoint_dir": meta["checkpoint_dir"], "step": meta["step"],
@@ -679,22 +990,67 @@ def record_run_event(event, *, step, **fields):
     record_sft_event(run_recorder, event, step=step, master_process=master_process, ddp=ddp, **fields)
 
 
+def report_sft_timings(step, phases):
+    values = torch.tensor(list(phases.values()), dtype=torch.float64, device=device)
+    if ddp:
+        dist.all_reduce(values, op=dist.ReduceOp.MAX)
+    timings = dict(zip(phases, values.tolist()))
+    print0(f"Timing ({'resume' if resuming else 'fresh'}, step {step}): "
+           + " | ".join(f"{name}: {seconds:.3f}s" for name, seconds in timings.items()))
+    wandb_run.log({"step": step, **{
+        f"timing/{'resume' if resuming else 'fresh'}/{name}_s": seconds
+        for name, seconds in timings.items()
+    }})
+    record_run_event("timing", step=step, phases_s=timings)
+
+
+mark_startup_phase("data_and_run_ready")
+report_sft_timings(step, startup_phases)
+first_validation_reported = False
+first_update_reported = False
+first_update_memory = None
+
+
 def supervised_source_labels(logical_index):
     """Use the logical mixture component and physical source for token accounting."""
     return supervision_labels(train_packer.source_info(logical_index))
 
 
+content_hash_cache = {}
+def content_hash_for_index(index):
+    if index not in content_hash_cache:
+        content_hash_cache[index] = normalized_content_hash(train_dataset[index])
+    return content_hash_cache[index]
+
+
+def task_for_train_index(index):
+    if isinstance(train_dataset, TaskMixture):
+        return type(train_dataset.tasks[train_dataset.index_map[index][0]]).__name__
+    if args.verifiable_task_dir:
+        return train_dataset[index]["task"]
+    return "LCCC"
+
+
 while True:
     if args.num_iterations > 0:
-        last_step = step >= args.num_iterations
+        last_step = step >= args.num_iterations or early_stop_state["stopped"]
     else:
-        last_step = epoch_exhausted
+        last_step = epoch_exhausted or early_stop_state["stopped"]
+    budget_stopped = False
+    if budget_guard is not None and not last_step:
+        stop_choice = [
+            not budget_guard.can_start_step(max_observed_step_seconds) if master_process else None
+        ]
+        if ddp:
+            dist.broadcast_object_list(stop_choice, src=0)
+        budget_stopped = bool(stop_choice[0])
+        last_step = last_step or budget_stopped
     flops_so_far = num_flops_per_token * processed_input_tokens
 
     # The finite epoch stream is exhausted by all ranks in the same collective.
-    if last_step and args.num_iterations == -1 and committed_targets == 0:
+    if epoch_exhausted and args.num_iterations == -1 and committed_targets == 0:
         raise ValueError("SFT epoch has no effective supervised tokens across all ranks")
-    if last_step and args.num_iterations == -1:
+    if epoch_exhausted and args.num_iterations == -1:
         expected_local = len(range(ddp_rank, len(train_dataset), ddp_world_size))
         local_rejected = sum(train_packer.rejected.values())
         expected_ids = range(ddp_rank, len(train_dataset), ddp_world_size)
@@ -719,13 +1075,29 @@ while True:
             raise RuntimeError("SFT epoch ended without accounting for every logical example")
 
     # once in a while: evaluate the val bpb (all ranks participate)
-    if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+    early_stop_improved = False
+    if not budget_stopped and (last_step or (args.eval_every > 0 and step % args.eval_every == 0)):
+        timing_first_validation = not first_validation_reported
+        if timing_first_validation:
+            synchronize()
+            validation_started = time.monotonic()
+            compile_before_validation = compile_timer.seconds
         model.eval()
         val_loader = build_val_loader()
         val_metrics = evaluate_sft_metrics(
             model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
             reset_document_positions=bool(args.reset_conversation_positions),
+            task_for_index=val_task_for_index,
         )
+        early_stop_state, val_verdict = advance_early_stopping(
+            early_stop_state, step, val_metrics,
+            patience=args.early_stop_patience, min_delta=args.early_stop_min_delta,
+            min_examples=args.min_val_examples, min_targets=args.min_val_targets,
+            min_task_examples=args.min_val_task_examples, expected_tasks=val_task_names,
+        )
+        val_metrics["qualification"] = val_verdict
+        early_stop_improved = val_verdict["improved"]
+        last_step = last_step or early_stop_state["stopped"]
         val_bpb = val_metrics["bpb"]
         last_val_bpb = val_bpb
         last_val_metrics = val_metrics
@@ -733,8 +1105,13 @@ while True:
         stop_accuracy = val_metrics["assistant_end_accuracy"]
         stop_text = f"{stop_accuracy:.4f}" if stop_accuracy is not None else "n/a"
         print0(f"  target CE: {val_metrics['target_ce']:.4f} | assistant_end accuracy: {stop_text} ({val_metrics['assistant_end_count']} targets)")
-        if val_bpb < min_val_bpb:
+        answer_ce = val_metrics.get("answer_target_ce")
+        print0(f"  answer CE: {answer_ce:.4f} ({val_metrics['answer_target_count']} targets)"
+               if answer_ce is not None else "  answer CE: n/a (no aligned answer targets)")
+        if val_verdict["accepted"] and val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
+        print0(f"  validation eligibility: {val_verdict['reason']} | distinct examples: "
+               f"{val_metrics['evaluated_examples']} | targets: {val_metrics['valid_targets']}")
         wandb_run.log({
             "step": step,
             "total_training_flops": flops_so_far,
@@ -743,13 +1120,22 @@ while True:
             "val/target_ce": val_metrics["target_ce"],
             "val/assistant_end_accuracy": stop_accuracy,
             "val/assistant_end_count": val_metrics["assistant_end_count"],
+            "val/answer_target_ce": answer_ce,
+            "val/answer_target_count": val_metrics["answer_target_count"],
         })
         model.train()
+        if timing_first_validation:
+            synchronize()
+            report_sft_timings(step, {
+                "first_validation": time.monotonic() - validation_started,
+                "first_validation_compile": compile_timer.seconds - compile_before_validation,
+            })
+            first_validation_reported = True
 
     # once in a while: estimate the ChatCORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
     chatcore_results = {}
-    if args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
+    if not budget_stopped and args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
         model.eval()
         engine = Engine(orig_model, tokenizer)
         all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
@@ -783,12 +1169,14 @@ while True:
 
     # Save only at committed update boundaries. There is no prefetched training
     # batch outside a window, so loader state identifies the exact next example.
-    checkpoint_due = (last_step or (
+    checkpoint_due = (last_step or early_stop_improved or (
         args.save_every > 0 and step > 0 and step % args.save_every == 0
-    )) and step != last_saved_step
+    ) or (args.save_every_seconds > 0 and step > 0
+          and time.monotonic() - last_checkpoint_saved_at >= args.save_every_seconds)
+    ) and step != last_saved_step
     if checkpoint_due:
         test_metrics = {}
-        if last_step and test_eval_steps:
+        if last_step and not budget_stopped and test_eval_steps:
             model.eval()
             test_loader = build_test_loader()
             test_sft_metrics = evaluate_sft_metrics(
@@ -812,6 +1200,7 @@ while True:
             "rng": capture_training_rng(device),
             "backward_counts": dict(backward_counts),
             "committed_counts": dict(committed_counts),
+            "committed_item_targets": dict(committed_item_targets),
             "task_target_counts": dict(task_target_counts),
             "source_target_counts": dict(source_target_counts),
             "skipped_packer_input_tokens": skipped_packer_input_tokens,
@@ -874,6 +1263,42 @@ while True:
             global_source_targets.update(state["source_target_counts"])
         if sum(global_task_targets.values()) != committed_targets or sum(global_source_targets.values()) != committed_targets:
             raise RuntimeError("SFT task/source supervised-token totals disagree with committed targets")
+        content_status = [(None, None)]
+        if master_process and content_exposure_complete:
+            try:
+                global_committed = Counter()
+                global_item_targets = Counter()
+                for state in rank_states:
+                    global_committed.update({int(k): v for k, v in state["committed_counts"].items()})
+                    global_item_targets.update({int(k): v for k, v in state["committed_item_targets"].items()})
+                if (sum(global_committed.values()) != committed_examples
+                        or sum(global_item_targets.values()) != committed_targets):
+                    raise RuntimeError("SFT content exposure counts disagree with committed updates")
+                content_status[0] = (summarize_content_exposures([
+                    {"sample_id": str(index), "content_hash": content_hash_for_index(index),
+                     "exposures": count, "supervised_tokens": global_item_targets[index],
+                     "task": task_for_train_index(index)}
+                    for index, count in global_committed.items()
+                ]), None)
+            except Exception as error:
+                content_status[0] = (None, f"{type(error).__name__}: {error}")
+        if ddp:
+            dist.broadcast_object_list(content_status, src=0)
+        global_content_exposures, content_error = content_status[0]
+        if content_error:
+            raise RuntimeError(f"SFT content exposure audit failed: {content_error}")
+        budget_snapshot = (
+            budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped)
+            if budget_guard is not None else None
+        )
+        if budget_snapshot is not None:
+            budget_snapshot["used_gpu_seconds"] = min(
+                budget_snapshot["total_gpu_seconds"],
+                budget_snapshot["used_gpu_seconds"] + args.budget_reserve_seconds * ddp_world_size,
+            )
+            budget_snapshot["remaining_gpu_seconds"] = max(
+                0.0, budget_snapshot["total_gpu_seconds"] - budget_snapshot["used_gpu_seconds"],
+            )
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -881,6 +1306,9 @@ while True:
             optimizer.state_dict(),
             {
                 "step": step,
+                "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
+                "checkpoint_saved_wall_time": time.time(),
+                "sft_budget": budget_snapshot,
                 "val_bpb": last_val_bpb,
                 "val_sft_metrics": last_val_metrics,
                 "sft_eval_protocol": {
@@ -893,13 +1321,14 @@ while True:
                 "sft_coverage": {
                     "committed_examples": committed_examples,
                     "rejected_seen": rejected_seen,
-                    "rejected_examples": rejected_examples if last_step else None,
+                    "rejected_examples": rejected_examples if epoch_exhausted else None,
                     "effective_targets": committed_targets,
                     "skipped_empty_windows": skipped_empty_windows,
                     "conversation_isolation": bool(args.isolate_conversations),
                     "reset_conversation_positions": bool(args.reset_conversation_positions),
                 },
                 "sft_exposures": exposure_counts,
+                "sft_content_exposures": global_content_exposures,
                 "sft_task_supervised_tokens": dict(global_task_targets),
                 "sft_source_supervised_tokens": dict(global_source_targets),
                 "sft_tokens": token_summary,
@@ -923,9 +1352,13 @@ while True:
                     "min_val_bpb": min_val_bpb if min_val_bpb < float("inf") else None,
                     "last_val_bpb": last_val_bpb,
                     "last_val_metrics": last_val_metrics,
+                    "content_exposure_complete": content_exposure_complete,
+                    "early_stop_state": early_stop_state,
                 },
                 **test_metrics,
                 "model_config": asdict(model.config),
+                "precision_policy": precision.as_dict(),
+                "hardware_peaks": gpu_peaks,
                 "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
                 "source_checkpoint_id": meta.get("checkpoint_id"),
                 "run_identity": run_identity,
@@ -939,30 +1372,64 @@ while True:
             tokenizer=tokenizer,
             tokenizer_verified=meta["tokenizer_verified"],
         )
+        publish_checkpoint_labels(
+            checkpoint_dir, step,
+            best_metric={
+                "name": "val_bpb", "value": early_stop_state["best_bpb"],
+                "direction": "min", "protocol": {
+                    "data_fingerprint": data_fingerprint,
+                    "val_steps": val_eval_steps,
+                    "reset_conversation_positions": bool(args.reset_conversation_positions),
+                    "tokenizer_sha256": tokenizer_sha256(tokenizer),
+                },
+            } if early_stop_improved else None,
+            final=bool(last_step and not budget_stopped),
+        )
         record_run_event(
             "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
-            final=bool(last_step), committed_examples=committed_examples,
+            final=bool(last_step and not budget_stopped), committed_examples=committed_examples,
             committed_targets=committed_targets,
         )
         # Saving must not shift the next training window's RNG sequence.
         restore_training_rng(local_state["rng"], device)
         last_saved_step = step
+        last_checkpoint_saved_at = time.monotonic()
 
     if last_step:
         break
+
+    # Validation and checkpoint I/O may consume the remaining reserve.
+    if budget_guard is not None:
+        stop_choice = [
+            not budget_guard.can_start_step(max_observed_step_seconds) if master_process else None
+        ]
+        if ddp:
+            dist.broadcast_object_list(stop_choice, src=0)
+        if stop_choice[0]:
+            continue
 
     if resume_rng_pending:
         # Model/optimizer/data initialization and repeated step evaluation can
         # consume RNG. Restore only now, before the first real resumed window.
         restore_training_rng(rank_states[ddp_rank]["rng"], device)
         resume_rng_pending = False
+    elif fresh_rng_pending:
+        # Initialize every training RNG at the first real window, after model,
+        # optimizer, data and optional step-zero evaluation have been prepared.
+        # Distinct rank streams remain reproducible across fresh processes.
+        rank_seed = (args.sft_shuffle_seed + ddp_rank) % (2**32)
+        random.seed(rank_seed)
+        np.random.seed(rank_seed)
+        torch.manual_seed(rank_seed)
+        fresh_rng_pending = False
 
     # -------------------------------------------------------------------------
     # One update consumes one globally agreed accumulation window. In full-epoch
     # mode an exhausted rank contributes a fully masked batch while other ranks
     # finish their own unique logical examples.
     synchronize()
-    t0 = time.time()
+    t0 = time.monotonic()
+    compile_before_update = compile_timer.seconds
     empty_attempts = 0
     while True:
         packer_before = (
@@ -1055,18 +1522,30 @@ while True:
     for attempt in range(args.max_fp16_retries + 1):
         model.zero_grad(set_to_none=True)
         local_loss_sum = torch.zeros((), device=device)
+        compute_error = None
         for x, y, exposures, docs in window:
-            loss_sum = model(
-                x, y, loss_reduction="sum", document_ids=docs,
-                reset_document_positions=bool(args.reset_conversation_positions),
-            )
-            local_loss_sum += loss_sum.detach()
-            loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
-            if scaler is None:
-                loss.backward()
-            else:
-                scaler.scale(loss).backward()
-            backward_counts.update(index for _, index, _ in exposures)
+            try:
+                loss_sum = model(
+                    x, y, loss_reduction="sum", document_ids=docs,
+                    reset_document_positions=bool(args.reset_conversation_positions),
+                )
+                local_loss_sum += loss_sum.detach()
+                loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
+                if scaler is None:
+                    loss.backward()
+                else:
+                    scaler.scale(loss).backward()
+                backward_counts.update(index for _, index, _ in exposures)
+            except Exception as error:
+                compute_error = f"{type(error).__name__}: {error}"
+                break
+        compute_errors = [compute_error] if not ddp else [None] * ddp_world_size
+        if ddp:
+            dist.all_gather_object(compute_errors, compute_error)
+        if any(compute_errors):
+            raise RuntimeError("SFT accumulation failed before update: " + "; ".join(
+                f"rank {rank}: {error}" for rank, error in enumerate(compute_errors) if error
+            ))
         if scaler is not None:
             scaler.unscale_(optimizer)
             overflow = False
@@ -1080,10 +1559,21 @@ while True:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("FP16 overflow persisted after whole-window SFT retries")
                 continue
+            update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
             scaler.step(optimizer)
             scaler.update()
         else:
+            update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
             optimizer.step()
+        update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
+        if update_probe_stats is not None:
+            bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
+            if ddp:
+                dist.all_reduce(bad_update, op=dist.ReduceOp.MAX)
+            if bad_update.item():
+                raise RuntimeError("Sampled SFT parameter became nonfinite after update; restart from the previous checkpoint")
+        if first_update_memory is None:
+            first_update_memory = training_memory_components(orig_model, optimizer, device)
         break
 
     # Only the successful update advances coverage, schedule and loss logging.
@@ -1093,14 +1583,16 @@ while True:
     train_loss = loss_total / global_targets
     model.zero_grad(set_to_none=True)
     synchronize()
-    t1 = time.time()
+    t1 = time.monotonic()
     dt = t1 - t0
+    max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
     step += 1
     committed_examples += global_examples
     committed_targets += global_targets
     for _, _, exposures, _ in window:
         committed_counts.update(index for _, index, _ in exposures)
         for _, logical_index, item_targets in exposures:
+            committed_item_targets[logical_index] += item_targets
             task, source = supervised_source_labels(logical_index)
             task_target_counts[task] += item_targets
             source_target_counts[source] += item_targets
@@ -1119,19 +1611,39 @@ while True:
         committed_targets=committed_targets,
         processed_input_tokens=processed_input_tokens,
         skipped_empty_windows=skipped_empty_windows,
+        gradient_stats=optimizer.last_step_stats if step % 10 == 0 else None,
+        parameter_update_probe=update_probe_stats,
     )
+    if not first_update_reported:
+        report_sft_timings(step, {
+            "first_update": dt,
+            "first_update_compile": compile_timer.seconds - compile_before_update,
+        })
+        first_update_reported = True
 
     # logging
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss.item() # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**step) # debias the EMA
     pct_done = 100 * progress
     tok_per_sec = int(global_targets / dt)
-    flops_per_sec = num_flops_per_token * actual_input_tokens / dt
-    mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
+    mfu = modeled_utilization_percent(
+        num_flops_per_token * actual_input_tokens, dt,
+        gpu_peak_flops * ddp_world_size if gpu_peak_flops is not None else None,
+    )
+    mfu_text = f"{mfu:.2f}" if mfu is not None else "N/A"
     if step > 10:
         total_training_time += dt # only count the time after the first 10 steps
-    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | supervised tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | rank0 epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
+    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | supervised tok/sec: {tok_per_sec:,} | mfu: {mfu_text} | rank0 epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
+        gradient_log = ({
+            "train/global_grad_norm": optimizer.last_step_stats["global_grad_norm"],
+            "train/grad_clip_coefficient": optimizer.last_step_stats["clip_coefficient"],
+        } if optimizer.last_step_stats is not None else {})
+        if update_probe_stats is not None:
+            gradient_log["train/sample_update_ratios"] = {
+                str(group["group_index"]): group["update_ratio"]
+                for group in update_probe_stats["groups"]
+            }
         wandb_run.log({
             "step": step,
             "total_training_flops": flops_so_far,
@@ -1142,6 +1654,7 @@ while True:
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
             "train/epoch": current_epoch,
+            **gradient_log,
         })
 
     # The garbage collector spends ~500ms scanning for cycles quite frequently.
@@ -1183,11 +1696,49 @@ reason_summary = Counter()
 for reasons in all_reasons:
     reason_summary.update(reasons)
 print0(f"SFT rejected by reason: {dict(reason_summary)}")
-print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
+if first_update_memory is not None:
+    memory_names = tuple(first_update_memory)
+    memory_values = torch.tensor([
+        -1 if first_update_memory[name] is None else first_update_memory[name]
+        for name in memory_names
+    ], dtype=torch.float64, device=device)
+    if ddp:
+        dist.all_reduce(memory_values, op=dist.ReduceOp.MAX)
+    memory_report = {
+        name: (None if value < 0 else int(value))
+        for name, value in zip(memory_names, memory_values.tolist())
+    }
+    mib = 1024 * 1024
+    print0("SFT live memory after first successful update (per-component rank maxima, "
+           "not an additive peak) | params: {:.2f}MiB | grads: {:.2f}MiB | "
+           "optimizer: {:.2f}MiB | other allocated: {} | live allocated: {}".format(
+               memory_report["parameter_bytes"] / mib,
+               memory_report["gradient_bytes"] / mib,
+               memory_report["optimizer_state_bytes"] / mib,
+               (f'{memory_report["other_live_allocated_bytes"] / mib:.2f}MiB'
+                if memory_report["other_live_allocated_bytes"] is not None else "N/A"),
+               (f'{memory_report["live_allocated_bytes"] / mib:.2f}MiB'
+                if memory_report["live_allocated_bytes"] is not None else "N/A"),
+           ))
+    record_run_event("memory_components", step=step, components_bytes=memory_report)
+else:
+    print0("SFT live memory components: N/A (no successful update)")
+if device_type == "cuda":
+    peak_memory = torch.tensor([
+        torch.cuda.max_memory_allocated(device),
+        torch.cuda.max_memory_reserved(device),
+    ], dtype=torch.float64, device=device)
+    if ddp:
+        dist.all_reduce(peak_memory, op=dist.ReduceOp.MAX)
+    print0(f"SFT CUDA peak | allocated: {peak_memory[0].item() / 1024 / 1024:.2f}MiB "
+           f"| reserved: {peak_memory[1].item() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
 print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
+report_sft_timings(step, {"compile_total": compile_timer.seconds})
 record_run_event(
-    "finished", step=step, status="complete", committed_examples=committed_examples,
+    "finished", step=step, status="budget_stopped" if budget_stopped else (
+        "early_stopped" if early_stop_state["stopped"] else "complete"),
+    committed_examples=committed_examples,
     committed_targets=committed_targets, processed_input_tokens=processed_input_tokens,
 )
 close_status = [None]

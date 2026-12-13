@@ -9,7 +9,13 @@ stage() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
 source_dir=$(realpath -e -- "${LCCC_SOURCE_DIR:-/mnt/d/LLM数据集/LCCC-base-split}")
 output_root=$(realpath -m -- "${PARQUET_OUTPUT_DIR:-/mnt/d/data/nanochat}")
 parquet_dir="$output_root/lccc_base"
-run_dir=${NANOCHAT_4060_RUN_DIR:-"$PWD/dev-ignore/4060/lccc-d2-single-digits"}
+if [[ -n ${NANOCHAT_4060_RUN_DIR:-} ]]; then
+    run_dir=$NANOCHAT_4060_RUN_DIR
+else
+    run_root=${NANOCHAT_4060_ROOT:-"$PWD/dev-ignore/4060"}
+    mkdir -p -- "$run_root"
+    run_dir=$(mktemp -d -- "$run_root/lccc-d2-XXXXXXXX")
+fi
 base_steps=${BASE_STEPS:-20}
 sft_steps=${SFT_STEPS:-8}
 [[ $base_steps =~ ^[1-9][0-9]*$ && $sft_steps =~ ^[1-9][0-9]*$ ]] || fail 'BASE_STEPS and SFT_STEPS must be positive integers.'
@@ -61,7 +67,13 @@ if [[ ! -f $parquet_dir/manifest.json ]]; then
             fail 'LCCC conversion failed.'
         }
 else
-    stage "Verify existing LCCC Parquet at $parquet_dir"
+    stage "Verify source bytes, settings, and existing LCCC Parquet at $parquet_dir"
+    "$uv" run --no-project --with-requirements data/requirements.txt python -m data.cli convert \
+        --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns --reuse-existing \
+        >"$NANOCHAT_BASE_DIR/convert.log" 2>&1 || {
+            tail -n 30 "$NANOCHAT_BASE_DIR/convert.log" >&2
+            fail 'LCCC source or converted data changed; use a new output version.'
+        }
 fi
 
 dataset_hash=$("$python" - "$parquet_dir" "$source_dir" <<'PY'
@@ -89,8 +101,10 @@ for split in ("train", "val", "test"):
             if not {"text", "turns"}.issubset(parquet.schema_arrow.names):
                 raise SystemExit(f"{path} needs LCCC Parquet converted with --preserve-turns.")
             rows += parquet.metadata.num_rows
-        stat = path.stat()
-        signature.update(f"{path.name} {stat.st_size} {stat.st_mtime_ns}\n".encode())
+        signature.update(path.relative_to(root).as_posix().encode())
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                signature.update(chunk)
     if rows <= 0 or rows != entry["rows"]:
         raise SystemExit(f"Invalid row count for {split}: {rows}")
     print(f"LCCC {split}: {rows:,} records in {len(paths)} shards", file=sys.stderr)
@@ -105,9 +119,31 @@ if [[ -d $base_checkpoint_dir || -d $sft_checkpoint_dir ]]; then
     [[ -f $config_file && -f $NANOCHAT_BASE_DIR/tokenizer.sha256 ]] || fail 'Checkpoints exist but their run settings or tokenizer checksum is missing.'
 fi
 tokenizer_pattern_hash=$("$python" -c 'from hashlib import sha256; from nanochat.tokenizer import SPLIT_PATTERN; print(sha256(SPLIT_PATTERN.encode()).hexdigest())')
+source_sha=$("$python" -c 'from nanochat.run_identity import source_fingerprint; print(source_fingerprint(".")["sha256"])')
+dependency_sha=$(sha256sum uv.lock | cut -d' ' -f1)
+suite=${NANOCHAT_4060_EVAL_SUITE:-eval/zh_capability_dev_v1.jsonl}
+if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} && -z ${NANOCHAT_4060_EVAL_SUITE:-} ]]; then
+    fail 'A quality policy requires an explicit sealed NANOCHAT_4060_EVAL_SUITE.'
+fi
+suite=$(realpath -e -- "$suite")
+suite_sha=$(sha256sum "$suite" | cut -d' ' -f1)
+quality_policy_args=()
+if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} ]]; then
+    quality_policy=$(realpath -e -- "$NANOCHAT_4060_QUALITY_POLICY")
+    quality_policy_args=(--quality-policy="$quality_policy")
+    "$python" - "$quality_policy" "$suite_sha" <<'PY'
+import json
+from pathlib import Path
+import sys
+policy = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if policy.get("suite_sha256") != sys.argv[2]:
+    raise SystemExit("The sealed suite does not match the quality policy SHA256")
+PY
+fi
 settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d2/head64/context$context" \
     "tokenizer-pattern-$tokenizer_pattern_hash" \
-    "tokenizer-8192/2000000" "base-$base_steps/sft-$sft_steps")
+    "tokenizer-8192/2000000" "base-$base_steps/sft-$sft_steps" "suite-$suite_sha" \
+    "dependency-$dependency_sha")
 if [[ -f $config_file ]]; then
     [[ $(<"$config_file") == "$settings" ]] || fail 'Dataset or run settings changed. Set NANOCHAT_4060_RUN_DIR to a new directory.'
 else
@@ -131,126 +167,94 @@ if [[ ! -f $NANOCHAT_BASE_DIR/tokenizer-eval.done ]]; then
     touch -- "$NANOCHAT_BASE_DIR/tokenizer-eval.done"
 fi
 
-latest_checkpoint() {
-    "$python" - "$1" "$2" <<'PY'
-import json
-from pathlib import Path
-import re
-import sys
-from zipfile import is_zipfile
-
-directory, limit = Path(sys.argv[1]), int(sys.argv[2])
-steps = (path.stem.removeprefix("meta_") for path in directory.glob("meta_*.json"))
-for step in sorted((int(step) for step in steps if step.isdecimal()), reverse=True):
-    if step > limit:
-        continue
-    meta_path = directory / f"meta_{step:06d}.json"
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"Cannot read checkpoint metadata {meta_path}: {error}") from error
-    if not isinstance(meta, dict):
-        raise SystemExit(f"Invalid checkpoint metadata: {meta_path}")
-
-    model_path = directory / f"model_{step:06d}.pt"
-    is_bound_checkpoint = any(
-        key in meta for key in ("checkpoint_format_version", "checkpoint_id", "tokenizer", "optimizer_ranks")
-    )
-    if is_bound_checkpoint:
-        tokenizer = meta.get("tokenizer")
-        digest = tokenizer.get("sha256") if isinstance(tokenizer, dict) else None
-        optimizer_ranks = meta.get("optimizer_ranks")
-        if (
-            meta.get("step") != step
-            or not isinstance(digest, str)
-            or not re.fullmatch("[0-9a-f]{64}", digest)
-            or not isinstance(optimizer_ranks, list)
-            or not all(type(rank) is int and rank >= 0 for rank in optimizer_ranks)
-            or 0 not in optimizer_ranks
-        ):
-            raise SystemExit(f"Invalid committed checkpoint metadata: {meta_path}")
-        snapshot = directory / "tokenizers" / f"{digest}.json"
-        if not snapshot.is_file():
-            raise SystemExit(f"Missing tokenizer snapshot for {meta_path}: {snapshot}")
-    else:
-        optimizer_ranks = [0]
-
-    optimizer_paths = (
-        directory / f"optim_{step:06d}_rank{rank}.pt" for rank in optimizer_ranks
-    )
-    if meta.get("step") != step or not (is_zipfile(model_path) and all(map(is_zipfile, optimizer_paths))):
-        if is_bound_checkpoint:
-            raise SystemExit(f"Missing or unreadable files for committed checkpoint: {meta_path}")
-        continue
-    dataloader = meta.get("dataloader")
-    if not is_bound_checkpoint and not (isinstance(dataloader, dict) and "tokenizer_sha256" in dataloader):
-        print(step, "unverified")
-    else:
-        print(step)
-    break
-PY
-}
+settings_sha=$(sha256sum "$config_file" | cut -d' ' -f1)
+tokenizer_sha=$("$python" -c 'from nanochat.tokenizer import get_tokenizer; from nanochat.checkpoint_manager import tokenizer_sha256; print(tokenizer_sha256(get_tokenizer()))')
+run_id=$("$python" -m scripts.campaign init --run-dir "$NANOCHAT_BASE_DIR" \
+    --mode="${NANOCHAT_4060_MODE:-auto}" --model-tag="$model_tag" \
+    --base-steps="$base_steps" --sft-steps="$sft_steps" \
+    --settings-sha256="$settings_sha" --dataset-sha256="$dataset_hash" \
+    --tokenizer-sha256="$tokenizer_sha" --source-sha256="$source_sha" \
+    "${quality_policy_args[@]}")
+export NANOCHAT_RUN_ID=$run_id NANOCHAT_DATASET_SHA256=$dataset_hash
+stage "Campaign run_id $run_id in $NANOCHAT_BASE_DIR"
 
 gpu_args=(--device-type=cuda --attention-backend=fa2-torch --model-tag="$model_tag")
-base_checkpoint=$(latest_checkpoint "$base_checkpoint_dir" "$base_steps")
-sft_checkpoint=$(latest_checkpoint "$sft_checkpoint_dir" "$sft_steps")
-read -r base_step base_tokenizer_status <<<"$base_checkpoint"
-read -r sft_step sft_tokenizer_status <<<"$sft_checkpoint"
-if [[ $base_step == "$base_steps" ]]; then
-    stage "Reuse the BASE checkpoint at step $base_step"
-else
-    [[ $sft_step != "$sft_steps" ]] || fail 'The completed SFT checkpoint is missing its matching BASE checkpoint.'
-    resume=()
-    if [[ -n $base_step ]]; then
-        resume=(--resume-from-step="$base_step")
-        stage "Resume BASE from step $base_step to step $base_steps"
-    else
-        stage "Train the 2-layer BASE model for $base_steps steps"
-    fi
-    "$python" -m scripts.base_train "${gpu_args[@]}" "${resume[@]}" --dataset-path "$parquet_dir" \
-        --depth=2 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len="$context" \
-        --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
-        --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \
-        --core-metric-every=-1 --sample-every=-1 --save-every=5 --run="${WANDB_RUN:-dummy}"
-    base_checkpoint=$(latest_checkpoint "$base_checkpoint_dir" "$base_steps")
-    read -r base_step base_tokenizer_status <<<"$base_checkpoint"
-    [[ $base_step == "$base_steps" ]] || fail 'BASE final checkpoint is incomplete.'
-fi
-
-stage 'Evaluate BASE BPB on train, validation, and test'
-base_eval_args=("${gpu_args[@]}" --step="$base_steps" --dataset-path "$parquet_dir"
-    --device-batch-size=1 --split-tokens="$eval_tokens")
-if [[ $base_tokenizer_status == unverified ]]; then
-    [[ ${NANOCHAT_ALLOW_UNVERIFIED_TOKENIZER:-0} == 1 ]] || fail 'The legacy BASE checkpoint has no tokenizer fingerprint. Set NANOCHAT_ALLOW_UNVERIFIED_TOKENIZER=1 to evaluate it with the original tokenizer.'
-    base_eval_args+=(--allow-unverified-tokenizer)
-fi
-"$python" -m scripts.base_eval "${base_eval_args[@]}" --eval=bpb
-"$python" -m scripts.base_eval "${base_eval_args[@]}" --eval=bpb --split=test
-
-if [[ $sft_step == "$sft_steps" ]]; then
-    stage "Reuse the SFT checkpoint at step $sft_steps"
-else
-    stage "Fine-tune the BASE checkpoint on local LCCC for $sft_steps steps"
-    "$python" -m scripts.chat_sft "${gpu_args[@]}" --model-step="$base_steps" --sft-dataset-path "$parquet_dir" \
-        --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" --num-iterations="$sft_steps" \
-        --eval-tokens="$eval_tokens" --sft-test-tokens="$eval_tokens" --chatcore-every=-1 --run="${WANDB_RUN:-dummy}"
-    sft_checkpoint=$(latest_checkpoint "$sft_checkpoint_dir" "$sft_steps")
-    read -r sft_step sft_tokenizer_status <<<"$sft_checkpoint"
-    [[ $sft_step == "$sft_steps" ]] || fail 'SFT final checkpoint is incomplete.'
-fi
-
-sft_eval_args=("${gpu_args[@]}" --source=sft --step="$sft_steps")
-if [[ $sft_tokenizer_status == unverified ]]; then
-    [[ ${NANOCHAT_ALLOW_UNVERIFIED_TOKENIZER:-0} == 1 ]] || fail 'The legacy SFT checkpoint has no tokenizer fingerprint. Set NANOCHAT_ALLOW_UNVERIFIED_TOKENIZER=1 to load it with the original tokenizer.'
-    sft_eval_args+=(--allow-unverified-tokenizer)
-fi
+previous_route=
+for ((transition=0; transition<12; transition++)); do
+    route=$("$python" -m scripts.campaign next --run-dir "$NANOCHAT_BASE_DIR")
+    [[ $route != "$previous_route" ]] || fail "Campaign made no progress at $route; inspect checkpoints and run_manifest.json."
+    previous_route=$route
+    read -r action action_step <<<"$route"
+    case "$action" in
+        base_train)
+            resume=()
+            if [[ $action_step != none ]]; then
+                resume=(--resume-from-step="$action_step")
+                stage "Resume BASE from verified step $action_step"
+            else
+                stage "Train fresh BASE for $base_steps updates"
+            fi
+            "$python" -m scripts.base_train "${gpu_args[@]}" "${resume[@]}" --dataset-path "$parquet_dir" \
+                --depth=2 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len="$context" \
+                --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
+                --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \
+                --core-metric-every=-1 --sample-every=-1 --save-every=5 --save-every-seconds=900 \
+                --run="${WANDB_RUN:-dummy}"
+            ;;
+        base_eval)
+            stage "Evaluate BASE step $action_step on train, validation, and test"
+            base_eval_args=("${gpu_args[@]}" --step="$action_step" --dataset-path "$parquet_dir" \
+                --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown)
+            "$python" -m scripts.base_eval "${base_eval_args[@]}"
+            "$python" -m scripts.base_eval "${base_eval_args[@]}" --split=test
+            base_report=$("$python" -m scripts.campaign find-base-report --run-dir "$NANOCHAT_BASE_DIR" --split=test)
+            "$python" -m scripts.campaign record-eval --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=base_eval --report="$base_report"
+            ;;
+        chat_sft)
+            sft_source=(--model-step="$base_steps")
+            if [[ $action_step != none ]]; then
+                sft_source=(--resume-step="$action_step")
+                stage "Resume SFT from verified step $action_step"
+            else
+                stage "Fine-tune fresh SFT for up to $sft_steps updates"
+            fi
+            "$python" -m scripts.chat_sft "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" \
+                --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" \
+                --num-iterations="$sft_steps" --eval-tokens="$eval_tokens" --sft-test-tokens="$eval_tokens" \
+                --chatcore-every=-1 --save-every=2 --save-every-seconds=900 --run="${WANDB_RUN:-dummy}"
+            ;;
+        sft_eval)
+            report="$NANOCHAT_BASE_DIR/eval/sft_dev_step${action_step}.json"
+            stage "Run diagnostic Chinese development suite on SFT step $action_step"
+            "$python" -m scripts.fixed_eval "${gpu_args[@]}" --source=sft --step="$action_step" \
+                --suite="$suite" --suite-sha256="$suite_sha" --train-dataset-dir="$parquet_dir" \
+                --max-new-tokens=64 --tools=off --output="$report" --overwrite
+            "$python" -m scripts.campaign record-eval --run-dir "$NANOCHAT_BASE_DIR" \
+                --stage=sft_eval --report="$report"
+            ;;
+        accept)
+            stage 'Verify checkpoint restoration and publish campaign acceptance'
+            "$python" -m scripts.campaign accept --run-dir "$NANOCHAT_BASE_DIR"
+            ;;
+        done)
+            break
+            ;;
+        *)
+            fail "Unknown campaign action: $action"
+            ;;
+    esac
+done
+[[ $action == done ]] || fail 'Campaign exceeded its bounded transition count.'
 
 if [[ ${PUBLIC_EVAL:-0} == 1 ]]; then
-    stage 'Run the public BASE and chat benchmarks'
-    "$python" -m scripts.base_eval "${base_eval_args[@]}" --eval=core,sample
-    "$python" -m scripts.chat_eval "${sft_eval_args[@]}" --batch-size=1
+    stage 'Run optional public BASE and chat benchmarks'
+    "$python" -m scripts.base_eval "${gpu_args[@]}" --step="$base_steps" --eval=core,sample \
+        --dataset-path="$parquet_dir" --device-batch-size=1 --split-tokens="$eval_tokens"
+    "$python" -m scripts.chat_eval "${gpu_args[@]}" --source=sft --batch-size=1
 fi
 
-stage "Run inference from SFT step $sft_steps"
-"$python" -m scripts.chat_cli "${sft_eval_args[@]}" --prompt="$inference_prompt"
+stage "Run inference from final SFT"
+"$python" -m scripts.chat_cli "${gpu_args[@]}" --source=sft --prompt="$inference_prompt"
 stage "4060 workflow complete. Logs and checkpoints: $NANOCHAT_BASE_DIR"
+

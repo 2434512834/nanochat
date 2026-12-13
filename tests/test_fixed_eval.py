@@ -7,6 +7,9 @@ import pytest
 
 from nanochat.fixed_eval import (
     check_unseen_exact_overlap,
+    case_groups,
+    collect_generation,
+    compare_reports,
     fingerprint_protocol,
     load_suite,
     load_train_hashes_file,
@@ -15,7 +18,9 @@ from nanochat.fixed_eval import (
     score_case,
     sha256_file,
     summarize_results,
+    validate_split_audit,
 )
+from nanochat.engine import GenerationStep
 
 
 def _case(case_id, *, domain="zh", slice_name="fixed", metric="exact", answer="答案",
@@ -167,3 +172,106 @@ def test_free_generation_accuracy_groups_by_original_question_bytes():
     with pytest.raises(ValueError, match="Prompt info"):
         summarize_results([short, long], {"short": "答案", "long": "答案"},
                           prompt_info={"short": {"tokens": 20}})
+
+
+def test_generation_uses_real_stop_reason_and_tool_provenance():
+    class Tokenizer:
+        def encode_special(self, value):
+            return {"<|python_start|>": 10, "<|python_end|>": 11,
+                    "<|output_start|>": 12}[value]
+
+        def decode(self, tokens):
+            return "".join(chr(value) for value in tokens if value >= 65)
+
+    class Engine:
+        def generate_steps(self, prompt, **kwargs):
+            assert kwargs["enable_tools"] is True
+            for token, sampled, reason in [
+                (10, 1, None), (65, 1, None), (11, 1, None),
+                (12, 0, None), (66, 0, None), (99, 1, "eos"),
+            ]:
+                yield GenerationStep([token], [sampled], [True], [reason is None],
+                                     [reason], [1])
+
+    result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=8, enable_tools=True)
+    assert result["completion"] == "AB"
+    assert result["finish_reason"] == "eos"
+    assert result["generated_tokens"] == 6
+    assert result["tool_tokens"] == 2
+    assert result["tool_call_count"] == 1
+    assert result["tool_success_count"] == 1
+    assert result["tool_failure_count"] == 0
+    assert result["terminal_token_id"] == 99
+    assert result["token_provenance"][-1]["terminal"] is True
+
+
+def test_generation_diagnostics_keep_failed_answer_in_denominator():
+    case = {**_case("one"), "regression_thresholds": {"min_visible_tokens": 2}}
+    generation = {"completion": "", "finish_reason": "bos", "generated_tokens": 1,
+                  "visible_output_tokens": 0, "sampled_tokens": 1, "tool_tokens": 0,
+                  "tool_call_count": 0, "tool_success_count": 0, "tool_failure_count": 0,
+                  "repeated_3gram_ratio": 0.0, "replacement_character_count": 0,
+                  "token_provenance": []}
+    report = summarize_results([case], {"one": ""}, generation_info={"one": generation})
+    assert report["overall"] == {"correct": 0, "total": 1, "accuracy": 0.0}
+    assert report["generation"]["overall"]["finish_bos"] == 1
+    assert report["generation"]["overall"]["degraded"] == 1
+    assert report["generation"]["coverage"] == {"completed": 1, "expected": 1}
+
+
+def test_split_audit_binds_manifest_and_requires_pass(tmp_path):
+    dataset = tmp_path / "data"
+    dataset.mkdir()
+    manifest = dataset / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    report_path = tmp_path / "audit.json"
+    audit = {"schema_version": 1, "source_manifest_sha256": sha256_file(manifest),
+             "status": "pass", "passed": True, "group_audit_available": False,
+             "near_scope_complete": True}
+    report_path.write_text(json.dumps(audit), encoding="utf-8")
+    assert validate_split_audit(dataset, report_path)["group_audit_available"] is False
+    manifest.write_text("{ }", encoding="utf-8")
+    with pytest.raises(ValueError, match="not bound"):
+        validate_split_audit(dataset, report_path)
+
+
+def test_pairwise_comparison_aligns_ids_and_clusters_families():
+    cases = [{**_case("a"), "family_id": "name"},
+             {**_case("b"), "family_id": "name"},
+             {**_case("c", domain="math"), "family_id": "math"}]
+    protocol = fingerprint_protocol(suite_sha256="0" * 64, tokenizer_sha256="tokenizer",
+                                    checkpoint_id="one", settings={"seed": 42})
+    before = summarize_results(cases, {"a": "答案", "b": "答案", "c": "错"})
+    before["protocol"] = protocol
+    after = summarize_results(cases, {"a": "错", "b": "答案", "c": "答案"})
+    after["protocol"] = fingerprint_protocol(suite_sha256="0" * 64,
+                                               tokenizer_sha256="tokenizer",
+                                               checkpoint_id="two", settings={"seed": 42})
+    comparison = compare_reports(before, after, bootstrap_repeats=100)
+    assert comparison["old_right_new_wrong_ids"] == ["a"]
+    assert comparison["old_wrong_new_right_ids"] == ["c"]
+    assert comparison["accuracy_delta"] == 0.0
+    assert comparison["family_clusters"] == 2
+    assert comparison["family_ids_complete"] is True
+    assert comparison["cluster_bootstrap_95pct_delta"] is not None
+    after["protocol"]["protocol_sha256"] = "1" * 64
+    with pytest.raises(ValueError, match="same pinned"):
+        compare_reports(before, after)
+
+
+def test_episode_gold_history_is_validated_and_grouped(tmp_path):
+    first = {**_case("name-0", answer="记住了。"), "family_id": "name",
+             "episode_id": "name-chat", "turn_index": 0}
+    second = {**_case("name-1", answer="小雨"), "family_id": "name",
+              "episode_id": "name-chat", "turn_index": 1}
+    second["messages"] = [*first["messages"],
+                          {"role": "assistant", "content": first["answer"]},
+                          {"role": "user", "content": "我叫什么？只写名字。"}]
+    suite = tmp_path / "episode.jsonl"
+    cases, _ = load_suite(suite, expected_sha256=_write_suite(suite, [second, first]))
+    groups = case_groups(cases, self_history=True)
+    assert [[case["id"] for case in group] for group in groups] == [["name-0", "name-1"]]
+    assert len(case_groups(cases, self_history=False)) == 2
+    second["messages"][2]["content"] = "错误的历史"
+    with pytest.raises(ValueError, match="gold history"):
+        load_suite(suite, expected_sha256=_write_suite(suite, [first, second]))

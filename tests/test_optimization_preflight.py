@@ -7,8 +7,9 @@ import torch
 
 from scripts.optimization_experiments import (
     assess_memory_margin, preflight_command, preflight_with_auto_fallback,
-    run_isolated_preflight,
+    recommended_preflight_trial, run_isolated_preflight,
 )
+from scripts.optimization_experiments import main as experiments_main
 from scripts.optimization_preflight_worker import classify_error
 
 
@@ -69,6 +70,28 @@ def test_explicit_backend_and_oom_never_retry_in_same_process():
     assert calls == ["auto", "fa3"]
 
 
+def test_attention_probe_oom_retries_sdpa_only_in_new_worker():
+    launches = []
+
+    def runner(spec, *, world_size, timeout_seconds):
+        launches.append(spec["attention_backend"])
+        if len(launches) == 1:
+            return {"status": "error", "kind": "oom", "process_pid": 101,
+                    "rank_reports": [{"status": "error", "rank": 0,
+                                      "stage": "attention_resolve", "resolved_backend": None}]}
+        return {"status": "ok", "kind": None, "process_pid": 102,
+                "rank_reports": [success(0)]}
+
+    report = preflight_with_auto_fallback(
+        {"attention_backend": "auto", "batch_size": 1}, world_size=1,
+        timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
+        runner=runner,
+    )
+    assert launches == ["auto", "sdpa"]
+    assert [attempt["process_pid"] for attempt in report["attempts"]] == [101, 102]
+    assert report["selected_backend"] == "sdpa"
+
+
 def test_mixed_rank_backends_are_not_admitted():
     def runner(spec, *, world_size, timeout_seconds):
         rank0 = success(0)
@@ -82,6 +105,22 @@ def test_mixed_rank_backends_are_not_admitted():
     assert report["status"] == "error"
     assert report["failure_kind"] == "backend_mismatch"
     assert not report["memory_margin"]["admitted"]
+
+
+def test_independent_documents_report_effective_segmented_sdpa():
+    def runner(spec, *, world_size, timeout_seconds):
+        rank = {**success(0), "resolved_backend": "fa3",
+                "effective_training_backend": "segmented_sdpa"}
+        return {"status": "ok", "kind": None, "rank_reports": [rank]}
+
+    report = preflight_with_auto_fallback(
+        {"attention_backend": "auto", "batch_size": 1,
+         "independent_documents": True}, world_size=1,
+        timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
+        runner=runner,
+    )
+    assert report["selected_backend"] == "fa3"
+    assert report["effective_training_backend"] == "segmented_sdpa"
 
 
 def test_isolated_launch_collects_each_rank_and_uses_torchrun_for_multigpu():
@@ -144,3 +183,40 @@ def test_cuda_faults_are_reported_without_reusing_the_worker():
     assert classify_error(torch.cuda.OutOfMemoryError("CUDA out of memory")) == "oom"
     assert classify_error(RuntimeError("CUDA error: device-side assert triggered")) == "cuda_runtime"
     assert classify_error(RuntimeError("an illegal memory access was encountered")) == "cuda_runtime"
+
+
+def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkeypatch):
+    def fake_probe(_config, *, batch_size, **_kwargs):
+        backend = {8: "fa3", 4: "sdpa", 2: "fa2"}[batch_size]
+        return {"status": "ok", "batch_size": batch_size,
+                "selected_backend": backend,
+                "effective_training_backend": backend,
+                "configuration": {"grad_accum_steps": 1, "compile_model": True},
+                "memory_margin": {"admitted": batch_size != 8}}
+
+    monkeypatch.setattr("scripts.optimization_experiments.gpu_preflight", fake_probe)
+    monkeypatch.setattr("scripts.optimization_experiments.torch.cuda.device_count", lambda: 1)
+    output = tmp_path / "report.json"
+    assert experiments_main([
+        "--depth", "1", "--aspect-ratio", "128", "--head-dim", "64",
+        "--vocab-size", "128", "--sequence-len", "8", "--attention", "mha",
+        "--window-pattern", "L", "--gpu-preflight", "--device-batch-size", "2",
+        "--batch-candidate", "4", "--batch-candidate", "8", "--output", str(output),
+    ]) == 0
+    report = json.loads(output.read_text(encoding="utf-8"))[0]["gpu_preflight"]
+    assert report["recommended_device_batch_size"] == 4
+    assert report["recommended_attention_backend"] == "sdpa"
+    assert report["recommended_effective_training_backend"] == "sdpa"
+    recommendation = report["recommendation"]
+    assert recommendation["trial_index"] == 1  # requested Batch sizes are 8, 4, 2
+    assert recommendation["device_batch_size"] == report["trials"][1]["batch_size"]
+    assert recommendation["attention_backend"] == report["trials"][1]["selected_backend"]
+    assert recommendation["effective_training_backend"] == report["trials"][1]["effective_training_backend"]
+    assert "--device-batch-size=4" in recommendation["base_cli_args"]
+    assert "--attention-backend=sdpa" in recommendation["base_cli_args"]
+    assert "--total-batch-size=32" in recommendation["base_cli_args"]
+    assert "--data-shuffle-seed=42" in recommendation["base_cli_args"]
+    assert recommended_preflight_trial([report["trials"][0]]) is None
+    uncompiled = {**report["trials"][1],
+                  "configuration": {"grad_accum_steps": 1, "compile_model": False}}
+    assert recommended_preflight_trial([uncompiled]) is None

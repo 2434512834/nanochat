@@ -138,6 +138,123 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None):
     return SDPA
 
 
+def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes):
+    """Check the selected kernel on the model's head layout before training."""
+    device = torch.device(device)
+    generator = torch.Generator(device=device).manual_seed(1730)
+    checked = []
+    for window_size in dict.fromkeys(window_sizes):
+        # This deterministic check rejects unsupported cached chunk shapes
+        # before a backend has a chance to mutate a real model cache.
+        left = window_size[0]
+        if left >= 0:
+            check_cached_attention_backend(backend, 2, left + 2, window_size)
+        shape_q = (1, 8, n_head, head_dim)
+        shape_kv = (1, 8, n_kv_head, head_dim)
+        with torch.enable_grad():
+            q = torch.randn(shape_q, device=device, dtype=dtype, generator=generator, requires_grad=True)
+            k = torch.randn(shape_kv, device=device, dtype=dtype, generator=generator, requires_grad=True)
+            v = torch.randn(shape_kv, device=device, dtype=dtype, generator=generator, requires_grad=True)
+            output = flash_attn_func(q, k, v, causal=True, window_size=window_size, backend=backend)
+            grads = torch.autograd.grad(output.float().square().mean(), (q, k, v))
+            if not all(torch.isfinite(value).all().item() for value in (output, *grads)):
+                raise RuntimeError(f"nonfinite attention output/gradient for window {window_size}")
+        with torch.no_grad():
+            k_cache = torch.zeros((1, 9, n_kv_head, head_dim), device=device, dtype=dtype)
+            v_cache = torch.zeros_like(k_cache)
+            lengths = torch.zeros(1, device=device, dtype=torch.int32)
+            cached = flash_attn_with_kvcache(
+                q.detach(), k_cache, v_cache, k=k.detach(), v=v.detach(),
+                cache_seqlens=lengths, causal=True, window_size=window_size,
+                backend=backend,
+            )
+            if not torch.isfinite(cached).all().item():
+                raise RuntimeError(f"nonfinite cached attention output for window {window_size}")
+            if not torch.equal(k_cache[:, :8], k.detach()):
+                raise RuntimeError(f"cache write failed for window {window_size}")
+            lengths.fill_(8)
+            q1 = q[:, :1].detach()
+            k1 = k[:, :1].detach()
+            v1 = v[:, :1].detach()
+            cached = flash_attn_with_kvcache(
+                q1, k_cache, v_cache, k=k1, v=v1, cache_seqlens=lengths,
+                causal=True, window_size=window_size, backend=backend,
+            )
+            if not torch.isfinite(cached).all().item():
+                raise RuntimeError(f"nonfinite cached decode for window {window_size}")
+        checked.append(window_size)
+    return checked
+
+
+def _safe_auto_load_failure(error):
+    """Only known availability failures may select another backend in this process.
+
+    A failed kernel invocation may leave CUDA unusable, so it is never safe to
+    continue probing here. Unknown loader failures get the same treatment.
+    """
+    chain = []
+    current = error
+    while current is not None and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    unsafe = (
+        "device-side assert", "illegal memory", "cuda error", "cuda runtime",
+        "out of memory", "unspecified launch failure", "misaligned address",
+        "cublas_status", "cudnn_status",
+    )
+    if any(isinstance(item, torch.cuda.OutOfMemoryError)
+           or any(fragment in str(item).lower() for fragment in unsafe)
+           for item in chain):
+        return False
+    cause = chain[-1]
+    if isinstance(cause, (ImportError, FileNotFoundError)):
+        return True
+    message = str(cause).lower()
+    return any(fragment in message for fragment in (
+        "unsupported gpu compute capability", "unsupported dtype",
+        "head dimension", "no compatible kernel build was found",
+        "missing the required attention interfaces",
+    ))
+
+
+def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
+                                         window_sizes, requested=None):
+    """Resolve and probe; a failed kernel probe must exit this CUDA process."""
+    effective = os.environ.get(BACKEND_ENV, "auto") if requested is None else requested
+    if effective not in ATTENTION_BACKENDS:
+        raise ValueError(f"Invalid attention backend {effective!r}")
+    device = torch.device(device)
+    candidates = (("fa3", "fa2", "sdpa") if device.type == "cuda" and effective == "auto"
+                  else ("sdpa",) if effective == "auto" else (effective,))
+    attempts = []
+    for name in candidates:
+        backend = None
+        try:
+            backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
+            checked = preflight_attention_backend(
+                backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
+            )
+            attempts.append({"backend": name, "stage": "passed", "error": None})
+            return backend, {
+                "selected": backend.name, "device": str(device), "dtype": str(dtype),
+                "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
+                "windows": checked, "attempts": attempts,
+                "torch_version": torch.__version__, "cuda_version": torch.version.cuda,
+            }
+        except Exception as error:
+            stage = "probe" if backend is not None else "load"
+            summary = f"{type(error).__name__}: {error}"
+            attempts.append({"backend": name, "stage": stage, "error": summary})
+            if effective != "auto" or stage == "probe" or not _safe_auto_load_failure(error):
+                raise RuntimeError(
+                    f"Attention backend {name} failed {stage} on {device}, dtype={dtype}, "
+                    f"heads={n_head}/{n_kv_head}, head_dim={head_dim}: {summary}"
+                ) from error
+            logger.warning("Attention backend %s is unavailable on %s: %s; trying next backend", name, device, summary)
+            backend = None
+    raise RuntimeError(f"No attention backend passed preflight on {device}: {attempts}")
+
+
 # =============================================================================
 # SDPA helpers
 # =============================================================================

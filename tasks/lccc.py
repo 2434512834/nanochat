@@ -16,6 +16,7 @@ class LCCC(Task):
     def __init__(self, dataset_path, split, **kwargs):
         super().__init__(**kwargs)
         self._groups = []
+        self._group_columns = []
         self._group_ends = []
         num_rows = 0
         for path in get_parquet_paths(split, dataset_path):
@@ -28,7 +29,8 @@ class LCCC(Task):
                     num_rows += parquet.metadata.row_group(group_index).num_rows
                     columns = [name for name in ("turns", "sample_id", "source_file", "source_position")
                                if name in schema.names]
-                    self._groups.append((path, group_index, columns))
+                    self._groups.append((path, group_index))
+                    self._group_columns.append(columns)
                     self._group_ends.append(num_rows)
         if not num_rows:
             raise ValueError(f"The local LCCC {split} split has no rows: {dataset_path}")
@@ -52,7 +54,8 @@ class LCCC(Task):
             raise IndexError(index)
         group = bisect_right(self._group_ends, index)
         if group != self._cached_group:
-            path, group_index, columns = self._groups[group]
+            path, group_index = self._groups[group]
+            columns = self._group_columns[group]
             if path != self._file_path:
                 if self._file is not None:
                     self._file.close()
@@ -63,7 +66,7 @@ class LCCC(Task):
 
         start = self._group_ends[group - 1] if group else 0
         local_row = index - start
-        path, group_index, _ = self._groups[group]
+        path, group_index = self._groups[group]
         row = self._cached_table.slice(local_row, 1).to_pylist()[0]
         decision = classify_lccc_turns(row["turns"])
         decision.update(

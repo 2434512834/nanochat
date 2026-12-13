@@ -1,0 +1,37 @@
+import pytest
+import torch
+
+from nanochat.hardware_metrics import (modeled_utilization_percent, nominal_peaks,
+                                       training_memory_components)
+
+
+def test_known_bf16_roof_has_provenance_and_unknown_or_fp32_is_unavailable():
+    bf16 = nominal_peaks("NVIDIA A100-SXM4-80GB", torch.bfloat16)
+    assert bf16["peak_flops_per_sec"] > 0
+    assert bf16["peak_bandwidth_bytes_per_sec"] > 0
+    assert "nominal" in bf16["compute_peak_source"]
+    fp32 = nominal_peaks("NVIDIA A100-SXM4-80GB", torch.float32)
+    assert fp32["peak_flops_per_sec"] is None
+    assert fp32["peak_bandwidth_bytes_per_sec"] == bf16["peak_bandwidth_bytes_per_sec"]
+    unknown = nominal_peaks("Unknown Test Accelerator", torch.bfloat16)
+    assert unknown["peak_flops_per_sec"] is None
+    assert unknown["peak_bandwidth_bytes_per_sec"] is None
+
+
+def test_missing_peak_produces_unavailable_utilization():
+    assert modeled_utilization_percent(10, 2, None) is None
+    assert modeled_utilization_percent(10, 2, 20) == 25
+    with pytest.raises(ValueError, match="positive"):
+        modeled_utilization_percent(10, 0, 20)
+
+
+def test_training_memory_components_count_live_parameter_gradient_and_state_storage():
+    model = torch.nn.Linear(3, 2)
+    optimizer = torch.optim.AdamW(model.parameters())
+    model(torch.ones(1, 3)).sum().backward()
+    optimizer.step()
+    report = training_memory_components(model, optimizer, torch.device("cpu"))
+    assert report["parameter_bytes"] == sum(p.numel() * p.element_size() for p in model.parameters())
+    assert report["gradient_bytes"] == report["parameter_bytes"]
+    assert report["optimizer_state_bytes"] > 0
+    assert report["live_allocated_bytes"] is None

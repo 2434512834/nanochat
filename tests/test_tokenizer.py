@@ -311,3 +311,96 @@ def test_render_for_completion_can_preserve_long_fixed_eval_prompt(tokenizer):
         tokenizer.encode_special("<|user_end|>"),
         tokenizer.encode_special("<|assistant_start|>"),
     ]
+
+
+def test_cli_first_turn_matches_completion_renderer_token_by_token(tokenizer):
+    messages = [
+        {"role": "user", "content": "你好, world"},
+        {"role": "assistant", "content": ""},
+    ]
+    expected = tokenizer.render_for_completion({"messages": messages}, max_tokens=None)
+    assert tokenizer.render_next_turn("你好, world") == expected
+
+
+def test_cli_system_prefix_matches_completion_renderer_token_by_token(tokenizer):
+    messages = [
+        {"role": "system", "content": "Keep replies short."},
+        {"role": "user", "content": "What is 1+1?"},
+        {"role": "assistant", "content": ""},
+    ]
+    expected = tokenizer.render_for_completion({"messages": messages}, max_tokens=None)
+    assert tokenizer.render_next_turn(
+        "What is 1+1?", system_text="Keep replies short."
+    ) == expected
+
+
+def test_cli_multiturn_prefix_matches_completion_renderer_token_by_token(tokenizer):
+    previous = [
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "First answer"},
+    ]
+    history, _ = tokenizer.render_conversation({"messages": previous}, max_tokens=None)
+    expected = tokenizer.render_for_completion({"messages": [
+        *previous,
+        {"role": "user", "content": "Second question"},
+        {"role": "assistant", "content": ""},
+    ]}, max_tokens=None)
+    actual = tokenizer.render_next_turn("Second question", history_tokens=history)
+    assert actual[:len(history)] == history
+    assert actual == expected
+
+
+def test_cli_system_multiturn_prefix_matches_completion_renderer_token_by_token(tokenizer):
+    previous = [
+        {"role": "system", "content": "Answer in Chinese."},
+        {"role": "user", "content": "First"},
+        {"role": "assistant", "content": "第一"},
+    ]
+    history, _ = tokenizer.render_conversation({"messages": previous}, max_tokens=None)
+    expected = tokenizer.render_for_completion({"messages": [
+        *previous,
+        {"role": "user", "content": "Second"},
+        {"role": "assistant", "content": ""},
+    ]}, max_tokens=None)
+    actual = tokenizer.render_next_turn(
+        "Second", history_tokens=history, system_text="Answer in Chinese."
+    )
+    assert actual == expected
+
+
+def test_cli_tool_prefix_matches_completion_renderer_token_by_token(tokenizer):
+    previous = [
+        {"role": "user", "content": "Calculate"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "I'll check: "},
+            {"type": "python", "text": "print(1+1)"},
+            {"type": "python_output", "text": "2"},
+            {"type": "text", "text": "The result is 2."},
+        ]},
+    ]
+    history, _ = tokenizer.render_conversation({"messages": previous}, max_tokens=None)
+    expected = tokenizer.render_for_completion({"messages": [
+        *previous,
+        {"role": "user", "content": "Use that result"},
+        {"role": "assistant", "content": ""},
+    ]}, max_tokens=None)
+    actual = tokenizer.render_next_turn("Use that result", history_tokens=history)
+    assert actual[:len(history)] == history
+    assert actual == expected
+    assert tokenizer.encode_special("<|python_start|>") in actual
+    assert tokenizer.encode_special("<|output_start|>") in actual
+
+
+def test_cli_next_turn_preserves_generated_special_tokens(tokenizer):
+    history = tokenizer.render_next_turn("Run code") + [
+        tokenizer.encode_special("<|python_start|>"),
+        *tokenizer.encode("print(1+1)"),
+        tokenizer.encode_special("<|python_end|>"),
+        tokenizer.encode_special("<|output_start|>"),
+        *tokenizer.encode("2"),
+        tokenizer.encode_special("<|output_end|>"),
+        tokenizer.encode_special("<|assistant_end|>"),
+    ]
+    actual = tokenizer.render_next_turn("And now?", history_tokens=history)
+    assert actual[:len(history)] == history
+    assert actual[len(history):] == tokenizer.render_next_turn("And now?")[1:]

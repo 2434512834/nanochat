@@ -22,7 +22,7 @@ from nanochat.disk_preflight import check_free_space
 from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
 from data.parquet.quality import (
     NORMALIZATION_VERSION, RULESET_VERSION, evaluate_quality, normalized_hash,
-    raw_hash, sample_identity, sha256_file, source_identity, validate_quality_rules,
+    raw_hash, sample_identity, sha256_file, source_identity, validate_quality_rules, verify_manifest,
     sha256_bytes,
 )
 
@@ -33,6 +33,7 @@ TEXT_SCHEMA = pa.schema([
     ("text", pa.string()),
     ("source_id", pa.string()),
     ("sample_id", pa.string()),
+    ("group_id", pa.string()),
     ("source_file", pa.string()),
     ("source_position", pa.int64()),
     ("domain", pa.string()),
@@ -242,6 +243,10 @@ def _plan_datasets(config, dataset_path):
         reader_options = dict(options)
         for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size", "domain", "quality_rules", "duplicate_policy"):
             reader_options.pop(key, None)
+        group_field = reader_options.get("group_field")
+        if group_field is not None and (not isinstance(group_field, str) or not group_field.strip()
+                                        or group_field != group_field.strip()):
+            raise ValueError(f"{name}: group_field must be a nonempty source field name")
         yield _DatasetPlan(
             name, path, reader_options, files, seed, boundaries, rows_per_shard,
             row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint,
@@ -253,6 +258,26 @@ def iter_dataset_sources(config, dataset_path) -> Iterator[tuple[str, str | None
     for plan in _plan_datasets(config, dataset_path):
         for split, path in plan.files:
             yield plan.name, split, path, plan.options
+
+
+def _source_fingerprint_for_plan(plan) -> str:
+    entries = sorted((path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name,
+                      path.stat().st_size, sha256_file(path)) for _, path in plan.files)
+    return sha256_bytes(json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _conversion_fingerprint(plan, preserve_turns: bool) -> str:
+    settings = {
+        "version": 1, "name": plan.name, "options": plan.options,
+        "files": [(split, path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name)
+                  for split, path in plan.files],
+        "seed": plan.seed, "boundaries": plan.boundaries,
+        "rows_per_shard": plan.rows_per_shard, "row_group_size": plan.row_group_size,
+        "cleaning_fingerprint": plan.cleaning_fingerprint,
+        "preserve_turns": bool(preserve_turns and plan.options.get("record_type") == "dialogue_turns"),
+    }
+    return sha256_bytes(json.dumps(settings, sort_keys=True, ensure_ascii=False,
+                                   separators=(",", ":"), default=str).encode("utf-8"))
 
 
 class _ShardWriter:
@@ -347,8 +372,19 @@ def _convert_file(job):
             if record.fatal:
                 raise ValueError(f"{job.path}:{record.position or '?'}: {record.error}")
             raw_sha256 = raw_hash(record.raw)
+            group_field = job.options.get("group_field")
+            if group_field is not None:
+                raw_group = record.raw.get(group_field) if isinstance(record.raw, Mapping) else None
+                if raw_group is None or not str(raw_group).strip():
+                    if not record.error and record.text:
+                        raise ValueError(f"{job.path}:{record.position}: missing group_field {group_field!r}")
+                    group_id = None
+                else:
+                    group_id = normalized_hash(str(raw_group))
+            else:
+                group_id = None
             assigned_split = job.split or (
-                _choose_split(record.text, seed_key, job.boundaries) if record.text else None
+                _choose_split(group_id or record.text, seed_key, job.boundaries) if record.text else None
             )
             reasons = []
             if record.error:
@@ -362,7 +398,7 @@ def _convert_file(job):
                 rejection_counts.update(reason["rule_id"] for reason in reasons)
                 rejection_splits[assigned_split or "unassigned"] += 1
                 rejection_stream.write(json.dumps({
-                    "sample_id": sample_id, "source_id": job.source_id,
+                    "sample_id": sample_id, "source_id": job.source_id, "group_id": group_id,
                     "source_file": job.source_file, "source_position": record.position,
                     "domain": job.domain, "split": assigned_split, "raw_sha256": raw_sha256,
                     "normalized_sha256": normalized_hash(record.text) if record.text else None,
@@ -374,7 +410,7 @@ def _convert_file(job):
                 continue
             split = assigned_split
             writers[split].add(record, {
-                "source_id": job.source_id, "sample_id": sample_id,
+                "source_id": job.source_id, "sample_id": sample_id, "group_id": group_id,
                 "source_file": job.source_file, "source_position": record.position,
                 "domain": job.domain, "raw_sha256": raw_sha256,
                 "normalized_sha256": normalized_hash(record.text),
@@ -511,7 +547,7 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy):
     }, dropped_by_source, dropped_by_split, dropped_by_source_split
 
 
-def _finalize_dataset(plan, results, directory):
+def _finalize_dataset(plan, results, directory, *, preserve_turns=False):
     split_info = {split: {"rows": 0, "shards": []} for split in SPLITS}
     shard_integrity = {}
     rejection_counts = Counter()
@@ -624,6 +660,7 @@ def _finalize_dataset(plan, results, directory):
         "normalization_version": NORMALIZATION_VERSION,
         "cleaning_fingerprint": plan.cleaning_fingerprint,
         "source_fingerprint": source_fingerprint,
+        "conversion_fingerprint": _conversion_fingerprint(plan, preserve_turns),
         "duplicate_policy": plan.duplicate_policy,
         "name": plan.name,
         "source": str(plan.path),
@@ -651,7 +688,8 @@ def _check_destinations(plans, output_dir):
             raise FileExistsError(f"Dataset output already exists: {destination}")
 
 
-def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_turns=False) -> list[dict]:
+def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_turns=False,
+                     reuse_existing=False) -> list[dict]:
     """Convert selected files and publish one completed directory per dataset."""
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -660,6 +698,17 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
     for plan in plans:
         if plan.path.is_dir() and output.is_relative_to(plan.path):
             raise ValueError(f"Output directory is inside dataset input: {plan.path}")
+    destinations = [output / plan.name for plan in plans]
+    if reuse_existing and all(destination.is_dir() for destination in destinations):
+        manifests = []
+        for plan, destination in zip(plans, destinations):
+            verify_manifest(destination)
+            manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+            if (manifest.get("source_fingerprint") != _source_fingerprint_for_plan(plan)
+                    or manifest.get("conversion_fingerprint") != _conversion_fingerprint(plan, preserve_turns)):
+                raise ValueError(f"Existing converted dataset source or settings changed: {destination}")
+            manifests.append(manifest)
+        return manifests
     # Staging and duplicate filtering can temporarily retain multiple copies.
     # This is an estimate; an actual ENOSPC still fails the staged conversion.
     source_bytes = sum(path.stat().st_size for plan in plans for _, path in plan.files)
@@ -696,7 +745,8 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
         offset = 0
         for plan in plans:
             end = offset + len(plan.files)
-            manifests.append(_finalize_dataset(plan, results[offset:end], stage / "datasets" / plan.name))
+            manifests.append(_finalize_dataset(plan, results[offset:end], stage / "datasets" / plan.name,
+                                               preserve_turns=preserve_turns))
             offset = end
         with FileLock(output / ".nanochat-convert.lock"):
             _check_destinations(plans, output)

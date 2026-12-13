@@ -6,7 +6,7 @@ import pytest
 from data.cli import main
 from data.parquet.convert_to_parquet import convert_datasets
 from data.parquet.quality import (
-    near_duplicate_review, sample_quality_review, summarize_quality,
+    audit_split_contamination, near_duplicate_review, sample_quality_review, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
 
@@ -55,6 +55,14 @@ def test_conversion_provenance_rejections_duplicates_and_integrity(tmp_path):
     second_rows = pq.read_table(tmp_path / "output2" / "sample" / "train" / "part-00000.parquet").to_pylist()
     assert [row["sample_id"] for row in rows] == [row["sample_id"] for row in second_rows]
     assert manifest["shard_integrity"] == second["shard_integrity"]
+    assert convert_datasets(config, tmp_path, tmp_path / "output2", reuse_existing=True)[0] == second
+    changed_config = {"datasets": [{**config["datasets"][0], "domain": "other"}]}
+    with pytest.raises(ValueError, match="source or settings changed"):
+        convert_datasets(changed_config, tmp_path, tmp_path / "output2", reuse_existing=True)
+    with (source / "train.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"text": "new source record"}) + "\n")
+    with pytest.raises(ValueError, match="source or settings changed"):
+        convert_datasets(config, tmp_path, tmp_path / "output2", reuse_existing=True)
 
     shard = dataset / "train" / "part-00000.parquet"
     with shard.open("ab") as stream:
@@ -96,6 +104,55 @@ def test_near_duplicate_review_is_opt_in_bounded_and_does_not_remove_rows(tmp_pa
     assert manifest["splits"]["train"]["rows"] == 1
     with pytest.raises(ValueError, match="max_docs"):
         near_duplicate_review(directory, max_docs=1)
+
+
+def test_split_audit_requires_complete_near_review_and_binds_manifest(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    for split, text in (("train", "A long paragraph about the brown fox crossing a quiet forest path."),
+                        ("val", "A long paragraph about the brown fox crossing a quiet forest road."),
+                        ("test", "A separate explanation of prime factors and mathematical induction.")):
+        (source / f"{split}.jsonl").write_text(json.dumps({"text": text, "family": split}) + "\n", encoding="utf-8")
+    config = {"datasets": [{"name": "sample", "path": "source", "group_field": "family", "split_files": {
+        split: f"{split}.jsonl" for split in ("train", "val", "test")
+    }}]}
+    convert_datasets(config, tmp_path, tmp_path / "output")
+    directory = tmp_path / "output" / "sample"
+    assert audit_split_contamination(directory)["status"] == "needs_review"
+    near_duplicate_review(directory, threshold=0.5)
+    pending = audit_split_contamination(directory)
+    assert pending["near_cross_split_candidates"] >= 1
+    assert pending["near_pending_review"] == pending["near_cross_split_candidates"]
+    candidates = [json.loads(line) for line in (directory / "near_duplicate_review.jsonl").read_text().splitlines()]
+    review_file = tmp_path / "review.jsonl"
+    decisions = [{**row, "decision": "distinct"} for row in candidates if row["cross_split"]]
+    review_file.write_text("".join(json.dumps(row) + "\n" for row in decisions), encoding="utf-8")
+    passed = audit_split_contamination(directory, review_file=review_file)
+    assert passed["status"] == "pass"
+    assert passed["review_sha256"]
+    assert main(["split-audit", "--dataset-dir", str(directory), "--review-file", str(review_file)]) == 0
+    decisions[0]["decision"] = "leakage"
+    review_file.write_text("".join(json.dumps(row) + "\n" for row in decisions), encoding="utf-8")
+    assert audit_split_contamination(directory, review_file=review_file)["status"] == "fail"
+    with (directory / "near_duplicate_review.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write("{}\n")
+    with pytest.raises(ValueError, match="candidate file"):
+        audit_split_contamination(directory)
+
+
+def test_split_audit_rejects_shared_source_group_across_explicit_splits(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    for split in ("train", "val", "test"):
+        family = "shared-document" if split != "test" else "independent-document"
+        (source / f"{split}.jsonl").write_text(json.dumps({"text": f"{split} distinct text", "family": family}) + "\n")
+    config = {"datasets": [{"name": "sample", "path": "source", "group_field": "family",
+                            "split_files": {split: f"{split}.jsonl" for split in ("train", "val", "test")}}]}
+    convert_datasets(config, tmp_path, tmp_path / "output")
+    report = audit_split_contamination(tmp_path / "output" / "sample")
+    assert report["group_audit_available"]
+    assert report["group_cross_split_count"] == 1
+    assert report["status"] == "fail"
 
 
 def test_exact_dedup_drop_prefers_validation_and_traces_rejections(tmp_path):

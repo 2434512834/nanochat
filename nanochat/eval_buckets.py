@@ -255,12 +255,12 @@ def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, 
     ``observed_documents`` also includes documents whose targets contribute zero
     bytes. The packing crop ratio excludes tokenizer or preprocessing rejection.
     """
-    if steps <= 0:
-        raise ValueError("Grouped BPB requires at least one batch")
-    length_edges = validate_length_edges(length_edges)
     local = None
     local_exception = None
     try:
+        if steps <= 0:
+            raise ValueError("Grouped BPB requires at least one batch")
+        length_edges = validate_length_edges(length_edges)
         local = _evaluate_grouped_local(
             model, batches, steps, token_bytes,
             reset_document_positions=reset_document_positions,

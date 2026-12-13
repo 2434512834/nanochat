@@ -9,10 +9,12 @@ import pytest
 from torch.nn.attention import SDPBackend, sdpa_kernel
 import nanochat.flash_attention as fa_module
 from nanochat.flash_attention import (
+    AttentionBackend,
     BACKEND_ENV,
     add_attention_backend_argument,
     flash_attn,
     resolve_attention_backend,
+    resolve_preflighted_attention_backend,
 )
 from nanochat.engine import KVCache
 
@@ -28,6 +30,67 @@ def require_cuda_backend(name, dtype, head_dim):
         if os.environ.get(BACKEND_ENV) == name:
             raise
         pytest.skip(str(exc))
+
+
+def test_auto_kernel_probe_failure_does_not_retry_in_same_cuda_process(monkeypatch):
+    visited = []
+
+    def resolve(_device, _dtype, _head_dim, requested):
+        visited.append(requested)
+        return AttentionBackend(requested)
+
+    def probe(backend, *_args):
+        if backend.name == "fa3":
+            raise RuntimeError("CUDA error: device-side assert triggered")
+        return [(8, 0)]
+
+    monkeypatch.setattr(fa_module, "resolve_attention_backend", resolve)
+    monkeypatch.setattr(fa_module, "preflight_attention_backend", probe)
+    with pytest.raises(RuntimeError, match="fa3 failed probe"):
+        resolve_preflighted_attention_backend(
+            "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
+        )
+    assert visited == ["fa3"]
+
+
+def test_auto_safe_kernel_import_failure_can_try_next_backend(monkeypatch):
+    visited = []
+
+    def resolve(_device, _dtype, _head_dim, requested):
+        visited.append(requested)
+        if requested == "fa3":
+            raise RuntimeError("FA3 module unavailable") from ModuleNotFoundError("kernels")
+        return AttentionBackend(requested)
+
+    monkeypatch.setattr(fa_module, "resolve_attention_backend", resolve)
+    monkeypatch.setattr(fa_module, "preflight_attention_backend", lambda *_args: [(8, 0)])
+    backend, report = resolve_preflighted_attention_backend(
+        "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
+    )
+    assert backend.name == "fa2"
+    assert visited == ["fa3", "fa2"]
+    assert [attempt["stage"] for attempt in report["attempts"]] == ["load", "passed"]
+
+
+def test_auto_wrapped_cuda_load_failure_does_not_retry(monkeypatch):
+    visited = []
+
+    def resolve(_device, _dtype, _head_dim, requested):
+        visited.append(requested)
+        try:
+            raise RuntimeError("CUDA error: an illegal memory access was encountered")
+        except RuntimeError as cuda_error:
+            try:
+                raise FileNotFoundError("kernel cache unavailable") from cuda_error
+            except FileNotFoundError as cache_error:
+                raise RuntimeError("backend unavailable") from cache_error
+
+    monkeypatch.setattr(fa_module, "resolve_attention_backend", resolve)
+    with pytest.raises(RuntimeError, match="fa3 failed load"):
+        resolve_preflighted_attention_backend(
+            "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
+        )
+    assert visited == ["fa3"]
 
 
 @pytest.fixture(params=["fa2", "fa3"])

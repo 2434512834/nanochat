@@ -13,8 +13,11 @@ import hashlib
 import inspect
 import json
 import os
+import platform
 from pathlib import Path
+from uuid import uuid4
 
+import torch
 import torch.distributed as dist
 
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
@@ -25,13 +28,21 @@ from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from nanochat.fixed_eval import (
     SCORING_RULES_VERSION,
     check_unseen_exact_overlap,
+    case_groups,
+    collect_generation,
+    compare_reports,
     fingerprint_protocol,
     load_suite,
     load_train_hashes_file,
     load_train_hashes_from_dataset,
+    score_case,
+    sha256_file,
     summarize_results,
+    validate_split_audit,
 )
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.offline import preflight_offline
+from nanochat.run_identity import source_fingerprint
 
 
 def _gather_failure(local_error, *, world_size, context):
@@ -48,7 +59,7 @@ def _gather_failure(local_error, *, world_size, context):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
-    parser.add_argument("--source", choices=("sft", "rl"), required=True)
+    parser.add_argument("--source", choices=("base", "sft", "rl"), required=True)
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--suite-sha256", required=True,
                         help="Lowercase SHA256 from sha256sum; changes require a new protocol")
@@ -56,6 +67,8 @@ def main(argv=None):
                         help="File with one raw/normalized training document SHA256 per line")
     parser.add_argument("--train-dataset-dir", type=Path, action="append", default=[],
                         help="Converted dataset root with train Parquet hash columns; repeatable")
+    parser.add_argument("--split-audit-report", type=Path, action="append", default=[],
+                        help="Passing split audit JSON; repeat once per --train-dataset-dir")
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--model-tag")
     parser.add_argument("--step", type=int)
@@ -64,14 +77,42 @@ def main(argv=None):
                         help="Explicitly replace an existing evaluation report")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"), default=None)
     parser.add_argument("--allow-unverified-tokenizer", action="store_true")
+    parser.add_argument("--tools", choices=("off", "calculator"), default="off",
+                        help="score model-only output by default; calculator is a separate protocol")
+    parser.add_argument("--history", choices=("gold", "self"), default="gold",
+                        help="gold history or model-generated previous turns for episode cases")
+    parser.add_argument("--compare-with", type=Path,
+                        help="Earlier item-level report under the identical protocol")
+    parser.add_argument("--max-accuracy-drop", type=float, default=0.0,
+                        help="Predeclared paired accuracy regression threshold, as a fraction")
     args = parser.parse_args(argv)
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
+    if not 0 <= args.max_accuracy_drop <= 1:
+        parser.error("--max-accuracy-drop must be between 0 and 1")
+    if args.split_audit_report and len(args.split_audit_report) != len(args.train_dataset_dir):
+        parser.error("--split-audit-report must appear once per --train-dataset-dir")
+    offline_issues = preflight_offline(
+        dataset_paths=args.train_dataset_dir, dataset_splits=("train",),
+        attention_backend=args.attention_backend,
+    )
+    if args.suite.is_file() is False:
+        offline_issues.append(f"evaluation suite: missing {args.suite}")
+    if args.train_hashes is not None and not args.train_hashes.is_file():
+        offline_issues.append(f"train hash list: missing {args.train_hashes}")
+    if args.compare_with is not None and not args.compare_with.is_file():
+        offline_issues.append(f"comparison report: missing {args.compare_with}")
+    for audit_path in args.split_audit_report:
+        if not audit_path.is_file():
+            offline_issues.append(f"split audit report: missing {audit_path}")
+    if offline_issues:
+        parser.error("Required local inputs are unavailable:\n  " + "\n  ".join(offline_issues))
 
     device_type = args.device_type or autodetect_device_type()
     distributed, rank, _, world_size, device = compute_init(device_type)
     try:
         cases = suite_hash = overlap = train_hashes = None
+        split_audits = []
         local_error = None
         try:
             cases, suite_hash = load_suite(args.suite, expected_sha256=args.suite_sha256)
@@ -80,6 +121,9 @@ def main(argv=None):
             for directory in args.train_dataset_dir:
                 values = load_train_hashes_from_dataset(directory)
                 train_hashes = values if train_hashes is None else train_hashes | values
+            for directory, audit_path in zip(args.train_dataset_dir, args.split_audit_report):
+                split_audits.append({"dataset_dir": str(directory),
+                                     **validate_split_audit(directory, audit_path)})
             overlap = check_unseen_exact_overlap(cases, train_hashes)
             if rank == 0:
                 if args.output.resolve() == args.suite.resolve():
@@ -108,16 +152,14 @@ def main(argv=None):
         protocol = None
         local_error = None
         try:
-            renderer_source = (
-                inspect.getsource(type(tokenizer).render_conversation)
-                + inspect.getsource(type(tokenizer).render_for_completion)
-            )
             settings = {
                 "prompt_template": "nanochat.render_for_completion",
-                "prompt_renderer_sha256": hashlib.sha256(renderer_source.encode("utf-8")).hexdigest(),
+                "prompt_renderer_sha256": sha256_file(inspect.getfile(type(tokenizer).render_for_completion)),
+                "scorer_sha256": sha256_file(inspect.getfile(score_case)),
                 "generation": {"temperature": 0.0, "top_k": None, "num_samples": 1,
                                "seed": 42, "max_new_tokens": args.max_new_tokens,
-                               "stop": "assistant_end_or_bos"},
+                               "stop": "assistant_end_or_bos_or_length",
+                               "tools": args.tools, "history": args.history},
                 "context": {"one_conversation_per_request": True, "packing": False,
                             "truncation": "error", "position_reset": "request_start",
                             "train_context_len": context_policy.train_context_len,
@@ -138,6 +180,7 @@ def main(argv=None):
                     "truncation": "error before generation",
                 },
                 "attention_backend": model.attention_backend,
+                "compute_dtype": str(model.cos.dtype),
                 "train_source_hashes_sha256": (
                     hashlib.sha256("\n".join(sorted(train_hashes)).encode("ascii")).hexdigest()
                     if train_hashes is not None else None
@@ -162,58 +205,104 @@ def main(argv=None):
         engine = Engine(model, tokenizer, context_policy)
         local_predictions = {}
         prompt_info = {}
+        generation_info = {}
         local_error = None
         try:
-            for index in range(rank, len(cases), world_size):
-                case = cases[index]
-                prompt = tokenizer.render_for_completion({
-                    "messages": [*case["messages"], {"role": "assistant", "content": case["answer"]}],
-                }, max_tokens=None)
-                try:
-                    context_policy.check_request(len(prompt), args.max_new_tokens, model=model)
-                except ValueError as error:
-                    raise ValueError(f"Case {case['id']!r}: {error}") from error
-                prompt_info[case["id"]] = {
-                    "sha256": hashlib.sha256(
-                        json.dumps(prompt, separators=(",", ":")).encode("ascii")
-                    ).hexdigest(),
-                    "tokens": len(prompt), "truncated": False,
-                }
-                results, _ = engine.generate_batch(
-                    prompt, num_samples=1, max_tokens=args.max_new_tokens,
-                    temperature=0.0, top_k=None, seed=42,
-                )
-                local_predictions[case["id"]] = tokenizer.decode(results[0][len(prompt):])
+            groups = case_groups(cases, self_history=args.history == "self")
+            for group_index in range(rank, len(groups), world_size):
+                group = groups[group_index]
+                for case in group:
+                    messages = [dict(message) for message in case["messages"]]
+                    if args.history == "self" and "episode_id" in case:
+                        for earlier in group[:case["turn_index"]]:
+                            messages[len(earlier["messages"])] = {
+                                "role": "assistant", "content": local_predictions[earlier["id"]],
+                            }
+                    prompt = tokenizer.render_for_completion({
+                        "messages": [*messages, {"role": "assistant", "content": case["answer"]}],
+                    }, max_tokens=None)
+                    try:
+                        context_policy.check_request(len(prompt), args.max_new_tokens, model=model)
+                    except ValueError as error:
+                        raise ValueError(f"Case {case['id']!r}: {error}") from error
+                    prompt_info[case["id"]] = {
+                        "sha256": hashlib.sha256(
+                            json.dumps(prompt, separators=(",", ":")).encode("ascii")
+                        ).hexdigest(),
+                        "tokens": len(prompt), "truncated": False,
+                        "messages": messages,
+                    }
+                    generation = collect_generation(
+                        engine, prompt, tokenizer, max_tokens=args.max_new_tokens,
+                        enable_tools=args.tools == "calculator",
+                    )
+                    local_predictions[case["id"]] = generation["completion"]
+                    generation_info[case["id"]] = generation
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         _gather_failure(local_error, world_size=world_size, context="Fixed evaluation failed")
 
         per_rank = [None] * world_size
         if distributed:
-            dist.all_gather_object(per_rank, (local_predictions, prompt_info))
+            dist.all_gather_object(per_rank, (local_predictions, prompt_info, generation_info))
         else:
-            per_rank[0] = (local_predictions, prompt_info)
+            per_rank[0] = (local_predictions, prompt_info, generation_info)
         if rank == 0:
             predictions = {}
             all_prompt_info = {}
-            for rank_predictions, rank_prompt_info in per_rank:
+            all_generation_info = {}
+            for rank_predictions, rank_prompt_info, rank_generation_info in per_rank:
                 if set(predictions) & set(rank_predictions):
                     raise ValueError("Evaluation ranks produced duplicate case IDs")
                 predictions.update(rank_predictions)
                 all_prompt_info.update(rank_prompt_info)
-            report = summarize_results(cases, predictions, prompt_info=all_prompt_info)
+                all_generation_info.update(rank_generation_info)
+            report = summarize_results(
+                cases, predictions, prompt_info=all_prompt_info,
+                generation_info=all_generation_info,
+            )
             for item in report["items"]:
                 item["prompt_token_sha256"] = all_prompt_info[item["id"]]["sha256"]
+            checkpoint_records = meta.get("checkpoint_manifest", {}).get("files", [])
+            model_hashes = [entry["sha256"] for entry in checkpoint_records
+                            if entry.get("path", "").startswith("model_")]
             report.update({"protocol": protocol, "exact_overlap": overlap,
+                           "split_audits": split_audits,
+                           "split_isolation": {
+                               "audits_supplied": len(split_audits),
+                               "datasets": len(args.train_dataset_dir),
+                               "all_audits_passed": bool(split_audits) and len(split_audits) == len(args.train_dataset_dir),
+                               "group_audit_complete": bool(split_audits) and all(
+                                   entry["group_audit_available"] for entry in split_audits),
+                           },
+                           "evaluation_run_id": uuid4().hex,
+                           "environment": {
+                               "python": platform.python_version(),
+                               "torch": torch.__version__, "cuda_runtime": torch.version.cuda,
+                               "device": str(device), "device_name": (
+                                   torch.cuda.get_device_name(device) if device.type == "cuda" else None),
+                               "compute_dtype": str(model.cos.dtype),
+                               "attention_backend": model.attention_backend,
+                               "source_sha256": source_fingerprint(Path(__file__).resolve().parents[1])["sha256"],
+                           },
                            "model": {"source": args.source, "step": meta.get("step"),
                                      "checkpoint_id": meta["checkpoint_id"],
+                                     "checkpoint_file_sha256": model_hashes[0] if len(model_hashes) == 1 else None,
                                      "run_identity": meta.get("run_identity")}})
+            if args.compare_with is not None:
+                with args.compare_with.open("r", encoding="utf-8") as stream:
+                    earlier = json.load(stream)
+                report["paired_comparison"] = compare_reports(
+                    earlier, report, max_accuracy_drop=args.max_accuracy_drop,
+                )
             args.output.parent.mkdir(parents=True, exist_ok=True)
             staged = args.output.with_name(f".{args.output.name}.{os.getpid()}.tmp")
             try:
-                staged.write_text(
-                    json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
-                )
+                with staged.open("w", encoding="utf-8") as stream:
+                    json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 os.replace(staged, args.output)
             finally:
                 staged.unlink(missing_ok=True)

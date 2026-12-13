@@ -1,0 +1,155 @@
+"""Opt-in, process-level proof that SFT resumes the same update trajectory."""
+
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import tiktoken
+import torch
+
+from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_checkpoint
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+
+
+_RUN_SFT = """
+import os
+import runpy
+import sys
+import torch
+
+torch.compile = lambda model=None, **kwargs: (lambda fn: fn) if model is None else model
+if os.environ.get('SFT_CRASH_AFTER_STEP_ONE') == '1':
+    import nanochat.checkpoint_manager as manager
+    original_save = manager.save_checkpoint
+    def crash_after_save(directory, step, *args, **kwargs):
+        original_save(directory, step, *args, **kwargs)
+        if 'chatsft_checkpoints' in str(directory) and step == 1:
+            os._exit(75)
+    manager.save_checkpoint = crash_after_save
+sys.argv = ['scripts.chat_sft', *sys.argv[1:]]
+runpy.run_module('scripts.chat_sft', run_name='__main__')
+"""
+
+
+def _run(args, root, *, crash=False):
+    environment = os.environ.copy()
+    for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
+        environment.pop(key, None)
+    environment.update(
+        NANOCHAT_BASE_DIR=str(root), NANOCHAT_RUN_ID="a" * 32,
+        NANOCHAT_DTYPE="float32", NANOCHAT_OFFLINE="1", HF_HUB_OFFLINE="1",
+        OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", WANDB_MODE="disabled",
+        SFT_CRASH_AFTER_STEP_ONE="1" if crash else "0",
+    )
+    return subprocess.run(
+        [sys.executable, "-c", _RUN_SFT, *args],
+        cwd=Path(__file__).resolve().parents[1], env=environment,
+        capture_output=True, text=True, timeout=180,
+    )
+
+
+def _updates(root):
+    directory = root / "chatsft_checkpoints" / "trajectory" / "run_records"
+    events = []
+    for path in directory.glob("*/*/events.jsonl"):
+        events.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+    return sorted(
+        [(row["step"], row["valid_targets"], row["loss_nats_sum"],
+          row["committed_examples"], row["committed_targets"])
+         for row in events if row["event"] == "update"],
+    )
+
+
+def _assert_identical(actual, reference):
+    if isinstance(actual, torch.Tensor):
+        assert isinstance(reference, torch.Tensor)
+        assert actual.dtype == reference.dtype
+        assert torch.equal(actual, reference)
+    elif isinstance(actual, dict):
+        assert isinstance(reference, dict) and actual.keys() == reference.keys()
+        for key in actual:
+            _assert_identical(actual[key], reference[key])
+    elif isinstance(actual, (list, tuple)):
+        assert type(actual) is type(reference) and len(actual) == len(reference)
+        for item, peer in zip(actual, reference):
+            _assert_identical(item, peer)
+    else:
+        assert actual == reference
+
+
+@pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",
+                    reason="opt-in process comparison; run with NANOCHAT_RUN_SFT_TRAJECTORY=1")
+def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path):
+    ranks = {bytes([value]): value for value in range(256)}
+    specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
+    tokenizer = RustBPETokenizer(tiktoken.Encoding(
+        "sft-trajectory", pat_str=SPLIT_PATTERN,
+        mergeable_ranks=ranks, special_tokens=specials,
+    ), "<|bos|>")
+    config = GPTConfig(
+        sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
+        n_head=1, n_kv_head=1, n_embd=64, ffn_hidden_dim=128,
+        window_pattern="L", embedding_precision="C", compute_dtype="float32",
+    )
+    torch.manual_seed(142)
+    model = GPT(config)
+    model.init_weights()
+    reference_root = tmp_path / "continuous"
+    resumed_root = tmp_path / "resumed"
+    base_dir = reference_root / "base_checkpoints" / "trajectory"
+    save_checkpoint(
+        base_dir, 0, model.state_dict(), None,
+        {"model_config": asdict(config), "user_config": {}}, tokenizer=tokenizer,
+    )
+    shutil.copytree(base_dir, resumed_root / "base_checkpoints" / "trajectory")
+    dataset = tmp_path / "data"
+    for split in ("train", "val"):
+        folder = dataset / split
+        folder.mkdir(parents=True)
+        rows = [{"text": f"{split} text {index}",
+                 "turns": [f"question {index}", f"answer {index} and enough words"]}
+                for index in range(16)]
+        pq.write_table(pa.Table.from_pylist(rows), folder / "tiny.parquet", row_group_size=4)
+
+    args = [
+        "--device-type=cpu", "--attention-backend=sdpa", "--model-tag=trajectory",
+        "--model-step=0", f"--sft-dataset-path={dataset}",
+        "--max-seq-len=64", "--device-batch-size=1", "--total-batch-size=64",
+        "--num-iterations=2", "--eval-every=-1", "--eval-tokens=64",
+        "--chatcore-every=-1", "--save-every=1", "--load-optimizer=0",
+        "--min-val-examples=1", "--min-val-targets=1",
+        "--min-val-task-examples=1", "--sft-shuffle-seed=23",
+    ]
+    reference = _run(args, reference_root)
+    assert reference.returncode == 0, reference.stdout + reference.stderr
+    interrupted = _run(args, resumed_root, crash=True)
+    assert interrupted.returncode == 75, interrupted.stdout + interrupted.stderr
+    resume_args = [value for value in args if not value.startswith("--model-step=")]
+    continued = _run([*resume_args, "--resume-step=1"], resumed_root)
+    assert continued.returncode == 0, continued.stdout + continued.stderr
+
+    assert _updates(reference_root) == _updates(resumed_root)
+    checkpoint = Path("chatsft_checkpoints") / "trajectory"
+    for step in (1, 2):
+        actual_model, actual_optimizer, actual_meta, _ = load_checkpoint_with_tokenizer(
+            resumed_root / checkpoint, step, torch.device("cpu"), load_optimizer=True,
+        )
+        reference_model, reference_optimizer, reference_meta, _ = load_checkpoint_with_tokenizer(
+            reference_root / checkpoint, step, torch.device("cpu"), load_optimizer=True,
+        )
+        _assert_identical(actual_model, reference_model)
+        _assert_identical(actual_optimizer, reference_optimizer)
+        actual_state = actual_meta["sft_resume"]
+        reference_state = reference_meta["sft_resume"]
+        assert actual_state["rank_states"] == reference_state["rank_states"]
+        for key in ("step", "committed_examples", "committed_targets",
+                    "processed_input_tokens", "smooth_train_loss", "early_stop_state"):
+            assert actual_state[key] == reference_state[key]

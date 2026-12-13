@@ -14,7 +14,7 @@ from nanochat.offline import offline_enabled, preflight_offline
 def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        world_size, dataset_path, need_test_split, mmlu_epochs,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
-                       inspect_shared=True):
+                       inspect_shared=True, verifiable_task_dir=None):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -80,6 +80,13 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
 
         if dataset_path:
             dataset_paths.append(dataset_path)
+        elif verifiable_task_dir:
+            from data.verifiable_tasks import load_split
+            try:
+                for split in (("train", "dev", "test") if need_test_split else ("train", "dev")):
+                    load_split(verifiable_task_dir, split, for_training=split == "train")
+            except (OSError, ValueError, KeyError) as error:
+                issues.append(f"verifiable task corpus: {error}")
         else:
             task_caches.update({
                 ("HuggingFaceTB/smol-smoltalk", "default", "train"),

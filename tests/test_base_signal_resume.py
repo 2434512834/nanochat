@@ -93,6 +93,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
         "--embedding-precision=C", "--device-batch-size=1",
+        "--max-grad-norm=0.1",
         "--total-batch-size=8", "--num-iterations=2",
         "--packing-buffer-size=4", "--eval-every=-1", "--eval-tokens=0",
         "--core-metric-every=-1", "--sample-every=-1", "--save-every=1",
@@ -106,6 +107,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     first_metadata = json.loads((checkpoint_dir / "meta_000001.json").read_text(encoding="utf-8"))
     assert first_metadata["optimization_run"]["status"] == "signal_stopped"
     assert first_metadata["training_schedule"]["num_iterations"] == 2
+    assert first_metadata["training_policy"]["max_grad_norm"] == 0.1
     assert first_metadata["checkpoint_format_version"] == 2
     _, first_optimizer, restored_meta, _ = load_checkpoint_with_tokenizer(
         checkpoint_dir, 1, torch.device("cpu"), load_optimizer=True,
@@ -128,6 +130,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     final_metadata = json.loads((checkpoint_dir / "meta_000002.json").read_text(encoding="utf-8"))
     assert final_metadata["optimization_run"]["status"] == "complete"
     assert final_metadata["training_schedule"]["num_iterations"] == 2
+    assert final_metadata["training_policy"]["max_grad_norm"] == 0.1
     final_identity = final_metadata["run_identity"]
     assert final_identity["run_id"] == first_identity["run_id"]
     assert final_identity["attempt_id"] != first_identity["attempt_id"]
@@ -137,8 +140,35 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
             if event["event"] in {"resumed", "update", "checkpoint", "finished"}] == [
                 ("resumed", 1), ("update", 2), ("checkpoint", 2), ("finished", 2),
             ]
-    _, final_optimizer, final_meta, _ = load_checkpoint_with_tokenizer(
+    final_weights, final_optimizer, final_meta, _ = load_checkpoint_with_tokenizer(
         checkpoint_dir, 2, torch.device("cpu"), load_optimizer=True,
     )
     assert final_optimizer is not None
     assert final_meta["checkpoint_file_integrity"] == "sha256_model_and_optimizer"
+
+    # The uninterrupted reference has the same N=2 schedule, seed, data and
+    # optimizer policy. Stopping after K=1 must replay that exact trajectory.
+    reference_base = tmp_path / "reference"
+    _make_tokenizer(reference_base / "tokenizer")
+    reference = _run_training(args, base_dir=reference_base, send_signal=False)
+    assert reference.returncode == 0, reference.stdout + reference.stderr
+    reference_dir = reference_base / "base_checkpoints" / "signal-test"
+    reference_weights, reference_optimizer, reference_meta, _ = load_checkpoint_with_tokenizer(
+        reference_dir, 2, torch.device("cpu"), load_optimizer=True,
+    )
+    assert reference_optimizer is not None
+    assert reference_meta["training_schedule"] == final_meta["training_schedule"]
+    assert final_weights.keys() == reference_weights.keys()
+    for name in final_weights:
+        torch.testing.assert_close(final_weights[name], reference_weights[name], atol=0, rtol=0)
+    reference_identity = reference_meta["run_identity"]
+    reference_attempt = (reference_dir / "run_records" / reference_identity["run_id"]
+                         / reference_identity["attempt_id"])
+    interrupted_updates = [event for event in _events(first_attempt) + second_events
+                           if event["event"] == "update"]
+    reference_updates = [event for event in _events(reference_attempt) if event["event"] == "update"]
+    assert [(event["step"], event["valid_targets"], event["loss_nats_sum"])
+            for event in interrupted_updates] == [
+                (event["step"], event["valid_targets"], event["loss_nats_sum"])
+                for event in reference_updates
+            ]

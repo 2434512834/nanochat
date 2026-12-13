@@ -19,8 +19,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
-from nanochat.flash_attention import flash_attn, resolve_attention_backend, check_cached_attention_backend
+from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE, compute_dtype_from_name, compute_dtype_name
+from nanochat.flash_attention import (
+    flash_attn, resolve_attention_backend, resolve_preflighted_attention_backend,
+    check_cached_attention_backend,
+)
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
 
@@ -45,6 +48,8 @@ class GPTConfig:
     # A: reduced-precision parameters/moments; B: reduced-precision parameters
     # with FP32 moments; C: FP32 parameters/moments and reduced-precision lookup.
     embedding_precision: str = "A"
+    # Stable checkpoint value; None is accepted for pre-policy checkpoints.
+    compute_dtype: str | None = None
 
 
 def norm(x):
@@ -181,8 +186,12 @@ class GPT(nn.Module):
         super().__init__()
         if config.embedding_precision not in ("A", "B", "C"):
             raise ValueError("embedding_precision must be A, B, or C")
+        if config.compute_dtype is None:
+            config.compute_dtype = compute_dtype_name(COMPUTE_DTYPE)
+        self.compute_dtype = compute_dtype_from_name(config.compute_dtype)
         self.config = config
         self._attention_backend = None
+        self.attention_preflight = None
         # Compute per-layer window sizes for sliding window attention
         # window_size is (left, right) tuple: (-1, 0) for full context, (N, 0) for sliding window
         self.window_sizes = self._compute_window_sizes(config)
@@ -228,8 +237,45 @@ class GPT(nn.Module):
     def configure_attention_backend(self, device, requested=None):
         """Bind the runtime backend after model initialization and before compilation."""
         head_dim = self.config.n_embd // self.config.n_head
-        self._attention_backend = resolve_attention_backend(device, self.cos.dtype, head_dim, requested)
+        self._attention_backend, self.attention_preflight = resolve_preflighted_attention_backend(
+            device, self.cos.dtype, head_dim, self.config.n_head, self.config.n_kv_head,
+            self.window_sizes, requested,
+        )
         return self._attention_backend.name
+
+    @torch.no_grad()
+    def prepare_inference_weights(self):
+        """Keep supported Linear weights in compute dtype for an eval-only model.
+
+        The embedding policy, FP32 residual scalars, rotary buffers, and FP32
+        returned logits retain their existing precision. Call after loading a
+        checkpoint and ``eval()``, before compilation and any optimizer setup.
+        """
+        if self.training:
+            raise RuntimeError("prepare_inference_weights requires eval mode")
+        if self.compute_dtype == torch.float32:
+            raise ValueError("Inference weight conversion requires bfloat16 or float16 compute")
+        if self.cos.dtype != self.compute_dtype:
+            raise RuntimeError("Model rotary dtype does not match its compute policy")
+
+        def parameter_bytes():
+            return sum(p.numel() * p.element_size() for p in self.parameters())
+
+        before = parameter_bytes()
+        converted = []
+        for name, module in self.named_modules():
+            if isinstance(module, Linear) and module.weight.dtype != self.compute_dtype:
+                old = module.weight
+                module.weight = nn.Parameter(old.detach().to(self.compute_dtype), requires_grad=old.requires_grad)
+                converted.append(name)
+        return {
+            "compute_dtype": self.config.compute_dtype,
+            "kv_dtype": str(self.compute_dtype),
+            "logits_dtype": str(torch.float32),
+            "converted_layers": converted,
+            "parameter_bytes_before": before,
+            "parameter_bytes_after": parameter_bytes(),
+        }
 
     @torch.no_grad()
     def init_weights(self):
@@ -287,13 +333,13 @@ class GPT(nn.Module):
 
         self.init_rotary_embeddings()
 
-        # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
+        # Cast embeddings to the resolved model compute dtype: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
         # because GradScaler cannot unscale fp16 gradients.
-        if COMPUTE_DTYPE != torch.float16 and self.config.embedding_precision != "C":
-            self.transformer.wte.to(dtype=COMPUTE_DTYPE)
+        if self.compute_dtype != torch.float16 and self.config.embedding_precision != "C":
+            self.transformer.wte.to(dtype=self.compute_dtype)
             for ve in self.value_embeds.values():
-                ve.to(dtype=COMPUTE_DTYPE)
+                ve.to(dtype=self.compute_dtype)
 
     def init_rotary_embeddings(self):
         """Rebuild the non-persistent RoPE buffers on the embedding device."""
@@ -313,7 +359,7 @@ class GPT(nn.Module):
         # calculate the rotation frequencies at each (time, channel) pair
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
-        cos, sin = cos.to(COMPUTE_DTYPE), sin.to(COMPUTE_DTYPE)
+        cos, sin = cos.to(self.compute_dtype), sin.to(self.compute_dtype)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :] # add batch and head dims for later broadcasting
         return cos, sin
 
@@ -415,14 +461,14 @@ class GPT(nn.Module):
     def kv_bytes_per_token(self):
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
         head_dim = self.config.n_embd // self.config.n_head
-        kv_dtype_bytes = COMPUTE_DTYPE.itemsize # the KV cache is kept in the compute dtype
+        kv_dtype_bytes = self.compute_dtype.itemsize # the KV cache is kept in the compute dtype
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):
         """Bytes of KV cache *read* by one decode step at a given context length, per row.
         Sliding window layers only attend to (and read) the last `window` tokens."""
         head_dim = self.config.n_embd // self.config.n_head
-        kv_dtype_bytes = COMPUTE_DTYPE.itemsize
+        kv_dtype_bytes = self.compute_dtype.itemsize
         total = 0
         for window, _ in self.window_sizes:
             total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * min(context_len, window)
@@ -492,6 +538,7 @@ class GPT(nn.Module):
             param_groups.append(dict(
                 kind='muon', params=group_params, lr=matrix_lr,
                 momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
+                use_bf16=self.compute_dtype == torch.bfloat16,
             ))
 
         optimizer = MuonAdamW(param_groups)
@@ -499,13 +546,68 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
+    def _project_logits(self, states):
+        """Project selected hidden states and apply the shared logit softcap."""
+        softcap = 15
+        logits = self.lm_head(states)[..., :self.config.vocab_size].float()
+        return softcap * torch.tanh(logits / softcap)
+
+    def _sparse_supervised_loss(self, states, targets, reduction, capacity):
+        """Use a fixed projection capacity and fall back to dense when needed.
+
+        A fixed capacity keeps the LM Head input shape stable under compile. A
+        window with more supervised positions than the configured capacity is
+        still correct: it simply uses the normal full projection for that step.
+        """
+        if reduction not in ('mean', 'sum', 'none'):
+            raise ValueError(f"Unsupported loss_reduction: {reduction!r}")
+        flat_targets = targets.reshape(-1)
+        total_positions = flat_targets.numel()
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("sparse_lm_head_capacity must be a positive integer")
+        if capacity >= total_positions:
+            return None
+        valid = flat_targets != -1
+
+        def sparse_path(x, y):
+            flat_y = y.reshape(-1)
+            valid_y = flat_y != -1
+            position = torch.arange(total_positions, device=y.device)
+            rank = torch.where(valid_y, total_positions - position, 0)
+            selected = torch.topk(rank, capacity, dim=0).indices
+            selected_states = x.reshape(-1, x.size(-1)).index_select(0, selected)
+            selected_targets = flat_y.index_select(0, selected)
+            logits = self._project_logits(selected_states)
+            losses = F.cross_entropy(logits, selected_targets, ignore_index=-1, reduction='none')
+            if reduction == 'none':
+                return torch.zeros_like(flat_y, dtype=losses.dtype).scatter(0, selected, losses)
+            total = losses.sum()
+            return total if reduction == 'sum' else total / valid_y.sum().clamp_min(1)
+
+        if torch.compiler.is_compiling():
+            def dense_path(x, y):
+                logits = self._project_logits(x)
+                return F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                    ignore_index=-1, reduction=reduction,
+                )
+            return torch.cond(valid.sum() > capacity, dense_path, sparse_path, (states, targets))
+        if int(valid.sum().item()) > capacity:
+            return None
+        return sparse_path(states, targets)
+
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
-                document_ids=None, reset_document_positions=False, *, logits_mode='all'):
+                document_ids=None, reset_document_positions=False, *, logits_mode='all',
+                sparse_lm_head_capacity=None):
         B, T = idx.size()
         if logits_mode not in ('all', 'last', 'none'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
         if logits_mode != 'all' and targets is not None:
             raise ValueError(f"logits_mode={logits_mode!r} does not support targets")
+        if sparse_lm_head_capacity is not None and targets is None:
+            raise ValueError("sparse_lm_head_capacity requires targets")
+        if targets is not None and targets.shape != idx.shape:
+            raise ValueError("targets must match the input shape")
         if logits_mode == 'none':
             # Import locally: engine imports checkpoint_manager, which imports GPT.
             from nanochat.engine import KVCache
@@ -527,7 +629,7 @@ class GPT(nn.Module):
         if T < 1:
             raise ValueError("Input must contain at least one token")
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
-        assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
+        assert self.cos.dtype == self.compute_dtype, f"Rotary embeddings must be in {self.compute_dtype}, got {self.cos.dtype}"
         attention_backend = self._attention_backend
         if attention_backend is None:
             head_dim = self.config.n_embd // self.config.n_head
@@ -539,14 +641,14 @@ class GPT(nn.Module):
             head_dim = self.config.n_embd // self.config.n_head
             if (kv_cache.n_layers != self.config.n_layer or kv_cache.batch_size != B
                     or kv_cache.n_heads != self.config.n_kv_head or kv_cache.head_dim != head_dim
-                    or kv_cache.k_cache.device != idx.device or kv_cache.k_cache.dtype != COMPUTE_DTYPE):
+                    or kv_cache.k_cache.device != idx.device or kv_cache.k_cache.dtype != self.compute_dtype):
                 raise ValueError("KV cache is incompatible with this model and input")
             prev = kv_cache.prev_embedding
             if T0 == 0:
                 if prev is not None:
                     raise ValueError("Empty KV cache must not have prev_embedding")
             elif (prev is None or prev.shape != (B, 1, self.config.n_embd)
-                    or prev.device != idx.device or prev.dtype != COMPUTE_DTYPE):
+                    or prev.device != idx.device or prev.dtype != self.compute_dtype):
                 raise ValueError("Non-empty KV cache has invalid prev_embedding")
             if T0 + T > kv_cache.max_seq_len:
                 raise ValueError(f"KV cache capacity exceeded: pos={T0}, new={T}, capacity={kv_cache.max_seq_len}")
@@ -575,7 +677,7 @@ class GPT(nn.Module):
 
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
-        x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
+        x = x.to(self.compute_dtype) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
@@ -618,12 +720,15 @@ class GPT(nn.Module):
         if logits_mode == 'last':
             x = x[:, -1:, :]
 
+        if sparse_lm_head_capacity is not None:
+            sparse_loss = self._sparse_supervised_loss(
+                x, targets, loss_reduction, sparse_lm_head_capacity,
+            )
+            if sparse_loss is not None:
+                return sparse_loss
+
         # Forward the lm_head (compute logits)
-        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
+        logits = self._project_logits(x)
 
         if targets is not None:
             # training: given the targets, compute and return the loss

@@ -9,15 +9,21 @@ torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
 """
 
 import argparse
+import hashlib
+import json
+import os
 from functools import partial
+from pathlib import Path
+from uuid import uuid4
 import torch
 import torch.distributed as dist
 
-from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type
-from nanochat.checkpoint_manager import load_model
+from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type, get_base_dir
+from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.engine import Engine
 from nanochat.context_policy import resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.run_identity import source_fingerprint
 
 from tasks.humaneval import HumanEval
 from tasks.mmlu import MMLU
@@ -26,6 +32,23 @@ from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
 # Generative evaluation loop (we go one problem at a time, sample, evaluate)
+
+def _sha256_json(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _gather_item_results(local_items, expected):
+    ddp, _, _, world_size = get_dist_info()
+    gathered = [None] * world_size
+    if ddp:
+        dist.all_gather_object(gathered, local_items)
+    else:
+        gathered[0] = local_items
+    items = sorted((item for group in gathered for item in group), key=lambda item: item["index"])
+    if [item["index"] for item in items] != list(range(expected)):
+        raise ValueError("Chat evaluation item coverage is incomplete or duplicated")
+    return items
 
 def _preflight_task_context(task_object, tokenizer, model, context_policy, num_problems, generation_budget):
     """Check the full selected set before scoring so its denominator stays fixed."""
@@ -49,7 +72,8 @@ def _preflight_task_context(task_object, tokenizer, model, context_policy, num_p
             "No examples were skipped or scored."
         )
 
-def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=None):
+def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k,
+                        max_problems=None, *, report_items=False, enable_tools=True):
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
@@ -66,35 +90,47 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
 
     # Run the evaluation
     num_passed, total = 0, 0
+    local_items = []
+    local_error = None
     for i in range(ddp_rank, num_problems, ddp_world_size):
-        conversation = task_object[i]
-
-        # Tokenize the prompt
-        encoded_prompt = tokenizer.render_for_completion(conversation)
-        # Get the completions
-        results, _ = engine.generate_batch(
-            encoded_prompt,
-            num_samples=num_samples,
-            max_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-        )
-        # Decode the completions as text
-        prefix_length = len(encoded_prompt)
-        completions = [tokenizer.decode(result_tokens[prefix_length:]) for result_tokens in results]
-        # Evaluate success criteria
-        outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
-        passed = any(outcomes)
-
-        # Keep stats
-        total += 1
-        num_passed += int(passed)
-
-        # Logging (overwrite the same line in the console)
-        print(f"\r\033[KRank {ddp_rank} | {num_passed}/{total} ({100*num_passed/total:.2f}%)", end='', flush=True)
+        try:
+            conversation = task_object[i]
+            encoded_prompt = tokenizer.render_for_completion(conversation)
+            generation = engine.generate_batch(
+                encoded_prompt, num_samples=num_samples, max_tokens=max_new_tokens,
+                temperature=temperature, top_k=top_k, enable_tools=enable_tools,
+                return_metadata=report_items,
+            )
+            results, _, metadata = generation if report_items else (*generation, None)
+            prefix_length = len(encoded_prompt)
+            completions = [tokenizer.decode(tokens[prefix_length:]) for tokens in results]
+            outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
+            passed = any(outcomes)
+            if report_items:
+                local_items.append({"index": i, "input_sha256": _sha256_json(conversation),
+                                    "prompt_token_sha256": _sha256_json(encoded_prompt),
+                                    "prompt_tokens": len(encoded_prompt), "completions": completions,
+                                    "prompt_messages": conversation["messages"][:-1],
+                                    "reference": conversation["messages"][-1]["content"],
+                                    "sample_correct": [bool(value) for value in outcomes],
+                                    "correct": bool(passed), "generation": metadata})
+            total += 1
+            num_passed += int(passed)
+            print(f"\r\033[KRank {ddp_rank} | {num_passed}/{total} ({100*num_passed/total:.2f}%)", end='', flush=True)
+        except Exception as error:
+            local_error = f"example {i}: {type(error).__name__}: {error}"
+            break
 
     # Finish the in-place progress line with a newline before final summary
     print()
+
+    failures = [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(failures, local_error)
+    else:
+        failures[0] = local_error
+    if any(failures):
+        raise ValueError(f"Generative evaluation failed: {failures}")
 
     # Aggregate results across all ranks
     if ddp:
@@ -109,14 +145,16 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
     print0(f"Final: {num_passed}/{total} ({100*num_passed/total:.2f}%)")
 
     # Return the accuracy
-    return num_passed/total
+    accuracy = num_passed/total
+    return (accuracy, _gather_item_results(local_items, num_problems)) if report_items else accuracy
 
 # -----------------------------------------------------------------------------
 # Categorical evaluation loop
 # A lot easier because we don't have to sample. Therefore, we can actually go
 # batches at a time and just check the logits for correct answer choices.
 
-def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None, context_policy=None):
+def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None,
+                         context_policy=None, *, report_items=False):
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
@@ -136,46 +174,57 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
     # Run the evaluation
     letter_to_id_cache = {} # many letters will repeat often, let's save the tokenizer some work
     num_passed, total = 0, 0
-    for i in range(ddp_rank, num_batches, ddp_world_size):
-        i0, i1 = i * batch_size, min((i + 1) * batch_size, num_problems)
+    local_items = []
+    local_error = None
+    try:
+        for i in range(ddp_rank, num_batches, ddp_world_size):
+            i0, i1 = i * batch_size, min((i + 1) * batch_size, num_problems)
+            conversations = [task_object[ii] for ii in range(i0, i1)]
+            raw_prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations]
+            max_length = max(len(ids) for ids in raw_prompt_ids)
+            context_policy.check_sequence_len(max_length, model=model, purpose="categorical scoring")
+            answer_time_positions = [len(ids) - 1 for ids in raw_prompt_ids]
+            padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in raw_prompt_ids]
+            prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
+            with torch.no_grad():
+                logits = model(prompt_ids)
+            for idx, conversation in enumerate(conversations):
+                letters = conversation['letters']
+                letter_ids = []
+                for letter in letters:
+                    if letter not in letter_to_id_cache:
+                        encoded_letter = tokenizer.encode(letter)
+                        if len(encoded_letter) != 1:
+                            raise ValueError(f"Answer choice {letter!r} must be one token")
+                        letter_to_id_cache[letter] = encoded_letter[0]
+                    letter_ids.append(letter_to_id_cache[letter])
+                answer_pos = answer_time_positions[idx]
+                focus_logits = logits[idx, answer_pos, letter_ids]
+                if not torch.isfinite(focus_logits).all():
+                    raise ValueError(f"Categorical example {i0 + idx} has nonfinite scored logits")
+                predicted_letter = letters[focus_logits.argmax(dim=-1).item()]
+                outcome = task_object.evaluate(conversation, predicted_letter)
+                num_passed += int(outcome)
+                total += 1
+                if report_items:
+                    local_items.append({"index": i0 + idx,
+                                        "input_sha256": _sha256_json(conversation),
+                                        "prompt_token_sha256": _sha256_json(raw_prompt_ids[idx]),
+                                        "prompt_tokens": answer_pos + 1,
+                                        "prompt_messages": conversation["messages"][:-1],
+                                        "completion": predicted_letter,
+                                        "answer": conversation["messages"][-1]["content"],
+                                        "correct": bool(outcome), "finish_reason": None})
+    except Exception as error:
+        local_error = f"{type(error).__name__}: {error}"
 
-        # Prepare the batch of problems. They might all be of different length, so we pad/collate them.
-        conversations = [task_object[ii] for ii in range(i0, i1)]
-        prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
-        max_length = max(len(ids) for ids in prompt_ids)
-        context_policy.check_sequence_len(max_length, model=model, purpose="categorical scoring")
-        answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
-        padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
-        prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
-
-        # Get the logits for the whole batch of conversations in parallel (efficiency win here)
-        with torch.no_grad():
-            logits = model(prompt_ids) # (B, T, V)
-
-        # Focus on the available answer on just the letters corresponding to choices
-        # Note that this helps the evaluation a lot because it specifically narrows the focus to only the available letters
-        # The much harder alternative would be to just generate from the Assistant and check if it responded with the correct
-        # letter (e.g. A, B, C, D), but evaluations typically make the task easier in this way.
-        for idx, conversation in enumerate(conversations):
-            # get the token ids of all the available letters of this problem
-            letters = conversation['letters']
-            letter_ids = []
-            for letter in letters:
-                if not letter in letter_to_id_cache:
-                    encoded_letter = tokenizer.encode(letter)
-                    assert len(encoded_letter) == 1, "Each letter must be a single token"
-                    letter_to_id_cache[letter] = encoded_letter[0]
-                letter_ids.append(letter_to_id_cache[letter])
-            # focus logits just down to the answer position and the available letters of the answer
-            answer_pos = answer_time_positions[idx]
-            focus_logits = logits[idx, answer_pos, letter_ids]
-            # get the argmax letter (the predicted answer)
-            argmax_letter_id = focus_logits.argmax(dim=-1).item()
-            predicted_letter = letters[argmax_letter_id]
-            # evaluate the outcome
-            outcome = task_object.evaluate(conversation, predicted_letter)
-            num_passed += int(outcome)
-            total += 1
+    failures = [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(failures, local_error)
+    else:
+        failures[0] = local_error
+    if any(failures):
+        raise ValueError(f"Categorical evaluation failed: {failures}")
 
     # Aggregate results across all ranks
     if ddp:
@@ -188,13 +237,13 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 
     average = num_passed/total
     print0(f"Final: {num_passed}/{total} ({100*average:.2f}%)")
-    return average
+    return (average, _gather_item_results(local_items, num_problems)) if report_items else average
 
 # -----------------------------------------------------------------------------
 
 def run_chat_eval(task_name, model, tokenizer, engine,
                    batch_size=1, num_samples=1, max_new_tokens=512, temperature=0.0, top_k=50,
-                   max_problems=None):
+                   max_problems=None, *, report_items=False, enable_tools=True):
     # Create the evaluation object
     task_module = {
         'HumanEval': HumanEval,
@@ -206,10 +255,13 @@ def run_chat_eval(task_name, model, tokenizer, engine,
     task_object = task_module()
     # Run the evaluation
     if task_object.eval_type == 'generative':
-        acc = run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=max_problems)
+        acc = run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens,
+                                  temperature, top_k, max_problems=max_problems,
+                                  report_items=report_items, enable_tools=enable_tools)
     elif task_object.eval_type == 'categorical':
         acc = run_categorical_eval(task_object, tokenizer, model, batch_size,
-                                   max_problems=max_problems, context_policy=engine.context_policy)
+                                   max_problems=max_problems, context_policy=engine.context_policy,
+                                   report_items=report_items)
     else:
         raise ValueError(f"Unsupported task evaluation type: {task_object.eval_type}")
     return acc
@@ -232,7 +284,13 @@ if __name__ == "__main__":
     parser.add_argument('--allow-unverified-tokenizer', action='store_true', help='Allow a legacy checkpoint with no verified tokenizer binding')
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
     parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
+    parser.add_argument('--tools', choices=('off', 'calculator'), default='off',
+                        help='Model-only scores by default; calculator is a separate protocol')
+    parser.add_argument('--output', type=Path,
+                        help='Item-level JSON report (default: unique path under cache/chat_eval)')
     args = parser.parse_args()
+    if args.max_problems is not None and args.max_problems < 1:
+        parser.error('--max-problems must be positive')
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
@@ -254,11 +312,15 @@ if __name__ == "__main__":
         'HumanEval': 0.0, # open-ended => 0%
     }
     task_names = all_tasks if args.task_name is None else args.task_name.split('|')
+    if not task_names or len(task_names) != len(set(task_names)) or any(
+            task not in all_tasks for task in task_names):
+        parser.error('task names must be distinct members of ' + ', '.join(all_tasks))
 
     # Run all the task evaluations sequentially
     results = {}
+    task_items = {}
     for task_name in task_names:
-        acc = run_chat_eval(
+        acc, items = run_chat_eval(
             task_name,
             model, tokenizer, engine,
             batch_size=args.batch_size,
@@ -267,13 +329,17 @@ if __name__ == "__main__":
             temperature=args.temperature,
             top_k=args.top_k,
             max_problems=args.max_problems,
+            report_items=True,
+            enable_tools=args.tools == 'calculator',
         )
         results[task_name] = acc
+        task_items[task_name] = items
         print0(f"{task_name} accuracy: {100 * acc:.2f}%")
 
     # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
     # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
     all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
+    chatcore_metric = None
     if all_tasks_were_evaluated:
         centered_mean = 0
         for task_name, acc in results.items():
@@ -282,5 +348,49 @@ if __name__ == "__main__":
             centered_mean += centered_acc
         chatcore_metric = centered_mean / len(results)
         print0(f"ChatCORE metric: {chatcore_metric:.4f}")
+
+    if ddp_rank == 0:
+        evaluation_id = uuid4().hex
+        output_path = args.output or Path(get_base_dir()) / 'chat_eval' / f'{evaluation_id}.json'
+        if output_path.exists():
+            raise FileExistsError(f'Chat evaluation report already exists: {output_path}')
+        checkpoint_records = meta.get('checkpoint_manifest', {}).get('files', [])
+        model_hashes = [entry['sha256'] for entry in checkpoint_records
+                        if entry.get('path', '').startswith('model_')]
+        protocol = {
+            'version': 1, 'tasks': task_names, 'tokenizer_sha256': tokenizer_sha256(tokenizer),
+            'temperature': args.temperature, 'top_k': args.top_k,
+            'num_samples': args.num_samples, 'max_new_tokens': args.max_new_tokens,
+            'max_problems': args.max_problems, 'batch_size': args.batch_size,
+            'tools': args.tools, 'attention_backend': model.attention_backend,
+            'compute_dtype': str(model.cos.dtype),
+            'scorer_source_sha256': source_fingerprint(Path(__file__).resolve().parents[1])['sha256'],
+        }
+        report = {
+            'evaluation_run_id': evaluation_id,
+            'protocol': {**protocol, 'protocol_sha256': _sha256_json(protocol)},
+            'model': {'source': args.source, 'step': meta.get('step'),
+                      'checkpoint_id': meta.get('checkpoint_id'),
+                      'checkpoint_file_sha256': model_hashes[0] if len(model_hashes) == 1 else None,
+                      'run_identity': meta.get('run_identity')},
+            'environment': {'device': str(device), 'torch': torch.__version__,
+                            'attention_backend': model.attention_backend,
+                            'compute_dtype': str(model.cos.dtype)},
+            'results': results, 'chatcore_metric': chatcore_metric,
+            'tasks': {task: {'accuracy': results[task], 'total': len(task_items[task]),
+                             'items': task_items[task]} for task in task_names},
+        }
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        staged = output_path.with_name(f'.{output_path.name}.{evaluation_id}.tmp')
+        try:
+            with staged.open('w', encoding='utf-8') as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(staged, output_path)  # Atomic no-overwrite publication.
+        finally:
+            staged.unlink(missing_ok=True)
+        print0(f'Chat evaluation report: {output_path}')
 
     compute_cleanup()

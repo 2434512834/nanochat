@@ -663,3 +663,18 @@ def test_generate_batch_metadata_keeps_terminal_and_forced_tokens(monkeypatch):
         terminal_token_id=260, generated_token_ids=[65, 260],
         generated_sample_masks=[0, 1],
     )]
+
+
+def test_phase_observer_sees_prefill_first_sample_and_cache_copy():
+    phases = []
+
+    def observe(name, run):
+        phases.append(name)
+        return run()
+
+    steps = list(Engine(CountingModel(), ByteTokenizer()).generate_steps(
+        [261, 72], num_samples=2, max_tokens=2, temperature=0.0,
+        phase_observer=observe,
+    ))
+    assert len(steps) == 2
+    assert phases == ["prefill", "first_sample", "cache_replication"]

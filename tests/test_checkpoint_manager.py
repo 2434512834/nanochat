@@ -49,6 +49,32 @@ def save(directory, step, tokenizer, *, optimizer=None, weights=None):
     checkpoint_manager.save_checkpoint(directory, step, weights, optimizer, metadata, tokenizer=tokenizer)
 
 
+def test_checkpoint_labels_share_verified_steps_without_removing_history(tmp_path):
+    tokenizer = make_tokenizer()
+    metric = {"name": "val_bpb", "value": 1.0, "direction": "min",
+              "protocol": {"split": "dev", "version": 1}}
+    save(tmp_path, 1, tokenizer)
+    labels = checkpoint_manager.publish_checkpoint_labels(
+        tmp_path, 1, best_metric=metric, require_optimizer=False,
+    )
+    assert labels["latest"]["step"] == labels["best"]["step"] == 1
+    save(tmp_path, 2, tokenizer)
+    labels = checkpoint_manager.publish_checkpoint_labels(
+        tmp_path, 2, final=True, require_optimizer=False,
+    )
+    assert labels["latest"]["step"] == labels["final"]["step"] == 2
+    assert labels["best"]["step"] == 1
+    assert (tmp_path / "model_000001.pt").exists()
+    with pytest.raises(checkpoint_manager.CheckpointError, match="protocol differs"):
+        checkpoint_manager.publish_checkpoint_labels(
+            tmp_path, 2, best_metric={**metric, "protocol": {"split": "test"}},
+            require_optimizer=False,
+        )
+    (tmp_path / "model_000002.pt").write_bytes(b"corrupt")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="do not match"):
+        checkpoint_manager.publish_checkpoint_labels(tmp_path, 2, require_optimizer=False)
+
+
 @pytest.mark.parametrize("device_type", [
     "cpu",
     pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")),
@@ -57,6 +83,9 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     config = GPTConfig(sequence_len=8, vocab_size=64, n_layer=1, n_head=1, n_kv_head=1, n_embd=32, window_pattern="L")
     with torch.device(device_type):
         reference = GPT(config)
+        rotary_reference = (reference if device_type != "cpu" else GPT(
+            GPTConfig(**(asdict(config) | {"compute_dtype": "float32"}))
+        ))
     device = reference.get_device()
     weights = reference.state_dict()
     weights.pop("resid_lambdas")
@@ -85,8 +114,8 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     torch.testing.assert_close(model.transformer.wte.weight, embedding.float() if device_type == "cpu" else embedding)
     torch.testing.assert_close(model.resid_lambdas, torch.ones_like(reference.resid_lambdas))
     torch.testing.assert_close(model.x0_lambdas, torch.zeros_like(reference.x0_lambdas))
-    torch.testing.assert_close(model.cos, reference.cos, atol=0, rtol=0)
-    torch.testing.assert_close(model.sin, reference.sin, atol=0, rtol=0)
+    torch.testing.assert_close(model.cos, rotary_reference.cos, atol=0, rtol=0)
+    torch.testing.assert_close(model.sin, rotary_reference.sin, atol=0, rtol=0)
     assert {"cos", "sin"}.isdisjoint(model.state_dict())
 
 
@@ -448,6 +477,38 @@ def test_checkpoint_disk_preflight_rejects_before_writing_step_files(tmp_path, m
     assert not list(tmp_path.glob("model_*.pt"))
     assert not list(tmp_path.glob("optim_*.pt"))
     assert not list(tmp_path.glob("meta_*.json"))
+
+
+def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_path):
+    run_root = tmp_path / "run"
+    directory = run_root / "base_checkpoints" / "small"
+    tokenizer = make_tokenizer()
+    for step in (1, 2, 3, 4):
+        checkpoint_manager.save_checkpoint(
+            directory, step, {"weight": torch.tensor(step)}, {"step": step},
+            {"model_config": asdict(small_config(tokenizer)),
+             "dataloader": {"states": [{"config": {"rank": 0, "world_size": 1}}]}},
+            tokenizer=tokenizer,
+        )
+    metric = {"name": "val_bpb", "value": 1.0, "direction": "min",
+              "protocol": {"split": "dev", "version": 1}}
+    checkpoint_manager.publish_checkpoint_labels(directory, 1, best_metric=metric)
+    checkpoint_manager.publish_checkpoint_labels(directory, 4, final=True)
+    first = json.loads((directory / "meta_000002.json").read_text(encoding="utf-8"))
+    downstream = run_root / "chatsft_checkpoints" / "small"
+    downstream.mkdir(parents=True)
+    (downstream / "meta_000001.json").write_text(
+        json.dumps({"source_checkpoint_id": first["checkpoint_id"]}), encoding="utf-8",
+    )
+    before = sorted(path.relative_to(run_root) for path in run_root.rglob("*"))
+    plan = checkpoint_manager.plan_checkpoint_retention(
+        directory, run_root=run_root, keep_recent=1, future_versions=2,
+    )
+    after = sorted(path.relative_to(run_root) for path in run_root.rglob("*"))
+    assert before == after and plan["dry_run"] is True
+    assert {row["step"] for row in plan["entries"] if row["eligible_for_manual_cleanup"]} == {3}
+    assert plan["future_bytes"] == 2 * plan["estimated_version_bytes"]
+    assert plan["eligible_bytes"] == plan["entries"][2]["bytes"]
 
 
 def test_misassigned_rank_data_state_is_not_selected_for_resume(tmp_path):

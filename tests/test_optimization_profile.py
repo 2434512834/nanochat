@@ -59,6 +59,25 @@ def test_profiler_trace_covers_successful_optimizer_steps(tmp_path):
     assert "Optimizer.step" in (tmp_path / "operators.txt").read_text()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_profiler_trace_covers_real_cuda_updates(tmp_path):
+    profiler = TrainingStepProfiler(tmp_path, active_steps=1, use_cuda=True)
+    weight = torch.nn.Parameter(torch.ones(32, device="cuda"))
+    optimizer = torch.optim.SGD([weight], lr=0.01)
+    profiler.start()
+    for _ in range(2):
+        loss = weight.square().sum()
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        profiler.step()
+    profiler.close()
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["cuda"] is True
+    assert summary["trace_saved"] is True
+    assert (tmp_path / "trace.json").stat().st_size > 0
+
+
 def test_event_summary_separates_steady_step_and_end_to_end_time(tmp_path):
     path = tmp_path / "events.jsonl"
     rows = [

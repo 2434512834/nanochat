@@ -21,7 +21,8 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from nanochat.common import COMPUTE_DTYPE
+from nanochat.common import (COMPUTE_DTYPE, compute_dtype_from_name,
+                             compute_dtype_name, resolve_precision_policy)
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_config import accumulation_plan
@@ -58,6 +59,7 @@ def build_candidate(
     ffn_ratio: Fraction, ffn_align: int,
     long_window: int | None = None, short_window: int | None = None,
     embedding_precision: str = "A",
+    compute_dtype: str | None = None,
 ) -> tuple[GPTConfig, dict]:
     if min(depth, aspect_ratio, head_dim, vocab_size, sequence_len) <= 0:
         raise ValueError("all model dimensions must be positive")
@@ -73,6 +75,8 @@ def build_candidate(
         raise ValueError("window_pattern must contain only S and L")
     if embedding_precision not in ("A", "B", "C"):
         raise ValueError("embedding_precision must be A, B, or C")
+    compute_dtype = compute_dtype or compute_dtype_name(COMPUTE_DTYPE)
+    compute_dtype_from_name(compute_dtype)
 
     n_embd = ((depth * aspect_ratio + head_dim - 1) // head_dim) * head_dim
     if n_embd < 24:
@@ -88,6 +92,7 @@ def build_candidate(
         sequence_len=sequence_len, vocab_size=vocab_size, n_layer=depth,
         n_head=n_head, n_kv_head=n_kv_head, n_embd=n_embd,
         window_pattern=window_pattern,
+        compute_dtype=compute_dtype,
     )
     config_fields = {field.name for field in fields(GPTConfig)}
     if "ffn_hidden_dim" in config_fields:
@@ -136,7 +141,7 @@ def build_candidate(
             "note": "Base derives weight decay and schedule from candidate-specific parameter counts; "
                     "record their realized values before comparing quality.",
         },
-        "compute_dtype": str(COMPUTE_DTYPE),
+        "compute_dtype": str(compute_dtype_from_name(compute_dtype)),
         "model_config": asdict(config),
     }
     return config, report
@@ -287,10 +292,10 @@ def preflight_with_auto_fallback(spec: dict, *, world_size: int, timeout_seconds
                       if rank.get("status") != "ok"}
     resolved = {rank.get("resolved_backend") for rank in primary["rank_reports"]
                 if rank.get("resolved_backend")}
-    retryable = primary["kind"] in {"cuda_runtime", "runtime", "process_exit", "missing_report", "timeout"}
+    retryable = (primary["kind"] in {"cuda_runtime", "runtime", "process_exit", "missing_report", "timeout"}
+                 or (primary["kind"] == "oom" and "attention_resolve" in failure_stages))
     runtime_stage = bool(failure_stages & {"attention_resolve", "compile", "warmup_update", "steady_update"})
-    if (spec["attention_backend"] == "auto" and not spec.get("independent_documents")
-            and primary["status"] != "ok" and retryable and
+    if (spec["attention_backend"] == "auto" and primary["status"] != "ok" and retryable and
             (runtime_stage or primary["kind"] in {"process_exit", "missing_report", "timeout"})
             and resolved != {"sdpa"}):
         fallback = {**spec, "attention_backend": "sdpa"}
@@ -299,15 +304,24 @@ def preflight_with_auto_fallback(spec: dict, *, world_size: int, timeout_seconds
     selected = attempts[-1]
     actual_backends = {rank.get("resolved_backend") for rank in selected["rank_reports"]
                        if rank.get("resolved_backend")}
+    effective_backends = {
+        rank.get("effective_training_backend", rank.get("resolved_backend"))
+        for rank in selected["rank_reports"]
+        if rank.get("effective_training_backend", rank.get("resolved_backend"))
+    }
     selected_backend = (next(iter(actual_backends)) if len(actual_backends) == 1
                         else "mixed" if actual_backends else None)
-    backend_mismatch = selected["status"] == "ok" and len(actual_backends) != 1
+    effective_backend = (next(iter(effective_backends)) if len(effective_backends) == 1
+                         else "mixed" if effective_backends else None)
+    backend_mismatch = (selected["status"] == "ok"
+                        and (len(actual_backends) != 1 or len(effective_backends) != 1))
     selected_status = "error" if backend_mismatch else selected["status"]
     margin = assess_memory_margin({**selected, "status": selected_status}, reserve_mib=reserve_mib,
                                   reserve_fraction=reserve_fraction)
     return {"status": selected_status, "batch_size": spec["batch_size"],
             "requested_backend": spec["attention_backend"],
             "selected_backend": selected_backend,
+            "effective_training_backend": effective_backend,
             "failure_kind": "backend_mismatch" if backend_mismatch else selected.get("kind"),
             "configuration": spec, "attempts": attempts, "memory_margin": margin}
 
@@ -319,7 +333,9 @@ def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
                   optimizer: dict | None = None, warmup_updates: int = 2,
                   steady_updates: int = 2, world_size: int = 1,
                   timeout_seconds: float = 900, reserve_mib: float = 512,
-                  reserve_fraction: float = 0.1) -> dict:
+                  reserve_fraction: float = 0.1,
+                  precision_policy: dict | None = None,
+                  max_grad_norm: float | None = None) -> dict:
     """Isolated synthetic-update probe; formal training RNG and data stay untouched."""
     if batch_size <= 0 or grad_accum_steps <= 0 or model_seed < 0:
         raise ValueError("batch_size/grad_accum_steps must be positive and model_seed nonnegative")
@@ -329,6 +345,8 @@ def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
         raise ValueError("world size, timeout, or memory reserve is invalid")
     if attention_backend not in ATTENTION_BACKENDS or fp8_recipe != "tensorwise":
         raise ValueError("unsupported attention backend or FP8 recipe")
+    if max_grad_norm is not None and (not math.isfinite(max_grad_norm) or max_grad_norm <= 0):
+        raise ValueError("max_grad_norm must be positive and finite")
     optimizer = optimizer or {
         "embedding_lr": 0.3, "unembedding_lr": 0.008, "scalar_lr": 0.5,
         "matrix_lr": 0.02, "weight_decay": 0.28,
@@ -341,11 +359,69 @@ def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
         "reset_document_positions": reset_document_positions,
         "optimizer": optimizer, "warmup_updates": warmup_updates,
         "steady_updates": steady_updates,
+        "precision_policy": precision_policy,
+        "max_grad_norm": max_grad_norm,
     }
     return preflight_with_auto_fallback(
         spec, world_size=world_size, timeout_seconds=timeout_seconds,
         reserve_mib=reserve_mib, reserve_fraction=reserve_fraction,
     )
+
+
+def recommended_preflight_trial(trials: list[dict]) -> tuple[int, dict] | None:
+    """Keep Batch size and resolved backend from one admitted trial."""
+    admitted = [
+        (index, trial) for index, trial in enumerate(trials)
+        if (trial.get("status") == "ok"
+            and trial.get("memory_margin", {}).get("admitted") is True
+            and trial.get("configuration", {}).get("compile_model") is True
+            and trial.get("selected_backend") in ATTENTION_BACKENDS
+            and trial["selected_backend"] != "auto")
+    ]
+    return max(admitted, key=lambda item: item[1]["batch_size"]) if admitted else None
+
+
+def base_cli_preflight_args(args, *, depth: int, aspect_ratio: int,
+                            head_dim: int, trial: dict, sequence_len: int) -> list[str]:
+    """Return argv tokens that bind Base to the admitted probe configuration."""
+    batch_size = trial["batch_size"]
+    grad_accum_steps = trial["configuration"]["grad_accum_steps"]
+    total_batch_size = batch_size * sequence_len * args.nproc_per_node * grad_accum_steps
+    result = [
+        f"--depth={depth}", f"--aspect-ratio={aspect_ratio}",
+        f"--head-dim={head_dim}", f"--max-seq-len={sequence_len}",
+        f"--attention={args.attention}", f"--window-pattern={args.window_pattern}",
+        f"--ffn-expansion={float(args.ffn_ratio)}", f"--ffn-align={args.ffn_align}",
+        f"--embedding-precision={args.embedding_precision}",
+        f"--device-batch-size={batch_size}",
+        f"--total-batch-size={total_batch_size}",
+        f"--attention-backend={trial['selected_backend']}",
+        f"--model-seed={args.model_seed}",
+        f"--data-shuffle-seed={args.data_shuffle_seed}",
+        f"--embedding-lr={args.embedding_lr}",
+        f"--unembedding-lr={args.unembedding_lr}",
+        f"--scalar-lr={args.scalar_lr}", f"--matrix-lr={args.matrix_lr}",
+        f"--weight-decay={args.weight_decay}",
+    ]
+    if args.long_window is not None:
+        result.append(f"--long-window={args.long_window}")
+    if args.short_window is not None:
+        result.append(f"--short-window={args.short_window}")
+    if args.independent_documents:
+        result.append("--independent-documents")
+    if args.reset_document_positions:
+        result.append("--reset-document-positions")
+    if args.fp8:
+        result.extend(("--fp8", f"--fp8-recipe={args.fp8_recipe}"))
+    compute_dtype = trial["configuration"].get("model_config", {}).get("compute_dtype")
+    compute_dtype = compute_dtype or getattr(args, "compute_dtype", None)
+    if compute_dtype is not None:
+        result.append(f"--compute-dtype={compute_dtype}")
+    if (trial["configuration"].get("precision_policy") or {}).get("strict_fp32"):
+        result.append("--strict-fp32")
+    if trial["configuration"].get("max_grad_norm") is not None:
+        result.append(f"--max-grad-norm={trial['configuration']['max_grad_norm']}")
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -364,6 +440,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ffn-ratio", type=Fraction, default=Fraction(4, 1))
     parser.add_argument("--ffn-align", type=int, default=128)
     parser.add_argument("--embedding-precision", choices=("A", "B", "C"), default="A")
+    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None)
+    parser.add_argument("--strict-fp32", action="store_true")
+    parser.add_argument("--max-grad-norm", type=float,
+                        help="global norm clipping threshold after gradient reduction")
     parser.add_argument("--model-seed", type=int, default=42)
     parser.add_argument("--data-shuffle-seed", type=int, default=42)
     parser.add_argument("--gpu-preflight", action="store_true")
@@ -402,8 +482,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Batch, process count, update counts, reserve, or timeout is invalid")
     if args.total_batch_size is not None and args.total_batch_size <= 0:
         parser.error("--total-batch-size must be positive")
+    if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm)
+                                           or args.max_grad_norm <= 0):
+        parser.error("--max-grad-norm must be positive and finite")
     if args.gpu_preflight and torch.cuda.device_count() < args.nproc_per_node:
         parser.error(f"--nproc-per-node={args.nproc_per_node} exceeds visible CUDA devices")
+    try:
+        target_device = torch.device("cuda:0" if args.gpu_preflight else "cpu")
+        precision = resolve_precision_policy(target_device, args.compute_dtype,
+                                             strict_fp32=args.strict_fp32)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
 
     requested = [(args.depth, args.aspect_ratio, args.head_dim)]
     requested.extend(parse_candidate(candidate) for candidate in args.candidate)
@@ -425,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
             ffn_align=args.ffn_align, long_window=args.long_window,
             short_window=args.short_window,
             embedding_precision=args.embedding_precision,
+            compute_dtype=precision.dtype_name,
         )
         identity = tuple(sorted(asdict(config).items()))
         if identity in seen:
@@ -434,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             "model_seed": args.model_seed,
             "data_shuffle_seed": args.data_shuffle_seed,
         }
+        report["precision_policy"] = precision.as_dict()
         if args.gpu_preflight:
             trials = []
             for batch_size in batch_candidates:
@@ -458,13 +549,44 @@ def main(argv: list[str] | None = None) -> int:
                     steady_updates=args.steady_updates, world_size=args.nproc_per_node,
                     timeout_seconds=args.timeout_seconds,
                     reserve_mib=args.reserve_mib, reserve_fraction=args.reserve_fraction,
+                    precision_policy=precision.as_dict(),
+                    max_grad_norm=args.max_grad_norm,
                 ))
-            admitted = [trial["batch_size"] for trial in trials
-                        if trial["status"] == "ok" and trial["memory_margin"]["admitted"]]
+            selected = recommended_preflight_trial(trials)
+            recommendation = None
+            if selected is not None:
+                trial_index, trial = selected
+                recommended_batch = trial["batch_size"]
+                recommended_backend = trial["selected_backend"]
+                recommended_accum = trial["configuration"]["grad_accum_steps"]
+                recommendation = {
+                    "trial_index": trial_index,
+                    "device_batch_size": recommended_batch,
+                    "attention_backend": recommended_backend,
+                    "effective_training_backend": trial["effective_training_backend"],
+                    "grad_accum_steps": recommended_accum,
+                    "total_batch_size": (recommended_batch * config.sequence_len
+                                         * args.nproc_per_node * recommended_accum),
+                    "base_cli_args": base_cli_preflight_args(
+                        args, depth=depth, aspect_ratio=aspect_ratio,
+                        head_dim=head_dim, trial=trial,
+                        sequence_len=config.sequence_len,
+                    ),
+                    "expected_model_config": asdict(config),
+                    "scope": "memory_and_backend_preflight",
+                }
             report["gpu_preflight"] = {
                 "world_size": args.nproc_per_node,
                 "requested_batch_sizes": batch_candidates,
-                "recommended_device_batch_size": max(admitted) if admitted else None,
+                "recommended_device_batch_size": (
+                    recommendation["device_batch_size"] if recommendation else None),
+                "recommended_attention_backend": (
+                    recommendation["attention_backend"] if recommendation else None),
+                "recommended_effective_training_backend": (
+                    recommendation["effective_training_backend"] if recommendation else None),
+                "recommended_base_cli_args": (
+                    recommendation["base_cli_args"] if recommendation else None),
+                "recommendation": recommendation,
                 "reserve_mib": args.reserve_mib,
                 "reserve_fraction": args.reserve_fraction,
                 "trials": trials,

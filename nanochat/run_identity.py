@@ -25,8 +25,9 @@ import torch
 SOURCE_DIRS = ("nanochat", "scripts", "tasks", "data/parquet")
 SOURCE_SUFFIXES = {".py"}
 SOURCE_ROOT_FILES = ("pyproject.toml",)
+SOURCE_ADDITIONAL_FILES = ("data/cli.py", "data/verifiable_tasks.py", "runs/4060.sh")
 ENVIRONMENT_KEYS = (
-    "CUDA_VISIBLE_DEVICES", "NANOCHAT_DTYPE", "NANOCHAT_ATTENTION_BACKEND",
+    "CUDA_VISIBLE_DEVICES", "NANOCHAT_DTYPE", "NANOCHAT_RUN_ID", "NANOCHAT_ATTENTION_BACKEND",
     "NANOCHAT_OFFLINE", "HF_HUB_OFFLINE", "WANDB_MODE",
 )
 ACTUAL_CONFIG_KEYS = (
@@ -54,6 +55,10 @@ def _source_files(root: Path) -> list[tuple[str, Path]]:
                 continue
             files.append((relative.as_posix(), path))
     for name in SOURCE_ROOT_FILES:
+        path = root / name
+        if path.is_file() and not path.is_symlink():
+            files.append((name, path))
+    for name in SOURCE_ADDITIONAL_FILES:
         path = root / name
         if path.is_file() and not path.is_symlink():
             files.append((name, path))
@@ -163,7 +168,7 @@ class RunRecorder:
                  source_checkpoint: dict | None = None, topology: list[dict] | None = None):
         if phase not in {"base", "sft", "rl", "eval"}:
             raise ValueError(f"invalid run phase {phase!r}")
-        self.run_id = run_id or uuid4().hex
+        self.run_id = run_id or os.environ.get("NANOCHAT_RUN_ID") or uuid4().hex
         if not re.fullmatch(r"[0-9a-f]{32}", self.run_id):
             raise ValueError("run_id must be a lowercase UUID hex string")
         self.attempt_id = uuid4().hex
@@ -189,6 +194,11 @@ class RunRecorder:
             "source_fingerprint": source["sha256"],
             "source_files": source["files"],
             "source_snapshot": "source.tar.gz",
+            "dependency_lock_sha256": (
+                hashlib.sha256((source_root / "uv.lock").read_bytes()).hexdigest()
+                if (source_root / "uv.lock").is_file() and not (source_root / "uv.lock").is_symlink()
+                else None
+            ),
             "environment": {
                 "python": platform.python_version(),
                 "torch": torch.__version__,

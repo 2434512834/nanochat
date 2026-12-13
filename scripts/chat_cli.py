@@ -29,6 +29,7 @@ parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag
 parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
 parser.add_argument('--allow-unverified-tokenizer', action='store_true', help='Allow a legacy checkpoint with no verified tokenizer binding')
 parser.add_argument('-p', '--prompt', type=str, default='', help='Prompt the model, get a single response back')
+parser.add_argument('--system', type=str, default='', help='Optional system instruction for the first turn')
 parser.add_argument('-t', '--temperature', type=float, default=0.6, help='Temperature for generation')
 parser.add_argument('-k', '--top-k', type=int, default=50, help='Top-k sampling parameter')
 parser.add_argument('-m', '--max-new-tokens', type=int, default=256, help='Maximum assistant tokens per response')
@@ -47,10 +48,8 @@ model, tokenizer, meta = load_model(
     allow_unverified_tokenizer=args.allow_unverified_tokenizer,
 )
 
-# Special tokens for the chat state machine
-bos = tokenizer.get_bos_token_id()
-user_start, user_end = tokenizer.encode_special("<|user_start|>"), tokenizer.encode_special("<|user_end|>")
-assistant_start, assistant_end = tokenizer.encode_special("<|assistant_start|>"), tokenizer.encode_special("<|assistant_end|>")
+# Special token needed when a length-limited turn is closed for later turns.
+assistant_end = tokenizer.encode_special("<|assistant_end|>")
 
 # Create Engine for efficient generation
 engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
@@ -61,7 +60,7 @@ print("Type 'quit' or 'exit' to end the conversation")
 print("Type 'clear' to start a new conversation")
 print("-" * 50)
 
-conversation_tokens = [bos]
+conversation_tokens = None
 
 while True:
 
@@ -82,15 +81,19 @@ while True:
         break
 
     if user_input.lower() == 'clear':
-        conversation_tokens = [bos]
+        conversation_tokens = None
         print("Conversation cleared.")
+        if args.prompt:
+            break
         continue
 
     if not user_input:
         continue
 
     # Build the next turn separately so a refused request cannot corrupt history.
-    candidate_tokens = [*conversation_tokens, user_start, *tokenizer.encode(user_input), user_end, assistant_start]
+    candidate_tokens = tokenizer.render_next_turn(
+        user_input, history_tokens=conversation_tokens, system_text=args.system,
+    )
     generate_kwargs = {
         "num_samples": 1,
         "max_tokens": args.max_new_tokens,

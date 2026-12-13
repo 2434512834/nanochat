@@ -17,7 +17,7 @@ import sqlite3
 from itertools import zip_longest
 from pathlib import Path
 
-from nanochat.mix_calibration import calibrate_mixture
+from nanochat.mix_calibration import calibrate_mixture, sampling_recipe
 
 
 def _read_json_mapping(path: str) -> dict:
@@ -110,6 +110,10 @@ def main(argv=None) -> int:
     parser.add_argument("--min-weight", type=float, default=0.25)
     parser.add_argument("--max-weight", type=float, default=4.0)
     parser.add_argument("--repeat-threshold", type=float, default=4.0)
+    parser.add_argument("--recipe-output", type=Path, help="Write a new task sampling recipe")
+    parser.add_argument("--source-fingerprint", help="Training data identity required for a recipe")
+    parser.add_argument("--recipe-seed", type=int, default=42)
+    parser.add_argument("--max-exposures", type=int, default=4)
     args = parser.parse_args(argv)
     try:
         targets = _read_json_mapping(args.targets_json)
@@ -120,11 +124,23 @@ def main(argv=None) -> int:
             counts, exposures, unique = counts_from_audit(args.audit_db, args.field)
         else:
             counts = _read_json_mapping(args.counts_json)
-        report = calibrate_mixture(
+        calibration = calibrate_mixture(
             counts, targets, min_weight=args.min_weight, max_weight=args.max_weight,
             exposure_counts=exposures, unique_samples=unique,
             repeat_threshold=args.repeat_threshold,
-        ).as_report()
+        )
+        report = calibration.as_report()
+        if args.recipe_output:
+            if args.field != "task" or not args.source_fingerprint:
+                raise ValueError("recipe output requires --field task and --source-fingerprint")
+            recipe = sampling_recipe(calibration, field="task", source_fingerprint=args.source_fingerprint,
+                                     seed=args.recipe_seed, max_exposures=args.max_exposures)
+            with args.recipe_output.open("x", encoding="utf-8") as stream:
+                json.dump(recipe, stream, ensure_ascii=False, indent=2, sort_keys=True)
+                stream.write("\n")
+            report["recipe_output"] = str(args.recipe_output.resolve())
+            report["recipe_sha256"] = recipe["recipe_sha256"]
+            report["status"] = "recipe_exported"
     except (OSError, sqlite3.DatabaseError, TypeError, ValueError) as error:
         parser.error(str(error))
     report["grouping"] = args.field

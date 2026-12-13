@@ -196,6 +196,31 @@ def test_chunked_and_single_token_cached_logits_match_full_sequence(model):
 
 
 @torch.inference_mode()
+def test_chunked_cache_state_matches_each_full_prefix_across_short_window(model):
+    model.window_sizes = [(2, 0), (2, 0), (8, 0)]
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    full_logits = model(ids)
+    chunk_cache = make_cache(model)
+    start = 0
+    for length in (3, 3, 2):
+        end = start + length
+        logits = model(ids[:, start:end], kv_cache=chunk_cache)
+        prefix_cache = make_cache(model)
+        prefix_logits = model(ids[:, :end], kv_cache=prefix_cache)
+        assert chunk_cache.get_pos() == prefix_cache.get_pos() == end
+        torch.testing.assert_close(chunk_cache.k_cache[:, :, :end],
+                                   prefix_cache.k_cache[:, :, :end], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(chunk_cache.v_cache[:, :, :end],
+                                   prefix_cache.v_cache[:, :, :end], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(chunk_cache.prev_embedding, prefix_cache.prev_embedding,
+                                   atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(logits[:, -1:], prefix_logits[:, -1:], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(logits[:, -1:], full_logits[:, end - 1:end],
+                                   atol=1e-5, rtol=1e-5)
+        start = end
+
+
+@torch.inference_mode()
 def test_last_logits_projects_only_the_final_position(model, monkeypatch):
     ids = torch.tensor([[1, 2, 3, 4, 5]])
     expected = model(ids)[:, -1:, :]

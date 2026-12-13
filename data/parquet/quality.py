@@ -195,17 +195,133 @@ def near_duplicate_review(
             }) + "\n")
     report = {
         "method": "character-5gram-jaccard-experimental",
+        "source_manifest_sha256": sha256_file(directory / "manifest.json"),
         "threshold": threshold, "compared_documents": len(documents),
         "skipped_short": skipped_short, "skipped_long": skipped_long,
         "candidate_pairs": candidates, "review_pairs": len(top_pairs),
         "review_truncated": candidates > len(top_pairs),
         "auto_removed": 0, "manual_review_required": True,
         "review_file": "near_duplicate_review.jsonl",
+        "review_candidates_sha256": sha256_file(directory / "near_duplicate_review.jsonl"),
     }
     (directory / "near_duplicate_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
     )
     return report
+
+
+def audit_split_contamination(
+    dataset_dir: str | Path, *, review_file: str | Path | None = None,
+) -> dict:
+    """Audit exact and reviewed near duplicates against a verified split manifest.
+
+    A near-duplicate pilot is deliberately incomplete when it skipped documents
+    or truncated candidate pairs. Such a report cannot certify its split.
+    Review labels are kept separately from the immutable candidate report.
+    """
+    import pyarrow.parquet as pq
+
+    directory = Path(dataset_dir).resolve()
+    verify_manifest(directory)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    fingerprint = sha256_file(manifest_path)
+    exact = manifest.get("quality_report", {}).get("exact_duplicates", {}).get("cross_split", 0)
+    if type(exact) is not int or exact < 0:
+        raise ValueError("manifest has invalid exact cross-split audit")
+
+    # Optional group_id binds a complete source document, dialogue or question
+    # family. No group identity is inferred from matching answers alone.
+    groups: dict[str, str] = {}
+    group_conflicts: set[str] = set()
+    group_rows = 0
+    group_rows_total = 0
+    group_columns_missing = []
+    for split, info in manifest["splits"].items():
+        for shard in info["shards"]:
+            parquet = pq.ParquetFile(directory / shard)
+            if "group_id" not in parquet.schema_arrow.names:
+                group_columns_missing.append(shard)
+                continue
+            for batch in parquet.iter_batches(batch_size=4096, columns=["group_id"]):
+                for group_id in batch.column(0).to_pylist():
+                    group_rows_total += 1
+                    if not group_id:
+                        continue
+                    group_rows += 1
+                    previous = groups.setdefault(str(group_id), split)
+                    if previous != split:
+                        group_conflicts.add(str(group_id))
+
+    near_report_path = directory / "near_duplicate_report.json"
+    near_available = near_report_path.is_file()
+    candidates: dict[tuple[str, str], dict] = {}
+    near_report = None
+    if near_available:
+        near_report = json.loads(near_report_path.read_text(encoding="utf-8"))
+        if near_report.get("source_manifest_sha256") != fingerprint:
+            raise ValueError("near-duplicate report is stale for this dataset manifest")
+        candidate_path = directory / near_report.get("review_file", "")
+        if not candidate_path.is_file() or sha256_file(candidate_path) != near_report.get("review_candidates_sha256"):
+            raise ValueError("near-duplicate candidate file does not match its report")
+        for line in candidate_path.read_text(encoding="utf-8").splitlines():
+            candidate = json.loads(line)
+            if not candidate["cross_split"]:
+                continue
+            key = (candidate["first_sample_id"], candidate["second_sample_id"])
+            if key in candidates:
+                raise ValueError("near-duplicate report repeats a candidate pair")
+            candidates[key] = candidate
+
+    decisions: dict[tuple[str, str], str] = {}
+    review_hash = None
+    if review_file is not None:
+        if not near_available:
+            raise ValueError("run near-duplicates before supplying human review labels")
+        review_path = Path(review_file).resolve()
+        if review_path == (directory / near_report["review_file"]).resolve():
+            raise ValueError("keep human review labels separate from generated candidates")
+        review_hash = sha256_file(review_path)
+        for line in review_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            key = (row.get("first_sample_id"), row.get("second_sample_id"))
+            if key not in candidates or key in decisions:
+                raise ValueError(f"unknown or duplicate near-duplicate review pair: {key}")
+            decision = row.get("decision")
+            if decision not in ("distinct", "leakage"):
+                raise ValueError("review decision must be 'distinct' or 'leakage'")
+            decisions[key] = decision
+    reviewed_distinct = sum(value == "distinct" for value in decisions.values())
+    reviewed_leakage = sum(value == "leakage" for value in decisions.values())
+    pending = len(candidates) - len(decisions)
+    group_audit_available = bool(group_rows) and group_rows == group_rows_total and not group_columns_missing
+    near_scope_complete = bool(
+        near_report is not None
+        and not near_report.get("review_truncated")
+        and near_report.get("skipped_short") == 0
+        and near_report.get("skipped_long") == 0
+    )
+    failed = bool(exact or group_conflicts or reviewed_leakage)
+    status = "fail" if failed else ("pass" if near_scope_complete and group_audit_available and pending == 0 else "needs_review")
+    return {
+        "schema_version": 1,
+        "dataset": manifest["name"],
+        "source_manifest_sha256": fingerprint,
+        "exact_cross_split_count": exact,
+        "group_cross_split_count": len(group_conflicts),
+        "group_audit_available": group_audit_available,
+        "near_cross_split_candidates": len(candidates),
+        "near_reviewed_distinct": reviewed_distinct,
+        "near_reviewed_leakage": reviewed_leakage,
+        "near_pending_review": pending,
+        "near_scope_complete": near_scope_complete,
+        "near_report_sha256": sha256_file(near_report_path) if near_available else None,
+        "review_sha256": review_hash,
+        "status": status,
+        "passed": status == "pass",
+    }
 
 
 def sample_quality_review(

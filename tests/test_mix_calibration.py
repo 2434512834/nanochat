@@ -4,7 +4,10 @@ from fractions import Fraction
 import pytest
 
 from nanochat.exposure_audit import ExposureAudit, rank_database_path
-from nanochat.mix_calibration import calibrate_mixture
+from nanochat.mix_calibration import (
+    calibrate_mixture, normalized_content_hash, sampling_recipe, summarize_content_exposures,
+    validate_sampling_recipe, weighted_index_map,
+)
 from scripts.mix_calibration import counts_from_audit, main
 
 
@@ -100,3 +103,51 @@ def test_cli_reads_committed_base_checkpoint_counts(tmp_path, capsys):
     assert report["total_supervised_tokens"] == 100
     assert report["proposed_multipliers"]["code"] == 2.5
     assert report["status"] == "advisory_only"
+
+
+def test_frozen_recipe_applies_deterministically_with_physical_cap(tmp_path, capsys):
+    result = calibrate_mixture({"A": 20, "B": 10}, {"A": 0.5, "B": 0.5},
+                               min_weight=0, max_weight=4)
+    recipe = sampling_recipe(result, field="task", source_fingerprint="dataset-hash", seed=17)
+    mapping = weighted_index_map([10, 5], ["A", "B"], recipe, source_fingerprint="dataset-hash")
+    assert mapping == weighted_index_map([10, 5], ["A", "B"], recipe, source_fingerprint="dataset-hash")
+    assert len(mapping) == 16
+    assert max(mapping.count(pair) for pair in set(mapping)) <= recipe["max_exposures"]
+    with pytest.raises(ValueError, match="content-cluster cap"):
+        weighted_index_map([10, 5], ["A", "B"], recipe, source_fingerprint="dataset-hash",
+                           cluster_ids=[[f"a{i}" for i in range(10)], ["same"] * 5])
+    with pytest.raises(ValueError, match="does not match"):
+        weighted_index_map([10, 5], ["A", "B"], recipe, source_fingerprint="changed")
+    recipe["weights"]["A"] = 100.0
+    with pytest.raises(ValueError, match="identity"):
+        validate_sampling_recipe(recipe, field="task", source_fingerprint="dataset-hash")
+
+    counts = tmp_path / "counts.json"
+    targets = tmp_path / "targets.json"
+    output = tmp_path / "recipe.json"
+    counts.write_text(json.dumps({"A": 20, "B": 10}), encoding="utf-8")
+    targets.write_text(json.dumps({"A": 0.5, "B": 0.5}), encoding="utf-8")
+    assert main(["--counts-json", str(counts), "--targets-json", str(targets), "--field", "task",
+                 "--recipe-output", str(output), "--source-fingerprint", "dataset-hash"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "recipe_exported"
+    assert json.loads(output.read_text())["recipe_sha256"]
+
+
+def test_content_exposure_merges_same_conversation_not_shared_answer():
+    first = {"messages": [{"role": "user", "content": "题目 A"},
+                          {"role": "assistant", "content": "42"}]}
+    equivalent = {"messages": [{"role": "user", "content": "题目 A"},
+                               {"role": "assistant", "content": "42"}]}
+    different = {"messages": [{"role": "user", "content": "题目 B"},
+                            {"role": "assistant", "content": "42"}]}
+    assert normalized_content_hash(first) == normalized_content_hash(equivalent)
+    assert normalized_content_hash(first) != normalized_content_hash(different)
+    summary = summarize_content_exposures([
+        {"sample_id": "one", "example": first, "task": "copy", "exposures": 2, "supervised_tokens": 8},
+        {"sample_id": "two", "example": equivalent, "task": "copy", "exposures": 1, "supervised_tokens": 4},
+        {"sample_id": "three", "example": different, "task": "extract", "exposures": 1, "supervised_tokens": 4},
+    ])
+    assert summary["logical_samples"] == 3
+    assert summary["content_clusters"] == 2
+    assert summary["repeat_exposures"] == 2
+    assert summary["by_task"]["copy"]["committed_exposures"] == 3

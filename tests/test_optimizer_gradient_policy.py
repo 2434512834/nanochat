@@ -1,0 +1,122 @@
+"""Global gradient checks for the sharded MuonAdamW optimizer.
+
+Run in the project's WSL Python environment. Gloo exercises the same gradient
+ownership and collective ordering without compiling the optimizer update kernels.
+"""
+
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from nanochat.optim import MuonAdamW, NonFiniteGradientError
+
+
+def _make_optimizer(rank):
+    small = torch.nn.Parameter(torch.zeros(2))
+    large = torch.nn.Parameter(torch.zeros(1024, 1))
+    muon = [torch.nn.Parameter(torch.zeros(2, 2)) for _ in range(3)]
+    groups = [
+        dict(kind="adamw", params=[small], lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0),
+        dict(kind="adamw", params=[large], lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0),
+        dict(kind="muon", params=muon, lr=0.01, momentum=0.9, ns_steps=5, beta2=0.9, weight_decay=0.0),
+    ]
+    optimizer = MuonAdamW(groups)
+    small.grad = torch.tensor([3.0, 4.0] if rank == 0 else [5.0, 12.0])
+    large.grad = torch.full_like(large, 1.0 if rank == 0 else 2.0)
+    for i, param in enumerate(muon):
+        param.grad = torch.full_like(param, float(i + 1 + 2 * rank))
+    return optimizer, [small, large, *muon]
+
+
+def _without_fused_updates(optimizer, monkeypatch):
+    """Capture update inputs after clipping, avoiding CPU compiler warmup."""
+    captured = []
+
+    def capture_adamw(group, info, gather_list, rank, world_size):
+        for param in group["params"]:
+            captured.append(info["param_infos"][param]["grad_slice"].clone())
+
+    def capture_muon(group, info, gather_list, rank):
+        count = min(info["chunk_size"], max(0, len(group["params"]) - rank * info["chunk_size"]))
+        captured.append(info["grad_chunk"][:count].clone())
+
+    monkeypatch.setattr(optimizer, "_compute_adamw", capture_adamw)
+    monkeypatch.setattr(optimizer, "_compute_muon", capture_muon)
+    return captured
+
+
+def _distributed_worker(rank, store_path):
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store_path}", rank=rank, world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # Small AdamW: AVG [4, 8] counted once = 80.
+        # Large AdamW: AVG 1.5 over 1024 elements = 2304.
+        # Muon: AVG [2, 3, 4], each with four elements = 116.
+        # Total squared norm = 2500, hence global norm = 50.
+        for threshold, expected_coefficient in ((None, 1.0), (25.0, 0.5)):
+            optimizer, params = _make_optimizer(rank)
+            captured = _without_fused_updates(optimizer, pytest.MonkeyPatch())
+            optimizer.set_gradient_policy(threshold)
+            optimizer.step()
+            stats = optimizer.last_step_stats
+            assert stats["global_grad_norm"] == pytest.approx(50.0)
+            assert stats["clip_coefficient"] == pytest.approx(expected_coefficient)
+            assert stats["clipped"] is (threshold is not None)
+            torch.testing.assert_close(captured[0], torch.tensor([4.0, 8.0]) * expected_coefficient)
+            torch.testing.assert_close(captured[1], torch.full((512, 1), 1.5 * expected_coefficient))
+            if rank == 0:
+                torch.testing.assert_close(captured[2][0], torch.full((2, 2), 2.0 * expected_coefficient))
+                torch.testing.assert_close(captured[2][1], torch.full((2, 2), 3.0 * expected_coefficient))
+            else:
+                assert captured[2].shape == (1, 2, 2)  # padded row is excluded
+                torch.testing.assert_close(captured[2][0], torch.full((2, 2), 4.0 * expected_coefficient))
+            assert all(torch.equal(p, torch.zeros_like(p)) for p in params)
+            assert not optimizer.state
+
+        # A nonfinite value in the last Muon group must stop every rank before
+        # even the first AdamW parameter or optimizer state is changed.
+        for invalid_value in (float("nan"), float("inf")):
+            optimizer, params = _make_optimizer(rank)
+            optimizer.state[params[0]]["step"] = 7
+            optimizer._compute_adamw = lambda *args: pytest.fail("update ran before finite check")
+            optimizer._compute_muon = lambda *args: pytest.fail("update ran before finite check")
+            if rank == 1:
+                params[-1].grad[0, 0] = invalid_value
+            before = [p.detach().clone() for p in params]
+            with pytest.raises(NonFiniteGradientError):
+                optimizer.step()
+            assert optimizer.last_step_stats is None
+            assert all(torch.equal(p, old) for p, old in zip(params, before))
+            assert optimizer.state[params[0]]["step"] == 7
+            assert len(optimizer.state) == 1
+
+        # A missing gradient on just one rank must be rejected before any
+        # parameter reduction is launched, avoiding a collective mismatch.
+        optimizer, params = _make_optimizer(rank)
+        if rank == 1:
+            params[-1].grad = None
+        optimizer._reduce_adamw = lambda *args: pytest.fail("reduction ran before input check")
+        optimizer._reduce_muon = lambda *args: pytest.fail("reduction ran before input check")
+        with pytest.raises(ValueError, match="gradient"):
+            optimizer.step()
+        assert optimizer.last_step_stats is None
+        assert not optimizer.state
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_global_norm_clip_and_preupdate_rejection(tmp_path):
+    mp.spawn(_distributed_worker, args=(str(tmp_path / "optimizer-store"),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), float("inf"), True, "abc"])
+def test_invalid_clip_threshold_rejected(invalid):
+    optimizer, _ = _make_optimizer(rank=0)
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        optimizer.set_gradient_policy(invalid)
+    assert optimizer.max_grad_norm is None

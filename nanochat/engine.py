@@ -293,7 +293,7 @@ class Engine:
     @torch.inference_mode()
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
                        top_k=None, seed=42, *, prefill_observer=None,
-                       stop_on_terminal=True, enable_tools=True):
+                       phase_observer=None, stop_on_terminal=True, enable_tools=True):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -309,6 +309,8 @@ class Engine:
         temperature, top_k = validate_sampling_config(temperature, top_k)
         if prefill_observer is not None and not callable(prefill_observer):
             raise TypeError("prefill_observer must be callable")
+        if phase_observer is not None and not callable(phase_observer):
+            raise TypeError("phase_observer must be callable")
         if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
             raise TypeError("stop_on_terminal and enable_tools must be bool")
         if not stop_on_terminal and enable_tools:
@@ -322,7 +324,9 @@ class Engine:
             return
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
-        dtype = COMPUTE_DTYPE
+        dtype = getattr(self.model, "compute_dtype", None)
+        if dtype is None:
+            dtype = getattr(getattr(self.model, "cos", None), "dtype", COMPUTE_DTYPE)
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
 
@@ -356,8 +360,12 @@ class Engine:
             prefill_calls += 1
             return self.model.forward(ids, kv_cache=kv_cache_prefill, logits_mode="last")
 
-        logits = (forward_prefill() if prefill_observer is None
-                  else prefill_observer(forward_prefill))
+        def observe_phase(name, run):
+            return run() if phase_observer is None else phase_observer(name, run)
+
+        logits = observe_phase("prefill", lambda: (
+            forward_prefill() if prefill_observer is None else prefill_observer(forward_prefill)
+        ))
         if prefill_calls != 1:
             raise RuntimeError("prefill_observer must run the prompt forward exactly once")
         logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
@@ -366,6 +374,7 @@ class Engine:
         # One row state per candidate. The cache can still have fixed B while
         # completed rows are logically frozen; batch compaction is separate.
         row_states = [RowState(tokens.copy()) for _ in range(num_samples)]
+        first_iteration = True
         while any(not state.completed for state in row_states):
             active_mask = [not state.completed for state in row_states]
             sample_rows = [i for i, state in enumerate(row_states)
@@ -374,7 +383,8 @@ class Engine:
             samples = None
             if sample_rows:
                 sample_logits = logits if len(sample_rows) == num_samples else logits[sample_rows]
-                samples = sample_next_token(sample_logits, rng, temperature, top_k)
+                sample = lambda: sample_next_token(sample_logits, rng, temperature, top_k)
+                samples = observe_phase("first_sample", sample) if first_iteration else sample()
                 sampled_tokens = dict(zip(sample_rows, samples[:, 0].tolist()))
 
             # A fixed B still needs valid token ids for completed rows. Their
@@ -423,6 +433,7 @@ class Engine:
                     state.python_expr_tokens.append(next_token)
 
             next_active = [not state.completed for state in row_states]
+            first_iteration = False
             yield GenerationStep(
                 token_column, token_masks, active_mask, next_active, finish_reason,
                 [state.generated_count for state in row_states],
@@ -433,14 +444,17 @@ class Engine:
             # Sampling the first token changes no cache state. Only now do we
             # replicate the prompt prefix for candidates that will decode.
             if kv_cache_decode is None:
-                kv_cache_decode = KVCache(
-                    batch_size=num_samples,
-                    seq_len=len(tokens) + max_tokens - 1,
-                    device=device,
-                    dtype=dtype,
-                    **kv_model_kwargs,
-                )
-                kv_cache_decode.prefill(kv_cache_prefill)
+                def copy_prefill_cache():
+                    cache = KVCache(
+                        batch_size=num_samples,
+                        seq_len=len(tokens) + max_tokens - 1,
+                        device=device,
+                        dtype=dtype,
+                        **kv_model_kwargs,
+                    )
+                    cache.prefill(kv_cache_prefill)
+                    return cache
+                kv_cache_decode = observe_phase("cache_replication", copy_prefill_cache)
                 del kv_cache_prefill
             # The common path has no forced or inactive row: keep the sampled
             # token tensor on-device instead of uploading its Python copy.

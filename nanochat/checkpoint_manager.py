@@ -5,9 +5,11 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import re
+import shutil
 import stat
 from contextlib import ExitStack
 from functools import lru_cache
@@ -19,8 +21,8 @@ import torch
 import torch.distributed as dist
 from filelock import FileLock
 
-from nanochat.common import get_base_dir
-from nanochat.disk_preflight import check_free_space
+from nanochat.common import apply_precision_policy, get_base_dir, resolve_precision_policy
+from nanochat.disk_preflight import check_free_space, target_filesystem
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer, get_tokenizer
 from nanochat.common import setup_default_logging
@@ -648,7 +650,9 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, 
     return model_data, optimizer_data, meta_data
 
 
-def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None, allow_unverified_tokenizer=False):
+def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
+                allow_unverified_tokenizer=False, precision_policy=None,
+                allow_precision_change=False):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -660,15 +664,36 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None, 
     model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, step, device, allow_unverified_tokenizer=allow_unverified_tokenizer and phase == "eval",
     )
-    if device.type in {"cpu", "mps"}:
-        # Convert bfloat16 tensors to float for CPU inference
+    model_config = model_config_from_checkpoint(meta_data)
+    saved_dtype = model_config.compute_dtype
+    saved_policy = meta_data.get("precision_policy")
+    if precision_policy is None:
+        if phase == "train" and isinstance(saved_policy, dict):
+            precision_policy = resolve_precision_policy(
+                device, saved_policy.get("compute_dtype", saved_dtype),
+                strict_fp32=bool(saved_policy.get("strict_fp32", False)),
+            )
+        elif phase == "train" and saved_dtype is not None:
+            precision_policy = resolve_precision_policy(device, saved_dtype)
+        else:
+            precision_policy = resolve_precision_policy(device)
+    apply_precision_policy(precision_policy)
+    if (phase == "train" and saved_dtype is not None
+            and saved_dtype != precision_policy.dtype_name and not allow_precision_change):
+        raise _checkpoint_error(checkpoint_dir, step, "compute dtype conflicts with training resume")
+    if (phase == "train" and isinstance(saved_policy, dict) and not allow_precision_change
+            and (saved_policy.get("strict_fp32") != precision_policy.strict_fp32
+                 or saved_policy.get("tf32_enabled") != precision_policy.tf32_enabled)):
+        raise _checkpoint_error(checkpoint_dir, step, "FP32/TF32 policy conflicts with training resume")
+    model_config.compute_dtype = precision_policy.dtype_name
+    if precision_policy.dtype == torch.float32:
+        # CPU and strict-FP32 execution require full precision for stored BF16 weights.
         model_data = {
-            k: v.float() if v.dtype == torch.bfloat16 else v
+            k: v.float() if v.dtype in {torch.bfloat16, torch.float16} else v
             for k, v in model_data.items()
         }
     # Hack: fix torch compile issue, which prepends all keys with _orig_mod.
     model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
-    model_config = model_config_from_checkpoint(meta_data)
     log0(f"Building model with config: {meta_data['model_config']}")
     _patch_missing_keys(model_data, model_config, device)
     with torch.device("meta"):
@@ -678,6 +703,12 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None, 
     backend = model.configure_attention_backend(device, attention_backend)
     from nanochat.context_policy import resolve_context_policy
     model.context_policy = resolve_context_policy(model.config, meta_data)
+    meta_data["effective_precision_policy"] = precision_policy.as_dict()
+    if saved_dtype is not None and saved_dtype != precision_policy.dtype_name:
+        meta_data["precision_conversion"] = {
+            "checkpoint_compute_dtype": saved_dtype,
+            "effective_compute_dtype": precision_policy.dtype_name,
+        }
     log0(f"Attention backend: {backend}")
     # Put the model in the right training phase / mode
     if phase == "eval":
@@ -717,12 +748,16 @@ def _verify_resume_metadata(directory, step, metadata):
     data_states = metadata.get("dataloader", {}).get("states") if isinstance(metadata.get("dataloader"), dict) else None
     sft_resume = metadata.get("sft_resume")
     rank_states = sft_resume.get("rank_states") if isinstance(sft_resume, dict) else None
+    rl_resume = metadata.get("rl_resume")
+    rl_rank_states = rl_resume.get("rank_states") if isinstance(rl_resume, dict) else None
     if not any(isinstance(states, list) and len(states) == len(ranks)
                and all(isinstance(state, dict) for state in states)
-               for states in (data_states, rank_states)):
+               for states in (data_states, rank_states, rl_rank_states)):
         raise _checkpoint_error(directory, step, "resume data state does not cover every optimizer rank")
     if isinstance(sft_resume, dict) and sft_resume.get("step") != step:
         raise _checkpoint_error(directory, step, "SFT resume state belongs to a different step")
+    if isinstance(rl_resume, dict) and rl_resume.get("step") != step:
+        raise _checkpoint_error(directory, step, "RL resume state belongs to a different step")
     _check_state_rank_alignment(directory, step, metadata, ranks)
     return ranks
 
@@ -740,9 +775,11 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
 
     dataloader = metadata.get("dataloader")
     sft_resume = metadata.get("sft_resume")
+    rl_resume = metadata.get("rl_resume")
     for states in (
         dataloader.get("states") if isinstance(dataloader, dict) else None,
         sft_resume.get("rank_states") if isinstance(sft_resume, dict) else None,
+        rl_resume.get("rank_states") if isinstance(rl_resume, dict) else None,
     ):
         if states is None:
             continue
@@ -752,6 +789,8 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
             raise _checkpoint_error(directory, step, "data state does not match optimizer rank set")
     if isinstance(sft_resume, dict) and sft_resume.get("step") != step:
         raise _checkpoint_error(directory, step, "SFT resume state belongs to a different step")
+    if isinstance(rl_resume, dict) and rl_resume.get("step") != step:
+        raise _checkpoint_error(directory, step, "RL resume state belongs to a different step")
 
 
 def _verify_v1_or_legacy_files(directory, step, metadata, *, require_optimizer):
@@ -794,6 +833,206 @@ def _verify_candidate_checkpoint(directory, step, *, purpose):
         _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
 
 
+def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=False,
+                              require_optimizer=True):
+    """Atomically index verified immutable steps without deleting checkpoint files."""
+    directory = Path(checkpoint_dir).resolve()
+    distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    rank = dist.get_rank() if distributed else 0
+    problem = [None]
+    index = [None]
+    if rank == 0:
+        try:
+            with FileLock(str(directory / ".labels.lock")):
+                _verify_candidate_checkpoint(
+                    directory, step, purpose="resume" if require_optimizer else "model",
+                )
+                metadata = _read_metadata(directory, step)
+                reference = {"step": step, "checkpoint_id": metadata["checkpoint_id"]}
+                path = directory / "labels.json"
+                if path.is_symlink():
+                    raise ValueError("checkpoint label index symbolic link is not allowed")
+                labels = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"version": 1}
+                if not isinstance(labels, dict) or labels.get("version") != 1:
+                    raise ValueError("invalid checkpoint label index")
+                for role in ("latest", "best", "final"):
+                    old = labels.get(role)
+                    if old is not None and (not isinstance(old, dict)
+                                            or type(old.get("step")) is not int
+                                            or not isinstance(old.get("checkpoint_id"), str)):
+                        raise ValueError(f"invalid {role} checkpoint label")
+                old_latest = labels.get("latest")
+                if old_latest is None or step >= old_latest["step"]:
+                    labels["latest"] = reference
+                if best_metric is not None:
+                    if (not isinstance(best_metric, dict)
+                            or best_metric.get("direction") not in {"min", "max"}
+                            or not isinstance(best_metric.get("name"), str)
+                            or not isinstance(best_metric.get("protocol"), dict)
+                            or not isinstance(best_metric.get("value"), (int, float))
+                            or not math.isfinite(best_metric["value"])):
+                        raise ValueError("invalid best-checkpoint metric")
+                    protocol_sha = hashlib.sha256(json.dumps(
+                        best_metric["protocol"], sort_keys=True, separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest()
+                    proposed = {**reference, "name": best_metric["name"],
+                                "value": float(best_metric["value"]),
+                                "direction": best_metric["direction"],
+                                "protocol_sha256": protocol_sha}
+                    old_best = labels.get("best")
+                    if old_best is not None and (
+                        old_best.get("name") != proposed["name"]
+                        or old_best.get("direction") != proposed["direction"]
+                        or old_best.get("protocol_sha256") != protocol_sha
+                    ):
+                        raise ValueError("best-checkpoint metric protocol differs from existing label")
+                    if (old_best is None or
+                            (proposed["value"] < old_best["value"] if proposed["direction"] == "min"
+                             else proposed["value"] > old_best["value"])):
+                        labels["best"] = proposed
+                if final:
+                    labels["final"] = reference
+                temporary = directory / f".labels-{uuid4().hex}.tmp"
+                try:
+                    _save_bytes(temporary, json.dumps(labels, sort_keys=True, indent=2).encode("utf-8"))
+                    os.replace(temporary, path)
+                    _sync_directory(directory)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                index[0] = labels
+        except Exception as error:
+            problem[0] = f"{type(error).__name__}: {error}"
+    if distributed:
+        dist.broadcast_object_list(problem, src=0)
+        dist.broadcast_object_list(index, src=0)
+    if problem[0]:
+        raise CheckpointError(f"Checkpoint label publication failed: {problem[0]}")
+    return index[0]
+
+
+def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
+                              future_versions=0, future_version_bytes=None,
+                              reserve_bytes=64 * 1024 * 1024):
+    """Read-only retention and capacity plan for one checkpoint series.
+
+    References are searched throughout ``run_root``. The plan never deletes
+    files; callers must not treat references outside that scope as discovered.
+    """
+    for name, value in (("keep_recent", keep_recent), ("future_versions", future_versions),
+                        ("reserve_bytes", reserve_bytes)):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    if future_version_bytes is not None and (type(future_version_bytes) is not int
+                                             or future_version_bytes <= 0):
+        raise ValueError("future_version_bytes must be a positive integer")
+    directory = Path(checkpoint_dir).resolve(strict=True)
+    scope = Path(run_root).resolve(strict=True)
+    if not directory.is_dir() or not directory.is_relative_to(scope):
+        raise ValueError("checkpoint_dir must be a directory within run_root")
+    if Path(checkpoint_dir).is_symlink() or Path(run_root).is_symlink():
+        raise CheckpointError("retention paths must not be symbolic links")
+
+    def reference_ids(value, *, sources_only=False):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if ((key == "source_checkpoint_id" or
+                     (key == "checkpoint_id" and not sources_only))
+                        and isinstance(item, str)):
+                    yield item
+                yield from reference_ids(item, sources_only=sources_only)
+        elif isinstance(value, list):
+            for item in value:
+                yield from reference_ids(item, sources_only=sources_only)
+
+    # A malformed JSON record could hide a downstream reference. Fail closed.
+    referenced = set()
+    for path in scope.rglob("*.json"):
+        if "tokenizers" in path.relative_to(scope).parts:
+            continue
+        if path.is_symlink():
+            raise CheckpointError(f"reference file is a symbolic link: {path}")
+        if path.parent == directory and re.fullmatch(r"meta_\d+\.json", path.name):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise CheckpointError(f"cannot inspect retention reference {path}: {error}") from error
+        referenced.update(reference_ids(data, sources_only=bool(re.fullmatch(r"meta_\d+\.json", path.name))))
+
+    labels_path = directory / "labels.json"
+    if labels_path.is_file():
+        if labels_path.is_symlink():
+            raise CheckpointError("checkpoint labels are a symbolic link")
+        try:
+            labels = json.loads(labels_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise CheckpointError(f"cannot read checkpoint labels: {error}") from error
+        if not isinstance(labels, dict) or labels.get("version") != 1:
+            raise CheckpointError("checkpoint labels have an invalid schema")
+        referenced.update(reference_ids(labels))
+
+    entries = []
+    for path in sorted(directory.glob("meta_*.json")):
+        match = re.fullmatch(r"meta_(\d+)\.json", path.name)
+        if not match:
+            raise CheckpointError(f"unexpected checkpoint metadata filename: {path.name}")
+        step = int(match[1])
+        metadata = _read_metadata(directory, step)
+        if metadata.get("checkpoint_format_version") != 2:
+            raise CheckpointError("retention planning requires v2 checkpoint manifests")
+        names = [path.name, *(_checkpoint_filenames(step, metadata["optimizer_ranks"]))]
+        size = 0
+        for name in names:
+            member = directory / name
+            if member.is_symlink() or not member.is_file():
+                raise CheckpointError(f"checkpoint member is missing or unsafe: {member}")
+            size += member.stat().st_size
+        try:
+            _verify_candidate_checkpoint(directory, step, purpose="resume")
+            valid = True
+        except CheckpointError:
+            valid = False
+        entries.append({"step": step, "checkpoint_id": metadata["checkpoint_id"],
+                        "bytes": size, "valid_resume": valid})
+    if not entries:
+        raise FileNotFoundError(f"no published checkpoints in {directory}")
+
+    newest = {row["step"] for row in entries[-max(keep_recent, 1):]}
+    for row in entries:
+        reasons = []
+        if row["step"] in newest:
+            reasons.append("recent")
+        if row["checkpoint_id"] in referenced:
+            reasons.append("referenced")
+        if not row["valid_resume"]:
+            reasons.append("not_verified_resumable")
+        row["retained_reasons"] = reasons
+        row["eligible_for_manual_cleanup"] = not reasons
+    snapshot_bytes = sum(path.stat().st_size for path in (directory / "tokenizers").glob("*.json")
+                         if path.is_file() and not path.is_symlink())
+    existing_bytes = snapshot_bytes + sum(row["bytes"] for row in entries)
+    eligible_bytes = sum(row["bytes"] for row in entries if row["eligible_for_manual_cleanup"])
+    estimated_version_bytes = (future_version_bytes if future_version_bytes is not None
+                               else int(max(row["bytes"] for row in entries) * 1.25)
+                                    + 16 * 1024 * 1024)
+    free_bytes = shutil.disk_usage(target_filesystem(directory)).free
+    future_bytes = future_versions * estimated_version_bytes
+    return {
+        "checkpoint_dir": str(directory), "reference_scope": str(scope),
+        "entries": entries, "existing_bytes": existing_bytes,
+        "eligible_bytes": eligible_bytes,
+        "retained_bytes": existing_bytes - eligible_bytes,
+        "tokenizer_snapshot_bytes": snapshot_bytes,
+        "future_versions": future_versions,
+        "estimated_version_bytes": estimated_version_bytes,
+        "future_bytes": future_bytes, "reserve_bytes": reserve_bytes,
+        "filesystem_free_bytes": free_bytes,
+        "fits_without_cleanup": free_bytes >= future_bytes + reserve_bytes,
+        "fits_after_manual_cleanup": free_bytes + eligible_bytes >= future_bytes + reserve_bytes,
+        "dry_run": True,
+    }
+
+
 def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
     """Select the newest intact model or exact-resume checkpoint.
 
@@ -827,7 +1066,8 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
 # convenience functions that take into account nanochat's directory structure
 
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, *, attention_backend=None,
-                        allow_unverified_tokenizer=False):
+                        allow_unverified_tokenizer=False, precision_policy=None,
+                        allow_precision_change=False):
     if model_tag is None:
         # guess the model tag by defaulting to the largest model
         model_tag = find_largest_model(checkpoints_dir)
@@ -844,6 +1084,7 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     model, tokenizer, meta_data = build_model(
         checkpoint_dir, step, device, phase, attention_backend=attention_backend,
         allow_unverified_tokenizer=allow_unverified_tokenizer,
+        precision_policy=precision_policy, allow_precision_change=allow_precision_change,
     )
     if automatic:
         meta_data["checkpoint_selection"] = {

@@ -35,15 +35,19 @@ Examples:
 """
 
 import argparse
+from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import time
 import torch
 
-from nanochat.common import compute_init, compute_cleanup, autodetect_device_type, get_peak_bandwidth, get_peak_flops
+from nanochat.common import compute_init, compute_cleanup, autodetect_device_type
+from nanochat.hardware_metrics import nominal_peaks, modeled_utilization_percent
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.fp8 import Float8Linear
+from nanochat.gpt import Linear
 
 # -----------------------------------------------------------------------------
 # Measurement
@@ -53,6 +57,30 @@ from nanochat.flash_attention import add_attention_backend_argument
 def weight_bytes(model):
     """Bytes of parameters as stored (each decode step reads all of them)."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
+
+
+def package_version(package):
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return None
+
+
+def estimate_temporary_weight_bytes(model):
+    """Model-based traffic estimate; these are not hardware counters."""
+    compute_dtype = getattr(model, "compute_dtype", None)
+    cast_read = cast_temporary = quantized_weight = 0
+    for layer in model.modules():
+        if isinstance(layer, Float8Linear):
+            quantized_weight += layer.weight.numel()  # one byte per FP8 weight
+        elif isinstance(layer, Linear) and compute_dtype is not None and layer.weight.dtype != compute_dtype:
+            cast_read += layer.weight.numel() * layer.weight.element_size()
+            cast_temporary += layer.weight.numel() * compute_dtype.itemsize
+    return {
+        "weight_cast_source_read_bytes_per_forward": cast_read,
+        "weight_cast_temporary_bytes_per_forward": cast_temporary,
+        "fp8_quantized_weight_bytes_per_forward": quantized_weight,
+    }
 
 def percentile(values, fraction):
     """Linearly interpolated percentile, or None when no decode step exists."""
@@ -91,11 +119,20 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
     device = engine.model.get_device()
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
+    phase_times = {}
+
+    def observe_phase(name, run):
+        torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        result = run()
+        torch.cuda.synchronize(device)
+        phase_times[name] = time.perf_counter() - start
+        return result
 
     generator = engine.generate_steps(
         prompt_tokens, num_samples=batch_size, max_tokens=decode_tokens,
         temperature=temperature, stop_on_terminal=(mode == "natural"),
-        enable_tools=(mode == "natural"),
+        enable_tools=(mode == "natural"), phase_observer=observe_phase,
     )
     counts = dict(valid_output_tokens=0, visible_output_tokens=0,
                   terminal_tokens=0, sampled_tokens=0, forced_tokens=0)
@@ -127,6 +164,7 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
     request_time = time.perf_counter() - t_start
     return dict(
         mode=mode, ttft=ttft, request_time=request_time,
+        phase_times=phase_times,
         step_times=step_times, frames=frames,
         decode_valid_tokens=decode_valid_tokens,
         finish_reasons=finish_reasons, **counts,
@@ -185,10 +223,13 @@ def main():
     parser.add_argument("--batch-sizes", type=str, default="1,8,32,128", help="Comma-separated decode batch sizes")
     parser.add_argument("--mode", choices=("natural", "fixed", "both"), default="both",
                         help="Natural completion, synthetic fixed-step decode, or both")
+    parser.add_argument("--trials", type=int, default=3,
+                        help="Complete warmed requests per configuration (default: 3)")
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     args = parser.parse_args()
-    if args.prompt_tokens < 1 or args.decode_tokens < 1 or args.temperature < 0:
-        parser.error("prompt-tokens and decode-tokens must be positive; temperature must be non-negative")
+    if (args.prompt_tokens < 1 or args.decode_tokens < 1 or args.trials < 2
+            or not math.isfinite(args.temperature) or args.temperature < 0):
+        parser.error("prompt/decode tokens must be positive, trials >= 2, and temperature finite and non-negative")
     try:
         batch_sizes = [int(value) for value in args.batch_sizes.split(",")]
     except ValueError:
@@ -222,23 +263,27 @@ def main():
     # ------------------------------------------------------------------------
     # Static card: inference cost implied by the architecture, before measuring
     device_name = torch.cuda.get_device_name(device)
-    peak_bw = get_peak_bandwidth(device_name)
-    peak_flops = get_peak_flops(device_name)
+    peaks = nominal_peaks(device_name, model.compute_dtype)
+    peak_bw = peaks["peak_bandwidth_bytes_per_sec"]
+    peak_flops = peaks["peak_flops_per_sec"]
     total_vram = torch.cuda.get_device_properties(device).total_memory
     w_bytes = weight_bytes(model)
+    temporary_weight_bytes = estimate_temporary_weight_bytes(model)
     num_params = sum(p.numel() for p in model.parameters())
     kv_store = model.kv_bytes_per_token()
     context_mid = prompt_len + args.decode_tokens // 2 # representative decode context
     kv_read = model.kv_read_bytes(context_mid)
     # tokens/sec ceiling at batch 1: every step must at least re-read weights + KV
-    ceiling_bs1 = peak_bw / (w_bytes + kv_read)
+    ceiling_bs1 = peak_bw / (w_bytes + kv_read) if peak_bw is not None else None
     # how many rows of full-context KV fit next to the weights
-    max_rows = int((total_vram - w_bytes) / (kv_store * config.sequence_len))
+    max_rows = max(0, int((total_vram - w_bytes) / (kv_store * config.sequence_len)))
 
     print("=" * 100)
     print(f"Model: {args.source} {meta.get('model_tag', '')} (step {meta['step']}) | "
           f"depth {config.n_layer}, dim {config.n_embd}, heads {config.n_head}, kv heads {config.n_kv_head} (GQA)")
-    print(f"GPU: {device_name} | peak bandwidth {peak_bw/1e12:.2f} TB/s | peak compute {peak_flops/1e12:.0f} TFLOPS | VRAM {total_vram/2**30:.0f} GiB")
+    bandwidth_text = "n/a" if peak_bw is None else f"{peak_bw/1e12:.2f} TB/s"
+    compute_text = "n/a" if peak_flops is None else f"{peak_flops/1e12:.0f} TFLOPS"
+    print(f"GPU: {device_name} | nominal bandwidth {bandwidth_text} | nominal {model.compute_dtype} compute {compute_text} | VRAM {total_vram/2**30:.0f} GiB")
     print("-" * 100)
     dtype_counts = {}
     for p in model.parameters():
@@ -248,7 +293,8 @@ def main():
     print(f"Parameters: {num_params:,} ({param_dtypes}) | weight bytes as stored: {w_bytes/2**20:.0f} MiB")
     print(f"KV cache: {kv_store:,} bytes/token stored | {kv_read:,} bytes read/step at context {context_mid} "
           f"(window pattern {config.window_pattern})")
-    print(f"Theoretical decode ceiling at batch 1: {ceiling_bs1:,.0f} tok/s | "
+    ceiling_text = "n/a" if ceiling_bs1 is None else f"{ceiling_bs1:,.0f} tok/s"
+    print(f"Theoretical decode ceiling at batch 1: {ceiling_text} | "
           f"KV-only upper bound ~{max_rows:,} full-context rows (excludes runtime overhead)")
     print("=" * 100)
 
@@ -258,34 +304,63 @@ def main():
         "step": meta["step"],
         "model_config": meta["model_config"],
         "gpu": device_name,
+        "device": str(device),
+        "compute_dtype": str(getattr(model, "compute_dtype", model.cos.dtype)),
+        "kv_dtype": str(model.cos.dtype),
+        "attention_backend": model.attention_backend,
+        "versions": {
+            "torch": torch.__version__, "cuda_runtime": torch.version.cuda,
+            "cudnn": torch.backends.cudnn.version(),
+            "flash_attn": package_version("flash-attn"),
+            "kernels": package_version("kernels"),
+        },
+        "cuda_capability": torch.cuda.get_device_capability(device),
+        "compiled": hasattr(model, "_orig_mod"),
         # None (not Infinity) for unknown GPUs, so the last line stays valid JSON
-        "peak_bandwidth_bytes_per_sec": peak_bw if peak_bw != float("inf") else None,
+        "peak_bandwidth_bytes_per_sec": peak_bw,
+        "hardware_peaks": peaks,
         "total_vram_bytes": total_vram,
         "num_params": num_params,
         "param_dtypes": dtype_counts,
         "weight_bytes": w_bytes,
+        "temporary_weight_estimate": temporary_weight_bytes,
         "kv_bytes_per_token": kv_store,
         "kv_read_bytes_per_step": kv_read,
         "context_mid": context_mid,
-        "peak_flops_per_sec": peak_flops if peak_flops != float("inf") else None,
+        "peak_flops_per_sec": peak_flops,
         "decode_flops_per_token": model.estimate_decode_flops(context_mid),
-        "ceiling_bs1_tok_per_sec": round(ceiling_bs1, 1) if ceiling_bs1 != float("inf") else None,
+        "ceiling_bs1_tok_per_sec": round(ceiling_bs1, 1) if ceiling_bs1 is not None else None,
         "max_full_context_rows": max_rows,
         "prompt_tokens": prompt_len,
         "decode_tokens": args.decode_tokens,
         "temperature": args.temperature,
         "mode": args.mode,
+        "trials": args.trials,
+        "measurement_note": "Bandwidth traffic and utilization are model estimates, not hardware counters",
         "sweep": [],
+    }
+
+    # ------------------------------------------------------------------------
+    # The one genuinely cold request is measured before any benchmark warmup.
+    # Later per-configuration first runs are already globally warmed.
+    modes = ("natural", "fixed") if args.mode == "both" else (args.mode,)
+    cold = bench_generate(engine, prompt_tokens, batch_sizes[0], args.decode_tokens,
+                          args.temperature, mode=modes[0])
+    payload["cold_request"] = {
+        "scope": "first request after checkpoint load",
+        "mode": modes[0], "batch_size": batch_sizes[0],
+        "ttft_sec": cold["ttft"], "request_sec": cold["request_time"],
+        "phase_sec": cold["phase_times"], "step_times_sec": cold["step_times"],
     }
 
     # ------------------------------------------------------------------------
     # Pure prefill: CUDA events bracket only the Engine's actual prompt forward.
     # TTFT is measured separately below, without an observer or its event overhead.
     bench_prefill_forward(engine, prompt_tokens) # warmup
-    prefill_time = bench_prefill_forward(engine, prompt_tokens)
+    prefill_samples = [bench_prefill_forward(engine, prompt_tokens) for _ in range(args.trials)]
+    prefill_time = percentile(prefill_samples, 0.5)
     prefill_flops = model.estimate_prefill_flops(prompt_len, logits_mode="last")
-    prefill_mfu = (100 * prefill_flops / prefill_time / peak_flops
-                   if peak_flops != float("inf") else None)
+    prefill_mfu = modeled_utilization_percent(prefill_flops, prefill_time, peak_flops)
     prefill_tok_per_sec = prompt_len / prefill_time
     mfu_text = "n/a" if prefill_mfu is None else f"{prefill_mfu:.1f}%"
     print(f"Pure prefill forward GPU time (batch 1, {prompt_len} tokens): "
@@ -294,6 +369,7 @@ def main():
         "tok_per_sec": round(prefill_tok_per_sec, 1),
         "mfu_percent": round(prefill_mfu, 2) if prefill_mfu is not None else None,
         "gpu_forward_sec": round(prefill_time, 6),
+        "gpu_forward_samples_sec": prefill_samples,
         "estimated_flops": prefill_flops,
     }
 
@@ -301,7 +377,6 @@ def main():
     # Measured sweep over batch sizes. Decode reads all weights + KV every step:
     # MBU is the distance from the bandwidth roofline (binds at small batch),
     # MFU the distance from the compute roofline (binds at large batch).
-    modes = ("natural", "fixed") if args.mode == "both" else (args.mode,)
     if "fixed" in modes:
         print("note: fixed mode ignores terminal tokens and tools; its throughput is synthetic, not user-visible output")
     header = (f"{'mode':>7} {'batch':>6} {'TTFT ms':>9} {'P50 ms':>8} {'P95 ms':>8} "
@@ -313,34 +388,51 @@ def main():
             # Warm up each mode independently before timing its full request.
             bench_generate(engine, prompt_tokens, batch_size, min(8, args.decode_tokens),
                            args.temperature, mode=mode)
-            result = bench_generate(engine, prompt_tokens, batch_size, args.decode_tokens,
-                                    args.temperature, mode=mode)
-            step_times = result["step_times"]
+            requests = [
+                bench_generate(engine, prompt_tokens, batch_size, args.decode_tokens,
+                               args.temperature, mode=mode)
+                for _ in range(args.trials)
+            ]
+            result = requests[-1]
+            step_times = [duration for request in requests for duration in request["step_times"]]
             p50 = percentile(step_times, 0.50)
             p95 = percentile(step_times, 0.95)
-            valid_tps = result["valid_output_tokens"] / result["request_time"]
-            decode_tps = (result["decode_valid_tokens"] / sum(step_times)
-                          if step_times else None)
-            bytes_per_step = w_bytes + batch_size * kv_read
-            mbu = (100 * (bytes_per_step / p50) / peak_bw
-                   if p50 and peak_bw != float("inf") else None)
+            ttft_p50 = percentile([request["ttft"] for request in requests], 0.5)
+            ttft_p95 = percentile([request["ttft"] for request in requests], 0.95)
+            request_p50 = percentile([request["request_time"] for request in requests], 0.5)
+            request_p95 = percentile([request["request_time"] for request in requests], 0.95)
+            valid_tps = percentile([
+                request["valid_output_tokens"] / request["request_time"] for request in requests
+            ], 0.5)
+            decode_rates = [
+                request["decode_valid_tokens"] / sum(request["step_times"])
+                for request in requests if request["step_times"]
+            ]
+            decode_tps = percentile(decode_rates, 0.5)
+            bytes_per_step = (w_bytes + batch_size * kv_read
+                              + temporary_weight_bytes["weight_cast_temporary_bytes_per_forward"]
+                              + temporary_weight_bytes["fp8_quantized_weight_bytes_per_forward"])
+            mbu = modeled_utilization_percent(bytes_per_step, p50, peak_bw) if p50 else None
             flops_per_step = batch_size * model.estimate_decode_flops(context_mid)
-            mfu = (100 * (flops_per_step / p50) / peak_flops
-                   if p50 and peak_flops != float("inf") else None)
+            mfu = modeled_utilization_percent(flops_per_step, p50, peak_flops) if p50 else None
             p50_text = "n/a" if p50 is None else f"{p50*1e3:.2f}"
             p95_text = "n/a" if p95 is None else f"{p95*1e3:.2f}"
             decode_text = "n/a" if decode_tps is None else f"{decode_tps:,.0f}"
-            vram_gib = result["peak_vram_allocated"] / 2**30
+            peak_allocated = max(request["peak_vram_allocated"] for request in requests)
+            peak_reserved = max(request["peak_vram_reserved"] for request in requests)
+            vram_gib = peak_allocated / 2**30
             note = "" if result["frames"] == args.decode_tokens else " (early stop)"
-            print(f"{mode:>7} {batch_size:>6} {result['ttft']*1e3:>9.1f} "
-                  f"{p50_text:>8} {p95_text:>8} {result['request_time']*1e3:>9.1f} "
+            print(f"{mode:>7} {batch_size:>6} {ttft_p50*1e3:>9.1f} "
+                  f"{p50_text:>8} {p95_text:>8} {request_p50*1e3:>9.1f} "
                   f"{valid_tps:>9,.0f} {decode_text:>9} {vram_gib:>9.2f} "
                   f"{result['frames']:>6}{note}")
             payload["sweep"].append({
                 "mode": mode,
                 "batch_size": batch_size,
-                "ttft_sec": round(result["ttft"], 6),
-                "request_sec": round(result["request_time"], 6),
+                "ttft_sec": round(ttft_p50, 6),
+                "ttft_p95_sec": round(ttft_p95, 6),
+                "request_sec": round(request_p50, 6),
+                "request_p95_sec": round(request_p95, 6),
                 "tpot_p50_sec": round(p50, 6) if p50 is not None else None,
                 "tpot_p95_sec": round(p95, 6) if p95 is not None else None,
                 "valid_output_tokens": result["valid_output_tokens"],
@@ -351,16 +443,27 @@ def main():
                 "forced_tokens": result["forced_tokens"],
                 "finish_reasons": result["finish_reasons"],
                 "valid_output_tok_per_sec": round(valid_tps, 1),
-                "visible_output_tok_per_sec": (round(
-                    result["visible_output_tokens"] / result["request_time"], 1)
+                "visible_output_tok_per_sec": (round(percentile([
+                    request["visible_output_tokens"] / request["request_time"]
+                    for request in requests
+                ], 0.5), 1)
                     if mode == "natural" else None),
                 "decode_valid_tok_per_sec": round(decode_tps, 1) if decode_tps is not None else None,
                 "mbu_percent": round(mbu, 2) if mbu is not None else None,
                 "mfu_percent": round(mfu, 4) if mfu is not None else None,
-                "peak_vram_allocated_bytes": result["peak_vram_allocated"],
-                "peak_vram_reserved_bytes": result["peak_vram_reserved"],
+                "peak_vram_allocated_bytes": peak_allocated,
+                "peak_vram_reserved_bytes": peak_reserved,
                 "frames": result["frames"],
-                "decode_steps": len(step_times),
+                "decode_steps": len(result["step_times"]),
+                "estimated_read_bytes_per_decode_step": bytes_per_step,
+                "phase_p50_sec": {
+                    phase: percentile([
+                        request["phase_times"][phase] for request in requests
+                        if phase in request["phase_times"]
+                    ], 0.5)
+                    for phase in ("prefill", "first_sample", "cache_replication")
+                },
+                "raw_requests": requests,
                 "synthetic": mode == "fixed",
             })
 

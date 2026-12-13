@@ -18,21 +18,33 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl -- --run=default
 
 import argparse
 from dataclasses import asdict
+import json
 import os
-import itertools
+import math
+import sys
 from pathlib import Path
 import wandb
 import torch
 import torch.distributed as dist
-from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type, COMPUTE_DTYPE
-from nanochat.checkpoint_manager import save_checkpoint, load_model, tokenizer_sha256
+from nanochat.common import (compute_init, compute_cleanup, print0, get_base_dir, DummyWandb,
+                             autodetect_device_type, resolve_precision_policy, apply_precision_policy)
+from nanochat.checkpoint_manager import (save_checkpoint, load_model, load_optimizer_checkpoint,
+                                         publish_checkpoint_labels, tokenizer_sha256)
 from nanochat.engine import Engine
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
 from nanochat.offline import offline_enabled, preflight_offline
 from nanochat.context_policy import resolve_context_policy
+from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
 from nanochat.training_config import validate_distributed_launch
 from scripts.chat_rl_config import validate_sampling_config, validate_runtime_config
+from scripts.chat_rl_rollout import tensorize_rollouts
+from scripts.chat_rl_state import (
+    RL_RESUME_VERSION, capture_training_rng, restore_training_rng,
+    capture_parameter_samples, capture_policy_logits, derive_rollout_seed,
+    example_index, full_policy_kl, parameter_sample_update_ratio,
+    policy_probe_hash, update_decision, validate_resume_state,
+)
 from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
@@ -43,9 +55,13 @@ add_attention_backend_argument(parser)
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None)
+parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 for FP32 execution")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
+parser.add_argument("--resume-from-step", type=int, default=-1,
+                    help="resume an exact RL checkpoint step (-1 starts from SFT)")
 # Training horizon
 parser.add_argument("--num-epochs", type=int, default=1, help="number of epochs over GSM8K")
 # Batch sizes / sampling
@@ -56,6 +72,8 @@ parser.add_argument("--num-samples", type=int, default=16, help="number of sampl
 parser.add_argument("--max-new-tokens", type=int, default=256, help="max tokens to generate per sample")
 parser.add_argument("--temperature", type=float, default=1.0, help="sampling temperature")
 parser.add_argument("--top-k", type=int, default=0, help="top-k sampling (RL training requires 0)")
+parser.add_argument("--sampling-base-seed", type=int, default=42,
+                    help="base seed for versioned deterministic rollout seed derivation")
 # Optimization
 parser.add_argument("--embedding-lr", type=float, default=0.2, help="learning rate for embedding parameters (Adam)")
 parser.add_argument("--unembedding-lr", type=float, default=0.004, help="learning rate for unembedding parameters (Adam)")
@@ -66,12 +84,42 @@ parser.add_argument("--init-lr-frac", type=float, default=0.05, help="initial LR
 parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k every N steps")
 parser.add_argument("--eval-examples", type=int, default=400, help="number of examples for pass@k evaluation")
 parser.add_argument("--save-every", type=int, default=60, help="save checkpoint every N steps")
+parser.add_argument("--policy-probe-every", type=int, default=60,
+                    help="successful updates between fixed-policy diagnostics")
+parser.add_argument("--policy-probe-examples", type=int, default=2,
+                    help="number of fixed validation prompts for policy diagnostics")
+parser.add_argument("--max-no-signal-windows", type=int, default=16,
+                    help="abort after this many consecutive rollout windows without mixed rewards")
 args = parser.parse_args()
+def cli_supplied(name):
+    option = "--" + name.replace("_", "-")
+    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+
+if args.resume_from_step < -1 or (args.resume_from_step >= 0 and args.model_tag is None):
+    parser.error("--resume-from-step must be -1 or require --model-tag")
+if args.sampling_base_seed < 0 or args.policy_probe_every < 1 or args.policy_probe_examples < 1:
+    parser.error("RL sampling seed and policy-probe settings are invalid")
+if args.resume_from_step >= 0:
+    # Use the requested checkpoint's actual policy to bind the device/backend
+    # before loading weights. The verified loader below remains authoritative.
+    metadata_path = (Path(get_base_dir()) / "chatrl_checkpoints" / args.model_tag
+                     / f"meta_{args.resume_from_step:06d}.json")
+    try:
+        metadata_hint = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        parser.error(f"cannot read RL resume metadata: {error}")
+    saved_policy_hint = metadata_hint.get("precision_policy", {})
+    saved_rl_hint = metadata_hint.get("rl_resume", {})
+    if args.compute_dtype is None:
+        args.compute_dtype = saved_policy_hint.get("compute_dtype")
+    if not cli_supplied("strict_fp32"):
+        args.strict_fp32 = saved_policy_hint.get("strict_fp32", False)
+    if args.attention_backend is None:
+        args.attention_backend = saved_rl_hint.get("attention_backend")
 try:
     num_sampling_steps = validate_sampling_config(args.num_samples, args.device_batch_size)
 except ValueError as error:
     parser.error(str(error))
-user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
 
 # Init compute/precision
@@ -88,14 +136,17 @@ if requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
-if requested_backend in ("fa2", "fa2-torch", "fa3") and COMPUTE_DTYPE not in (torch.bfloat16, torch.float16):
-    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
-if requested_backend == "fa3" and COMPUTE_DTYPE != torch.bfloat16:
-    parser.error("attention backend fa3 requires BF16 compute dtype")
 if offline_enabled():
     offline_base = Path(get_base_dir())
     offline_model_paths = []
-    if args.model_tag is not None and args.model_step is not None:
+    if args.resume_from_step >= 0:
+        source_dir = offline_base / "chatrl_checkpoints" / args.model_tag
+        label = f"{args.resume_from_step:06d}"
+        offline_model_paths = [source_dir / f"meta_{label}.json",
+                               source_dir / f"model_{label}.pt"]
+        offline_model_paths.extend(source_dir / f"optim_{label}_rank{rank}.pt"
+                                   for rank in range(world_size))
+    elif args.model_tag is not None and args.model_step is not None:
         source_dir = offline_base / "chatsft_checkpoints" / args.model_tag
         label = f"{args.model_step:06d}"
         offline_model_paths = [source_dir / f"meta_{label}.json",
@@ -109,18 +160,81 @@ if offline_enabled():
     if missing:
         parser.error("Offline resources are missing:\n" + "\n".join(missing))
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+try:
+    precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
+    apply_precision_policy(precision)
+except (ValueError, RuntimeError) as error:
+    parser.error(str(error))
+if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
+    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
+    parser.error("attention backend fa3 requires BF16 compute dtype")
+if precision.dtype == torch.float16:
+    parser.error("RL training does not support FP16 without a synchronized GradScaler")
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 
-# wandb logging init
+# Init model and tokenizer
+resuming = args.resume_from_step >= 0
+model, tokenizer, meta = load_model(
+    "rl" if resuming else "sft", device, phase="train", model_tag=args.model_tag,
+    step=args.resume_from_step if resuming else args.model_step,
+    attention_backend=args.attention_backend,
+    precision_policy=precision if args.compute_dtype is not None or args.strict_fp32 else None,
+)
+saved_rl_resume = meta.get("rl_resume") if resuming else None
+if resuming:
+    if not isinstance(saved_rl_resume, dict):
+        raise ValueError("RL checkpoint is model-only and cannot be resumed exactly")
+    saved_config = saved_rl_resume.get("config")
+    if not isinstance(saved_config, dict):
+        raise ValueError("RL checkpoint has no frozen training configuration")
+    frozen_options = (
+        "num_epochs", "device_batch_size", "examples_per_step", "num_samples",
+        "max_new_tokens", "temperature", "top_k", "sampling_base_seed",
+        "embedding_lr", "unembedding_lr", "matrix_lr", "weight_decay",
+        "init_lr_frac", "eval_every", "eval_examples", "save_every",
+        "policy_probe_every", "policy_probe_examples", "max_no_signal_windows",
+    )
+    for option in frozen_options:
+        if option not in saved_config:
+            raise ValueError(f"RL checkpoint is missing frozen option {option}")
+        saved_value = saved_config[option]
+        if cli_supplied(option) and getattr(args, option) != saved_value:
+            parser.error(f"--{option.replace('_', '-')} conflicts with the RL checkpoint")
+        setattr(args, option, saved_value)
+    for option in ("model_step", "compute_dtype", "strict_fp32", "attention_backend"):
+        saved_value = saved_config.get(option)
+        if cli_supplied(option) and getattr(args, option) != saved_value:
+            parser.error(f"--{option.replace('_', '-')} conflicts with the RL checkpoint")
+        setattr(args, option, saved_value)
+    if (saved_rl_resume.get("compute_dtype") != str(model.cos.dtype)
+            or saved_rl_resume.get("attention_backend") != model.attention_backend
+            or saved_rl_resume.get("world_size") != ddp_world_size
+            or saved_rl_resume.get("device_type") != device.type
+            or saved_rl_resume.get("base_seed") != args.sampling_base_seed):
+        raise ValueError("RL checkpoint precision, backend, device, world size or seed changed")
+    num_sampling_steps = validate_sampling_config(args.num_samples, args.device_batch_size)
+    validate_runtime_config(args, ddp_world_size)
+if args.compute_dtype is None and not args.strict_fp32:
+    effective_policy = meta["effective_precision_policy"]
+    precision = resolve_precision_policy(
+        device, effective_policy["compute_dtype"],
+        strict_fp32=effective_policy["strict_fp32"],
+    )
+if precision.dtype == torch.float16:
+    parser.error("RL training does not support FP16 without a synchronized GradScaler")
+user_config = vars(args).copy()
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
-
-# Init model and tokenizer
-model, tokenizer, meta = load_model(
-    "sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step,
-    attention_backend=args.attention_backend,
-)
+model.eval()
 model.context_policy = resolve_context_policy(model.config)
+validate_runtime_signature({
+    "compute_dtype": str(precision.dtype),
+    "strict_fp32": precision.strict_fp32,
+    "tf32_enabled": precision.tf32_enabled,
+    "attention_backend": model.attention_backend,
+    "fp8_recipe": None,
+}, world_size=ddp_world_size, label="RL runtime")
 engine = Engine(model, tokenizer) # for sampling rollouts
 
 # -----------------------------------------------------------------------------
@@ -133,11 +247,42 @@ if num_steps <= 0:
     parser.error("RL schedule has zero updates; reduce --examples-per-step or increase --num-epochs")
 print0(f"Calculated number of steps: {num_steps}")
 
+examples_per_rank = args.examples_per_step // ddp_world_size
+train_data_fingerprint = fingerprint_manifested_parquet(
+    Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / "train" / "manifest.json"
+)
+if resuming:
+    validate_resume_state(
+        saved_rl_resume, step=args.resume_from_step, world_size=ddp_world_size,
+        num_attempts=num_steps, examples_per_rank=examples_per_rank,
+        data_fingerprint=train_data_fingerprint,
+    )
+    local_resume_state = saved_rl_resume["rank_states"][ddp_rank]
+    attempt_start = saved_rl_resume["attempt_step"]
+    successful_update_step = saved_rl_resume["successful_update_step"]
+    local_example_cursor = local_resume_state["local_example_cursor"]
+else:
+    attempt_start = successful_update_step = local_example_cursor = 0
+
+fixed_policy_probes = []
+for probe_index in range(min(args.policy_probe_examples, len(val_task))):
+    probe_tokens = tokenizer.render_for_completion(val_task[probe_index])
+    probe_tokens = probe_tokens[-model.config.sequence_len:]
+    if len(probe_tokens) > 1:
+        fixed_policy_probes.append(probe_tokens)
+if not fixed_policy_probes:
+    raise ValueError("RL validation task has no usable fixed policy probes")
+fixed_probe_sha256 = policy_probe_hash(fixed_policy_probes)
+if resuming and saved_rl_resume.get("policy_probe_sha256") != fixed_probe_sha256:
+    raise ValueError("RL fixed policy probes differ from checkpoint")
+
 @torch.no_grad()
-def get_batch():
+def get_batch(start_cursor):
     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
-    rank_indices = range(ddp_rank, len(train_task), ddp_world_size) # each rank is responsible for different examples in the training data
-    for example_idx in itertools.cycle(rank_indices):
+    cursor = start_cursor
+    while True:
+        example_idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor)
+        cursor += 1
 
         # First get the full conversation of both user and assistant messages
         conversation = train_task[example_idx]
@@ -150,19 +295,21 @@ def get_batch():
         # Generate num_samples samples using batched generation, use loop to avoid OOMs
         model.eval() # ensure the model is in eval mode
         generated_token_sequences = []
-        masks = []
+        rollout_metadata = []
         for sampling_step in range(num_sampling_steps):
-            seed = hash((step, example_idx, sampling_step)) & 0x7FFFFFFF # positive half of int32
-            generated_token_sequences_batch, masks_batch = engine.generate_batch(
+            seed = derive_rollout_seed(args.sampling_base_seed, attempt_step,
+                                       example_idx, sampling_step)
+            generated_token_sequences_batch, _, metadata_batch = engine.generate_batch(
                 tokens,
                 num_samples=args.device_batch_size,
                 max_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
                 seed=seed, # must make sure to change the seed for each sampling step
+                return_metadata=True,
             )
             generated_token_sequences.extend(generated_token_sequences_batch)
-            masks.extend(masks_batch)
+            rollout_metadata.extend(metadata_batch)
 
         # Calculate the rewards for each sample
         rewards = []
@@ -173,27 +320,19 @@ def get_batch():
             generated_text = tokenizer.decode(generated_tokens)
             # Calculate the reward
             reward = train_task.reward(conversation, generated_text)
+            if not math.isfinite(reward):
+                raise ValueError(f"RL reward is not finite for example {example_idx}")
             rewards.append(reward)
 
-        # Pad the sequences so that their lengths (in time) match
-        max_length = max(len(seq) for seq in generated_token_sequences)
-        padded_generated_token_sequences = [seq + [assistant_end] * (max_length - len(seq)) for seq in generated_token_sequences]
-        padded_masks = [mask + [0] * (max_length - len(mask)) for mask in masks]
-        # Stack up the sequences and masks into PyTorch tensors
-        ids = torch.tensor(padded_generated_token_sequences, dtype=torch.long, device=device)
-        mask_ids = torch.tensor(padded_masks, dtype=torch.long, device=device)
-        # Generate autoregressive inputs and targets to the Transformer
-        inputs = ids[:, :-1]
-        targets = ids[:, 1:].clone() # clone to avoid in-place modification:
-        targets[mask_ids[:, 1:] == 0] = -1 # <-- inplace modification right here. -1 is the ignore index
-        # NOTE also that the Engine returns mask=0 for BOTH the prompt tokens AND the tool use tokens.
-        # So we will (correctly) end up not training on the prompt tokens, or the tool use forced tokens.
+        _, inputs, targets = tensorize_rollouts(
+            tokens, rollout_metadata, assistant_end, device,
+        )
         rewards = torch.tensor(rewards, dtype=torch.float, device=device)
         # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
         mu = rewards.mean()
         advantages = rewards - mu
         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
-        yield generated_token_sequences, inputs, targets, rewards, advantages
+        yield generated_token_sequences, inputs, targets, rewards, advantages, rollout_metadata
 
 # -----------------------------------------------------------------------------
 # Simple evaluation loop for GSM8K pass@k
@@ -255,6 +394,11 @@ optimizer = model.setup_optimizer(
 for group in optimizer.param_groups:
     group["lr"] = group["lr"] * args.init_lr_frac
     group["initial_lr"] = group["lr"]
+if resuming:
+    optimizer_state = load_optimizer_checkpoint(
+        meta["checkpoint_dir"], args.resume_from_step, device, ddp_rank, required=True,
+    )
+    optimizer.load_state_dict(optimizer_state)
 
 # Learning rate scheduler: simple rampdown to zero over num_steps
 def get_lr_multiplier(it):
@@ -263,7 +407,6 @@ def get_lr_multiplier(it):
 
 # Calculate the number of examples each rank handles to achieve the desired examples_per_step
 print0(f"Total sequences per step: {args.examples_per_step * args.num_samples}") # total batch size in sequences/step
-examples_per_rank = args.examples_per_step // ddp_world_size # per GPU
 print0(f"Calculated examples per rank: {examples_per_rank}")
 
 
@@ -295,7 +438,8 @@ if master_process:
                 "num_iterations": num_steps, "train_context_len": model.config.sequence_len,
                 "model_tag": output_dirname,
             },
-            data_fingerprints={"gsm8k_train": cached_gsm8k_fingerprint("train"),
+            run_id=saved_rl_resume["run_id"] if resuming else meta.get("run_identity", {}).get("run_id"),
+            data_fingerprints={"gsm8k_train": train_data_fingerprint,
                                "gsm8k_test": cached_gsm8k_fingerprint("test")},
             tokenizer_sha256=tokenizer_sha256(tokenizer),
             source_checkpoint={"step": meta["step"], "checkpoint_id": meta.get("checkpoint_id")},
@@ -324,66 +468,188 @@ def log_run_event(event, *, step, **fields):
     if error_status[0]:
         raise RuntimeError(f"RL run record write failed: {error_status[0]}")
 
+
+def raise_if_rank_failed(stage, local_error, *, attempt_step):
+    errors = [local_error] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(errors, local_error)
+    if any(errors):
+        model.zero_grad(set_to_none=True)
+        failures = {str(rank): error for rank, error in enumerate(errors) if error}
+        log_run_event("technical_failure", step=attempt_step,
+                      successful_update_step=successful_update_step,
+                      stage=stage, failed_rank_count=len(failures), errors=failures)
+        raise RuntimeError(
+            f"RL {stage} failed: " +
+            "; ".join(f"rank {rank}: {error}" for rank, error in failures.items())
+        )
+
+
+def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
+    """Atomically publish the model, every optimizer shard and each rank cursor/RNG."""
+    local_error = None
+    try:
+        local_state = {
+            "rank": ddp_rank, "local_example_cursor": local_example_cursor,
+            "rng": capture_training_rng(device),
+        }
+        optimizer_state = optimizer.state_dict()
+    except Exception as error:
+        local_error = f"{type(error).__name__}: {error}"
+    raise_if_rank_failed("checkpoint_preparation", local_error,
+                         attempt_step=completed_attempts)
+    rank_states = [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(rank_states, local_state)
+    else:
+        rank_states[0] = local_state
+    checkpoint_metadata = {
+        "model_config": asdict(model.config),
+        "precision_policy": precision.as_dict(),
+        "model_init_seed": meta.get("model_init_seed"),
+        "source_checkpoint_id": meta.get("source_checkpoint_id", meta.get("checkpoint_id")),
+        "run_identity": run_identity,
+        "user_config": user_config,
+        "context_policy": {
+            "train_context_len": model.config.sequence_len,
+            "validated_context_len": None,
+        },
+        "rl_resume": {
+            "format_version": RL_RESUME_VERSION,
+            "step": completed_attempts,
+            "attempt_step": completed_attempts,
+            "successful_update_step": successful_updates,
+            "num_attempts": num_steps,
+            "base_seed": args.sampling_base_seed,
+            "data_fingerprint": train_data_fingerprint,
+            "policy_probe_sha256": fixed_probe_sha256,
+            "no_signal_windows": no_signal_windows,
+            "compute_dtype": str(model.cos.dtype),
+            "attention_backend": model.attention_backend,
+            "device_type": device.type,
+            "world_size": ddp_world_size,
+            "run_id": run_identity["run_id"],
+            "config": user_config,
+            "rank_states": rank_states,
+        },
+    }
+    save_checkpoint(
+        checkpoint_dir, completed_attempts, model.state_dict(), optimizer_state,
+        checkpoint_metadata, rank=ddp_rank, tokenizer=tokenizer,
+        tokenizer_verified=meta["tokenizer_verified"],
+    )
+    publish_checkpoint_labels(
+        checkpoint_dir, completed_attempts,
+        final=completed_attempts == num_steps, require_optimizer=True,
+    )
+    log_run_event("checkpoint", step=completed_attempts,
+                  successful_update_step=successful_updates,
+                  checkpoint_dir=checkpoint_dir)
+
 # Kick off the training loop
-batch_iterator = get_batch()
-for step in range(num_steps):
+if resuming:
+    # Restore after model, optimizer, task, recorder and probe setup so their
+    # initialization cannot consume the continuation's RNG stream.
+    restore_training_rng(local_resume_state["rng"], device)
+batch_iterator = get_batch(local_example_cursor)
+attempt_step = attempt_start
+no_signal_windows = saved_rl_resume.get("no_signal_windows", 0) if resuming else 0
+while attempt_step < num_steps:
 
     # Evaluate the model once in a while and log to wandb
-    if step % args.eval_every == 0:
+    if attempt_step % args.eval_every == 0:
         model.eval()
         passk = torch.zeros(args.device_batch_size, device=device) # pass@k for k=1..device_batch_size
-        records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=args.device_batch_size, max_examples=args.eval_examples, temperature=1.0)
-        records = list(records_iter) # collect all records
-        for k in range(1, args.device_batch_size + 1):
-            passk[k - 1] = sum(any(o["is_correct"] for o in r["outcomes"][:k]) for r in records)
+        eval_error = None
+        try:
+            records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=args.device_batch_size, max_examples=args.eval_examples, temperature=1.0)
+            records = list(records_iter) # collect all records
+        except Exception as error:
+            eval_error = f"{type(error).__name__}: {error}"
+        raise_if_rank_failed("evaluation", eval_error, attempt_step=attempt_step)
+        score_error = None
+        try:
+            for k in range(1, args.device_batch_size + 1):
+                passk[k - 1] = sum(any(o["is_correct"] for o in r["outcomes"][:k])
+                                   for r in records)
+        except Exception as error:
+            score_error = f"{type(error).__name__}: {error}"
+        raise_if_rank_failed("evaluation_scoring", score_error, attempt_step=attempt_step)
         num_records = torch.tensor(len(records), dtype=torch.long, device=device)
         if ddp:
             dist.all_reduce(num_records, op=dist.ReduceOp.SUM)
             dist.all_reduce(passk, op=dist.ReduceOp.SUM)
+        raise_if_rank_failed("evaluation_empty",
+                             "RL evaluation has no valid examples" if not num_records.item() else None,
+                             attempt_step=attempt_step)
         passk = passk / num_records.item() # normalize by the total number of records
         print_passk = [f"Pass@{k}: {passk[k - 1].item():.4f}" for k in range(1, args.device_batch_size + 1)]
-        print0(f"Step {step} | {', '.join(print_passk)}")
+        print0(f"Attempt {attempt_step} | {', '.join(print_passk)}")
         log_passk = {f"pass@{k}": passk[k - 1].item() for k in range(1, args.device_batch_size + 1)}
         wandb_run.log({
-            "step": step,
+            "step": attempt_step,
             **log_passk,
         })
-        log_run_event("evaluation", step=step, pass_k=log_passk,
+        log_run_event("evaluation", step=attempt_step, pass_k=log_passk,
+                      successful_update_step=successful_update_step,
                       evaluated_examples=int(num_records.item()))
 
     # Forward/Backward on rollouts over multiple examples in the dataset
     rewards_list = []
     sequence_lengths = []
     valid_targets_local = torch.zeros((), dtype=torch.int64, device=device)
+    # Groups, zero/full/mixed rewards, true stops, sampled and forced tokens.
+    rollout_stats = torch.zeros(9, dtype=torch.int64, device=device)
+    reward_variance_sum = torch.zeros((), dtype=torch.float64, device=device)
     for example_step in range(examples_per_rank):
         # Get one batch corresponding to one example in the training dataset
-        sequences_all, inputs_all, targets_all, rewards_all, advantages_all = next(batch_iterator)
-        # Evaluate the loss and gradients
-        model.train() # ensure the model is in train mode
-        # We need one more loop because we can never exceed the device_batch_size
-        assert inputs_all.size(0) % args.device_batch_size == 0
-        num_passes = inputs_all.size(0) // args.device_batch_size
-        for pass_idx in range(num_passes):
-            # Pluck out the batch for this pass
-            b0, b1 = pass_idx * args.device_batch_size, (pass_idx + 1) * args.device_batch_size
-            inputs = inputs_all[b0:b1]
-            targets = targets_all[b0:b1]
-            rewards = rewards_all[b0:b1]
-            advantages = advantages_all[b0:b1]
-            # Calculate log probabilities. Note that the loss calculates NLL = -logp, so we negate
-            logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
-            # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
-            pg_obj = (logp * advantages.unsqueeze(-1)).sum()
-            # normalize by the number of valid tokens, number of passes, and examples_per_rank
-            raw_num_valid = (targets >= 0).sum()
-            valid_targets_local += raw_num_valid
-            num_valid = raw_num_valid.clamp(min=1)
-            pg_obj = pg_obj / (num_valid * num_passes * examples_per_rank)
-            # Note, there is no need to add PPO ratio+clip because we are on policy
-            # Finally, formulate the loss that we want to minimize (instead of objective we wish to maximize)
-            loss = -pg_obj
-            loss.backward()
-            print0(f"Step {step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | loss: {loss.item():.6f} | Average reward: {rewards.mean().item()}")
+        batch_error = None
+        try:
+            sequences_all, inputs_all, targets_all, rewards_all, advantages_all, metadata_all = next(batch_iterator)
+        except Exception as error:
+            batch_error = f"{type(error).__name__}: {error}"
+        raise_if_rank_failed("rollout", batch_error, attempt_step=attempt_step)
+        local_example_cursor += 1
+        compute_error = None
+        try:
+            rollout_stats[0] += 1
+            reward_min, reward_max = rewards_all.min(), rewards_all.max()
+            if reward_max.item() == 0:
+                rollout_stats[1] += 1
+            elif reward_min.item() == 1:
+                rollout_stats[2] += 1
+            else:
+                rollout_stats[3] += 1
+            reward_variance_sum += rewards_all.double().var(unbiased=False)
+            for metadata in metadata_all:
+                reason = metadata["finish_reason"]
+                rollout_stats[{"eos": 4, "bos": 5, "length": 6}[reason]] += 1
+                sampled = sum(metadata["generated_sample_masks"])
+                rollout_stats[7] += sampled
+                rollout_stats[8] += len(metadata["generated_sample_masks"]) - sampled
+            model.train()
+            if inputs_all.size(0) % args.device_batch_size:
+                raise ValueError("RL rollout batch is not divisible by device batch size")
+            num_passes = inputs_all.size(0) // args.device_batch_size
+            for pass_idx in range(num_passes):
+                b0, b1 = pass_idx * args.device_batch_size, (pass_idx + 1) * args.device_batch_size
+                inputs = inputs_all[b0:b1]
+                targets = targets_all[b0:b1]
+                rewards = rewards_all[b0:b1]
+                advantages = advantages_all[b0:b1]
+                logp = -model(inputs, targets, loss_reduction='none').view_as(inputs)
+                pg_obj = (logp * advantages.unsqueeze(-1)).sum()
+                raw_num_valid = (targets >= 0).sum()
+                valid_targets_local += raw_num_valid
+                num_valid = raw_num_valid.clamp(min=1)
+                loss = -(pg_obj / (num_valid * num_passes * examples_per_rank))
+                if not torch.isfinite(loss):
+                    raise ValueError("RL policy loss is non-finite")
+                loss.backward()
+                print0(f"Attempt {attempt_step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | loss: {loss.item():.6f} | Average reward: {rewards.mean().item()}")
+        except Exception as error:
+            compute_error = f"{type(error).__name__}: {error}"
+        raise_if_rank_failed("accumulation", compute_error, attempt_step=attempt_step)
         # For logging
         rewards_list.append(rewards_all.mean().item())
         sequence_lengths.extend(len(seq) for seq in sequences_all)
@@ -393,6 +659,10 @@ for step in range(num_steps):
     mean_sequence_length = sum(sequence_lengths) / len(sequence_lengths)
     if ddp:
         dist.all_reduce(valid_targets_local, op=dist.ReduceOp.SUM)
+        dist.all_reduce(rollout_stats, op=dist.ReduceOp.SUM)
+        dist.all_reduce(reward_variance_sum, op=dist.ReduceOp.SUM)
+    if int(valid_targets_local.item()) != int(rollout_stats[7].item()):
+        raise RuntimeError("RL sampled-token masks and effective policy targets disagree")
     if ddp: # aggregate across ranks
         mean_reward_tensor = torch.tensor(mean_reward, dtype=torch.float, device=device)
         mean_sequence_length_tensor = torch.tensor(mean_sequence_length, dtype=torch.float, device=device)
@@ -400,60 +670,96 @@ for step in range(num_steps):
         dist.all_reduce(mean_sequence_length_tensor, op=dist.ReduceOp.AVG)
         mean_reward = mean_reward_tensor.item()
         mean_sequence_length = mean_sequence_length_tensor.item()
-    print0(f"Step {step}/{num_steps} | Average reward: {mean_reward} | Average sequence length: {mean_sequence_length:.2f}")
+    print0(f"Attempt {attempt_step}/{num_steps} | Average reward: {mean_reward} | Average sequence length: {mean_sequence_length:.2f}")
+    reward_diagnostics = {
+        "reward_groups": int(rollout_stats[0].item()),
+        "zero_reward_groups": int(rollout_stats[1].item()),
+        "full_reward_groups": int(rollout_stats[2].item()),
+        "mixed_reward_groups": int(rollout_stats[3].item()),
+        "reward_group_variance": (reward_variance_sum / rollout_stats[0].clamp(min=1)).item(),
+        "stop_eos": int(rollout_stats[4].item()),
+        "stop_bos": int(rollout_stats[5].item()),
+        "stop_length": int(rollout_stats[6].item()),
+        "sampled_tokens": int(rollout_stats[7].item()),
+        "forced_tokens": int(rollout_stats[8].item()),
+    }
     wandb_run.log({
-        "step": step,
+        "step": attempt_step,
         "reward": mean_reward,
         "sequence_length": mean_sequence_length,
+        **{f"rollout/{key}": value for key, value in reward_diagnostics.items()},
     })
 
-    # Update the model parameters
-    lrm = get_lr_multiplier(step)
-    for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * lrm
-    optimizer.step()
-    model.zero_grad(set_to_none=True)
-    log_run_event("update", step=step + 1, valid_targets=int(valid_targets_local.item()),
-                  reward=mean_reward, mean_sequence_length=mean_sequence_length)
-    wandb_run.log({
-        "step": step,
-        "lrm": lrm,
-    })
-
-    # Master process saves the model once in a while. Skip first step. Save last step.
-    if (step > 0 and step % args.save_every == 0) or step == num_steps - 1:
-        save_error = [None]
-        if master_process:
+    skip_reason = update_decision(int(valid_targets_local.item()),
+                                  reward_diagnostics["mixed_reward_groups"])
+    if skip_reason is not None:
+        model.zero_grad(set_to_none=True)
+        no_signal_windows += 1
+        log_run_event("rollout_skipped", step=attempt_step + 1, reason=skip_reason,
+                      successful_update_step=successful_update_step,
+                      valid_targets=int(valid_targets_local.item()),
+                      consecutive_windows=no_signal_windows, **reward_diagnostics)
+        if no_signal_windows >= args.max_no_signal_windows:
+            raise RuntimeError("RL rollout reward groups provided no learning signal after "
+                               f"{no_signal_windows} consecutive windows")
+    else:
+        no_signal_windows = 0
+        lrm = get_lr_multiplier(successful_update_step)
+        for group in optimizer.param_groups:
+            group["lr"] = group["initial_lr"] * lrm
+        probe_due = (successful_update_step == 0 or
+                     (successful_update_step + 1) % args.policy_probe_every == 0)
+        probe_before = None
+        parameter_before = None
+        if probe_due:
+            probe_error = None
             try:
-                save_checkpoint(
-                    checkpoint_dir,
-                    step,
-                    model.state_dict(),
-                    None, # model-only RL checkpoint
-                    {
-                        "model_config": asdict(model.config),
-                        "model_init_seed": meta.get("model_init_seed"),
-                        "source_checkpoint_id": meta.get("checkpoint_id"),
-                        "run_identity": run_identity,
-                        "user_config": user_config,
-                        "context_policy": {
-                            "train_context_len": model.config.sequence_len,
-                            "validated_context_len": None,
-                        },
-                    },
-                    tokenizer=tokenizer,
-                    tokenizer_verified=meta["tokenizer_verified"],
-                )
-                print(f"✅ Saved model checkpoint to {checkpoint_dir}")
+                probe_before = capture_policy_logits(model, fixed_policy_probes, device)
+                parameter_before = capture_parameter_samples(model)
             except Exception as error:
-                save_error[0] = f"{type(error).__name__}: {error}"
-        if ddp:
-            dist.broadcast_object_list(save_error, src=0)
-        if save_error[0]:
-            raise RuntimeError(f"RL checkpoint save failed: {save_error[0]}")
-        log_run_event("checkpoint", step=step, checkpoint_dir=checkpoint_dir)
+                probe_error = f"{type(error).__name__}: {error}"
+            raise_if_rank_failed("policy_probe_before", probe_error,
+                                 attempt_step=attempt_step)
+        optimizer.step()
+        step_stats = optimizer.last_step_stats
+        if not isinstance(step_stats, dict):
+            raise RuntimeError("RL optimizer did not report global update diagnostics")
+        probe_metrics = {}
+        if probe_due:
+            probe_error = None
+            try:
+                probe_after = capture_policy_logits(model, fixed_policy_probes, device)
+                probe_metrics = {
+                    "fixed_policy_kl_before_after": full_policy_kl(probe_before, probe_after),
+                    "policy_probe_sha256": fixed_probe_sha256,
+                    "policy_probe_count": len(fixed_policy_probes),
+                    **parameter_sample_update_ratio(model, parameter_before),
+                }
+            except Exception as error:
+                probe_error = f"{type(error).__name__}: {error}"
+            raise_if_rank_failed("policy_probe_after", probe_error,
+                                 attempt_step=attempt_step)
+        successful_update_step += 1
+        model.zero_grad(set_to_none=True)
+        log_run_event("update", step=attempt_step + 1,
+                      successful_update_step=successful_update_step,
+                      valid_targets=int(valid_targets_local.item()),
+                      reward=mean_reward, mean_sequence_length=mean_sequence_length,
+                      global_grad_norm=step_stats["global_grad_norm"],
+                      clip_coefficient=step_stats["clip_coefficient"],
+                      **reward_diagnostics, **probe_metrics)
+        wandb_run.log({
+            "step": attempt_step, "successful_update_step": successful_update_step,
+            "lrm": lrm, "global_grad_norm": step_stats["global_grad_norm"],
+            **probe_metrics,
+        })
 
-log_run_event("finished", step=num_steps, status="complete")
+    attempt_step += 1
+    if attempt_step % args.save_every == 0 or attempt_step == num_steps:
+        save_rl_boundary(attempt_step, successful_update_step, no_signal_windows)
+
+log_run_event("finished", step=attempt_step, status="complete",
+              successful_update_step=successful_update_step)
 if run_recorder is not None:
     run_recorder.close()
 wandb_run.finish() # wandb run finish

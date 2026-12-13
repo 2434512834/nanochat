@@ -9,6 +9,7 @@ import urllib.request
 import tempfile
 import shutil
 import errno
+from dataclasses import dataclass
 from nanochat.offline import configure_offline_environment, offline_enabled, require_local_resource
 from nanochat.disk_preflight import check_free_space
 
@@ -24,7 +25,11 @@ from filelock import FileLock
 _DTYPE_MAP = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 def _detect_compute_dtype():
     env = os.environ.get("NANOCHAT_DTYPE")
+    if env == "auto":
+        env = None
     if env is not None:
+        if env not in _DTYPE_MAP:
+            raise ValueError(f"Unknown NANOCHAT_DTYPE={env!r}; use bfloat16, float16, or float32")
         return _DTYPE_MAP[env], f"set via NANOCHAT_DTYPE={env}"
     if torch.cuda.is_available():
         # bf16 requires SM 80+ (Ampere: A100, A10, etc.)
@@ -38,6 +43,108 @@ def _detect_compute_dtype():
     # Note: MPS on recent macOS also handles bf16 fine, opt in via NANOCHAT_DTYPE=bfloat16
     return torch.float32, "auto-detected: no CUDA (CPU/MPS)"
 COMPUTE_DTYPE, COMPUTE_DTYPE_REASON = _detect_compute_dtype()
+
+
+def compute_dtype_from_name(name):
+    try:
+        return _DTYPE_MAP[name]
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"Unknown compute dtype {name!r}; use bfloat16, float16, or float32") from error
+
+
+def compute_dtype_name(dtype):
+    for name, value in _DTYPE_MAP.items():
+        if dtype == value:
+            return name
+    raise ValueError(f"Unsupported compute dtype {dtype}")
+
+
+@dataclass(frozen=True)
+class PrecisionPolicy:
+    """The resolved compute precision for one already-selected device."""
+
+    device: torch.device
+    dtype_name: str
+    dtype: torch.dtype
+    strict_fp32: bool
+    tf32_enabled: bool
+    reason: str
+
+    def as_dict(self):
+        """A checkpoint/manifest-safe representation (no torch objects)."""
+        return {
+            "device": str(self.device),
+            "compute_dtype": self.dtype_name,
+            "strict_fp32": self.strict_fp32,
+            "tf32_enabled": self.tf32_enabled,
+            "reason": self.reason,
+        }
+
+
+def resolve_precision_policy(device, requested=None, *, strict_fp32=False):
+    """Resolve dtype after the process has bound its actual CPU/MPS/CUDA device.
+
+    ``requested`` takes precedence over NANOCHAT_DTYPE. ``None`` uses that
+    environment variable if present, otherwise a device-specific default.
+    The module-level COMPUTE_DTYPE remains for old callers only.
+    """
+    device = torch.device(device)
+    if device.type not in ("cpu", "mps", "cuda"):
+        raise ValueError(f"Unsupported precision device: {device}")
+    if requested is None:
+        requested = os.environ.get("NANOCHAT_DTYPE", "auto")
+    if requested not in (*_DTYPE_MAP, "auto"):
+        raise ValueError(f"Unknown compute dtype {requested!r}; use auto, bfloat16, float16, or float32")
+    if strict_fp32 and requested not in ("auto", "float32"):
+        raise ValueError("strict_fp32 conflicts with a reduced compute dtype")
+
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"CUDA device {device} is unavailable")
+        capability = torch.cuda.get_device_capability(device)
+        if requested == "auto":
+            requested = "float32" if strict_fp32 or capability < (8, 0) else "bfloat16"
+        if requested == "bfloat16" and capability < (8, 0):
+            raise RuntimeError(f"CUDA {device} SM {capability[0]}.{capability[1]} does not support bfloat16")
+        if requested == "float16" and capability < (5, 3):
+            raise RuntimeError(f"CUDA {device} SM {capability[0]}.{capability[1]} does not support float16")
+        reason = f"CUDA {device} SM {capability[0]}.{capability[1]}"
+    elif device.type == "mps":
+        if not torch.backends.mps.is_available():
+            raise RuntimeError("MPS is unavailable")
+        if requested == "auto":
+            requested = "float32"
+        if requested == "bfloat16":
+            raise RuntimeError("bfloat16 on MPS is not validated by this model")
+        reason = "MPS"
+    else:
+        if requested == "auto":
+            requested = "float32"
+        if requested != "float32":
+            raise RuntimeError(f"{requested} on CPU is not validated by this model")
+        reason = "CPU"
+
+    return PrecisionPolicy(
+        device=device, dtype_name=requested, dtype=_DTYPE_MAP[requested],
+        strict_fp32=bool(strict_fp32),
+        tf32_enabled=device.type == "cuda" and not strict_fp32,
+        reason=f"{reason}; compute={requested}; TF32={'enabled' if device.type == 'cuda' and not strict_fp32 else 'disabled'}",
+    )
+
+
+def apply_precision_policy(policy):
+    """Apply matmul policy after device binding and before model execution."""
+    if not isinstance(policy, PrecisionPolicy):
+        raise TypeError("policy must be a PrecisionPolicy")
+    if policy.strict_fp32:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+    elif policy.device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.allow_tf32 = True
+    else:
+        torch.set_float32_matmul_precision("highest")
+    return policy
 
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
@@ -300,8 +407,8 @@ def get_peak_flops(device_name: str) -> float:
         max_comp_units = torch.xpu.get_device_properties("xpu").max_compute_units
         return 512 * max_comp_units * 1300 * 10**6
 
-    # Unknown GPU - return inf so MFU shows as 0% rather than a wrong guess
-    logger.warning(f"Peak flops undefined for: {device_name}, MFU will show as 0%")
+    # Legacy callers receive inf; hardware_metrics converts this to N/A.
+    logger.warning(f"Peak flops undefined for: {device_name}; MFU is unavailable (N/A)")
     return float('inf')
 
 def get_peak_bandwidth(device_name: str) -> float:
@@ -349,6 +456,5 @@ def get_peak_bandwidth(device_name: str) -> float:
         if all(p in name for p in patterns):
             return bandwidth
 
-    # Unknown GPU - return inf so MBU shows as 0% rather than a wrong guess
-    logger.warning(f"Peak bandwidth undefined for: {device_name}, MBU will show as 0%")
+    logger.warning(f"Peak bandwidth undefined for: {device_name}; MBU is unavailable (N/A)")
     return float('inf')

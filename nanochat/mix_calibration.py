@@ -7,6 +7,11 @@ repetition, and validation quality must be measured after any new run.
 from __future__ import annotations
 
 import math
+import hashlib
+import json
+import random
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Mapping
@@ -175,3 +180,143 @@ def calibrate_mixture(
         total, observed, requested, weights, projected, repeat_factors,
         projected_repeat, tuple(diagnostics),
     )
+
+
+def sampling_recipe(result: CalibrationResult, *, field: str, source_fingerprint: str,
+                    seed: int = 42, max_exposures: int = 4) -> dict:
+    """Freeze a capped next-run recipe against one measured data identity."""
+    if field not in ("task", "domain", "source_id") or not source_fingerprint:
+        raise ValueError("recipe needs a grouping field and source fingerprint")
+    if type(seed) is not int or type(max_exposures) is not int or max_exposures < 1:
+        raise ValueError("recipe seed and max_exposures must be valid integers")
+    missing = [name for name, fraction in result.requested_fractions.items()
+               if fraction > 0 and result.proposed_multipliers[name] is None]
+    if missing:
+        raise ValueError(f"cannot sample labels with no measured support: {missing}")
+    recipe = {
+        "schema_version": 1, "field": field, "source_fingerprint": source_fingerprint,
+        "seed": seed, "max_exposures": max_exposures,
+        "weights": {name: weight or 0.0 for name, weight in sorted(result.proposed_multipliers.items())},
+        "target_fractions": {name: float(value) for name, value in sorted(result.requested_fractions.items())},
+        "measured_supervised_tokens": result.total_supervised_tokens,
+    }
+    recipe["recipe_sha256"] = hashlib.sha256(json.dumps(recipe, sort_keys=True,
+                                                       separators=(",", ":")).encode("utf-8")).hexdigest()
+    return recipe
+
+
+def validate_sampling_recipe(recipe: Mapping, *, field: str, source_fingerprint: str) -> None:
+    if not isinstance(recipe, Mapping) or recipe.get("schema_version") != 1:
+        raise ValueError("unsupported sampling recipe")
+    if recipe.get("field") != field or recipe.get("source_fingerprint") != source_fingerprint:
+        raise ValueError("sampling recipe does not match the training data or grouping")
+    if (type(recipe.get("seed")) is not int or type(recipe.get("max_exposures")) is not int
+            or recipe["max_exposures"] < 1 or not isinstance(recipe.get("weights"), Mapping)):
+        raise ValueError("sampling recipe has invalid seed, exposure cap or weights")
+    payload = {key: value for key, value in recipe.items() if key != "recipe_sha256"}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True,
+                                       separators=(",", ":")).encode("utf-8")).hexdigest()
+    if recipe.get("recipe_sha256") != digest:
+        raise ValueError("sampling recipe identity is invalid")
+
+
+def weighted_index_map(lengths: list[int], labels: list[str], recipe: Mapping,
+                       *, source_fingerprint: str,
+                       cluster_ids: list[list[str]] | None = None) -> list[tuple[int, int]]:
+    """Deterministic task sampling with per-item and optional content-cluster caps."""
+    validate_sampling_recipe(recipe, field="task", source_fingerprint=source_fingerprint)
+    if len(lengths) != len(labels) or any(type(n) is not int or n < 0 for n in lengths):
+        raise ValueError("task lengths and labels must align")
+    if any(label not in recipe["weights"] for label in labels):
+        raise ValueError("recipe has no weight for a task")
+    if cluster_ids is not None and (len(cluster_ids) != len(lengths)
+                                    or any(len(groups) != length or any(not isinstance(group, str) or not group for group in groups)
+                                           for groups, length in zip(cluster_ids, lengths))):
+        raise ValueError("cluster_ids must align with every physical task item")
+    rng = random.Random(recipe["seed"])
+    mapping = []
+    cap = recipe["max_exposures"]
+    cluster_counts = Counter()
+    for task_index, (length, label) in enumerate(zip(lengths, labels)):
+        weight = recipe["weights"][label]
+        if type(weight) not in (float, int) or not math.isfinite(weight) or weight < 0:
+            raise ValueError("recipe weights must be finite and nonnegative")
+        desired = math.floor(length * weight + 0.5)
+        if desired > length * cap:
+            raise ValueError(f"task {label!r} exceeds physical exposure cap")
+        if not length:
+            continue
+        item_counts = [0] * length
+        remaining = desired
+        while remaining:
+            order = [index for index in range(length)
+                     if item_counts[index] < cap and (
+                         cluster_ids is None or cluster_counts[cluster_ids[task_index][index]] < cap)]
+            if not order:
+                raise ValueError(f"task {label!r} cannot meet its quota under the content-cluster cap")
+            rng.shuffle(order)
+            take = min(length, remaining)
+            for local_index in order[:take]:
+                item_counts[local_index] += 1
+                if cluster_ids is not None:
+                    cluster_counts[cluster_ids[task_index][local_index]] += 1
+                mapping.append((task_index, local_index))
+                remaining -= 1
+    if not mapping:
+        raise ValueError("recipe yields no training examples")
+    rng.shuffle(mapping)
+    return mapping
+
+
+def normalized_content_hash(example: Mapping) -> str:
+    """Hash the complete conversation so shared answers do not merge questions."""
+    messages = example.get("messages") if isinstance(example, Mapping) else None
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("example needs a nonempty messages list")
+    def normalize(value):
+        if isinstance(value, str):
+            return unicodedata.normalize("NFC", value.replace("\r\n", "\n").replace("\r", "\n"))
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if isinstance(value, dict):
+            return {key: normalize(item) for key, item in value.items()}
+        return value
+    return hashlib.sha256(json.dumps(normalize(messages), sort_keys=True,
+                                     ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def summarize_content_exposures(rows: list[Mapping], *, reviewed_clusters: Mapping[str, str] | None = None) -> dict:
+    """Aggregate committed SFT exposure records by full-content hash/cluster."""
+    counts = Counter()
+    tokens = Counter()
+    task_exposures = Counter()
+    task_tokens = Counter()
+    logical = {}
+    for row in rows:
+        sample_id = row["sample_id"]
+        content_hash = row.get("content_hash") or normalized_content_hash(row["example"])
+        if not isinstance(content_hash, str) or not content_hash:
+            raise ValueError("content_hash must be a nonempty string")
+        cluster = (reviewed_clusters or {}).get(content_hash, content_hash)
+        count, supervised = row["exposures"], row["supervised_tokens"]
+        if type(count) is not int or count < 0 or type(supervised) is not int or supervised < 0:
+            raise ValueError("committed exposures and supervised tokens must be nonnegative integers")
+        if sample_id in logical and logical[sample_id] != cluster:
+            raise ValueError("logical sample ID changed content cluster")
+        logical[sample_id] = cluster
+        counts[cluster] += count
+        tokens[cluster] += supervised
+        task = row.get("task", "unlabeled")
+        task_exposures[task] += count
+        task_tokens[task] += supervised
+    ordered = sorted(counts.values())
+    return {"logical_samples": len(logical), "content_clusters": len(counts),
+            "committed_exposures": sum(counts.values()), "supervised_tokens": sum(tokens.values()),
+            "repeat_exposures": sum(max(0, count - 1) for count in counts.values()),
+            "exposure_p50": ordered[len(ordered) // 2] if ordered else 0,
+            "exposure_p90": ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))] if ordered else 0,
+            "by_task": {task: {"committed_exposures": task_exposures[task],
+                                "supervised_tokens": task_tokens[task]}
+                        for task in sorted(task_exposures)},
+            "top_clusters": [{"content_cluster": name, "exposures": count,
+                              "supervised_tokens": tokens[name]} for name, count in counts.most_common(10)]}

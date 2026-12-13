@@ -450,6 +450,26 @@ class RustBPETokenizer:
         ids.append(assistant_start)
         return ids
 
+    def render_next_turn(self, user_text, *, history_tokens=None, system_text=None):
+        """Prime a CLI turn with the same renderer used by training/evaluation.
+
+        Earlier generated tokens stay byte-for-byte in history, including tool
+        output and non-text special tokens that cannot be round-tripped through
+        plain text decoding.
+        """
+        if not isinstance(user_text, str) or not user_text:
+            raise ValueError("user text must be nonempty")
+        messages = [{"role": "user", "content": user_text},
+                    {"role": "assistant", "content": ""}]
+        if history_tokens is None:
+            if system_text:
+                messages.insert(0, {"role": "system", "content": system_text})
+            return self.render_for_completion({"messages": messages}, max_tokens=None)
+        if not history_tokens or history_tokens[0] != self.get_bos_token_id():
+            raise ValueError("chat history must begin with BOS")
+        next_turn = self.render_for_completion({"messages": messages}, max_tokens=None)
+        return [*history_tokens, *next_turn[1:]]
+
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
 

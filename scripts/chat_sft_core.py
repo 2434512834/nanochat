@@ -8,6 +8,7 @@ once; the packing buffer never reads into the next epoch.
 
 from collections import Counter
 from dataclasses import dataclass
+import math
 import random
 
 import numpy as np
@@ -143,6 +144,81 @@ def effective_token_scale(world_size, global_targets):
     if world_size < 1 or global_targets < 1:
         raise ValueError("Global effective target count must be positive")
     return world_size / global_targets
+
+
+def initial_early_stop_state():
+    return {
+        "best_bpb": None,
+        "best_step": None,
+        "bad_evaluations": 0,
+        "last_evaluation_step": None,
+        "stopped": False,
+    }
+
+
+def advance_early_stopping(state, step, metrics, *, patience, min_delta,
+                           min_examples, min_targets, min_task_examples, expected_tasks):
+    """Count only complete, independent validation evidence toward SFT stopping."""
+    if step < 0 or patience < 0 or min_delta < 0:
+        raise ValueError("invalid SFT early-stopping step or policy")
+    if min_examples < 1 or min_targets < 1 or min_task_examples < 1:
+        raise ValueError("SFT validation thresholds must be positive")
+    updated = initial_early_stop_state() | dict(state)
+    if updated["last_evaluation_step"] == step:
+        return updated, {"accepted": False, "improved": False, "reason": "already_counted"}
+    if updated["last_evaluation_step"] is not None and step < updated["last_evaluation_step"]:
+        raise ValueError("SFT validation step moved backward")
+    updated["last_evaluation_step"] = step
+    bpb = metrics.get("bpb")
+    if not isinstance(bpb, (int, float)) or not math.isfinite(bpb):
+        raise ValueError("SFT validation BPB must be finite")
+    task_counts = metrics.get("task_counts") or {}
+    if not metrics.get("coverage_verified"):
+        reason = "coverage_unverified"
+    elif (metrics.get("evaluated_examples") is None
+          or metrics["evaluated_examples"] < min_examples):
+        reason = "too_few_examples"
+    elif metrics.get("valid_targets", 0) < min_targets:
+        reason = "too_few_targets"
+    elif any(task_counts.get(task, 0) < min_task_examples for task in expected_tasks):
+        reason = "missing_task_coverage"
+    else:
+        reason = "accepted"
+    if reason != "accepted":
+        return updated, {"accepted": False, "improved": False, "reason": reason}
+    best = updated["best_bpb"]
+    improved = best is None or bpb < best - min_delta
+    if improved:
+        updated["best_bpb"] = bpb
+        updated["best_step"] = step
+        updated["bad_evaluations"] = 0
+    else:
+        updated["bad_evaluations"] += 1
+        updated["stopped"] = patience > 0 and updated["bad_evaluations"] >= patience
+    return updated, {"accepted": True, "improved": improved,
+                     "reason": "patience_exhausted" if updated["stopped"] else "accepted"}
+
+
+def suffix_answer_token_mask(ids, tokenizer, assistant_end_id, text, start_char, end_char):
+    """Mark rendered final-part tokens overlapping a declared answer byte span."""
+    if not 0 <= start_char < end_char <= len(text):
+        raise ValueError("invalid answer character span")
+    part_ids = tokenizer.encode(text)
+    if (not part_ids or not ids or ids[-1] != assistant_end_id
+            or ids[-1 - len(part_ids):-1] != part_ids):
+        raise ValueError("answer text does not align with the rendered final assistant part")
+    flags = [False] * len(ids)
+    byte_start = len(text[:start_char].encode("utf-8"))
+    byte_end = len(text[:end_char].encode("utf-8"))
+    cursor = 0
+    part_start = len(ids) - 1 - len(part_ids)
+    for offset, token_id in enumerate(part_ids):
+        next_cursor = cursor + len(tokenizer.decode_single_token_bytes(token_id))
+        flags[part_start + offset] = cursor < byte_end and next_cursor > byte_start
+        cursor = next_cursor
+    if not any(flags) or cursor != len(text.encode("utf-8")):
+        raise ValueError("answer byte span has no aligned token")
+    return flags
 
 
 def supervision_labels(source_info):

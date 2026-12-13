@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import random
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -36,6 +38,83 @@ _NUMERIC_TRANSLATION = str.maketrans({
     ord("＋"): "+", ord("－"): "-", ord("−"): "-", ord("．"): ".",
 })
 _ZH_TERMINAL_PUNCTUATION = "。！？!?"
+_REGRESSION_KEYS = {"min_visible_tokens", "max_repeated_3gram_ratio", "allow_length_stop"}
+
+
+def _regression_thresholds(case: dict, *, line_number=None) -> dict:
+    supplied = case.get("regression_thresholds", {})
+    prefix = f"Suite line {line_number}: " if line_number is not None else ""
+    if not isinstance(supplied, dict) or set(supplied) - _REGRESSION_KEYS:
+        raise ValueError(prefix + "invalid regression_thresholds keys")
+    values = {"min_visible_tokens": 1, "max_repeated_3gram_ratio": 0.25,
+              "allow_length_stop": False, **supplied}
+    if type(values["min_visible_tokens"]) is not int or values["min_visible_tokens"] < 0:
+        raise ValueError(prefix + "min_visible_tokens must be nonnegative")
+    ratio = values["max_repeated_3gram_ratio"]
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not math.isfinite(ratio) or not 0 <= ratio <= 1:
+        raise ValueError(prefix + "max_repeated_3gram_ratio must be between 0 and 1")
+    if type(values["allow_length_stop"]) is not bool:
+        raise ValueError(prefix + "allow_length_stop must be bool")
+    return values
+
+
+def _repeated_ngram_ratio(tokens: list[int], n: int = 3) -> float:
+    if len(tokens) < n:
+        return 0.0
+    grams = [tuple(tokens[i:i+n]) for i in range(len(tokens) - n + 1)]
+    return (len(grams) - len(set(grams))) / len(grams)
+
+
+def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
+                       enable_tools: bool, seed: int = 42) -> dict:
+    """Keep the Engine's real terminal event and model/tool token provenance."""
+    visible = []
+    events = []
+    finish_reason = None
+    tool_start = tokenizer.encode_special("<|python_start|>")
+    tool_end = tokenizer.encode_special("<|python_end|>")
+    output_start = tokenizer.encode_special("<|output_start|>")
+    tool_open = False
+    tool_calls = tool_successes = 0
+    for step in engine.generate_steps(
+        prompt, num_samples=1, max_tokens=max_tokens, temperature=0.0,
+        top_k=None, seed=seed, enable_tools=enable_tools,
+    ):
+        if not step.active_mask[0]:
+            continue
+        reason = step.finish_reason[0]
+        token_id = int(step.token_ids[0])
+        source = "model" if step.token_masks[0] else "tool"
+        terminal = reason in ("eos", "bos")
+        events.append({"token_id": token_id, "source": source,
+                       "terminal": terminal})
+        if enable_tools and source == "model" and reason is None and token_id == tool_start:
+            tool_open = True
+        elif enable_tools and source == "model" and reason is None and token_id == tool_end and tool_open:
+            tool_calls += 1
+            tool_open = False
+        elif source == "tool" and token_id == output_start:
+            tool_successes += 1
+        if not terminal:
+            visible.append(token_id)
+        if reason is not None:
+            finish_reason = reason
+    if finish_reason not in {"eos", "bos", "length"}:
+        raise RuntimeError("Generation ended without a terminal reason")
+    completion = tokenizer.decode(visible)
+    return {
+        "completion": completion, "finish_reason": finish_reason,
+        "generated_tokens": len(events), "visible_output_tokens": len(visible),
+        "sampled_tokens": sum(event["source"] == "model" for event in events),
+        "tool_tokens": sum(event["source"] == "tool" for event in events),
+        "tool_call_count": tool_calls,
+        "tool_success_count": tool_successes,
+        "tool_failure_count": tool_calls - tool_successes,
+        "terminal_token_id": events[-1]["token_id"] if finish_reason in ("eos", "bos") else None,
+        "repeated_3gram_ratio": _repeated_ngram_ratio(visible),
+        "replacement_character_count": completion.count("\ufffd"),
+        "token_provenance": events,
+    }
 
 
 def sha256_file(path: str | Path) -> str:
@@ -98,6 +177,15 @@ def load_suite(path: str | Path, *, expected_sha256: str):
             domain = case.get("domain")
             if not isinstance(domain, str) or not domain:
                 raise ValueError(f"Suite line {line_number}: domain must be a nonempty string")
+            for field in ("family_id", "origin"):
+                if field in case and (not isinstance(case[field], str) or not case[field]):
+                    raise ValueError(f"Suite line {line_number}: {field} must be nonempty text")
+            if ("episode_id" in case) != ("turn_index" in case):
+                raise ValueError(f"Suite line {line_number}: episode_id and turn_index must appear together")
+            if "episode_id" in case:
+                if (not isinstance(case["episode_id"], str) or not case["episode_id"]
+                        or type(case["turn_index"]) is not int or case["turn_index"] < 0):
+                    raise ValueError(f"Suite line {line_number}: invalid episode identity or turn_index")
             if case.get("slice") not in _SLICES:
                 raise ValueError(f"Suite line {line_number}: slice must be fixed or unseen")
             if case.get("metric") not in _METRICS:
@@ -120,10 +208,37 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                 raise ValueError(f"Suite line {line_number}: source_hashes must contain SHA256 digests")
             if case["slice"] == "unseen" and not hashes:
                 raise ValueError(f"Suite line {line_number}: unseen case requires source_hashes")
+            _regression_thresholds(case, line_number=line_number)
             cases.append(case)
     if not cases:
         raise ValueError("Evaluation suite has no cases")
+    case_groups(cases, self_history=True)
     return cases, actual
+
+
+def case_groups(cases: list[dict], *, self_history: bool) -> list[list[dict]]:
+    """Group independent items or validated gold-history episodes for closed-loop runs."""
+    if not self_history:
+        return [[case] for case in cases]
+    groups = {}
+    for case in cases:
+        key = ("episode", case["episode_id"]) if "episode_id" in case else ("single", case["id"])
+        groups.setdefault(key, []).append(case)
+    for key, group in groups.items():
+        if key[0] != "episode":
+            continue
+        group.sort(key=lambda case: case["turn_index"])
+        if [case["turn_index"] for case in group] != list(range(len(group))):
+            raise ValueError(f"Episode {key[1]!r} has missing or duplicate turn indexes")
+        if (any(not case.get("family_id") for case in group)
+                or len({case.get("family_id") for case in group}) != 1
+                or len({case["slice"] for case in group}) != 1):
+            raise ValueError(f"Episode {key[1]!r} crosses a question family or split")
+        for previous, current in zip(group, group[1:]):
+            expected = [*previous["messages"], {"role": "assistant", "content": previous["answer"]}]
+            if current["messages"][:-1] != expected:
+                raise ValueError(f"Episode {key[1]!r} gold history does not match prior answer")
+    return list(groups.values())
 
 
 def load_train_hashes_file(path: str | Path) -> set[str]:
@@ -168,6 +283,23 @@ def load_train_hashes_from_dataset(dataset_dir: str | Path) -> set[str]:
     if not hashes:
         raise ValueError(f"No source hashes in train shards of {dataset_dir}")
     return hashes
+
+
+def validate_split_audit(dataset_dir: str | Path, report_path: str | Path) -> dict:
+    """Bind a completed split audit to the exact dataset manifest bytes."""
+    manifest = Path(dataset_dir) / "manifest.json"
+    with Path(report_path).open("r", encoding="utf-8") as stream:
+        report = json.load(stream)
+    if not isinstance(report, dict) or report.get("schema_version") != 1:
+        raise ValueError(f"Invalid split audit report: {report_path}")
+    if not manifest.is_file() or report.get("source_manifest_sha256") != sha256_file(manifest):
+        raise ValueError(f"Split audit is not bound to the current manifest: {dataset_dir}")
+    if report.get("status") != "pass" or report.get("passed") is not True:
+        raise ValueError(f"Split audit has not passed: {report_path} ({report.get('status')})")
+    return {"report_sha256": sha256_file(report_path), "source_manifest_sha256":
+            report["source_manifest_sha256"], "status": report["status"],
+            "group_audit_available": report.get("group_audit_available") is True,
+            "near_scope_complete": report.get("near_scope_complete") is True}
 
 
 def check_unseen_exact_overlap(cases, train_hashes: set[str] | None) -> dict:
@@ -234,12 +366,17 @@ def score_case(case: dict, completion: str) -> dict:
     return {"strict_correct": strict, "normalized_correct": normalized, "scoring_rule": rule}
 
 
-def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict | None = None) -> dict:
+def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict | None = None,
+                      generation_info: dict | None = None) -> dict:
     """Produce backward-compatible normalized and explicit dual-score reports."""
+    if not cases:
+        raise ValueError("Evaluation suite has no cases")
     if set(predictions) != {case["id"] for case in cases}:
         raise ValueError("Predictions must match the suite's case IDs exactly")
     if prompt_info is not None and set(prompt_info) != set(predictions):
         raise ValueError("Prompt info must match the suite's case IDs exactly")
+    if generation_info is not None and set(generation_info) != set(predictions):
+        raise ValueError("Generation info must match the suite's case IDs exactly")
     items = []
     for case in cases:
         completion = predictions[case["id"]]
@@ -249,13 +386,33 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
         question_bytes = len(case["messages"][-1]["content"].encode("utf-8"))
         prompt = prompt_info.get(case["id"], {}) if prompt_info is not None else {}
         truncated = bool(prompt.get("truncated", False))
+        generation = generation_info.get(case["id"]) if generation_info is not None else None
+        if generation is not None and generation.get("completion") != completion:
+            raise ValueError(f"Generation completion differs for {case['id']!r}")
+        thresholds = _regression_thresholds(case)
+        diagnostics = None
+        if generation is not None:
+            diagnostics = {**generation, "thresholds": thresholds,
+                           "empty_answer": not completion.strip(),
+                           "short_answer": generation["visible_output_tokens"] < thresholds["min_visible_tokens"],
+                           "repeated_answer": generation["repeated_3gram_ratio"] > thresholds["max_repeated_3gram_ratio"],
+                           "length_stopped": generation["finish_reason"] == "length" and not thresholds["allow_length_stop"]}
+            diagnostics["degraded"] = any((
+                diagnostics["empty_answer"], diagnostics["short_answer"],
+                diagnostics["repeated_answer"], diagnostics["length_stopped"],
+                diagnostics["replacement_character_count"] > 0,
+            ))
         items.append({"id": case["id"], "domain": case["domain"], "slice": case["slice"],
+                      "family_id": case.get("family_id"), "origin": case.get("origin"),
+                      "episode_id": case.get("episode_id"), "turn_index": case.get("turn_index"),
                       "metric": case["metric"], "correct": scores["normalized_correct"],
                       **scores, "answer": case["answer"], "completion": completion,
                       "question_utf8_bytes": question_bytes,
                       "length_bucket": length_bucket(question_bytes),
                       "rendered_prompt_tokens": prompt.get("tokens"),
-                      "truncated": truncated})
+                       "prompt_messages": prompt.get("messages"),
+                       "truncated": truncated,
+                       **({"generation": diagnostics} if diagnostics is not None else {})})
 
     def aggregate(score_field):
         by_domain = defaultdict(lambda: [0, 0])
@@ -302,9 +459,143 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
 
     strict_report = aggregate("strict_correct")
     normalized_report = aggregate("normalized_correct")
-    return {**normalized_report, "items": items,
-            "scoring": {"rules_version": SCORING_RULES_VERSION,
-                        "strict": strict_report, "normalized": normalized_report}}
+    report = {**normalized_report, "items": items,
+              "scoring": {"rules_version": SCORING_RULES_VERSION,
+                          "strict": strict_report, "normalized": normalized_report}}
+    if generation_info is not None:
+        counters = Counter()
+        domains = defaultdict(Counter)
+        for item in items:
+            generation = item["generation"]
+            for bucket in (counters, domains[item["domain"]]):
+                bucket["items"] += 1
+                bucket[f"finish_{generation['finish_reason']}"] += 1
+                for name in ("empty_answer", "short_answer", "repeated_answer",
+                             "length_stopped", "degraded"):
+                    bucket[name] += int(generation[name])
+                bucket["replacement_characters"] += generation["replacement_character_count"]
+                bucket["generated_tokens"] += generation["generated_tokens"]
+                bucket["tool_tokens"] += generation["tool_tokens"]
+                for name in ("tool_call_count", "tool_success_count", "tool_failure_count"):
+                    bucket[name] += generation[name]
+        report["generation"] = {"overall": dict(counters),
+                                "by_domain": {key: dict(value) for key, value in sorted(domains.items())},
+                                "coverage": {"completed": len(items), "expected": len(cases)}}
+    episodes = defaultdict(list)
+    for item in items:
+        if item["episode_id"] is not None:
+            episodes[item["episode_id"]].append(item)
+    if episodes:
+        episode_rows = {}
+        for episode_id, turns in sorted(episodes.items()):
+            turns.sort(key=lambda item: item["turn_index"])
+            first_failure = next((item["turn_index"] for item in turns
+                                  if not item["normalized_correct"]), None)
+            episode_rows[episode_id] = {"turns": len(turns), "all_correct": first_failure is None,
+                                        "first_failed_turn": first_failure}
+        report["episodes"] = {"items": episode_rows, "total": len(episode_rows),
+                              "all_correct": sum(row["all_correct"] for row in episode_rows.values())}
+    return report
+
+
+def _wilson_interval(correct: int, total: int) -> list[float] | None:
+    if total <= 0:
+        return None
+    z = 1.959963984540054
+    proportion = correct / total
+    denominator = 1 + z * z / total
+    center = (proportion + z * z / (2 * total)) / denominator
+    radius = z * math.sqrt(proportion * (1 - proportion) / total + z * z / (4 * total * total)) / denominator
+    return [max(0.0, center - radius), min(1.0, center + radius)]
+
+
+def compare_reports(before: dict, after: dict, *, max_accuracy_drop: float = 0.0,
+                    bootstrap_repeats: int = 2000, seed: int = 42) -> dict:
+    """Compare paired case outcomes under one frozen protocol.
+
+    Bootstrap samples whole question families, keeping related variants together.
+    An absent family_id is treated as a singleton and flagged in the report.
+    """
+    if not isinstance(max_accuracy_drop, (int, float)) or not math.isfinite(max_accuracy_drop) or max_accuracy_drop < 0:
+        raise ValueError("max_accuracy_drop must be finite and nonnegative")
+    if type(bootstrap_repeats) is not int or bootstrap_repeats < 1:
+        raise ValueError("bootstrap_repeats must be positive")
+    first_protocol = before.get("protocol", {})
+    second_protocol = after.get("protocol", {})
+    protocol_hash = first_protocol.get("protocol_sha256")
+    if not _valid_sha256(protocol_hash) or protocol_hash != second_protocol.get("protocol_sha256"):
+        raise ValueError("Paired reports require the same pinned evaluation protocol")
+    first_items = before.get("items")
+    second_items = after.get("items")
+    if not isinstance(first_items, list) or not isinstance(second_items, list):
+        raise ValueError("Paired reports require item-level results")
+    first_by_id = {item["id"]: item for item in first_items}
+    second_by_id = {item["id"]: item for item in second_items}
+    if (not first_by_id or len(first_by_id) != len(first_items)
+            or len(second_by_id) != len(second_items)
+            or set(first_by_id) != set(second_by_id)):
+        raise ValueError("Paired reports have missing or duplicate case IDs")
+    regressions = []
+    improvements = []
+    domains = defaultdict(lambda: {"before_correct": 0, "after_correct": 0, "total": 0})
+    families = defaultdict(list)
+    complete_families = True
+    for case_id in sorted(first_by_id):
+        old, new = first_by_id[case_id], second_by_id[case_id]
+        if any(old.get(key) != new.get(key) for key in ("domain", "slice", "family_id", "answer", "scoring_rule")):
+            raise ValueError(f"Paired case metadata changed: {case_id}")
+        old_right, new_right = old.get("normalized_correct"), new.get("normalized_correct")
+        if type(old_right) is not bool or type(new_right) is not bool:
+            raise ValueError(f"Paired case has no deterministic correctness result: {case_id}")
+        if old_right and not new_right:
+            regressions.append(case_id)
+        if new_right and not old_right:
+            improvements.append(case_id)
+        domain = domains[old["domain"]]
+        domain["before_correct"] += int(old_right)
+        domain["after_correct"] += int(new_right)
+        domain["total"] += 1
+        family_id = old.get("family_id")
+        if family_id is None:
+            complete_families = False
+            family_id = case_id
+        families[family_id].append(int(new_right) - int(old_right))
+    total = len(first_by_id)
+    before_correct = sum(row["before_correct"] for row in domains.values())
+    after_correct = sum(row["after_correct"] for row in domains.values())
+    delta = (after_correct - before_correct) / total
+    family_values = list(families.values())
+    interval = None
+    if len(family_values) >= 2:
+        rng = random.Random(seed)
+        deltas = []
+        for _ in range(bootstrap_repeats):
+            sampled = rng.choices(family_values, k=len(family_values))
+            deltas.append(sum(sum(group) for group in sampled) / sum(len(group) for group in sampled))
+        deltas.sort()
+        interval = [deltas[int(.025 * (bootstrap_repeats - 1))],
+                    deltas[int(.975 * (bootstrap_repeats - 1))]]
+    by_domain = {}
+    for name, row in sorted(domains.items()):
+        count = row["total"]
+        by_domain[name] = {**row, "before_accuracy": row["before_correct"] / count,
+                           "after_accuracy": row["after_correct"] / count,
+                           "accuracy_delta": (row["after_correct"] - row["before_correct"]) / count,
+                           "before_wilson_95pct": _wilson_interval(row["before_correct"], count),
+                           "after_wilson_95pct": _wilson_interval(row["after_correct"], count)}
+    return {"protocol_sha256": protocol_hash,
+            "before_run_sha256": first_protocol.get("run_sha256"),
+            "after_run_sha256": second_protocol.get("run_sha256"),
+            "total": total, "before_accuracy": before_correct / total,
+            "after_accuracy": after_correct / total, "accuracy_delta": delta,
+            "old_right_new_wrong_ids": regressions,
+            "old_wrong_new_right_ids": improvements,
+            "family_clusters": len(family_values),
+            "family_ids_complete": complete_families,
+            "cluster_bootstrap_95pct_delta": interval,
+            "by_domain": by_domain,
+            "max_accuracy_drop": float(max_accuracy_drop),
+            "observed_threshold_passed": delta >= -max_accuracy_drop}
 
 
 def fingerprint_protocol(*, suite_sha256: str, tokenizer_sha256: str,

@@ -1,0 +1,162 @@
+"""Import-safe state and diagnostics for the GSM8K policy-gradient run."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+
+import torch
+import torch.nn.functional as F
+
+from scripts.chat_sft_core import capture_training_rng, restore_training_rng
+
+
+RL_RESUME_VERSION = 1
+ROLLOUT_SEED_MODULUS = 2**31
+
+
+def derive_rollout_seed(base_seed: int, attempt_step: int,
+                        example_idx: int, sampling_step: int) -> int:
+    """Stable integer-only seed protocol, independent of Python hash details."""
+    values = (base_seed, attempt_step, example_idx, sampling_step)
+    if any(type(value) is not int or value < 0 for value in values):
+        raise ValueError("RL rollout seed inputs must be nonnegative integers")
+    return (base_seed + attempt_step * 1_000_003 + example_idx * 9_176
+            + sampling_step * 37) % ROLLOUT_SEED_MODULUS
+
+
+def example_index(rank: int, world_size: int, task_size: int,
+                  local_cursor: int) -> int:
+    """Map a checkpointed per-rank cursor to the next logical task example."""
+    if (type(rank) is not int or type(world_size) is not int or
+            type(task_size) is not int or type(local_cursor) is not int or
+            world_size < 1 or task_size < world_size or
+            not 0 <= rank < world_size or local_cursor < 0):
+        raise ValueError("invalid RL data cursor or distributed task layout")
+    local_count = len(range(rank, task_size, world_size))
+    return rank + (local_cursor % local_count) * world_size
+
+
+def update_decision(global_valid_targets: int, global_mixed_reward_groups: int) -> str | None:
+    """Return a collective skip reason, or None when every rank must update."""
+    if (type(global_valid_targets) is not int or global_valid_targets < 0 or
+            type(global_mixed_reward_groups) is not int or global_mixed_reward_groups < 0):
+        raise ValueError("RL global update counters must be nonnegative integers")
+    if global_valid_targets == 0:
+        return "zero_valid_targets"
+    if global_mixed_reward_groups == 0:
+        return "no_mixed_reward_group"
+    return None
+
+
+def validate_resume_state(state: dict, *, step: int, world_size: int,
+                          num_attempts: int, examples_per_rank: int,
+                          data_fingerprint: str) -> dict:
+    """Validate a committed RL boundary before restoring optimizer or RNG."""
+    if not isinstance(state, dict) or state.get("format_version") != RL_RESUME_VERSION:
+        raise ValueError("RL checkpoint has no supported exact-resume state")
+    attempt = state.get("attempt_step")
+    successful = state.get("successful_update_step")
+    if (type(attempt) is not int or type(successful) is not int or
+            not 0 <= successful <= attempt <= num_attempts or attempt != step or
+            state.get("step") != step):
+        raise ValueError("RL checkpoint attempt and successful-update counters disagree")
+    if state.get("num_attempts") != num_attempts:
+        raise ValueError("RL checkpoint attempt budget differs from this launch")
+    if state.get("data_fingerprint") != data_fingerprint:
+        raise ValueError("RL training data fingerprint differs from checkpoint")
+    base_seed = state.get("base_seed")
+    if type(base_seed) is not int or base_seed < 0:
+        raise ValueError("RL checkpoint sampling base seed is invalid")
+    rank_states = state.get("rank_states")
+    if not isinstance(rank_states, list) or len(rank_states) != world_size:
+        raise ValueError("RL checkpoint rank states do not match world size")
+    for rank, item in enumerate(rank_states):
+        if (not isinstance(item, dict) or item.get("rank") != rank or
+                item.get("local_example_cursor") != attempt * examples_per_rank or
+                not isinstance(item.get("rng"), dict)):
+            raise ValueError(f"RL checkpoint data/RNG state is invalid for rank {rank}")
+    return state
+
+
+def policy_probe_hash(probes: list[list[int]]) -> str:
+    if not probes or any(not probe or any(type(token) is not int for token in probe)
+                         for probe in probes):
+        raise ValueError("RL fixed-policy probes must contain token IDs")
+    payload = json.dumps(probes, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def full_policy_kl(before_logits: torch.Tensor,
+                   after_logits: torch.Tensor) -> float:
+    """Mean KL(P_before || P_after) over fixed prompt positions and full vocab."""
+    if (before_logits.shape != after_logits.shape or before_logits.ndim != 2 or
+            before_logits.numel() == 0):
+        raise ValueError("RL policy probe logits have incompatible shapes")
+    old = before_logits.float()
+    new = after_logits.float()
+    if not torch.isfinite(old).all() or not torch.isfinite(new).all():
+        raise ValueError("RL policy probe logits are non-finite")
+    old_logp = F.log_softmax(old, dim=-1)
+    new_logp = F.log_softmax(new, dim=-1)
+    value = (old_logp.exp() * (old_logp - new_logp)).sum(dim=-1).mean()
+    if not torch.isfinite(value):
+        raise ValueError("RL policy KL is non-finite")
+    return max(0.0, float(value.item()))
+
+
+def capture_parameter_samples(model, *, max_elements_per_tensor: int = 1024):
+    """Clone fixed, bounded samples from embedding, trunk and output parameters."""
+    if max_elements_per_tensor < 1:
+        raise ValueError("max_elements_per_tensor must be positive")
+    named = list(model.named_parameters())
+    selected = []
+    for prefix in ("transformer.wte.", "transformer.h.", "lm_head."):
+        matching = next(((name, param) for name, param in named
+                         if name.startswith(prefix) and param.numel()), None)
+        if matching is not None:
+            name, param = matching
+            selected.append((name, param.detach().reshape(-1)[:max_elements_per_tensor]
+                             .float().clone()))
+    if not selected:
+        raise ValueError("RL model has no representative parameters for update probe")
+    return selected
+
+
+def parameter_sample_update_ratio(model, before_samples) -> dict:
+    parameters = dict(model.named_parameters())
+    before_norm_sq = 0.0
+    delta_norm_sq = 0.0
+    elements = 0
+    for name, before in before_samples:
+        after_param = parameters.get(name)
+        if after_param is None or after_param.numel() < before.numel():
+            raise ValueError(f"RL parameter probe {name} is missing or changed shape")
+        after = after_param.detach().reshape(-1)[:before.numel()].float()
+        before_norm_sq += float(torch.sum(before.double().square()).item())
+        delta_norm_sq += float(torch.sum((after.double() - before.double()).square()).item())
+        elements += before.numel()
+    ratio = math.sqrt(delta_norm_sq) / max(math.sqrt(before_norm_sq), 1e-12)
+    if not math.isfinite(ratio):
+        raise ValueError("RL parameter update ratio is non-finite")
+    return {"sampled_parameter_update_ratio": ratio,
+            "sampled_parameter_elements": elements,
+            "sampled_parameter_names": [name for name, _ in before_samples]}
+
+
+def capture_policy_logits(model, probes: list[list[int]], device) -> torch.Tensor:
+    """Evaluate only the last position of each fixed prefix; preserve RNG/mode."""
+    original_mode = model.training
+    rng = capture_training_rng(device)
+    try:
+        model.eval()
+        outputs = []
+        with torch.inference_mode():
+            for tokens in probes:
+                ids = torch.tensor(tokens, dtype=torch.long, device=device).unsqueeze(0)
+                outputs.append(model(ids, logits_mode="last")[0, -1].float().detach())
+        return torch.stack(outputs)
+    finally:
+        model.train(original_mode)
+        restore_training_rng(rng, device)
