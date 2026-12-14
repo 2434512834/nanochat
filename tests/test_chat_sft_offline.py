@@ -55,9 +55,19 @@ def test_sft_offline_preflight_checks_bound_tokenizer_and_active_eval_tasks(monk
     ))
     assert any("tokenizer binding" in issue and "SHA-256 mismatch" in issue for issue in issues)
     assert any("smol-smoltalk/default/train" in issue for issue in issues)
+    assert any("cais--mmlu/all/validation" in issue for issue in issues)
+    assert any("openai--gsm8k/main/train" in issue for issue in issues)
     assert any("ai2_arc/ARC-Easy/test" in issue for issue in issues)
     assert any("openai_humaneval/openai_humaneval/test" in issue for issue in issues)
     assert not any("auxiliary_train" in issue for issue in issues)
+
+
+def test_builtin_sft_dev_preflight_does_not_require_public_test_data(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    issues = sft_offline_issues(**options(tmp_path, dataset_path=None))
+    assert any("cais--mmlu/all/validation" in issue for issue in issues)
+    assert any("openai--gsm8k/main/train" in issue for issue in issues)
+    assert not any(issue.startswith("task ") and "/test:" in issue for issue in issues)
 
 
 def _gloo_sft_offline_worker(rank, init_file, result_dir):

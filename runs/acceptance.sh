@@ -18,6 +18,7 @@ mkdir -p -- "$report_root"
 report_root=$(realpath -e -- "$report_root")
 report_dir=$(mktemp -d -- "$report_root/${mode#--}-XXXXXXXX")
 log="$report_dir/output.log"
+project_python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
 run_dir=
 stage=preflight
 reason='preflight failed; inspect output.log'
@@ -26,7 +27,7 @@ started_at_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 
 write_result() {
     local code=$1
-    local writer=.venv/bin/python
+    local writer=$project_python
     [[ -x $writer ]] || writer=python3
     ACCEPT_MODE=$mode ACCEPT_CODE=$code ACCEPT_STAGE=$stage ACCEPT_REASON=$reason \
     ACCEPT_COMMAND=$command_description \
@@ -123,7 +124,7 @@ case "$mode" in
         targets=(tests data/tests)
         if (( $# )); then targets=("$@"); fi
         command_description="pytest -q ${targets[*]}"
-        CUDA_VISIBLE_DEVICES='' .venv/bin/python -m pytest -q "${targets[@]}"
+        CUDA_VISIBLE_DEVICES='' "$project_python" -m pytest -q "${targets[@]}"
         ;;
     --gpu)
         stage=gpu_smoke
@@ -164,7 +165,7 @@ esac
 if [[ $mode != --cpu ]]; then
     stage=acceptance_check
     reason='campaign acceptance is missing or did not pass'
-    .venv/bin/python - "$run_dir" "$mode" <<'PY'
+    "$project_python" - "$run_dir" "$mode" <<'PY'
 import json
 from pathlib import Path
 import sys

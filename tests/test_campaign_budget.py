@@ -1,6 +1,7 @@
 """Cross-stage campaign GPU accounting and interrupted evaluation recovery."""
 
 import json
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import pytest
 
 import nanochat.campaign as campaign_module
 from nanochat.campaign import Campaign, CampaignError
+import scripts.campaign as campaign_script
 from scripts.campaign import _run_charged
 
 
@@ -227,6 +229,114 @@ def test_command_wrapper_charges_a_failing_process(tmp_path, monkeypatch):
         attempt = campaign.manifest["external_evaluations"][0]
         assert attempt["status"] == "failed"
         assert attempt["gpu_seconds"] >= 0
+
+
+def test_command_wrapper_forwards_stop_before_killing_child(tmp_path, monkeypatch):
+    campaign = _campaign(tmp_path, monkeypatch, cap=None)
+    sent = []
+
+    class Child:
+        pid = 987654
+        done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def wait(self, timeout=None):
+            if not sent:
+                raise campaign_script._ChargedSignal(signal.SIGTERM)
+            self.done = True
+            return 0
+
+    child = Child()
+    monkeypatch.setattr(campaign_script.subprocess, "Popen", lambda *_args, **_kwargs: child)
+    monkeypatch.setattr(campaign_script.os, "killpg", lambda pid, signum: sent.append((pid, signum)))
+    args = SimpleNamespace(run_dir=campaign.root, stage="base_eval", gpus=1,
+                           program=[sys.executable, "-c", "pass"])
+
+    assert _run_charged(args) == 128 + signal.SIGTERM
+    assert sent == [(child.pid, signal.SIGTERM)]
+    assert child.done
+    with campaign.locked():
+        campaign.load()
+        assert campaign.manifest["external_evaluations"][0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("interrupt_at", ["spawn", "register"])
+def test_command_wrapper_forwards_stop_during_startup(tmp_path, monkeypatch, interrupt_at):
+    campaign = _campaign(tmp_path, monkeypatch, cap=None)
+    sent = []
+
+    class Child:
+        pid = 987654
+        done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def wait(self, timeout=None):
+            assert sent == [(self.pid, signal.SIGTERM)]
+            self.done = True
+            return 0
+
+    child = Child()
+
+    def interrupt():
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    def spawn(*_args, **_kwargs):
+        if interrupt_at == "spawn":
+            interrupt()
+        return child
+
+    monkeypatch.setattr(campaign_script.subprocess, "Popen", spawn)
+    monkeypatch.setattr(campaign_script.os, "killpg", lambda pid, signum: sent.append((pid, signum)))
+    if interrupt_at == "register":
+        monkeypatch.setattr(Campaign, "set_attempt_child_pid", lambda *_args: interrupt())
+    args = SimpleNamespace(run_dir=campaign.root, stage="base_eval", gpus=1,
+                           program=[sys.executable, "-c", "pass"])
+
+    assert _run_charged(args) == 128 + signal.SIGTERM
+    assert child.done
+    with campaign.locked():
+        campaign.load()
+        assert campaign.manifest["external_evaluations"][0]["status"] == "failed"
+
+
+def test_second_signal_does_not_interrupt_child_cleanup(tmp_path, monkeypatch):
+    campaign = _campaign(tmp_path, monkeypatch, cap=1.2, used=0.0)
+    killed = []
+
+    class Child:
+        pid = 987654
+        done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def wait(self, timeout=None):
+            if not killed:
+                raise subprocess.TimeoutExpired("child", timeout)
+            self.done = True
+            return 0
+
+    child = Child()
+
+    def killpg(pid, signum):
+        killed.append((pid, signum))
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    monkeypatch.setattr(campaign_script.subprocess, "Popen", lambda *_args, **_kwargs: child)
+    monkeypatch.setattr(campaign_script.os, "killpg", killpg)
+    args = SimpleNamespace(run_dir=campaign.root, stage="base_eval", gpus=1,
+                           program=[sys.executable, "-c", "pass"])
+
+    assert _run_charged(args) == 124
+    assert killed == [(child.pid, signal.SIGKILL)]
+    assert child.done
+    with campaign.locked():
+        campaign.load()
+        assert campaign.manifest["external_evaluations"][0]["status"] == "failed"
 
 
 def test_sft_wrapper_injects_cumulative_spend(tmp_path, monkeypatch):

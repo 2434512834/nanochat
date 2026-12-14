@@ -5,6 +5,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from data.parquet.convert_to_parquet import convert_datasets
+from data.parquet.quality import sha256_file
 from data.parquet.token_cache import benchmark_token_cache, build_token_cache, verify_token_cache
 
 
@@ -91,4 +92,32 @@ def test_token_cache_rejects_stale_versions_and_mutated_bytes(tmp_path):
     source_data["seed"] += 1
     source_manifest.write_text(json.dumps(source_data), encoding="utf-8")
     with pytest.raises(ValueError, match="fingerprint mismatch"):
+        verify_token_cache(cache, dataset, tokenizer)
+
+
+def test_token_cache_verify_rejects_missing_source_document(tmp_path):
+    dataset = _source_dataset(tmp_path)
+    cache = tmp_path / "cache"
+    tokenizer = _ByteTokenizer()
+    build_token_cache(dataset, cache, tokenizer)
+
+    manifest_path = cache / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    train = manifest["splits"]["train"]
+    shard = train["shards"][0]
+    index_path = cache / shard["index_file"]
+    token_path = cache / shard["token_file"]
+    index_lines = index_path.read_text(encoding="utf-8").splitlines()
+    missing = json.loads(index_lines[-1])
+    index_path.write_text(index_lines[0] + "\n", encoding="utf-8")
+    token_path.write_bytes(token_path.read_bytes()[:4 * missing["token_offset"]])
+    for counts in (train, shard):
+        counts["documents"] -= 1
+        counts["tokens"] -= missing["token_length"]
+    for path, prefix in ((index_path, "index"), (token_path, "token")):
+        shard[f"{prefix}_size_bytes"] = path.stat().st_size
+        shard[f"{prefix}_sha256"] = sha256_file(path)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="source Parquet shard"):
         verify_token_cache(cache, dataset, tokenizer)

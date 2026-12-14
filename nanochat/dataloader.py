@@ -976,7 +976,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     while True:
         if profile_phases:
             profile_timing = {"read_wait_s": 0.0, "tokenize_s": 0.0,
-                              "pack_s": 0.0, "cpu_build_s": 0.0, "h2d_s": 0.0}
+                              "pack_s": 0.0, "best_fit_scan_s": 0.0,
+                              "buffer_pop_s": 0.0, "document_tensor_s": 0.0,
+                              "cpu_build_s": 0.0, "h2d_s": 0.0}
         # Snapshot the cursor and ordered buffer before packing the unconsumed batch.
         state_dict = {}
         if _track_state:
@@ -1018,6 +1020,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 remaining = row_capacity - pos
 
                 # Find largest doc that fits entirely
+                scan_started = time.perf_counter() if profile_phases else None
                 best_idx = -1
                 best_len = 0
                 for i, doc in enumerate(doc_buffer):
@@ -1029,10 +1032,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if best_idx < 0:
                     # No doc fits: crop the shortest document to fill the remaining space.
                     best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
+                if profile_phases:
+                    profile_timing["best_fit_scan_s"] += time.perf_counter() - scan_started
+                pop_started = time.perf_counter() if profile_phases else None
                 doc = doc_buffer.pop(best_idx)
                 ref = None
                 if _track_state:
                     ref = doc_refs.pop(best_idx)
+                if profile_phases:
+                    profile_timing["buffer_pop_s"] += time.perf_counter() - pop_started
                 original_length = len(doc)
                 batch_metrics["documents_packed"] += 1
                 if len(doc) > remaining:
@@ -1054,7 +1062,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     }
                     packed_entry.update(provenance_by_ref(ref))
                     packed_refs.append(packed_entry)
-                row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
+                if profile_phases:
+                    tensor_started = time.perf_counter()
+                    packed_tensor = torch.tensor(doc, dtype=torch.long)
+                    profile_timing["document_tensor_s"] += time.perf_counter() - tensor_started
+                    row_buffer[row_idx, pos:end] = packed_tensor
+                    del packed_tensor
+                else:
+                    row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
                 real_token_buffer[row_idx, pos:end] = True
                 if independent_documents:
                     document_buffer[row_idx, pos:end] = document_index

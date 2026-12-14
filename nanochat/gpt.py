@@ -428,7 +428,9 @@ class GPT(nn.Module):
         matmul in this model goes through the Linear class, while non-matmul params
         (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
         """
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
+        # FP8 conversion replaces our Linear with another nn.Linear subclass;
+        # the model FLOPs must not change with the chosen matmul precision.
+        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
         return matmul_params
 
     def estimate_decode_flops(self, context_len):
@@ -682,12 +684,12 @@ class GPT(nn.Module):
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
         if kv_cache is None:
-            # Training / naive generate: full sequence available, use fast slice
-            assert T > 1, "Training forward pass should have T > 1"
-            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-            if document_ids is not None:
-                gate = gate * (document_ids[:, 1:] == document_ids[:, :-1]).unsqueeze(-1)
-            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+            # A single-token prompt has no previous embedding to mix in.
+            if T > 1:
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
+                if document_ids is not None:
+                    gate = gate * (document_ids[:, 1:] == document_ids[:, :-1]).unsqueeze(-1)
+                x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
             # KV cache inference: read prev embedding from cache, store current for next step
             x_pre_smear = kv_cache.prev_embedding

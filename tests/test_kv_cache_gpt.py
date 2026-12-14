@@ -144,6 +144,17 @@ def test_cached_forward_validates_shared_position_once(model, monkeypatch):
 
 
 @torch.inference_mode()
+def test_single_token_uncached_prompt_matches_cache_and_generate(model):
+    prompt = torch.tensor([[3]])
+    uncached = model(prompt)
+    cached = model(prompt, kv_cache=make_cache(model))
+    torch.testing.assert_close(uncached, cached, atol=1e-6, rtol=1e-6)
+    assert list(model.generate([3], max_tokens=1, temperature=0)) == [
+        int(uncached[0, -1].argmax().item())
+    ]
+
+
+@torch.inference_mode()
 def test_cached_forward_capacity_overflow_keeps_state_unchanged(model):
     cache = make_cache(model, seq_len=3)
     model(torch.tensor([[1, 2, 3]]), kv_cache=cache)

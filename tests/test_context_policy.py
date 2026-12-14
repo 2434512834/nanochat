@@ -202,7 +202,8 @@ def test_core_scoring_rejects_oversized_sequence_before_truncation_or_forward():
 
 def test_chat_eval_preflight_reports_all_oversized_samples_without_scoring():
     class Tokenizer:
-        def render_for_completion(self, conversation):
+        def render_for_completion(self, conversation, *, max_tokens=2048):
+            assert max_tokens is None
             return [1] * conversation["length"]
 
     loaded = model()

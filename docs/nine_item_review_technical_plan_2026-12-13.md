@@ -45,8 +45,8 @@ Checkpoint Manager 已有同目录暂存、文件完整性校验、最后发布�
 **实施状态：尚未实现。** Base 已接入协同信号停止，SFT 已有检查点与每 rank RNG 保存，但 `scripts/chat_sft.py` 尚未接入 `StopSignals` 和跨 rank 统一退出决策。以下是新增实现，复用 `nanochat/cooperative_stop.py`：
 
 1. 在 `compute_init` 后安装 SIGINT/SIGTERM handler。handler 只设本地标志及信号名，不做 CUDA、分布式通信或文件写入。
-2. 所有 rank 在主循环顶部，以及验证/保存后开始下一累计窗口前，按相同顺序调用 `stop_requested_across_ranks`。收到信号时不再开始新更新。若信号到达累计窗口中间，尽可能完成该窗口；如果更新因故失败，不推进 step。
-3. 独立使用 `signal_stopped` 状态。跳过原定的后续质量评测，不将信号退出等同于日程结束，不发布 `final` 标签。当前成功 step 尚未保存时，将其加入 `checkpoint_due`；已保存时引用现有完整 Checkpoint。
+2. 所有 rank 在主循环顶部、完整更新后、验证返回后、每个 ChatCORE 任务返回后、最终测试集评测前后，以及保存后开始下一累计窗口前，按相同顺序调用 `stop_requested_across_ranks`；只在所有 rank 都会到达的边界调用。收到信号时不再开始新更新或剩余评测。若信号到达累计窗口中间，尽可能完成该窗口；如果更新因故失败，不推进 step。验证、单个生成任务或最终测试集评测内部暂不设检查点时，必须把该调用的最长等待纳入退出宽限；若以后在内部增加检查点，所有 rank 必须以相同顺序执行。
+3. 独立使用 `signal_stopped` 状态。跳过原定的后续质量评测，包括尚未开始的 ChatCORE 任务和最终测试集评测；不将信号退出等同于日程结束，不发布 `final` 标签。当前成功 step 尚未保存时，将其加入 `checkpoint_due`；已保存时引用现有完整 Checkpoint。
 4. 沿用 SFT 当前模型、优化器、packer、每 rank RNG 和运行记录的保存路径。完整保存后再写 `finished(status=signal_stopped, step=...)`。零成功更新时保留来源 Base Checkpoint，并明确报告没有新的 SFT 可恢复点。
 5. 若任一 rank 在更新或保存中异常退出，其他 rank 只能有界失败，并从上一完整 Checkpoint 恢复；不能承诺失去 rank 后仍保存最新 step。
 
@@ -54,16 +54,16 @@ Checkpoint Manager 已有同目录暂存、文件完整性校验、最后发布�
 
 `nanochat/common.py:compute_init` 目前只对 CUDA torchrun 初始化 NCCL，没有显式进程组超时。增加可配置且有默认值的 `init_process_group(timeout=...)`，在启动清单中记录超时。超时发生时让作业失败并保留上一有效 Checkpoint，不让各 rank 独立继续训练。
 
-外部 Supervisor/作业调度器需设置退出宽限 `grace > p99(完整更新耗时) + p99(Checkpoint 耗时) + 安全余量`，并在真实数据、目标存储上测量。提前 SIGKILL、断电或存储不可用时，可靠边界是上一完整 Checkpoint，不能承诺零步损失。周期保存仍保留，以限制强制终止的最大回退量。
+外部 Supervisor/作业调度器的退出宽限按 `grace > W_stop + T_checkpoint + 安全余量` 设置。`W_stop` 是信号到达后，所有 rank 抵达下一次协同停止检查点的保守等待上界；按实际控制流覆盖正在执行的完整更新、验证、单个或连续的 ChatCORE 生成任务、最终测试集评测，以及必要的跨 rank 协调。若在验证后及各 ChatCORE 任务后增加上述检查点，可按该实现重新确定最长路径；未加检查点的连续阶段必须合并计算，不能只取训练更新耗时。`T_checkpoint` 是从统一停机决策到最新完整 Checkpoint 发布的全程，包括 rank 状态汇总、保存准备、必要同步、文件写入与元数据发布；须在真实数据、目标设备和存储上测量。P99 耗时可用于容量估计，不是最坏耗时保证；要承诺正常信号保存最新完整更新，还需对上述等待和保存给出充足预算或有界超时。提前 SIGKILL、断电、设备或存储故障、以及宽限不足时，可靠边界是上一完整 Checkpoint。周期保存仍保留，以限制强制终止的最大回退量。
 
 ### 3.3 验收
 
-- 新增真实 SFT CLI 子进程测试：累计窗口中收到 SIGINT/SIGTERM、更新后收到信号；用测试故障钩子精确命中模型文件写入、优化器分片写入、元数据发布前与发布后，分别 SIGTERM/SIGKILL。每次从已有完整 Checkpoint 开始，核对成功 step、最终状态、标签、最新可恢复点和续训轨迹。强制终止在元数据发布前只能选旧点；协同 SIGTERM 若让保存完成，可以选新点；发布后仅当新点完整且哈希有效才选新点。
+- 新增真实 SFT CLI 子进程测试：累计窗口中、验证过程中、ChatCORE 生成评测过程中、最终测试集评测过程中及更新后收到 SIGINT/SIGTERM；用测试故障钩子精确命中模型文件写入、优化器分片写入、元数据发布前与发布后，分别 SIGTERM/SIGKILL。对评测中断用例核对所有 rank 在相同边界停下、跳过剩余评测、保存最新完整更新；每次从已有完整 Checkpoint 开始，核对成功 step、最终状态、标签、最新可恢复点和续训轨迹。强制终止在元数据发布前只能选旧点；协同 SIGTERM 若让保存完成，可以选新点；发布后仅当新点完整且哈希有效才选新点。
 - 复用 `tests/test_checkpoint_faults.py` 的 ENOSPC/缺片组件测试；另做真实训练进程的故障注入，不重写存储层。
 - `checkpoint_manager.py` 已对文件和目录 `fsync` 并最后 `os.replace` 元数据；进程 SIGKILL 演练只证明进程崩溃后的选择与可见性。断电持久性须在实际目标文件系统单独演练，尤其不能用 WSL 挂载盘上的进程测试代替。
 - 两 rank 训练验收优先在目标多 GPU NCCL 上做。若要用廉价 CPU Gloo CLI 测试，先为 `compute_init` 增加受控 CPU Gloo 分支并核对训练入口的所有 CUDA/DDP 假设；现状不能直接把 `torchrun --nproc_per_node=2 --device-type=cpu` 当成有效验收。
 
-故障注入结果记录 `{injection_point, signal, visible_metadata_steps, selected_resume_step, manifest_verified, resumed_update_hash}`。正常信号必须保存最新完整更新；SIGKILL、断电模拟或存储失败允许回退，但不得选择半成品。发布后终止若出现新旧两点并存，按完整性和已发布元数据选择，不按目录时间排序。
+故障注入结果记录 `{injection_point, signal, visible_metadata_steps, selected_resume_step, manifest_verified, resumed_update_hash}`。在退出宽限足以覆盖下一协同停止点及完整保存、没有设备或存储故障且外部未提前强杀的前提下，正常信号必须保存最新完整更新；否则允许回退至上一完整 Checkpoint，但不得选择半成品。发布后终止若出现新旧两点并存，按完整性和已发布元数据选择，不按目录时间排序。
 
 ## 4. P1–P2：精确续训轨迹
 
@@ -73,11 +73,11 @@ Checkpoint Manager 已有同目录暂存、文件完整性校验、最后发布�
 
 | 层 | 对照值 | 通过条件 |
 | --- | --- | --- |
-| 输入 | 每 rank 下一批的 Token、Target、Mask、样本/packer 游标、有效目标数；测试专用逐步摘要 | CPU 逐位相同；GPU 数据 ID/Token 相同 |
-| 状态 | LR、Muon 动量/权重衰减、Scaler、RNG、模型和优化器 | CPU 逐位相同；同 GPU/后端使用预声明容差 |
-| 轨迹 | 每一步 Loss 原始和与分母、参数更新结果、成功更新计数 | 每步对齐；偏差定位到首次分叉 |
+| 输入与计数 | 每 rank 下一批的 Token、Target、Mask、样本顺序、packer 游标、有效目标数、成功更新计数；测试专用逐步摘要 | CPU/GPU 均精确一致 |
+| 配置与离散状态 | 生效配置、参数组、LR/权重衰减/Muon 动量日程、Scaler 状态与每 rank RNG 状态 | 按预先定义的序列化与比较规则精确一致；不得用浮点容差放宽身份、调度或 RNG |
+| 数值轨迹 | 每步 Loss 原始和、模型权重、优化器浮点张量及参数更新结果；Loss 分母单独精确比较 | CPU 逐位一致；同 GPU/后端按预先声明的分字段绝对/相对容差比较浮点值，并定位首次分叉 |
 
-诊断时长、Profiler 时间戳不属于重放状态。SFT 现有每 rank PyTorch CPU/CUDA、Python、NumPy RNG 保存与恢复应直接复用；旧 Checkpoint 缺必要 RNG 时可继续训练，但报告 `exact_replay_verified=false`，不把“能恢复”写成“可精确重放”。若 Base 的训练路径新增 Python/NumPy 全局随机操作，应复用同一序列化约定，并在真实训练窗口开始前恢复。测试要实际消耗各类随机数，避免仅在不消耗随机数的两步用例中得到虚假的一致性。
+诊断时长、Profiler 时间戳不属于重放状态。GPU 浮点值仅达到容差一致时，报告为“数值轨迹一致”，不得写成“逐位精确重放”；所有离散状态与输入仍须精确一致。SFT 现有每 rank PyTorch CPU/CUDA、Python、NumPy RNG 保存与恢复应直接复用；旧 Checkpoint 缺必要 RNG 时可继续训练，但报告 `exact_replay_verified=false`，不把“能恢复”写成“可精确重放”。若 Base 的训练路径新增 Python/NumPy 全局随机操作，应复用同一序列化约定，并在真实训练窗口开始前恢复。测试要实际消耗各类随机数，避免仅在不消耗随机数的两步用例中得到虚假的一致性。
 
 ## 5. P1–P2：Chat Eval 与指标契约
 

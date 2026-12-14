@@ -3,6 +3,7 @@ import json
 import pyarrow.parquet as pq
 import pytest
 
+from data.parquet import convert_to_parquet as conversion
 from data.parquet.convert_to_parquet import SPLITS, convert_datasets, iter_dataset_sources
 
 
@@ -25,6 +26,34 @@ def _make_presplit_dataset(root):
 def _read_split(root, name, split):
     files = sorted((root / name / split).glob("*.parquet"))
     return [text for file in files for text in pq.read_table(file)["text"].to_pylist()]
+
+
+def test_conversion_rejects_source_changed_during_read(tmp_path, monkeypatch):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    for split, values in (("train", ["first", "second"]),
+                          ("val", ["validation"]), ("test", ["testing"])):
+        (sources / f"{split}.jsonl").write_text(
+            "".join(json.dumps({"text": value}) + "\n" for value in values), encoding="utf-8",
+        )
+    config = {"datasets": [{"name": "sample", "path": ".", "split_files": {
+        split: f"{split}.jsonl" for split in SPLITS
+    }}]}
+    original_iter_records = conversion.iter_records
+
+    def change_source_after_first_record(path, options):
+        for index, record in enumerate(original_iter_records(path, options)):
+            yield record
+            if path.name == "train.jsonl" and index == 0:
+                replacement = path.with_suffix(".replacement")
+                replacement.write_bytes(path.read_bytes().replace(b"first", b"other"))
+                replacement.replace(path)
+
+    monkeypatch.setattr(conversion, "iter_records", change_source_after_first_record)
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="Source file changed during conversion"):
+        convert_datasets(config, sources, output)
+    assert not (output / "sample").exists()
 
 
 def test_presplit_dialogues_keep_splits_and_trailing_shards(tmp_path):

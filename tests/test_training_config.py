@@ -62,7 +62,20 @@ def test_sft_context_can_be_shorter_than_checkpoint_capacity():
         validate_sft_context_length(4096, 2048)
 
 
-def test_base_rejects_bad_batch_before_allocating_model(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("launch_args, expected_error", [
+    (["--max-seq-len=128", "--device-batch-size=2", "--total-batch-size=257"],
+     "nearby valid value(s): 256 or 512"),
+    (["--max-seq-len=1", "--device-batch-size=1", "--total-batch-size=1"],
+     "--max-seq-len must be at least 2"),
+    (["--max-seq-len=8", "--device-batch-size=1", "--total-batch-size=8", "--target-flops=1"],
+     "yields zero optimizer steps"),
+    (["--max-seq-len=8", "--device-batch-size=1", "--total-batch-size=8",
+      "--target-param-data-ratio=0.000001"],
+     "yields zero optimizer steps"),
+])
+def test_base_rejects_bad_schedule_before_allocating_model(
+    monkeypatch, tmp_path, capsys, launch_args, expected_error,
+):
     import runpy
     import sys
 
@@ -87,10 +100,9 @@ def test_base_rejects_bad_batch_before_allocating_model(monkeypatch, tmp_path, c
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     monkeypatch.setattr(sys, "argv", [
         "scripts.base_train", "--device-type=cpu", "--attention-backend=sdpa",
-        "--depth=4", "--max-seq-len=128", "--device-batch-size=2",
-        "--total-batch-size=257", "--eval-every=-1", "--eval-tokens=0",
+        "--depth=4", "--eval-every=-1", "--eval-tokens=0", *launch_args,
     ])
     with pytest.raises(SystemExit) as error:
         runpy.run_module("scripts.base_train", run_name="__main__")
     assert error.value.code == 2
-    assert "nearby valid value(s): 256 or 512" in capsys.readouterr().err
+    assert expected_error in capsys.readouterr().err

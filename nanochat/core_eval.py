@@ -103,6 +103,17 @@ def find_common_length(token_sequences, direction='left'):
     return min_len
 
 
+def sample_fewshot_indices(dataset_size, index, count):
+    """Sample every index except the query without building an N-item list."""
+    rng = random.Random(1234 + index)
+    if not 0 <= index < dataset_size:
+        # Direct negative indexing is legal for a Python sequence. The old
+        # exclusion loop removed no index in that case; keep that behavior.
+        return rng.sample(range(dataset_size), count)
+    offsets = rng.sample(range(dataset_size - 1), count)
+    return [offset if offset < index else offset + 1 for offset in offsets]
+
+
 def stack_sequences(tokens, pad_token_id):
     """Stack up a list of token sequences, pad to longest on the right"""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
@@ -177,9 +188,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     # Sample few-shot examples (excluding current item)
     fewshot_examples = []
     if num_fewshot > 0:
-        rng = random.Random(1234 + idx)
-        available_indices = [i for i in range(len(data)) if i != idx]
-        fewshot_indices = rng.sample(available_indices, num_fewshot)
+        fewshot_indices = sample_fewshot_indices(len(data), idx, num_fewshot)
         fewshot_examples = [data[i] for i in fewshot_indices]
 
     # Render prompts and batch sequences based on task type

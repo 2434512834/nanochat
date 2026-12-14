@@ -128,6 +128,12 @@ Run `bash runs/4060.sh` from WSL. It converts `/mnt/d/LLM数据集/LCCC-base-spl
 
 The smoke run defaults to 20 BASE updates and 8 SFT updates. Each invocation without `NANOCHAT_4060_RUN_DIR` creates a unique directory under `dev-ignore/4060/` and writes its log, checkpoints, run manifest, evaluation report, and acceptance record there. To resume that exact run, set `NANOCHAT_4060_RUN_DIR` to its directory. The workflow verifies the converted Parquet, tokenizer, saved settings, and checkpoint identity before continuing from the last valid BASE or SFT step; an unfinished evaluation is retried without restarting training. Changed `BASE_STEPS`, `SFT_STEPS`, data, or tokenizer settings require a new run directory. The bundled Chinese development suite is diagnostic only; its result is not a formal quality acceptance. Set `PUBLIC_EVAL=1` to include the public BASE and chat benchmarks, or `CHAT_PROMPT` to change the final inference prompt.
 
+### Built-in SFT and RL validation
+
+Without a local SFT dataset, `scripts.chat_sft` reserves a fixed, disjoint tail of the shuffled SmolTalk and GSM8K training splits for development validation. MMLU uses its separate `validation` split. The official test splits remain for final evaluation; periodic public-test ChatCORE is disabled by default and requires an explicit `--chatcore-every` value. The split boundaries and source identity are saved with SFT resume state.
+
+`scripts.chat_rl` trains on the remaining GSM8K training rows and validates on the same held-out GSM8K development rows. A fresh RL run requires an SFT v3 checkpoint that proves the matching holdout and source fingerprint. Checkpoints from older built-in SFT/RL split protocols cannot be resumed as if they had used this validation protocol. See the [single-GPU audit](docs/single_gpu_audit_2026-12-14.md) for the migration and verification limits.
+
 ### Moving and loading checkpoints
 
 New tokenizer training uses special-token registry v1. Byte IDs occupy `0–255`, the nine special tokens occupy `256–264`, and learned merges start at `265`. To adopt the registry for a new training run, use a fresh `NANOCHAT_BASE_DIR` so historical checkpoints can still find their original tokenizer.
@@ -192,6 +198,7 @@ Use `--attention-backend` in training, evaluation, and inference. An explicit co
 |-------|-------------------|
 | `auto` | Try FA3, then FA2, then PyTorch SDPA. |
 | `fa2` | Require FlashAttention 2. |
+| `fa2-torch` | Require PyTorch's CUDA FlashAttention implementation; full attention only for multi-token queries. |
 | `fa3` | Require FlashAttention 3. |
 | `sdpa` | Use PyTorch scaled dot-product attention (SDPA). |
 

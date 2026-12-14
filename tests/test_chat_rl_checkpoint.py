@@ -15,6 +15,10 @@ from scripts.chat_rl_state import capture_training_rng, validate_resume_state
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
+PARTITION = {"version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
+             "gsm8k": {"source_fingerprint": "a" * 64, "train_stop": 2}}
+
+
 def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2,
@@ -29,12 +33,14 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
         metadata = {
             "model_config": asdict(small_config(tokenizer)),
             "rl_resume": {
-                "format_version": 2, "step": 1,
+                "format_version": 3, "step": 1,
                 "attempt_step": 1, "successful_update_step": 1,
                 "num_attempts": 3, "base_seed": 42,
                 "data_fingerprint": "fixture",
                 "eval_data_fingerprint": "validation",
                 "eval_fingerprint_lineage_verified": True,
+                "validation_partition": PARTITION,
+                "source_sft_partition": PARTITION,
                 "rank_states": rank_states,
             },
         }
@@ -54,6 +60,7 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
             loaded["rl_resume"], step=1, world_size=2,
             num_attempts=3, examples_per_rank=2, data_fingerprint="fixture",
             eval_data_fingerprint="validation",
+            validation_partition=PARTITION,
         )
     finally:
         dist.destroy_process_group()

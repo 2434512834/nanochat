@@ -135,6 +135,35 @@ def test_sft_metrics_reject_global_zero_targets():
         evaluate_sft_metrics(model, batch, 1, torch.tensor([0, 1, 0]), 2)
 
 
+def test_sft_metrics_skips_fully_ignored_validation_placeholders():
+    class CountingModel(_FixedLogitsModel):
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, x, **kwargs):
+            self.calls += 1
+            return super().__call__(x, **kwargs)
+
+    model = CountingModel()
+    full = (torch.tensor([[0, 1]]), torch.tensor([[1, 2]]),
+            ((0, 5, 2),), None, torch.tensor([[True, False]]))
+    empty = (torch.tensor([[0, 0]]), torch.tensor([[-1, -1]]),
+             (), None, torch.zeros((1, 2), dtype=torch.bool))
+    result = evaluate_sft_metrics(model, [full, empty, empty], 3,
+                                  torch.tensor([0, 1, 0]), 2)
+    assert model.calls == 1
+    assert result["valid_targets"] == 2
+    assert result["evaluated_examples"] == 1
+    assert result["answer_mask_coverage_verified"] is True
+
+
+def test_sft_metrics_rejects_invalid_ignored_target_even_without_forward():
+    batch = [(torch.tensor([[0]]), torch.tensor([[-2]]), (), None)]
+    with pytest.raises(ValueError, match="ignore index"):
+        evaluate_sft_metrics(_FixedLogitsModel(), batch, 1,
+                             torch.tensor([0, 1, 0]), 2)
+
+
 def test_sft_metrics_reject_nonfinite_supervised_loss():
     class NonfiniteModel(_FixedLogitsModel):
         def __call__(self, x, **kwargs):

@@ -56,7 +56,7 @@ uv=$(command -v uv || true)
 
 stage 'Prepare the CUDA environment and verify FlashAttention-2'
 "$uv" sync --frozen --extra gpu --inexact
-python=.venv/bin/python
+python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
 if [[ -x /usr/lib/wsl/lib/nvidia-smi ]]; then
     /usr/lib/wsl/lib/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 fi

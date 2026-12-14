@@ -21,6 +21,7 @@ from nanochat.checkpoint_manager import (
     CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
     load_optimizer_checkpoint,
 )
+from nanochat.common import resolve_precision_policy
 from scripts.chat_sft_core import validate_training_rng_snapshot
 
 
@@ -159,14 +160,15 @@ def _has_exact_resume_state(metadata, phase):
         return True
     state = metadata.get("sft_resume") or {}
     rows = state.get("rank_states")
+    compute_dtype = str((metadata.get("precision_policy") or {}).get("compute_dtype", ""))
+    is_fp16 = compute_dtype.lower().removeprefix("torch.") == "float16"
     if (state.get("format_version") != 3 or state.get("rng_lineage_verified") is not True
             or type(state.get("step")) is not int or state["step"] != metadata.get("step")
             or not isinstance(state.get("data_fingerprint"), str)
             or not state["data_fingerprint"]
             or not isinstance(state.get("config"), dict)
             or not isinstance(state.get("optimizer_groups"), (dict, list))
-            or ("float16" in str((metadata.get("precision_policy") or {}).get("compute_dtype", "")).lower()
-                and not isinstance(state.get("scaler_state"), dict))
+            or (is_fp16 and not isinstance(state.get("scaler_state"), dict))
             or not isinstance(rows, list) or len(rows) != len(ranks)):
         return False
     try:
@@ -846,8 +848,11 @@ class Campaign:
         if loaded["base"]["tokenizer_sha256"] != loaded["sft"]["tokenizer_sha256"]:
             raise CampaignError("Base and SFT checkpoints bind different tokenizers")
         try:
+            cpu_device = torch.device("cpu")
             model, tokenizer, _ = build_model(
-                sft["directory"], sft["step"], torch.device("cpu"), "eval",
+                sft["directory"], sft["step"], cpu_device, "eval",
+                attention_backend="sdpa",
+                precision_policy=resolve_precision_policy(cpu_device, "float32"),
             )
             model.eval()
             with torch.no_grad():

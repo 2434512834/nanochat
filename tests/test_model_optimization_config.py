@@ -8,6 +8,7 @@ import torch
 import nanochat.gpt as gpt_module
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.fp8 import Float8Linear, convert_to_float8_training
 from test_checkpoint_manager import make_tokenizer
 
 
@@ -28,6 +29,22 @@ def test_embedding_precision_controls_wte_ve_and_moments(monkeypatch, precision,
     optimizer = model.setup_optimizer()
     assert optimizer.param_groups[1]["state_dtype"] == expected_state
     assert optimizer.param_groups[2]["state_dtype"] == expected_state
+
+
+def test_flops_estimate_is_stable_after_fp8_linear_conversion():
+    model = GPT(GPTConfig(
+        sequence_len=8, vocab_size=64, n_layer=2, n_head=1,
+        n_kv_head=1, n_embd=32, window_pattern="L", compute_dtype="float32",
+    ))
+    baseline_params = model.num_matmul_params()
+    baseline_flops = model.estimate_flops()
+    assert baseline_params > 0
+
+    convert_to_float8_training(model)
+
+    assert any(isinstance(layer, Float8Linear) for layer in model.modules())
+    assert model.num_matmul_params() == baseline_params
+    assert model.estimate_flops() == baseline_flops
 
 
 def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch):

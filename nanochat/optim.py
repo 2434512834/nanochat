@@ -367,7 +367,10 @@ class MuonAdamW(torch.optim.Optimizer):
     ) -> dict:
         """Check all update inputs, then measure and optionally clip the true global norm."""
         device = self.param_groups[0]["params"][0].device
-        local_bad = torch.zeros((), device=device, dtype=torch.int32)
+        # On one device the FP32 squared norm already becomes nonfinite if any
+        # gradient is nonfinite. Read it once below instead of synchronizing
+        # three scalar tensors with the host on every optimizer step.
+        local_bad = torch.zeros((), device=device, dtype=torch.int32) if world_size > 1 else None
         local_norm_sq = torch.zeros((), device=device, dtype=torch.float32)
         update_grads = []
         for group, info in zip(self.param_groups, reduce_infos):
@@ -379,7 +382,8 @@ class MuonAdamW(torch.optim.Optimizer):
                     # vector_norm reduces directly in FP32 without allocating a
                     # full FP32 gradient copy or a full-size squared tensor.
                     grad_norm = torch.linalg.vector_norm(grad.detach(), dtype=torch.float32)
-                    local_bad |= (~torch.isfinite(grad_norm)).to(torch.int32)
+                    if world_size > 1:
+                        local_bad |= (~torch.isfinite(grad_norm)).to(torch.int32)
                     # Small AdamW gradients are replicated by all_reduce.
                     if not pinfo["is_small"] or rank == 0:
                         local_norm_sq += grad_norm.square()
@@ -390,19 +394,21 @@ class MuonAdamW(torch.optim.Optimizer):
                 grad = info["grad_chunk"][:num_owned]
                 update_grads.append(grad)
                 grad_norm = torch.linalg.vector_norm(grad.detach(), dtype=torch.float32)
-                local_bad |= (~torch.isfinite(grad_norm)).to(torch.int32)
+                if world_size > 1:
+                    local_bad |= (~torch.isfinite(grad_norm)).to(torch.int32)
                 # Padded Muon rows are communication-only and never updated.
                 local_norm_sq += grad_norm.square()
-        local_bad |= (~torch.isfinite(local_norm_sq)).to(torch.int32)
         if world_size > 1:
+            local_bad |= (~torch.isfinite(local_norm_sq)).to(torch.int32)
             dist.all_reduce(local_bad, op=dist.ReduceOp.MAX)
-        if local_bad.item():
-            raise NonFiniteGradientError("A reduced optimizer gradient or its FP32 norm is not finite")
-        if world_size > 1:
+            if local_bad.item():
+                raise NonFiniteGradientError("A reduced optimizer gradient or its FP32 norm is not finite")
             dist.all_reduce(local_norm_sq, op=dist.ReduceOp.SUM)
-        if not torch.isfinite(local_norm_sq).item():
-            raise NonFiniteGradientError("The global FP32 gradient norm is not finite")
+            if not torch.isfinite(local_norm_sq).item():
+                raise NonFiniteGradientError("The global FP32 gradient norm is not finite")
         global_norm = local_norm_sq.sqrt().item()
+        if not math.isfinite(global_norm):
+            raise NonFiniteGradientError("The global FP32 gradient norm is not finite")
         coefficient = 1.0
         if self.max_grad_norm is not None and global_norm > self.max_grad_norm:
             coefficient = self.max_grad_norm / global_norm

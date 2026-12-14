@@ -184,16 +184,8 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed")
         batch_error = None
         try:
-            kwargs = {}
-            if document_ids is not None:
-                kwargs["document_ids"] = document_ids
-            if reset_document_positions:
-                kwargs["reset_document_positions"] = True
-            logits = model(x, **kwargs)
-            losses = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)), y.reshape(-1),
-                ignore_index=-1, reduction="none",
-            ).reshape_as(y)
+            if bool((y < -1).any().item()):
+                raise ValueError("SFT targets may only use -1 as the ignore index")
             valid = y >= 0
             if exposures is not None:
                 declared_targets = sum(exposure[2] for exposure in exposures
@@ -201,21 +193,35 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                                        and type(exposure[2]) is int and exposure[2] > 0)
                 if declared_targets != int(valid.sum().item()):
                     local_exposure_verified = False
-            safe_targets = torch.where(valid, y, torch.zeros_like(y))
-            byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
-            text_targets = byte_lengths > 0
-            stop_targets = y == assistant_end_id
-            _require_finite_scored_losses(losses[valid], "SFT evaluation")
-            nats[0] += losses[text_targets].sum(dtype=torch.float64)
-            nats[1] += losses[valid].sum(dtype=torch.float64)
-            if answer_mask is not None:
-                nats[2] += losses[answer_mask].sum(dtype=torch.float64)
-            counts[0] += byte_lengths.sum()
-            counts[1] += valid.sum()
-            counts[2] += stop_targets.sum()
-            counts[3] += ((logits.argmax(dim=-1) == assistant_end_id) & stop_targets).sum()
-            if answer_mask is not None:
-                counts[4] += answer_mask.sum(dtype=torch.int64)
+            # Finite validation streams emit fully ignored placeholders to
+            # preserve rank alignment. They carry no metric contribution, so
+            # avoid an otherwise full model forward and vocabulary projection.
+            if bool(valid.any().item()):
+                kwargs = {}
+                if document_ids is not None:
+                    kwargs["document_ids"] = document_ids
+                if reset_document_positions:
+                    kwargs["reset_document_positions"] = True
+                logits = model(x, **kwargs)
+                losses = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                    ignore_index=-1, reduction="none",
+                ).reshape_as(y)
+                safe_targets = torch.where(valid, y, torch.zeros_like(y))
+                byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
+                text_targets = byte_lengths > 0
+                stop_targets = y == assistant_end_id
+                _require_finite_scored_losses(losses[valid], "SFT evaluation")
+                nats[0] += losses[text_targets].sum(dtype=torch.float64)
+                nats[1] += losses[valid].sum(dtype=torch.float64)
+                if answer_mask is not None:
+                    nats[2] += losses[answer_mask].sum(dtype=torch.float64)
+                counts[0] += byte_lengths.sum()
+                counts[1] += valid.sum()
+                counts[2] += stop_targets.sum()
+                counts[3] += ((logits.argmax(dim=-1) == assistant_end_id) & stop_targets).sum()
+                if answer_mask is not None:
+                    counts[4] += answer_mask.sum(dtype=torch.int64)
         except Exception as error:
             batch_error = error
         _synchronize_eval_error(batch_error, f"SFT batch {batch_index} scoring failed")

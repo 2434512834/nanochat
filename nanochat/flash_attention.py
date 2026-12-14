@@ -28,6 +28,10 @@ ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
 ATTENTION_PREFLIGHT_TIMEOUT_SECONDS = 480  # below NCCL's usual 600 s collective timeout
 
 
+class _AttentionProbeCleanupError(RuntimeError):
+    """A failed worker cleanup must abort backend fallback."""
+
+
 @dataclass(frozen=True)
 class AttentionBackend:
     name: str
@@ -219,19 +223,45 @@ def _run_isolated_attention_probe(spec, *, timeout_seconds=ATTENTION_PREFLIGHT_T
             environment.pop(key, None)
         timed_out = False
         with log_path.open("wb") as log:
-            process = subprocess.Popen(
-                command, cwd=Path(__file__).resolve().parents[1], env=environment,
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-            )
+            process = None
             try:
+                process = subprocess.Popen(
+                    command, cwd=Path(__file__).resolve().parents[1], env=environment,
+                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                )
                 process.communicate(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=10)
+            except BaseException as error:
+                # The worker owns a separate session, so interrupting this
+                # process does not interrupt it. Kill its group and reap the
+                # direct child before propagating an interrupted call.
+                cleanup_error = None
+                if process is not None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as failure:
+                        cleanup_error = failure
+                    try:
+                        process.wait(timeout=10)
+                    except BaseException as failure:
+                        cleanup_error = failure
+                if isinstance(error, subprocess.TimeoutExpired):
+                    if cleanup_error is not None:
+                        raise _AttentionProbeCleanupError(
+                            f"Could not clean up attention worker {process.pid}: {cleanup_error}"
+                        ) from cleanup_error
+                    timed_out = True
+                else:
+                    if cleanup_error is not None:
+                        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                            logger.warning("Attention worker cleanup failed after %s: %s",
+                                           type(error).__name__, cleanup_error)
+                            raise
+                        raise _AttentionProbeCleanupError(
+                            f"Could not clean up attention worker {process.pid}: {cleanup_error}"
+                        ) from cleanup_error
+                    raise
         try:
             worker = json.loads(result_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -280,6 +310,9 @@ def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_he
         spec = {**signature, "backend": name, "device": str(device)}
         try:
             local = _run_isolated_attention_probe(spec)
+        except _AttentionProbeCleanupError as error:
+            local = {"status": "error", "pid": None, "stage": "cleanup",
+                     "error": str(error), "cleanup_failed": True}
         except Exception as error:
             local = {"status": "error", "pid": None, "stage": "launch",
                      "error": f"{type(error).__name__}: {error}"}
@@ -292,6 +325,10 @@ def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_he
             "pid": local.get("pid"), "rank_reports": ranks,
             "error": "; ".join(failures) if failures else None,
         })
+        if any(item.get("cleanup_failed") for item in ranks):
+            raise RuntimeError(
+                f"Attention backend {name} worker cleanup failed: {'; '.join(failures)}"
+            )
         if failures:
             if effective != "auto":
                 raise RuntimeError(f"Attention backend {name} isolated probe failed: {'; '.join(failures)}")
@@ -427,38 +464,44 @@ def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_
 # =============================================================================
 # SDPA helpers
 # =============================================================================
-def _sdpa_attention(q, k, v, window_size, enable_gqa):
+def _sdpa_attention(q, k, v, causal, window_size, enable_gqa):
     """
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
     """
     Tq = q.size(2)
     Tk = k.size(2)
-    window = window_size[0]
+    left, right = window_size
 
-    # Full context, same length
-    if (window < 0 or window >= Tq) and Tq == Tk:
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=enable_gqa)
+    # Full bidirectional cross-attention never needs a quadratic mask.
+    if not causal and left < 0 and right < 0:
+        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
 
-    # Single token generation
+    # Full context with equal lengths can also use SDPA without a mask.
+    if Tq == Tk and (left < 0 or left >= Tk - 1) and (causal or right < 0 or right >= Tk - 1):
+        return F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=enable_gqa)
+
+    # A single query is aligned to the last key, so no future key exists.
     if Tq == 1:
-        if window >= 0 and window < Tk:
+        if left >= 0 and left < Tk:
             # window is "left" tokens we need to include (window + 1) keys total
-            start = max(0, Tk - (window + 1))
+            start = max(0, Tk - (left + 1))
             k = k[:, :, start:, :]
             v = v[:, :, start:, :]
         return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
 
-    # Need explicit mask for sliding window/chunk inference
+    # Unequal query/key lengths align to the lower right, as in FlashAttention.
     device = q.device
-    # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
     row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
     col_idx = torch.arange(Tk, device=device).unsqueeze(0)
-    mask = col_idx <= row_idx
+    mask = torch.ones((Tq, Tk), dtype=torch.bool, device=device)
 
-    # sliding window (left)
-    if window >= 0 and window < Tk:
-        mask = mask & ((row_idx - col_idx) <= window)
+    if causal:
+        mask = mask & (col_idx <= row_idx)
+    if left >= 0:
+        mask = mask & (col_idx >= row_idx - left)
+    if right >= 0:
+        mask = mask & (col_idx <= row_idx + right)
 
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
@@ -529,7 +572,7 @@ def _pytorch_attention(q, k, v, causal, window_size, backend):
     if backend == TORCH_FA2:
         output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa)
     else:
-        output = _sdpa_attention(q, k, v, window_size, enable_gqa)
+        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa)
     return output.transpose(1, 2)
 
 

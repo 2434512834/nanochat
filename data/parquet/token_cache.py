@@ -219,11 +219,16 @@ def verify_token_cache(cache_dir: str | Path, dataset_dir: str | Path, tokenizer
                     count += 1
             if count != shard["documents"] or offset != shard["tokens"] or shard["token_size_bytes"] != 4 * offset:
                 raise ValueError(f"Token cache document index disagrees with token bytes: {token_relative}")
+            source_rows = pq.read_metadata(dataset / shard["source_shard"]).num_rows
+            if count != source_rows:
+                raise ValueError(f"Token cache document count disagrees with source Parquet shard: {shard['source_shard']}")
             split_documents += count
             split_tokens += offset
             verified_shards += 1
         if split_documents != cached_split["documents"] or split_tokens != cached_split["tokens"]:
             raise ValueError(f"Token cache split counts disagree: {split}")
+        if split_documents != split_info["rows"]:
+            raise ValueError(f"Token cache document count disagrees with source split {split}")
         total_documents += split_documents
         total_tokens += split_tokens
     actual_files = {

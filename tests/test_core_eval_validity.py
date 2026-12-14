@@ -1,3 +1,4 @@
+import random
 from unittest.mock import patch
 
 import pytest
@@ -8,6 +9,24 @@ from nanochat import core_eval
 
 _META = {"task_type": "multiple_choice", "num_fewshot": 0,
          "continuation_delimiter": " "}
+
+
+@pytest.mark.parametrize("size,index,count", [
+    (1, 0, 0), (1, -1, 1), (2, 1, 1), (17, 0, 5),
+    (17, 8, 5), (17, 16, 5), (100_000, 47_520, 3),
+])
+def test_fewshot_indices_match_previous_seeded_sampling(size, index, count):
+    expected = random.Random(1234 + index).sample(
+        [candidate for candidate in range(size) if candidate != index], count,
+    )
+    actual = core_eval.sample_fewshot_indices(size, index, count)
+    assert actual == expected
+    assert len(actual) == len(set(actual))
+
+
+def test_fewshot_indices_keep_oversubscribed_failure():
+    with pytest.raises(ValueError, match="larger than population"):
+        core_eval.sample_fewshot_indices(2, 0, 2)
 
 
 class _Tokenizer:

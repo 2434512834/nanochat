@@ -5,6 +5,7 @@ ownership and collective ordering without compiling the optimizer update kernels
 """
 
 from datetime import timedelta
+import math
 
 import pytest
 import torch
@@ -112,6 +113,45 @@ def _distributed_worker(rank, store_path):
 
 def test_two_rank_global_norm_clip_and_preupdate_rejection(tmp_path):
     mp.spawn(_distributed_worker, args=(str(tmp_path / "optimizer-store"),), nprocs=2, join=True)
+
+
+def test_single_rank_norm_and_clip_use_one_scalar_read(monkeypatch):
+    optimizer, _ = _make_optimizer(rank=0)
+    captured = _without_fused_updates(optimizer, monkeypatch)
+    # Squared norm: [3, 4] -> 25; 1024 ones -> 1024; three
+    # 2x2 Muon gradients [1, 2, 3] -> 4 * (1 + 4 + 9) = 56.
+    norm = math.sqrt(1105)
+    optimizer.set_gradient_policy(norm / 2)
+    original_item = torch.Tensor.item
+    scalar_reads = []
+
+    def count_item(tensor):
+        scalar_reads.append(1)
+        return original_item(tensor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", count_item)
+        optimizer.step()
+
+    assert len(scalar_reads) == 1
+    assert optimizer.last_step_stats["global_grad_norm"] == pytest.approx(norm)
+    assert optimizer.last_step_stats["clip_coefficient"] == pytest.approx(0.5)
+    assert optimizer.last_step_stats["clipped"] is True
+    torch.testing.assert_close(captured[0], torch.tensor([3.0, 4.0]) * 0.5)
+    torch.testing.assert_close(captured[1], torch.full((1024, 1), 0.5))
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf")])
+def test_single_rank_nonfinite_gradient_rejected_before_update(monkeypatch, invalid):
+    optimizer, params = _make_optimizer(rank=0)
+    params[-1].grad[0, 0] = invalid
+    monkeypatch.setattr(optimizer, "_compute_adamw", lambda *args: pytest.fail("update started"))
+    monkeypatch.setattr(optimizer, "_compute_muon", lambda *args: pytest.fail("update started"))
+    with pytest.raises(NonFiniteGradientError):
+        optimizer.step()
+    assert optimizer.last_step_stats is None
+    assert all(torch.equal(param, torch.zeros_like(param)) for param in params)
+    assert not optimizer.state
 
 
 @pytest.mark.parametrize("invalid", [0, -1, float("nan"), float("inf"), True, "abc"])

@@ -125,6 +125,7 @@ parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding 
 parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
 parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
 parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
+parser.add_argument("--ffn-hidden-dim", type=int, default=None, help="exact FFN hidden width; mutually exclusive with --ffn-expansion")
 parser.add_argument("--ffn-align", type=int, default=None, help="round FFN hidden width up to this multiple (default: 128)")
 parser.add_argument("--embedding-precision", choices=("A", "B", "C"), default=None,
                     help="A: low precision embedding weights/moments; B: low precision weights with FP32 moments; C: FP32 weights/moments")
@@ -178,6 +179,10 @@ if args.model_seed is not None and args.model_seed < 0:
     parser.error("--model-seed must be nonnegative")
 if args.ffn_expansion is not None and (not math.isfinite(args.ffn_expansion) or args.ffn_expansion <= 0):
     parser.error("--ffn-expansion must be positive and finite")
+if args.ffn_hidden_dim is not None and args.ffn_hidden_dim <= 0:
+    parser.error("--ffn-hidden-dim must be positive")
+if args.ffn_hidden_dim is not None and args.ffn_expansion is not None:
+    parser.error("--ffn-hidden-dim and --ffn-expansion are mutually exclusive")
 if args.ffn_align is not None and args.ffn_align <= 0:
     parser.error("--ffn-align must be positive")
 if args.train_profile_steps < 1:
@@ -196,9 +201,11 @@ if args.budget_spent_gpu_hours is not None and args.gpu_budget_hours is None:
     parser.error("--budget-spent-gpu-hours requires --gpu-budget-hours")
 if args.exposure_audit_dir and args.track_packed_refs is False:
     parser.error("--exposure-audit-dir requires tracking packed references")
-for option in ("depth", "aspect_ratio", "head_dim", "max_seq_len", "device_batch_size"):
+for option in ("depth", "aspect_ratio", "head_dim", "device_batch_size"):
     if getattr(args, option) <= 0:
         parser.error(f"--{option.replace('_', '-')} must be positive")
+if args.max_seq_len < 2:
+    parser.error("--max-seq-len must be at least 2 for Base training")
 if args.total_batch_size != -1 and args.total_batch_size <= 0:
     parser.error("--total-batch-size must be -1 (automatic) or positive")
 if args.resume_from_step < -1:
@@ -561,7 +568,10 @@ def build_model_meta(depth, attention):
         )
     except ValueError as error:
         parser.error(str(error))
-    ffn_hidden_dim = math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align
+    ffn_hidden_dim = (args.ffn_hidden_dim if args.ffn_hidden_dim is not None else
+                      math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align)
+    if ffn_hidden_dim % args.ffn_align:
+        parser.error("--ffn-hidden-dim must be a multiple of --ffn-align")
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
@@ -606,6 +616,25 @@ def resolve_training_batch(m):
         parser.error(f"--eval-tokens must be at least {world_tokens} for the current batch and world size.")
     return scaling_params, target_tokens, d_ref, b_ref, batch_size, local_tokens, world_tokens, grad_steps
 
+
+def resolve_training_horizon(m, batch_size, target_tokens):
+    """Reject a rounded-down zero-step schedule before allocating fresh weights."""
+    if args.num_iterations > 0:
+        iterations = args.num_iterations
+        label = "Using user-provided number of iterations"
+    elif args.target_flops > 0:
+        iterations = round(args.target_flops / (m.estimate_flops() * batch_size))
+        label = "Calculated number of iterations from target FLOPs"
+    else:
+        iterations = target_tokens // batch_size
+        label = "Calculated number of iterations from target data:param ratio"
+    if iterations < 1:
+        parser.error(
+            "The requested training horizon yields zero optimizer steps; "
+            "increase --target-flops or --target-param-data-ratio, or set --num-iterations."
+        )
+    return iterations, label
+
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
     if model_config.compute_dtype not in (None, precision.dtype_name):
@@ -618,6 +647,9 @@ if resuming:
     ):
         parser.error("checkpoint FP32/TF32 policy conflicts with this training launch")
     saved_user_config = meta_data.get("user_config", {})
+    if args.ffn_hidden_dim is not None and args.ffn_hidden_dim != model_config.ffn_hidden_dim:
+        parser.error("--ffn-hidden-dim conflicts with the checkpoint architecture")
+    args.ffn_hidden_dim = model_config.ffn_hidden_dim if saved_user_config.get("ffn_hidden_dim") is not None else None
     for option, saved_value in (
         ("model_seed", saved_user_config.get("model_seed", 42)),
         ("embedding_precision", model_config.embedding_precision),
@@ -656,7 +688,8 @@ else:
     args.attention = args.attention or DEFAULT_TRAIN_ATTENTION
     args.model_seed = 42 if args.model_seed is None else args.model_seed
     args.embedding_precision = args.embedding_precision or "A"
-    args.ffn_expansion = 4.0 if args.ffn_expansion is None else args.ffn_expansion
+    if args.ffn_hidden_dim is None:
+        args.ffn_expansion = 4.0 if args.ffn_expansion is None else args.ffn_expansion
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
 
     # Data order has its own seed. Only model initialization uses this seed.
@@ -667,6 +700,8 @@ else:
         model = build_model_meta(args.depth, args.attention)
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
+    num_flops_per_token = model.estimate_flops()
     with measure_phase("model_init"):
         model.to_empty(device=device)
         model.init_weights()
@@ -674,6 +709,8 @@ else:
 if resuming:
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
+    num_flops_per_token = model.estimate_flops()
 
 backend = model.configure_attention_backend(device, args.attention_backend)
 model.context_policy = resolve_context_policy(model.config)
@@ -809,7 +846,6 @@ print0(f"Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
 num_params = param_counts['total']
-num_flops_per_token = model.estimate_flops()
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
 # The batch and accumulation plan were resolved from model shapes before
@@ -990,22 +1026,8 @@ if args.exposure_audit_dir:
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
 
-# num_iterations: either it is given, or from target flops, or from target data:param ratio (in that order)
-assert args.num_iterations > 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
-if args.num_iterations > 0:
-    # Override num_iterations to a specific value if given
-    num_iterations = args.num_iterations
-    print0(f"Using user-provided number of iterations: {num_iterations:,}")
-elif args.target_flops > 0:
-    # Calculate the number of iterations from the target flops (used in scaling laws analysis, e.g. runs/scaling_laws.sh)
-    num_iterations = round(args.target_flops / (num_flops_per_token * total_batch_size))
-    print0(f"Calculated number of iterations from target FLOPs: {num_iterations:,}")
-elif args.target_param_data_ratio > 0:
-    # Calculate the number of iterations from the target param data ratio (the most common use case)
-    num_iterations = target_tokens // total_batch_size
-    print0(f"Calculated number of iterations from target data:param ratio: {num_iterations:,}")
-else:
-    raise ValueError("No training horizon specified")
+# The horizon was resolved from model shapes before allocating fresh weights.
+print0(f"{horizon_label}: {num_iterations:,}")
 total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
 print0(f"Total number of training tokens: {total_tokens:,}")
 print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num_scaling_params:.2f}") # e.g. Chinchilla was ~20

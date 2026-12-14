@@ -14,8 +14,9 @@ import torch.multiprocessing as mp
 from scripts.chat_sft_core import (
     ConversationPacker, capture_training_rng, effective_token_scale, lr_multiplier,
     record_sft_event, restore_training_rng, validate_resume_metadata, resolve_sft_value,
-    supervision_labels,
+    split_task_holdout, supervision_labels,
 )
+from tasks.common import Task, TaskMixture
 
 
 def conversation(index):
@@ -30,6 +31,32 @@ def make_packer(data, rank=0, world_size=1, batch_size=2, buffer_size=3, repeat=
         batch_size=batch_size, rank=rank, world_size=world_size,
         buffer_size=buffer_size, repeat=repeat, packing_policy=packing_policy,
     )
+
+
+def test_builtin_holdout_views_share_source_and_never_overlap():
+    class NumberTask(Task):
+        def __init__(self, count):
+            super().__init__()
+            self.source = tuple(range(count))
+
+        def num_examples(self):
+            return len(self.source)
+
+        def get_example(self, index):
+            return self.source[index]
+
+    source = NumberTask(101)
+    train, dev, boundary = split_task_holdout(source, max_holdout=20)
+    assert boundary == 95
+    assert train.source is dev.source is source.source
+    assert [train[i] for i in range(len(train))] == list(range(boundary))
+    assert [dev[i] for i in range(len(dev))] == list(range(boundary, 101))
+    assert len(train) + len(dev) == len(source)
+    repeated_training = TaskMixture([train, train])
+    assert len(repeated_training) == 2 * len(train)
+    assert {repeated_training[i] for i in range(len(repeated_training))} == set(range(boundary))
+    with pytest.raises(ValueError, match="at least two"):
+        split_task_holdout(NumberTask(1), max_holdout=20)
 
 
 def test_one_logical_epoch_covers_each_index_once_across_uneven_ranks():

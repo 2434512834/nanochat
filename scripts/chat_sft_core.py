@@ -7,6 +7,7 @@ once; the packing buffer never reads into the next epoch.
 """
 
 from collections import Counter
+from copy import copy
 from dataclasses import dataclass
 import math
 import random
@@ -153,6 +154,23 @@ def effective_token_scale(world_size, global_targets):
     if world_size < 1 or global_targets < 1:
         raise ValueError("Global effective target count must be positive")
     return world_size / global_targets
+
+
+def split_task_holdout(task, *, max_holdout, fraction=0.05):
+    """Share one shuffled task table between disjoint train and dev views."""
+    if (task.start != 0 or task.stop is not None or task.step != 1
+            or type(max_holdout) is not int or max_holdout < 1
+            or not math.isfinite(fraction) or not 0 < fraction < 1):
+        raise ValueError("holdout requires a full task and a valid split policy")
+    size = len(task)
+    if size < 2:
+        raise ValueError("holdout requires at least two examples")
+    dev_size = min(max_holdout, max(1, math.ceil(size * fraction)), size - 1)
+    boundary = size - dev_size
+    train, dev = copy(task), copy(task)
+    train.stop = boundary
+    dev.start = boundary
+    return train, dev, boundary
 
 
 def initial_early_stop_state():

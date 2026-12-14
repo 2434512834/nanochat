@@ -12,17 +12,19 @@ import torch
 from nanochat import checkpoint_manager
 from nanochat import optim as nanochat_optim
 from nanochat.gpt import GPT, GPTConfig
+from tasks.common import Task
 from test_checkpoint_manager import make_tokenizer
 
 
-class TinyTask:
+class TinyTask(Task):
     def __init__(self, subset, split):
+        super().__init__()
         self.split = split
 
-    def __len__(self):
-        return 2
+    def num_examples(self):
+        return 3
 
-    def __getitem__(self, index):
+    def get_example(self, index):
         return {"messages": [
             {"role": "user", "content": f"{index}?"},
             {"role": "assistant", "content": [{"type": "text", "text": "#### 1"}]},
@@ -84,6 +86,7 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     torch.set_num_threads(1)
     tokenizer = make_tokenizer()
     real_load_model = checkpoint_manager.load_model
+    source_fingerprint = {"value": "a" * 64}
 
     def fake_source_model(source, device, phase, *, model_tag, step,
                           attention_backend, precision_policy):
@@ -107,6 +110,13 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
             "model_init_seed": 1234,
             "model_config": asdict(config),
             "effective_precision_policy": precision_policy.as_dict(),
+            "sft_resume": {"format_version": 3, "data_fingerprint": "fixture-sft-data",
+                           "config": {"validation_partition": {
+                "version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
+                "gsm8k": {"source_split": "train", "source_size": 3,
+                          "train_stop": 2, "dev_start": 2, "dev_size": 1,
+                          "source_fingerprint": source_fingerprint["value"]},
+            }}},
         }
 
     monkeypatch.setattr(checkpoint_manager, "load_model", fake_source_model)
@@ -118,9 +128,8 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
                         nanochat_optim.muon_step_fused.__wrapped__)
     monkeypatch.setattr("tasks.gsm8k.GSM8K", TinyTask)
     monkeypatch.setattr("nanochat.engine.Engine", TinyEngine)
-    test_fingerprint = {"value": "fixture-data"}
     def fingerprint(path):
-        return test_fingerprint["value"] if Path(path).parent.name == "test" else "fixture-data"
+        return source_fingerprint["value"]
     monkeypatch.setattr("nanochat.run_identity.fingerprint_manifested_parquet", fingerprint)
 
     reference = tmp_path / "reference"
@@ -132,8 +141,9 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     )
     assert reference_meta["rl_resume"]["attempt_step"] == 2
     assert reference_meta["rl_resume"]["successful_update_step"] == 1
-    assert reference_meta["rl_resume"]["format_version"] == 2
-    assert reference_meta["rl_resume"]["eval_data_fingerprint"] == "fixture-data"
+    assert reference_meta["rl_resume"]["format_version"] == 3
+    assert len(reference_meta["rl_resume"]["eval_data_fingerprint"]) == 64
+    assert reference_meta["rl_resume"]["validation_partition"]["gsm8k"]["dev_start"] == 2
     assert reference_meta["rl_resume"]["eval_fingerprint_lineage_verified"] is True
 
     interrupted = tmp_path / "interrupted"
@@ -150,10 +160,10 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     assert step_one_optimizer["state"] == {}
 
     TinyEngine.fail_second_attempt = False
-    test_fingerprint["value"] = "changed-validation"
-    with pytest.raises(ValueError, match="RL validation data fingerprint differs"):
+    source_fingerprint["value"] = "b" * 64
+    with pytest.raises(ValueError, match="RL checkpoint train/dev partition differs"):
         _run_rl(monkeypatch, interrupted, resume_step=1)
-    test_fingerprint["value"] = "fixture-data"
+    source_fingerprint["value"] = "a" * 64
     _run_rl(monkeypatch, interrupted, resume_step=1)
     resumed_weights, _, resumed_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(
         interrupted_dir, 2, "cpu", load_optimizer=True,

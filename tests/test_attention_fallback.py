@@ -128,6 +128,34 @@ def test_preflight_cached_chunk_stays_within_model_context(monkeypatch):
         )
 
 
+def test_sdpa_public_attention_respects_noncausal_and_both_window_sides():
+    q = torch.zeros(1, 4, 1, 8)
+    k = torch.zeros_like(q)
+    v = torch.arange(4, dtype=torch.float32).reshape(1, 4, 1, 1).expand_as(q)
+
+    full = flash_attn.flash_attn_func(
+        q, k, v, causal=False, window_size=(-1, -1), backend=fa_module.SDPA,
+    )
+    local = flash_attn.flash_attn_func(
+        q, k, v, causal=False, window_size=(1, 1), backend=fa_module.SDPA,
+    )
+    causal = flash_attn.flash_attn_func(
+        q, k, v, causal=True, window_size=(-1, -1), backend=fa_module.SDPA,
+    )
+    cross = flash_attn.flash_attn_func(
+        q[:, :2], k, v, causal=False, window_size=(-1, -1), backend=fa_module.SDPA,
+    )
+    cross_local = flash_attn.flash_attn_func(
+        q[:, :2], k, v, causal=False, window_size=(1, 0), backend=fa_module.SDPA,
+    )
+
+    torch.testing.assert_close(full[0, :, 0, 0], torch.full((4,), 1.5))
+    torch.testing.assert_close(local[0, :, 0, 0], torch.tensor([0.5, 1.0, 2.0, 2.5]))
+    torch.testing.assert_close(causal[0, :, 0, 0], torch.tensor([0.0, 0.5, 1.0, 1.5]))
+    torch.testing.assert_close(cross[0, :, 0, 0], torch.full((2,), 1.5))
+    torch.testing.assert_close(cross_local[0, :, 0, 0], torch.tensor([1.5, 2.5]))
+
+
 @pytest.fixture(params=["fa2", "fa3"])
 def compare_flash_with_sdpa(request):
     if not torch.cuda.is_available():

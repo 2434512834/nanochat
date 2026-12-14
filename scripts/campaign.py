@@ -19,6 +19,26 @@ class _ChargedSignal(Exception):
         self.signum = signum
 
 
+def _forward_stop(child, signum, deadline_ns):
+    """Let a training child checkpoint at its next safe update boundary."""
+    if child is None or child.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(child.pid, signum)
+        else:
+            child.send_signal(signum)
+    except ProcessLookupError:
+        return
+    grace_seconds = 300.0
+    if deadline_ns is not None:
+        grace_seconds = min(grace_seconds, max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9))
+    try:
+        child.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_charged(args):
     command = args.program[1:] if args.program[:1] == ["--"] else args.program
     if not command:
@@ -54,46 +74,70 @@ def _run_charged(args):
     child = None
     exit_code = 1
     previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
+    pending_signal = None
 
     def interrupted(signum, _frame):
-        raise _ChargedSignal(signum)
+        nonlocal pending_signal
+        pending_signal = signum
+        # Popen can receive a signal after spawning but before returning the
+        # child handle. Defer the exception until that handle is assigned.
+        if child is not None:
+            raise _ChargedSignal(signum)
 
     signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     try:
+        if pending_signal is not None:
+            raise _ChargedSignal(pending_signal)
         if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
             print(f"campaign: {args.stage} exceeded its remaining GPU budget", file=sys.stderr)
             exit_code = 124
         else:
             child = subprocess.Popen(command, start_new_session=True)
+            if pending_signal is not None:
+                raise _ChargedSignal(pending_signal)
             if child.poll() is None:
                 with campaign.locked():
                     campaign.load()
                     campaign.set_attempt_child_pid(attempt_id, child.pid)
-            try:
-                remaining = (max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9)
-                             if deadline_ns is not None else None)
-                exit_code = child.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                print(f"campaign: {args.stage} exceeded its remaining GPU budget", file=sys.stderr)
-                exit_code = 124
-            except _ChargedSignal as error:
-                exit_code = 128 + error.signum
-            except KeyboardInterrupt:
-                exit_code = 130
+            remaining = (max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9)
+                         if deadline_ns is not None else None)
+            exit_code = child.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        print(f"campaign: {args.stage} exceeded its remaining GPU budget", file=sys.stderr)
+        exit_code = 124
+    except _ChargedSignal as error:
+        exit_code = 128 + error.signum
+        _forward_stop(child, error.signum, deadline_ns)
+    except KeyboardInterrupt:
+        exit_code = 130
+        _forward_stop(child, signal.SIGINT, deadline_ns)
     finally:
-        signal.signal(signal.SIGTERM, previous_term)
-        if child is not None and child.poll() is None:
-            if os.name == "posix":
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                child.kill()
-            child.wait()
-        with campaign.locked():
-            campaign.load()
-            campaign.finish_external_evaluation(attempt_id, succeeded=exit_code == 0)
+        # A second Ctrl-C/TERM must not interrupt child cleanup or leave an
+        # independent-session training process without its budget watchdog.
+        def record_cleanup_signal(signum, _frame):
+            nonlocal pending_signal
+            pending_signal = signum
+
+        signal.signal(signal.SIGTERM, record_cleanup_signal)
+        signal.signal(signal.SIGINT, record_cleanup_signal)
+        try:
+            if child is not None and child.poll() is None:
+                if os.name == "posix":
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    child.kill()
+                child.wait()
+            with campaign.locked():
+                campaign.load()
+                campaign.finish_external_evaluation(attempt_id, succeeded=exit_code == 0)
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+            signal.signal(signal.SIGINT, previous_int)
     return exit_code
 
 

@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -29,6 +30,8 @@ from tasks.humaneval import HumanEval
 from tasks.mmlu import MMLU
 from tasks.arc import ARC
 from tasks.gsm8k import GSM8K
+
+_PREFLIGHT_CACHE_BYTES = 64 * 1024 * 1024
 
 # -----------------------------------------------------------------------------
 # Generative evaluation loop (we go one problem at a time, sample, evaluate)
@@ -50,13 +53,45 @@ def _gather_item_results(local_items, expected):
         raise ValueError("Chat evaluation item coverage is incomplete or duplicated")
     return items
 
-def _preflight_task_context(task_object, tokenizer, model, context_policy, num_problems, generation_budget):
-    """Check the full selected set before scoring so its denominator stays fixed."""
+def _prepared_size(conversation, prompt, remaining):
+    """Conservatively estimate the Python memory retained for one prepared item."""
+    size = sys.getsizeof(prompt) + len(prompt) * sys.getsizeof(0) + 128
+    if size > remaining:
+        return size
+    pending = [conversation]
+    seen = set()
+    while pending and size <= remaining:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        size += sys.getsizeof(item)
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            pending.extend(item)
+    return size
+
+
+def _render_eval_prompt(tokenizer, conversation):
+    # The tokenizer defaults to 2048 tokens; context preflight must see the
+    # entire prompt before deciding whether this example can be scored.
+    return tokenizer.render_for_completion(conversation, max_tokens=None)
+
+
+def _preflight_task_context(task_object, tokenizer, model, context_policy, num_problems, generation_budget,
+                            *, cache_for_index=None):
+    """Check every selected item before scoring and retain bounded local work."""
     failures = []
     longest = 0
+    prepared = {}
+    cached_bytes = 0
     for index in range(num_problems):
-        prompt = tokenizer.render_for_completion(task_object[index])
+        conversation = task_object[index]
+        prompt = _render_eval_prompt(tokenizer, conversation)
         longest = max(longest, len(prompt))
+        valid = True
         try:
             if generation_budget:
                 context_policy.check_request(len(prompt), generation_budget, model=model)
@@ -64,6 +99,12 @@ def _preflight_task_context(task_object, tokenizer, model, context_policy, num_p
                 context_policy.check_sequence_len(len(prompt), model=model, purpose="categorical scoring")
         except ValueError as error:
             failures.append((index, str(error)))
+            valid = False
+        if valid and cache_for_index is not None and cache_for_index(index):
+            entry_size = _prepared_size(conversation, prompt, _PREFLIGHT_CACHE_BYTES - cached_bytes)
+            if cached_bytes + entry_size <= _PREFLIGHT_CACHE_BYTES:
+                prepared[index] = (conversation, prompt)
+                cached_bytes += entry_size
     if failures:
         index, reason = failures[0]
         raise ValueError(
@@ -71,6 +112,7 @@ def _preflight_task_context(task_object, tokenizer, model, context_policy, num_p
             f"(longest prompt {longest} tokens; first index {index}: {reason}). "
             "No examples were skipped or scored."
         )
+    return prepared
 
 def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k,
                         max_problems=None, *, report_items=False, enable_tools=True):
@@ -85,8 +127,10 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
         raise ValueError("Generative evaluation requires at least one sample per problem.")
     if max_new_tokens < 1:
         raise ValueError("Generative evaluation requires a positive generation budget.")
-    _preflight_task_context(task_object, tokenizer, model, engine.context_policy,
-                            num_problems, max_new_tokens)
+    prepared = _preflight_task_context(
+        task_object, tokenizer, model, engine.context_policy, num_problems, max_new_tokens,
+        cache_for_index=lambda index: index % ddp_world_size == ddp_rank,
+    )
 
     # Run the evaluation
     num_passed, total = 0, 0
@@ -94,8 +138,12 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
     local_error = None
     for i in range(ddp_rank, num_problems, ddp_world_size):
         try:
-            conversation = task_object[i]
-            encoded_prompt = tokenizer.render_for_completion(conversation)
+            cached = prepared.pop(i, None)
+            if cached is None:
+                conversation = task_object[i]
+                encoded_prompt = _render_eval_prompt(tokenizer, conversation)
+            else:
+                conversation, encoded_prompt = cached
             generation = engine.generate_batch(
                 encoded_prompt, num_samples=num_samples, max_tokens=max_new_tokens,
                 temperature=temperature, top_k=top_k, enable_tools=enable_tools,
@@ -167,7 +215,10 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
     if batch_size <= 0:
         raise ValueError("Categorical evaluation batch size must be positive.")
     context_policy = context_policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
-    _preflight_task_context(task_object, tokenizer, model, context_policy, num_problems, 0)
+    prepared = _preflight_task_context(
+        task_object, tokenizer, model, context_policy, num_problems, 0,
+        cache_for_index=lambda index: (index // batch_size) % ddp_world_size == ddp_rank,
+    )
     ceil_div = lambda x, y: -(-x // y)
     num_batches = ceil_div(num_problems, batch_size)
 
@@ -179,8 +230,17 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
     try:
         for i in range(ddp_rank, num_batches, ddp_world_size):
             i0, i1 = i * batch_size, min((i + 1) * batch_size, num_problems)
-            conversations = [task_object[ii] for ii in range(i0, i1)]
-            raw_prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations]
+            conversations = []
+            raw_prompt_ids = []
+            for index in range(i0, i1):
+                cached = prepared.pop(index, None)
+                if cached is None:
+                    conversation = task_object[index]
+                    prompt = _render_eval_prompt(tokenizer, conversation)
+                else:
+                    conversation, prompt = cached
+                conversations.append(conversation)
+                raw_prompt_ids.append(prompt)
             max_length = max(len(ids) for ids in raw_prompt_ids)
             context_policy.check_sequence_len(max_length, model=model, purpose="categorical scoring")
             answer_time_positions = [len(ids) - 1 for ids in raw_prompt_ids]

@@ -65,10 +65,16 @@ def test_optional_loader_phase_timing_preserves_batch_and_resume_state(tiny_shar
     assert torch.equal(profiled_x, plain_x)
     assert torch.equal(profiled_y, plain_y)
     assert profiled_state["config"] == plain_state["config"]
-    assert {"read_wait_s", "tokenize_s", "pack_s", "cpu_build_s", "h2d_s"} == set(
-        profiled_state["profile_timing"]
-    )
-    assert all(value >= 0 for value in profiled_state["profile_timing"].values())
+    timing = profiled_state["profile_timing"]
+    assert {"read_wait_s", "tokenize_s", "pack_s", "best_fit_scan_s",
+            "buffer_pop_s", "document_tensor_s", "cpu_build_s", "h2d_s"} == set(timing)
+    assert all(value >= 0 for value in timing.values())
+    assert profiled_state["batch_metrics"]["documents_packed"] > 0
+    assert timing["best_fit_scan_s"] > 0
+    assert timing["buffer_pop_s"] > 0
+    assert timing["document_tensor_s"] > 0
+    assert (timing["best_fit_scan_s"] + timing["buffer_pop_s"]
+            + timing["document_tensor_s"] <= timing["pack_s"])
     replayed = next(packed_loader(tiny_shard, independent_documents=False, state=profiled_state))
     assert torch.equal(replayed[0], plain_x)
     assert torch.equal(replayed[1], plain_y)

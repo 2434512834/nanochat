@@ -11,6 +11,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 
 import gc
 import argparse
+import json
 import math
 from dataclasses import asdict
 import hashlib
@@ -33,7 +34,7 @@ from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, 
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
 from nanochat.loss_eval import evaluate_sft_metrics
-from nanochat.run_identity import RunRecorder, local_device_topology
+from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 import torch.distributed as dist
@@ -58,7 +59,7 @@ from scripts.chat_sft_core import (
     ConversationPacker, OversizedConversationError, advance_early_stopping,
     capture_training_rng, initial_early_stop_state,
     effective_token_scale, lr_multiplier, record_sft_event, resolve_sft_value, restore_training_rng,
-    supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
+    split_task_holdout, supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
 from scripts.optimization_profile import (BudgetGuard, TrainingPhaseProfiler,
@@ -131,7 +132,8 @@ parser.add_argument("--min-val-targets", type=int, default=4096,
 parser.add_argument("--min-val-task-examples", type=int, default=8,
                     help="minimum distinct examples of each validation task")
 parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
-parser.add_argument("--chatcore-every", type=int, default=200, help="evaluate ChatCORE metric every N steps (-1 = disable)")
+parser.add_argument("--chatcore-every", type=int, default=-1,
+                    help="optional public-test ChatCORE diagnostic every N steps (-1 = disable)")
 parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")
 parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
 # Data mixture
@@ -365,6 +367,10 @@ if args.sft_packing_policy is None:
 if resuming:
     # Checkpoints created before this optional leakage gate used False.
     saved_sft_config.setdefault("reject_cross_split_duplicates", False)
+    saved_chatcore_every = saved_sft_config.get("chatcore_every", 200)
+    if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
+        parser.error("--chatcore-every conflicts with the SFT checkpoint training policy")
+    args.chatcore_every = saved_chatcore_every
     for name in ("verifiable_task_dir", "sft_sampling_recipe"):
         saved_value = saved_sft_config.setdefault(name, None)
         if cli_supplied(name) and getattr(args, name) != saved_value:
@@ -492,6 +498,7 @@ else:
 mark_startup_phase("optimizer_restore")
 
 # SFT data mixture and DataLoader
+validation_partition = None
 if args.verifiable_task_dir:
     train_dataset = load_verifiable_split(args.verifiable_task_dir, "train", for_training=True)
     val_dataset = load_verifiable_split(args.verifiable_task_dir, "dev")
@@ -501,22 +508,49 @@ elif args.sft_dataset_path:
     val_dataset = LCCC(args.sft_dataset_path, "val")
     print0(f"Local LCCC SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} validation rows")
 else:
-    train_tasks = [SmolTalk(split="train")]
+    # Both adapters shuffle their source split with a fixed seed. A shallow
+    # Task view shares the Arrow table and permutation, while its index range
+    # keeps the development examples out of every training epoch.
+    smol_train, smol_dev, smol_boundary = split_task_holdout(
+        SmolTalk(split="train"), max_holdout=24_000,
+    )
+    gsm_train, gsm_dev, gsm_boundary = split_task_holdout(
+        GSM8K(subset="main", split="train"), max_holdout=420,
+    )
+    validation_partition = {
+        "version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
+        "smoltalk": {"source_split": "train", "source_size": len(smol_train) + len(smol_dev),
+                     "train_stop": smol_boundary, "dev_start": smol_boundary,
+                     "dev_size": len(smol_dev)},
+        "mmlu": {"train_split": "auxiliary_train", "dev_split": "validation"},
+        "gsm8k": {"source_split": "train", "source_size": len(gsm_train) + len(gsm_dev),
+                  "train_stop": gsm_boundary, "dev_start": gsm_boundary,
+                  "dev_size": len(gsm_dev),
+                  "source_fingerprint": fingerprint_manifested_parquet(
+                      Path(base_dir) / "task_data" / "openai--gsm8k" / "main" / "train"
+                      / "manifest.json",
+                  )},
+    }
+    train_tasks = [smol_train]
+    mmlu_train = (MMLU(subset="all", split="auxiliary_train")
+                  if args.mmlu_epochs else None)
     if args.sft_sampling_recipe:
         if args.mmlu_epochs:
-            train_tasks.append(MMLU(subset="all", split="auxiliary_train"))
+            train_tasks.append(mmlu_train)
         if args.gsm8k_epochs:
-            train_tasks.append(GSM8K(subset="main", split="train"))
+            train_tasks.append(gsm_train)
     else:
-        train_tasks.extend(MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs))
-        train_tasks.extend(GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs))
+        train_tasks.extend(mmlu_train for _ in range(args.mmlu_epochs))
+        train_tasks.extend(gsm_train for _ in range(args.gsm8k_epochs))
     train_dataset = TaskMixture(train_tasks)
     print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
     val_dataset = TaskMixture([
-        SmolTalk(split="test"), # 24K rows in test set
-        MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
-        GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
-    ]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
+        smol_dev,
+        MMLU(subset="all", split="validation"),
+        gsm_dev,
+    ])
+    print0(f"Development mixture: {len(val_dataset):,} held-out rows; "
+           f"SmolTalk train boundary {smol_boundary}, GSM8K train boundary {gsm_boundary}")
 datasets = {"train": train_dataset, "val": val_dataset}
 if isinstance(val_dataset, TaskMixture):
     val_task_names = {type(task).__name__ for task in val_dataset.tasks}
@@ -546,21 +580,33 @@ def training_data_fingerprint():
             verify_manifest(root, reject_cross_split=True)
     else:
         root = (Path(base_dir) / "task_data").resolve()
-        source_dirs = [root / "HuggingFaceTB--smol-smoltalk" / "default" / "train"]
+        source_dirs = [
+            root / "HuggingFaceTB--smol-smoltalk" / "default" / "train",
+            root / "openai--gsm8k" / "main" / "train",
+            root / "cais--mmlu" / "all" / "validation",
+        ]
         if args.mmlu_epochs:
             source_dirs.append(root / "cais--mmlu" / "all" / "auxiliary_train")
-        if args.gsm8k_epochs:
-            source_dirs.append(root / "openai--gsm8k" / "main" / "train")
-        source_dirs.extend([
-            root / "HuggingFaceTB--smol-smoltalk" / "default" / "test",
-            root / "cais--mmlu" / "all" / "test",
-            root / "openai--gsm8k" / "main" / "test",
-        ])
+        if args.chatcore_every > 0:
+            source_dirs.extend([
+                root / "allenai--ai2_arc" / "ARC-Easy" / "test",
+                root / "allenai--ai2_arc" / "ARC-Challenge" / "test",
+                root / "cais--mmlu" / "all" / "test",
+                root / "openai--gsm8k" / "main" / "test",
+                root / "openai--openai_humaneval" / "openai_humaneval" / "test",
+            ])
         paths = [path for directory in source_dirs
                  for path in (*directory.glob("*.parquet"), directory / "manifest.json")]
     if not paths or any(not path.is_file() for path in paths):
         raise FileNotFoundError("SFT source shards or manifests are missing; cannot bind resume state to data")
     digest = hashlib.sha256()
+    if validation_partition is not None:
+        partition_bytes = json.dumps(
+            validation_partition, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        digest.update(b"sft_validation_partition_v1")
+        digest.update(len(partition_bytes).to_bytes(4, "big"))
+        digest.update(partition_bytes)
     for path in sorted(paths):
         relative_name = str(path.resolve().relative_to(root)).encode("utf-8")
         digest.update(len(relative_name).to_bytes(4, "big"))
@@ -630,6 +676,8 @@ resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256
 resume_config["compute_dtype"] = str(precision.dtype)
 resume_config["strict_fp32"] = precision.strict_fp32
 resume_config["tf32_enabled"] = precision.tf32_enabled
+if validation_partition is not None:
+    resume_config["validation_partition"] = validation_partition
 resume_meta = meta.get("sft_resume") if resuming else None
 if not resuming or resume_meta.get("format_version") == 3:
     # v2 checkpoints predate these fields; preserve their original resume contract.

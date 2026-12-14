@@ -90,14 +90,11 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
         else:
             task_caches.update({
                 ("HuggingFaceTB/smol-smoltalk", "default", "train"),
-                ("HuggingFaceTB/smol-smoltalk", "default", "test"),
-                ("cais/mmlu", "all", "test"),
-                ("openai/gsm8k", "main", "test"),
+                ("cais/mmlu", "all", "validation"),
+                ("openai/gsm8k", "main", "train"),
             })
             if mmlu_epochs:
                 task_caches.add(("cais/mmlu", "all", "auxiliary_train"))
-            if gsm8k_epochs:
-                task_caches.add(("openai/gsm8k", "main", "train"))
         if chatcore_enabled:
             task_caches.update({
                 ("allenai/ai2_arc", "ARC-Easy", "test"),

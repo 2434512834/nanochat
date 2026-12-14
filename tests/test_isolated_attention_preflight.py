@@ -1,12 +1,69 @@
 """CUDA Attention probes run in disposable processes before GPT binds a backend."""
 
 import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 import torch
 
 import nanochat.flash_attention as attention
 from nanochat.gpt import GPT, GPTConfig
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups require POSIX")
+def test_sigint_reaps_real_isolated_worker(tmp_path):
+    pid_path = tmp_path / "worker.pid"
+    interrupted_path = tmp_path / "interrupted"
+    parent_code = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import nanochat.flash_attention as attention
+
+worker_code = "import os, sys, time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+original_popen = subprocess.Popen
+def spawn_worker(_command, **kwargs):
+    return original_popen([sys.executable, "-c", worker_code, sys.argv[1]], **kwargs)
+attention.subprocess.Popen = spawn_worker
+try:
+    attention._run_isolated_attention_probe({"backend": "sdpa"}, timeout_seconds=60)
+except KeyboardInterrupt:
+    Path(sys.argv[2]).write_text("interrupted")
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", parent_code, str(pid_path), str(interrupted_path)],
+        cwd=Path(attention.__file__).resolve().parents[1],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    worker_pid = None
+    try:
+        deadline = time.monotonic() + 30
+        while not pid_path.exists() and time.monotonic() < deadline:
+            if parent.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert pid_path.exists(), parent.communicate(timeout=5)[1]
+        worker_pid = int(pid_path.read_text())
+        os.kill(parent.pid, signal.SIGINT)
+        _stdout, stderr = parent.communicate(timeout=10)
+        assert parent.returncode == 0, stderr
+        assert interrupted_path.exists(), stderr
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker_pid, 0)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.communicate(timeout=5)
+        if worker_pid is not None:
+            try:
+                os.killpg(worker_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_auto_failed_candidates_use_distinct_real_worker_pids():
@@ -95,6 +152,30 @@ def test_all_ranks_must_pass_same_candidate_before_parent_load(monkeypatch):
     assert backend.name == "fa2"
     assert calls == ["fa3", "fa2"]
     assert "rank 1" in report["attempts"][0]["error"]
+
+
+def test_worker_cleanup_failure_aborts_all_ranks_without_fallback(monkeypatch):
+    calls = []
+
+    def child(spec, **_kwargs):
+        calls.append(spec["backend"])
+        return {"status": "ok", "pid": 101, "checked_windows": [[8, 0]]}
+
+    def gather(local):
+        if "status" not in local:
+            return [local, local]
+        return [local, {"status": "error", "pid": 202, "stage": "cleanup",
+                        "error": "reap timed out", "cleanup_failed": True}]
+
+    monkeypatch.setattr(attention, "_run_isolated_attention_probe", child)
+    monkeypatch.setattr(attention, "_gather_attention_reports", gather)
+    monkeypatch.setattr(attention, "resolve_attention_backend",
+                        lambda *_args, **_kwargs: pytest.fail("parent loaded a backend"))
+    with pytest.raises(RuntimeError, match="worker cleanup failed"):
+        attention._resolve_isolated_attention_backend(
+            "cpu", torch.float32, 64, 1, 1, [(-1, 0)], "auto",
+        )
+    assert calls == ["fa3"]
 
 
 def test_mismatched_rank_configuration_fails_before_workers_start(monkeypatch):

@@ -37,13 +37,15 @@ from nanochat.context_policy import resolve_context_policy
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
 from nanochat.training_config import validate_distributed_launch
+from scripts.chat_sft_core import split_task_holdout
 from scripts.chat_rl_config import validate_sampling_config, validate_runtime_config
 from scripts.chat_rl_rollout import tensorize_rollouts
 from scripts.chat_rl_state import (
     RL_RESUME_VERSION, capture_training_rng, restore_training_rng,
     capture_parameter_samples, capture_policy_logits, derive_rollout_seed,
     example_index, full_policy_kl, parameter_sample_update_ratio,
-    policy_probe_hash, update_decision, validate_resume_state,
+    partition_view_fingerprint, policy_probe_hash, update_decision,
+    validate_resume_state, verify_sft_validation_partition,
     parse_resume_launch_hint,
 )
 from tasks.gsm8k import GSM8K
@@ -153,8 +155,7 @@ if offline_enabled():
                                source_dir / f"model_{label}.pt"]
     missing = preflight_offline(
         model_paths=offline_model_paths,
-        task_caches=(("openai/gsm8k", "main", "train"),
-                     ("openai/gsm8k", "main", "test")),
+        task_caches=(("openai/gsm8k", "main", "train"),),
         attention_backend=requested_backend, base_dir=offline_base,
     )
     if missing:
@@ -240,32 +241,50 @@ engine = Engine(model, tokenizer) # for sampling rollouts
 # -----------------------------------------------------------------------------
 # Rollout / sampling generator loop that yields batches of examples for training
 
-train_task = GSM8K(subset="main", split="train")
-val_task = GSM8K(subset="main", split="test")
+train_task, val_task, gsm_boundary = split_task_holdout(
+    GSM8K(subset="main", split="train"), max_holdout=420,
+)
+source_data_fingerprint = fingerprint_manifested_parquet(
+    Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / "train" / "manifest.json"
+)
+validation_partition = {
+    "version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
+    "gsm8k": {"source_split": "train", "source_size": len(train_task) + len(val_task),
+              "train_stop": gsm_boundary, "dev_start": gsm_boundary,
+              "dev_size": len(val_task), "source_fingerprint": source_data_fingerprint},
+}
+user_config["validation_partition"] = validation_partition
+if not use_dummy_wandb:
+    wandb_run.config.update({"validation_partition": validation_partition}, allow_val_change=True)
 num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
 if num_steps <= 0:
     parser.error("RL schedule has zero updates; reduce --examples-per-step or increase --num-epochs")
 print0(f"Calculated number of steps: {num_steps}")
+print0(f"GSM8K dev holdout: {len(val_task)} rows from train indices "
+       f"[{gsm_boundary}, {len(train_task) + len(val_task)})")
 
 examples_per_rank = args.examples_per_step // ddp_world_size
-train_data_fingerprint = fingerprint_manifested_parquet(
-    Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / "train" / "manifest.json"
+train_data_fingerprint = partition_view_fingerprint(
+    source_data_fingerprint, validation_partition, "train",
 )
-test_data_fingerprint = fingerprint_manifested_parquet(
-    Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / "test" / "manifest.json"
+dev_data_fingerprint = partition_view_fingerprint(
+    source_data_fingerprint, validation_partition, "dev",
 )
 if resuming:
     eval_fingerprint_lineage_verified = validate_resume_state(
         saved_rl_resume, step=args.resume_from_step, world_size=ddp_world_size,
         num_attempts=num_steps, examples_per_rank=examples_per_rank,
         data_fingerprint=train_data_fingerprint,
-        eval_data_fingerprint=test_data_fingerprint,
+        eval_data_fingerprint=dev_data_fingerprint,
+        validation_partition=validation_partition,
     )
+    source_sft_partition = saved_rl_resume["source_sft_partition"]
     local_resume_state = saved_rl_resume["rank_states"][ddp_rank]
     attempt_start = saved_rl_resume["attempt_step"]
     successful_update_step = saved_rl_resume["successful_update_step"]
     local_example_cursor = local_resume_state["local_example_cursor"]
 else:
+    source_sft_partition = verify_sft_validation_partition(meta, validation_partition)
     attempt_start = successful_update_step = local_example_cursor = 0
     eval_fingerprint_lineage_verified = True
 
@@ -442,10 +461,12 @@ if master_process:
                 "attention_backend": model.attention_backend,
                 "num_iterations": num_steps, "train_context_len": model.config.sequence_len,
                 "model_tag": output_dirname,
+                "validation_partition": validation_partition,
             },
             run_id=saved_rl_resume["run_id"] if resuming else meta.get("run_identity", {}).get("run_id"),
-            data_fingerprints={"gsm8k_train": train_data_fingerprint,
-                               "gsm8k_test": test_data_fingerprint},
+            data_fingerprints={"gsm8k_source": source_data_fingerprint,
+                               "gsm8k_train": train_data_fingerprint,
+                               "gsm8k_dev": dev_data_fingerprint},
             tokenizer_sha256=tokenizer_sha256(tokenizer),
             source_checkpoint={"step": meta["step"], "checkpoint_id": meta.get("checkpoint_id")},
             topology=topology,
@@ -476,11 +497,11 @@ def log_run_event(event, *, step, **fields):
 
 if resuming and not eval_fingerprint_lineage_verified:
     print0("RL resume: earlier validation data fingerprint was not verified; "
-           "this attempt binds the current test manifest, but historical evaluation "
+           "this attempt binds the current dev partition, but historical evaluation "
            "results are not reproducible from the checkpoint alone.")
     log_run_event("resume_eval_fingerprint_unverified", step=attempt_start,
                   successful_update_step=successful_update_step,
-                  current_test_fingerprint=test_data_fingerprint)
+                  current_dev_fingerprint=dev_data_fingerprint)
 
 
 def raise_if_rank_failed(stage, local_error, *, attempt_step):
@@ -536,7 +557,9 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
             "num_attempts": num_steps,
             "base_seed": args.sampling_base_seed,
             "data_fingerprint": train_data_fingerprint,
-            "eval_data_fingerprint": test_data_fingerprint,
+            "eval_data_fingerprint": dev_data_fingerprint,
+            "validation_partition": validation_partition,
+            "source_sft_partition": source_sft_partition,
             "eval_fingerprint_lineage_verified": eval_fingerprint_lineage_verified,
             "policy_probe_sha256": fixed_probe_sha256,
             "no_signal_windows": no_signal_windows,

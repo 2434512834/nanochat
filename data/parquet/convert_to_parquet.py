@@ -350,6 +350,7 @@ def _choose_split(text, seed_key, boundaries):
 
 
 def _convert_file(job):
+    source_sha256 = sha256_file(job.path)
     seed_key = hashlib.sha256(str(job.seed).encode("ascii")).digest()
     errors = []
     read = skipped = 0
@@ -415,6 +416,8 @@ def _convert_file(job):
                 "domain": job.domain, "raw_sha256": raw_sha256,
                 "normalized_sha256": normalized_hash(record.text),
             })
+    if sha256_file(job.path) != source_sha256:
+        raise ValueError(f"Source file changed during conversion: {job.path}")
     return {
         "path": str(job.path),
         "split": job.split,
@@ -423,7 +426,7 @@ def _convert_file(job):
         "source_file": job.source_file,
         "domain": job.domain,
         "source_size_bytes": job.path.stat().st_size,
-        "source_sha256": sha256_file(job.path),
+        "source_sha256": source_sha256,
         "rejection_counts": dict(rejection_counts),
         "rejection_splits": dict(rejection_splits),
         "rejections_path": rejection_path,
@@ -437,7 +440,12 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
     for split in SPLITS:
         info = split_info[split]
         for shard in list(info["shards"]):
-            drop_count = connection.execute("SELECT COUNT(*) FROM drops WHERE shard = ?", (shard,)).fetchone()[0]
+            dropped_ids = {
+                sample_id for (sample_id,) in connection.execute(
+                    "SELECT sample_id FROM drops WHERE shard = ?", (shard,),
+                )
+            }
+            drop_count = len(dropped_ids)
             if not drop_count:
                 continue
             path = directory / shard
@@ -449,7 +457,7 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
                 for batch in parquet.iter_batches(batch_size=1024):
                     rows = [
                         row for row in batch.to_pylist()
-                        if connection.execute("SELECT 1 FROM drops WHERE sample_id = ?", (row["sample_id"],)).fetchone() is None
+                        if row["sample_id"] not in dropped_ids
                     ]
                     if rows:
                         if writer is None:
@@ -534,6 +542,7 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy):
         if policy == "error_cross_split" and duplicates["cross_split"]:
             raise ValueError(f"{duplicates['cross_split']} normalized exact duplicates cross dataset splits")
         if policy == "drop":
+            connection.execute("CREATE INDEX drops_by_shard ON drops(shard)")
             _drop_exact_duplicates(directory, split_info, shard_integrity, connection)
     finally:
         connection.close()

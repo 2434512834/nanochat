@@ -5,7 +5,8 @@ from scripts.chat_eval import run_categorical_eval, run_generative_eval
 
 
 class _Tokenizer:
-    def render_for_completion(self, conversation):
+    def render_for_completion(self, conversation, *, max_tokens=2048):
+        assert max_tokens is None
         return [1, 2]
 
     def decode(self, tokens):
@@ -55,6 +56,28 @@ class _Task:
         return completion == conversation["messages"][-1]["content"]
 
 
+class _CountingTask(_Task):
+    def __init__(self, count=3):
+        super().__init__()
+        self.reads = [0] * count
+
+    def __len__(self):
+        return len(self.reads)
+
+    def __getitem__(self, index):
+        self.reads[index] += 1
+        return self.case
+
+
+class _CountingTokenizer(_Tokenizer):
+    def __init__(self):
+        self.renders = 0
+
+    def render_for_completion(self, conversation, *, max_tokens=2048):
+        self.renders += 1
+        return super().render_for_completion(conversation, max_tokens=max_tokens)
+
+
 def test_generative_item_report_keeps_real_stop_and_tool_mode(monkeypatch):
     monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
 
@@ -92,3 +115,74 @@ def test_categorical_item_report_and_nonfinite_gate(monkeypatch):
     with pytest.raises(ValueError, match="nonfinite scored logits"):
         run_categorical_eval(task, tokenizer, _Model(nonfinite=True), 1,
                              context_policy=policy, report_items=True)
+
+
+@pytest.mark.parametrize(("cache_bytes", "expected_reads"), [
+    (64 * 1024 * 1024, 1), (0, 2),
+])
+def test_generative_preflight_reuses_bounded_local_examples(monkeypatch, cache_bytes, expected_reads):
+    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("scripts.chat_eval._PREFLIGHT_CACHE_BYTES", cache_bytes)
+    task, tokenizer = _CountingTask(), _CountingTokenizer()
+
+    class Engine:
+        context_policy = _Policy()
+
+        def generate_batch(self, prompt, **kwargs):
+            return [prompt + [65]], [[0, 0, 1]]
+
+    accuracy = run_generative_eval(task, tokenizer, _Model(), Engine(), 1, 1, 0.0, 50)
+    assert accuracy == 1.0
+    assert task.reads == [expected_reads] * len(task)
+    assert tokenizer.renders == expected_reads * len(task)
+
+
+def test_categorical_preflight_reuses_batched_examples(monkeypatch):
+    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    task, tokenizer = _CountingTask(), _CountingTokenizer()
+    accuracy, items = run_categorical_eval(task, tokenizer, _Model(), 2,
+                                           context_policy=_Policy(), report_items=True)
+    assert accuracy == 1.0
+    assert len(items) == len(task)
+    assert task.reads == [1] * len(task)
+    assert tokenizer.renders == len(task)
+
+
+@pytest.mark.parametrize("evaluation", ["generative", "categorical"])
+def test_full_prompt_is_rejected_before_scoring(monkeypatch, evaluation):
+    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+
+    class TruncatingTokenizer(_Tokenizer):
+        def render_for_completion(self, conversation, *, max_tokens=4):
+            full = [1] * conversation["prompt_length"]
+            return full if max_tokens is None else full[:max_tokens]
+
+    class Task(_Task):
+        def __getitem__(self, index):
+            return {**self.case, "prompt_length": 6}
+
+    class LimitedPolicy(_Policy):
+        def check_request(self, prompt_length, budget, **kwargs):
+            if prompt_length + budget > 5:
+                raise ValueError("above context limit")
+
+        def check_sequence_len(self, prompt_length, **kwargs):
+            if prompt_length > 4:
+                raise ValueError("above context limit")
+
+    class NoScoringModel(_Model):
+        def __call__(self, ids):
+            raise AssertionError("model scoring started before context preflight")
+
+    class NoGenerationEngine:
+        context_policy = LimitedPolicy()
+
+        def generate_batch(self, prompt, **kwargs):
+            raise AssertionError("generation started before context preflight")
+
+    task, tokenizer, model = Task(), TruncatingTokenizer(), NoScoringModel()
+    with pytest.raises(ValueError, match=r"Context preflight rejected 1/1 selected examples.*No examples were skipped or scored"):
+        if evaluation == "generative":
+            run_generative_eval(task, tokenizer, model, NoGenerationEngine(), 1, 1, 0.0, 50)
+        else:
+            run_categorical_eval(task, tokenizer, model, 1, context_policy=LimitedPolicy())

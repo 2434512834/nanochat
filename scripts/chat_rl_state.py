@@ -12,8 +12,40 @@ import torch.nn.functional as F
 from scripts.chat_sft_core import capture_training_rng, restore_training_rng
 
 
-RL_RESUME_VERSION = 2
+RL_RESUME_VERSION = 3
 ROLLOUT_SEED_MODULUS = 2**31
+
+
+def partition_view_fingerprint(source_fingerprint: str, partition: dict, view: str) -> str:
+    """Bind a logical train/dev view to both source bytes and its index range."""
+    if (not isinstance(source_fingerprint, str) or len(source_fingerprint) != 64
+            or not isinstance(partition, dict) or view not in ("train", "dev")):
+        raise ValueError("RL partition fingerprint needs source bytes, protocol and view")
+    payload = json.dumps({"source_fingerprint": source_fingerprint,
+                          "partition": partition, "view": view},
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _matching_sft_validation_partition(record: dict, expected: dict) -> dict:
+    if (not isinstance(record, dict) or record.get("version") != expected.get("version")
+            or record.get("shuffle_seed") != expected.get("shuffle_seed")
+            or record.get("holdout_fraction") != expected.get("holdout_fraction")
+            or record.get("gsm8k") != expected.get("gsm8k")):
+        raise ValueError("SFT checkpoint does not prove the matching GSM8K train/dev holdout")
+    return record
+
+
+def verify_sft_validation_partition(metadata: dict, expected: dict) -> dict:
+    """Require a complete SFT v3 source with the matching held-out GSM8K rows."""
+    sft_resume = metadata.get("sft_resume") if isinstance(metadata, dict) else None
+    if (not isinstance(sft_resume, dict) or sft_resume.get("format_version") != 3
+            or not isinstance(sft_resume.get("data_fingerprint"), str)
+            or not sft_resume["data_fingerprint"].strip()):
+        raise ValueError("SFT checkpoint lacks v3 resume data identity for RL dev provenance")
+    config = sft_resume.get("config")
+    record = config.get("validation_partition") if isinstance(config, dict) else None
+    return _matching_sft_validation_partition(record, expected)
 
 
 def parse_resume_launch_hint(metadata: object) -> tuple[dict, dict]:
@@ -64,15 +96,15 @@ def update_decision(global_valid_targets: int, global_mixed_reward_groups: int) 
 def validate_resume_state(state: dict, *, step: int, world_size: int,
                           num_attempts: int, examples_per_rank: int,
                           data_fingerprint: str,
-                          eval_data_fingerprint: str) -> bool:
-    """Validate a boundary; return whether its evaluation lineage is verified.
-
-    Version 1 has no validation-set fingerprint. It remains loadable, but its
-    historical evaluation data cannot be claimed reproducible. Version 2 binds
-    the current test manifest and carries that lineage status forward.
-    """
-    if not isinstance(state, dict) or state.get("format_version") not in (1, RL_RESUME_VERSION):
-        raise ValueError("RL checkpoint has no supported exact-resume state")
+                          eval_data_fingerprint: str,
+                          validation_partition: dict) -> bool:
+    """Validate an exact-resume boundary under the isolated dev protocol."""
+    if not isinstance(state, dict) or state.get("format_version") != RL_RESUME_VERSION:
+        raise ValueError("RL checkpoint predates the isolated train/dev protocol and cannot resume exactly")
+    if state.get("validation_partition") != validation_partition:
+        raise ValueError("RL checkpoint train/dev partition differs from this launch")
+    _matching_sft_validation_partition(state.get("source_sft_partition"),
+                                       validation_partition)
     attempt = state.get("attempt_step")
     successful = state.get("successful_update_step")
     if (type(attempt) is not int or type(successful) is not int or
@@ -96,8 +128,6 @@ def validate_resume_state(state: dict, *, step: int, world_size: int,
             raise ValueError(f"RL checkpoint data/RNG state is invalid for rank {rank}")
     if not isinstance(eval_data_fingerprint, str) or not eval_data_fingerprint:
         raise ValueError("RL validation data fingerprint is invalid")
-    if state["format_version"] == 1:
-        return False
     saved_eval = state.get("eval_data_fingerprint")
     if not isinstance(saved_eval, str) or not saved_eval:
         raise ValueError("RL checkpoint has no validation data fingerprint")

@@ -41,6 +41,34 @@ def fake_latest(directory, *, purpose, return_details):
     return max(steps), []
 
 
+@pytest.mark.parametrize("dtype, scaler_state, expected", [
+    ("bfloat16", None, True),
+    ("torch.bfloat16", None, True),
+    ("float16", None, False),
+    ("torch.float16", None, False),
+    ("float16", {}, True),
+])
+def test_sft_resume_scaler_required_only_for_fp16(dtype, scaler_state, expected):
+    rng = capture_training_rng("cpu")
+    rng["torch_cuda"] = [0] * 16
+    metadata = {
+        "step": 2, "checkpoint_format_version": 2,
+        "optimizer_ranks": [0],
+        "precision_policy": {"device": "cuda", "compute_dtype": dtype},
+        "sft_resume": {
+            "format_version": 3, "rng_lineage_verified": True,
+            "step": 2, "data_fingerprint": HASH, "config": {},
+            "optimizer_groups": [], "scaler_state": scaler_state,
+            "rank_states": [{
+                "rank": 0, "rng": rng, "packer": {},
+                "backward_counts": {}, "committed_counts": {},
+                "task_target_counts": {}, "source_target_counts": {},
+            }],
+        },
+    }
+    assert campaign_module._has_exact_resume_state(metadata, "sft") is expected
+
+
 def test_fresh_run_ids_are_unique_and_resume_is_frozen(tmp_path):
     left = make_campaign(tmp_path / "left")
     right = make_campaign(tmp_path / "right")
@@ -79,6 +107,7 @@ def test_fresh_run_ids_are_unique_and_resume_is_frozen(tmp_path):
 def test_resume_routes_every_stage_and_acceptance_binds_reports(
         tmp_path, monkeypatch, minimum_accuracy, expected, isolation_passed,
         all_unseen, reported_unseen):
+    monkeypatch.setenv("NANOCHAT_DTYPE", "bfloat16")
     monkeypatch.setattr(campaign_module, "find_last_step", fake_latest)
     def fake_checkpoint(_directory, step, *_args, **_kwargs):
         return None, {"state": 1}, {
@@ -108,8 +137,13 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
             return self
         def __call__(self, *_args, **_kwargs):
             return torch.zeros((1, 1, 2))
-    monkeypatch.setattr(campaign_module, "build_model",
-                        lambda *args, **kwargs: (FakeModel(), SimpleNamespace(get_bos_token_id=lambda: 0), {}))
+    def fake_build_model(*args, **kwargs):
+        assert args[2] == torch.device("cpu") and args[3] == "eval"
+        assert kwargs["attention_backend"] == "sdpa"
+        assert kwargs["precision_policy"].dtype == torch.float32
+        return FakeModel(), SimpleNamespace(get_bos_token_id=lambda: 0), {}
+
+    monkeypatch.setattr(campaign_module, "build_model", fake_build_model)
     policy_protocol = {"version": 1, "suite_sha256": HASH,
                        "tokenizer_sha256": TOKENIZER, "settings": {}}
     policy_hash = hashlib.sha256(json.dumps(

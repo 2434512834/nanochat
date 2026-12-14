@@ -9,7 +9,12 @@ from scripts.chat_rl_state import (
     example_index, validate_resume_state, full_policy_kl,
     capture_parameter_samples, parameter_sample_update_ratio,
     policy_probe_hash, update_decision, parse_resume_launch_hint,
+    partition_view_fingerprint, verify_sft_validation_partition,
 )
+
+
+PARTITION = {"version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
+             "gsm8k": {"source_fingerprint": "a" * 64, "train_stop": 2}}
 
 
 def test_rollout_seed_and_cursor_are_stable_and_cover_all_samples():
@@ -31,11 +36,13 @@ def test_collective_update_decision_has_zero_target_priority():
 
 def test_resume_state_rejects_counter_cursor_and_rank_mismatch():
     state = {
-        "format_version": 2, "step": 3, "attempt_step": 3,
+        "format_version": 3, "step": 3, "attempt_step": 3,
         "successful_update_step": 2, "num_attempts": 5,
         "base_seed": 42, "data_fingerprint": "dataset",
         "eval_data_fingerprint": "validation",
         "eval_fingerprint_lineage_verified": True,
+        "validation_partition": PARTITION,
+        "source_sft_partition": PARTITION,
         "rank_states": [
             {"rank": 0, "local_example_cursor": 6, "rng": {}},
             {"rank": 1, "local_example_cursor": 6, "rng": {}},
@@ -43,7 +50,8 @@ def test_resume_state_rejects_counter_cursor_and_rank_mismatch():
     }
     assert validate_resume_state(state, step=3, world_size=2, num_attempts=5,
                                  examples_per_rank=2, data_fingerprint="dataset",
-                                 eval_data_fingerprint="validation") is True
+                                 eval_data_fingerprint="validation",
+                                 validation_partition=PARTITION) is True
     for change, message in (
         ({"attempt_step": 1}, "counters"),
         ({"successful_update_step": 4}, "counters"),
@@ -53,35 +61,64 @@ def test_resume_state_rejects_counter_cursor_and_rank_mismatch():
             validate_resume_state(state | change, step=3, world_size=2,
                                   num_attempts=5, examples_per_rank=2,
                                   data_fingerprint="dataset",
-                                  eval_data_fingerprint="validation")
+                                  eval_data_fingerprint="validation",
+                                  validation_partition=PARTITION)
     wrong_cursor = copy.deepcopy(state)
     wrong_cursor["rank_states"][1]["local_example_cursor"] = 5
     with pytest.raises(ValueError, match="rank 1"):
         validate_resume_state(wrong_cursor, step=3, world_size=2, num_attempts=5,
                               examples_per_rank=2, data_fingerprint="dataset",
-                              eval_data_fingerprint="validation")
+                              eval_data_fingerprint="validation",
+                              validation_partition=PARTITION)
     with pytest.raises(ValueError, match="validation data fingerprint differs"):
         validate_resume_state(state, step=3, world_size=2, num_attempts=5,
                               examples_per_rank=2, data_fingerprint="dataset",
-                              eval_data_fingerprint="changed")
+                              eval_data_fingerprint="changed",
+                              validation_partition=PARTITION)
     for missing in ("eval_data_fingerprint", "eval_fingerprint_lineage_verified"):
         malformed = {key: value for key, value in state.items() if key != missing}
         with pytest.raises(ValueError, match="validation data fingerprint|lineage marker"):
             validate_resume_state(malformed, step=3, world_size=2, num_attempts=5,
                                   examples_per_rank=2, data_fingerprint="dataset",
-                                  eval_data_fingerprint="validation")
+                                  eval_data_fingerprint="validation",
+                                  validation_partition=PARTITION)
 
 
-def test_legacy_rl_resume_keeps_unverified_eval_lineage_explicit():
+def test_legacy_rl_resume_is_rejected_after_dev_partition_change():
     state = {
         "format_version": 1, "step": 1, "attempt_step": 1,
         "successful_update_step": 0, "num_attempts": 2,
         "base_seed": 42, "data_fingerprint": "train",
         "rank_states": [{"rank": 0, "local_example_cursor": 1, "rng": {}}],
     }
-    assert validate_resume_state(state, step=1, world_size=1, num_attempts=2,
-                                 examples_per_rank=1, data_fingerprint="train",
-                                 eval_data_fingerprint="current-test") is False
+    with pytest.raises(ValueError, match="predates the isolated train/dev protocol"):
+        validate_resume_state(state, step=1, world_size=1, num_attempts=2,
+                              examples_per_rank=1, data_fingerprint="train",
+                              eval_data_fingerprint="current-dev",
+                              validation_partition=PARTITION)
+
+
+def test_rl_partition_fingerprint_and_sft_source_gate():
+    source = "a" * 64
+    train = partition_view_fingerprint(source, PARTITION, "train")
+    dev = partition_view_fingerprint(source, PARTITION, "dev")
+    assert len(train) == len(dev) == 64
+    assert train != dev
+    assert train != partition_view_fingerprint(source, PARTITION | {"shuffle_seed": 43}, "train")
+    metadata = {"sft_resume": {"format_version": 3,
+                               "data_fingerprint": "sft-data",
+                               "config": {"validation_partition": PARTITION}}}
+    assert verify_sft_validation_partition(metadata, PARTITION) is PARTITION
+    for invalid in ({}, {"sft_resume": {"config": {}}}):
+        with pytest.raises(ValueError, match="lacks v3 resume data identity"):
+            verify_sft_validation_partition(invalid, PARTITION)
+    with pytest.raises(ValueError, match="does not prove"):
+        verify_sft_validation_partition(metadata, PARTITION | {"shuffle_seed": 43})
+    for change in ({"format_version": 2}, {"data_fingerprint": ""},
+                   {"data_fingerprint": "   "}):
+        invalid = {"sft_resume": metadata["sft_resume"] | change}
+        with pytest.raises(ValueError, match="lacks v3 resume data identity"):
+            verify_sft_validation_partition(invalid, PARTITION)
 
 
 def test_malformed_rl_resume_launch_hint_has_clear_error():
