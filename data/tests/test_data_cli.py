@@ -106,8 +106,9 @@ def test_cli_scans_explicit_directory_recursively(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("preserve_turns", [False, True])
-def test_cli_direct_lccc_folder_keeps_preset_split_files(tmp_path, capsys, preserve_turns):
-    raw = tmp_path / "LCCC-base-split"
+@pytest.mark.parametrize("folder_name", ["LCCC-base-split", "source"])
+def test_cli_direct_lccc_folder_keeps_preset_split_files(tmp_path, capsys, preserve_turns, folder_name):
+    raw = tmp_path / folder_name
     nested = raw / "nested"
     nested.mkdir(parents=True)
     split_names = {"train": "train", "val": "valid", "test": "test"}

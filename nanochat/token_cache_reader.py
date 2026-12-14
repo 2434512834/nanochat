@@ -10,18 +10,30 @@ from __future__ import annotations
 
 import hashlib
 import json
-import mmap
+import os
 import sys
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import BinaryIO, Sequence
 
 import pyarrow.parquet as pq
 
-from data.parquet.quality import sha256_file
 from data.parquet.token_cache import verify_token_cache
+
+
+def _file_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _require_same_file(path, identity, stream=None):
+    try:
+        same_path = _file_identity(path.stat()) == identity
+    except FileNotFoundError:
+        same_path = False
+    if not same_path or (stream is not None and _file_identity(os.fstat(stream.fileno())) != identity):
+        raise ValueError(f"Verified Token cache file changed: {path}")
 
 
 @dataclass
@@ -34,6 +46,9 @@ class _Shard:
     index_line_offsets: array
     row_group_starts: tuple[int, ...]
     row_group_lengths: tuple[int, ...]
+    source_identity: tuple
+    token_identity: tuple
+    index_identity: tuple
 
 
 class TokenCacheReader:
@@ -60,25 +75,42 @@ class TokenCacheReader:
         if max_open_shards < 1:
             raise ValueError("max_open_shards must be positive")
         self.max_open_shards = max_open_shards
-        self._open: OrderedDict[int, tuple[object, mmap.mmap]] = OrderedDict()
+        self._open: OrderedDict[int, BinaryIO] = OrderedDict()
         self._closed = False
         available: dict[Path, tuple[_Shard, int, str]] = {}
         manifest_hashes = []
         for binding_index, (dataset_dir, cache_dir) in enumerate(bindings):
             dataset = Path(dataset_dir).resolve()
             cache = Path(cache_dir).resolve()
-            verify_token_cache(cache, dataset, tokenizer)
             manifest_path = cache / "manifest.json"
-            manifest_hashes.append(sha256_file(manifest_path))
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if split not in manifest["splits"]:
-                raise ValueError(f"Token cache has no {split!r} split: {cache}")
-            for entry in manifest["splits"][split]["shards"]:
+            manifest_identity = _file_identity(manifest_path.stat())
+            manifest_bytes = manifest_path.read_bytes()
+            manifest = json.loads(manifest_bytes)
+            pending = []
+            for entry in manifest.get("splits", {}).get(split, {}).get("shards", ()):
                 relative = entry["source_shard"]
                 source_path = (dataset / relative).resolve()
-                if not source_path.is_relative_to(dataset) or source_path in available:
-                    raise ValueError(f"Invalid or repeated Token cache source shard: {relative}")
-                shard = self._index_shard(source_path, cache / entry["token_file"], cache / entry["index_file"])
+                token_path, index_path = ((cache / entry[key]).resolve() for key in ("token_file", "index_file"))
+                if not source_path.is_relative_to(dataset) or not all(
+                    path.is_relative_to(cache) for path in (token_path, index_path)
+                ):
+                    raise ValueError(f"Token cache or source path escapes its dataset: {relative}")
+                files = (source_path, token_path, index_path)
+                pending.append((relative, files, tuple(_file_identity(path.stat()) for path in files)))
+            verify_token_cache(cache, dataset, tokenizer)
+            _require_same_file(manifest_path, manifest_identity)
+            manifest_hashes.append(hashlib.sha256(manifest_bytes).hexdigest())
+            if split not in manifest["splits"]:
+                raise ValueError(f"Token cache has no {split!r} split: {cache}")
+            for relative, files, identities in pending:
+                source_path = files[0]
+                if source_path in available:
+                    raise ValueError(f"Repeated Token cache source shard: {relative}")
+                for path, identity in zip(files, identities):
+                    _require_same_file(path, identity)
+                shard = self._index_shard(*files, *identities)
+                for path, identity in zip(files, identities):
+                    _require_same_file(path, identity)
                 available[source_path] = shard, binding_index, relative
 
         order = []
@@ -101,7 +133,7 @@ class TokenCacheReader:
         self.fingerprint = hashlib.sha256(payload).hexdigest()
 
     @staticmethod
-    def _index_shard(source_path: Path, token_path: Path, index_path: Path) -> _Shard:
+    def _index_shard(source_path, token_path, index_path, source_identity, token_identity, index_identity):
         offsets = array("Q")
         lengths = array("I")
         line_offsets = array("Q")
@@ -126,71 +158,68 @@ class TokenCacheReader:
         if cursor != len(offsets):
             raise ValueError(f"Token cache index and Parquet row groups disagree: {source_path}")
         return _Shard(source_path, token_path, index_path, offsets, lengths,
-                      line_offsets, tuple(starts), group_lengths)
+                      line_offsets, tuple(starts), group_lengths,
+                      source_identity, token_identity, index_identity)
 
-    def _mapping(self, shard_index: int) -> mmap.mmap | None:
+    def _token_stream(self, shard_index: int) -> BinaryIO:
         if self._closed:
             raise ValueError("Token cache reader is closed")
-        shard = self._shards[shard_index]
-        if not shard.lengths:
-            return None
         if shard_index in self._open:
             self._open.move_to_end(shard_index)
-            return self._open[shard_index][1]
-        stream = shard.token_path.open("rb")
-        try:
-            mapping = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
-        except Exception:
-            stream.close()
-            raise
-        self._open[shard_index] = stream, mapping
+            return self._open[shard_index]
+        stream = self._shards[shard_index].token_path.open("rb", buffering=0)
+        self._open[shard_index] = stream
         if len(self._open) > self.max_open_shards:
-            _, (old_stream, old_mapping) = self._open.popitem(last=False)
-            old_mapping.close()
+            _, old_stream = self._open.popitem(last=False)
             old_stream.close()
-        return mapping
+        return stream
+
+    def _shard_and_group(self, shard_index, row_group_index):
+        if self._closed:
+            raise ValueError("Token cache reader is closed")
+        if not 0 <= shard_index < len(self._shards):
+            raise IndexError(f"shard {shard_index} outside Token cache")
+        shard = self._shards[shard_index]
+        if not 0 <= row_group_index < len(shard.row_group_lengths):
+            raise IndexError(f"row group {row_group_index} outside shard {shard_index}")
+        return shard, shard.row_group_starts[row_group_index], shard.row_group_lengths[row_group_index]
+
+    def _read_tokens(self, shard_index, shard, start, count):
+        _require_same_file(shard.source_path, shard.source_identity)
+        _require_same_file(shard.index_path, shard.index_identity)
+        _require_same_file(shard.token_path, shard.token_identity)
+        stream = self._token_stream(shard_index)
+        _require_same_file(shard.token_path, shard.token_identity, stream)
+        stream.seek(4 * start)
+        payload = stream.read(4 * count)
+        _require_same_file(shard.token_path, shard.token_identity, stream)
+        if len(payload) != 4 * count:
+            raise ValueError(f"Unexpected end of Token cache shard: {shard.token_path}")
+        tokens = array("I")
+        tokens.frombytes(payload)
+        if sys.byteorder != "little":
+            tokens.byteswap()
+        return tokens
 
     def get_document(self, shard_index: int, row_group_index: int, row_index: int) -> list[int]:
         """Return BOS-prefixed Token IDs for one row inside a Parquet row group."""
-        if not 0 <= shard_index < len(self._shards):
-            raise IndexError(f"shard {shard_index} outside Token cache")
-        shard = self._shards[shard_index]
-        if not 0 <= row_group_index < len(shard.row_group_lengths):
-            raise IndexError(f"row group {row_group_index} outside shard {shard_index}")
-        group_length = shard.row_group_lengths[row_group_index]
-        if not 0 <= row_index < group_length:
+        shard, first, count = self._shard_and_group(shard_index, row_group_index)
+        if not 0 <= row_index < count:
             raise IndexError(f"row {row_index} outside row group {row_group_index}")
-        physical_row = shard.row_group_starts[row_group_index] + row_index
-        mapping = self._mapping(shard_index)
-        if mapping is None:
-            raise ValueError("A nonempty row group has no Token cache bytes")
-        return self._decode(shard, mapping, physical_row)
-
-    @staticmethod
-    def _decode(shard: _Shard, mapping: mmap.mmap, physical_row: int) -> list[int]:
-        start = 4 * shard.offsets[physical_row]
-        end = start + 4 * shard.lengths[physical_row]
-        tokens = array("I")
-        tokens.frombytes(mapping[start:end])
-        if sys.byteorder != "little":
-            tokens.byteswap()
-        return tokens.tolist()
+        row = first + row_index
+        return self._read_tokens(shard_index, shard, shard.offsets[row], shard.lengths[row]).tolist()
 
     def read_row_group(self, shard_index: int, row_group_index: int) -> list[list[int]]:
         """Return cached documents in the same order as ``read_row_group``."""
-        if not 0 <= shard_index < len(self._shards):
-            raise IndexError(f"shard {shard_index} outside Token cache")
-        shard = self._shards[shard_index]
-        if not 0 <= row_group_index < len(shard.row_group_lengths):
-            raise IndexError(f"row group {row_group_index} outside shard {shard_index}")
-        count = shard.row_group_lengths[row_group_index]
+        shard, first, count = self._shard_and_group(shard_index, row_group_index)
         if count == 0:
             return []
-        mapping = self._mapping(shard_index)
-        if mapping is None:
-            raise ValueError("A nonempty row group has no Token cache bytes")
-        start = shard.row_group_starts[row_group_index]
-        return [self._decode(shard, mapping, start + row) for row in range(count)]
+        start = shard.offsets[first]
+        last = first + count - 1
+        length = shard.offsets[last] + shard.lengths[last] - start
+        tokens = self._read_tokens(shard_index, shard, start, length)
+        return [tokens[shard.offsets[row] - start:shard.offsets[row] - start + shard.lengths[row]].tolist()
+                for row in range(first, first + count)]
 
     def get_document_by_ref(self, ref: Sequence[int]) -> list[int]:
         """Resolve a stateful Base reference ``(epoch, shard, group, row)``."""
@@ -204,22 +233,20 @@ class TokenCacheReader:
         if len(ref) != 4:
             raise ValueError("Base document reference must have four fields")
         _, shard_index, group_index, row_index = ref
-        if not 0 <= shard_index < len(self._shards):
-            raise IndexError(f"shard {shard_index} outside Token cache")
-        shard = self._shards[shard_index]
-        if not 0 <= group_index < len(shard.row_group_lengths):
-            raise IndexError(f"row group {group_index} outside shard {shard_index}")
-        if not 0 <= row_index < shard.row_group_lengths[group_index]:
+        shard, first, count = self._shard_and_group(shard_index, group_index)
+        if not 0 <= row_index < count:
             raise IndexError(f"row {row_index} outside row group {group_index}")
-        physical_row = shard.row_group_starts[group_index] + row_index
+        _require_same_file(shard.source_path, shard.source_identity)
+        _require_same_file(shard.index_path, shard.index_identity)
         with shard.index_path.open("rb") as stream:
-            stream.seek(shard.index_line_offsets[physical_row])
+            _require_same_file(shard.index_path, shard.index_identity, stream)
+            stream.seek(shard.index_line_offsets[first + row_index])
             row = json.loads(stream.readline().decode("utf-8"))
+            _require_same_file(shard.index_path, shard.index_identity, stream)
         return {name: row[name] for name in ("sample_id", "source_id", "domain")}
 
     def close(self) -> None:
-        for stream, mapping in self._open.values():
-            mapping.close()
+        for stream in self._open.values():
             stream.close()
         self._open.clear()
         self._closed = True

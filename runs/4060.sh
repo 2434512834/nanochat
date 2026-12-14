@@ -6,9 +6,6 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 stage() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
 
-source_dir=$(realpath -e -- "${LCCC_SOURCE_DIR:-/mnt/d/LLM数据集/LCCC-base-split}")
-output_root=$(realpath -m -- "${PARQUET_OUTPUT_DIR:-/mnt/d/data/nanochat}")
-parquet_dir="$output_root/lccc_base"
 if [[ -n ${NANOCHAT_4060_RUN_DIR:-} ]]; then
     run_dir=$NANOCHAT_4060_RUN_DIR
 else
@@ -36,9 +33,6 @@ if [[ -n ${NANOCHAT_4060_CONVERT_CONFIG:-} ]]; then
     convert_config_args=(--config="$convert_config")
 fi
 
-context=512
-eval_tokens=4096
-model_tag=lccc-d2-fa2
 inference_prompt=${CHAT_PROMPT:-你好，今天过得怎么样？}
 
 mkdir -p -- "$run_dir"
@@ -50,33 +44,104 @@ exec 9>"$NANOCHAT_BASE_DIR/.run.lock"
 flock -n 9 || fail "A 4060 run is already using $NANOCHAT_BASE_DIR."
 exec > >(tee -a "$NANOCHAT_BASE_DIR/run.log") 2>&1
 
-uv=$(command -v uv || true)
-[[ -n $uv ]] || uv="$HOME/.local/bin/uv"
-[[ -x $uv ]] || fail 'uv is required in the WSL environment.'
+stage 'Prepare the CUDA environment'
+if [[ -n ${NANOCHAT_4060_PYTHON:-} ]]; then
+    # Keep a virtualenv interpreter's symlink so Python still reads pyvenv.cfg.
+    python="$(realpath -e -- "$(dirname -- "$NANOCHAT_4060_PYTHON")")/$(basename -- "$NANOCHAT_4060_PYTHON")"
+    [[ -x $python ]] || fail 'NANOCHAT_4060_PYTHON must name an executable Python environment.'
+    convert_python=("$python")
+else
+    uv=$(command -v uv || true)
+    [[ -n $uv ]] || uv="$HOME/.local/bin/uv"
+    [[ -x $uv ]] || fail 'Install uv or set NANOCHAT_4060_PYTHON to the prepared CUDA environment.'
+    "$uv" sync --frozen --extra gpu --inexact
+    python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
+    convert_python=("$uv" run --no-project --with-requirements data/requirements.txt python)
+fi
 
-stage 'Prepare the CUDA environment and verify FlashAttention-2'
-"$uv" sync --frozen --extra gpu --inexact
-python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
-if [[ -x /usr/lib/wsl/lib/nvidia-smi ]]; then
+run_yaml=$(realpath -e -- "${NANOCHAT_4060_CONFIG:-runs/4060.yaml}")
+config_values=$("$python" - "$run_yaml" <<'PY'
+from pathlib import Path
+import sys
+
+import yaml
+
+from nanochat.gpt import FFN_ACTIVATIONS
+from nanochat.flash_attention import ATTENTION_BACKENDS
+from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
+
+path = Path(sys.argv[1])
+try:
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data, tokenizer, model, evaluation = (
+        config[key] for key in ("data", "tokenizer", "model", "evaluation")
+    )
+    paths = (data["source_dir"], data["parquet_output_dir"])
+    if any(not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value for value in paths):
+        raise ValueError("dataset paths must be nonempty, single-line strings")
+    sizes = (tokenizer["vocab_size"], tokenizer["max_chars"], model["depth"],
+             model["aspect_ratio"], model["head_dim"], model["context"], evaluation["tokens"])
+    if any(type(value) is not int or value <= 0 for value in sizes):
+        raise ValueError("token and model sizes must be positive integers")
+    vocab, max_chars, depth, aspect, head, context, eval_tokens = sizes
+    if vocab != DEFAULT_VOCAB_SIZE:
+        raise ValueError(f"the 4060 preset requires a {DEFAULT_VOCAB_SIZE}-token vocabulary")
+    if context < 2 or eval_tokens < context or eval_tokens % context:
+        raise ValueError("evaluation tokens must be a multiple of the training context (at least 2)")
+    attention, ffn = model["attention"], model["ffn_activation"]
+    kv_heads = {"mha": None, "gqa-2": 2, "gqa-4": 4}[attention]
+    _, query_heads, _ = head_layout(depth, aspect, head, kv_heads)
+    if kv_heads is not None and query_heads == kv_heads:
+        raise ValueError("GQA requires more query heads than KV heads")
+    if ffn not in FFN_ACTIVATIONS:
+        raise ValueError(f"unknown FFN activation: {ffn!r}")
+    backend = model.get("attention_backend", "auto")
+    if backend not in ATTENTION_BACKENDS:
+        raise ValueError(f"unknown attention backend: {backend!r}")
+except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+    raise SystemExit(f"{path}: {error}") from error
+print(*paths, vocab, max_chars, depth, aspect, head, context, eval_tokens, attention, ffn, backend, sep="\n")
+PY
+) || fail 'Invalid 4060 YAML configuration.'
+mapfile -t config <<<"$config_values"
+source_dir=$(realpath -e -- "${LCCC_SOURCE_DIR:-${config[0]}}")
+output_root=$(realpath -m -- "${PARQUET_OUTPUT_DIR:-${config[1]}}")
+parquet_dir="$output_root/lccc_base"
+vocab_size=${config[2]} tokenizer_max_chars=${config[3]}
+depth=${config[4]} aspect_ratio=${config[5]} head_dim=${config[6]}
+context=${config[7]} eval_tokens=${config[8]}
+attention=${config[9]} ffn_activation=${config[10]}
+requested_backend=${config[11]}
+if command -v nvidia-smi >/dev/null; then
+    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
+elif [[ -x /usr/lib/wsl/lib/nvidia-smi ]]; then
     /usr/lib/wsl/lib/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 fi
-"$python" - <<'PY'
+backend=$("$python" - "$depth" "$aspect_ratio" "$head_dim" "$context" "$attention" "$requested_backend" <<'PY'
+import sys
 import torch
-from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.functional import scaled_dot_product_attention
+
+from nanochat.flash_attention import resolve_isolated_attention_backend
+from nanochat.training_config import head_layout
 
 if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
     raise SystemExit("CUDA with BF16 is required for the 4060 run.")
-q = torch.randn(1, 2, 32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-    scaled_dot_product_attention(q, q, q, is_causal=True).float().mean().backward()
-torch.cuda.synchronize()
-print(f"FlashAttention-2 forward/backward OK on {torch.cuda.get_device_name()} (PyTorch {torch.__version__}).")
+depth, aspect, head, context = map(int, sys.argv[1:5])
+attention, requested = sys.argv[5:]
+_, query_heads, kv_heads = head_layout(depth, aspect, head, {"gqa-2": 2, "gqa-4": 4}.get(attention))
+backend, _ = resolve_isolated_attention_backend(
+    "cuda", torch.bfloat16, head, query_heads, kv_heads, [(-1, 0)],
+    requested=requested, sequence_len=context,
+)
+print(backend.name)
 PY
+) || fail 'CUDA attention preflight failed.'
+model_tag="lccc-d${depth}-${attention}-${ffn_activation}-${backend}"
+stage "CUDA attention ${attention} uses ${backend}"
 
 if [[ ! -f $parquet_dir/manifest.json ]]; then
     stage 'Convert LCCC to Parquet with text and dialogue turns'
-    "$uv" run --no-project --with-requirements data/requirements.txt python -m data.cli convert \
+    "${convert_python[@]}" -m data.cli convert \
         "${convert_config_args[@]}" --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns \
         >"$NANOCHAT_BASE_DIR/convert.log" 2>&1 || {
             tail -n 30 "$NANOCHAT_BASE_DIR/convert.log" >&2
@@ -84,7 +149,7 @@ if [[ ! -f $parquet_dir/manifest.json ]]; then
         }
 else
     stage "Verify source bytes, settings, and existing LCCC Parquet at $parquet_dir"
-    "$uv" run --no-project --with-requirements data/requirements.txt python -m data.cli convert \
+    "${convert_python[@]}" -m data.cli convert \
         "${convert_config_args[@]}" --dataset-path "$source_dir" --output-dir "$output_root" --workers 3 --preserve-turns --reuse-existing \
         >"$NANOCHAT_BASE_DIR/convert.log" 2>&1 || {
             tail -n 30 "$NANOCHAT_BASE_DIR/convert.log" >&2
@@ -174,9 +239,10 @@ if policy.get("suite_sha256") != sys.argv[2]:
     raise SystemExit("The sealed suite does not match the quality policy SHA256")
 PY
 fi
-settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d2/head64/context$context" \
+settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d$depth/aspect$aspect_ratio/head$head_dim/context$context" \
+    "attention-$attention/backend-$backend/ffn-$ffn_activation/eval-tokens-$eval_tokens" \
     "tokenizer-pattern-$tokenizer_pattern_hash" \
-    "tokenizer-8192/2000000" "base-$base_steps/sft-$sft_steps" "suite-$suite_sha" \
+    "tokenizer-$vocab_size/$tokenizer_max_chars" "base-$base_steps/sft-$sft_steps" "suite-$suite_sha" \
     "split-audit-$split_audit_sha" \
     "dependency-$dependency_sha" "budget-${NANOCHAT_GPU_BUDGET_HOURS:-none}" \
     "reserve-${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}" \
@@ -197,7 +263,7 @@ if [[ -f $NANOCHAT_BASE_DIR/tokenizer.sha256 ]]; then
     (cd -- "$tokenizer_dir" && sha256sum --check --status ../tokenizer.sha256) || fail 'The saved tokenizer changed or is incomplete.'
 else
     stage 'Train the LCCC tokenizer'
-    "$python" -m scripts.tok_train --dataset-path "$parquet_dir" --max-chars=2000000 --vocab-size=8192
+    "$python" -m scripts.tok_train --dataset-path "$parquet_dir" --max-chars="$tokenizer_max_chars" --vocab-size="$vocab_size"
     (cd -- "$tokenizer_dir" && sha256sum tokenizer.pkl token_bytes.pt) >"$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp"
     mv -- "$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp" "$NANOCHAT_BASE_DIR/tokenizer.sha256"
 fi
@@ -218,7 +284,7 @@ run_id=$("$python" -m scripts.campaign init --run-dir "$NANOCHAT_BASE_DIR" \
 export NANOCHAT_RUN_ID=$run_id NANOCHAT_DATASET_SHA256=$dataset_hash
 stage "Campaign run_id $run_id in $NANOCHAT_BASE_DIR"
 
-gpu_args=(--device-type=cuda --attention-backend=fa2-torch --model-tag="$model_tag")
+gpu_args=(--device-type=cuda --attention-backend="$backend" --model-tag="$model_tag")
 previous_route=
 for ((transition=0; transition<12; transition++)); do
     route=$("$python" -m scripts.campaign next --run-dir "$NANOCHAT_BASE_DIR")
@@ -240,7 +306,9 @@ for ((transition=0; transition<12; transition++)); do
                 --expected-step-seconds="${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}" \
                 -- "$python" -m scripts.base_train "${gpu_args[@]}" "${resume[@]}" --dataset-path "$parquet_dir" \
                 "${budget_args[@]}" \
-                --depth=2 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len="$context" \
+                --depth="$depth" --aspect-ratio="$aspect_ratio" --head-dim="$head_dim" \
+                --attention="$attention" --ffn-activation="$ffn_activation" --window-pattern=L --max-seq-len="$context" \
+                --reject-cross-split-duplicates \
                 --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
                 --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \
                 --core-metric-every=-1 --sample-every=-1 --save-every=5 --save-every-seconds=900 \
@@ -249,7 +317,8 @@ for ((transition=0; transition<12; transition++)); do
         base_eval)
             stage "Evaluate BASE step $action_step on train, validation, and test"
             base_eval_args=("${gpu_args[@]}" --step="$action_step" --dataset-path "$parquet_dir" \
-                --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown)
+                --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown \
+                --reject-cross-split-duplicates)
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=base_eval --gpus=1 -- "$python" -m scripts.base_eval "${base_eval_args[@]}"
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
@@ -267,8 +336,12 @@ for ((transition=0; transition<12; transition++)); do
                 stage "Fine-tune fresh SFT for up to $sft_steps updates"
             fi
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
-                --stage=sft --gpus=1 -- "$python" -m scripts.chat_sft \
-                "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" \
+                --stage=sft --gpus=1 \
+                --reserve-seconds="${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}" \
+                --expected-step-seconds="${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}" \
+                -- "$python" -m scripts.chat_sft \
+                "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" --reject-cross-split-duplicates \
+                "${budget_args[@]}" \
                 --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" \
                 --num-iterations="$sft_steps" --eval-tokens="$eval_tokens" --sft-test-tokens="$eval_tokens" \
                 --chatcore-every=-1 --save-every=2 --save-every-seconds=900 --run="${WANDB_RUN:-dummy}"

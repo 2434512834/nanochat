@@ -207,6 +207,18 @@ def test_chunked_and_single_token_cached_logits_match_full_sequence(model):
 
 
 @torch.inference_mode()
+def test_reset_reused_batched_cache_matches_a_fresh_full_forward(model):
+    cache = make_cache(model, batch_size=2)
+    model(torch.tensor([[1, 2, 3, 4], [7, 8, 9, 10]]), kv_cache=cache)
+    cache.reset()
+    assert cache.get_pos() == 0 and cache.prev_embedding is None
+    ids = torch.tensor([[3, 2, 1], [6, 5, 4]])
+    prefill = model(ids[:, :2], kv_cache=cache)
+    decode = model(ids[:, 2:], kv_cache=cache)
+    torch.testing.assert_close(torch.cat((prefill, decode), dim=1), model(ids), atol=1e-5, rtol=1e-5)
+
+
+@torch.inference_mode()
 def test_chunked_cache_state_matches_each_full_prefix_across_short_window(model):
     model.window_sizes = [(2, 0), (2, 0), (8, 0)]
     ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])

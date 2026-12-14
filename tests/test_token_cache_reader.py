@@ -1,9 +1,11 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow.parquet as pq
 import pytest
 
 from data.parquet.convert_to_parquet import convert_datasets
+from data.parquet import token_cache
 from data.parquet.token_cache import build_token_cache
 from nanochat.dataset import get_parquet_paths
 from nanochat.token_cache_reader import TokenCacheReader
@@ -104,3 +106,47 @@ def test_cache_reader_requires_exact_parquet_path_order(token_cache_fixture):
         TokenCacheReader([(dataset, cache)], tokenizer, "train", paths[:1])
     with pytest.raises(ValueError, match="No Token cache shard"):
         TokenCacheReader([(dataset, cache)], tokenizer, "train", [*paths, dataset / "unknown.parquet"])
+
+
+@pytest.mark.parametrize("kind", ["source", "token", "index"])
+def test_cache_reader_rejects_files_changed_after_verification(token_cache_fixture, kind):
+    dataset, cache, tokenizer = token_cache_fixture
+    paths = get_parquet_paths("train", dataset)
+    manifest = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+    entry = manifest["splits"]["train"]["shards"][0]
+    with TokenCacheReader([(dataset, cache)], tokenizer, "train", paths) as reader:
+        assert reader.get_document(0, 0, 0)
+        if kind == "token":
+            # Truncate a shard after opening it. A memory-mapped read could abort Linux.
+            (cache / entry["token_file"]).write_bytes(b"")
+        else:
+            original = dataset / entry["source_shard"] if kind == "source" else cache / entry["index_file"]
+            incoming = original.with_suffix(".replacement")
+            incoming.write_bytes(original.read_bytes())
+            incoming.replace(original)
+        with pytest.raises(ValueError, match="changed"):
+            reader.read_row_group(0, 0)
+
+
+def test_concurrent_cache_builds_do_not_both_tokenize(token_cache_fixture, tmp_path, monkeypatch):
+    dataset, _, tokenizer = token_cache_fixture
+    output = tmp_path / "concurrent"
+    original_build = token_cache._build_stage
+    built = []
+
+    def instrumented(*args, **kwargs):
+        built.append(True)
+        return original_build(*args, **kwargs)
+
+    def build():
+        try:
+            build_token_cache(dataset, output, tokenizer)
+        except FileExistsError:
+            return False
+        return True
+
+    monkeypatch.setattr(token_cache, "_build_stage", instrumented)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: build(), range(2))) == [False, True]
+    assert len(built) == 1
+    token_cache.verify_token_cache(output, dataset, tokenizer)

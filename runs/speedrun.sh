@@ -49,7 +49,7 @@ fi
 # -----------------------------------------------------------------------------
 # Tokenizer
 
-# train the tokenizer with vocab size 2**15 = 32768 on ~2B characters of data
+# train the default 13,000-token vocabulary on ~2B characters of data
 python -m scripts.tok_train
 # evaluate the tokenizer (report compression ratio etc.)
 python -m scripts.tok_eval

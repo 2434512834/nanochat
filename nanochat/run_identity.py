@@ -1,7 +1,7 @@
 """Local run identity, source snapshots, and structured training events.
 
 Only source files from the explicit package allowlist enter a snapshot. Dataset
-files, checkpoints, caches, environment files, and run scripts are not scanned.
+files, checkpoints, caches, and environment files are not scanned.
 """
 
 from __future__ import annotations
@@ -22,10 +22,12 @@ from uuid import uuid4
 import torch
 
 
-SOURCE_DIRS = ("nanochat", "scripts", "tasks", "data/parquet")
+SOURCE_DIRS = ("nanochat", "scripts", "tasks", "data/parquet", "data/data_auditor/data_reader")
 SOURCE_SUFFIXES = {".py"}
 SOURCE_ROOT_FILES = ("pyproject.toml",)
-SOURCE_ADDITIONAL_FILES = ("data/cli.py", "data/verifiable_tasks.py", "runs/4060.sh")
+SOURCE_ADDITIONAL_FILES = (
+    "data/cli.py", "data/dataset_reader.py", "data/verifiable_tasks.py", "runs/4060.sh", "runs/4060.yaml",
+)
 ENVIRONMENT_KEYS = (
     "CUDA_VISIBLE_DEVICES", "NANOCHAT_DTYPE", "NANOCHAT_RUN_ID", "NANOCHAT_ATTENTION_BACKEND",
     "NANOCHAT_OFFLINE", "HF_HUB_OFFLINE", "WANDB_MODE",

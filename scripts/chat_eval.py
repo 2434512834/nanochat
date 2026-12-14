@@ -22,7 +22,7 @@ import torch.distributed as dist
 from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type, get_base_dir
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.engine import Engine
-from nanochat.context_policy import resolve_context_policy
+from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.run_identity import source_fingerprint
 
@@ -75,8 +75,6 @@ def _prepared_size(conversation, prompt, remaining):
 
 
 def _render_eval_prompt(tokenizer, conversation):
-    # The tokenizer defaults to 2048 tokens; context preflight must see the
-    # entire prompt before deciding whether this example can be scored.
     return tokenizer.render_for_completion(conversation, max_tokens=None)
 
 
@@ -141,7 +139,10 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
             cached = prepared.pop(i, None)
             if cached is None:
                 conversation = task_object[i]
-                encoded_prompt = _render_eval_prompt(tokenizer, conversation)
+                encoded_prompt = render_completion_prompt(
+                    tokenizer, conversation, engine.context_policy,
+                    model=model, max_new_tokens=max_new_tokens, label=f"Evaluation example {i}",
+                )
             else:
                 conversation, encoded_prompt = cached
             generation = engine.generate_batch(

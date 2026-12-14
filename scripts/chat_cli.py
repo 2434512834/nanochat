@@ -15,7 +15,7 @@ from nanochat.flash_attention import add_attention_backend_argument
 
 def collect_response_tokens(token_stream, response_tokens):
     for step in token_stream:
-        if not step.active_mask[0]:
+        if not step.active_mask[0] or step.finish_reason[0] in ("eos", "bos"):
             continue
         token = step.token_ids[0]  # The CLI generates one sample at a time.
         response_tokens.append(token)
@@ -90,10 +90,6 @@ while True:
     if not user_input:
         continue
 
-    # Build the next turn separately so a refused request cannot corrupt history.
-    candidate_tokens = tokenizer.render_next_turn(
-        user_input, history_tokens=conversation_tokens, system_text=args.system,
-    )
     generate_kwargs = {
         "num_samples": 1,
         "max_tokens": args.max_new_tokens,
@@ -101,6 +97,10 @@ while True:
         "top_k": args.top_k,
     }
     try:
+        # Build the next turn separately so a refused request cannot corrupt history.
+        candidate_tokens = tokenizer.render_next_turn(
+            user_input, history_tokens=conversation_tokens, system_text=args.system,
+        )
         # Reserve one position for a synthetic assistant_end when generation
         # reaches its token budget before sampling the terminal token.
         engine.context_policy.check_request(
@@ -109,7 +109,7 @@ while True:
     except ValueError as error:
         print(f"Request rejected: {error}. Use 'clear' or a smaller --max-new-tokens.")
         if args.prompt:
-            break
+            raise SystemExit(2) from error
         continue
     response_tokens = []
     print("\nAssistant: ", end="", flush=True)
@@ -121,13 +121,11 @@ while True:
     except ValueError as error:
         print(f"\nRequest rejected: {error}")
         if args.prompt:
-            break
+            raise SystemExit(2) from error
         continue
     print()
-    # we have to ensure that the assistant end token is the last token
-    # so even if generation ends due to max tokens, we have to append it to the end
-    if not response_tokens or response_tokens[-1] != assistant_end:
-        response_tokens.append(assistant_end)
+    # Store one assistant boundary for all terminal reasons, including BOS and length.
+    response_tokens.append(assistant_end)
     conversation_tokens = candidate_tokens + response_tokens
 
     # In the prompt mode, we only want a single response and exit

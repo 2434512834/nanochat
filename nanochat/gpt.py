@@ -26,11 +26,14 @@ from nanochat.flash_attention import (
 )
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
+from nanochat.training_config import DEFAULT_VOCAB_SIZE
+
+FFN_ACTIVATIONS = ("relu2", "swiglu")
 
 @dataclass
 class GPTConfig:
     sequence_len: int = 2048
-    vocab_size: int = 32768
+    vocab_size: int = DEFAULT_VOCAB_SIZE
     n_layer: int = 12
     n_head: int = 6 # number of query heads
     n_kv_head: int = 6 # number of key/value heads (GQA)
@@ -41,6 +44,7 @@ class GPTConfig:
     window_pattern: str = "SSSL"
     # A saved shape, rather than a floating point ratio, makes FFN reload exact.
     ffn_hidden_dim: int | None = None
+    ffn_activation: str = "relu2"
     # Explicit windows permit candidate-length validation without changing the
     # training sequence length. Runtime still defaults to the trained length.
     long_window: int | None = None
@@ -152,14 +156,17 @@ class MLP(nn.Module):
         hidden_dim = config.ffn_hidden_dim if config.ffn_hidden_dim is not None else 4 * config.n_embd
         if hidden_dim < 1:
             raise ValueError("ffn_hidden_dim must be positive")
+        if config.ffn_activation not in FFN_ACTIVATIONS:
+            raise ValueError(f"Unsupported FFN activation: {config.ffn_activation!r}")
         self.c_fc = Linear(config.n_embd, hidden_dim, bias=False)
+        self.c_gate = Linear(config.n_embd, hidden_dim, bias=False) if config.ffn_activation == "swiglu" else None
         self.c_proj = Linear(hidden_dim, config.n_embd, bias=False)
 
     def forward(self, x):
-        x = self.c_fc(x)
-        x = F.relu(x).square()
-        x = self.c_proj(x)
-        return x
+        value = self.c_fc(x)
+        if self.c_gate is None:
+            return self.c_proj(F.relu(value).square())
+        return self.c_proj(F.silu(self.c_gate(x)) * value)
 
 
 class Block(nn.Module):
@@ -184,6 +191,10 @@ class GPT(nn.Module):
         => We actually initialize all data (parameters, buffers, etc.) in init_weights() instead.
         """
         super().__init__()
+        if config.n_embd < 24:
+            raise ValueError("model width must be at least 24 for Smear")
+        if config.n_head < 1 or config.n_embd % config.n_head or (config.n_embd // config.n_head) % 2:
+            raise ValueError("model width must divide into query heads with an even rotary head dimension")
         if config.embedding_precision not in ("A", "B", "C"):
             raise ValueError("embedding_precision must be A, B, or C")
         if config.compute_dtype is None:
@@ -306,6 +317,8 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
+            if block.mlp.c_gate is not None:
+                torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
         # Per-layer scalars

@@ -8,6 +8,7 @@ unseen items against known training hashes, and reports item-level outcomes.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import random
@@ -88,10 +89,10 @@ def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
         terminal = reason in ("eos", "bos")
         events.append({"token_id": token_id, "source": source,
                        "terminal": terminal})
-        if enable_tools and source == "model" and reason is None and token_id == tool_start:
+        if enable_tools and source == "model" and token_id == tool_start and not tool_open:
             tool_open = True
-        elif enable_tools and source == "model" and reason is None and token_id == tool_end and tool_open:
             tool_calls += 1
+        elif enable_tools and source == "model" and token_id == tool_end and tool_open:
             tool_open = False
         elif source == "tool" and token_id == output_start:
             tool_successes += 1
@@ -110,6 +111,7 @@ def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
         "tool_call_count": tool_calls,
         "tool_success_count": tool_successes,
         "tool_failure_count": tool_calls - tool_successes,
+        "tool_incomplete_count": int(tool_open),
         "terminal_token_id": events[-1]["token_id"] if finish_reason in ("eos", "bos") else None,
         "repeated_3gram_ratio": _repeated_ngram_ratio(visible),
         "replacement_character_count": completion.count("\ufffd"),
@@ -138,10 +140,10 @@ def _validate_messages(messages, line_number):
             raise ValueError(f"Suite line {line_number}: invalid message at index {index}")
         role, content = message["role"], message["content"]
         if index == 0 and role == "system":
-            if not isinstance(content, str) or not content:
+            if not isinstance(content, str) or not content.strip():
                 raise ValueError(f"Suite line {line_number}: system content must be nonempty")
             continue
-        if role != expected or not isinstance(content, str) or not content:
+        if role != expected or not isinstance(content, str) or not content.strip():
             raise ValueError(f"Suite line {line_number}: invalid role/content at index {index}")
         expected = "assistant" if expected == "user" else "user"
     if expected != "assistant":
@@ -153,12 +155,14 @@ def load_suite(path: str | Path, *, expected_sha256: str):
     if not _valid_sha256(expected_sha256):
         raise ValueError("expected_sha256 must be a lowercase SHA256 hex digest")
     path = Path(path)
-    actual = sha256_file(path)
+    suite_bytes = path.read_bytes()
+    actual = hashlib.sha256(suite_bytes).hexdigest()
     if actual != expected_sha256:
         raise ValueError(f"Evaluation suite SHA256 mismatch: expected {expected_sha256}, got {actual}")
     cases = []
     seen_ids = set()
-    with path.open("r", encoding="utf-8") as stream:
+    seen_prompts = {}
+    with io.StringIO(suite_bytes.decode("utf-8"), newline=None) as stream:
         for line_number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
@@ -197,12 +201,23 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                 raise ValueError(f"Suite line {line_number}: answer must be nonempty text")
             if case["metric"] == "numeric_last":
                 try:
-                    Decimal(case["answer"].strip())
+                    number = Decimal(case["answer"].strip())
                 except InvalidOperation as error:
                     raise ValueError(f"Suite line {line_number}: invalid numeric answer") from error
+                if not number.is_finite():
+                    raise ValueError(f"Suite line {line_number}: invalid numeric answer")
             if rule == "decimal_literal_v2" and _decimal_literal_value(case["answer"]) is None:
                 raise ValueError(f"Suite line {line_number}: invalid decimal_literal_v2 answer")
             _validate_messages(case.get("messages"), line_number)
+            prompt = tuple(
+                (message["role"], unicodedata.normalize(
+                    "NFC", message["content"].replace("\r\n", "\n").replace("\r", "\n"),
+                ))
+                for message in case["messages"]
+            )
+            if prompt in seen_prompts:
+                raise ValueError(f"Suite line {line_number}: duplicate prompt from {seen_prompts[prompt]!r}")
+            seen_prompts[prompt] = case_id
             hashes = case.get("source_hashes", [])
             if not isinstance(hashes, list) or any(not _valid_sha256(value) for value in hashes):
                 raise ValueError(f"Suite line {line_number}: source_hashes must contain SHA256 digests")
@@ -431,7 +446,10 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
     """Produce backward-compatible normalized and explicit dual-score reports."""
     if not cases:
         raise ValueError("Evaluation suite has no cases")
-    if set(predictions) != {case["id"] for case in cases}:
+    case_ids = {case["id"] for case in cases}
+    if len(case_ids) != len(cases):
+        raise ValueError("Evaluation results contain duplicate case IDs")
+    if set(predictions) != case_ids:
         raise ValueError("Predictions must match the suite's case IDs exactly")
     if prompt_info is not None and set(prompt_info) != set(predictions):
         raise ValueError("Prompt info must match the suite's case IDs exactly")

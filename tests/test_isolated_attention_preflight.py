@@ -212,19 +212,31 @@ def test_gpt_configures_sdpa_from_a_real_isolated_cuda_probe():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU unavailable")
-def test_fa2_torch_full_context_uses_bounded_real_cuda_probe():
-    if not torch.backends.cuda.is_flash_attention_available():
-        pytest.skip("PyTorch CUDA FlashAttention is unavailable")
+@pytest.mark.parametrize("backend", ["fa2-torch", "auto"])
+def test_full_context_uses_bounded_real_cuda_probe(backend):
+    native_fa2_supported = torch.cuda.get_device_capability(0)[0] in (8, 9)
+    if backend == "fa2-torch" and (
+        not native_fa2_supported or not torch.backends.cuda.is_flash_attention_available()
+    ):
+        pytest.skip("fa2-torch is unavailable on this CUDA architecture")
+    if backend == "auto" and native_fa2_supported:
+        pytest.skip("SDPA fallback test requires a CUDA architecture outside the FA2 allowlist")
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA BF16 unavailable")
     config = GPTConfig(
-        sequence_len=512, vocab_size=128, n_layer=1, n_head=2,
-        n_kv_head=2, n_embd=128, window_pattern="L",
+        sequence_len=512, vocab_size=128, n_layer=1, n_head=4,
+        n_kv_head=2, n_embd=256, window_pattern="L",
         compute_dtype="bfloat16",
     )
     with torch.device("meta"):
         model = GPT(config)
     model.to_empty(device="cuda:0")
     model.init_weights()
-    assert model.configure_attention_backend("cuda:0", "fa2-torch") == "fa2-torch"
+    expected = "sdpa" if backend == "auto" else "fa2-torch"
+    assert model.configure_attention_backend("cuda:0", backend) == expected
+    assert model.attention_preflight["n_head"] == 4
+    assert model.attention_preflight["n_kv_head"] == 2
     assert model.attention_preflight["sequence_len"] == 512
     assert model.attention_preflight["windows"] == [[512, 0]]
-    assert model.attention_preflight["attempts"][0]["pid"] != os.getpid()
+    selected = model.attention_preflight["attempts"][-1]
+    assert selected["backend"] == expected and selected["pid"] != os.getpid()

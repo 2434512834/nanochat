@@ -4,9 +4,9 @@ BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken
 
 import base64
 import codecs
-import copy
 import json
 import os
+import re
 import threading
 from functools import cached_property, lru_cache
 from importlib.metadata import version
@@ -29,6 +29,21 @@ _BYTE_VOCAB_SIZE = 256
 _BOS_TOKEN = "<|bos|>"
 _FIXED_ENCODING_PREFIX = "nanochat-rustbpe-v"
 _FIXED_ENCODING_NAME = f"{_FIXED_ENCODING_PREFIX}{SPECIAL_TOKEN_REGISTRY_VERSION}"
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _validate_text(text):
+    if not isinstance(text, str):
+        raise ValueError("Tokenizer input must be a string")
+    if not text.isascii() and _SURROGATE.search(text):
+        raise ValueError("Tokenizer input contains a Unicode surrogate")
+
+
+def _conversation_messages(conversation):
+    messages = conversation.get("messages") if isinstance(conversation, dict) else None
+    if not isinstance(messages, list) or not messages or any(not isinstance(message, dict) for message in messages):
+        raise ValueError("Conversation must contain a nonempty list of messages")
+    return messages
 
 SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
@@ -280,12 +295,15 @@ class RustBPETokenizer:
             append_id = append if isinstance(append, int) else self.encode_special(append)
 
         if isinstance(text, str):
+            _validate_text(text)
             ids = self.enc.encode_ordinary(text)
             if prepend is not None:
                 ids.insert(0, prepend_id) # TODO: slightly inefficient here? :( hmm
             if append is not None:
                 ids.append(append_id)
         elif isinstance(text, list):
+            for document in text:
+                _validate_text(document)
             ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
             if prepend is not None:
                 for ids_row in ids:
@@ -329,12 +347,13 @@ class RustBPETokenizer:
             f.write(json.dumps(self._encoding_versions, sort_keys=True).encode("utf-8"))
         print(f"Saved tokenizer encoding to {pickle_path}")
 
-    def render_conversation(self, conversation, max_tokens=2048):
+    def render_conversation(self, conversation, max_tokens=None, *, allow_empty_assistant=False):
         """
         Tokenize a single Chat conversation (which we call a "doc" or "document" here).
         Returns:
         - ids: list[int] is a list of token ids of this rendered conversation
         - mask: list[int] of same length, mask = 1 for tokens that the Assistant is expected to train on.
+        An explicit max_tokens retains a raw prefix. Use render_complete_assistant_prefix for SFT.
         """
         # ids, masks that we will return and a helper function to help build them up.
         ids, mask = [], []
@@ -344,18 +363,20 @@ class RustBPETokenizer:
             ids.extend(token_ids)
             mask.extend([mask_val] * len(token_ids))
 
-        # sometimes the first message is a system message...
-        # => just merge it with the second (user) message
-        if conversation["messages"][0]["role"] == "system":
-            # some conversation surgery is necessary here for now...
-            conversation = copy.deepcopy(conversation) # avoid mutating the original
-            messages = conversation["messages"]
-            assert messages[1]["role"] == "user", "System message must be followed by a user message"
-            messages[1]["content"] = messages[0]["content"] + "\n\n" + messages[1]["content"]
-            messages = messages[1:]
-        else:
-            messages = conversation["messages"]
-        assert len(messages) >= 1, f"Conversation has less than 1 message: {messages}"
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 0):
+            raise ValueError("max_tokens must be a nonnegative integer or None")
+        messages = _conversation_messages(conversation)
+        system_parts = []
+        first_user = 0
+        while first_user < len(messages) and messages[first_user].get("role") == "system":
+            text = messages[first_user].get("content")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("System messages must contain nonempty text")
+            system_parts.append(text)
+            first_user += 1
+        if first_user == len(messages):
+            raise ValueError("System messages must be followed by a user message")
+        messages = messages[first_user:]
 
         # fetch all the special tokens we need
         bos = self.get_bos_token_id()
@@ -370,13 +391,17 @@ class RustBPETokenizer:
 
             # some sanity checking here around assumptions, to prevent footguns
             must_be_from = "user" if i % 2 == 0 else "assistant"
-            assert message["role"] == must_be_from, f"Message {i} is from {message['role']} but should be from {must_be_from}"
+            if message.get("role") != must_be_from:
+                raise ValueError(f"Message {i} must be from {must_be_from}, got {message.get('role')!r}")
 
             # content can be either a simple string or a list of parts (e.g. containing tool calls)
-            content = message["content"]
+            content = message.get("content")
 
             if message["role"] == "user":
-                assert isinstance(content, str), "User messages are simply expected to be strings"
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("User messages must contain nonempty text")
+                if i == 0 and system_parts:
+                    content = "\n\n".join([*system_parts, content])
                 value_ids = self.encode(content)
                 add_tokens(user_start, 0)
                 add_tokens(value_ids, 0)
@@ -385,27 +410,42 @@ class RustBPETokenizer:
                 add_tokens(assistant_start, 0)
                 if isinstance(content, str):
                     # simple string => simply add the tokens
+                    if not content.strip() and not allow_empty_assistant:
+                        raise ValueError("Assistant messages must contain nonempty text or a tool call")
                     value_ids = self.encode(content)
                     add_tokens(value_ids, 1)
                 elif isinstance(content, list):
+                    previous_part = None
+                    has_assistant_content = False
                     for part in content:
+                        if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                            raise ValueError("Assistant parts must contain a type and string text")
+                        kind = part.get("type")
+                        if kind == "python_output" and previous_part != "python":
+                            raise ValueError("A tool result must immediately follow its tool call")
+                        if kind == "python" and not part["text"].strip():
+                            raise ValueError("A tool call must contain a nonempty expression")
                         value_ids = self.encode(part["text"])
-                        if part["type"] == "text":
+                        if kind == "text":
                             # string part => simply add the tokens
                             add_tokens(value_ids, 1)
-                        elif part["type"] == "python":
+                        elif kind == "python":
                             # python tool call => add the tokens inside <|python_start|> and <|python_end|>
                             add_tokens(python_start, 1)
                             add_tokens(value_ids, 1)
                             add_tokens(python_end, 1)
-                        elif part["type"] == "python_output":
+                        elif kind == "python_output":
                             # python output => add the tokens inside <|output_start|> and <|output_end|>
                             # none of these tokens are supervised because the tokens come from Python at test time
                             add_tokens(output_start, 0)
                             add_tokens(value_ids, 0)
                             add_tokens(output_end, 0)
                         else:
-                            raise ValueError(f"Unknown part type: {part['type']}")
+                            raise ValueError(f"Unknown part type: {kind!r}")
+                        has_assistant_content |= kind in ("text", "python") and bool(part["text"].strip())
+                        previous_part = kind
+                    if not has_assistant_content:
+                        raise ValueError("Assistant messages must contain nonempty text or a tool call")
                 else:
                     raise ValueError(f"Unknown content type: {type(content)}")
                 add_tokens(assistant_end, 1)
@@ -430,24 +470,24 @@ class RustBPETokenizer:
                 tokens.append(f"{GRAY}({token_id}){RESET}")
         return '|'.join(tokens)
 
-    def render_for_completion(self, conversation, *, max_tokens=2048):
+    def render_for_completion(self, conversation, *, max_tokens=None):
         """
         Used during Reinforcement Learning. In that setting, we want to
         render the conversation priming the Assistant for a completion.
         Unlike the Chat SFT case, we don't need to return the mask.
         """
-        # We have some surgery to do: we need to pop the last message (of the Assistant)
-        conversation = copy.deepcopy(conversation) # avoid mutating the original
-        messages = conversation["messages"]
-        assert messages[-1]["role"] == "assistant", "Last message must be from the Assistant"
-        messages.pop() # remove the last message (of the Assistant) inplace
-
-        # Now tokenize the conversation
-        ids, mask = self.render_conversation(conversation, max_tokens=max_tokens)
-
-        # Finally, to prime the Assistant for a completion, append the Assistant start token
-        assistant_start = self.encode_special("<|assistant_start|>")
-        ids.append(assistant_start)
+        messages = _conversation_messages(conversation)
+        if len(messages) < 2 or messages[-1].get("role") != "assistant" or messages[-2].get("role") != "user":
+            raise ValueError("Completion requires a user turn followed by the assistant answer or placeholder")
+        # A generated response can be empty. Its history still has an assistant
+        # turn boundary, but it is not a valid supervised training response.
+        ids, _ = self.render_conversation({"messages": messages[:-1]}, allow_empty_assistant=True)
+        ids.append(self.encode_special("<|assistant_start|>"))
+        if max_tokens is not None:
+            if type(max_tokens) is not int or max_tokens < 1:
+                raise ValueError("Completion max_tokens must be a positive integer")
+            if len(ids) > max_tokens:
+                raise ValueError(f"Completion prompt needs {len(ids)} tokens including the assistant marker; limit is {max_tokens}")
         return ids
 
     def render_next_turn(self, user_text, *, history_tokens=None, system_text=None):
@@ -467,8 +507,21 @@ class RustBPETokenizer:
             return self.render_for_completion({"messages": messages}, max_tokens=None)
         if not history_tokens or history_tokens[0] != self.get_bos_token_id():
             raise ValueError("chat history must begin with BOS")
+        if history_tokens[-1] != self.encode_special("<|assistant_end|>"):
+            raise ValueError("chat history must end with a complete assistant turn")
         next_turn = self.render_for_completion({"messages": messages}, max_tokens=None)
         return [*history_tokens, *next_turn[1:]]
+
+
+def render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assistant_end):
+    """Return a complete SFT prefix and its dropped token count, if a reply fits."""
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("SFT max_tokens must be a positive integer")
+    ids, mask = tokenizer.render_conversation(conversation, max_tokens=None)
+    for end in range(min(len(ids), max_tokens), 0, -1):
+        if ids[end - 1] == assistant_end and mask[end - 1]:
+            return ids[:end], mask[:end], len(ids) - end
+    return None
 
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions

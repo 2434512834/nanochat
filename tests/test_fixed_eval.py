@@ -27,7 +27,7 @@ def _case(case_id, *, domain="zh", slice_name="fixed", metric="exact", answer="�
     return {
         "id": case_id, "domain": domain, "slice": slice_name, "metric": metric,
         "messages": [{"role": "system", "content": "简短回答"},
-                     {"role": "user", "content": "请回答这个问题。"}],
+                     {"role": "user", "content": f"请回答问题 {case_id}。"}],
         "answer": answer, "source_hashes": source_hashes or [],
     }
 
@@ -88,6 +88,21 @@ def test_suite_bytes_and_schema_are_enforced(tmp_path):
     digest = _write_suite(path, [bad])
     with pytest.raises(ValueError, match="invalid role/content"):
         load_suite(path, expected_sha256=digest)
+
+
+def test_suite_rejects_repeated_prompts_and_nonfinite_answers(tmp_path):
+    first, duplicate = _case("one"), _case("two")
+    first["messages"][-1]["content"] = "café\r\n你好"
+    duplicate["messages"][-1]["content"] = "cafe\u0301\n你好"
+    path = tmp_path / "suite.jsonl"
+    digest = _write_suite(path, [first, duplicate])
+    with pytest.raises(ValueError, match="duplicate prompt"):
+        load_suite(path, expected_sha256=digest)
+    digest = _write_suite(path, [_case("invalid", metric="numeric_last", answer="Infinity")])
+    with pytest.raises(ValueError, match="invalid numeric answer"):
+        load_suite(path, expected_sha256=digest)
+    with pytest.raises(ValueError, match="duplicate case IDs"):
+        summarize_results([first, first], {"one": "答案"})
 
 
 def test_train_hash_inputs_and_protocol_identity(tmp_path):
@@ -213,6 +228,22 @@ def test_generation_uses_real_stop_reason_and_tool_provenance():
     assert result["tool_failure_count"] == 0
     assert result["terminal_token_id"] == 99
     assert result["token_provenance"][-1]["terminal"] is True
+
+
+def test_unfinished_tool_call_is_counted_as_failure():
+    class Tokenizer:
+        def encode_special(self, token):
+            return {"<|python_start|>": 10, "<|python_end|>": 11, "<|output_start|>": 12}[token]
+
+        def decode(self, ids):
+            return "partial"
+
+    class Engine:
+        def generate_steps(self, prompt, **kwargs):
+            yield GenerationStep([10], [1], [True], [False], ["length"], [1])
+
+    result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=1, enable_tools=True)
+    assert (result["tool_call_count"], result["tool_failure_count"], result["tool_incomplete_count"]) == (1, 1, 1)
 
 
 def test_generation_diagnostics_keep_failed_answer_in_denominator():

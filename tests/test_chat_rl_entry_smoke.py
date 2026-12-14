@@ -185,3 +185,22 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     assert updates[0]["policy_probe_count"] == 1
     assert updates[0]["fixed_policy_kl_before_after"] >= 0
     assert updates[0]["sampled_parameter_update_ratio"] > 0
+
+    original_example = TinyTask.get_example
+
+    def reject_generation(*args, **kwargs):
+        pytest.fail("RL generated tokens before rejecting an overlong scheduled prompt")
+
+    monkeypatch.setattr(TinyEngine, "generate_batch", reject_generation)
+    for physical_index, view in ((1, "train"), (2, "dev")):
+        def with_overlong_prompt(task, index):
+            conversation = original_example(task, index)
+            if index == physical_index:
+                conversation["messages"][0]["content"] = "x " * 40
+            return conversation
+
+        monkeypatch.setattr(TinyTask, "get_example", with_overlong_prompt)
+        rejected_run = tmp_path / f"oversized-{view}"
+        with pytest.raises(RuntimeError, match=rf"prompt_preflight failed: .*RL {view} example"):
+            _run_rl(monkeypatch, rejected_run)
+        assert not list(rejected_run.rglob("meta_*.json"))

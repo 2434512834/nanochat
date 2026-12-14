@@ -128,6 +128,17 @@ class ContextPolicy:
         )
 
 
+def render_completion_prompt(tokenizer, conversation, context_policy, *,
+                             model, max_new_tokens, label):
+    """Render the full prompt and reserve the actual generation window."""
+    try:
+        prompt = tokenizer.render_for_completion(conversation, max_tokens=None)
+        context_policy.check_request(len(prompt), max_new_tokens, model=model)
+    except ValueError as error:
+        raise ValueError(f"{label}: {error}") from error
+    return prompt
+
+
 def resolve_context_policy(
     config: Any,
     metadata: Mapping[str, Any] | None = None,

@@ -134,6 +134,21 @@ def test_per_item_supervised_tokens_match_final_packed_targets_and_source_labels
     )
 
 
+def test_packing_aligns_shifted_targets_document_ids_and_padding():
+    data = [([1, 10, 11, 12, 13], [0, 0, 1, 0, 1]), ([1, 20, 21], [0, 1, 0])]
+    packer = ConversationPacker(data, lambda item: item, bos_token=1, row_capacity=10, batch_size=1)
+    batch = next(packer)
+    assert batch.item_ids == (0, 1)
+    assert batch.rows == [[1, 10, 11, 12, 13, 1, 20, 21, 1, 1]]
+    assert batch.document_ids == [[0, 0, 0, 0, 0, 1, 1, 1, -1, -1]]
+    assert batch.masks == [[0, 0, 1, 0, 1, 0, 1, 0, 0, 0]]
+    supervised = [(left, right, token) for left, right, token, mask in zip(
+        batch.document_ids[0][:-1], batch.document_ids[0][1:], batch.rows[0][1:], batch.masks[0][1:]
+    ) if mask]
+    assert supervised == [(0, 0, 11), (0, 0, 13), (1, 1, 20)]
+    assert batch.item_target_counts == (2, 1)
+
+
 def test_packer_state_roundtrip_preserves_buffer_order():
     data = [conversation(i) for i in range(11)]
     original = make_packer(data, batch_size=1, buffer_size=4)

@@ -147,6 +147,13 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
 
     assert _updates(reference_root) == _updates(resumed_root)
     checkpoint = Path("chatsft_checkpoints") / "trajectory"
+    for run_root in (reference_root, resumed_root):
+        saved = run_root / checkpoint
+        metadata = json.loads((saved / "meta_000002.json").read_text())
+        report = json.loads((saved / "sft_eval_000002.json").read_text())
+        assert metadata["sft_final_eval_pending"] is True
+        assert report["checkpoint_id"] == metadata["checkpoint_id"]
+        assert report["validation"]["valid_targets"] > 0
     for step in (1, 2):
         actual_model, actual_optimizer, actual_meta, _ = load_checkpoint_with_tokenizer(
             resumed_root / checkpoint, step, torch.device("cpu"), load_optimizer=True,

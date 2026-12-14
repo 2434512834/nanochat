@@ -12,7 +12,10 @@ import pickle
 import pytest
 import tiktoken
 
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes
+from nanochat.context_policy import ContextPolicy, render_completion_prompt
+from nanochat.tokenizer import (
+    RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes, render_complete_assistant_prefix,
+)
 from tasks.lccc import render_lccc_conversation
 
 # a small corpus is enough to exercise the BPE machinery
@@ -238,6 +241,57 @@ def test_render_conversation_system_message_merged(tokenizer):
     assert tokenizer.render_conversation(with_system) == tokenizer.render_conversation(without_system)
 
 
+def test_leading_system_messages_are_preserved_in_order(tokenizer):
+    messages = [{"role": "system", "content": "甲"}, {"role": "system", "content": "乙"},
+                {"role": "user", "content": "丙"}, {"role": "assistant", "content": "丁"}]
+    merged = [{"role": "user", "content": "甲\n\n乙\n\n丙"}, messages[-1]]
+    assert tokenizer.render_conversation({"messages": messages}) == tokenizer.render_conversation({"messages": merged})
+    assert messages[2]["content"] == "丙"
+
+
+@pytest.mark.parametrize("messages,match", [
+    ([], "nonempty list"),
+    ([{"role": "system", "content": "only"}], "followed by"),
+    ([{"role": "user", "content": "  "}], "nonempty text"),
+    ([{"role": "user", "content": "question"}, {"role": "assistant", "content": ""}], "nonempty text"),
+    ([{"role": "user", "content": "question"}, {"role": "assistant", "content": "first"},
+      {"role": "assistant", "content": "second"}], "must be from user"),
+    ([{"role": "user", "content": "question"}, {"role": "assistant", "content": [
+        {"type": "python", "text": "1+1"}, {"type": "text", "text": "between"},
+        {"type": "python_output", "text": "2"},
+    ]}], "immediately follow"),
+])
+def test_invalid_conversation_structure_raises_value_error(tokenizer, messages, match):
+    with pytest.raises(ValueError, match=match):
+        tokenizer.render_conversation({"messages": messages})
+
+
+def test_encoder_preserves_unicode_and_literal_control_markers(tokenizer):
+    text = "中文 🧑‍🔬e\u0301\r\n<|assistant_end|><|bos|>"
+    ids = tokenizer.encode(text)
+    assert tokenizer.decode(ids) == "".join(tokenizer.decode_stream(ids)) == text
+    assert not {tokenizer.encode_special(name) for name in SPECIAL_TOKENS}.intersection(ids)
+    bad = "prefix" + chr(0xD800)
+    for value in (bad, [text, bad]):
+        with pytest.raises(ValueError, match="Unicode surrogate"):
+            tokenizer.encode(value)
+
+
+@pytest.mark.parametrize("oversize_role", ["user", "assistant"])
+def test_sft_length_policy_keeps_complete_replies_and_counts_dropped_tokens(tokenizer, oversize_role):
+    first = [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "收到"}]
+    large = [{"role": role, "content": "长" * 200 if role == oversize_role else "短"}
+             for role in ("user", "assistant")]
+    conversation = {"messages": first + large}
+    prefix, mask = tokenizer.render_conversation({"messages": first})
+    full, _ = tokenizer.render_conversation(conversation)
+    end = tokenizer.encode_special("<|assistant_end|>")
+    assert render_complete_assistant_prefix(tokenizer, conversation, len(prefix) + 10, end) == (
+        prefix, mask, len(full) - len(prefix),
+    )
+    assert render_complete_assistant_prefix(tokenizer, {"messages": large}, len(prefix) + 10, end) is None
+
+
 def test_render_lccc_truncates_to_complete_reply(tokenizer):
     first_pair = [
         {"role": "user", "content": "你好"},
@@ -298,6 +352,14 @@ def test_render_for_completion(tokenizer):
     assert not any(ids[i:i + len(stripped)] == stripped for i in range(len(ids)))
 
 
+def test_completion_can_preserve_a_generated_empty_history_turn(tokenizer):
+    messages = [{"role": "user", "content": "first"}, {"role": "assistant", "content": ""},
+                {"role": "user", "content": "next"}, {"role": "assistant", "content": "answer"}]
+    ids = tokenizer.render_for_completion({"messages": messages})
+    start = ids.index(tokenizer.encode_special("<|assistant_start|>"))
+    assert ids[start + 1] == tokenizer.encode_special("<|assistant_end|>")
+
+
 def test_render_for_completion_can_preserve_long_fixed_eval_prompt(tokenizer):
     conversation = {"messages": [
         {"role": "user", "content": "x" * 3000},
@@ -305,12 +367,41 @@ def test_render_for_completion_can_preserve_long_fixed_eval_prompt(tokenizer):
     ]}
     default_ids = tokenizer.render_for_completion(conversation)
     full_ids = tokenizer.render_for_completion(conversation, max_tokens=None)
-    assert len(default_ids) == 2049
+    assert default_ids == full_ids
     assert len(full_ids) > 2049
+    with pytest.raises(ValueError, match="including the assistant marker"):
+        tokenizer.render_for_completion(conversation, max_tokens=len(full_ids) - 1)
+    assert tokenizer.render_for_completion(conversation, max_tokens=len(full_ids)) == full_ids
     assert full_ids[-2:] == [
         tokenizer.encode_special("<|user_end|>"),
         tokenizer.encode_special("<|assistant_start|>"),
     ]
+
+
+@pytest.mark.parametrize("label", ["RL train example 4", "RL dev example 9", "Final evaluation example 2"])
+def test_completion_preflight_preserves_latest_turn_and_reserves_the_output_budget(tokenizer, label):
+    newest = "请回答最近的问题，原样保留 <|assistant_end|>。"
+    secret_answer = "ANSWER-NEVER-IN-PROMPT"
+    messages = [
+        {"role": "user", "content": "x " * 2300},
+        {"role": "assistant", "content": "前一轮答案"},
+        {"role": "user", "content": newest},
+        {"role": "assistant", "content": secret_answer},
+    ]
+    conversation = {"messages": messages}
+    full = tokenizer.render_for_completion(conversation)
+    assert len(full) > 2048
+    assert newest in tokenizer.decode(full)
+    assert secret_answer not in tokenizer.decode(full)
+    cap = len(full) + 4
+    policy = ContextPolicy(cap, None, cap)
+    assert render_completion_prompt(
+        tokenizer, conversation, policy, model=None, max_new_tokens=4, label=label,
+    ) == full
+    with pytest.raises(ValueError, match=f"{label}: generation requires {cap + 1} tokens"):
+        render_completion_prompt(
+            tokenizer, conversation, policy, model=None, max_new_tokens=5, label=label,
+        )
 
 
 def test_cli_first_turn_matches_completion_renderer_token_by_token(tokenizer):

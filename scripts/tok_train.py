@@ -22,6 +22,7 @@ from nanochat.tokenizer import (
 )
 from nanochat.common import get_base_dir
 from nanochat.dataset import add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
+from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
 # -----------------------------------------------------------------------------
 # Parse command line arguments
@@ -30,7 +31,8 @@ parser = argparse.ArgumentParser(description='Train a BPE tokenizer')
 add_dataset_path_argument(parser)
 parser.add_argument('--max-chars', type=int, default=2_000_000_000, help='Maximum characters to train on (default: 2B)')
 parser.add_argument('--doc-cap', type=int, default=10_000, help='Maximum characters per document (default: 10,000)')
-parser.add_argument('--vocab-size', type=int, default=32768, help='Vocabulary size (default: 32768 = 2^15)')
+parser.add_argument('--vocab-size', type=int, default=DEFAULT_VOCAB_SIZE,
+                    help='Vocabulary size (default: %(default)s)')
 parser.add_argument('--seed', type=int, default=42, help='Sampling seed for files, row groups, rows and document spans')
 parser.add_argument('--quota-field', choices=('source_id', 'domain'), help='Stratify sampled characters by this Parquet column')
 parser.add_argument('--quotas-json', type=Path, help='JSON label-to-fraction map for --quota-field')

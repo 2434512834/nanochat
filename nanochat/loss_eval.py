@@ -13,20 +13,22 @@ def _require_finite_scored_losses(losses, label):
         raise ValueError(f"{label} has NaN or Inf at a scored target position")
 
 
-def _synchronize_eval_error(error, context, *, steps=None):
+def _synchronize_eval_error(error, context, *, steps=None, active=None):
     """Collect local failures before another rank enters a model or reduction."""
     if dist.is_initialized() and dist.get_world_size() > 1:
         statuses = [None] * dist.get_world_size()
         message = None if error is None else f"{type(error).__name__}: {error}"
-        dist.all_gather_object(statuses, (steps, message))
-        if steps is not None and any(other_steps != steps for other_steps, _ in statuses):
+        status = (steps, message) if active is None else (steps, message, active)
+        dist.all_gather_object(statuses, status)
+        if steps is not None and any(item[0] != steps for item in statuses):
             raise ValueError(f"{context}: evaluation ranks disagree on the step budget")
-        failures = [f"rank {rank}: {message}" for rank, (_, message) in enumerate(statuses)
-                    if message is not None]
+        failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(statuses) if item[1] is not None]
         if failures:
             raise ValueError(f"{context}: {'; '.join(failures)}")
+        return active is not None and any(item[2] for item in statuses)
     elif error is not None:
         raise error
+    return bool(active)
 
 
 def _validate_eval_batch_tensors(x, y, document_ids):
@@ -124,11 +126,12 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
 
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
-                         reset_document_positions=False, task_for_index=None):
+                         reset_document_positions=False, task_for_index=None, should_stop=None):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
     A local rank may have no examples. Input and scoring failures are shared
     after each batch; only valid batches contribute to global reductions.
+    A rank-synchronized should_stop callback can cancel evaluation without publishing partial metrics.
     """
     setup_error = None
     try:
@@ -144,59 +147,63 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     local_example_ids = set()
     local_exposure_verified = True
     local_answer_mask_verified = True
+    end_of_batches = object()
     for batch_index in range(steps):
+        if should_stop is not None and should_stop():
+            return None
         batch_error = None
+        exhausted = False
         try:
-            batch = next(batch_iter)
-            if len(batch) == 5:
-                x, y, exposures, document_ids, answer_mask = batch
-            elif len(batch) == 4:
-                x, y, exposures, document_ids = batch
-                answer_mask = None
-            elif len(batch) == 3:
-                x, y, document_ids = batch
-                exposures = None
-                answer_mask = None
-            else:
-                raise ValueError("SFT evaluation batches require targets and document IDs.")
-            _validate_eval_batch_tensors(x, y, document_ids)
-            if answer_mask is None:
-                local_answer_mask_verified = False
-            elif (not torch.is_tensor(answer_mask) or answer_mask.dtype != torch.bool
-                  or answer_mask.shape != y.shape):
-                raise ValueError("SFT answer_mask must be a bool tensor aligned with target IDs")
-            elif (answer_mask & (y < 0)).any():
-                raise ValueError("SFT answer_mask includes ignored target positions")
-            if exposures is None:
-                local_exposure_verified = False
-            else:
-                for exposure in exposures:
-                    if (not isinstance(exposure, (tuple, list)) or len(exposure) != 3
-                            or type(exposure[1]) is not int or type(exposure[2]) is not int
-                            or exposure[2] <= 0):
-                        local_exposure_verified = False
-                        continue
-                    local_example_ids.add(exposure[1])
-            if document_ids is None and reset_document_positions:
-                raise ValueError("RoPE position reset requires document IDs in every SFT batch.")
+            batch = next(batch_iter, end_of_batches)
+            exhausted = batch is end_of_batches
+            if not exhausted:
+                if len(batch) == 5:
+                    x, y, exposures, document_ids, answer_mask = batch
+                elif len(batch) == 4:
+                    x, y, exposures, document_ids = batch
+                    answer_mask = None
+                elif len(batch) == 3:
+                    x, y, document_ids = batch
+                    exposures, answer_mask = None, None
+                else:
+                    raise ValueError("SFT evaluation batches require targets and document IDs.")
+                _validate_eval_batch_tensors(x, y, document_ids)
+                if answer_mask is None:
+                    local_answer_mask_verified = False
+                elif (not torch.is_tensor(answer_mask) or answer_mask.dtype != torch.bool
+                      or answer_mask.shape != y.shape):
+                    raise ValueError("SFT answer_mask must be a bool tensor aligned with target IDs")
+                elif (answer_mask & (y < 0)).any():
+                    raise ValueError("SFT answer_mask includes ignored target positions")
+                if exposures is None:
+                    local_exposure_verified = False
+                else:
+                    for exposure in exposures:
+                        if (not isinstance(exposure, (tuple, list)) or len(exposure) != 3
+                                or type(exposure[1]) is not int or type(exposure[2]) is not int
+                                or exposure[2] <= 0):
+                            local_exposure_verified = False
+                            continue
+                        local_example_ids.add(exposure[1])
+                if document_ids is None and reset_document_positions:
+                    raise ValueError("RoPE position reset requires document IDs in every SFT batch.")
         except Exception as error:
             batch_error = error
-        _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed")
+        if not _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed",
+                                       active=not exhausted):
+            break
         batch_error = None
         try:
-            if bool((y < -1).any().item()):
+            if not exhausted and bool((y < -1).any().item()):
                 raise ValueError("SFT targets may only use -1 as the ignore index")
-            valid = y >= 0
-            if exposures is not None:
+            valid = None if exhausted else y >= 0
+            if not exhausted and exposures is not None:
                 declared_targets = sum(exposure[2] for exposure in exposures
                                        if isinstance(exposure, (tuple, list)) and len(exposure) == 3
                                        and type(exposure[2]) is int and exposure[2] > 0)
                 if declared_targets != int(valid.sum().item()):
                     local_exposure_verified = False
-            # Finite validation streams emit fully ignored placeholders to
-            # preserve rank alignment. They carry no metric contribution, so
-            # avoid an otherwise full model forward and vocabulary projection.
-            if bool(valid.any().item()):
+            if valid is not None and bool(valid.any().item()):
                 kwargs = {}
                 if document_ids is not None:
                     kwargs["document_ids"] = document_ids

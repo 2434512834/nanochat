@@ -1,5 +1,7 @@
 """Small, side-effect-free checks shared by training entry points."""
 
+DEFAULT_VOCAB_SIZE = 13_000
+
 
 def validate_distributed_launch(environ, device_type: str) -> int:
     """Reject partial or unusable torchrun settings before compute initialization."""
@@ -25,9 +27,13 @@ def head_layout(depth: int, aspect_ratio: int, head_dim: int, kv_heads: int | No
     for name, value in (("depth", depth), ("aspect_ratio", aspect_ratio), ("head_dim", head_dim)):
         if type(value) is not int or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
+    if head_dim % 2:
+        raise ValueError("head_dim must be even for rotary embeddings")
     base_dim = depth * aspect_ratio
     num_heads = (base_dim + head_dim - 1) // head_dim
     model_dim = num_heads * head_dim
+    if model_dim < 24:
+        raise ValueError("model width must be at least 24 for Smear")
     num_kv_heads = num_heads if kv_heads is None else kv_heads
     if (type(num_kv_heads) is not int or num_kv_heads <= 0
             or num_kv_heads > num_heads or num_heads % num_kv_heads):

@@ -149,7 +149,7 @@ def test_sft_metrics_skips_fully_ignored_validation_placeholders():
             ((0, 5, 2),), None, torch.tensor([[True, False]]))
     empty = (torch.tensor([[0, 0]]), torch.tensor([[-1, -1]]),
              (), None, torch.zeros((1, 2), dtype=torch.bool))
-    result = evaluate_sft_metrics(model, [full, empty, empty], 3,
+    result = evaluate_sft_metrics(model, [full, empty, empty], 10_000,
                                   torch.tensor([0, 1, 0]), 2)
     assert model.calls == 1
     assert result["valid_targets"] == 2

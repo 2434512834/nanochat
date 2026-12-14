@@ -47,14 +47,15 @@ def test_flops_estimate_is_stable_after_fp8_linear_conversion():
     assert model.estimate_flops() == baseline_flops
 
 
-def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("activation", ["legacy-relu2", "swiglu"])
+def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch, activation):
     monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.float32)
     tokenizer = make_tokenizer()
     config = GPTConfig(
         sequence_len=8, vocab_size=tokenizer.get_vocab_size(), n_layer=2,
         n_head=1, n_kv_head=1, n_embd=32, window_pattern="SL",
         ffn_hidden_dim=96, long_window=16, short_window=4,
-        embedding_precision="C",
+        embedding_precision="C", ffn_activation="swiglu" if activation == "swiglu" else "relu2",
     )
     torch.manual_seed(1234)
     model = GPT(config)
@@ -66,13 +67,17 @@ def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch)
         reference = model(tokens)
     for stage in ("base", "sft", "rl"):
         directory = tmp_path / stage
+        model_config = asdict(model.config)
+        if activation == "legacy-relu2":
+            del model_config["ffn_activation"]
         save_checkpoint(directory, 1, model.state_dict(), None, {
-            "model_config": asdict(model.config),
+            "model_config": model_config,
             "context_policy": {"train_context_len": 8, "validated_context_len": None},
         }, tokenizer=tokenizer)
         model, _, metadata = build_model(directory, 1, torch.device("cpu"), "eval", attention_backend="sdpa")
         assert asdict(model.config) == asdict(config)
         assert model.transformer.h[0].mlp.c_fc.weight.shape == (96, 32)
+        assert (model.transformer.h[0].mlp.c_gate is not None) == (activation == "swiglu")
         assert model.window_sizes == [(4, 0), (16, 0)]
         assert model.context_policy.runtime_max_len == 8
         assert metadata["context_policy"]["validated_context_len"] is None

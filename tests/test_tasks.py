@@ -10,6 +10,7 @@ import json
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from tasks.common import Task, TaskMixture, HubDataset, render_mc
 from tasks.lccc import LCCC, classify_lccc_turns
 
@@ -45,6 +46,28 @@ def test_task_slicing():
     task = ToyTask(n=10, start=0, stop=10, step=3) # 0, 3, 6, 9
     assert len(task) == 4
     assert [task[i]["i"] for i in range(4)] == [0, 3, 6, 9]
+
+
+def test_sliced_task_cannot_read_adjacent_examples():
+    task = ToyTask(n=8, start=2, stop=6, step=2)
+    for index in (-1, 2):
+        with pytest.raises(IndexError, match="outside the selected view"):
+            task[index]
+    assert [item["i"] for item in task] == [2, 4]
+    assert len(ToyTask(n=8, start=10)) == 0
+    assert len(ToyTask(n=8, stop=80)) == 8
+    mixture = TaskMixture([task, task])
+    assert sorted(example["i"] for example in mixture) == [2, 2, 4, 4]
+
+
+@pytest.mark.parametrize("start,stop,expected", [(0, 4, [0, 1, 2, 3]), (4, 7, [4, 5, 6]), (7, 10, [7, 8, 9])],
+                         ids=("train", "dev", "test"))
+def test_task_split_views_cannot_cross_into_adjacent_partitions(start, stop, expected):
+    view = ToyTask(start=start, stop=stop)
+    assert [item["i"] for item in view] == expected
+    for index in (-1, len(view), len(view) + 1):
+        with pytest.raises(IndexError, match="outside the selected view"):
+            view[index]
 
 
 def test_mixture_covers_all_examples_deterministically():

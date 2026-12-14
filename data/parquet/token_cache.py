@@ -141,21 +141,23 @@ def build_token_cache(
         raise ValueError("Token cache output must be outside the source dataset")
     if output.exists():
         raise FileExistsError(f"Token cache output already exists: {output}")
-    verify_manifest(dataset)
-    source_manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
-    source_bytes = sum(
-        (dataset / shard).stat().st_size
-        for split in source_manifest["splits"].values() for shard in split["shards"]
-    )
-    # Token IDs and JSONL indexes may expand compressed Parquet several fold.
-    check_free_space(output, source_bytes * 6, label="Token cache and staging")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".token-cache-", dir=output.parent) as temporary:
-        stage = Path(temporary) / "dataset"
-        stage.mkdir()
-        manifest = _build_stage(dataset, stage, source_manifest, tokenizer, batch_size, tokenizer_threads)
-        verify_token_cache(stage, dataset, tokenizer)
-        with FileLock(output.parent / ".nanochat-token-cache.lock"):
+    with FileLock(output.parent / f".{output.name}.token-cache.lock"):
+        if output.exists():
+            raise FileExistsError(f"Token cache output already exists: {output}")
+        verify_manifest(dataset)
+        source_manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+        source_bytes = sum(
+            (dataset / shard).stat().st_size
+            for split in source_manifest["splits"].values() for shard in split["shards"]
+        )
+        # Token IDs and JSONL indexes may expand compressed Parquet several fold.
+        check_free_space(output, source_bytes * 6, label="Token cache and staging")
+        with TemporaryDirectory(prefix=".token-cache-", dir=output.parent) as temporary:
+            stage = Path(temporary) / "dataset"
+            stage.mkdir()
+            manifest = _build_stage(dataset, stage, source_manifest, tokenizer, batch_size, tokenizer_threads)
+            verify_token_cache(stage, dataset, tokenizer)
             if output.exists():
                 raise FileExistsError(f"Token cache output already exists: {output}")
             stage.rename(output)

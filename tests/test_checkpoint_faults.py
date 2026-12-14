@@ -2,6 +2,7 @@
 
 import errno
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
@@ -91,6 +92,24 @@ def test_enospc_after_preflight_preserves_previous_step_and_allows_retry(
         checkpoint_manager.load_checkpoint(tmp_path, 2, "cpu", load_optimizer=True)
     _save(tmp_path, 2, tokenizer)
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
+
+
+def test_concurrent_saves_publish_only_one_verified_step(tmp_path):
+    tokenizer = _tokenizer()
+
+    def save():
+        try:
+            _save(tmp_path, 1, tokenizer)
+        except checkpoint_manager.CheckpointError as error:
+            assert "already published" in str(error)
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: save(), range(2))) == [False, True]
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    model, optimizer, _ = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
+    assert model["weight"].item() == 1 and optimizer == {"rank": 0, "step": 1}
 
 
 def test_missing_rank_shard_falls_back_only_for_automatic_resume(tmp_path):

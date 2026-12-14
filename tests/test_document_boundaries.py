@@ -208,11 +208,26 @@ def test_manifest_bytes_and_cleaning_policy_bind_loader_resume(tiny_shard, caplo
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     next(packed_loader(tiny_shard, independent_documents=False))
     assert "2 exact duplicates across splits" in caplog.text
-    with pytest.raises(ValueError, match="exact duplicates across splits"):
-        next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
-            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
-            tokenizer_batch_size=2, buffer_size=2,
-            reject_cross_split_duplicates=True,
+    for loader in (tokenizing_distributed_data_loader_with_state_bos_bestfit,
+                   tokenizing_distributed_data_loader_bos_bestfit):
+        with pytest.raises(ValueError, match="exact duplicates across splits"):
+            next(loader(
+                TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
+                tokenizer_batch_size=2, buffer_size=2, reject_cross_split_duplicates=True,
+            ))
+
+
+def test_strict_loader_detects_duplicates_between_dataset_directories(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory, train, val in ((first, "shared", "one"), (second, "two", "shared")):
+        for split, text in (("train", train), ("val", val)):
+            folder = directory / split
+            folder.mkdir(parents=True)
+            pq.write_table(pa.table({"text": [text]}), folder / "data.parquet")
+    with pytest.raises(ValueError, match="Combined dataset has an exact duplicate"):
+        next(tokenizing_distributed_data_loader_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=[first, second],
+            tokenizer_batch_size=1, buffer_size=1, reject_cross_split_duplicates=True,
         ))
 
 
@@ -304,7 +319,7 @@ def test_bad_rows_are_located_skipped_and_resume_stats_replay(tmp_path):
             resume_state_dict=state,
         )
 
-    with pytest.raises(ValueError, match=r"bad.parquet row_group=0 row=\d+.*(invalid_text_type|overlong_characters)"):
+    with pytest.raises(ValueError, match=r"bad.parquet row_group=0 row=\d+.*(invalid_text_type|overlong_characters|empty_text)"):
         next(loader("error"))
     first = next(loader("skip"))
     stats = first[2]["bad_sample_stats_after"]
@@ -317,6 +332,17 @@ def test_bad_rows_are_located_skipped_and_resume_stats_replay(tmp_path):
     assert resumed[2]["bad_sample_stats_after"] == stats
     with pytest.raises(ValueError, match="bad_sample_policy"):
         next(loader("error", state=first[2]))
+
+
+def test_whitespace_only_legacy_rows_cannot_become_bos_targets(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    pq.write_table(pa.table({"text": ["", " \t"]}), train / "empty.parquet")
+    with pytest.raises(ValueError, match="empty_text"):
+        next(tokenizing_distributed_data_loader_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tmp_path,
+            tokenizer_batch_size=2, buffer_size=2, bad_sample_policy="error",
+        ))
 
 
 def test_all_rejected_rows_end_after_one_read_epoch(tmp_path):
@@ -341,7 +367,7 @@ def test_bos_only_documents_yield_zero_targets_for_global_window_decision(tmp_pa
 
     train = tmp_path / "train"
     train.mkdir()
-    pq.write_table(pa.table({"text": ["", ""]}), train / "empty.parquet")
+    pq.write_table(pa.table({"text": ["first", "second"]}), train / "bos_only.parquet")
     loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         BosOnlyTokenizer(), 1, 7, "train", device="cpu", data_dir=tmp_path,
         tokenizer_batch_size=2, buffer_size=2, independent_documents=True,

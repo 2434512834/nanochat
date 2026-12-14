@@ -1,0 +1,16 @@
+data:
+  source_dir: /hy-tmp/datasets/LCCC-Base/source
+  parquet_output_dir: /hy-tmp/datasets/LCCC-Base/parquet
+tokenizer:
+  vocab_size: 13000
+  max_chars: 2000000
+model:
+  depth: 2
+  aspect_ratio: 128
+  head_dim: 64
+  attention: gqa-2
+  attention_backend: auto
+  ffn_activation: relu2
+  context: 512
+evaluation:
+  tokens: 4096

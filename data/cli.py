@@ -60,8 +60,15 @@ def _input_config(config_path, dataset_path):
     presets = config["datasets"]
     if all((directory / preset["path"]).is_dir() for preset in presets):
         return config
-    if len(presets) == 1 and directory.name == Path(presets[0]["path"]).name:
-        return {**config, "datasets": [{**presets[0], "path": "."}]}
+    if len(presets) == 1:
+        preset = presets[0]
+        split_files = preset.get("split_files", {})
+        has_split_files = bool(split_files) and all(
+            any(path.is_file() for path in directory.rglob(filename))
+            for filename in split_files.values()
+        )
+        if directory.name == Path(preset["path"]).name or has_split_files:
+            return {**config, "datasets": [{**preset, "path": "."}]}
     return {"datasets": [{"name": directory.name or "dataset", "path": "."}]}
 
 

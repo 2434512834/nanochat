@@ -27,7 +27,7 @@ python -c 'from nanochat.dataset import list_parquet_files; list_parquet_files()
 
 if [ -z "$SKIP_SETUP" ]; then
     # Train the tokenizer on the local dataset.
-    python -m scripts.tok_train --max-chars=2000000000 --vocab-size=32768
+    python -m scripts.tok_train --max-chars=2000000000
 fi
 
 # Series name: from arg, env var, or default to today's date (e.g., jan11)

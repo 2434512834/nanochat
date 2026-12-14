@@ -31,9 +31,10 @@ from nanochat.common import (compute_init, compute_cleanup, print0, get_base_dir
 from nanochat.checkpoint_manager import (save_checkpoint, load_model, load_optimizer_checkpoint,
                                          publish_checkpoint_labels, tokenizer_sha256)
 from nanochat.engine import Engine
+from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
 from nanochat.offline import offline_enabled, preflight_offline
-from nanochat.context_policy import resolve_context_policy
+from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
 from nanochat.training_config import validate_distributed_launch
@@ -288,18 +289,6 @@ else:
     attempt_start = successful_update_step = local_example_cursor = 0
     eval_fingerprint_lineage_verified = True
 
-fixed_policy_probes = []
-for probe_index in range(min(args.policy_probe_examples, len(val_task))):
-    probe_tokens = tokenizer.render_for_completion(val_task[probe_index])
-    probe_tokens = probe_tokens[-model.config.sequence_len:]
-    if len(probe_tokens) > 1:
-        fixed_policy_probes.append(probe_tokens)
-if not fixed_policy_probes:
-    raise ValueError("RL validation task has no usable fixed policy probes")
-fixed_probe_sha256 = policy_probe_hash(fixed_policy_probes)
-if resuming and saved_rl_resume.get("policy_probe_sha256") != fixed_probe_sha256:
-    raise ValueError("RL fixed policy probes differ from checkpoint")
-
 @torch.no_grad()
 def get_batch(start_cursor):
     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
@@ -313,7 +302,10 @@ def get_batch(start_cursor):
 
         # Tokenize the conversation, deleting the last Assistant message and priming the Assistant for a completion instead
         # (i.e. keep the <|assistant_start|>, but delete everything after it)
-        tokens = tokenizer.render_for_completion(conversation)
+        tokens = render_completion_prompt(
+            tokenizer, conversation, model.context_policy,
+            model=model, max_new_tokens=args.max_new_tokens, label=f"RL train example {example_idx}",
+        )
         prefix_length = len(tokens)
 
         # Generate num_samples samples using batched generation, use loop to avoid OOMs
@@ -360,10 +352,10 @@ def get_batch(start_cursor):
 
 # -----------------------------------------------------------------------------
 # Simple evaluation loop for GSM8K pass@k
-def run_gsm8k_eval(task, tokenizer, engine,
+def run_gsm8k_eval(task, tokenizer, engine, *,
+    max_completion_tokens,
     max_examples=None,
     num_samples=1,
-    max_completion_tokens=256,
     temperature=0.0,
     top_k=50
 ):
@@ -376,7 +368,10 @@ def run_gsm8k_eval(task, tokenizer, engine,
     max_examples = min(max_examples, len(task)) if max_examples is not None else len(task)
     for idx in range(ddp_rank, max_examples, ddp_world_size):
         conversation = task[idx]
-        tokens = tokenizer.render_for_completion(conversation)
+        tokens = render_completion_prompt(
+            tokenizer, conversation, model.context_policy,
+            model=model, max_new_tokens=max_completion_tokens, label=f"RL dev example {idx}",
+        )
         prefix_length = len(tokens)
         # Generate k samples using batched generation inside the Engine
         assert num_samples <= args.device_batch_size # usually this is true. we can add a loop if not...
@@ -585,6 +580,39 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
                   successful_update_step=successful_updates,
                   checkpoint_dir=checkpoint_dir)
 
+# Check each scheduled prompt before any rank can update weights.
+if attempt_start < num_steps:
+    prompt_error = None
+    try:
+        local_examples = len(range(ddp_rank, len(train_task), ddp_world_size))
+        remaining_examples = (num_steps - attempt_start) * examples_per_rank
+        for offset in range(min(local_examples, remaining_examples)):
+            index = example_index(ddp_rank, ddp_world_size, len(train_task), local_example_cursor + offset)
+            render_completion_prompt(
+                tokenizer, train_task[index], model.context_policy,
+                model=model, max_new_tokens=args.max_new_tokens, label=f"RL train example {index}",
+            )
+        for index in range(ddp_rank, min(args.eval_examples, len(val_task)), ddp_world_size):
+            render_completion_prompt(
+                tokenizer, val_task[index], model.context_policy,
+                model=model, max_new_tokens=args.max_new_tokens, label=f"RL dev example {index}",
+            )
+    except Exception as error:
+        prompt_error = f"{type(error).__name__}: {error}"
+    raise_if_rank_failed("prompt_preflight", prompt_error, attempt_step=attempt_start)
+
+fixed_policy_probes = []
+for probe_index in range(min(args.policy_probe_examples, len(val_task))):
+    fixed_policy_probes.append(render_completion_prompt(
+        tokenizer, val_task[probe_index], model.context_policy,
+        model=model, max_new_tokens=0, label=f"RL policy probe {probe_index}",
+    ))
+if not fixed_policy_probes:
+    raise ValueError("RL validation task has no usable fixed policy probes")
+fixed_probe_sha256 = policy_probe_hash(fixed_policy_probes)
+if resuming and saved_rl_resume.get("policy_probe_sha256") != fixed_probe_sha256:
+    raise ValueError("RL fixed policy probes differ from checkpoint")
+
 # Kick off the training loop
 if resuming:
     # Restore after model, optimizer, task, recorder and probe setup so their
@@ -593,7 +621,14 @@ if resuming:
 batch_iterator = get_batch(local_example_cursor)
 attempt_step = attempt_start
 no_signal_windows = saved_rl_resume.get("no_signal_windows", 0) if resuming else 0
+last_saved_attempt = attempt_start if resuming else 0
+stop_signals = StopSignals()
+stop_signals.install()
+stopped = False
 while attempt_step < num_steps:
+    stopped = stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp)
+    if stopped:
+        break
 
     # Evaluate the model once in a while and log to wandb
     if attempt_step % args.eval_every == 0:
@@ -601,7 +636,11 @@ while attempt_step < num_steps:
         passk = torch.zeros(args.device_batch_size, device=device) # pass@k for k=1..device_batch_size
         eval_error = None
         try:
-            records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=args.device_batch_size, max_examples=args.eval_examples, temperature=1.0)
+            records_iter = run_gsm8k_eval(
+                val_task, tokenizer, engine, num_samples=args.device_batch_size,
+                max_examples=args.eval_examples, max_completion_tokens=args.max_new_tokens,
+                temperature=1.0,
+            )
             records = list(records_iter) # collect all records
         except Exception as error:
             eval_error = f"{type(error).__name__}: {error}"
@@ -631,7 +670,11 @@ while attempt_step < num_steps:
         })
         log_run_event("evaluation", step=attempt_step, pass_k=log_passk,
                       successful_update_step=successful_update_step,
-                      evaluated_examples=int(num_records.item()))
+                      evaluated_examples=int(num_records.item()), max_new_tokens=args.max_new_tokens)
+
+    stopped = stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp)
+    if stopped:
+        break
 
     # Forward/Backward on rollouts over multiple examples in the dataset
     rewards_list = []
@@ -680,12 +723,12 @@ while attempt_step < num_steps:
                 pg_obj = (logp * advantages.unsqueeze(-1)).sum()
                 raw_num_valid = (targets >= 0).sum()
                 valid_targets_local += raw_num_valid
-                num_valid = raw_num_valid.clamp(min=1)
-                loss = -(pg_obj / (num_valid * num_passes * examples_per_rank))
+                loss = -pg_obj
                 if not torch.isfinite(loss):
                     raise ValueError("RL policy loss is non-finite")
                 loss.backward()
-                print0(f"Attempt {attempt_step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | loss: {loss.item():.6f} | Average reward: {rewards.mean().item()}")
+                mean_loss = loss.detach() / raw_num_valid.clamp(min=1)
+                print0(f"Attempt {attempt_step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | target mean loss: {mean_loss.item():.6f} | Average reward: {rewards.mean().item()}")
         except Exception as error:
             compute_error = f"{type(error).__name__}: {error}"
         raise_if_rank_failed("accumulation", compute_error, attempt_step=attempt_step)
@@ -700,7 +743,8 @@ while attempt_step < num_steps:
         dist.all_reduce(valid_targets_local, op=dist.ReduceOp.SUM)
         dist.all_reduce(rollout_stats, op=dist.ReduceOp.SUM)
         dist.all_reduce(reward_variance_sum, op=dist.ReduceOp.SUM)
-    if int(valid_targets_local.item()) != int(rollout_stats[7].item()):
+    valid_targets = int(valid_targets_local.item())
+    if valid_targets != int(rollout_stats[7].item()):
         raise RuntimeError("RL sampled-token masks and effective policy targets disagree")
     if ddp: # aggregate across ranks
         mean_reward_tensor = torch.tensor(mean_reward, dtype=torch.float, device=device)
@@ -729,8 +773,7 @@ while attempt_step < num_steps:
         **{f"rollout/{key}": value for key, value in reward_diagnostics.items()},
     })
 
-    skip_reason = update_decision(int(valid_targets_local.item()),
-                                  reward_diagnostics["mixed_reward_groups"])
+    skip_reason = update_decision(valid_targets, reward_diagnostics["mixed_reward_groups"])
     if skip_reason is not None:
         model.zero_grad(set_to_none=True)
         no_signal_windows += 1
@@ -743,6 +786,12 @@ while attempt_step < num_steps:
                                f"{no_signal_windows} consecutive windows")
     else:
         no_signal_windows = 0
+        # The distributed optimizer averages gradients over ranks. Scale the
+        # summed policy loss so every sampled token has the same global weight.
+        gradient_scale = ddp_world_size / valid_targets
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.mul_(gradient_scale)
         lrm = get_lr_multiplier(successful_update_step)
         for group in optimizer.param_groups:
             group["lr"] = group["initial_lr"] * lrm
@@ -796,10 +845,14 @@ while attempt_step < num_steps:
     attempt_step += 1
     if attempt_step % args.save_every == 0 or attempt_step == num_steps:
         save_rl_boundary(attempt_step, successful_update_step, no_signal_windows)
+        last_saved_attempt = attempt_step
 
-log_run_event("finished", step=attempt_step, status="complete",
+if stopped and attempt_step > last_saved_attempt:
+    save_rl_boundary(attempt_step, successful_update_step, no_signal_windows)
+log_run_event("finished", step=attempt_step, status="signal_stopped" if stopped else "complete",
               successful_update_step=successful_update_step)
 if run_recorder is not None:
     run_recorder.close()
 wandb_run.finish() # wandb run finish
+stop_signals.restore()
 compute_cleanup()

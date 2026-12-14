@@ -19,6 +19,7 @@ import os
 import random
 import sys
 from pathlib import Path
+from uuid import uuid4
 from collections import Counter
 from bisect import bisect_right
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
@@ -31,9 +32,10 @@ from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
-from nanochat.tokenizer import get_token_bytes
+from nanochat.tokenizer import get_token_bytes, render_complete_assistant_prefix
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
 from nanochat.loss_eval import evaluate_sft_metrics
+from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
@@ -726,11 +728,7 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
                 raise OversizedConversationError("SFT conversation exceeds character cap")
         # Keep only complete assistant replies and account for every dropped
         # token after the last complete reply that fits this context.
-        ids, mask = tokenizer.render_conversation(conversation, max_tokens=None)
-        for end in range(min(len(ids), capacity), 0, -1):
-            if ids[end - 1] == assistant_end:
-                return ids[:end], mask[:end], len(ids) - end
-        return None
+        return render_complete_assistant_prefix(tokenizer, conversation, capacity, assistant_end)
     def source_info(index):
         if args.verifiable_task_dir:
             row = dataset[index]
@@ -872,13 +870,8 @@ def empty_batch():
     return inputs, targets, (), docs
 
 def evaluation_batches(split):
-    # The requested step budget may exceed a rank's finite split. Masked
-    # placeholders keep collectives aligned without evaluating samples twice.
     for packed in build_packer(split, repeat=False):
         yield (*packed_to_tensors(packed), packed_answer_mask(split, packed))
-    while True:
-        x, y, exposures, docs = empty_batch()
-        yield x, y, exposures, docs, torch.zeros_like(y, dtype=torch.bool)
 
 def build_val_loader():
     return evaluation_batches("val")
@@ -1092,20 +1085,315 @@ def task_for_train_index(index):
     return "LCCC"
 
 
+stop_signals = StopSignals()
+stop_signals.install()
+
+
+def stop_reason(expected_seconds=0):
+    if stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp):
+        return "signal_stopped"
+    if budget_guard is not None:
+        stopped = [not budget_guard.can_start_step(expected_seconds) if master_process else None]
+        if ddp:
+            dist.broadcast_object_list(stopped, src=0)
+        if stopped[0]:
+            return "budget_stopped"
+    return None
+
+
+def validation_label(metrics):
+    if metrics is None or not metrics["qualification"]["improved"]:
+        return None
+    return {
+        "name": "val_bpb", "value": metrics["bpb"], "direction": "min",
+        "protocol": {
+            "data_fingerprint": data_fingerprint,
+            "val_steps": val_eval_steps,
+            "reset_conversation_positions": bool(args.reset_conversation_positions),
+            "tokenizer_sha256": tokenizer_sha256(tokenizer),
+        },
+    }
+
+
+def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
+    """Publish a resumable committed window, independently of final evaluation."""
+    budget_stopped = stop_status == "budget_stopped"
+    save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
+    local_state = {
+        "rank": ddp_rank,
+        "packer": train_packer.state_dict(),
+        "rng": capture_training_rng(device),
+        "backward_counts": dict(backward_counts),
+        "committed_counts": dict(committed_counts),
+        "committed_item_targets": dict(committed_item_targets),
+        "task_target_counts": dict(task_target_counts),
+        "source_target_counts": dict(source_target_counts),
+        "skipped_packer_input_tokens": skipped_packer_input_tokens,
+        "skipped_packer_padding_input_tokens": skipped_packer_padding_input_tokens,
+        "skipped_packer_padding_tokens": skipped_packer_padding_tokens,
+        "skipped_packer_batches": skipped_packer_batches,
+    }
+    rank_states = [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(rank_states, local_state)
+    else:
+        rank_states[0] = local_state
+    rejected_seen = sum(sum(state["packer"]["rejected"].values()) for state in rank_states)
+    rejected_reasons = Counter()
+    for state in rank_states:
+        rejected_reasons.update(state["packer"]["rejected"])
+    token_summary = {
+        name: sum(state["packer"][name] for state in rank_states)
+        for name in (
+            "input_tokens", "padding_tokens", "padding_input_tokens",
+            "supervised_targets", "cropped_tokens", "emitted_batches",
+        )
+    }
+    token_summary["cropped_tokens_seen"] = token_summary.pop("cropped_tokens")
+    token_summary["processed_input_slots"] = processed_input_tokens
+    skipped_input = sum(state["skipped_packer_input_tokens"] for state in rank_states)
+    skipped_padding_input = sum(state["skipped_packer_padding_input_tokens"] for state in rank_states)
+    token_summary["skipped_packer_input_tokens"] = skipped_input
+    token_summary["skipped_packer_padding_input_tokens"] = skipped_padding_input
+    token_summary["skipped_packer_padding_tokens"] = sum(state["skipped_packer_padding_tokens"] for state in rank_states)
+    token_summary["skipped_packer_batches"] = sum(state["skipped_packer_batches"] for state in rank_states)
+    token_summary["dummy_input_slots"] = (
+        processed_input_tokens - (token_summary["input_tokens"] - skipped_input)
+        - (token_summary["padding_input_tokens"] - skipped_padding_input)
+    )
+    if token_summary["dummy_input_slots"] < 0:
+        raise RuntimeError("SFT trained input slots disagree with packer and skipped-window counts")
+    if token_summary["supervised_targets"] != committed_targets:
+        raise RuntimeError("SFT packed targets and committed target count disagree")
+    def exposure_summary(key):
+        counts = Counter()
+        for state in rank_states:
+            source = state["packer"][key] if key in ("read_counts", "packed_counts") else state[key]
+            counts.update({int(index): value for index, value in source.items()})
+        return {
+            "total": sum(counts.values()),
+            "unique_logical_items": len(counts),
+            "repeat_exposures": sum(value - 1 for value in counts.values()),
+        }
+    exposure_counts = {
+        "read": exposure_summary("read_counts"),
+        "packed": exposure_summary("packed_counts"),
+        "backward_attempts": exposure_summary("backward_counts"),
+        "committed_updates": exposure_summary("committed_counts"),
+    }
+    global_task_targets = Counter()
+    global_source_targets = Counter()
+    for state in rank_states:
+        global_task_targets.update(state["task_target_counts"])
+        global_source_targets.update(state["source_target_counts"])
+    if sum(global_task_targets.values()) != committed_targets or sum(global_source_targets.values()) != committed_targets:
+        raise RuntimeError("SFT task/source supervised-token totals disagree with committed targets")
+    content_status = [(None, None)]
+    if master_process and content_exposure_complete:
+        try:
+            global_committed = Counter()
+            global_item_targets = Counter()
+            for state in rank_states:
+                global_committed.update({int(k): v for k, v in state["committed_counts"].items()})
+                global_item_targets.update({int(k): v for k, v in state["committed_item_targets"].items()})
+            if (sum(global_committed.values()) != committed_examples
+                    or sum(global_item_targets.values()) != committed_targets):
+                raise RuntimeError("SFT content exposure counts disagree with committed updates")
+            content_status[0] = (summarize_content_exposures([
+                {"sample_id": str(index), "content_hash": content_hash_for_index(index),
+                 "exposures": count, "supervised_tokens": global_item_targets[index],
+                 "task": task_for_train_index(index)}
+                for index, count in global_committed.items()
+            ]), None)
+        except Exception as error:
+            content_status[0] = (None, f"{type(error).__name__}: {error}")
+    if ddp:
+        dist.broadcast_object_list(content_status, src=0)
+    global_content_exposures, content_error = content_status[0]
+    if content_error:
+        raise RuntimeError(f"SFT content exposure audit failed: {content_error}")
+    budget_snapshot = (
+        budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped)
+        if budget_guard is not None else None
+    )
+    if budget_snapshot is not None:
+        budget_snapshot["used_gpu_seconds"] = min(
+            budget_snapshot["total_gpu_seconds"],
+            budget_snapshot["used_gpu_seconds"] + args.budget_reserve_seconds * ddp_world_size,
+        )
+        budget_snapshot["remaining_gpu_seconds"] = max(
+            0.0, budget_snapshot["total_gpu_seconds"] - budget_snapshot["used_gpu_seconds"],
+        )
+    save_checkpoint(
+        checkpoint_dir,
+        step,
+        orig_model.state_dict(),
+        optimizer.state_dict(),
+        {
+            "step": step,
+            "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
+            "checkpoint_saved_wall_time": time.time(),
+            "sft_budget": budget_snapshot,
+            "sft_final_eval_pending": final_eval_pending,
+            "val_bpb": last_val_bpb,
+            "val_sft_metrics": last_val_metrics,
+            "sft_eval_protocol": {
+                "val_steps": val_eval_steps,
+                "test_steps": test_eval_steps,
+                "assistant_end_id": assistant_end_id,
+                "reset_conversation_positions": bool(args.reset_conversation_positions),
+                "finite_once": True,
+            },
+            "sft_coverage": {
+                "committed_examples": committed_examples,
+                "rejected_seen": rejected_seen,
+                "rejected_examples": rejected_examples if epoch_exhausted else None,
+                "effective_targets": committed_targets,
+                "skipped_empty_windows": skipped_empty_windows,
+                "conversation_isolation": bool(args.isolate_conversations),
+                "reset_conversation_positions": bool(args.reset_conversation_positions),
+            },
+            "sft_exposures": exposure_counts,
+            "sft_content_exposures": global_content_exposures,
+            "sft_task_supervised_tokens": dict(global_task_targets),
+            "sft_source_supervised_tokens": dict(global_source_targets),
+            "sft_tokens": token_summary,
+            "sft_rejected_reasons": dict(rejected_reasons),
+            "sft_resume": {
+                "format_version": 3,
+                "step": step,
+                "data_fingerprint": data_fingerprint,
+                "config": resume_config,
+                "optimizer_groups": optimizer_group_policy,
+                "rank_states": rank_states,
+                "rng_lineage_verified": rng_lineage_verified,
+                "scaler_state": scaler.state_dict() if scaler is not None else None,
+                "committed_examples": committed_examples,
+                "committed_targets": committed_targets,
+                "processed_input_tokens": processed_input_tokens,
+                "skipped_empty_windows": skipped_empty_windows,
+                "epoch_exhausted": epoch_exhausted,
+                "smooth_train_loss": smooth_train_loss,
+                "total_training_time": total_training_time,
+                "min_val_bpb": min_val_bpb if min_val_bpb < float("inf") else None,
+                "last_val_bpb": last_val_bpb,
+                "last_val_metrics": last_val_metrics,
+                "content_exposure_complete": content_exposure_complete,
+                "early_stop_state": early_stop_state,
+            },
+            "model_config": asdict(model.config),
+            "precision_policy": precision.as_dict(),
+            "hardware_peaks": gpu_peaks,
+            "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
+            "source_checkpoint_id": meta.get("checkpoint_id"),
+            "run_identity": run_identity,
+            "context_policy": {
+                "train_context_len": model.config.sequence_len,
+                "validated_context_len": None,
+            },
+            "user_config": user_config, # inputs to the training script
+        },
+        rank=ddp_rank,
+        tokenizer=tokenizer,
+        tokenizer_verified=meta["tokenizer_verified"],
+    )
+    publish_checkpoint_labels(checkpoint_dir, step, best_metric=best_metric)
+    if save_span is not None:
+        phase_profiler.finish(save_span)
+    record_run_event(
+        "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
+        final=False, final_eval_pending=final_eval_pending, committed_examples=committed_examples,
+        committed_targets=committed_targets,
+    )
+    # Saving must not shift the next training window's RNG sequence.
+    restore_training_rng(local_state["rng"], device)
+    return step, time.monotonic()
+
+
+def final_eval_report_path():
+    return Path(checkpoint_dir) / f"sft_eval_{step:06d}.json"
+
+
+def read_final_eval_report():
+    result = [None, None]
+    if master_process:
+        try:
+            path = final_eval_report_path()
+            if path.is_file():
+                report = json.loads(path.read_text(encoding="utf-8"))
+                if report["step"] != step or report["checkpoint_id"] != meta["checkpoint_id"]:
+                    raise ValueError("final evaluation report belongs to a different checkpoint")
+                result[0] = report
+        except Exception as error:
+            result[1] = f"{type(error).__name__}: {error}"
+    if ddp:
+        dist.broadcast_object_list(result, src=0)
+    if result[1] is not None:
+        raise RuntimeError(f"Cannot read SFT final evaluation report: {result[1]}")
+    return result[0]
+
+
+def publish_final_eval_report(validation, chatcore, test):
+    error_status = [None]
+    if master_process:
+        try:
+            path = final_eval_report_path()
+            meta_path = path.with_name(f"meta_{step:06d}.json")
+            checkpoint_id = json.loads(meta_path.read_text(encoding="utf-8"))["checkpoint_id"]
+            report = {
+                "step": step, "checkpoint_id": checkpoint_id,
+                "validation": validation, "chatcore": chatcore, "test": test,
+            }
+            temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+            try:
+                with temporary.open("x", encoding="utf-8") as stream:
+                    json.dump(report, stream, ensure_ascii=False, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except Exception as error:
+            error_status[0] = f"{type(error).__name__}: {error}"
+    if ddp:
+        dist.broadcast_object_list(error_status, src=0)
+    if error_status[0] is not None:
+        raise RuntimeError(f"Cannot publish SFT final evaluation report: {error_status[0]}")
+
+
+def run_final_test():
+    test_span = phase_profiler.start("eval_test", step) if phase_profiler else None
+    model.eval()
+    test_loader = build_test_loader()
+    test_sft_metrics = evaluate_sft_metrics(
+        model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
+        reset_document_positions=bool(args.reset_conversation_positions),
+        should_stop=lambda: stop_reason() is not None,
+    )
+    model.train()
+    if test_span is not None:
+        phase_profiler.finish(test_span)
+    if test_sft_metrics is None:
+        return None
+    test_bpb = test_sft_metrics["bpb"]
+    print0(f"Step {step:05d} | LCCC test assistant bpb: {test_bpb:.4f}")
+    wandb_run.log({
+        "step": step,
+        "test/bpb": test_bpb,
+        "test/target_ce": test_sft_metrics["target_ce"],
+        "test/assistant_end_accuracy": test_sft_metrics["assistant_end_accuracy"],
+        "test/assistant_end_count": test_sft_metrics["assistant_end_count"],
+    })
+    return test_sft_metrics
+
+
 while True:
     if args.num_iterations > 0:
-        last_step = step >= args.num_iterations or early_stop_state["stopped"]
+        finished_training = step >= args.num_iterations or early_stop_state["stopped"]
     else:
-        last_step = epoch_exhausted or early_stop_state["stopped"]
-    budget_stopped = False
-    if budget_guard is not None and not last_step:
-        stop_choice = [
-            not budget_guard.can_start_step(max_observed_step_seconds) if master_process else None
-        ]
-        if ddp:
-            dist.broadcast_object_list(stop_choice, src=0)
-        budget_stopped = bool(stop_choice[0])
-        last_step = last_step or budget_stopped
+        finished_training = epoch_exhausted or early_stop_state["stopped"]
+    stop_status = stop_reason(0 if finished_training else max_observed_step_seconds)
+    last_step = finished_training or stop_status is not None
     flops_so_far = num_flops_per_token * processed_input_tokens
 
     # The finite epoch stream is exhausted by all ranks in the same collective.
@@ -1135,9 +1423,26 @@ while True:
         if coverage[0].item() or committed_examples + rejected_examples != len(train_dataset):
             raise RuntimeError("SFT epoch ended without accounting for every logical example")
 
+    pending_on_resume = resuming and step == args.resume_step and meta.get("sft_final_eval_pending", False)
+    final_eval_due = finished_training and (step != last_saved_step or pending_on_resume)
+    if final_eval_due and step != last_saved_step:
+        last_saved_step, last_checkpoint_saved_at = save_sft_boundary(
+            final_eval_pending=True, stop_status=stop_status,
+        )
+    if final_eval_due and pending_on_resume:
+        previous_report = read_final_eval_report()
+        if previous_report is not None:
+            publish_checkpoint_labels(
+                checkpoint_dir, step, best_metric=validation_label(previous_report["validation"]), final=True,
+            )
+            break
+        restore_training_rng(rank_states[ddp_rank]["rng"], device)
+
     # once in a while: evaluate the val bpb (all ranks participate)
     early_stop_improved = False
-    if not budget_stopped and (last_step or (args.eval_every > 0 and step % args.eval_every == 0)):
+    if stop_status is None and (final_eval_due or (
+        not finished_training and args.eval_every > 0 and step % args.eval_every == 0
+    )):
         validation_span = phase_profiler.start("eval_validation", step) if phase_profiler else None
         timing_first_validation = not first_validation_reported
         if timing_first_validation:
@@ -1150,41 +1455,43 @@ while True:
             model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
             reset_document_positions=bool(args.reset_conversation_positions),
             task_for_index=val_task_for_index,
+            should_stop=lambda: stop_reason() is not None,
         )
-        early_stop_state, val_verdict = advance_early_stopping(
-            early_stop_state, step, val_metrics,
-            patience=args.early_stop_patience, min_delta=args.early_stop_min_delta,
-            min_examples=args.min_val_examples, min_targets=args.min_val_targets,
-            min_task_examples=args.min_val_task_examples, expected_tasks=val_task_names,
-        )
-        val_metrics["qualification"] = val_verdict
-        early_stop_improved = val_verdict["improved"]
-        last_step = last_step or early_stop_state["stopped"]
-        val_bpb = val_metrics["bpb"]
-        last_val_bpb = val_bpb
-        last_val_metrics = val_metrics
-        print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
-        stop_accuracy = val_metrics["assistant_end_accuracy"]
-        stop_text = f"{stop_accuracy:.4f}" if stop_accuracy is not None else "n/a"
-        print0(f"  target CE: {val_metrics['target_ce']:.4f} | assistant_end accuracy: {stop_text} ({val_metrics['assistant_end_count']} targets)")
-        answer_ce = val_metrics.get("answer_target_ce")
-        print0(f"  answer CE: {answer_ce:.4f} ({val_metrics['answer_target_count']} targets)"
-               if answer_ce is not None else "  answer CE: n/a (no aligned answer targets)")
-        if val_verdict["accepted"] and val_bpb < min_val_bpb:
-            min_val_bpb = val_bpb
-        print0(f"  validation eligibility: {val_verdict['reason']} | distinct examples: "
-               f"{val_metrics['evaluated_examples']} | targets: {val_metrics['valid_targets']}")
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "total_training_time": total_training_time,
-            "val/bpb": val_bpb,
-            "val/target_ce": val_metrics["target_ce"],
-            "val/assistant_end_accuracy": stop_accuracy,
-            "val/assistant_end_count": val_metrics["assistant_end_count"],
-            "val/answer_target_ce": answer_ce,
-            "val/answer_target_count": val_metrics["answer_target_count"],
-        })
+        if val_metrics is not None:
+            early_stop_state, val_verdict = advance_early_stopping(
+                early_stop_state, step, val_metrics,
+                patience=args.early_stop_patience, min_delta=args.early_stop_min_delta,
+                min_examples=args.min_val_examples, min_targets=args.min_val_targets,
+                min_task_examples=args.min_val_task_examples, expected_tasks=val_task_names,
+            )
+            val_metrics["qualification"] = val_verdict
+            early_stop_improved = val_verdict["improved"]
+            last_step = last_step or early_stop_state["stopped"]
+            val_bpb = val_metrics["bpb"]
+            last_val_bpb = val_bpb
+            last_val_metrics = val_metrics
+            print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
+            stop_accuracy = val_metrics["assistant_end_accuracy"]
+            stop_text = f"{stop_accuracy:.4f}" if stop_accuracy is not None else "n/a"
+            print0(f"  target CE: {val_metrics['target_ce']:.4f} | assistant_end accuracy: {stop_text} ({val_metrics['assistant_end_count']} targets)")
+            answer_ce = val_metrics.get("answer_target_ce")
+            print0(f"  answer CE: {answer_ce:.4f} ({val_metrics['answer_target_count']} targets)"
+                   if answer_ce is not None else "  answer CE: n/a (no aligned answer targets)")
+            if val_verdict["accepted"] and val_bpb < min_val_bpb:
+                min_val_bpb = val_bpb
+            print0(f"  validation eligibility: {val_verdict['reason']} | distinct examples: "
+                   f"{val_metrics['evaluated_examples']} | targets: {val_metrics['valid_targets']}")
+            wandb_run.log({
+                "step": step,
+                "total_training_flops": flops_so_far,
+                "total_training_time": total_training_time,
+                "val/bpb": val_bpb,
+                "val/target_ce": val_metrics["target_ce"],
+                "val/assistant_end_accuracy": stop_accuracy,
+                "val/assistant_end_count": val_metrics["assistant_end_count"],
+                "val/answer_target_ce": answer_ce,
+                "val/answer_target_count": val_metrics["answer_target_count"],
+            })
         model.train()
         if validation_span is not None:
             phase_profiler.finish(validation_span)
@@ -1196,10 +1503,26 @@ while True:
             })
             first_validation_reported = True
 
+    stop_status = stop_status or stop_reason()
+    last_step = last_step or stop_status is not None
+    final_eval_due = final_eval_due or (not finished_training and early_stop_state["stopped"])
+    checkpoint_due = (last_step or early_stop_improved or (
+        args.save_every > 0 and step > 0 and step % args.save_every == 0
+    ) or (args.save_every_seconds > 0 and step > 0
+          and time.monotonic() - last_checkpoint_saved_at >= args.save_every_seconds)
+    ) and step != last_saved_step
+    if checkpoint_due:
+        last_saved_step, last_checkpoint_saved_at = save_sft_boundary(
+            final_eval_pending=final_eval_due, stop_status=stop_status,
+            best_metric=validation_label(last_val_metrics) if early_stop_improved else None,
+        )
+
     # once in a while: estimate the ChatCORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
     chatcore_results = {}
-    if not budget_stopped and args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
+    if stop_status is None and args.chatcore_every > 0 and (
+        final_eval_due or (not last_step and step > 0 and step % args.chatcore_every == 0)
+    ):
         chatcore_span = phase_profiler.start("eval_chatcore", step) if phase_profiler else None
         model.eval()
         engine = Engine(orig_model, tokenizer)
@@ -1211,275 +1534,52 @@ while True:
         }
         task_results = {}
         for task_name in all_tasks:
+            if stop_reason() is not None:
+                break
             limit = args.chatcore_max_cat if task_name in categorical_tasks else args.chatcore_max_sample
             max_problems = None if limit < 0 else limit  # -1 means no limit
             acc = run_chat_eval(task_name, orig_model, tokenizer, engine,
                                 batch_size=args.device_batch_size, max_problems=max_problems)
             task_results[task_name] = acc
             print0(f"  {task_name}: {100*acc:.2f}%")
-        # Compute ChatCORE metrics (mean centered accuracy, ranges from 0=random to 1=perfect)
-        def centered_mean(tasks):
-            return sum((task_results[t] - baseline_accuracies[t]) / (1.0 - baseline_accuracies[t]) for t in tasks) / len(tasks)
-        chatcore = centered_mean(all_tasks)
-        chatcore_cat = centered_mean(categorical_tasks)
-        print0(f"Step {step:05d} | ChatCORE: {chatcore:.4f} | ChatCORE_cat: {chatcore_cat:.4f}")
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "chatcore_metric": chatcore,
-            "chatcore_cat": chatcore_cat,
-            **{f"chatcore/{task_name}": acc for task_name, acc in task_results.items()},
-        })
+        if len(task_results) == len(all_tasks):
+            # Compute ChatCORE metrics (mean centered accuracy, ranges from 0=random to 1=perfect)
+            def centered_mean(tasks):
+                return sum((task_results[t] - baseline_accuracies[t]) / (1.0 - baseline_accuracies[t]) for t in tasks) / len(tasks)
+            chatcore = centered_mean(all_tasks)
+            chatcore_cat = centered_mean(categorical_tasks)
+            print0(f"Step {step:05d} | ChatCORE: {chatcore:.4f} | ChatCORE_cat: {chatcore_cat:.4f}")
+            wandb_run.log({
+                "step": step,
+                "total_training_flops": flops_so_far,
+                "chatcore_metric": chatcore,
+                "chatcore_cat": chatcore_cat,
+                **{f"chatcore/{task_name}": acc for task_name, acc in task_results.items()},
+            })
+            chatcore_results = {"overall": chatcore, "categorical": chatcore_cat, "tasks": task_results}
         model.train()
         if chatcore_span is not None:
             phase_profiler.finish(chatcore_span)
 
-    # Save only at committed update boundaries. There is no prefetched training
-    # batch outside a window, so loader state identifies the exact next example.
-    checkpoint_due = (last_step or early_stop_improved or (
-        args.save_every > 0 and step > 0 and step % args.save_every == 0
-    ) or (args.save_every_seconds > 0 and step > 0
-          and time.monotonic() - last_checkpoint_saved_at >= args.save_every_seconds)
-    ) and step != last_saved_step
-    if checkpoint_due:
-        test_metrics = {}
-        if last_step and not budget_stopped and test_eval_steps:
-            test_span = phase_profiler.start("eval_test", step) if phase_profiler else None
-            model.eval()
-            test_loader = build_test_loader()
-            test_sft_metrics = evaluate_sft_metrics(
-                model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
-                reset_document_positions=bool(args.reset_conversation_positions),
+    stop_status = stop_status or stop_reason()
+    if final_eval_due and stop_status is None:
+        test_result = run_final_test() if test_eval_steps else None
+        stop_status = stop_reason()
+        if stop_status is None:
+            publish_final_eval_report(last_val_metrics, chatcore_results, test_result)
+            publish_checkpoint_labels(
+                checkpoint_dir, step,
+                best_metric=validation_label(last_val_metrics) if early_stop_improved else None,
+                final=True,
             )
-            test_bpb = test_sft_metrics["bpb"]
-            print0(f"Step {step:05d} | LCCC test assistant bpb: {test_bpb:.4f}")
-            wandb_run.log({
-                "step": step,
-                "test/bpb": test_bpb,
-                "test/target_ce": test_sft_metrics["target_ce"],
-                "test/assistant_end_accuracy": test_sft_metrics["assistant_end_accuracy"],
-                "test/assistant_end_count": test_sft_metrics["assistant_end_count"],
-            })
-            test_metrics["test_bpb"] = test_bpb
-            test_metrics["test_sft_metrics"] = test_sft_metrics
-            if test_span is not None:
-                phase_profiler.finish(test_span)
-        save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
-        local_state = {
-            "rank": ddp_rank,
-            "packer": train_packer.state_dict(),
-            "rng": capture_training_rng(device),
-            "backward_counts": dict(backward_counts),
-            "committed_counts": dict(committed_counts),
-            "committed_item_targets": dict(committed_item_targets),
-            "task_target_counts": dict(task_target_counts),
-            "source_target_counts": dict(source_target_counts),
-            "skipped_packer_input_tokens": skipped_packer_input_tokens,
-            "skipped_packer_padding_input_tokens": skipped_packer_padding_input_tokens,
-            "skipped_packer_padding_tokens": skipped_packer_padding_tokens,
-            "skipped_packer_batches": skipped_packer_batches,
-        }
-        rank_states = [None] * ddp_world_size
-        if ddp:
-            dist.all_gather_object(rank_states, local_state)
-        else:
-            rank_states[0] = local_state
-        rejected_seen = sum(sum(state["packer"]["rejected"].values()) for state in rank_states)
-        rejected_reasons = Counter()
-        for state in rank_states:
-            rejected_reasons.update(state["packer"]["rejected"])
-        token_summary = {
-            name: sum(state["packer"][name] for state in rank_states)
-            for name in (
-                "input_tokens", "padding_tokens", "padding_input_tokens",
-                "supervised_targets", "cropped_tokens", "emitted_batches",
-            )
-        }
-        token_summary["cropped_tokens_seen"] = token_summary.pop("cropped_tokens")
-        token_summary["processed_input_slots"] = processed_input_tokens
-        skipped_input = sum(state["skipped_packer_input_tokens"] for state in rank_states)
-        skipped_padding_input = sum(state["skipped_packer_padding_input_tokens"] for state in rank_states)
-        token_summary["skipped_packer_input_tokens"] = skipped_input
-        token_summary["skipped_packer_padding_input_tokens"] = skipped_padding_input
-        token_summary["skipped_packer_padding_tokens"] = sum(state["skipped_packer_padding_tokens"] for state in rank_states)
-        token_summary["skipped_packer_batches"] = sum(state["skipped_packer_batches"] for state in rank_states)
-        token_summary["dummy_input_slots"] = (
-            processed_input_tokens - (token_summary["input_tokens"] - skipped_input)
-            - (token_summary["padding_input_tokens"] - skipped_padding_input)
+    if stop_status is not None and step != last_saved_step:
+        last_saved_step, last_checkpoint_saved_at = save_sft_boundary(
+            final_eval_pending=final_eval_due, stop_status=stop_status,
         )
-        if token_summary["dummy_input_slots"] < 0:
-            raise RuntimeError("SFT trained input slots disagree with packer and skipped-window counts")
-        if token_summary["supervised_targets"] != committed_targets:
-            raise RuntimeError("SFT packed targets and committed target count disagree")
-        def exposure_summary(key):
-            counts = Counter()
-            for state in rank_states:
-                source = state["packer"][key] if key in ("read_counts", "packed_counts") else state[key]
-                counts.update({int(index): value for index, value in source.items()})
-            return {
-                "total": sum(counts.values()),
-                "unique_logical_items": len(counts),
-                "repeat_exposures": sum(value - 1 for value in counts.values()),
-            }
-        exposure_counts = {
-            "read": exposure_summary("read_counts"),
-            "packed": exposure_summary("packed_counts"),
-            "backward_attempts": exposure_summary("backward_counts"),
-            "committed_updates": exposure_summary("committed_counts"),
-        }
-        global_task_targets = Counter()
-        global_source_targets = Counter()
-        for state in rank_states:
-            global_task_targets.update(state["task_target_counts"])
-            global_source_targets.update(state["source_target_counts"])
-        if sum(global_task_targets.values()) != committed_targets or sum(global_source_targets.values()) != committed_targets:
-            raise RuntimeError("SFT task/source supervised-token totals disagree with committed targets")
-        content_status = [(None, None)]
-        if master_process and content_exposure_complete:
-            try:
-                global_committed = Counter()
-                global_item_targets = Counter()
-                for state in rank_states:
-                    global_committed.update({int(k): v for k, v in state["committed_counts"].items()})
-                    global_item_targets.update({int(k): v for k, v in state["committed_item_targets"].items()})
-                if (sum(global_committed.values()) != committed_examples
-                        or sum(global_item_targets.values()) != committed_targets):
-                    raise RuntimeError("SFT content exposure counts disagree with committed updates")
-                content_status[0] = (summarize_content_exposures([
-                    {"sample_id": str(index), "content_hash": content_hash_for_index(index),
-                     "exposures": count, "supervised_tokens": global_item_targets[index],
-                     "task": task_for_train_index(index)}
-                    for index, count in global_committed.items()
-                ]), None)
-            except Exception as error:
-                content_status[0] = (None, f"{type(error).__name__}: {error}")
-        if ddp:
-            dist.broadcast_object_list(content_status, src=0)
-        global_content_exposures, content_error = content_status[0]
-        if content_error:
-            raise RuntimeError(f"SFT content exposure audit failed: {content_error}")
-        budget_snapshot = (
-            budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped)
-            if budget_guard is not None else None
-        )
-        if budget_snapshot is not None:
-            budget_snapshot["used_gpu_seconds"] = min(
-                budget_snapshot["total_gpu_seconds"],
-                budget_snapshot["used_gpu_seconds"] + args.budget_reserve_seconds * ddp_world_size,
-            )
-            budget_snapshot["remaining_gpu_seconds"] = max(
-                0.0, budget_snapshot["total_gpu_seconds"] - budget_snapshot["used_gpu_seconds"],
-            )
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(),
-            optimizer.state_dict(),
-            {
-                "step": step,
-                "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
-                "checkpoint_saved_wall_time": time.time(),
-                "sft_budget": budget_snapshot,
-                "val_bpb": last_val_bpb,
-                "val_sft_metrics": last_val_metrics,
-                "sft_eval_protocol": {
-                    "val_steps": val_eval_steps,
-                    "test_steps": test_eval_steps,
-                    "assistant_end_id": assistant_end_id,
-                    "reset_conversation_positions": bool(args.reset_conversation_positions),
-                    "finite_once_then_masked": True,
-                },
-                "sft_coverage": {
-                    "committed_examples": committed_examples,
-                    "rejected_seen": rejected_seen,
-                    "rejected_examples": rejected_examples if epoch_exhausted else None,
-                    "effective_targets": committed_targets,
-                    "skipped_empty_windows": skipped_empty_windows,
-                    "conversation_isolation": bool(args.isolate_conversations),
-                    "reset_conversation_positions": bool(args.reset_conversation_positions),
-                },
-                "sft_exposures": exposure_counts,
-                "sft_content_exposures": global_content_exposures,
-                "sft_task_supervised_tokens": dict(global_task_targets),
-                "sft_source_supervised_tokens": dict(global_source_targets),
-                "sft_tokens": token_summary,
-                "sft_rejected_reasons": dict(rejected_reasons),
-                "sft_resume": {
-                    "format_version": 3,
-                    "step": step,
-                    "data_fingerprint": data_fingerprint,
-                    "config": resume_config,
-                    "optimizer_groups": optimizer_group_policy,
-                    "rank_states": rank_states,
-                    "rng_lineage_verified": rng_lineage_verified,
-                    "scaler_state": scaler.state_dict() if scaler is not None else None,
-                    "committed_examples": committed_examples,
-                    "committed_targets": committed_targets,
-                    "processed_input_tokens": processed_input_tokens,
-                    "skipped_empty_windows": skipped_empty_windows,
-                    "epoch_exhausted": epoch_exhausted,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
-                    "min_val_bpb": min_val_bpb if min_val_bpb < float("inf") else None,
-                    "last_val_bpb": last_val_bpb,
-                    "last_val_metrics": last_val_metrics,
-                    "content_exposure_complete": content_exposure_complete,
-                    "early_stop_state": early_stop_state,
-                },
-                **test_metrics,
-                "model_config": asdict(model.config),
-                "precision_policy": precision.as_dict(),
-                "hardware_peaks": gpu_peaks,
-                "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
-                "source_checkpoint_id": meta.get("checkpoint_id"),
-                "run_identity": run_identity,
-                "context_policy": {
-                    "train_context_len": model.config.sequence_len,
-                    "validated_context_len": None,
-                },
-                "user_config": user_config, # inputs to the training script
-            },
-            rank=ddp_rank,
-            tokenizer=tokenizer,
-            tokenizer_verified=meta["tokenizer_verified"],
-        )
-        publish_checkpoint_labels(
-            checkpoint_dir, step,
-            best_metric={
-                "name": "val_bpb", "value": early_stop_state["best_bpb"],
-                "direction": "min", "protocol": {
-                    "data_fingerprint": data_fingerprint,
-                    "val_steps": val_eval_steps,
-                    "reset_conversation_positions": bool(args.reset_conversation_positions),
-                    "tokenizer_sha256": tokenizer_sha256(tokenizer),
-                },
-            } if early_stop_improved else None,
-            final=bool(last_step and not budget_stopped),
-        )
-        if save_span is not None:
-            phase_profiler.finish(save_span)
-        record_run_event(
-            "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
-            final=bool(last_step and not budget_stopped), committed_examples=committed_examples,
-            committed_targets=committed_targets,
-        )
-        # Saving must not shift the next training window's RNG sequence.
-        restore_training_rng(local_state["rng"], device)
-        last_saved_step = step
-        last_checkpoint_saved_at = time.monotonic()
-
-    if last_step:
+    if last_step or stop_status is not None:
         break
-
-    # Validation and checkpoint I/O may consume the remaining reserve.
-    if budget_guard is not None:
-        stop_choice = [
-            not budget_guard.can_start_step(max_observed_step_seconds) if master_process else None
-        ]
-        if ddp:
-            dist.broadcast_object_list(stop_choice, src=0)
-        if stop_choice[0]:
-            continue
+    if stop_reason(max_observed_step_seconds) is not None:
+        continue
 
     if resume_rng_pending:
         # Model/optimizer/data initialization and repeated step evaluation can
@@ -1824,7 +1924,7 @@ print0(f"Total training time: {total_training_time/60:.2f}m")
 print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
 report_sft_timings(step, {"compile_total": compile_timer.seconds})
 record_run_event(
-    "finished", step=step, status="budget_stopped" if budget_stopped else (
+    "finished", step=step, status=stop_status or (
         "early_stopped" if early_stop_state["stopped"] else "complete"),
     committed_examples=committed_examples,
     committed_targets=committed_targets, processed_input_tokens=processed_input_tokens,
@@ -1862,5 +1962,6 @@ if phase_profiler is not None:
         raise RuntimeError(f"SFT phase profile summary failed: {profile_error[0]}")
 
 # cleanup
+stop_signals.restore()
 wandb_run.finish() # wandb run finish
 compute_cleanup()

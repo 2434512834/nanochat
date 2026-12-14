@@ -1,9 +1,20 @@
 # Base → SFT campaign on a 4060
 
-Run the workflow from WSL. It converts the LCCC source into Parquet, trains a
+Run the workflow from Linux or WSL. It converts the LCCC source into Parquet, trains a
 tokenizer, trains Base, evaluates Base on the test split, fine-tunes SFT,
 evaluates SFT on the fixed Chinese development suite, and verifies that the
 published checkpoints can resume and infer.
+
+On the GPU server, `runs/4060.yaml` points to the extracted LCCC-Base source at
+`/hy-tmp/datasets/LCCC-Base/source`. The tokenizer, BASE, and SFT all read the
+same converted dataset at `/hy-tmp/datasets/LCCC-Base/parquet/lccc_base`.
+The preset trains a 13,000-token vocabulary and uses ReLU² with four query
+heads and two KV heads. Set `model.ffn_activation` to `swiglu` for a fresh
+comparison run. The attention preflight selects the backend on the installed GPU.
+To use an existing CUDA Python environment, set
+`NANOCHAT_4060_PYTHON` to its interpreter.
+
+On WSL, the source and output directories can still be overridden.
 
 ```bash
 cd /mnt/d/Python/nanochat

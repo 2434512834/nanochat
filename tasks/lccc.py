@@ -1,7 +1,7 @@
 """Local LCCC dialogues read from the structured Parquet turns column."""
 
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, OrderedDict
 import json
 from pathlib import Path
 
@@ -9,7 +9,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat.dataset import get_parquet_paths
+from nanochat.tokenizer import render_complete_assistant_prefix
 from tasks.common import Task
+
+ROW_GROUP_CACHE_BYTES = 64 * 1024 * 1024
 
 
 class LCCC(Task):
@@ -37,8 +40,8 @@ class LCCC(Task):
 
         self._file = None
         self._file_path = None
-        self._cached_group = None
-        self._cached_table = None
+        self._row_group_cache = OrderedDict()
+        self._cached_bytes = 0
 
     def num_examples(self):
         return self._group_ends[-1]
@@ -53,21 +56,28 @@ class LCCC(Task):
         if not 0 <= index < self.num_examples():
             raise IndexError(index)
         group = bisect_right(self._group_ends, index)
-        if group != self._cached_group:
-            path, group_index = self._groups[group]
+        path, group_index = self._groups[group]
+        table = self._row_group_cache.get(group)
+        if table is None:
             columns = self._group_columns[group]
             if path != self._file_path:
                 if self._file is not None:
                     self._file.close()
                 self._file = pq.ParquetFile(path)
                 self._file_path = path
-            self._cached_table = self._file.read_row_group(group_index, columns=columns)
-            self._cached_group = group
+            table = self._file.read_row_group(group_index, columns=columns)
+            if table.nbytes <= ROW_GROUP_CACHE_BYTES:
+                while self._cached_bytes + table.nbytes > ROW_GROUP_CACHE_BYTES:
+                    _, evicted = self._row_group_cache.popitem(last=False)
+                    self._cached_bytes -= evicted.nbytes
+                self._row_group_cache[group] = table
+                self._cached_bytes += table.nbytes
+        else:
+            self._row_group_cache.move_to_end(group)
 
         start = self._group_ends[group - 1] if group else 0
         local_row = index - start
-        path, group_index = self._groups[group]
-        row = self._cached_table.slice(local_row, 1).to_pylist()[0]
+        row = table.slice(local_row, 1).to_pylist()[0]
         decision = classify_lccc_turns(row["turns"])
         decision.update(
             sample_id=row.get("sample_id") or f"{path}:{group_index}:{local_row}",
@@ -126,8 +136,5 @@ def render_lccc_conversation(tokenizer, conversation, max_tokens, assistant_end)
     """Keep only complete, supervised replies that fit in the model context."""
     if conversation is None:
         return None
-    ids, mask = tokenizer.render_conversation(conversation, max_tokens=max_tokens)
-    for end in range(len(ids), 0, -1):
-        if ids[end - 1] == assistant_end:
-            return ids[:end], mask[:end]
-    return None
+    rendered = render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assistant_end)
+    return rendered[:2] if rendered is not None else None

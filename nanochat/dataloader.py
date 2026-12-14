@@ -22,18 +22,21 @@ import logging
 import numbers
 import os
 import random
+import sqlite3
 import sys
+import tempfile
 import time
 from collections import OrderedDict, defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import pyarrow.parquet as pq
-from data.parquet.quality import remaining_cross_split_count
+from data.parquet.quality import normalized_hash, remaining_cross_split_count
 
 from nanochat.common import get_dist_info
-from nanochat.dataset import get_parquet_paths
+from nanochat.dataset import _dataset_directories, get_parquet_paths
 
 _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
@@ -449,6 +452,49 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
+def _shard_stat(path):
+    stat = Path(path).stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=2)
+def _verify_combined_split_isolation(shards):
+    """Check normalized text across a frozen multi-directory split selection."""
+    with tempfile.TemporaryDirectory(prefix="nanochat-split-union-") as temporary:
+        connection = sqlite3.connect(Path(temporary) / "texts.sqlite3")
+        try:
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("CREATE TABLE seen (hash TEXT PRIMARY KEY, split TEXT) WITHOUT ROWID")
+            with connection:
+                for split, path, identity in shards:
+                    if _shard_stat(path) != identity:
+                        raise ValueError(f"Dataset shard changed during combined split audit: {path}")
+                    with pq.ParquetFile(path) as parquet:
+                        for batch in parquet.iter_batches(batch_size=4096, columns=["text"]):
+                            for text in batch.column(0).to_pylist():
+                                if not isinstance(text, str) or not text.strip():
+                                    continue
+                                fingerprint = normalized_hash(text)
+                                cursor = connection.execute(
+                                    "INSERT OR IGNORE INTO seen VALUES (?, ?)", (fingerprint, split),
+                                )
+                                if not cursor.rowcount:
+                                    previous = connection.execute(
+                                        "SELECT split FROM seen WHERE hash = ?", (fingerprint,),
+                                    ).fetchone()[0]
+                                    if previous != split:
+                                        raise ValueError(
+                                            f"Combined dataset has an exact duplicate across splits "
+                                            f"({previous} and {split}): {path}"
+                                        )
+            for _, path, identity in shards:
+                if _shard_stat(path) != identity:
+                    raise ValueError(f"Dataset shard changed during combined split audit: {path}")
+        finally:
+            connection.close()
+
+
 def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
                                 reject_cross_split_duplicates=False):
     """Verify manifest-backed corpus bytes once at stateful loader startup.
@@ -463,6 +509,17 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
         data_dir = [data_dir]
     if not data_dir:
         return [], {}
+
+    if reject_cross_split_duplicates and len(data_dir) > 1:
+        directories = list(_dataset_directories(data_dir))
+        union = tuple(
+            (split, str(Path(path).resolve()), _shard_stat(path))
+            for split in ("val", "test", "train")
+            for directory in directories
+            if split != "test" or (directory / split).is_dir()
+            for path in get_parquet_paths(split, directory)
+        )
+        _verify_combined_split_isolation(union)
 
     selected_paths = {Path(path).resolve() for path in parquet_paths}
     identities = []
@@ -628,6 +685,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     _, rank, _, world_size = get_dist_info()
     verified_hashes = {}
     legacy_verified_hashes = {}
+    if reject_cross_split_duplicates and not (_track_state or exact_resume):
+        _verified_dataset_manifests(
+            parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
+            reject_cross_split_duplicates=True,
+        )
     if _track_state or exact_resume:
         dataset_signature = _dataset_signature(parquet_paths)
         dataset_manifests, verified_hashes = _verified_dataset_manifests(
@@ -891,6 +953,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 for text_value, ref in zip(doc_batch, refs):
                     if not isinstance(text_value, str):
                         reject_sample(ref, "invalid_text_type", type(text_value).__name__)
+                    elif not text_value.strip():
+                        reject_sample(ref, "empty_text", "empty or whitespace-only document")
                     elif max_document_chars is not None and len(text_value) > max_document_chars:
                         reject_sample(ref, "overlong_characters", f"{len(text_value)} > {max_document_chars}")
                     else:

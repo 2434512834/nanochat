@@ -411,7 +411,11 @@ def test_default_generation_budget_rejects_full_prompt_without_forward():
     assert model.forward_lengths == []
 
 
-def test_forced_tool_token_counts_toward_generation_budget(monkeypatch):
+@pytest.mark.parametrize("budget,ids,masks", [
+    (4, [256, 49, 257, 65], [1, 1, 1, 1]),
+    (6, [256, 49, 257, 258, 49, 259], [1, 1, 1, 0, 0, 0]),
+])
+def test_tool_output_is_complete_and_counts_toward_generation_budget(budget, ids, masks):
     class ScriptedModel(CountingModel):
         def forward(self, ids, kv_cache=None, logits_mode="all"):
             B, T = ids.shape
@@ -422,15 +426,31 @@ def test_forced_tool_token_counts_toward_generation_budget(monkeypatch):
             logits[..., next_token] = 100.0
             return logits[:, -1:, :] if logits_mode == "last" else logits
 
-    monkeypatch.setattr("nanochat.engine.use_calculator", lambda expression: "7")
     model = ScriptedModel()
     engine = Engine(model, ByteTokenizer())
 
-    columns = list(engine.generate_steps([261, 72], max_tokens=4, temperature=0.0))
+    columns = list(engine.generate_steps([261, 72], max_tokens=budget, temperature=0.0))
 
-    assert [step.token_ids for step in columns] == [[256], [49], [257], [258]]
-    assert [step.token_masks for step in columns] == [[1], [1], [1], [0]]
-    assert model.forward_lengths == [2, 1, 1, 1]
+    assert [step.token_ids[0] for step in columns] == ids
+    assert [step.token_masks[0] for step in columns] == masks
+    assert model.forward_lengths == [2] + [1] * (budget - 1)
+
+
+@pytest.mark.parametrize("expression", [[49, 47, 48], [256, 49], [258, 49]])
+def test_tool_failure_does_not_inject_output_or_stop_generation(expression):
+    scripted = [256, *expression, 257, 65, 260]
+
+    class ScriptedModel(CountingModel):
+        def forward(self, ids, kv_cache=None, logits_mode="all"):
+            self.next_token = scripted[len(self.forward_lengths)]
+            return super().forward(ids, kv_cache=kv_cache, logits_mode=logits_mode)
+
+    tokens, masks, metadata = Engine(ScriptedModel(), ByteTokenizer()).generate_batch(
+        [261, 72], max_tokens=16, temperature=0.0, return_metadata=True,
+    )
+    assert tokens[0][2:] == scripted[:-1]
+    assert masks[0][2:] == [1] * (len(scripted) - 1)
+    assert metadata[0]["finish_reason"] == "eos"
 
 
 def test_num_samples_count():

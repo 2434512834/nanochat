@@ -15,72 +15,12 @@ import torch
 import torch.nn.functional as F
 import math
 from numbers import Integral, Real
-import signal
-import warnings
-from contextlib import contextmanager
 from collections import deque
 from dataclasses import dataclass
+from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
 from nanochat.context_policy import resolve_context_policy
-
-# -----------------------------------------------------------------------------
-# Calculator tool helpers
-@contextmanager
-def timeout(duration, formula):
-    def timeout_handler(signum, frame):
-        raise Exception(f"'{formula}': timed out after {duration} seconds")
-
-    signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(duration)
-    yield
-    signal.alarm(0)
-
-def eval_with_timeout(formula, max_time=3):
-    try:
-        with timeout(max_time, formula):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                return eval(formula, {"__builtins__": {}}, {})
-    except Exception as e:
-        signal.alarm(0)
-        # print(f"Warning: Failed to eval {formula}, exception: {e}") # it's ok ignore wrong calculator usage
-        return None
-
-def use_calculator(expr):
-    """
-    Evaluate a Python expression safely.
-    Supports both math expressions and string operations like .count()
-    """
-    # Remove commas from numbers
-    expr = expr.replace(",", "")
-
-    # Check if it's a pure math expression (old behavior)
-    if all([x in "0123456789*+-/.() " for x in expr]):
-        if "**" in expr:  # disallow power operator
-            return None
-        return eval_with_timeout(expr)
-
-    # Check if it's a string operation we support
-    # Allow: strings (single/double quotes), .count(), letters, numbers, spaces, parens
-    allowed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'\"()._ "
-    if not all([x in allowed_chars for x in expr]):
-        return None
-
-    # Disallow dangerous patterns
-    dangerous_patterns = ['__', 'import', 'exec', 'eval', 'compile', 'open', 'file',
-                         'input', 'raw_input', 'globals', 'locals', 'vars', 'dir',
-                         'getattr', 'setattr', 'delattr', 'hasattr']
-    expr_lower = expr.lower()
-    if any(pattern in expr_lower for pattern in dangerous_patterns):
-        return None
-
-    # Only allow .count() method for now (can expand later)
-    if '.count(' not in expr:
-        return None
-
-    # Evaluate with timeout
-    return eval_with_timeout(expr)
 
 # -----------------------------------------------------------------------------
 class KVCache:
@@ -267,7 +207,7 @@ class RowState:
         self.current_tokens = current_tokens or [] # Current token sequence for this row
         self.forced_tokens = deque() # Queue of tokens to force inject
         self.in_python_block = False # Whether we are inside a python block
-        self.python_expr_tokens = [] # Tokens of the current python expression
+        self.python_expr_tokens = None # None also marks a rejected or overflowing block
         self.completed = False # Whether this row has completed generation
         self.generated_count = 0
 
@@ -413,11 +353,11 @@ class Engine:
                     state.completed = True
                     state.forced_tokens.clear()
                     continue
-                if not enable_tools:
+                if not enable_tools or is_forced:
                     continue
                 if next_token == python_start:
+                    state.python_expr_tokens = None if state.in_python_block else []
                     state.in_python_block = True
-                    state.python_expr_tokens = []
                 elif next_token == python_end and state.in_python_block:
                     state.in_python_block = False
                     if state.python_expr_tokens:
@@ -425,12 +365,15 @@ class Engine:
                         result = use_calculator(expr)
                         if result is not None:
                             result_tokens = self.tokenizer.encode(str(result))
-                            state.forced_tokens.append(output_start)
-                            state.forced_tokens.extend(result_tokens)
-                            state.forced_tokens.append(output_end)
-                    state.python_expr_tokens = []
-                elif state.in_python_block:
-                    state.python_expr_tokens.append(next_token)
+                            framed = [output_start, *result_tokens, output_end]
+                            if len(framed) <= max_tokens - state.generated_count:
+                                state.forced_tokens.extend(framed)
+                    state.python_expr_tokens = None
+                elif state.python_expr_tokens is not None:
+                    if len(state.python_expr_tokens) >= MAX_EXPRESSION_CHARS or next_token in (output_start, output_end):
+                        state.python_expr_tokens = None
+                    else:
+                        state.python_expr_tokens.append(next_token)
 
             next_active = [not state.completed for state in row_states]
             first_iteration = False
@@ -503,6 +446,7 @@ if __name__ == "__main__":
     """
     import argparse
     import time
+    import time
     parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
     parser.add_argument("--allow-unverified-tokenizer", action="store_true",
                         help="Use the original global tokenizer for a legacy checkpoint without a fingerprint")
@@ -521,34 +465,34 @@ if __name__ == "__main__":
     prompt_tokens = tokenizer.encode("The chemical formula of water is", prepend=bos_token_id)
     # generate the reference sequence using the model.generate() function
     generated_tokens = []
-    torch.cuda.synchronize()
-    t0 = time.time()
+    def synchronize():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    synchronize()
+    t0 = time.perf_counter()
     stream = model.generate(prompt_tokens, **kwargs)
     for token in stream:
         generated_tokens.append(token)
-        chunk = tokenizer.decode([token])
-        print(chunk, end="", flush=True)
-    print()
-    torch.cuda.synchronize()
-    t1 = time.time()
+    synchronize()
+    t1 = time.perf_counter()
+    print(tokenizer.decode(generated_tokens))
     print(f"Reference time: {t1 - t0:.2f}s")
     reference_ids = generated_tokens
     # generate tokens with Engine
     generated_tokens = []
     engine = Engine(model, tokenizer)
     stream = engine.generate_steps(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
-    torch.cuda.synchronize()
-    t0 = time.time()
+    synchronize()
+    t0 = time.perf_counter()
     for step in stream:
         if not step.active_mask[0]:
             continue
         token = step.token_ids[0] # only print out the first row
         generated_tokens.append(token)
-        chunk = tokenizer.decode([token])
-        print(chunk, end="", flush=True)
-    print()
-    torch.cuda.synchronize()
-    t1 = time.time()
+    synchronize()
+    t1 = time.perf_counter()
+    print(tokenizer.decode(generated_tokens))
     print(f"Engine time: {t1 - t0:.2f}s")
     # compare the two sequences
     for i in range(len(reference_ids)):

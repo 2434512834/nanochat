@@ -31,7 +31,7 @@ import torch
 import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
-from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.gpt import FFN_ACTIVATIONS, GPT, GPTConfig, Linear
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
     assert_distributed_train_loader_consistent,
@@ -125,6 +125,8 @@ parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding 
 parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
 parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
 parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
+parser.add_argument("--ffn-activation", choices=FFN_ACTIVATIONS, default=None,
+                    help="FFN activation for fresh training (default: relu2); resumes use the saved architecture")
 parser.add_argument("--ffn-hidden-dim", type=int, default=None, help="exact FFN hidden width; mutually exclusive with --ffn-expansion")
 parser.add_argument("--ffn-align", type=int, default=None, help="round FFN hidden width up to this multiple (default: 128)")
 parser.add_argument("--embedding-precision", choices=("A", "B", "C"), default=None,
@@ -576,7 +578,7 @@ def build_model_meta(depth, attention):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
-        ffn_hidden_dim=ffn_hidden_dim, long_window=args.long_window,
+        ffn_hidden_dim=ffn_hidden_dim, ffn_activation=args.ffn_activation, long_window=args.long_window,
         short_window=args.short_window, embedding_precision=args.embedding_precision,
         compute_dtype=precision.dtype_name,
     )
@@ -653,6 +655,7 @@ if resuming:
     for option, saved_value in (
         ("model_seed", saved_user_config.get("model_seed", 42)),
         ("embedding_precision", model_config.embedding_precision),
+        ("ffn_activation", model_config.ffn_activation),
         ("long_window", model_config.long_window),
         ("short_window", model_config.short_window),
         ("ffn_expansion", saved_user_config.get("ffn_expansion", 4.0)),
@@ -686,6 +689,7 @@ if resuming:
         model.init_rotary_embeddings()
 else:
     args.attention = args.attention or DEFAULT_TRAIN_ATTENTION
+    args.ffn_activation = args.ffn_activation or "relu2"
     args.model_seed = 42 if args.model_seed is None else args.model_seed
     args.embedding_precision = args.embedding_precision or "A"
     if args.ffn_hidden_dim is None:

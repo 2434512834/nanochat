@@ -149,9 +149,12 @@ class Task:
 
     def __init__(self, start=0, stop=None, step=1):
         # allows a lightweight logical view over a dataset
-        assert start >= 0, f"Start must be non-negative, got {start}"
-        assert stop is None or stop >= start, f"Stop should be greater than or equal to start, got {stop} and {start}"
-        assert step >= 1, f"Step must be strictly positive, got {step}"
+        if type(start) is not int or start < 0:
+            raise ValueError("Task start must be a nonnegative integer")
+        if stop is not None and (type(stop) is not int or stop < start):
+            raise ValueError("Task stop must be an integer no smaller than start")
+        if type(step) is not int or step < 1:
+            raise ValueError("Task step must be a positive integer")
         self.start = start
         self.stop = stop # could be None here
         self.step = step
@@ -168,19 +171,16 @@ class Task:
         raise NotImplementedError
 
     def __len__(self):
-        start = self.start
-        stop = self.num_examples() if self.stop is None else self.stop
-        step = self.step
-        span = stop - start
-        num = (span + step - 1) // step # ceil_div(span, step)
-        assert num >= 0, f"Negative number of examples???: {num}" # prevent footguns
-        return num
+        available = self.num_examples()
+        stop = available if self.stop is None else min(self.stop, available)
+        return len(range(self.start, stop, self.step))
 
     def __getitem__(self, index: int):
-        assert isinstance(index, int), f"Index must be an integer, got {type(index)}"
-        physical_index = self.start + index * self.step
-        conversation = self.get_example(physical_index)
-        return conversation
+        if type(index) is not int:
+            raise TypeError("Task index must be an integer")
+        if not 0 <= index < len(self):
+            raise IndexError(f"Task index {index} is outside the selected view")
+        return self.get_example(self.start + index * self.step)
 
     def evaluate(self, problem, completion):
         raise NotImplementedError

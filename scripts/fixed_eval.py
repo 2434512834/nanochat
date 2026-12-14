@@ -22,7 +22,7 @@ import torch.distributed as dist
 
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
-from nanochat.context_policy import resolve_context_policy
+from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat.engine import Engine
 from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from nanochat.fixed_eval import (
@@ -211,13 +211,10 @@ def main(argv=None):
                             messages[len(earlier["messages"])] = {
                                 "role": "assistant", "content": local_predictions[earlier["id"]],
                             }
-                    prompt = tokenizer.render_for_completion({
-                        "messages": [*messages, {"role": "assistant", "content": case["answer"]}],
-                    }, max_tokens=None)
-                    try:
-                        context_policy.check_request(len(prompt), args.max_new_tokens, model=model)
-                    except ValueError as error:
-                        raise ValueError(f"Case {case['id']!r}: {error}") from error
+                    prompt = render_completion_prompt(
+                        tokenizer, {"messages": [*messages, {"role": "assistant", "content": case["answer"]}]},
+                        context_policy, model=model, max_new_tokens=args.max_new_tokens, label=f"Case {case['id']!r}",
+                    )
                     prompt_info[case["id"]] = {
                         "sha256": hashlib.sha256(
                             json.dumps(prompt, separators=(",", ":")).encode("ascii")
