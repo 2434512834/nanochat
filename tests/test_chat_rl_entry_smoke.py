@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from nanochat import checkpoint_manager
+from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 from nanochat import optim as nanochat_optim
 from nanochat.gpt import GPT, GPTConfig
 from tasks.common import Task
@@ -86,7 +87,16 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     torch.set_num_threads(1)
     tokenizer = make_tokenizer()
     real_load_model = checkpoint_manager.load_model
+    policy_forward_calls = []
+    real_forward = GPT.forward
     source_fingerprint = {"value": "a" * 64}
+
+    def track_policy_forward(model, *args, **kwargs):
+        if kwargs.get("loss_reduction") == "none":
+            policy_forward_calls.append(1)
+        return real_forward(model, *args, **kwargs)
+
+    monkeypatch.setattr(GPT, "forward", track_policy_forward)
 
     def fake_source_model(source, device, phase, *, model_tag, step,
                           attention_backend, precision_policy):
@@ -105,12 +115,15 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         model = GPT(config).to(device)
         model.init_weights()
         model.configure_attention_backend(device, "sdpa")
+        tokenizer_sha = checkpoint_manager.tokenizer_sha256(tokenizer)
         return model, tokenizer, {
             "step": 0, "checkpoint_id": "sft-fixture", "tokenizer_verified": True,
             "model_init_seed": 1234,
             "model_config": asdict(config),
             "effective_precision_policy": precision_policy.as_dict(),
+            "chat_protocol": chat_protocol_record(), "tokenizer": {"sha256": tokenizer_sha},
             "sft_resume": {"format_version": 3, "data_fingerprint": "fixture-sft-data",
+                           "chat_binding": chat_resume_binding(tokenizer_sha),
                            "config": {"validation_partition": {
                 "version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
                 "gsm8k": {"source_split": "train", "source_size": 3,
@@ -135,6 +148,7 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     reference = tmp_path / "reference"
     TinyEngine.fail_second_attempt = False
     _run_rl(monkeypatch, reference)
+    assert len(policy_forward_calls) == 1
     reference_dir = reference / "chatrl_checkpoints" / "tiny"
     reference_weights, _, reference_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(
         reference_dir, 2, "cpu", load_optimizer=True,

@@ -98,9 +98,27 @@ try:
     backend = model.get("attention_backend", "auto")
     if backend not in ATTENTION_BACKENDS:
         raise ValueError(f"unknown attention backend: {backend!r}")
+    isolate = model.get("independent_documents", True)
+    reset_positions = model.get("reset_document_positions", isolate)
+    if type(isolate) is not bool or type(reset_positions) is not bool or (reset_positions and not isolate):
+        raise ValueError("document isolation and position reset must be booleans, with reset requiring isolation")
+    sft_eval = tuple(evaluation.get(key, default) for key, default in (
+        ("sft_every", 2), ("sft_min_examples", 16), ("sft_min_targets", 512),
+        ("sft_min_task_examples", 8), ("sft_early_stop_patience", 0),
+    ))
+    if (any(type(value) is not int or value < 1 for value in sft_eval[:-1])
+            or type(sft_eval[-1]) is not int or sft_eval[-1] < 0):
+        raise ValueError("invalid SFT evaluation cadence, thresholds, or early-stopping patience")
+    sft = config.get("sft", {})
+    if not isinstance(sft, dict):
+        raise ValueError("sft must contain configuration fields")
+    sparse_capacity = sft.get("sparse_lm_head_capacity", 0)
+    if type(sparse_capacity) is not int or not 0 <= sparse_capacity < context:
+        raise ValueError("SFT sparse LM Head capacity must be nonnegative and smaller than context")
 except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
     raise SystemExit(f"{path}: {error}") from error
-print(*paths, vocab, max_chars, depth, aspect, head, context, eval_tokens, attention, ffn, backend, sep="\n")
+print(*paths, vocab, max_chars, depth, aspect, head, context, eval_tokens, attention, ffn, backend,
+      int(isolate), int(reset_positions), *sft_eval, sparse_capacity, sep="\n")
 PY
 ) || fail 'Invalid 4060 YAML configuration.'
 mapfile -t config <<<"$config_values"
@@ -112,6 +130,13 @@ depth=${config[4]} aspect_ratio=${config[5]} head_dim=${config[6]}
 context=${config[7]} eval_tokens=${config[8]}
 attention=${config[9]} ffn_activation=${config[10]}
 requested_backend=${config[11]}
+isolate=${config[12]} reset_positions=${config[13]}
+sft_eval_every=${config[14]} sft_min_examples=${config[15]} sft_min_targets=${config[16]}
+sft_min_task_examples=${config[17]} sft_early_stop_patience=${config[18]}
+sft_sparse_capacity=${config[19]}
+base_document_args=(--no-independent-documents --no-reset-document-positions)
+if (( isolate )); then base_document_args[0]=--independent-documents; fi
+if (( reset_positions )); then base_document_args[1]=--reset-document-positions; fi
 if command -v nvidia-smi >/dev/null; then
     nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 elif [[ -x /usr/lib/wsl/lib/nvidia-smi ]]; then
@@ -241,6 +266,9 @@ PY
 fi
 settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d$depth/aspect$aspect_ratio/head$head_dim/context$context" \
     "attention-$attention/backend-$backend/ffn-$ffn_activation/eval-tokens-$eval_tokens" \
+    "documents-isolate-$isolate/reset-positions-$reset_positions" \
+    "sft-eval-every-$sft_eval_every/min-examples-$sft_min_examples/min-targets-$sft_min_targets/min-task-examples-$sft_min_task_examples/patience-$sft_early_stop_patience" \
+    "sft-sparse-lm-head-$sft_sparse_capacity" \
     "tokenizer-pattern-$tokenizer_pattern_hash" \
     "tokenizer-$vocab_size/$tokenizer_max_chars" "base-$base_steps/sft-$sft_steps" "suite-$suite_sha" \
     "split-audit-$split_audit_sha" \
@@ -260,11 +288,13 @@ fi
 tokenizer_dir="$NANOCHAT_BASE_DIR/tokenizer"
 if [[ -f $NANOCHAT_BASE_DIR/tokenizer.sha256 ]]; then
     stage 'Reuse the verified tokenizer'
+    [[ -f $tokenizer_dir/tokenizer.json ]] || fail 'This run uses a historical tokenizer. Migrate its trusted artifact into a new run directory.'
+    grep -q '  tokenizer.json$' "$NANOCHAT_BASE_DIR/tokenizer.sha256" || fail 'The saved tokenizer checksum must bind tokenizer.json.'
     (cd -- "$tokenizer_dir" && sha256sum --check --status ../tokenizer.sha256) || fail 'The saved tokenizer changed or is incomplete.'
 else
     stage 'Train the LCCC tokenizer'
     "$python" -m scripts.tok_train --dataset-path "$parquet_dir" --max-chars="$tokenizer_max_chars" --vocab-size="$vocab_size"
-    (cd -- "$tokenizer_dir" && sha256sum tokenizer.pkl token_bytes.pt) >"$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp"
+    (cd -- "$tokenizer_dir" && sha256sum tokenizer.json token_bytes.pt) >"$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp"
     mv -- "$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp" "$NANOCHAT_BASE_DIR/tokenizer.sha256"
 fi
 if [[ ! -f $NANOCHAT_BASE_DIR/tokenizer-eval.done ]]; then
@@ -308,7 +338,7 @@ for ((transition=0; transition<12; transition++)); do
                 "${budget_args[@]}" \
                 --depth="$depth" --aspect-ratio="$aspect_ratio" --head-dim="$head_dim" \
                 --attention="$attention" --ffn-activation="$ffn_activation" --window-pattern=L --max-seq-len="$context" \
-                --reject-cross-split-duplicates \
+                --reject-cross-split-duplicates "${base_document_args[@]}" \
                 --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
                 --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \
                 --core-metric-every=-1 --sample-every=-1 --save-every=5 --save-every-seconds=900 \
@@ -344,6 +374,10 @@ for ((transition=0; transition<12; transition++)); do
                 "${budget_args[@]}" \
                 --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" \
                 --num-iterations="$sft_steps" --eval-tokens="$eval_tokens" --sft-test-tokens="$eval_tokens" \
+                --isolate-conversations="$isolate" --reset-conversation-positions="$reset_positions" \
+                --sparse-lm-head-capacity="$sft_sparse_capacity" \
+                --eval-every="$sft_eval_every" --min-val-examples="$sft_min_examples" --min-val-targets="$sft_min_targets" \
+                --min-val-task-examples="$sft_min_task_examples" --early-stop-patience="$sft_early_stop_patience" \
                 --chatcore-every=-1 --save-every=2 --save-every-seconds=900 --run="${WANDB_RUN:-dummy}"
             ;;
         sft_eval)

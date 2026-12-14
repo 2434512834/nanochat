@@ -47,6 +47,43 @@ def test_flops_estimate_is_stable_after_fp8_linear_conversion():
     assert model.estimate_flops() == baseline_flops
 
 
+@pytest.mark.parametrize("mode,layer", [("legacy", 1), ("midpoint", 0)])
+def test_two_layer_backout_uses_the_configured_block_output(mode, layer):
+    torch.manual_seed(811)
+    model = GPT(GPTConfig(sequence_len=8, vocab_size=64, n_layer=2, n_head=1,
+                          n_kv_head=1, n_embd=32, window_pattern="L",
+                          compute_dtype="float32", backout_mode=mode))
+    model.init_weights()
+    model.configure_attention_backend("cpu", "sdpa")
+    outputs = []
+    hooks = [block.register_forward_hook(lambda _, args, output: outputs.append(output))
+             for block in model.transformer.h]
+    try:
+        with torch.no_grad():
+            model.transformer.h[-1].attn.c_proj.weight.normal_(std=0.05)
+            logits = model(torch.tensor([[1, 2, 3, 4]]))
+            expected = model._project_logits(gpt_module.norm(outputs[-1] - model.backout_lambda * outputs[layer]))
+            other = model._project_logits(gpt_module.norm(outputs[-1] - model.backout_lambda * outputs[1 - layer]))
+    finally:
+        for hook in hooks:
+            hook.remove()
+    torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+    assert not torch.allclose(logits, other)
+
+
+def test_single_layer_disables_backout_and_zero_adamw_decay_is_explicit():
+    model = GPT(GPTConfig(sequence_len=8, vocab_size=64, n_layer=1, n_head=1,
+                          n_kv_head=1, n_embd=32, window_pattern="L"))
+    assert model.backout_layer is None
+    assert not model.backout_lambda.requires_grad
+    defaults = model.setup_optimizer()
+    assert defaults.param_groups[0]["weight_decay"] > 0
+    optimizer = model.setup_optimizer(weight_decay=0.1, adamw_weight_decay=0.0)
+    for group in optimizer.param_groups:
+        assert all(parameter is not model.backout_lambda for parameter in group["params"])
+        assert group["weight_decay"] == (0.0 if group["kind"] == "adamw" else 0.1)
+
+
 @pytest.mark.parametrize("activation", ["legacy-relu2", "swiglu"])
 def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch, activation):
     monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.float32)

@@ -9,6 +9,7 @@ from nanochat.checkpoint_manager import (
     find_largest_model, find_last_step,
 )
 from nanochat.offline import offline_enabled, preflight_offline
+from nanochat.chat_protocol import require_training_chat_binding
 
 
 def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
@@ -51,15 +52,17 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                     except (OSError, ValueError) as error:
                         issues.append(f"tokenizer binding: {error}")
                 else:
-                    tokenizer_dir = base / "tokenizer"
                     dataloader = metadata.get("dataloader")
                     if not isinstance(dataloader, dict) or "tokenizer_sha256" not in dataloader:
                         issues.append("legacy source checkpoint has no verified tokenizer binding for SFT training")
+                    else:
+                        issues.append("legacy source checkpoint has a historical tokenizer digest; migrate it before SFT training")
 
                 if source == "sft":
                     # An explicit SFT resume needs every rank's optimizer and
                     # data state, even though the initial model load is model-only.
                     try:
+                        require_training_chat_binding(metadata, "sft_resume", metadata.get("tokenizer", {}).get("sha256"))
                         _verify_candidate_checkpoint(checkpoint_dir, chosen_step, purpose="resume")
                     except (OSError, ValueError) as error:
                         issues.append(f"SFT resume checkpoint: {error}")

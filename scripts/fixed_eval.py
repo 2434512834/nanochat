@@ -23,6 +23,7 @@ import torch.distributed as dist
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.context_policy import render_completion_prompt, resolve_context_policy
+from nanochat import chat_protocol
 from nanochat.engine import Engine
 from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from nanochat.fixed_eval import (
@@ -39,6 +40,9 @@ from nanochat.fixed_eval import (
     validate_split_audit,
 )
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.generation_config import (
+    FIXED_EVAL_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
+)
 from nanochat.offline import preflight_offline
 from nanochat.run_identity import source_fingerprint
 
@@ -57,6 +61,7 @@ def _gather_failure(local_error, *, world_size, context):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
+    add_generation_arguments(parser)
     parser.add_argument("--source", choices=("base", "sft", "rl"), required=True)
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--suite-sha256", required=True,
@@ -67,7 +72,6 @@ def main(argv=None):
                         help="Converted dataset root with train Parquet hash columns; repeatable")
     parser.add_argument("--split-audit-report", type=Path, action="append", default=[],
                         help="Passing split audit JSON; repeat once per --train-dataset-dir")
-    parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--model-tag")
     parser.add_argument("--step", type=int)
     parser.add_argument("--output", type=Path, required=True)
@@ -75,8 +79,6 @@ def main(argv=None):
                         help="Explicitly replace an existing evaluation report")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"), default=None)
     parser.add_argument("--allow-unverified-tokenizer", action="store_true")
-    parser.add_argument("--tools", choices=("off", "calculator"), default="off",
-                        help="score model-only output by default; calculator is a separate protocol")
     parser.add_argument("--history", choices=("gold", "self"), default="gold",
                         help="gold history or model-generated previous turns for episode cases")
     parser.add_argument("--compare-with", type=Path,
@@ -84,8 +86,10 @@ def main(argv=None):
     parser.add_argument("--max-accuracy-drop", type=float, default=0.0,
                         help="Predeclared paired accuracy regression threshold, as a fraction")
     args = parser.parse_args(argv)
-    if args.max_new_tokens < 1:
-        parser.error("--max-new-tokens must be positive")
+    try:
+        generation_config = resolve_generation_config(args, defaults=FIXED_EVAL_GENERATION_DEFAULTS)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if not 0 <= args.max_accuracy_drop <= 1:
         parser.error("--max-accuracy-drop must be between 0 and 1")
     if args.split_audit_report and len(args.split_audit_report) != len(args.train_dataset_dir):
@@ -150,12 +154,14 @@ def main(argv=None):
         try:
             settings = {
                 "prompt_template": "nanochat.render_for_completion",
-                "prompt_renderer_sha256": sha256_file(inspect.getfile(type(tokenizer).render_for_completion)),
+                "prompt_renderer_sha256": sha256_file(inspect.getfile(chat_protocol.render_for_completion)),
+                "chat_protocol": chat_protocol.chat_protocol_record(),
                 "scorer_sha256": sha256_file(inspect.getfile(score_case)),
-                "generation": {"temperature": 0.0, "top_k": None, "num_samples": 1,
-                               "seed": 42, "max_new_tokens": args.max_new_tokens,
+                "generation": {"temperature": generation_config.temperature, "top_k": generation_config.top_k,
+                               "num_samples": generation_config.num_samples, "seed": generation_config.seed,
+                               "max_new_tokens": generation_config.max_new_tokens,
                                "stop": "assistant_end_or_bos_or_length",
-                               "tools": args.tools, "history": args.history},
+                               "tools": generation_config.tools, "history": args.history},
                 "context": {"one_conversation_per_request": True, "packing": False,
                             "truncation": "error", "position_reset": "request_start",
                             "train_context_len": context_policy.train_context_len,
@@ -213,7 +219,7 @@ def main(argv=None):
                             }
                     prompt = render_completion_prompt(
                         tokenizer, {"messages": [*messages, {"role": "assistant", "content": case["answer"]}]},
-                        context_policy, model=model, max_new_tokens=args.max_new_tokens, label=f"Case {case['id']!r}",
+                        context_policy, model=model, max_new_tokens=generation_config.max_new_tokens, label=f"Case {case['id']!r}",
                     )
                     prompt_info[case["id"]] = {
                         "sha256": hashlib.sha256(
@@ -223,8 +229,9 @@ def main(argv=None):
                         "messages": messages,
                     }
                     generation = collect_generation(
-                        engine, prompt, tokenizer, max_tokens=args.max_new_tokens,
-                        enable_tools=args.tools == "calculator",
+                        engine, prompt, tokenizer, max_tokens=generation_config.max_new_tokens,
+                        enable_tools=generation_config.enable_tools, temperature=generation_config.temperature,
+                        top_k=generation_config.top_k, seed=generation_config.seed,
                     )
                     local_predictions[case["id"]] = generation["completion"]
                     generation_info[case["id"]] = generation
@@ -257,6 +264,7 @@ def main(argv=None):
             model_hashes = [entry["sha256"] for entry in checkpoint_records
                             if entry.get("path", "").startswith("model_")]
             report.update({"protocol": protocol, "exact_overlap": overlap,
+                           "generation_config": generation_config.as_dict(),
                            "split_audits": split_audits,
                            "split_isolation": {
                                "audits_supplied": len(split_audits),
@@ -277,6 +285,9 @@ def main(argv=None):
                            },
                            "model": {"source": args.source, "step": meta.get("step"),
                                      "checkpoint_id": meta["checkpoint_id"],
+                                     "checkpoint_chat_protocol": chat_protocol.checkpoint_chat_protocol(meta),
+                                     "model_config_sha256": meta.get("model_config_sha256"),
+                                     "model_config_verified": meta.get("model_config_verified", False),
                                      "checkpoint_file_sha256": model_hashes[0] if len(model_hashes) == 1 else None,
                                      "run_identity": meta.get("run_identity")}})
             if args.compare_with is not None:

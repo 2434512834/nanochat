@@ -12,5 +12,14 @@ model:
   attention_backend: auto
   ffn_activation: relu2
   context: 512
+  independent_documents: true
+  reset_document_positions: true
+sft:
+  sparse_lm_head_capacity: 0
 evaluation:
   tokens: 4096
+  sft_every: 2
+  sft_min_examples: 16
+  sft_min_targets: 512
+  sft_min_task_examples: 8
+  sft_early_stop_patience: 0

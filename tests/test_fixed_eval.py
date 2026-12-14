@@ -19,6 +19,7 @@ from nanochat.fixed_eval import (
     summarize_results,
     validate_split_audit,
 )
+from nanochat.assistant_response import ToolEvent
 from nanochat.engine import GenerationStep
 
 
@@ -203,7 +204,7 @@ def test_generation_uses_real_stop_reason_and_tool_provenance():
     class Tokenizer:
         def encode_special(self, value):
             return {"<|python_start|>": 10, "<|python_end|>": 11,
-                    "<|output_start|>": 12}[value]
+                    "<|output_start|>": 12, "<|output_end|>": 13}[value]
 
         def decode(self, tokens):
             return "".join(chr(value) for value in tokens if value >= 65)
@@ -211,18 +212,20 @@ def test_generation_uses_real_stop_reason_and_tool_provenance():
     class Engine:
         def generate_steps(self, prompt, **kwargs):
             assert kwargs["enable_tools"] is True
-            for token, sampled, reason in [
+            for index, (token, sampled, reason) in enumerate([
                 (10, 1, None), (65, 1, None), (11, 1, None),
-                (12, 0, None), (66, 0, None), (99, 1, "eos"),
-            ]:
+                (12, 0, None), (66, 0, None), (13, 0, None), (99, 1, "eos"),
+            ]):
+                events = (ToolEvent(0, index, "success", True, (65,), (66,)),) if token == 13 else ()
                 yield GenerationStep([token], [sampled], [True], [reason is None],
-                                     [reason], [1])
+                                     [reason], [index + 1], events)
 
     result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=8, enable_tools=True)
     assert result["completion"] == "AB"
     assert result["finish_reason"] == "eos"
-    assert result["generated_tokens"] == 6
-    assert result["tool_tokens"] == 2
+    assert result["assistant_content"] == ""
+    assert result["generated_tokens"] == 7
+    assert result["tool_tokens"] == 3
     assert result["tool_call_count"] == 1
     assert result["tool_success_count"] == 1
     assert result["tool_failure_count"] == 0
@@ -240,10 +243,34 @@ def test_unfinished_tool_call_is_counted_as_failure():
 
     class Engine:
         def generate_steps(self, prompt, **kwargs):
-            yield GenerationStep([10], [1], [True], [False], ["length"], [1])
+            event = ToolEvent(0, 0, "incomplete", False, (), reason="generation_ended_inside_call")
+            yield GenerationStep([10], [1], [True], [False], ["length"], [1], (event,))
 
     result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=1, enable_tools=True)
     assert (result["tool_call_count"], result["tool_failure_count"], result["tool_incomplete_count"]) == (1, 1, 1)
+
+
+def test_forced_output_start_does_not_count_as_tool_success():
+    class Tokenizer:
+        def encode_special(self, token):
+            return {"<|python_start|>": 10, "<|python_end|>": 11}[token]
+
+        def decode(self, tokens):
+            return "".join(chr(value) for value in tokens if value >= 65)
+
+    class Engine:
+        def generate_steps(self, prompt, **kwargs):
+            for index, token in enumerate([10, 65, 11, 12]):
+                final = index == 3
+                event = ToolEvent(0, index, "incomplete", False, (65,), reason="result_not_fully_injected")
+                yield GenerationStep([token], [0 if final else 1], [True], [not final],
+                                     ["length" if final else None], [index + 1], (event,) if final else ())
+
+    result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=4, enable_tools=True)
+    assert result["completion"] == "A"
+    assert result["tool_success_count"] == 0
+    assert result["tool_failure_count"] == result["tool_incomplete_count"] == 1
+    assert result["tool_events"][0]["reason"] == "result_not_fully_injected"
 
 
 def test_generation_diagnostics_keep_failed_answer_in_denominator():

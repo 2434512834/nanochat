@@ -10,6 +10,7 @@ import pytest
 
 import nanochat.campaign as campaign_module
 from nanochat.campaign import Campaign, CampaignError
+from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 import scripts.campaign as campaign_script
 from scripts.campaign import _run_charged
 
@@ -170,6 +171,8 @@ def test_sft_failure_before_first_checkpoint_is_carried_into_retry_and_resume(
         "step": 1, "checkpoint_id": "sft1", "source_checkpoint_id": "base2",
         "tokenizer": {"sha256": TOKENIZER}, "campaign_dataset_sha256": HASH,
         "run_identity": {"run_id": campaign.manifest["run_id"]},
+        "chat_protocol": chat_protocol_record(),
+        "sft_resume": {"chat_binding": chat_resume_binding(TOKENIZER)},
         "sft_budget": {"total_gpu_seconds": 1000, "used_gpu_seconds": 110},
     }), encoding="utf-8")
     with recovered.locked():

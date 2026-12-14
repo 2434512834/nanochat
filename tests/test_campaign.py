@@ -8,6 +8,7 @@ import pytest
 
 import nanochat.campaign as campaign_module
 from nanochat.campaign import Campaign, CampaignError, choose_resumable
+from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 from scripts.chat_sft_core import capture_training_rng
 
 
@@ -173,13 +174,19 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
         }), encoding="utf-8")
         campaign.record_evaluation("base_eval", report)
         assert campaign.next_action() == ("chat_sft", None)
-    write_checkpoint(campaign.root, "sft", 1, run_id, "sft1",
-                     source_checkpoint_id="base2", sft_resume={"early_stop_state": {"stopped": False}})
+    resume_state = {"early_stop_state": {"stopped": False}, "chat_binding": chat_resume_binding(TOKENIZER)}
+    write_checkpoint(campaign.root, "sft", 1, run_id, "sft1", source_checkpoint_id="base2",
+                     chat_protocol=chat_protocol_record(), sft_resume=resume_state)
     with campaign.locked():
         assert campaign.next_action() == ("chat_sft", 1)
     write_checkpoint(campaign.root, "sft", 2, run_id, "sft2",
-                     source_checkpoint_id="sft1", sft_resume={"early_stop_state": {"stopped": False}})
+                     source_checkpoint_id="sft1", chat_protocol=chat_protocol_record(), sft_resume=resume_state,
+                     sft_final_eval_required=True)
     with campaign.locked():
+        assert campaign.next_action() == ("chat_sft", 2)
+        internal_report = campaign.root / "chatsft_checkpoints" / campaign.manifest["model_tag"] / "sft_eval_000002.json"
+        internal_report.write_text(json.dumps({"step": 2, "checkpoint_id": "sft2",
+                                               "validation": {}, "chatcore": {}, "test": None}), encoding="utf-8")
         assert campaign.next_action() == ("sft_eval", 2)
         report = campaign.root / "sft_report.json"
         protocol = {"version": 1, "suite_sha256": HASH,
@@ -248,6 +255,28 @@ def test_ambiguous_resume_requires_an_explicit_run(tmp_path):
         choose_resumable(tmp_path)
     first = make_campaign(tmp_path / "one")
     assert choose_resumable(tmp_path) == first.root
+
+
+def test_legacy_sft_route_rejects_resume_but_can_evaluate_completed_checkpoint(tmp_path, monkeypatch):
+    campaign = make_campaign(tmp_path / "run")
+    stages = campaign.manifest["stages"]
+    stages["base"]["status"] = stages["base_eval"]["status"] = "completed"
+    stages["sft"]["status"] = "resumable"
+    sft = {"step": 1, "metadata": {"tokenizer": {"sha256": TOKENIZER}, "sft_resume": {}}}
+    monkeypatch.setattr(campaign, "reconcile", lambda: ({"step": 2}, sft))
+
+    with pytest.raises(CampaignError, match="step 1 cannot resume.*historical chat protocol"):
+        campaign.next_action()
+    sft["metadata"]["chat_protocol"] = chat_protocol_record()
+    sft["metadata"]["sft_resume"]["chat_binding"] = chat_resume_binding(HASH)
+    with pytest.raises(CampaignError, match="step 1 cannot resume.*chat encoder"):
+        campaign.next_action()
+
+    del sft["metadata"]["chat_protocol"]
+    del sft["metadata"]["sft_resume"]["chat_binding"]
+    stages["sft"]["status"] = "completed"
+    sft["step"] = 2
+    assert campaign.next_action() == ("sft_eval", 2)
     second = make_campaign(tmp_path / "two")
     with pytest.raises(CampaignError, match="found 2"):
         choose_resumable(tmp_path)

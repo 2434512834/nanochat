@@ -4,12 +4,19 @@ BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken
 
 import base64
 import codecs
+import hashlib
 import json
 import os
 import re
+import stat
 import threading
+from contextlib import contextmanager
 from functools import cached_property, lru_cache
 from importlib.metadata import version
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from nanochat import chat_protocol
 
 SPECIAL_TOKEN_REGISTRY_VERSION = 1
 SPECIAL_TOKEN_IDS_V1 = {
@@ -39,12 +46,6 @@ def _validate_text(text):
         raise ValueError("Tokenizer input contains a Unicode surrogate")
 
 
-def _conversation_messages(conversation):
-    messages = conversation.get("messages") if isinstance(conversation, dict) else None
-    if not isinstance(messages, list) or not messages or any(not isinstance(message, dict) for message in messages):
-        raise ValueError("Conversation must contain a nonempty list of messages")
-    return messages
-
 SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
@@ -60,21 +61,118 @@ SPLIT_PATTERN = (
 import pickle
 import rustbpe
 import tiktoken
-from nanochat.offline import offline_enabled, require_local_resource
+from nanochat.offline import TOKENIZER_BYTES_FILENAME, TOKENIZER_SNAPSHOT_FILENAME, offline_enabled
 
 _TIKTOKEN_OFFLINE_LOCK = threading.Lock()
 
 SNAPSHOT_FORMAT_VERSION = 2
 ENCODING_BEHAVIOR_VERSION = 2
+TOKENIZER_MANIFEST_FILENAME = "training_manifest.json"
+MAX_TOKENIZER_SNAPSHOT_BYTES = 16 * 1024**2
+MAX_TOKENIZER_VOCAB_SIZE = 262_144
+MAX_TOKEN_BYTES = 4096
+MAX_SPECIAL_TOKENS = 1024
+MAX_SPECIAL_NAME_BYTES = 256
+MAX_PATTERN_BYTES = 4096
+_MAX_MANIFEST_BYTES = 4 * 1024**2
 _LEGACY_SNAPSHOT_FORMAT_VERSION = 1
 _LEGACY_ENCODING_BEHAVIOR_VERSION = 1
 _TIKTOKEN_VERSION = "0.11.0"  # Tested encoder for both behavior versions, as pinned in uv.lock.
+
+
+class UnapprovedTokenizerPattern(ValueError):
+    """A nonstandard pattern needs an independently verified snapshot binding."""
 
 
 def _validate_encoding_runtime():
     installed = version("tiktoken")
     if installed != _TIKTOKEN_VERSION:
         raise ValueError(f"Nanochat tokenizer snapshots require tiktoken {_TIKTOKEN_VERSION}; found {installed}.")
+
+
+def _read_bounded(path, limit):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Tokenizer path must be a regular file: {path}")
+        if info.st_size > limit:
+            raise ValueError(f"Tokenizer file exceeds {limit} bytes: {path}")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"Tokenizer file exceeds {limit} bytes: {path}")
+    return data
+
+
+def read_tokenizer_snapshot(path):
+    """Read at most one byte past the tokenizer snapshot size limit."""
+    return _read_bounded(path, MAX_TOKENIZER_SNAPSHOT_BYTES)
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key in tokenizer file: {key!r}")
+        result[key] = value
+    return result
+
+
+def _read_json_object(data, description):
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_json_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError(f"Invalid {description} JSON.") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid {description} object.")
+    return value
+
+
+def read_tokenizer_manifest(directory):
+    path = Path(directory) / TOKENIZER_MANIFEST_FILENAME
+    return _read_json_object(_read_bounded(path, _MAX_MANIFEST_BYTES), "tokenizer training manifest")
+
+
+def _check_sha256(value):
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError("Expected a lowercase SHA-256 tokenizer fingerprint.")
+
+
+def _validate_version_metadata(versions):
+    if not isinstance(versions, dict) or any(not isinstance(value, str) for value in versions.values()):
+        raise ValueError("Invalid tokenizer version metadata.")
+    return versions
+
+
+def _bounded_text(value, limit, name):
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise ValueError(f"Invalid tokenizer snapshot {name}.")
+    try:
+        if len(value.encode("utf-8")) > limit:
+            raise ValueError(f"Tokenizer snapshot {name} exceeds {limit} UTF-8 bytes.")
+    except UnicodeError as error:
+        raise ValueError(f"Invalid Unicode in tokenizer snapshot {name}.") from error
+
+
+@contextmanager
+def _offline_tiktoken_loading():
+    if not offline_enabled():
+        yield
+        return
+    import tiktoken.load as tiktoken_load
+
+    def reject_cache_miss(blobpath):
+        raise FileNotFoundError(
+            f"tiktoken missing cached resource {blobpath}; NANOCHAT_OFFLINE=1 forbids downloading it"
+        )
+
+    with _TIKTOKEN_OFFLINE_LOCK:
+        original = tiktoken_load.read_file
+        try:
+            tiktoken_load.read_file = reject_cache_miss
+            yield
+        finally:
+            tiktoken_load.read_file = original
 
 
 def _validate_vocab(mergeable_ranks, special_tokens, *, fixed_special_ids):
@@ -124,12 +222,15 @@ class RustBPETokenizer:
             raise ValueError(f"Unsupported tokenizer registry encoding: {enc.name!r}.")
         self.enc = enc
         self._bos_token = bos_token
+        self._contiguous_ids = self._fixed_special_ids
         self.bos_token_id = self.encode_special(bos_token)
         self._encoding_versions = {"tiktoken": version("tiktoken")} if versions is None else dict(versions)
 
     @classmethod
     def train_from_iterator(cls, text_iterator, vocab_size):
         special_tokens = dict(SPECIAL_TOKEN_IDS_V1)
+        if type(vocab_size) is not int or vocab_size > MAX_TOKENIZER_VOCAB_SIZE:
+            raise ValueError(f"vocab_size must be an integer at most {MAX_TOKENIZER_VOCAB_SIZE}.")
         vocab_size_no_special = vocab_size - len(special_tokens)
         if vocab_size_no_special < _BYTE_VOCAB_SIZE:
             raise ValueError(f"vocab_size must be at least {_BYTE_VOCAB_SIZE + len(special_tokens)}, got {vocab_size}.")
@@ -151,40 +252,85 @@ class RustBPETokenizer:
         return cls(enc, _BOS_TOKEN, versions=versions)
 
     @classmethod
-    def from_directory(cls, tokenizer_dir):
-        pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
-        with open(pickle_path, "rb") as f:
-            enc = pickle.load(f)
-            version_data = f.read()
-        versions = None
-        if version_data:
-            versions = json.loads(version_data)
-            if not isinstance(versions, dict) or any(not isinstance(value, str) for value in versions.values()):
-                raise ValueError(f"Invalid tokenizer version metadata in {pickle_path}.")
-        return cls(enc, _BOS_TOKEN, versions=versions)
+    def from_directory(cls, tokenizer_dir, *, expected_sha256=None):
+        """Load a canonical JSON tokenizer, optionally bound to an independent SHA-256."""
+        directory = Path(tokenizer_dir)
+        snapshot_path = directory / TOKENIZER_SNAPSHOT_FILENAME
+        try:
+            snapshot = read_tokenizer_snapshot(snapshot_path)
+        except FileNotFoundError:
+            if (directory / "tokenizer.pkl").is_file():
+                raise FileNotFoundError(
+                    f"Missing {snapshot_path}. Convert the trusted historical tokenizer with "
+                    "scripts.migrate_tokenizer_snapshot --trust-local-pickle."
+                ) from None
+            raise
+        digest = hashlib.sha256(snapshot).hexdigest()
+        if expected_sha256 is not None:
+            _check_sha256(expected_sha256)
+            if expected_sha256 != digest:
+                raise ValueError("Tokenizer snapshot SHA-256 does not match the expected fingerprint.")
+        versions, expected_vocab_size = {}, None
+        try:
+            manifest = read_tokenizer_manifest(directory)
+        except FileNotFoundError:
+            pass
+        else:
+            outputs = manifest.get("outputs")
+            expected = {"sha256": digest, "size": len(snapshot)}
+            if (manifest.get("tokenizer_snapshot_sha256") != digest
+                    or not isinstance(outputs, dict) or outputs.get(TOKENIZER_SNAPSHOT_FILENAME) != expected):
+                raise ValueError("Tokenizer snapshot does not match its training manifest.")
+            versions = _validate_version_metadata(manifest.get("encoding_versions", {}))
+            expected_vocab_size = manifest.get("actual_vocab_size")
+            if type(expected_vocab_size) is not int or expected_vocab_size <= 0:
+                raise ValueError("Tokenizer training manifest must declare its actual vocabulary size.")
+        return cls.from_snapshot_bytes(snapshot, versions=versions, expected_vocab_size=expected_vocab_size,
+                                       allow_legacy_pattern=expected_sha256 is not None)
+
+    @classmethod
+    def from_trusted_legacy_directory(cls, tokenizer_dir):
+        """Read the original encoding object for explicitly authorized local migration only."""
+        pickle_path = Path(tokenizer_dir) / "tokenizer.pkl"
+        with pickle_path.open("rb") as stream, _offline_tiktoken_loading():
+            try:
+                encoding = pickle.load(stream)
+            except (EOFError, pickle.UnpicklingError) as error:
+                raise ValueError("Invalid original tokenizer.pkl.") from error
+            version_data = stream.read(_MAX_MANIFEST_BYTES + 1)
+        if not isinstance(encoding, tiktoken.Encoding):
+            raise ValueError("Legacy tokenizer pickle must contain a tiktoken Encoding.")
+        if len(version_data) > _MAX_MANIFEST_BYTES:
+            raise ValueError("Legacy tokenizer version metadata is too large.")
+        versions = (_validate_version_metadata(_read_json_object(version_data, "tokenizer version metadata"))
+                    if version_data else {})
+        return cls(encoding, _BOS_TOKEN, versions=versions)
 
     @cached_property
     def _snapshot_bytes(self) -> bytes:
         _validate_encoding_runtime()
         # This is the actual encoder configuration, including any stored training pattern.
-        return _encode_snapshot(
+        data = _encode_snapshot(
             self.enc._pat_str, self.enc._mergeable_ranks, self.enc._special_tokens, self._bos_token,
             fixed_special_ids=self._fixed_special_ids,
         )
+        if len(data) > MAX_TOKENIZER_SNAPSHOT_BYTES:
+            raise ValueError(f"Tokenizer snapshot exceeds {MAX_TOKENIZER_SNAPSHOT_BYTES} bytes.")
+        return data
 
     def to_snapshot_bytes(self) -> bytes:
         """Return the canonical UTF-8 payload used for checkpoint fingerprints."""
         return self._snapshot_bytes
 
     @classmethod
-    def from_snapshot_bytes(cls, data: bytes, *, versions=None):
+    def from_snapshot_bytes(cls, data: bytes, *, versions=None, expected_vocab_size=None,
+                            allow_legacy_pattern=False):
         """Rebuild the exact encoding declared by a canonical tokenizer snapshot."""
-        try:
-            snapshot = json.loads(data.decode("utf-8"))
-        except (ValueError, RecursionError) as exc:
-            raise ValueError("Invalid tokenizer snapshot JSON.") from exc
-        if not isinstance(snapshot, dict):
-            raise ValueError("Invalid tokenizer snapshot object.")
+        if not isinstance(data, bytes):
+            raise TypeError("Tokenizer snapshot must be UTF-8 bytes.")
+        if len(data) > MAX_TOKENIZER_SNAPSHOT_BYTES:
+            raise ValueError(f"Tokenizer snapshot exceeds {MAX_TOKENIZER_SNAPSHOT_BYTES} bytes.")
+        snapshot = _read_json_object(data, "tokenizer snapshot")
         format_version = snapshot.get("format_version")
         if type(format_version) is not int or format_version not in (_LEGACY_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION):
             raise ValueError(f"Unsupported tokenizer snapshot format version: {format_version!r}.")
@@ -193,38 +339,72 @@ class RustBPETokenizer:
         expected_behavior = ENCODING_BEHAVIOR_VERSION if fixed_special_ids else _LEGACY_ENCODING_BEHAVIOR_VERSION
         if type(behavior_version) is not int or behavior_version != expected_behavior:
             raise ValueError(f"Unsupported tokenizer encoding behavior version: {behavior_version!r}.")
-        if fixed_special_ids and snapshot.get("special_token_registry_version") != SPECIAL_TOKEN_REGISTRY_VERSION:
-            raise ValueError("Unsupported tokenizer special token registry version.")
-        _validate_encoding_runtime()
+        fields = {"format_version", "encoding_behavior_version", "pattern", "bos_token",
+                  "mergeable_ranks", "special_tokens"}
+        if fixed_special_ids:
+            fields.update(("special_token_registry_version", "bos_token_id"))
+            registry_version = snapshot.get("special_token_registry_version")
+            if type(registry_version) is not int or registry_version != SPECIAL_TOKEN_REGISTRY_VERSION:
+                raise ValueError("Unsupported tokenizer special token registry version.")
+        if set(snapshot) != fields:
+            raise ValueError("Invalid tokenizer snapshot fields.")
 
-        try:
-            pattern = snapshot["pattern"]
-            bos_token = snapshot["bos_token"]
-            mergeable_ranks = {
-                base64.b64decode(token, validate=True): rank
-                for token, rank in snapshot["mergeable_ranks"]
-            }
-            special_tokens = dict(snapshot["special_tokens"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("Invalid tokenizer snapshot fields.") from exc
-        if not isinstance(pattern, str) or not pattern:
-            raise ValueError("Invalid tokenizer snapshot split pattern.")
-        if not isinstance(bos_token, str) or bos_token not in special_tokens:
+        pattern, bos_token = snapshot["pattern"], snapshot["bos_token"]
+        _bounded_text(pattern, MAX_PATTERN_BYTES, "split pattern")
+        if pattern != SPLIT_PATTERN and not allow_legacy_pattern:
+            raise UnapprovedTokenizerPattern("Unapproved tokenizer split pattern requires an independently trusted snapshot.")
+        _bounded_text(bos_token, MAX_SPECIAL_NAME_BYTES, "BOS token name")
+        merge_entries, special_entries = snapshot["mergeable_ranks"], snapshot["special_tokens"]
+        if not isinstance(merge_entries, list) or not isinstance(special_entries, list):
+            raise ValueError("Tokenizer vocabulary entries must be arrays.")
+        vocab_size = len(merge_entries) + len(special_entries)
+        if (len(merge_entries) < _BYTE_VOCAB_SIZE or not 1 <= len(special_entries) <= MAX_SPECIAL_TOKENS
+                or vocab_size > MAX_TOKENIZER_VOCAB_SIZE):
+            raise ValueError("Tokenizer vocabulary size or special token count is outside supported limits.")
+        if expected_vocab_size is not None and (type(expected_vocab_size) is not int or vocab_size != expected_vocab_size):
+            raise ValueError(f"Tokenizer vocabulary size {vocab_size} does not match expected size {expected_vocab_size}.")
+        if fixed_special_ids and len(special_entries) != len(SPECIAL_TOKEN_IDS_V1):
+            raise ValueError("Tokenizer special IDs do not match registry v1.")
+
+        ids, special_tokens = set(), {}
+        for entries, special in ((special_entries, True), (merge_entries, False)):
+            for entry in entries:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    raise ValueError("Invalid tokenizer vocabulary entry.")
+                name, token_id = entry
+                if type(token_id) is not int or not 0 <= token_id < vocab_size or token_id in ids:
+                    raise ValueError("Tokenizer must have unique, contiguous token IDs.")
+                ids.add(token_id)
+                if special:
+                    _bounded_text(name, MAX_SPECIAL_NAME_BYTES, "special token name")
+                    if name in special_tokens:
+                        raise ValueError("Duplicate tokenizer special token name.")
+                    special_tokens[name] = token_id
+                elif (not isinstance(name, str) or not 1 <= len(name) <= 4 * ((MAX_TOKEN_BYTES + 2) // 3)
+                      or not name.isascii()):
+                    raise ValueError("Invalid or oversized tokenizer Base64 entry.")
+        if bos_token not in special_tokens or (fixed_special_ids and bos_token != _BOS_TOKEN):
             raise ValueError("Tokenizer snapshot must declare BOS as a special token.")
-        if any(not isinstance(name, str) or not name for name in special_tokens):
-            raise ValueError("Invalid tokenizer snapshot special token name.")
-        _validate_vocab(mergeable_ranks, special_tokens, fixed_special_ids=fixed_special_ids)
-        if fixed_special_ids and snapshot.get("bos_token_id") != special_tokens[bos_token]:
+        if fixed_special_ids and (type(snapshot.get("bos_token_id")) is not int
+                                  or snapshot["bos_token_id"] != special_tokens[bos_token]):
             raise ValueError("Tokenizer snapshot BOS ID does not match the special token mapping.")
-        try:
-            canonical = _encode_snapshot(
-                pattern, mergeable_ranks, special_tokens, bos_token, fixed_special_ids=fixed_special_ids,
-            )
-        except UnicodeError as exc:
-            raise ValueError("Invalid Unicode in tokenizer snapshot fields.") from exc
+        mergeable_ranks = {}
+        for encoded_token, rank in merge_entries:
+            try:
+                token = base64.b64decode(encoded_token, validate=True)
+            except ValueError as error:
+                raise ValueError("Invalid tokenizer Base64 entry.") from error
+            if not 1 <= len(token) <= MAX_TOKEN_BYTES or token in mergeable_ranks:
+                raise ValueError("Duplicate, empty or oversized tokenizer byte token.")
+            mergeable_ranks[token] = rank
+        _validate_vocab(mergeable_ranks, special_tokens, fixed_special_ids=fixed_special_ids)
+        canonical = _encode_snapshot(
+            pattern, mergeable_ranks, special_tokens, bos_token, fixed_special_ids=fixed_special_ids,
+        )
         if canonical != data:
             raise ValueError("Tokenizer snapshot JSON is not canonical.")
 
+        _validate_encoding_runtime()
         enc = tiktoken.Encoding(
             name=_FIXED_ENCODING_NAME if fixed_special_ids else "rustbpe",
             pat_str=pattern,
@@ -232,6 +412,7 @@ class RustBPETokenizer:
             special_tokens=special_tokens,
         )
         tokenizer = cls(enc, bos_token, versions={} if versions is None else versions)
+        tokenizer._contiguous_ids = True
         tokenizer._snapshot_bytes = canonical
         return tokenizer
 
@@ -242,25 +423,8 @@ class RustBPETokenizer:
     @classmethod
     def from_pretrained(cls, tiktoken_name):
         # https://github.com/openai/tiktoken/blob/eedc8563/tiktoken_ext/openai_public.py
-        if offline_enabled():
-            # tiktoken has no offline flag. Its cache loader calls read_file only
-            # on a miss, so guard that network path while constructing the codec.
-            import tiktoken.load as tiktoken_load
-
-            def reject_cache_miss(blobpath):
-                raise FileNotFoundError(
-                    f"tiktoken encoding {tiktoken_name!r} is missing cached resource {blobpath}; "
-                    "NANOCHAT_OFFLINE=1 forbids downloading it"
-                )
-
-            with _TIKTOKEN_OFFLINE_LOCK:
-                original = tiktoken_load.read_file
-                try:
-                    tiktoken_load.read_file = reject_cache_miss
-                    enc = tiktoken.get_encoding(tiktoken_name)
-                finally:
-                    tiktoken_load.read_file = original
-        else:
+        # tiktoken has no offline flag; guard its network path on a cache miss.
+        with _offline_tiktoken_loading():
             enc = tiktoken.get_encoding(tiktoken_name)
         # tiktoken calls the special document delimiter token "<|endoftext|>"
         # yes this is confusing because this token is almost always PREPENDED to the beginning of the document
@@ -286,13 +450,25 @@ class RustBPETokenizer:
     def get_bos_token_id(self):
         return self.bos_token_id
 
-    def encode(self, text, prepend=None, append=None, num_threads=8):
-        # text can be either a string or a list of strings
+    def _boundary_token_id(self, value, argument):
+        if value is None:
+            return None
+        if isinstance(value, str) and value in self.enc._special_tokens:
+            return self.enc._special_tokens[value]
+        if type(value) is int and 0 <= value < self.get_vocab_size():
+            if self._contiguous_ids:
+                return value
+            try:
+                self.enc.decode_single_token_bytes(value)
+                return value
+            except KeyError:
+                pass  # Some pretrained tiktoken encodings have gaps in their IDs.
+        raise ValueError(f"{argument} must be a valid token ID or a registered special token name.")
 
-        if prepend is not None:
-            prepend_id = prepend if isinstance(prepend, int) else self.encode_special(prepend)
-        if append is not None:
-            append_id = append if isinstance(append, int) else self.encode_special(append)
+    def encode(self, text, prepend=None, append=None, num_threads=8):
+        """Encode ordinary text, preserving empty strings and empty batches."""
+        prepend_id = self._boundary_token_id(prepend, "prepend")
+        append_id = self._boundary_token_id(append, "append")
 
         if isinstance(text, str):
             _validate_text(text)
@@ -302,6 +478,8 @@ class RustBPETokenizer:
             if append is not None:
                 ids.append(append_id)
         elif isinstance(text, list):
+            if type(num_threads) is not int or num_threads < 1:
+                raise ValueError("num_threads must be a positive integer for batch encoding.")
             for document in text:
                 _validate_text(document)
             ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
@@ -338,14 +516,20 @@ class RustBPETokenizer:
             yield text
 
     def save(self, tokenizer_dir):
-        # save the encoding object to disk
-        os.makedirs(tokenizer_dir, exist_ok=True)
-        pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
-        with open(pickle_path, "wb") as f:
-            pickle.dump(self.enc, f)
-            # Keep the Encoding first for readers of the historical format.
-            f.write(json.dumps(self._encoding_versions, sort_keys=True).encode("utf-8"))
-        print(f"Saved tokenizer encoding to {pickle_path}")
+        """Publish the same canonical bytes used by a checkpoint tokenizer binding."""
+        directory = Path(tokenizer_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        snapshot_path = directory / TOKENIZER_SNAPSHOT_FILENAME
+        staged = None
+        try:
+            with NamedTemporaryFile(dir=directory, prefix=".tokenizer-", delete=False) as stream:
+                staged = Path(stream.name)
+                stream.write(self.to_snapshot_bytes())
+            os.replace(staged, snapshot_path)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        print(f"Saved tokenizer encoding to {snapshot_path}")
 
     def render_conversation(self, conversation, max_tokens=None, *, allow_empty_assistant=False):
         """
@@ -355,105 +539,7 @@ class RustBPETokenizer:
         - mask: list[int] of same length, mask = 1 for tokens that the Assistant is expected to train on.
         An explicit max_tokens retains a raw prefix. Use render_complete_assistant_prefix for SFT.
         """
-        # ids, masks that we will return and a helper function to help build them up.
-        ids, mask = [], []
-        def add_tokens(token_ids, mask_val):
-            if isinstance(token_ids, int):
-                token_ids = [token_ids]
-            ids.extend(token_ids)
-            mask.extend([mask_val] * len(token_ids))
-
-        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 0):
-            raise ValueError("max_tokens must be a nonnegative integer or None")
-        messages = _conversation_messages(conversation)
-        system_parts = []
-        first_user = 0
-        while first_user < len(messages) and messages[first_user].get("role") == "system":
-            text = messages[first_user].get("content")
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError("System messages must contain nonempty text")
-            system_parts.append(text)
-            first_user += 1
-        if first_user == len(messages):
-            raise ValueError("System messages must be followed by a user message")
-        messages = messages[first_user:]
-
-        # fetch all the special tokens we need
-        bos = self.get_bos_token_id()
-        user_start, user_end = self.encode_special("<|user_start|>"), self.encode_special("<|user_end|>")
-        assistant_start, assistant_end = self.encode_special("<|assistant_start|>"), self.encode_special("<|assistant_end|>")
-        python_start, python_end = self.encode_special("<|python_start|>"), self.encode_special("<|python_end|>")
-        output_start, output_end = self.encode_special("<|output_start|>"), self.encode_special("<|output_end|>")
-
-        # now we can tokenize the conversation
-        add_tokens(bos, 0)
-        for i, message in enumerate(messages):
-
-            # some sanity checking here around assumptions, to prevent footguns
-            must_be_from = "user" if i % 2 == 0 else "assistant"
-            if message.get("role") != must_be_from:
-                raise ValueError(f"Message {i} must be from {must_be_from}, got {message.get('role')!r}")
-
-            # content can be either a simple string or a list of parts (e.g. containing tool calls)
-            content = message.get("content")
-
-            if message["role"] == "user":
-                if not isinstance(content, str) or not content.strip():
-                    raise ValueError("User messages must contain nonempty text")
-                if i == 0 and system_parts:
-                    content = "\n\n".join([*system_parts, content])
-                value_ids = self.encode(content)
-                add_tokens(user_start, 0)
-                add_tokens(value_ids, 0)
-                add_tokens(user_end, 0)
-            elif message["role"] == "assistant":
-                add_tokens(assistant_start, 0)
-                if isinstance(content, str):
-                    # simple string => simply add the tokens
-                    if not content.strip() and not allow_empty_assistant:
-                        raise ValueError("Assistant messages must contain nonempty text or a tool call")
-                    value_ids = self.encode(content)
-                    add_tokens(value_ids, 1)
-                elif isinstance(content, list):
-                    previous_part = None
-                    has_assistant_content = False
-                    for part in content:
-                        if not isinstance(part, dict) or not isinstance(part.get("text"), str):
-                            raise ValueError("Assistant parts must contain a type and string text")
-                        kind = part.get("type")
-                        if kind == "python_output" and previous_part != "python":
-                            raise ValueError("A tool result must immediately follow its tool call")
-                        if kind == "python" and not part["text"].strip():
-                            raise ValueError("A tool call must contain a nonempty expression")
-                        value_ids = self.encode(part["text"])
-                        if kind == "text":
-                            # string part => simply add the tokens
-                            add_tokens(value_ids, 1)
-                        elif kind == "python":
-                            # python tool call => add the tokens inside <|python_start|> and <|python_end|>
-                            add_tokens(python_start, 1)
-                            add_tokens(value_ids, 1)
-                            add_tokens(python_end, 1)
-                        elif kind == "python_output":
-                            # python output => add the tokens inside <|output_start|> and <|output_end|>
-                            # none of these tokens are supervised because the tokens come from Python at test time
-                            add_tokens(output_start, 0)
-                            add_tokens(value_ids, 0)
-                            add_tokens(output_end, 0)
-                        else:
-                            raise ValueError(f"Unknown part type: {kind!r}")
-                        has_assistant_content |= kind in ("text", "python") and bool(part["text"].strip())
-                        previous_part = kind
-                    if not has_assistant_content:
-                        raise ValueError("Assistant messages must contain nonempty text or a tool call")
-                else:
-                    raise ValueError(f"Unknown content type: {type(content)}")
-                add_tokens(assistant_end, 1)
-
-        # truncate to max_tokens tokens MAX (helps prevent OOMs)
-        ids = ids[:max_tokens]
-        mask = mask[:max_tokens]
-        return ids, mask
+        return chat_protocol.render_conversation(self, conversation, max_tokens, allow_empty_assistant=allow_empty_assistant)
 
     def visualize_tokenization(self, ids, mask, with_token_id=False):
         """Small helper function useful in debugging: visualize the tokenization of render_conversation"""
@@ -476,19 +562,7 @@ class RustBPETokenizer:
         render the conversation priming the Assistant for a completion.
         Unlike the Chat SFT case, we don't need to return the mask.
         """
-        messages = _conversation_messages(conversation)
-        if len(messages) < 2 or messages[-1].get("role") != "assistant" or messages[-2].get("role") != "user":
-            raise ValueError("Completion requires a user turn followed by the assistant answer or placeholder")
-        # A generated response can be empty. Its history still has an assistant
-        # turn boundary, but it is not a valid supervised training response.
-        ids, _ = self.render_conversation({"messages": messages[:-1]}, allow_empty_assistant=True)
-        ids.append(self.encode_special("<|assistant_start|>"))
-        if max_tokens is not None:
-            if type(max_tokens) is not int or max_tokens < 1:
-                raise ValueError("Completion max_tokens must be a positive integer")
-            if len(ids) > max_tokens:
-                raise ValueError(f"Completion prompt needs {len(ids)} tokens including the assistant marker; limit is {max_tokens}")
-        return ids
+        return chat_protocol.render_for_completion(self, conversation, max_tokens=max_tokens)
 
     def render_next_turn(self, user_text, *, history_tokens=None, system_text=None):
         """Prime a CLI turn with the same renderer used by training/evaluation.
@@ -497,31 +571,12 @@ class RustBPETokenizer:
         output and non-text special tokens that cannot be round-tripped through
         plain text decoding.
         """
-        if not isinstance(user_text, str) or not user_text:
-            raise ValueError("user text must be nonempty")
-        messages = [{"role": "user", "content": user_text},
-                    {"role": "assistant", "content": ""}]
-        if history_tokens is None:
-            if system_text:
-                messages.insert(0, {"role": "system", "content": system_text})
-            return self.render_for_completion({"messages": messages}, max_tokens=None)
-        if not history_tokens or history_tokens[0] != self.get_bos_token_id():
-            raise ValueError("chat history must begin with BOS")
-        if history_tokens[-1] != self.encode_special("<|assistant_end|>"):
-            raise ValueError("chat history must end with a complete assistant turn")
-        next_turn = self.render_for_completion({"messages": messages}, max_tokens=None)
-        return [*history_tokens, *next_turn[1:]]
+        return chat_protocol.render_next_turn(self, user_text, history_tokens=history_tokens, system_text=system_text)
 
 
 def render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assistant_end):
     """Return a complete SFT prefix and its dropped token count, if a reply fits."""
-    if type(max_tokens) is not int or max_tokens < 1:
-        raise ValueError("SFT max_tokens must be a positive integer")
-    ids, mask = tokenizer.render_conversation(conversation, max_tokens=None)
-    for end in range(min(len(ids), max_tokens), 0, -1):
-        if ids[end - 1] == assistant_end and mask[end - 1]:
-            return ids[:end], mask[:end], len(ids) - end
-    return None
+    return chat_protocol.render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assistant_end)
 
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
@@ -530,28 +585,14 @@ def get_tokenizer():
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
-    if offline_enabled():
-        require_local_resource(os.path.join(tokenizer_dir, "tokenizer.pkl"),
-                               description="Trained tokenizer")
-    return RustBPETokenizer.from_directory(tokenizer_dir)
+    return RustBPETokenizer.from_directory(tokenizer_dir, expected_sha256=os.environ.get("NANOCHAT_TOKENIZER_SHA256"))
 
 def get_token_bytes(device="cpu", *, tokenizer=None):
+    """Derive BPB byte weights from the active tokenizer, including its special IDs."""
     import torch
-    if tokenizer is not None:
-        special_ids = {tokenizer.encode_special(name) for name in tokenizer.get_special_tokens()}
-        lengths = [
-            0 if token_id in special_ids else len(tokenizer.decode_single_token_bytes(token_id))
-            for token_id in range(tokenizer.get_vocab_size())
-        ]
-        return torch.tensor(lengths, dtype=torch.int32, device=device)
-
-    from nanochat.common import get_base_dir
-    base_dir = get_base_dir()
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
-    token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
-    if offline_enabled():
-        require_local_resource(token_bytes_path, description="Tokenizer byte lengths")
-    assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
-    with open(token_bytes_path, "rb") as f:
-        token_bytes = torch.load(f, map_location=device)
-    return token_bytes
+    if tokenizer is None:
+        tokenizer = get_tokenizer()
+    special_ids = {tokenizer.encode_special(name) for name in tokenizer.get_special_tokens()}
+    lengths = [0 if token_id in special_ids else len(tokenizer.decode_single_token_bytes(token_id))
+               for token_id in range(tokenizer.get_vocab_size())]
+    return torch.tensor(lengths, dtype=torch.int32, device=device)

@@ -38,7 +38,8 @@ from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import load_model
 from nanochat.core_eval import evaluate_task
 from nanochat.dataloader import (tokenizing_distributed_data_loader_bos_bestfit,
-                                 tokenizing_distributed_data_loader_with_state_bos_bestfit)
+                                 tokenizing_distributed_data_loader_with_state_bos_bestfit,
+                                 verified_parquet_sha256)
 from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.eval_buckets import (DEFAULT_LENGTH_EDGES_BYTES, evaluate_grouped_bpb,
@@ -366,7 +367,8 @@ def main():
             from data.parquet.quality import verify_manifest
             for directory in data_directories:
                 if (directory / "manifest.json").is_file():
-                    verify_manifest(directory, reject_cross_split=args.reject_cross_split_duplicates)
+                    verify_manifest(directory, reject_cross_split=args.reject_cross_split_duplicates,
+                                    shard_sha256=verified_parquet_sha256)
         token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
         print0("\n" + "="*80)
         print0("BPB Evaluation")
@@ -385,6 +387,7 @@ def main():
 
         splits = (args.split,) if args.split else ("train", "val")
         for split_name in splits:
+            current_fingerprint = None
             if split_name == "val" and not args.allow_different_val_data:
                 saved_fingerprint = meta.get("validation_data_fingerprint")
                 if saved_fingerprint is not None:
@@ -414,8 +417,9 @@ def main():
                 max_document_chars=args.max_document_chars,
                 max_document_tokens=args.max_document_tokens,
                 reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+                finite=True,
                 **({'track_packed_refs': True, 'allow_empty_eval_rank': True}
-                   if args.bpb_breakdown else {}),
+                   if args.bpb_breakdown else {'report_eval_stats': True}),
             )
             if args.bpb_breakdown:
                 breakdown = evaluate_grouped_bpb(
@@ -424,10 +428,12 @@ def main():
                     language_map=language_map, length_edges=length_edges,
                 )
                 bpb = breakdown['overall']['bpb']
+                unique_documents = breakdown['overall']['documents_started']
+                scored_bytes = breakdown['overall']['scored_bytes']
                 artifact_status = [None]
                 if ddp_rank == 0:
                     try:
-                        data_fingerprint = fingerprint_parquet_files(
+                        data_fingerprint = current_fingerprint or fingerprint_parquet_files(
                             get_parquet_paths(split_name, args.dataset_path)
                         )
                         output_dir = Path(get_base_dir()) / 'base_eval'
@@ -453,6 +459,8 @@ def main():
                                 'device_batch_size': args.device_batch_size,
                                 'sequence_len': sequence_len,
                                 'steps': steps,
+                                'observed_batch_steps': breakdown['max_batches'],
+                                'sampling': 'single_pass',
                                 'independent_documents': args.independent_documents,
                                 'reset_document_positions': args.reset_document_positions,
                                 'packing_buffer_size': args.packing_buffer_size,
@@ -476,10 +484,14 @@ def main():
                     raise RuntimeError(f'Cannot publish BPB breakdown: {artifact_error}')
                 print0(f'{split_name} BPB breakdown: {output_path}')
             else:
-                bpb = evaluate_bpb(model, loader, steps, token_bytes,
-                                   reset_document_positions=args.reset_document_positions)
+                details = evaluate_bpb(model, loader, steps, token_bytes,
+                                       reset_document_positions=args.reset_document_positions,
+                                       return_details=True)
+                bpb = details['bpb']
+                unique_documents = details['unique_documents']
+                scored_bytes = details['scored_bytes']
             bpb_results[split_name] = bpb
-            print0(f"{split_name} bpb: {bpb:.6f}")
+            print0(f"{split_name} bpb: {bpb:.6f} | unique documents: {unique_documents} | scored bytes: {scored_bytes}")
 
     # --- CORE evaluation ---
     if 'core' in eval_modes:

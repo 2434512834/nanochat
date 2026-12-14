@@ -1,12 +1,16 @@
+import hashlib
 import json
+import shutil
 import subprocess
 import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from nanochat.tokenizer import RustBPETokenizer
 from scripts.tok_benchmark import benchmark
+from scripts.tok_train import main, sample_stats, sampling_inputs, text_iterator
 
 
 def test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite(tmp_path):
@@ -28,8 +32,16 @@ def test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite(tmp_path)
     first = subprocess.run(command, capture_output=True, text=True)
     assert first.returncode == 0, first.stderr
     manifest = json.loads((output / "training_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == 2
     assert manifest["sampled"]["characters"] == 1000
     assert manifest["sampled"]["by_quota"] == {"alpha": 500, "beta": 500}
+    assert manifest["sampled"]["character_shares"]["by_quota"] == {"alpha": 0.5, "beta": 0.5}
+    assert manifest["sampled"]["unlabeled_character_share"] == 1.0
+    assert sum(manifest["sampled"]["unlabeled_unicode_categories"].values()) == 1000
+    assert set(manifest["outputs"]) == {"tokenizer.json", "token_bytes.pt"}
+    assert not (output / "tokenizer.pkl").exists()
+    assert (output / "tokenizer.json").read_bytes() == RustBPETokenizer.from_directory(output).to_snapshot_bytes()
+    assert manifest["actual_vocab_size"] == RustBPETokenizer.from_directory(output).get_vocab_size()
     report = benchmark(RustBPETokenizer.from_directory(output),
                        [("chinese", "中文训练之外的句子。"), ("digits", "2026-12-13 123456")],
                        threads=[1, 2], batch_sizes=[1, 2], repeats=2)
@@ -39,8 +51,102 @@ def test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite(tmp_path)
     reused = subprocess.run(command, capture_output=True, text=True)
     assert reused.returncode == 0, reused.stderr
     assert '"status": "reused"' in reused.stdout
+    manifest_path = output / "training_manifest.json"
+    assert main([*command[3:], "--verify-sampled-stream"]) == 0
+    modified = {**manifest, "sampled_text_stream_sha256": "0" * 64}
+    manifest_path.write_text(json.dumps(modified), encoding="utf-8")
+    with pytest.raises(SystemExit) as tampered:
+        main([*command[3:], "--verify-sampled-stream"])
+    assert tampered.value.code == 2
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with (data / "train" / "part.parquet").open("ab") as stream:
         stream.write(b"changed source bytes")
     mismatch = subprocess.run(command, capture_output=True, text=True)
     assert mismatch.returncode != 0
     assert "different source or settings" in mismatch.stderr
+
+
+def _shard(root, table):
+    train = root / "train"
+    train.mkdir(parents=True)
+    pq.write_table(pa.table(table), train / "same.parquet")
+
+
+def test_ordered_shard_identity_matches_actual_sampler_and_portable_roots(tmp_path):
+    left = tmp_path / "first"
+    right = tmp_path / "second"
+    _shard(left, {"text": ["你好吗?" * 30], "source_id": ["A"]})
+    _shard(right, {"text": ["e\u0301!" * 40], "source_id": ["B"]})
+    paths, _, ordered = sampling_inputs([left, right], ["left", "right"])
+    swapped_paths, _, swapped = sampling_inputs([right, left], ["right", "left"])
+    assert ordered["ordered_root_ids"] == ["left", "right"]
+    assert swapped["ordered_root_ids"] == ["right", "left"]
+    assert ordered["ordered_shards_sha256"] != swapped["ordered_shards_sha256"]
+    assert ordered["shard_set_sha256"] == swapped["shard_set_sha256"]
+    assert ordered["source_labels_sha256"] == swapped["source_labels_sha256"]
+
+    relocated_left = tmp_path / "new" / "renamed-first"
+    relocated_right = tmp_path / "new" / "renamed-second"
+    shutil.copytree(left, relocated_left)
+    shutil.copytree(right, relocated_right)
+    assert sampling_inputs([relocated_left, relocated_right], ["left", "right"])[2] == ordered
+    assert sampling_inputs([relocated_left, relocated_right])[2] != sampling_inputs([left, right])[2]
+    with pytest.raises(ValueError, match="unique"):
+        sampling_inputs([left, right], ["repeated", "repeated"])
+
+    def digest(inputs):
+        stats = sample_stats()
+        docs = list(text_iterator(inputs, None, stats, seed=7, doc_cap=10,
+                                  max_chars=3, quota_field=None))
+        assert list(map(len, docs)) == [3]
+        encoded = [doc.encode("utf-8") for doc in docs]
+        manual = hashlib.sha256(b"nanochat-sampled-text-v1\x00")
+        for text in encoded:
+            manual.update(len(text).to_bytes(8, "big") + text)
+        assert stats["utf8_bytes"] == sum(map(len, encoded))
+        assert stats["stream_digest"].hexdigest() == manual.hexdigest()
+        return manual.hexdigest()
+
+    assert digest(paths) != digest(swapped_paths)
+    assert digest(paths) == digest(sampling_inputs([relocated_left, relocated_right], ["left", "right"])[0])
+
+
+def test_sampler_source_fallback_and_length_delimited_stream(tmp_path):
+    fallback = tmp_path / "fallback"
+    _shard(fallback, {"text": ["a", "a"], "source_id": [None, ""]})
+    moved = tmp_path / "renamed"
+    shutil.copytree(fallback, moved)
+    assert sampling_inputs([fallback])[2]["ordered_shards_sha256"] == sampling_inputs([moved])[2]["ordered_shards_sha256"]
+    assert sampling_inputs([fallback])[2]["source_labels_sha256"] != sampling_inputs([moved])[2]["source_labels_sha256"]
+
+    single = tmp_path / "single"
+    _shard(single, {"text": ["aa"]})
+    single_stats = sample_stats()
+    split_stats = sample_stats()
+    params = {"seed": 7, "doc_cap": 8, "max_chars": 2, "quota_field": None}
+    pieces = list(text_iterator(sampling_inputs([fallback])[0], None, split_stats, **params))
+    whole = list(text_iterator(sampling_inputs([single])[0], None, single_stats, **params))
+    assert "".join(pieces) == "".join(whole) == "aa"
+    assert split_stats["stream_digest"].hexdigest() != single_stats["stream_digest"].hexdigest()
+
+
+def test_training_identity_rechecks_python_version_and_sampling_before_reuse(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "data"
+    _shard(data, {"text": ["中文数据。" * 20], "language": ["zh"]})
+    directory = tmp_path / "tokenizer"
+    args = ["--dataset-path", str(data), "--output-dir", str(directory),
+            "--max-chars", "50", "--vocab-size", "280"]
+    assert main(args) == 0
+    manifest = json.loads((directory / "training_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["sampled"]["by_language"] == {"zh": 50}
+    assert manifest["sampled"]["unlabeled_unicode_categories"] == {}
+    repeat = tmp_path / "repeat"
+    assert main([str(repeat) if arg == str(directory) else arg for arg in args]) == 0
+    repeated = json.loads((repeat / "training_manifest.json").read_text(encoding="utf-8"))
+    for key in ("identity_sha256", "sampled_text_stream_sha256", "tokenizer_snapshot_sha256"):
+        assert manifest[key] == repeated[key]
+    monkeypatch.setattr("scripts.tok_train.platform.python_version", lambda: "0.0.0")
+    with pytest.raises(SystemExit) as mismatch:
+        main(args)
+    assert mismatch.value.code == 2
+    assert "different source or settings" in capsys.readouterr().err

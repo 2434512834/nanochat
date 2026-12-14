@@ -128,13 +128,15 @@ def evaluate_quality(text: str, rules: Mapping) -> list[dict]:
     return reasons
 
 
-def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False) -> dict:
+def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False,
+                    shard_sha256=None) -> dict:
     """Read every shard and compare its bytes and size with the manifest.
 
     This detects accidental mutation; SHA256 does not authenticate a manifest
     against a malicious actor who can rewrite both it and the data.
     """
     directory = Path(dataset_dir).resolve()
+    shard_sha256 = sha256_file if shard_sha256 is None else shard_sha256
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     expected = manifest.get("shard_integrity")
     if not isinstance(expected, dict):
@@ -149,7 +151,7 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
         candidate = (directory / relative).resolve()
         if not candidate.is_relative_to(directory) or candidate.suffix != ".parquet":
             raise ValueError(f"invalid shard path: {relative}")
-        if candidate.stat().st_size != metadata["size_bytes"] or sha256_file(candidate) != metadata["sha256"]:
+        if candidate.stat().st_size != metadata["size_bytes"] or shard_sha256(candidate) != metadata["sha256"]:
             raise ValueError(f"shard integrity mismatch: {relative}")
     audit_integrity = manifest.get("audit_integrity")
     if not isinstance(audit_integrity, dict) or set(audit_integrity) != {

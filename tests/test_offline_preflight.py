@@ -204,7 +204,7 @@ def test_preflight_offline_accepts_complete_local_resources(monkeypatch, tmp_pat
         pq.write_table(pa.table({"text": ["hello"]}), directory / "one.parquet")
     tokenizer = tmp_path / "tokenizer"
     tokenizer.mkdir()
-    (tokenizer / "tokenizer.pkl").write_bytes(b"tokenizer")
+    (tokenizer / "tokenizer.json").write_bytes(b"tokenizer")
     (tokenizer / "token_bytes.pt").write_bytes(b"bytes")
     model = tmp_path / "model.pt"
     model.write_bytes(b"model")

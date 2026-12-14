@@ -1,0 +1,161 @@
+import json
+from dataclasses import asdict
+
+import pytest
+import torch
+
+from nanochat import checkpoint_manager
+from nanochat.common import resolve_precision_policy
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
+from scripts.export_model_config import main as export_model_config
+from scripts.fp8_numerics import load_model_config as load_fp8_config
+from test_checkpoint_manager import make_tokenizer
+
+
+def _config(tokenizer, **overrides):
+    settings = {"sequence_len": 16, "vocab_size": tokenizer.get_vocab_size(),
+                "n_layer": 2, "n_head": 2, "n_kv_head": 1, "n_embd": 32,
+                "window_pattern": "L", "compute_dtype": "float32"}
+    return GPTConfig(**(settings | overrides))
+
+
+def _save(directory, *, optimizer=None):
+    tokenizer = make_tokenizer()
+    config = _config(tokenizer)
+    checkpoint_manager.save_checkpoint(
+        directory, 1, {"weights": torch.ones(1)}, optimizer,
+        {"model_config": asdict(config)}, tokenizer=tokenizer,
+    )
+    return config, tokenizer
+
+
+def test_legacy_normalization_is_explicit_and_nonmutating():
+    metadata = {"model_config": {
+        "sequence_len": 16, "vocab_size": 13000, "n_layer": 2, "n_head": 2, "n_embd": 32,
+    }}
+    before = json.dumps(metadata)
+    config = checkpoint_manager.model_config_from_checkpoint(metadata)
+    assert json.dumps(metadata) == before
+    assert (config.window_pattern, config.n_kv_head, config.ffn_activation,
+            config.embedding_precision, config.compute_dtype, config.backout_mode) == (
+                "L", 2, "relu2", "A", None, "legacy",
+            )
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("n_layer", True, "n_layer must be a positive integer"),
+    ("n_embd", 31, "even rotary head dimension"),
+    ("n_kv_head", 3, "divisible by KV heads"),
+    ("window_pattern", "LS?", "Invalid window_pattern"),
+    ("long_window", 15, "window sizes must satisfy"),
+    ("ffn_activation", "gelu", "Unsupported FFN activation"),
+    ("compute_dtype", "auto", "Unknown compute dtype"),
+])
+def test_invalid_model_config_is_rejected_before_construction(field, value, error):
+    config = _config(make_tokenizer(), **{field: value})
+    with pytest.raises(ValueError, match=error):
+        parse_model_config({"model_config": asdict(config)})
+    with pytest.raises(ValueError, match=error):
+        GPT(config)
+
+
+def test_canonical_config_and_fp8_export_round_trip(tmp_path):
+    config, tokenizer = _save(tmp_path)
+    meta_path = tmp_path / "meta_000001.json"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    envelope = torch.load(tmp_path / "model_000001.pt", map_location="cpu", weights_only=True)
+    digest = bind_model_config(config)["model_config_sha256"]
+    assert envelope["model_config_sha256"] == metadata["model_config_sha256"] == digest
+    assert bind_model_config(_config(tokenizer, window_pattern="l"))["model_config_sha256"] == digest
+    assert "model_config_sha256" not in metadata["model_config"]
+    _, _, loaded, loaded_tokenizer = checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path, 1, "cpu")
+    assert loaded["model_config_verified"] and loaded["tokenizer_verified"]
+    assert checkpoint_manager.tokenizer_sha256(tokenizer) == checkpoint_manager.tokenizer_sha256(loaded_tokenizer)
+    exported = tmp_path / "model_config.json"
+    export_model_config(["--checkpoint-dir", str(tmp_path), "--step", "1", "--output", str(exported)])
+    assert load_fp8_config(exported) == config
+    assert json.loads(exported.read_text(encoding="utf-8"))["source_model_config_verified"] is True
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("window_pattern", "S", "model config SHA-256 mismatch"),
+    ("ffn_activation", "swiglu", "model config SHA-256 mismatch"),
+    ("rope_theta", 500000, "unknown GPTConfig fields"),
+])
+def test_config_tampering_is_detected_before_weight_load(tmp_path, monkeypatch, field, value, error):
+    _save(tmp_path)
+    path = tmp_path / "meta_000001.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata["model_config"][field] = value
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    monkeypatch.setattr(checkpoint_manager, "_read_torch", lambda *args, **kwargs: pytest.fail("loaded weights"))
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=error):
+        checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path, 1, "cpu")
+
+
+@pytest.mark.parametrize("tamper", ["rewritten_metadata_digest", "no_metadata_binding", "no_weight_binding"])
+def test_envelope_detects_mismatches_during_selection_and_restore(tmp_path, tamper):
+    config, _ = _save(tmp_path, optimizer={"state": {}})
+    meta_path = tmp_path / "meta_000001.json"
+    model_path = tmp_path / "model_000001.pt"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    if tamper == "rewritten_metadata_digest":
+        config.window_pattern = "S"
+        metadata.update(bind_model_config(config))
+    elif tamper == "no_metadata_binding":
+        for field in MODEL_CONFIG_BINDING_FIELDS:
+            del metadata[field]
+    else:
+        envelope = torch.load(model_path, map_location="cpu", weights_only=True)
+        del envelope["model_config_sha256"]
+        torch.save(envelope, model_path)
+        metadata["checkpoint_manifest"]["files"][0] = checkpoint_manager._file_record(model_path)
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="binding differs"):
+        checkpoint_manager.find_last_step(tmp_path)
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="binding differs"):
+        checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path, 1, "cpu")
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="binding differs"):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu")
+
+
+def test_historical_v2_reconstructs_the_same_logits_and_reports_no_binding(tmp_path):
+    tokenizer = make_tokenizer()
+    config = _config(tokenizer, n_kv_head=2, backout_mode="legacy")
+    reference = GPT(config).eval()
+    checkpoint_manager.save_checkpoint(
+        tmp_path, 1, reference.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tokenizer,
+    )
+    meta_path = tmp_path / "meta_000001.json"
+    model_path = tmp_path / "model_000001.pt"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    for key in MODEL_CONFIG_BINDING_FIELDS:
+        del metadata[key]
+    for key in ("window_pattern", "n_kv_head", "ffn_activation", "backout_mode"):
+        del metadata["model_config"][key]
+    envelope = torch.load(model_path, map_location="cpu", weights_only=True)
+    del envelope["model_config_sha256"]
+    torch.save(envelope, model_path)
+    metadata["checkpoint_manifest"]["files"][0] = checkpoint_manager._file_record(model_path)
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    loaded, _, loaded_meta = checkpoint_manager.build_model(
+        tmp_path, 1, torch.device("cpu"), phase="eval", attention_backend="sdpa",
+        precision_policy=resolve_precision_policy("cpu", "float32"),
+    )
+    assert not loaded_meta["model_config_verified"]
+    assert loaded.config == reference.config
+    reference.configure_attention_backend(torch.device("cpu"), "sdpa")
+    inputs = torch.tensor([[1, 3, 7, 12]])
+    torch.testing.assert_close(loaded(inputs), reference(inputs), rtol=0, atol=0)
+
+
+def test_new_config_requires_all_fields_and_duplicate_json_keys_are_rejected(tmp_path):
+    binding = bind_model_config(_config(make_tokenizer()))
+    del binding["model_config"]["window_pattern"]
+    with pytest.raises(ValueError, match="missing GPTConfig fields.*window_pattern"):
+        parse_model_config(binding, require_digest=True)
+    path = tmp_path / "config.json"
+    path.write_text('{"model_config":{"n_head":1,"n_head":2}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate model config key: n_head"):
+        load_fp8_config(path)

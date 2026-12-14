@@ -13,7 +13,6 @@ Notable features:
 """
 
 from functools import partial
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -22,42 +21,29 @@ import torch.nn.functional as F
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE, compute_dtype_from_name, compute_dtype_name
 from nanochat.flash_attention import (
     flash_attn, resolve_attention_backend, resolve_isolated_attention_backend,
-    check_cached_attention_backend,
+    check_cached_attention_backend, packed_document_attention_masks,
 )
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
-from nanochat.training_config import DEFAULT_VOCAB_SIZE
-
-FFN_ACTIVATIONS = ("relu2", "swiglu")
-
-@dataclass
-class GPTConfig:
-    sequence_len: int = 2048
-    vocab_size: int = DEFAULT_VOCAB_SIZE
-    n_layer: int = 12
-    n_head: int = 6 # number of query heads
-    n_kv_head: int = 6 # number of key/value heads (GQA)
-    n_embd: int = 768
-    # Sliding window attention pattern string, tiled across layers. Final layer always L.
-    # Characters: L=long (full context), S=short (quarter context)
-    # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
-    window_pattern: str = "SSSL"
-    # A saved shape, rather than a floating point ratio, makes FFN reload exact.
-    ffn_hidden_dim: int | None = None
-    ffn_activation: str = "relu2"
-    # Explicit windows permit candidate-length validation without changing the
-    # training sequence length. Runtime still defaults to the trained length.
-    long_window: int | None = None
-    short_window: int | None = None
-    # A: reduced-precision parameters/moments; B: reduced-precision parameters
-    # with FP32 moments; C: FP32 parameters/moments and reduced-precision lookup.
-    embedding_precision: str = "A"
-    # Stable checkpoint value; None is accepted for pre-policy checkpoints.
-    compute_dtype: str | None = None
+from nanochat.model_config import (
+    FFN_ACTIVATIONS, GPTConfig, ROPE_BASE, attention_window_lengths, ffn_width,
+    validate_model_config,
+)
 
 
 def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
+
+
+def _supervised_cross_entropy(logits, targets, reduction):
+    targets = targets.reshape(-1)
+    logits = logits.reshape(-1, logits.size(-1))
+    if reduction == 'mean':
+        # Ignore-only windows have a connected zero loss in every projection path.
+        total = F.cross_entropy(logits, targets, ignore_index=-1, reduction='sum')
+        return total / (targets != -1).sum().clamp_min(1)
+    return F.cross_entropy(logits, targets, ignore_index=-1, reduction=reduction)
+
 
 class Linear(nn.Linear):
     """nn.Linear that casts weights to match input dtype in forward.
@@ -99,7 +85,7 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_ids=None, *, _validated_pos=None):
+                document_mask=None, *, _validated_pos=None):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
@@ -126,7 +112,7 @@ class CausalSelfAttention(nn.Module):
             # Training: causal attention with optional sliding window
             y = flash_attn.flash_attn_func(
                 q, k, v, causal=True, window_size=window_size, backend=attention_backend,
-                document_ids=document_ids,
+                _document_mask=document_mask,
             )
         else:
             # Inference: use flash_attn_with_kvcache which handles cache management
@@ -153,7 +139,7 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        hidden_dim = config.ffn_hidden_dim if config.ffn_hidden_dim is not None else 4 * config.n_embd
+        hidden_dim = ffn_width(config)
         if hidden_dim < 1:
             raise ValueError("ffn_hidden_dim must be positive")
         if config.ffn_activation not in FFN_ACTIVATIONS:
@@ -176,9 +162,9 @@ class Block(nn.Module):
         self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_ids=None, *, _validated_pos=None):
+                document_mask=None, *, _validated_pos=None):
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache,
-                          attention_backend, document_ids, _validated_pos=_validated_pos)
+                          attention_backend, document_mask, _validated_pos=_validated_pos)
         x = x + self.mlp(norm(x))
         return x
 
@@ -191,12 +177,7 @@ class GPT(nn.Module):
         => We actually initialize all data (parameters, buffers, etc.) in init_weights() instead.
         """
         super().__init__()
-        if config.n_embd < 24:
-            raise ValueError("model width must be at least 24 for Smear")
-        if config.n_head < 1 or config.n_embd % config.n_head or (config.n_embd // config.n_head) % 2:
-            raise ValueError("model width must divide into query heads with an even rotary head dimension")
-        if config.embedding_precision not in ("A", "B", "C"):
-            raise ValueError("embedding_precision must be A, B, or C")
+        validate_model_config(config)
         if config.compute_dtype is None:
             config.compute_dtype = compute_dtype_name(COMPUTE_DTYPE)
         self.compute_dtype = compute_dtype_from_name(config.compute_dtype)
@@ -226,7 +207,11 @@ class GPT(nn.Module):
         self.smear_gate = Linear(24, 1, bias=False)
         self.smear_lambda = nn.Parameter(torch.zeros(1))
         # Backout: subtract cached mid-layer residual before final norm to remove low-level features
-        self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
+        if config.backout_mode == "legacy":
+            self.backout_layer = config.n_layer // 2
+        else:
+            self.backout_layer = (config.n_layer - 1) // 2 if config.n_layer > 1 else None
+        self.backout_lambda = nn.Parameter(0.2 * torch.ones(1), requires_grad=self.backout_layer is not None)
         # Value embeddings (ResFormer-style): alternating layers, last layer always included
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
@@ -359,7 +344,7 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         self.cos, self.sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
+    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None):
         # TODO: bump base theta more? e.g. 100K is more common more recently
         # autodetect the device from model embeddings
         if device is None:
@@ -388,14 +373,7 @@ class GPT(nn.Module):
         Characters: L=long (full context), S=short (quarter context)
         """
         pattern = config.window_pattern.upper()
-        if not pattern or any(c not in "SL" for c in pattern):
-            raise ValueError(f"Invalid window_pattern: {pattern}. Use a nonempty pattern of S and L.")
-        # Map characters to window sizes
-        long_window = config.long_window if config.long_window is not None else config.sequence_len
-        short_window = (config.short_window if config.short_window is not None else
-                        min(long_window, -(-long_window // 4 // 128) * 128))
-        if long_window < config.sequence_len or short_window < 1 or short_window > long_window:
-            raise ValueError("window sizes must satisfy 1 <= short_window <= long_window and long_window >= sequence_len")
+        long_window, short_window = attention_window_lengths(config)
         char_to_window = {
             "L": (long_window, 0),
             "S": (short_window, 0),
@@ -518,7 +496,8 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
+                        weight_decay=0.0, scalar_lr=0.5, *, adamw_weight_decay=None):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
@@ -528,8 +507,10 @@ class GPT(nn.Module):
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
+        smear_params = [self.smear_gate.weight, self.smear_lambda]
+        if self.backout_lambda.requires_grad:
+            smear_params.append(self.backout_lambda)
+        assert sum(p.requires_grad for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -547,6 +528,9 @@ class GPT(nn.Module):
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
+        if adamw_weight_decay is not None:
+            for group in param_groups:
+                group["weight_decay"] = adamw_weight_decay
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -567,7 +551,7 @@ class GPT(nn.Module):
         logits = self.lm_head(states)[..., :self.config.vocab_size].float()
         return softcap * torch.tanh(logits / softcap)
 
-    def _sparse_supervised_loss(self, states, targets, reduction, capacity):
+    def _sparse_supervised_loss(self, states, targets, reduction, capacity, targets_verified=False):
         """Use a fixed projection capacity and fall back to dense when needed.
 
         A fixed capacity keeps the LM Head input shape stable under compile. A
@@ -582,8 +566,6 @@ class GPT(nn.Module):
             raise ValueError("sparse_lm_head_capacity must be a positive integer")
         if capacity >= total_positions:
             return None
-        valid = flat_targets != -1
-
         def sparse_path(x, y):
             flat_y = y.reshape(-1)
             valid_y = flat_y != -1
@@ -593,19 +575,17 @@ class GPT(nn.Module):
             selected_states = x.reshape(-1, x.size(-1)).index_select(0, selected)
             selected_targets = flat_y.index_select(0, selected)
             logits = self._project_logits(selected_states)
-            losses = F.cross_entropy(logits, selected_targets, ignore_index=-1, reduction='none')
+            losses = _supervised_cross_entropy(logits, selected_targets, reduction)
             if reduction == 'none':
                 return torch.zeros_like(flat_y, dtype=losses.dtype).scatter(0, selected, losses)
-            total = losses.sum()
-            return total if reduction == 'sum' else total / valid_y.sum().clamp_min(1)
+            return losses
 
+        if targets_verified:
+            return sparse_path(states, targets)
+        valid = flat_targets != -1
         if torch.compiler.is_compiling():
             def dense_path(x, y):
-                logits = self._project_logits(x)
-                return F.cross_entropy(
-                    logits.reshape(-1, logits.size(-1)), y.reshape(-1),
-                    ignore_index=-1, reduction=reduction,
-                )
+                return _supervised_cross_entropy(self._project_logits(x), y, reduction)
             return torch.cond(valid.sum() > capacity, dense_path, sparse_path, (states, targets))
         if int(valid.sum().item()) > capacity:
             return None
@@ -613,7 +593,7 @@ class GPT(nn.Module):
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
-                sparse_lm_head_capacity=None):
+                sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False):
         B, T = idx.size()
         if logits_mode not in ('all', 'last', 'none'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
@@ -621,6 +601,8 @@ class GPT(nn.Module):
             raise ValueError(f"logits_mode={logits_mode!r} does not support targets")
         if sparse_lm_head_capacity is not None and targets is None:
             raise ValueError("sparse_lm_head_capacity requires targets")
+        if sparse_lm_head_targets_verified and sparse_lm_head_capacity is None:
+            raise ValueError("Verified sparse targets require an explicit capacity")
         if targets is not None and targets.shape != idx.shape:
             raise ValueError("targets must match the input shape")
         if logits_mode == 'none':
@@ -672,15 +654,16 @@ class GPT(nn.Module):
         if T0 + T > self.cos.size(1):
             raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        document_masks = {}
+        if document_ids is not None:
+            positions = torch.arange(T, device=idx.device)
+            starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
+                                document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
+            document_masks = packed_document_attention_masks(positions, starts, self.window_sizes)
         if reset_document_positions:
             # Each packed document starts its RoPE positions at zero. Together
             # with the attention and Smear boundaries, this makes a document's
             # representation independent of where Best Fit placed it in a row.
-            positions = torch.arange(T, device=idx.device)
-            starts = torch.cat((
-                torch.ones((B, 1), dtype=torch.bool, device=idx.device),
-                document_ids[:, 1:] != document_ids[:, :-1],
-            ), dim=1)
             last_start = torch.cummax(
                 torch.where(starts, positions.unsqueeze(0), 0), dim=1,
             ).values
@@ -701,7 +684,7 @@ class GPT(nn.Module):
             if T > 1:
                 gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
                 if document_ids is not None:
-                    gate = gate * (document_ids[:, 1:] == document_ids[:, :-1]).unsqueeze(-1)
+                    gate = gate * (~starts[:, 1:]).unsqueeze(-1)
                 x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
             # KV cache inference: read prev embedding from cache, store current for next step
@@ -714,15 +697,14 @@ class GPT(nn.Module):
 
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
-        n_layer = self.config.n_layer
-        backout_layer = n_layer // 2  # cache at halfway point
         x_backout = None
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache,
-                      attention_backend, document_ids, _validated_pos=T0 if kv_cache is not None else None)
-            if i == backout_layer:
+            window_size = self.window_sizes[i]
+            x = block(x, ve, cos_sin, window_size, kv_cache, attention_backend,
+                      document_masks.get(window_size), _validated_pos=T0 if kv_cache is not None else None)
+            if i == self.backout_layer:
                 x_backout = x
         # Intermediate prefill chunks need their KV and smear state, not logits.
         if logits_mode == 'none':
@@ -737,7 +719,7 @@ class GPT(nn.Module):
 
         if sparse_lm_head_capacity is not None:
             sparse_loss = self._sparse_supervised_loss(
-                x, targets, loss_reduction, sparse_lm_head_capacity,
+                x, targets, loss_reduction, sparse_lm_head_capacity, sparse_lm_head_targets_verified,
             )
             if sparse_loss is not None:
                 return sparse_loss
@@ -748,8 +730,7 @@ class GPT(nn.Module):
         if targets is not None:
             # training: given the targets, compute and return the loss
             # TODO experiment with chunked cross-entropy?
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
+            return _supervised_cross_entropy(logits, targets, loss_reduction)
         else:
             # inference: just return the logits directly
             return logits

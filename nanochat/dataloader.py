@@ -1,19 +1,9 @@
 """
 Distributed dataloaders for pretraining.
 
-BOS-aligned bestfit:
-   - Every row starts with BOS token
-   - Documents packed using best-fit algorithm to minimize cropping
-   - When no document fits remaining space, crops a document to fill exactly
-   - 100% utilization (no padding), ~35% tokens cropped at T=2048
-
-Compared to the original tokenizing_distributed_data_loader:
-BOS-aligned loses ~35% of tokens to cropping, but ensures that
-there are fewer "confusing" tokens in the train/val batches as every token can
-now attend back to the BOS token and sees the full context of the document.
-
-Fallback to the original if you have very limited data AND long documents:
-https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
+Each row starts with the oldest buffered document, then packs complete
+documents by best fit. Long documents continue on later rows. Evaluation
+stops after a single pass, padding the final batch as needed.
 """
 
 import hashlib
@@ -40,12 +30,16 @@ from nanochat.dataset import _dataset_directories, get_parquet_paths
 
 _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
+_PACKING_ALGORITHM = "fifo_bestfit_v1"
+_LEGACY_PACKING_ALGORITHM = "cropping_bestfit_v1"
+_PARQUET_STAT_SETTLE_NS = 1_000_000_000
 DEFAULT_DATA_SHUFFLE_SEED = 42
 _TRAIN_DATA_IDENTITY_FIELDS = (
     "dataset_signature",
     "manifest_signature",
     "shuffle_seed",
     "shuffle_algorithm",
+    "packing_algorithm",
     "batch_size",
     "sequence_length",
     "buffer_size",
@@ -120,7 +114,7 @@ def assert_distributed_train_loader_consistent(state):
         values = [peer[field] for peer in gathered]
         if field == "shuffle_seed":
             invalid = [rank for rank, value in enumerate(values) if type(value) is not int]
-        elif field in {"dataset_signature", "manifest_signature", "shuffle_algorithm"}:
+        elif field in {"dataset_signature", "manifest_signature", "shuffle_algorithm", "packing_algorithm"}:
             invalid = [rank for rank, value in enumerate(values) if not isinstance(value, str) or not value]
         else:
             invalid = []
@@ -330,10 +324,10 @@ def _document_batches(
     split, resume_state_dict, tokenizer_batch_size, data_dir=None, *,
     parquet_paths=None, include_row_offset=False, shuffle_seed=None, row_groups=None,
     row_group_cache=None, bad_sample_policy="error", token_cache_reader=None,
-    allow_empty_rank=False,
+    allow_empty_rank=False, finite=False,
 ):
     """
-    Infinite iterator over document batches (list of text strings) from parquet files.
+    Iterate over document batches (list of text strings) from Parquet files.
 
     Sequential splits yield a text batch and its physical position.
     Shuffled training yields a batch and its physical refs plus logical next-read cursor.
@@ -354,7 +348,7 @@ def _document_batches(
 
     epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
 
-    while True:  # iterate infinitely (multi-epoch)
+    while True:
         groups_seen = 0
         resume_group = 0
         yielded = False
@@ -431,6 +425,8 @@ def _document_batches(
                 f"The '{split}' split produced no rows for rank {ddp_rank} of {ddp_world_size}. "
                 "Check the dataset and use fewer ranks or create more nonempty Parquet row groups."
             )
+        if finite:
+            return
         resume_state_dict = None
         epoch += 1
 
@@ -455,6 +451,28 @@ def _sha256_file(path):
 def _shard_stat(path):
     stat = Path(path).stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=32768)
+def _manifest_shard_sha256(path, identity):
+    """Reuse a byte check while the same file version remains in this process."""
+    digest = _sha256_file(path)
+    if _shard_stat(path) != identity:
+        raise DatasetChangedError(f"Dataset shard changed during SHA256 verification: {path}")
+    return digest
+
+
+def verified_parquet_sha256(path):
+    """Hash a shard and validate its identity at the start and end of the check."""
+    path = Path(path).resolve()
+    identity = _shard_stat(path)
+    # Windows ctime can be creation time. On other filesystems, two writes
+    # in the same timestamp tick can leave the identity of a fresh shard unchanged.
+    stable = os.name != "nt" and time.time_ns() - identity[-1] >= _PARQUET_STAT_SETTLE_NS
+    digest = (_manifest_shard_sha256(path, identity) if stable else _sha256_file(path))
+    if _shard_stat(path) != identity:
+        raise DatasetChangedError(f"Dataset shard changed during SHA256 verification: {path}")
+    return digest
 
 
 @lru_cache(maxsize=2)
@@ -564,11 +582,15 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
             candidate = (directory / relative).resolve()
             if not candidate.is_relative_to(directory) or candidate.suffix != ".parquet":
                 raise ValueError(f"Invalid dataset manifest shard path: {relative}")
-            if candidate.stat().st_size != metadata["size_bytes"]:
+            shard_identity = _shard_stat(candidate)
+            if shard_identity[2] != metadata["size_bytes"]:
                 raise ValueError(f"Dataset manifest shard size mismatch: {candidate}")
             # TokenCacheReader has already called verify_token_cache(), which
             # checks every source shard byte. Avoid hashing the corpus twice.
-            actual_sha256 = _sha256_file(candidate) if verify_bytes else metadata["sha256"]
+            actual_sha256 = (verified_parquet_sha256(candidate)
+                             if verify_bytes else metadata["sha256"])
+            if _shard_stat(candidate) != shard_identity:
+                raise DatasetChangedError(f"Dataset shard changed during manifest verification: {candidate}")
             if actual_sha256 != metadata["sha256"]:
                 raise ValueError(f"Dataset manifest shard SHA256 mismatch: {candidate}")
             verified_hashes[candidate] = actual_sha256
@@ -610,24 +632,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     token_cache_bindings=None, reject_cross_split_duplicates=False,
     legacy_full_shard_sha256=None,
     allow_empty_eval_rank=False,
+    finite=None,
     _track_state=True,
     profile_phases=False,
 ):
     """
-    BOS-aligned dataloader with Best-Fit Cropping.
+    BOS-aligned packing with an oldest-first document at each row start.
 
-    Reduces token waste compared to simple greedy cropping by searching a buffer
-    for documents that fit well, while maintaining 100% utilization (no padding).
-
-    Algorithm for each row:
-    1. From buffered docs, pick the LARGEST doc that fits entirely
-    2. Repeat until no doc fits
-    3. When nothing fits, crop a doc to fill remaining space exactly
-
-    Key properties:
-    - Every row starts with BOS
-    - No padding; independent_documents masks cross-document BOS targets
-    - Approximately 35% of all tokens are discarded due to cropping
+    The rest of each row uses complete best-fit documents. Any fragment of an
+    overlong first document stays at the front for the next row. Old checkpoints
+    with the cropping packer retain their saved training trajectory.
 
     The state yielded with a batch replays that batch on resume. This lets the
     trainer save its prefetched, unconsumed batch without copying tokens off the device.
@@ -639,12 +653,19 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     before requesting the next one, and clone tensors that must be retained.
     Callers using another CUDA stream must synchronize it before advancing.
     """
+    if type(B) is not int or B < 1 or type(T) is not int or T < 1:
+        raise ValueError("Batch size and sequence length must be positive integers.")
     if tokenizer_batch_size <= 0 or buffer_size <= 0:
         raise ValueError("tokenizer_batch_size and buffer_size must be positive.")
     if type(row_group_cache_bytes) is not int or row_group_cache_bytes < 0:
         raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
     if type(allow_empty_eval_rank) is not bool:
         raise ValueError("allow_empty_eval_rank must be a boolean.")
+    if finite is None:
+        finite = (resume_state_dict.get("config", {}).get("finite", False)
+                  if resume_state_dict is not None else split != "train")
+    if type(finite) is not bool:
+        raise ValueError("finite must be a boolean.")
     if bad_sample_policy not in ("error", "skip"):
         raise ValueError("bad_sample_policy must be 'error' or 'skip'.")
     if legacy_full_shard_sha256 is not None and type(legacy_full_shard_sha256) is not bool:
@@ -662,7 +683,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     bos_token = tokenizer.get_bos_token_id()
     get_vocab_size = getattr(tokenizer, "get_vocab_size", None)
     vocab_size = get_vocab_size() if callable(get_vocab_size) else None
-    shuffle_enabled = split == "train"
+    shuffle_enabled = split == "train" and not finite
     if shuffle_enabled and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
         raise ValueError("shuffle_seed must be an integer for the train split.")
     row_groups = _training_row_groups(parquet_paths) if shuffle_enabled else None
@@ -682,13 +703,22 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     exact_resume = resume_state_dict is not None and "version" in resume_state_dict
     if resume_state_dict is not None and not exact_resume:
         raise ValueError("Unsupported dataloader state without a version.")
+    if exact_resume:
+        packing_algorithm = resume_state_dict.get("config", {}).get(
+            "packing_algorithm", _LEGACY_PACKING_ALGORITHM,
+        )
+        if packing_algorithm not in (_PACKING_ALGORITHM, _LEGACY_PACKING_ALGORITHM):
+            raise ValueError(f"Unsupported dataloader packing algorithm: {packing_algorithm!r}.")
+    else:
+        packing_algorithm = _PACKING_ALGORITHM
+    lossless = packing_algorithm == _PACKING_ALGORITHM
     _, rank, _, world_size = get_dist_info()
     verified_hashes = {}
     legacy_verified_hashes = {}
-    if reject_cross_split_duplicates and not (_track_state or exact_resume):
-        _verified_dataset_manifests(
+    if (finite or reject_cross_split_duplicates) and not (_track_state or exact_resume):
+        _, verified_hashes = _verified_dataset_manifests(
             parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
-            reject_cross_split_duplicates=True,
+            reject_cross_split_duplicates=reject_cross_split_duplicates,
         )
     if _track_state or exact_resume:
         dataset_signature = _dataset_signature(parquet_paths)
@@ -743,6 +773,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "manifest_signature": _manifest_signature(row_groups) if shuffle_enabled else None,
             "shuffle_seed": shuffle_seed if shuffle_enabled else None,
             "shuffle_algorithm": _SHUFFLE_ALGORITHM if shuffle_enabled else "sequential",
+            "packing_algorithm": packing_algorithm,
+            "finite": finite,
             "independent_documents": independent_documents,
             "row_group_cache_bytes": row_group_cache_bytes,
             "bad_sample_policy": bad_sample_policy,
@@ -777,6 +809,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     cursor = {"epoch": 1, "group_pos": rank, "row_pos": 0} if shuffle_enabled else None
     doc_refs = []
     doc_buffer = []
+    doc_offsets = []
     pq_idx, rg_idx, epoch = 0, 0, 1
     empty_rank = False
     bad_sample_stats = {"rejected_rows": 0, "by_reason": {}, "recent": []}
@@ -793,6 +826,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "token_cache_bindings": None, "token_cache_fingerprint": None,
                 "reject_cross_split_duplicates": False,
                 "legacy_full_shard_sha256": False,
+                "packing_algorithm": _LEGACY_PACKING_ALGORITHM,
+                "finite": False,
             }
             saved_value = saved_config.get(key, legacy_defaults.get(key))
             if saved_value != value:
@@ -816,13 +851,21 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
                 ))
             del texts
+        if lossless:
+            doc_offsets = resume_state_dict.get("buffer_offsets")
+            if (not isinstance(doc_offsets, list) or len(doc_offsets) != len(doc_buffer)
+                    or any(type(offset) is not int or not 1 <= offset <= max(1, len(doc) - 1)
+                           for doc, offset in zip(doc_buffer, doc_offsets))):
+                raise ValueError("Invalid lossless packing buffer offsets in the checkpoint.")
+            doc_offsets = doc_offsets.copy()
     batches = _document_batches(
         split, cursor, tokenizer_batch_size, parquet_paths=parquet_paths, include_row_offset=True,
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
         row_group_cache=row_group_cache, bad_sample_policy=bad_sample_policy,
         token_cache_reader=token_cache_reader,
-        allow_empty_rank=(world_size > 1 and split != "train"
+        allow_empty_rank=(world_size > 1 and (finite or split != "train")
                           and (not _track_state or allow_empty_eval_rank)),
+        finite=finite,
     )
 
     def reject_sample(ref, reason, error=None, *, count=1):
@@ -879,13 +922,19 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     accepted_in_epoch = 0
     epoch_check_armed = not exact_resume
     pending_batch = None
+    source_exhausted = False
     profile_timing = None
 
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, epoch_check_armed, empty_rank, pending_batch
+        nonlocal source_exhausted
         if pending_batch is None:
             read_started = time.perf_counter() if profile_phases else None
-            doc_batch, position = next(batches)
+            item = next(batches, None)
+            if item is None:
+                source_exhausted = True
+                return
+            doc_batch, position = item
             if profile_phases:
                 profile_timing["read_wait_s"] += time.perf_counter() - read_started
         else:
@@ -982,6 +1031,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             for tokens, ref in zip(token_lists, valid_refs):
                 if tokens is not None:
                     doc_buffer.append(tokens)
+                    if lossless:
+                        doc_offsets.append(1)
                     if _track_state:
                         doc_refs.append(ref)
                     accepted_in_epoch += 1
@@ -1054,11 +1105,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "bad_sample_stats": json.loads(json.dumps(bad_sample_stats)),
                 "empty_rank": empty_rank,
             }
+            if lossless:
+                state_dict["buffer_offsets"] = doc_offsets.copy()
         rejected_before = bad_sample_stats["rejected_rows"]
         batch_metrics = {
             "documents_read": 0, "documents_accepted": 0,
             "documents_packed": 0, "documents_cropped": 0,
-            "cropped_tokens": 0,
+            "cropped_tokens": 0, "documents_started": 0,
+            "continuation_chunks": 0, "document_body_tokens": 0,
         }
         packed_refs = [] if track_packed_refs and _track_state else None
         batch_read_refs = [] if track_packed_refs and _track_state else None
@@ -1068,51 +1122,73 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             pos = 0
             document_index = 0
             while pos < row_capacity:
-                if empty_rank:
+                remaining = row_capacity - pos
+                if (empty_rank or (source_exhausted and not doc_buffer)
+                        or (lossless and remaining < 2)):
                     row_buffer[row_idx, pos:] = bos_token
                     if document_buffer is not None:
                         document_buffer[row_idx, pos:] = -1
                     break
                 # Ensure buffer has documents
-                while len(doc_buffer) < buffer_size:
+                while len(doc_buffer) < buffer_size and not source_exhausted:
                     refill_buffer()
                     if empty_rank:
                         break
-                if empty_rank:
+                if empty_rank or not doc_buffer:
                     continue
 
-                remaining = row_capacity - pos
-
-                # Find largest doc that fits entirely
                 scan_started = time.perf_counter() if profile_phases else None
-                best_idx = -1
-                best_len = 0
-                for i, doc in enumerate(doc_buffer):
-                    doc_len = len(doc)
-                    if doc_len <= remaining and doc_len > best_len:
-                        best_idx = i
-                        best_len = doc_len
-
+                best_idx = 0 if lossless and pos == 0 else -1
                 if best_idx < 0:
-                    # No doc fits: crop the shortest document to fill the remaining space.
-                    best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
+                    best_len = 0
+                    for i, doc in enumerate(doc_buffer):
+                        doc_len = len(doc) - doc_offsets[i] + 1 if lossless else len(doc)
+                        if doc_len <= remaining and doc_len > best_len:
+                            best_idx = i
+                            best_len = doc_len
+                    if best_idx < 0 and not lossless:
+                        best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                 if profile_phases:
                     profile_timing["best_fit_scan_s"] += time.perf_counter() - scan_started
+                if best_idx < 0:
+                    # No complete document fits. Keep the buffer for the next row.
+                    row_buffer[row_idx, pos:] = bos_token
+                    if document_buffer is not None:
+                        document_buffer[row_idx, pos:] = -1
+                    break
                 pop_started = time.perf_counter() if profile_phases else None
-                doc = doc_buffer.pop(best_idx)
-                ref = None
-                if _track_state:
-                    ref = doc_refs.pop(best_idx)
+                doc = doc_buffer[best_idx]
+                ref = doc_refs[best_idx] if _track_state else None
+                original_length = len(doc)
+                offset = doc_offsets[best_idx] if lossless else 1
+                next_offset = min(original_length, offset + remaining - 1)
+                if lossless and next_offset < original_length:
+                    doc_offsets[best_idx] = next_offset
+                else:
+                    doc_buffer.pop(best_idx)
+                    if lossless:
+                        doc_offsets.pop(best_idx)
+                    if _track_state:
+                        doc_refs.pop(best_idx)
                 if profile_phases:
                     profile_timing["buffer_pop_s"] += time.perf_counter() - pop_started
-                original_length = len(doc)
                 batch_metrics["documents_packed"] += 1
-                if len(doc) > remaining:
+                batch_metrics["documents_started"] += offset == 1
+                batch_metrics["continuation_chunks"] += offset > 1
+                if lossless:
+                    if offset != 1 or next_offset < original_length:
+                        doc = [bos_token, *doc[offset:next_offset]]
+                    cropped_tokens = 0
+                elif len(doc) > remaining:
+                    cropped_tokens = len(doc) - remaining
                     batch_metrics["documents_cropped"] += 1
-                    batch_metrics["cropped_tokens"] += len(doc) - remaining
+                    batch_metrics["cropped_tokens"] += cropped_tokens
                     doc = doc[:remaining]
+                else:
+                    cropped_tokens = 0
                 if not doc:
                     raise ValueError("Tokenizer produced an empty document; packing cannot advance.")
+                batch_metrics["document_body_tokens"] += len(doc) - 1
                 end = pos + len(doc)
                 if packed_refs is not None:
                     input_count = max(0, min(end, T) - pos)
@@ -1122,7 +1198,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         "original_tokens": original_length,
                         "placed_tokens": len(doc), "input_tokens": input_count,
                         "supervised_tokens": 0,
-                        "cropped_tokens": original_length - len(doc),
+                        "cropped_tokens": cropped_tokens, "document_offset": offset,
                     }
                     packed_entry.update(provenance_by_ref(ref))
                     packed_refs.append(packed_entry)
@@ -1140,6 +1216,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     document_index += 1
                 pos = end
 
+        if source_exhausted and not batch_metrics["documents_packed"] and not empty_rank:
+            return
         if profile_phases:
             profile_timing["pack_s"] = max(
                 0.0, time.perf_counter() - pack_started
@@ -1219,15 +1297,22 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             # Retry the next read epoch after this synchronized zero-target
             # batch; shuffled group ownership can change between epochs.
             empty_rank = False
+        if finite and (empty_rank or (source_exhausted and not doc_buffer)):
+            return
 
-def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
-    """Helper that omits state_dict from yields."""
+def tokenizing_distributed_data_loader_bos_bestfit(*args, report_eval_stats=False, **kwargs):
+    """Omit replay state, optionally preserving evaluation batch statistics."""
     for batch in tokenizing_distributed_data_loader_with_state_bos_bestfit(
         *args, **kwargs, _track_state=False,
     ):
         if len(batch) == 4:
-            inputs, targets, _, document_ids = batch
+            inputs, targets, state, document_ids = batch
+        else:
+            inputs, targets, state = batch
+            document_ids = None
+        if report_eval_stats:
+            yield inputs, targets, state, document_ids
+        elif document_ids is not None:
             yield inputs, targets, document_ids
         else:
-            inputs, targets, _ = batch
             yield inputs, targets

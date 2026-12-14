@@ -1,15 +1,16 @@
-"""
-Train a tokenizer using our own BPE Tokenizer library.
-In the style of GPT-4 tokenizer.
-"""
+"""Train a byte-level BPE tokenizer and publish its sampling provenance."""
+
 import argparse
 import hashlib
 import json
 import os
+import platform
 import random
 import shutil
 import tempfile
 import time
+import unicodedata
+from bisect import bisect_right
 from collections import Counter
 from fractions import Fraction
 from importlib.metadata import version
@@ -17,78 +18,171 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
-from nanochat.tokenizer import (
-    RustBPETokenizer, get_token_bytes, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
-)
+
 from nanochat.common import get_base_dir
-from nanochat.dataset import add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
+from nanochat.dataset import _dataset_directories, add_dataset_path_argument, get_parquet_paths
+from nanochat.tokenizer import (
+    RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
+    TOKENIZER_SNAPSHOT_FILENAME, get_token_bytes, read_tokenizer_manifest,
+)
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
-# -----------------------------------------------------------------------------
-# Parse command line arguments
 
-parser = argparse.ArgumentParser(description='Train a BPE tokenizer')
-add_dataset_path_argument(parser)
-parser.add_argument('--max-chars', type=int, default=2_000_000_000, help='Maximum characters to train on (default: 2B)')
-parser.add_argument('--doc-cap', type=int, default=10_000, help='Maximum characters per document (default: 10,000)')
-parser.add_argument('--vocab-size', type=int, default=DEFAULT_VOCAB_SIZE,
-                    help='Vocabulary size (default: %(default)s)')
-parser.add_argument('--seed', type=int, default=42, help='Sampling seed for files, row groups, rows and document spans')
-parser.add_argument('--quota-field', choices=('source_id', 'domain'), help='Stratify sampled characters by this Parquet column')
-parser.add_argument('--quotas-json', type=Path, help='JSON label-to-fraction map for --quota-field')
-parser.add_argument('--output-dir', type=Path, help='New tokenizer directory (default: NANOCHAT_BASE_DIR/tokenizer)')
-parser.add_argument('--retrain', action='store_true', help='Require a new --output-dir; never overwrite a bound tokenizer')
-args = parser.parse_args()
-if min(args.max_chars, args.doc_cap, args.vocab_size) <= 0:
-    parser.error('--max-chars, --doc-cap and --vocab-size must be positive')
-if (args.quota_field is None) != (args.quotas_json is None):
-    parser.error('--quota-field and --quotas-json must be supplied together')
-if args.retrain and args.output_dir is None:
-    parser.error('--retrain requires a new --output-dir')
-print(f"max_chars: {args.max_chars:,}")
-print(f"doc_cap: {args.doc_cap:,}")
-print(f"vocab_size: {args.vocab_size:,}")
+MANIFEST_VERSION = 2
+SAMPLING_POLICY_VERSION = 1
+SAMPLED_TEXT_STREAM_PREFIX = b"nanochat-sampled-text-v1\x00"
+TOKENIZER_OUTPUTS = (TOKENIZER_SNAPSHOT_FILENAME, "token_bytes.pt")
+LENGTH_CUTOFFS = (16, 64, 256, 1024, 4096)
+LENGTH_LABELS = ("1-15", "16-63", "64-255", "256-1023", "1024-4095", "4096+")
 
-# -----------------------------------------------------------------------------
-# Text iterator
 
-def quota_budgets():
-    if args.quotas_json is None:
+def canonical_sha256(value):
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def quota_budgets(quotas_path, max_chars):
+    if quotas_path is None:
         return None
-    raw = json.loads(args.quotas_json.read_text(encoding='utf-8'))
+    raw = json.loads(quotas_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not raw:
-        raise ValueError('quota JSON must be a nonempty label-to-fraction map')
+        raise ValueError("quota JSON must be a nonempty label-to-fraction map")
     shares = {}
     for label, value in raw.items():
         if not isinstance(label, str) or not label or isinstance(value, bool):
-            raise ValueError('quota labels must be nonempty strings with numeric fractions')
+            raise ValueError("quota labels must be nonempty strings with numeric fractions")
         try:
             share = Fraction(str(value))
         except (ValueError, ZeroDivisionError, OverflowError) as error:
-            raise ValueError(f'invalid quota for {label!r}') from error
+            raise ValueError(f"invalid quota for {label!r}") from error
         if share < 0:
-            raise ValueError('quota fractions must be nonnegative')
+            raise ValueError("quota fractions must be nonnegative")
         shares[label] = share
     if sum(shares.values()) != 1:
-        raise ValueError('quota fractions must sum exactly to one')
-    budgets = {label: int(args.max_chars * share) for label, share in shares.items()}
-    for label in sorted(budgets)[:args.max_chars - sum(budgets.values())]:
+        raise ValueError("quota fractions must sum exactly to one")
+    budgets = {label: int(max_chars * share) for label, share in shares.items()}
+    for label in sorted(budgets)[:max_chars - sum(budgets.values())]:
         budgets[label] += 1
     return budgets
 
 
-def text_iterator(paths, budgets, stats):
-    """Bound memory to one row group while avoiding sorted-file and prefix bias."""
-    rng = random.Random(args.seed)
+def _file_stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def file_record(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        initial = _file_stamp(os.fstat(stream.fileno()))
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    if _file_stamp(path.stat()) != initial:
+        raise ValueError(f"File changed during tokenizer verification: {path}")
+    return {"size": initial[2], "sha256": digest.hexdigest()}
+
+
+def _fallback_source(path):
+    return path.parent.parent.name if path.parent.name == "train" else path.parent.name
+
+
+def _may_use_fallback_source(path):
+    """Omit the path-derived label only when Parquet metadata proves it is unused."""
+    try:
+        with pq.ParquetFile(path) as parquet:
+            if not parquet.num_row_groups:
+                return False
+            first = parquet.metadata.row_group(0)
+            source_index = next((i for i in range(first.num_columns)
+                                 if first.column(i).path_in_schema == "source_id"), None)
+            if source_index is None:
+                return True
+            for group_index in range(parquet.num_row_groups):
+                group = parquet.metadata.row_group(group_index)
+                if not group.num_rows:
+                    continue
+                stats = group.column(source_index).statistics
+                if (stats is None or not stats.has_min_max or stats.null_count != 0
+                        or not isinstance(stats.min, str) or not stats.min):
+                    return True
+            return False
+    except (OSError, ValueError):
+        # A changed shard still has a distinguishable content identity. The
+        # iterator reports invalid Parquet if a fresh run attempts to read it.
+        return True
+
+
+def sampling_inputs(dataset_paths, root_ids=None):
+    """Bind the precise shard order, physical files and effective source labels."""
+    roots = list(_dataset_directories(dataset_paths))
+    if root_ids is not None:
+        if (len(root_ids) != len(roots) or len(set(root_ids)) != len(root_ids)
+                or any(not value or value != value.strip()
+                       or any(ord(char) < 32 for char in value) for value in root_ids)):
+            raise ValueError("--dataset-root-id requires one unique, nonempty ID per dataset path")
+    elif len(roots) == 1:
+        root_ids = ["root"]
+    else:
+        root_ids = ["local:" + canonical_sha256(root.resolve().as_posix()) for root in roots]
+
+    paths, stamps, ordered, labels, resolved_shards = [], [], [], [], {}
+    for root, root_id in zip(roots, root_ids):
+        resolved_root = root.resolve()
+        root_path = Path(os.path.abspath(root))
+        for value in get_parquet_paths("train", [root]):
+            path = Path(value)
+            relative = Path(os.path.abspath(path)).relative_to(root_path).as_posix()
+            resolved = path.resolve()
+            if not resolved.is_relative_to(resolved_root):
+                raise ValueError(f"Tokenizer shard is outside declared root {root_id!r}: {path}")
+            key = root_id, relative
+            if key in resolved_shards:
+                if resolved_shards[key] != resolved:
+                    raise ValueError(f"Conflicting tokenizer shard mapping for {root_id!r}: {relative}")
+                raise ValueError(f"Duplicate tokenizer shard mapping for {root_id!r}: {relative}")
+            resolved_shards[key] = resolved
+            paths.append(path)
+            stamps.append(_file_stamp(path.stat()))
+            ordered.append((root_id, relative, file_record(path)["sha256"]))
+            if _may_use_fallback_source(path):
+                labels.append((root_id, relative, _fallback_source(path)))
+    _check_shard_stamps(paths, stamps)
+    return paths, stamps, {
+        "ordered_root_ids": list(root_ids),
+        "ordered_shards_sha256": canonical_sha256(ordered),
+        "shard_set_sha256": canonical_sha256(sorted(ordered)),
+        "source_labels_sha256": canonical_sha256(sorted(labels)),
+    }
+
+
+def _check_shard_stamps(paths, stamps):
+    for path, stamp in zip(paths, stamps):
+        if _file_stamp(path.stat()) != stamp:
+            raise ValueError(f"Tokenizer source shard changed during sampling: {path}")
+
+
+def sample_stats():
+    return {
+        "characters": 0, "documents": 0, "utf8_bytes": 0, "examined_rows": 0,
+        "skipped_empty": 0, "whitespace_only_document": 0, "whitespace_only_window": 0,
+        "by_source": Counter(), "by_domain": Counter(), "by_quota": Counter(),
+        "by_language": Counter(), "selected_length_groups": Counter(), "unlabeled_unicode_categories": Counter(),
+        "unicode_analysis_seconds": 0.0,
+        "stream_digest": hashlib.sha256(SAMPLED_TEXT_STREAM_PREFIX),
+    }
+
+
+def text_iterator(paths, budgets, stats, *, seed, doc_cap, max_chars, quota_field):
+    """Preserve the seeded shuffle and yield only the final cropped text windows."""
+    rng = random.Random(seed)
     files = list(paths)
     rng.shuffle(files)
-    for raw_path in files:
-        path = Path(raw_path)
+    for path in files:
+        path = Path(path)
         with pq.ParquetFile(path) as parquet:
             available = set(parquet.schema_arrow.names)
-            if 'text' not in available:
-                raise ValueError(f'Tokenizer source has no text column: {path}')
-            columns = [name for name in ('text', 'source_id', 'domain') if name in available]
+            if "text" not in available:
+                raise ValueError(f"Tokenizer source has no text column: {path}")
+            columns = [name for name in ("text", "source_id", "domain", "language") if name in available]
             groups = list(range(parquet.num_row_groups))
             rng.shuffle(groups)
             for group in groups:
@@ -96,135 +190,222 @@ def text_iterator(paths, budgets, stats):
                 order = list(range(len(rows)))
                 rng.shuffle(order)
                 for index in order:
+                    stats["examined_rows"] += 1
                     row = rows[index]
-                    doc = row['text']
+                    doc = row["text"]
                     if not isinstance(doc, str) or not doc:
-                        stats['skipped_empty'] += 1
+                        stats["skipped_empty"] += 1
                         continue
-                    source = row.get('source_id') or (path.parent.parent.name if path.parent.name == 'train' else path.parent.name)
-                    domain = row.get('domain') or 'unlabeled'
-                    label = source if args.quota_field == 'source_id' else domain
-                    if budgets is not None and (label not in budgets or stats['by_quota'][label] >= budgets[label]):
+                    stats["whitespace_only_document"] += doc.isspace()
+                    source = row.get("source_id") or _fallback_source(path)
+                    domain = row.get("domain") or "unlabeled"
+                    label = source if quota_field == "source_id" else domain
+                    if budgets is not None and (label not in budgets or stats["by_quota"][label] >= budgets[label]):
                         continue
-                    if len(doc) > args.doc_cap:
-                        offset = rng.randrange(len(doc) - args.doc_cap + 1)
-                        doc = doc[offset:offset + args.doc_cap]
-                    remaining = args.max_chars - stats['characters']
+                    if len(doc) > doc_cap:
+                        offset = rng.randrange(len(doc) - doc_cap + 1)
+                        doc = doc[offset:offset + doc_cap]
+                    remaining = max_chars - stats["characters"]
                     if budgets is not None:
-                        remaining = min(remaining, budgets[label] - stats['by_quota'][label])
+                        remaining = min(remaining, budgets[label] - stats["by_quota"][label])
                     doc = doc[:remaining]
                     if not doc:
                         continue
-                    stats['characters'] += len(doc)
-                    stats['documents'] += 1
-                    stats['by_source'][source] += len(doc)
-                    stats['by_domain'][domain] += len(doc)
+                    _record_window(stats, doc, row.get("language"), source, domain)
                     if budgets is not None:
-                        stats['by_quota'][label] += len(doc)
+                        stats["by_quota"][label] += len(doc)
                     yield doc
-                    if stats['characters'] >= args.max_chars:
+                    if stats["characters"] >= max_chars:
                         return
 
 
-paths = get_parquet_paths('train', args.dataset_path)
-budgets = quota_budgets()
-source_fingerprint = fingerprint_parquet_files(paths)
-sampling_policy = {
-    'source_fingerprint': source_fingerprint,
-    'max_chars': args.max_chars, 'doc_cap': args.doc_cap, 'seed': args.seed,
-    'quota_field': args.quota_field, 'quota_budgets': budgets,
-    'vocab_size': args.vocab_size, 'pattern': SPLIT_PATTERN,
-    'special_token_registry_version': SPECIAL_TOKEN_REGISTRY_VERSION,
-    'rustbpe': version('rustbpe'), 'tiktoken': version('tiktoken'),
-}
-identity = hashlib.sha256(json.dumps(sampling_policy, sort_keys=True).encode('utf-8')).hexdigest()
-tokenizer_dir = (args.output_dir or Path(get_base_dir()) / 'tokenizer').expanduser().resolve()
+def _record_window(stats, doc, language, source, domain):
+    content = doc.encode("utf-8")
+    chars = len(doc)
+    stats["stream_digest"].update(len(content).to_bytes(8, "big"))
+    stats["stream_digest"].update(content)
+    stats["characters"] += chars
+    stats["utf8_bytes"] += len(content)
+    stats["documents"] += 1
+    stats["whitespace_only_window"] += doc.isspace()
+    stats["by_source"][source] += chars
+    stats["by_domain"][domain] += chars
+    stats["selected_length_groups"][LENGTH_LABELS[bisect_right(LENGTH_CUTOFFS, chars)]] += 1
+    label = language.strip() if isinstance(language, str) else ""
+    stats["by_language"][label or "unlabeled"] += chars
+    if not label or label == "unlabeled":
+        started = time.perf_counter()
+        for char, count in Counter(doc).items():
+            stats["unlabeled_unicode_categories"][unicodedata.category(char)] += count
+        stats["unicode_analysis_seconds"] += time.perf_counter() - started
 
 
-def file_record(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
-            digest.update(chunk)
-    return {'size': Path(path).stat().st_size, 'sha256': digest.hexdigest()}
+def _sampled_report(stats):
+    report = {name: stats[name] for name in (
+        "characters", "documents", "utf8_bytes", "examined_rows", "skipped_empty",
+        "whitespace_only_document", "whitespace_only_window", "unicode_analysis_seconds",
+    )}
+    total = stats["characters"]
+    shares = {}
+    for name in ("by_source", "by_domain", "by_quota", "by_language"):
+        report[name] = dict(stats[name])
+        shares[name] = {label: count / total for label, count in stats[name].items()} if total else {}
+    report["character_shares"] = shares
+    report["unlabeled_character_share"] = shares["by_language"].get("unlabeled", 0.0)
+    report["unlabeled_unicode_categories"] = dict(stats["unlabeled_unicode_categories"])
+    report["selected_length_groups"] = {label: stats["selected_length_groups"][label] for label in LENGTH_LABELS}
+    return report
 
 
-if tokenizer_dir.exists():
-    manifest_path = tokenizer_dir / 'training_manifest.json'
-    if args.retrain or not manifest_path.is_file():
-        parser.error(f'Tokenizer directory already exists without a reusable matching manifest: {tokenizer_dir}')
-    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-    if manifest.get('identity_sha256') != identity:
-        parser.error(f'Tokenizer directory belongs to different source or settings: {tokenizer_dir}; use a new --output-dir')
-    for name in ('tokenizer.pkl', 'token_bytes.pt'):
-        if file_record(tokenizer_dir / name) != manifest['outputs'][name]:
-            parser.error(f'Tokenizer output no longer matches its manifest: {tokenizer_dir / name}')
-    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
-    if hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest() != manifest['tokenizer_snapshot_sha256']:
-        parser.error('Tokenizer snapshot no longer matches its training manifest')
-    print(json.dumps({'status': 'reused', 'directory': str(tokenizer_dir), 'identity_sha256': identity}))
-    raise SystemExit(0)
+def _matching_manifest(directory, policy, identity):
+    try:
+        manifest = read_tokenizer_manifest(directory)
+    except FileNotFoundError as error:
+        raise ValueError(f"Tokenizer directory already exists without a reusable matching manifest: {directory}") from error
+    if (not isinstance(manifest, dict) or manifest.get("schema_version") != MANIFEST_VERSION
+            or manifest.get("identity_sha256") != identity or manifest.get("sampling_policy") != policy):
+        raise ValueError(f"Tokenizer directory belongs to different source or settings: {directory}; use a new --output-dir")
+    if manifest.get("encoding_versions") != {name: policy[name] for name in ("rustbpe", "tiktoken")}:
+        raise ValueError("Tokenizer manifest encoding versions disagree with the sampling identity")
+    stream_sha = manifest.get("sampled_text_stream_sha256")
+    if (not isinstance(stream_sha, str) or len(stream_sha) != 64
+            or any(char not in "0123456789abcdef" for char in stream_sha)):
+        raise ValueError("Tokenizer manifest is missing a valid sampled text stream digest")
+    outputs = manifest.get("outputs")
+    if not isinstance(outputs, dict) or set(outputs) != set(TOKENIZER_OUTPUTS):
+        raise ValueError("Tokenizer manifest is missing canonical output records")
+    for name in TOKENIZER_OUTPUTS:
+        if file_record(directory / name) != outputs[name]:
+            raise ValueError(f"Tokenizer output no longer matches its manifest: {directory / name}")
+    tokenizer = RustBPETokenizer.from_directory(directory)
+    if (hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest() != manifest.get("tokenizer_snapshot_sha256")
+            or tokenizer.get_vocab_size() != manifest.get("actual_vocab_size")):
+        raise ValueError("Tokenizer snapshot no longer matches its training manifest")
+    return manifest
 
-stats = {'characters': 0, 'documents': 0, 'skipped_empty': 0,
-         'by_source': Counter(), 'by_domain': Counter(), 'by_quota': Counter()}
-text_iter = text_iterator(paths, budgets, stats)
 
-# -----------------------------------------------------------------------------
-# Train the tokenizer
-t0 = time.time()
-tokenizer = RustBPETokenizer.train_from_iterator(text_iter, args.vocab_size)
-t1 = time.time()
-train_time = t1 - t0
-print(f"Training time: {train_time:.2f}s")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_dataset_path_argument(parser)
+    parser.add_argument("--dataset-root-id", action="append",
+                        help="Portable logical root ID, repeated in --dataset-path order")
+    parser.add_argument("--max-chars", type=int, default=2_000_000_000, help="Maximum training characters (default: 2B)")
+    parser.add_argument("--doc-cap", type=int, default=10_000, help="Maximum characters per document (default: 10,000)")
+    parser.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE,
+                        help="Vocabulary size (default: %(default)s)")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for shuffling and choosing document windows")
+    parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
+    parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
+    parser.add_argument("--output-dir", type=Path, help="New tokenizer directory (default: NANOCHAT_BASE_DIR/tokenizer)")
+    parser.add_argument("--retrain", action="store_true", help="Require a new --output-dir")
+    parser.add_argument("--verify-sampled-stream", action="store_true",
+                        help="Replay the sampler on a reusable tokenizer and verify its recorded input stream")
+    args = parser.parse_args(argv)
+    if min(args.max_chars, args.doc_cap, args.vocab_size) <= 0:
+        parser.error("--max-chars, --doc-cap and --vocab-size must be positive")
+    if (args.quota_field is None) != (args.quotas_json is None):
+        parser.error("--quota-field and --quotas-json must be supplied together")
+    if args.retrain and args.output_dir is None:
+        parser.error("--retrain requires a new --output-dir")
+    if args.retrain and args.verify_sampled_stream:
+        parser.error("--retrain and --verify-sampled-stream cannot be used together")
 
-# -----------------------------------------------------------------------------
-# Save to a new versioned directory after all checks pass.
-tokenizer_dir.parent.mkdir(parents=True, exist_ok=True)
-stage = Path(tempfile.mkdtemp(prefix=f'.{tokenizer_dir.name}.', dir=tokenizer_dir.parent))
-try:
-    tokenizer.save(stage)
+    directory = (args.output_dir or Path(get_base_dir()) / "tokenizer").expanduser().resolve()
+    print(f"max_chars: {args.max_chars:,}")
+    print(f"doc_cap: {args.doc_cap:,}")
+    print(f"vocab_size: {args.vocab_size:,}")
+    try:
+        return _train_or_reuse(args, directory)
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.error(str(error))
 
-    # Quick inline sanity check
-    test_text = """Hello world! This is a test.
-Numbers: 123, 4567, 89
-Contractions: I'm, you're, it's
-Special chars: @#$%^&*()
-Unicode: 你好世界 🌍"""
-    encoded = tokenizer.encode(test_text)
-    decoded = tokenizer.decode(encoded)
-    assert decoded == test_text
 
-    # Cache bytes per token so BPB can be evaluated independently of vocab size.
-    token_bytes = get_token_bytes(tokenizer=tokenizer)
-    token_bytes_path = stage / 'token_bytes.pt'
-    with token_bytes_path.open('wb') as stream:
-        torch.save(token_bytes, stream)
-    if budgets is not None:
-        shortfalls = {label: budget - stats['by_quota'][label] for label, budget in budgets.items()
-                      if stats['by_quota'][label] < budget}
-        if shortfalls:
-            raise ValueError(f'Insufficient eligible text to meet tokenizer quotas: {shortfalls}')
-    manifest = {
-        'schema_version': 1,
-        'identity_sha256': identity,
-        'sampling_policy': sampling_policy,
-        'tokenizer_snapshot_sha256': hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest(),
-        'outputs': {name: file_record(stage / name) for name in ('tokenizer.pkl', 'token_bytes.pt')},
-        'sampled': {
-            'characters': stats['characters'], 'documents': stats['documents'],
-            'skipped_empty': stats['skipped_empty'],
-            'by_source': dict(sorted(stats['by_source'].items())),
-            'by_domain': dict(sorted(stats['by_domain'].items())),
-            'by_quota': dict(sorted(stats['by_quota'].items())),
-        },
-        'training_seconds': train_time,
+def _train_or_reuse(args, directory):
+    paths, stamps, input_identity = sampling_inputs(args.dataset_path, args.dataset_root_id)
+    budgets = quota_budgets(args.quotas_json, args.max_chars)
+    encoding_versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
+    policy = {
+        "sampling_policy_version": SAMPLING_POLICY_VERSION,
+        **input_identity,
+        "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
+        "quota_field": args.quota_field, "quota_budgets": budgets,
+        "vocab_size": args.vocab_size, "pattern": SPLIT_PATTERN,
+        "special_token_registry_version": SPECIAL_TOKEN_REGISTRY_VERSION,
+        "python_implementation": platform.python_implementation(),
+        "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
+        **encoding_versions,
     }
-    (stage / 'training_manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    if tokenizer_dir.exists():
-        raise FileExistsError(tokenizer_dir)
-    os.rename(stage, tokenizer_dir)
-except BaseException:
-    shutil.rmtree(stage)
-    raise
-print(json.dumps({'status': 'trained', 'directory': str(tokenizer_dir),
-                  'identity_sha256': identity, 'sampled': manifest['sampled']}, ensure_ascii=False))
+    identity = canonical_sha256(policy)
+    stats = sample_stats()
+    texts = text_iterator(paths, budgets, stats, seed=args.seed, doc_cap=args.doc_cap,
+                          max_chars=args.max_chars, quota_field=args.quota_field)
+
+    if directory.exists():
+        if args.retrain:
+            raise ValueError(f"--retrain requires a new --output-dir: {directory}")
+        manifest = _matching_manifest(directory, policy, identity)
+        if args.verify_sampled_stream:
+            for _ in texts:
+                pass
+            recorded = manifest.get("sampled")
+            if (stats["stream_digest"].hexdigest() != manifest["sampled_text_stream_sha256"]
+                    or not isinstance(recorded, dict)
+                    or any(recorded.get(key) != stats[key] for key in ("characters", "documents", "utf8_bytes"))):
+                raise ValueError("Replayed tokenizer sample stream differs from the training manifest")
+        _check_shard_stamps(paths, stamps)
+        print(json.dumps({"status": "reused", "directory": str(directory), "identity_sha256": identity,
+                          "sampled_stream_verified": args.verify_sampled_stream}))
+        return 0
+    if args.verify_sampled_stream:
+        raise ValueError("--verify-sampled-stream requires an existing reusable tokenizer directory")
+
+    started = time.perf_counter()
+    tokenizer = RustBPETokenizer.train_from_iterator(texts, args.vocab_size)
+    train_time = time.perf_counter() - started
+    print(f"Training time: {train_time:.2f}s")
+    _check_shard_stamps(paths, stamps)
+    if budgets is not None:
+        shortfalls = {label: budget - stats["by_quota"][label] for label, budget in budgets.items()
+                      if stats["by_quota"][label] < budget}
+        if shortfalls:
+            raise ValueError(f"Insufficient eligible text to meet tokenizer quotas: {shortfalls}")
+
+    test_text = "Hello world! Numbers: 123, 4567, 89. Contractions: I'm, you're, it's. Unicode: 你好世界 🌍"
+    if tokenizer.decode(tokenizer.encode(test_text)) != test_text:
+        raise ValueError("Trained tokenizer failed its round-trip check")
+    sampled = _sampled_report(stats)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
+    try:
+        tokenizer.save(stage)
+        with (stage / "token_bytes.pt").open("wb") as stream:
+            torch.save(get_token_bytes(tokenizer=tokenizer), stream)
+        outputs = {name: file_record(stage / name) for name in TOKENIZER_OUTPUTS}
+        manifest = {
+            "schema_version": MANIFEST_VERSION,
+            "identity_sha256": identity,
+            "sampling_policy": policy,
+            "sampled_text_stream_sha256": stats["stream_digest"].hexdigest(),
+            "actual_vocab_size": tokenizer.get_vocab_size(),
+            "encoding_versions": encoding_versions,
+            "tokenizer_snapshot_sha256": outputs[TOKENIZER_SNAPSHOT_FILENAME]["sha256"],
+            "outputs": outputs,
+            "sampled": sampled,
+            "training_seconds": train_time,
+        }
+        (stage / "training_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+        if directory.exists():
+            raise FileExistsError(directory)
+        os.rename(stage, directory)
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+    print(json.dumps({"status": "trained", "directory": str(directory), "identity_sha256": identity,
+                      "sampled": sampled}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

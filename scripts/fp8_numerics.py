@@ -19,7 +19,7 @@ import json
 import math
 import os
 import platform
-from dataclasses import asdict, fields
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -28,7 +28,8 @@ import torch.nn.functional as F
 
 from nanochat.common import resolve_precision_policy
 from nanochat.fp8 import Float8Linear, tensorwise_scale_diagnostics
-from nanochat.gpt import GPT, GPTConfig
+from nanochat.gpt import GPT
+from nanochat.model_config import GPTConfig, bind_model_config, load_model_config_json
 
 
 SCENARIOS = ("normal", "zero", "extreme", "outlier")
@@ -42,17 +43,7 @@ FP8_DTYPES = {
 
 
 def load_model_config(path: Path) -> GPTConfig:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("model config must be a JSON object")
-    values = raw.get("model_config", raw)
-    if not isinstance(values, dict):
-        raise ValueError("model_config must be a JSON object")
-    allowed = {field.name for field in fields(GPTConfig)}
-    unknown = set(values) - allowed
-    if unknown:
-        raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")
-    return GPTConfig(**values)
+    return load_model_config_json(path)
 
 
 def eligible_shapes(config: GPTConfig) -> list[dict]:
@@ -314,8 +305,8 @@ def measure(args: argparse.Namespace) -> dict:
             "precision_policy": precision.as_dict(),
             "fp32_matmul_precision": torch.get_float32_matmul_precision(),
         },
-        "model_config": asdict(config),
-        "model_config_sha256": hashlib.sha256(args.model_config.read_bytes()).hexdigest(),
+        **bind_model_config(config),
+        "model_config_source_sha256": hashlib.sha256(args.model_config.read_bytes()).hexdigest(),
         "thresholds_sha256": hashlib.sha256(args.thresholds.read_bytes()).hexdigest()
         if args.thresholds else None,
         "rows": rows,

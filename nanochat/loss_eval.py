@@ -40,7 +40,8 @@ def _validate_eval_batch_tensors(x, y, document_ids):
         raise ValueError("Evaluation document_ids must align with inputs")
 
 @torch.no_grad()
-def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions=False):
+def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions=False,
+                 return_details=False):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -57,6 +58,9 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     In addition to evaluate_loss, we need the token_bytes tensor:
     It is a 1D tensor of shape (vocab_size,), indicating the number of bytes for
     each token id, or 0 if the token is to not be counted (e.g. special tokens).
+
+    The step budget is an upper bound. Exhausted ranks keep participating in
+    collectives until all ranks exhaust their shards or reach the budget.
     """
     setup_error = None
     try:
@@ -70,43 +74,55 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     # record the losses
     total_nats = torch.tensor(0.0, dtype=torch.float64, device=device)
     total_bytes = torch.tensor(0, dtype=torch.int64, device=device)
+    local_batches = 0
+    local_documents = 0
     for batch_index in range(steps):
         batch_error = None
+        batch = None
         try:
-            batch = next(batch_iter)
-            if len(batch) == 2:
-                x, y = batch
-                document_ids = None
-            elif len(batch) == 3:
-                x, y, document_ids = batch
-            elif len(batch) == 4:
-                x, y, _, document_ids = batch
-            else:
-                raise ValueError("BPB batches must contain (x, y), (x, y, document_ids), or SFT (x, y, count, document_ids).")
-            _validate_eval_batch_tensors(x, y, document_ids)
-            if document_ids is None and reset_document_positions:
-                raise ValueError("RoPE position reset requires document_ids in every BPB batch.")
+            batch = next(batch_iter, None)
+            if batch is not None:
+                if len(batch) == 2:
+                    x, y = batch
+                    document_ids = None
+                elif len(batch) == 3:
+                    x, y, document_ids = batch
+                elif len(batch) == 4:
+                    x, y, _, document_ids = batch
+                else:
+                    raise ValueError("BPB batches must contain inputs, targets, and optional state and document IDs.")
+                if return_details:
+                    if len(batch) != 4 or not isinstance(batch[2], dict):
+                        raise ValueError("BPB details require a loader with report_eval_stats=True.")
+                    local_documents += batch[2]["batch_metrics"]["documents_started"]
+                _validate_eval_batch_tensors(x, y, document_ids)
+                if document_ids is None and reset_document_positions:
+                    raise ValueError("RoPE position reset requires document_ids in every BPB batch.")
         except Exception as error:
             batch_error = error
-        _synchronize_eval_error(batch_error, f"BPB batch {batch_index} input failed")
+        if not _synchronize_eval_error(batch_error, f"BPB batch {batch_index} input failed",
+                                       active=batch is not None):
+            break
         batch_error = None
         try:
-            if document_ids is None:
-                loss2d = model(x, y, loss_reduction='none')
-            elif reset_document_positions:
-                loss2d = model(x, y, loss_reduction='none', document_ids=document_ids,
-                               reset_document_positions=True)
-            else:
-                loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
-            loss2d = loss2d.view(-1)
-            targets = y.view(-1)
-            valid = targets >= 0
-            safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
-            byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
-            selected = loss2d[byte_lengths > 0]
-            _require_finite_scored_losses(selected, "BPB evaluation")
-            total_nats += selected.sum(dtype=torch.float64)
-            total_bytes += byte_lengths.sum(dtype=torch.int64)
+            if batch is not None:
+                local_batches += 1
+                if document_ids is None:
+                    loss2d = model(x, y, loss_reduction='none')
+                elif reset_document_positions:
+                    loss2d = model(x, y, loss_reduction='none', document_ids=document_ids,
+                                   reset_document_positions=True)
+                else:
+                    loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
+                loss2d = loss2d.view(-1)
+                targets = y.view(-1)
+                valid = targets >= 0
+                safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
+                byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
+                selected = loss2d[byte_lengths > 0]
+                _require_finite_scored_losses(selected, "BPB evaluation")
+                total_nats += selected.sum(dtype=torch.float64)
+                total_bytes += byte_lengths.sum(dtype=torch.int64)
         except Exception as error:
             batch_error = error
         _synchronize_eval_error(batch_error, f"BPB batch {batch_index} scoring failed")
@@ -121,6 +137,14 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     if total_bytes <= 0:
         raise ValueError("BPB evaluation has zero valid target bytes across all ranks.")
     bpb = total_nats / (math.log(2) * total_bytes)
+    if return_details:
+        documents = torch.tensor(local_documents, dtype=torch.int64, device=device)
+        max_batches = torch.tensor(local_batches, dtype=torch.int64, device=device)
+        if world_size > 1:
+            dist.all_reduce(documents, op=dist.ReduceOp.SUM)
+            dist.all_reduce(max_batches, op=dist.ReduceOp.MAX)
+        return {"bpb": bpb, "scored_bytes": total_bytes, "unique_documents": documents.item(),
+                "max_batches": max_batches.item()}
     return bpb
 
 

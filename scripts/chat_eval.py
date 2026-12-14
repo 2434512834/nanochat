@@ -13,17 +13,22 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
 import torch
 import torch.distributed as dist
 
+from nanochat.assistant_response import parse_generation_metadata
 from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type, get_base_dir
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.engine import Engine
 from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.generation_config import (
+    CHAT_EVAL_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
+)
 from nanochat.run_identity import source_fingerprint
 
 from tasks.humaneval import HumanEval
@@ -113,7 +118,7 @@ def _preflight_task_context(task_object, tokenizer, model, context_policy, num_p
     return prepared
 
 def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k,
-                        max_problems=None, *, report_items=False, enable_tools=True):
+                        max_problems=None, *, report_items=False, enable_tools=True, seed=42):
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
@@ -147,12 +152,21 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
                 conversation, encoded_prompt = cached
             generation = engine.generate_batch(
                 encoded_prompt, num_samples=num_samples, max_tokens=max_new_tokens,
-                temperature=temperature, top_k=top_k, enable_tools=enable_tools,
+                temperature=temperature, top_k=top_k, seed=seed, enable_tools=enable_tools,
                 return_metadata=report_items,
             )
             results, _, metadata = generation if report_items else (*generation, None)
             prefix_length = len(encoded_prompt)
-            completions = [tokenizer.decode(tokens[prefix_length:]) for tokens in results]
+            responses = None
+            if report_items:
+                responses = [parse_generation_metadata(item, tokenizer, enable_tools=enable_tools)
+                             for item in metadata]
+                for tokens, response in zip(results, responses, strict=True):
+                    if tuple(tokens[prefix_length:]) != response.history_token_ids:
+                        raise ValueError("Generation response metadata differs from its token sequence")
+                completions = [response.completion for response in responses]
+            else:
+                completions = [tokenizer.decode(tokens[prefix_length:]) for tokens in results]
             outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
             passed = any(outcomes)
             if report_items:
@@ -162,7 +176,13 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
                                     "prompt_messages": conversation["messages"][:-1],
                                     "reference": conversation["messages"][-1]["content"],
                                     "sample_correct": [bool(value) for value in outcomes],
-                                    "correct": bool(passed), "generation": metadata})
+                                    "correct": bool(passed), "generation": metadata,
+                                    "responses": [{
+                                        "content": response.content,
+                                        "reasoning_content": response.reasoning_content,
+                                        "tool_calls": [asdict(call) for call in response.tool_calls],
+                                        "tool_results": [asdict(event) for event in response.tool_results],
+                                    } for response in responses]})
             total += 1
             num_passed += int(passed)
             print(f"\r\033[KRank {ddp_rank} | {num_passed}/{total} ({100*num_passed/total:.2f}%)", end='', flush=True)
@@ -304,7 +324,7 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 
 def run_chat_eval(task_name, model, tokenizer, engine,
                    batch_size=1, num_samples=1, max_new_tokens=512, temperature=0.0, top_k=50,
-                   max_problems=None, *, report_items=False, enable_tools=True):
+                   max_problems=None, *, report_items=False, enable_tools=True, seed=42):
     # Create the evaluation object
     task_module = {
         'HumanEval': HumanEval,
@@ -318,7 +338,7 @@ def run_chat_eval(task_name, model, tokenizer, engine,
     if task_object.eval_type == 'generative':
         acc = run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens,
                                   temperature, top_k, max_problems=max_problems,
-                                  report_items=report_items, enable_tools=enable_tools)
+                                  report_items=report_items, enable_tools=enable_tools, seed=seed)
     elif task_object.eval_type == 'categorical':
         acc = run_categorical_eval(task_object, tokenizer, model, batch_size,
                                    max_problems=max_problems, context_policy=engine.context_policy,
@@ -333,23 +353,24 @@ if __name__ == "__main__":
     # Parse command-line arguments
     parser = argparse.ArgumentParser()
     add_attention_backend_argument(parser)
+    add_generation_arguments(parser, short_flags=True, multiple_samples=True)
     parser.add_argument('-i', '--source', type=str, required=True, help="Source of the model: sft|rl")
     parser.add_argument('-a', '--task-name', type=str, default=None, help="Task name. Default = all tasks. Use | to split multiple tasks.")
-    parser.add_argument('-t', '--temperature', type=float, default=0.0)
-    parser.add_argument('-m', '--max-new-tokens', type=int, default=512)
-    parser.add_argument('-n', '--num-samples', type=int, default=1)
-    parser.add_argument('-k', '--top-k', type=int, default=50)
     parser.add_argument('-b', '--batch-size', type=int, default=8, help='Batch size for categorical evaluation')
     parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag to load')
     parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
     parser.add_argument('--allow-unverified-tokenizer', action='store_true', help='Allow a legacy checkpoint with no verified tokenizer binding')
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
     parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
-    parser.add_argument('--tools', choices=('off', 'calculator'), default='off',
-                        help='Model-only scores by default; calculator is a separate protocol')
     parser.add_argument('--output', type=Path,
                         help='Item-level JSON report (default: unique path under cache/chat_eval)')
     args = parser.parse_args()
+    try:
+        generation = resolve_generation_config(
+            args, defaults=CHAT_EVAL_GENERATION_DEFAULTS, allow_multiple_samples=True,
+        )
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.max_problems is not None and args.max_problems < 1:
         parser.error('--max-problems must be positive')
 
@@ -385,13 +406,13 @@ if __name__ == "__main__":
             task_name,
             model, tokenizer, engine,
             batch_size=args.batch_size,
-            num_samples=args.num_samples,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            top_k=args.top_k,
+            num_samples=generation.num_samples,
+            max_new_tokens=generation.max_new_tokens,
+            temperature=generation.temperature,
+            top_k=generation.top_k,
             max_problems=args.max_problems,
             report_items=True,
-            enable_tools=args.tools == 'calculator',
+            enable_tools=generation.enable_tools, seed=generation.seed,
         )
         results[task_name] = acc
         task_items[task_name] = items
@@ -420,16 +441,17 @@ if __name__ == "__main__":
                         if entry.get('path', '').startswith('model_')]
         protocol = {
             'version': 1, 'tasks': task_names, 'tokenizer_sha256': tokenizer_sha256(tokenizer),
-            'temperature': args.temperature, 'top_k': args.top_k,
-            'num_samples': args.num_samples, 'max_new_tokens': args.max_new_tokens,
+            'temperature': generation.temperature, 'top_k': generation.top_k, 'seed': generation.seed,
+            'num_samples': generation.num_samples, 'max_new_tokens': generation.max_new_tokens,
             'max_problems': args.max_problems, 'batch_size': args.batch_size,
-            'tools': args.tools, 'attention_backend': model.attention_backend,
+            'tools': generation.tools, 'attention_backend': model.attention_backend,
             'compute_dtype': str(model.cos.dtype),
             'scorer_source_sha256': source_fingerprint(Path(__file__).resolve().parents[1])['sha256'],
         }
         report = {
             'evaluation_run_id': evaluation_id,
             'protocol': {**protocol, 'protocol_sha256': _sha256_json(protocol)},
+            'generation_config': generation.as_dict(),
             'model': {'source': args.source, 'step': meta.get('step'),
                       'checkpoint_id': meta.get('checkpoint_id'),
                       'checkpoint_file_sha256': model_hashes[0] if len(model_hashes) == 1 else None,

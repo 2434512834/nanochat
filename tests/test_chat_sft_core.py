@@ -12,11 +12,20 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.chat_sft_core import (
-    ConversationPacker, capture_training_rng, effective_token_scale, lr_multiplier,
+    ConversationPacker, capture_training_rng, effective_token_scale, inherited_base_lr_scale, lr_multiplier,
     record_sft_event, restore_training_rng, validate_resume_metadata, resolve_sft_value,
-    split_task_holdout, supervision_labels,
+    split_task_holdout, supervision_labels, validation_capacity,
 )
 from tasks.common import Task, TaskMixture
+
+
+def test_sft_legacy_base_batch_scale_and_validation_capacity():
+    assert inherited_base_lr_scale({"training_schedule": {"total_batch_size": 512}}) == 0.03125
+    assert inherited_base_lr_scale({"training_schedule": {"total_batch_size": 512}, "base_lr_scale": 0.125}) == 0.125
+    with pytest.raises(ValueError, match="LR scale"):
+        inherited_base_lr_scale({"base_lr_scale": float("nan")})
+    assert validation_capacity(8, 512, 1000)[1] == 4064
+    assert validation_capacity(8, 512, 4)[0] == 4
 
 
 def conversation(index):

@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 import torch
 
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.flash_attention import _segmented_sdpa_attention
+from nanochat.flash_attention import SDPA, flash_attn_func, packed_document_attention_masks
 
 
 class _LengthTokenizer:
@@ -110,10 +110,10 @@ def benchmark_loader(*, device: torch.device, batch_size: int, sequence_len: int
 def benchmark_packing_operations(*, batch_size: int, sequence_len: int,
                                  buffer_size: int, measured_batches: int,
                                  lengths: list[int]) -> dict:
-    """Mirror only the current candidate scan/pop/tensor-write loop, with timers.
+    """Measure the legacy best-fit scan/pop/tensor-write loop in isolation.
 
-    This intentionally excludes tokenizer, Parquet, target Mask and H2D. It is
-    diagnostic, not a replacement loader whose outputs may enter training.
+    The loader benchmark above measures the current production path, including
+    the tokenizer, Parquet, packed targets and device transfer.
     """
     documents = [[1 + (index % 254)] * (length + 1)
                  for index, length in enumerate(lengths)]
@@ -156,6 +156,7 @@ def benchmark_packing_operations(*, batch_size: int, sequence_len: int,
                 documents_packed += 1
     total = time.perf_counter() - started_total
     return {
+        "packing_policy": "legacy_best_fit",
         "measured_batches": measured_batches,
         "documents_packed": documents_packed,
         "candidate_choices": choices,
@@ -169,20 +170,14 @@ def benchmark_packing_operations(*, batch_size: int, sequence_len: int,
 
 
 def build_document_mask(document_ids: torch.Tensor, left: int) -> torch.Tensor:
-    """The current segmented SDPA Mask formula, isolated for cost measurement."""
-    batch_size, sequence_len = document_ids.shape
-    positions = torch.arange(sequence_len, device=document_ids.device)
-    query_positions, key_positions = positions[:, None], positions[None, :]
-    visible = key_positions <= query_positions
-    if left >= 0:
-        visible = visible & (query_positions - key_positions <= left)
-    boundaries = torch.cat((
-        torch.zeros((batch_size, 1), dtype=torch.int32, device=document_ids.device),
-        (document_ids[:, 1:] != document_ids[:, :-1]).to(torch.int32),
+    """Run production document mask construction in isolation."""
+    positions = torch.arange(document_ids.size(1), device=document_ids.device)
+    starts = torch.cat((
+        torch.ones_like(document_ids[:, :1], dtype=torch.bool),
+        document_ids[:, 1:] != document_ids[:, :-1],
     ), dim=1)
-    segments = torch.cumsum(boundaries, dim=1)
-    return (visible.unsqueeze(0) &
-            (segments[:, :, None] == segments[:, None, :])).unsqueeze(1)
+    window = (left, 0)
+    return packed_document_attention_masks(positions, starts, (window,))[window]
 
 
 def _time_torch(fn, *, device: torch.device, warmup: int, measured: int) -> dict:
@@ -236,7 +231,8 @@ def benchmark_attention(*, device: torch.device, batch_size: int,
                               device=device, warmup=3, measured=measured)
 
     def forward_backward():
-        output = _segmented_sdpa_attention(q, k, v, document_ids, (left, 0))
+        output = flash_attn_func(q, k, v, causal=True, window_size=(left, 0),
+                                 backend=SDPA, document_ids=document_ids)
         output.float().square().mean().backward()
         q.grad = k.grad = v.grad = None
 

@@ -11,6 +11,8 @@ from pathlib import Path, PurePosixPath
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"", "0", "false", "no", "off"}
+TOKENIZER_SNAPSHOT_FILENAME = "tokenizer.json"
+TOKENIZER_BYTES_FILENAME = "token_bytes.pt"
 
 
 def offline_enabled(environ=None) -> bool:
@@ -144,7 +146,8 @@ def preflight_offline(*, dataset_paths=(), dataset_splits=("train", "val"),
 
     if tokenizer_dir is not None:
         tokenizer = Path(tokenizer_dir).expanduser()
-        for name in (("tokenizer.pkl", "token_bytes.pt") if need_token_bytes else ("tokenizer.pkl",)):
+        names = (TOKENIZER_SNAPSHOT_FILENAME, TOKENIZER_BYTES_FILENAME) if need_token_bytes else (TOKENIZER_SNAPSHOT_FILENAME,)
+        for name in names:
             if not (tokenizer / name).is_file():
                 missing.append(f"tokenizer: missing {tokenizer / name}")
 

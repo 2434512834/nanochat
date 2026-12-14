@@ -506,40 +506,35 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa):
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
 
-def _segmented_sdpa_attention(q, k, v, document_ids, window_size):
-    """Causal SDPA whose keys are restricted to the query's packed document."""
-    batch_size, sequence_length, query_heads, _ = q.shape
-    if k.size(1) != sequence_length or v.size(1) != sequence_length:
-        raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
-    if document_ids.shape != (batch_size, sequence_length) or document_ids.device != q.device:
-        raise ValueError("document_ids must match the query batch, length, and device.")
-    if document_ids.dtype not in (torch.int32, torch.int64):
-        raise TypeError("document_ids must have an integer dtype.")
-
-    # A query can see only earlier positions of its own document. This also
-    # handles a BOS at the first position of a newly packed document.
-    positions = torch.arange(sequence_length, device=q.device)
+def _document_attention_mask(positions, same_document, left):
     query_positions = positions[:, None]
     key_positions = positions[None, :]
     visible = key_positions <= query_positions
-    left = window_size[0]
-    if left >= 0:
-        visible = visible & (query_positions - key_positions <= left)
-    # Derive segments from transitions rather than comparing raw IDs: even a
-    # caller that reuses an ID later in the row cannot reconnect documents.
-    boundaries = torch.cat((
-        torch.zeros((batch_size, 1), dtype=torch.int32, device=q.device),
-        (document_ids[:, 1:] != document_ids[:, :-1]).to(torch.int32),
-    ), dim=1)
-    segments = torch.cumsum(boundaries, dim=1)
-    visible = visible.unsqueeze(0) & (
-        segments[:, :, None] == segments[:, None, :]
-    )
+    if 0 <= left < positions.numel() - 1:
+        visible = visible & (key_positions >= query_positions - left)
+    return (visible & same_document).unsqueeze(1)
+
+
+def packed_document_attention_masks(positions, starts, window_sizes):
+    """Build one causal mask per distinct window for a full packed forward."""
+    # Count transitions so reused document IDs cannot connect distant segments.
+    segments = torch.cumsum(starts, dim=1, dtype=torch.int32)
+    same_document = segments[:, :, None] == segments[:, None, :]
+    return {
+        window: _document_attention_mask(positions, same_document, window[0])
+        for window in dict.fromkeys(window_sizes)
+    }
+
+
+def _segmented_sdpa_attention(q, k, v, mask):
+    """Causal SDPA whose keys are restricted to the query's packed document."""
+    sequence_length = q.size(1)
+    if k.size(1) != sequence_length or v.size(1) != sequence_length:
+        raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
 
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     output = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=visible.unsqueeze(1),
-        enable_gqa=query_heads != k.size(1),
+        q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1),
     )
     return output.transpose(1, 2)
 
@@ -639,7 +634,7 @@ def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
 # Public API: Same interface as FA3
 # =============================================================================
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None,
-                    document_ids=None):
+                    document_ids=None, _document_mask=None):
     """
     Flash Attention for training (no KV cache).
 
@@ -654,10 +649,21 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
     Returns:
         Output tensor of shape (B, T, H, D)
     """
-    if document_ids is not None:
+    if document_ids is not None or _document_mask is not None:
         if not causal:
             raise ValueError("Document-isolated attention currently requires causal=True.")
-        return _segmented_sdpa_attention(q, k, v, document_ids, window_size)
+        if document_ids is not None:
+            if _document_mask is not None:
+                raise ValueError("Supply either document_ids or a prebuilt document mask.")
+            if document_ids.shape != q.shape[:2] or document_ids.device != q.device:
+                raise ValueError("document_ids must match the query batch, length, and device.")
+            if document_ids.dtype not in (torch.int32, torch.int64):
+                raise TypeError("document_ids must have an integer dtype.")
+            positions = torch.arange(q.size(1), device=q.device)
+            starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
+                                document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
+            _document_mask = packed_document_attention_masks(positions, starts, (window_size,))[window_size]
+        return _segmented_sdpa_attention(q, k, v, _document_mask)
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     if backend.implementation is not None:

@@ -151,6 +151,8 @@ def write_dataset(output_dir: str | Path, *, train_per_task: int = 1000,
 
 def load_split(dataset_dir: str | Path, split: str, *, for_training: bool = False) -> list[dict]:
     """Read a bound task split; callers must opt into train-only usage."""
+    from nanochat.chat_protocol import UnsupportedChatFieldError, validate_chat_fields
+
     if split not in SPLITS or (for_training and split != "train"):
         raise ValueError("training may only read the train split")
     directory = Path(dataset_dir).resolve()
@@ -169,6 +171,10 @@ def load_split(dataset_dir: str | Path, split: str, *, for_training: bool = Fals
             for row in rows:
                 if row.get("split") != name or row.get("generator_version") != VERSION or row.get("answer") != answer_for(row["task"], row["operands"]):
                     raise ValueError("verifiable task row identity or answer mismatch")
+                try:
+                    validate_chat_fields(row)
+                except UnsupportedChatFieldError as error:
+                    raise ValueError(f"{name} sample_id={row.get('sample_id')}: {error}") from error
     return rows
 
 

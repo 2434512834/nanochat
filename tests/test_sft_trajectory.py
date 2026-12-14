@@ -64,7 +64,8 @@ def _updates(root):
         events.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
     return sorted(
         [(row["step"], row["valid_targets"], row["loss_nats_sum"],
-          row["committed_examples"], row["committed_targets"])
+          row["committed_examples"], row["committed_targets"],
+          row["lm_head_sparse_microbatches"], row["lm_head_dense_microbatches"])
          for row in events if row["event"] == "update"],
     )
 
@@ -108,7 +109,8 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     base_dir = reference_root / "base_checkpoints" / "trajectory"
     save_checkpoint(
         base_dir, 0, model.state_dict(), None,
-        {"model_config": asdict(config), "user_config": {}}, tokenizer=tokenizer,
+        {"model_config": asdict(config), "user_config": {"unembedding_lr": 0.004},
+         "training_schedule": {"total_batch_size": 512}}, tokenizer=tokenizer,
     )
     shutil.copytree(base_dir, resumed_root / "base_checkpoints" / "trajectory")
     dataset = tmp_path / "data"
@@ -126,6 +128,7 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         "--max-seq-len=64", "--device-batch-size=1", "--total-batch-size=64",
         "--num-iterations=2", "--eval-every=-1", "--eval-tokens=64",
         "--chatcore-every=-1", "--save-every=1", "--load-optimizer=0",
+        "--sparse-lm-head-capacity=32",
         "--min-val-examples=1", "--min-val-targets=1",
         "--min-val-task-examples=1", "--sft-shuffle-seed=23",
     ]
@@ -145,7 +148,9 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
                 profiled_phases)
     assert len(list((resumed_root / "profile").glob("phase-summary-*.json"))) == 1
 
-    assert _updates(reference_root) == _updates(resumed_root)
+    updates = _updates(reference_root)
+    assert updates == _updates(resumed_root)
+    assert all(sparse == 1 and dense == 0 for *_, sparse, dense in updates)
     checkpoint = Path("chatsft_checkpoints") / "trajectory"
     for run_root in (reference_root, resumed_root):
         saved = run_root / checkpoint
@@ -154,6 +159,9 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         assert metadata["sft_final_eval_pending"] is True
         assert report["checkpoint_id"] == metadata["checkpoint_id"]
         assert report["validation"]["valid_targets"] > 0
+        groups = metadata["sft_resume"]["optimizer_groups"]
+        assert groups[0]["initial_lr"] == pytest.approx(0.004 * (64 / 768) ** -0.5 * 0.03125 * 0.8)
+        assert all(group["weight_decay"] == 0.0 for group in groups)
     for step in (1, 2):
         actual_model, actual_optimizer, actual_meta, _ = load_checkpoint_with_tokenizer(
             resumed_root / checkpoint, step, torch.device("cpu"), load_optimizer=True,
@@ -169,3 +177,26 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         for key in ("step", "committed_examples", "committed_targets",
                     "processed_input_tokens", "smooth_train_loss", "early_stop_state"):
             assert actual_state[key] == reference_state[key]
+
+    # Each of these two examples occupies its own row. The regular step-2 save
+    # lands before the following fetch discovers that the full epoch is finished.
+    epoch_root = tmp_path / "full-epoch"
+    shutil.copytree(base_dir, epoch_root / "base_checkpoints" / "trajectory")
+    pq.write_table(pa.Table.from_pylist([
+        {"text": f"row {index}", "turns": ["q" * 27, f"answer number {index}"]}
+        for index in range(2)
+    ]), dataset / "train" / "tiny.parquet")
+    epoch_args = [arg for arg in args if not arg.startswith("--num-iterations=")] + ["--num-iterations=-1"]
+    epoch = _run(epoch_args, epoch_root)
+    assert epoch.returncode == 0, epoch.stdout + epoch.stderr
+    saved = epoch_root / checkpoint
+    final_meta = json.loads((saved / "meta_000002.json").read_text())
+    assert final_meta["sft_final_eval_pending"] is False
+    assert final_meta["sft_final_eval_required"] is True
+    final_report = saved / "sft_eval_000002.json"
+    assert json.loads(final_report.read_text())["checkpoint_id"] == final_meta["checkpoint_id"]
+    final_report.unlink()
+    recover_args = [arg for arg in epoch_args if not arg.startswith("--model-step=")]
+    recovered = _run([*recover_args, "--resume-step=2"], epoch_root)
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    assert json.loads(final_report.read_text())["checkpoint_id"] == final_meta["checkpoint_id"]

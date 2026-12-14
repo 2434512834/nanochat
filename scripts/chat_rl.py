@@ -50,6 +50,7 @@ from scripts.chat_rl_state import (
     parse_resume_launch_hint,
 )
 from tasks.gsm8k import GSM8K
+from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding, require_training_chat_binding
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -184,6 +185,9 @@ model, tokenizer, meta = load_model(
     precision_policy=precision if args.compute_dtype is not None or args.strict_fp32 else None,
 )
 saved_rl_resume = meta.get("rl_resume") if resuming else None
+chat_binding = chat_resume_binding(tokenizer_sha256(tokenizer))
+require_training_chat_binding(meta, "rl_resume" if resuming else "sft_resume",
+                              chat_binding["tokenizer_sha256"])
 if resuming:
     if not isinstance(saved_rl_resume, dict):
         raise ValueError("RL checkpoint is model-only and cannot be resumed exactly")
@@ -535,6 +539,7 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
         rank_states[0] = local_state
     checkpoint_metadata = {
         "model_config": asdict(model.config),
+        "chat_protocol": chat_protocol_record(),
         "precision_policy": precision.as_dict(),
         "model_init_seed": meta.get("model_init_seed"),
         "source_checkpoint_id": meta.get("source_checkpoint_id", meta.get("checkpoint_id")),
@@ -546,6 +551,7 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
         },
         "rl_resume": {
             "format_version": RL_RESUME_VERSION,
+            "chat_binding": chat_binding,
             "step": completed_attempts,
             "attempt_step": completed_attempts,
             "successful_update_step": successful_updates,
@@ -680,9 +686,11 @@ while attempt_step < num_steps:
     rewards_list = []
     sequence_lengths = []
     valid_targets_local = torch.zeros((), dtype=torch.int64, device=device)
-    # Groups, zero/full/mixed rewards, true stops, sampled and forced tokens.
-    rollout_stats = torch.zeros(9, dtype=torch.int64, device=device)
+    # Groups, zero/full/mixed rewards, true stops, sampled and forced tokens,
+    # and sampled tokens in mixed-reward groups.
+    rollout_stats = torch.zeros(10, dtype=torch.int64, device=device)
     reward_variance_sum = torch.zeros((), dtype=torch.float64, device=device)
+    ran_policy_backward = False
     for example_step in range(examples_per_rank):
         # Get one batch corresponding to one example in the training dataset
         batch_error = None
@@ -695,40 +703,44 @@ while attempt_step < num_steps:
         compute_error = None
         try:
             rollout_stats[0] += 1
-            reward_min, reward_max = rewards_all.min(), rewards_all.max()
-            if reward_max.item() == 0:
+            reward_min, reward_max = torch.stack((rewards_all.min(), rewards_all.max())).tolist()
+            if reward_max == 0:
                 rollout_stats[1] += 1
-            elif reward_min.item() == 1:
+            elif reward_min == 1:
                 rollout_stats[2] += 1
-            else:
+            elif reward_min != reward_max:
                 rollout_stats[3] += 1
             reward_variance_sum += rewards_all.double().var(unbiased=False)
+            group_sampled = 0
             for metadata in metadata_all:
                 reason = metadata["finish_reason"]
                 rollout_stats[{"eos": 4, "bos": 5, "length": 6}[reason]] += 1
                 sampled = sum(metadata["generated_sample_masks"])
-                rollout_stats[7] += sampled
+                group_sampled += sampled
                 rollout_stats[8] += len(metadata["generated_sample_masks"]) - sampled
-            model.train()
+            rollout_stats[7] += group_sampled
             if inputs_all.size(0) % args.device_batch_size:
                 raise ValueError("RL rollout batch is not divisible by device batch size")
-            num_passes = inputs_all.size(0) // args.device_batch_size
-            for pass_idx in range(num_passes):
-                b0, b1 = pass_idx * args.device_batch_size, (pass_idx + 1) * args.device_batch_size
-                inputs = inputs_all[b0:b1]
-                targets = targets_all[b0:b1]
-                rewards = rewards_all[b0:b1]
-                advantages = advantages_all[b0:b1]
-                logp = -model(inputs, targets, loss_reduction='none').view_as(inputs)
-                pg_obj = (logp * advantages.unsqueeze(-1)).sum()
-                raw_num_valid = (targets >= 0).sum()
-                valid_targets_local += raw_num_valid
-                loss = -pg_obj
-                if not torch.isfinite(loss):
-                    raise ValueError("RL policy loss is non-finite")
-                loss.backward()
-                mean_loss = loss.detach() / raw_num_valid.clamp(min=1)
-                print0(f"Attempt {attempt_step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | target mean loss: {mean_loss.item():.6f} | Average reward: {rewards.mean().item()}")
+            valid_targets_local += (targets_all >= 0).sum()
+            if reward_min != reward_max and group_sampled:
+                rollout_stats[9] += group_sampled
+                model.train()
+                num_passes = inputs_all.size(0) // args.device_batch_size
+                for pass_idx in range(num_passes):
+                    b0, b1 = pass_idx * args.device_batch_size, (pass_idx + 1) * args.device_batch_size
+                    inputs = inputs_all[b0:b1]
+                    targets = targets_all[b0:b1]
+                    rewards = rewards_all[b0:b1]
+                    advantages = advantages_all[b0:b1]
+                    logp = -model(inputs, targets, loss_reduction='none').view_as(inputs)
+                    loss = -(logp * advantages.unsqueeze(-1)).sum()
+                    if not torch.isfinite(loss):
+                        raise ValueError("RL policy loss is non-finite")
+                    loss.backward()
+                    ran_policy_backward = True
+                    raw_num_valid = (targets >= 0).sum()
+                    mean_loss = loss.detach() / raw_num_valid.clamp(min=1)
+                    print0(f"Attempt {attempt_step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | target mean loss: {mean_loss.item():.6f} | Average reward: {rewards.mean().item()}")
         except Exception as error:
             compute_error = f"{type(error).__name__}: {error}"
         raise_if_rank_failed("accumulation", compute_error, attempt_step=attempt_step)
@@ -765,6 +777,7 @@ while attempt_step < num_steps:
         "stop_length": int(rollout_stats[6].item()),
         "sampled_tokens": int(rollout_stats[7].item()),
         "forced_tokens": int(rollout_stats[8].item()),
+        "mixed_group_sampled_tokens": int(rollout_stats[9].item()),
     }
     wandb_run.log({
         "step": attempt_step,
@@ -774,6 +787,8 @@ while attempt_step < num_steps:
     })
 
     skip_reason = update_decision(valid_targets, reward_diagnostics["mixed_reward_groups"])
+    if skip_reason is None and reward_diagnostics["mixed_group_sampled_tokens"] == 0:
+        skip_reason = "no_sampled_mixed_reward_targets"
     if skip_reason is not None:
         model.zero_grad(set_to_none=True)
         no_signal_windows += 1
@@ -790,7 +805,9 @@ while attempt_step < num_steps:
         # summed policy loss so every sampled token has the same global weight.
         gradient_scale = ddp_world_size / valid_targets
         for parameter in model.parameters():
-            if parameter.grad is not None:
+            if not ran_policy_backward and parameter.requires_grad:
+                parameter.grad = torch.zeros_like(parameter)
+            elif parameter.grad is not None:
                 parameter.grad.mul_(gradient_scale)
         lrm = get_lr_multiplier(successful_update_step)
         for group in optimizer.param_groups:

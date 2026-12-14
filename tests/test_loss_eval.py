@@ -285,3 +285,27 @@ def test_two_rank_evaluation_failures_are_shared_without_hanging(tmp_path, mode,
         result = json.loads((tmp_path / f"{mode}_rank_{rank}.json").read_text(encoding="utf-8"))
         assert "rank 1" in result["error"]
         assert expected in result["error"]
+
+
+def _distributed_finite_bpb_worker(rank, directory, store_uri):
+    dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=15))
+    try:
+        model = _ConstantLossModel()
+        info = {"batch_metrics": {"documents_started": 1}}
+        batches = [(torch.tensor([[0]]), torch.tensor([[rank + 1]]), info, None)] * (rank + 1)
+        result = evaluate_bpb(model, batches, 10, torch.tensor([0, 1, 3]), return_details=True)
+        (Path(directory) / f"finite_rank_{rank}.json").write_text(json.dumps(result), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_bpb_stops_after_uneven_iterator_exhaustion(tmp_path):
+    mp.spawn(_distributed_finite_bpb_worker, args=(str(tmp_path), (tmp_path / "finite_gloo").as_uri()),
+             nprocs=2, join=True)
+    for rank in range(2):
+        result = json.loads((tmp_path / f"finite_rank_{rank}.json").read_text(encoding="utf-8"))
+        assert result["unique_documents"] == 3
+        assert result["scored_bytes"] == 7
+        assert result["max_batches"] == 2
+        assert result["bpb"] == pytest.approx(3 / (7 * math.log(2)))

@@ -22,7 +22,6 @@ import math
 import argparse
 import sys
 from pathlib import Path
-from dataclasses import asdict
 from contextlib import contextmanager, nullcontext
 from functools import partial
 
@@ -32,6 +31,7 @@ import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
 from nanochat.gpt import FFN_ACTIVATIONS, GPT, GPTConfig, Linear
+from nanochat.model_config import bind_model_config
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
     assert_distributed_train_loader_consistent,
@@ -54,8 +54,13 @@ from nanochat.checkpoint_manager import (
 )
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow
-from nanochat.training_config import accumulation_plan, head_layout, validate_distributed_launch
-from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
+from nanochat.training_config import (
+    BASE_REFERENCE_BATCH_SIZE, accumulation_plan, base_batch_lr_scale, head_layout,
+    validate_distributed_launch,
+)
+from nanochat.cooperative_stop import (
+    StopSignals, checkpoint_timer_due_on_primary, stop_requested_across_ranks,
+)
 from nanochat.run_identity import RunRecorder, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
@@ -121,7 +126,7 @@ parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--attention", choices=("mha", *GQA_KV_HEADS), help=f"attention type (default: {DEFAULT_TRAIN_ATTENTION} for new runs, checkpoint architecture on resume)")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
-parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
+parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
 parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
 parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
 parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
@@ -598,7 +603,7 @@ def resolve_training_batch(m):
     target_tokens = int(args.target_param_data_ratio * scaling_params)
     d12_ref = build_model_meta(12, "mha")
     d_ref = args.target_param_data_ratio * get_scaling_params(d12_ref)
-    b_ref = 2**19
+    b_ref = BASE_REFERENCE_BATCH_SIZE
     batch_size = args.total_batch_size
     if target_tokens == 0:
         parser.error("--target-param-data-ratio gives zero target tokens; increase the ratio")
@@ -730,7 +735,8 @@ if args.independent_documents:
 if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pattern.upper():
     print0("SDPA uses an explicit mask for sliding-window attention, which may reduce training throughput.")
 
-model_config_kwargs = asdict(model.config)
+model_config_binding = bind_model_config(model.config)
+model_config_kwargs = model_config_binding["model_config"]
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 user_config = vars(args).copy()  # for logging
 use_dummy_wandb = args.run == "dummy" or not master_process
@@ -855,13 +861,11 @@ print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 # The batch and accumulation plan were resolved from model shapes before
 # allocating fresh model weights on the GPU. Continue the scaling law policy.
 # Knowing the batch size, we can now calculate a learning rate correction.
-batch_lr_scale = 1.0
-batch_ratio = total_batch_size / B_REF # B/B_ref
-if batch_ratio != 1.0:
+batch_lr_scale = base_batch_lr_scale(total_batch_size)
+if batch_lr_scale != 1.0:
     # SGD: linear scaling with batch size is standard (not used in nanochat)
     # AdamW: sqrt scaling is standard: η ∝ √(B/B_ref)
     # Muon: we will use the same scaling for Muon as for AdamW: η ∝ √(B/B_ref) (not studied carefully, assumption!)
-    batch_lr_scale = batch_ratio ** 0.5 # η ∝ √(B/B_ref)
     print0(f"Scaling LRs by {batch_lr_scale:.4f} for batch size {total_batch_size:,} (reference: {B_REF:,})")
 
 # 4) Knowing the batch size and the token horizon, we can now calculate the appropriate weight decay scaling
@@ -892,10 +896,13 @@ if resuming:
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
 optimizer.set_gradient_policy(args.max_grad_norm)
+optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
+print0(f"Base optimizer peak learning rates: {optimizer_group_initial_lrs}")
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
 scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
+max_window_retries = args.max_fp16_retries if scaler is not None else 0
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
     if resuming:
@@ -952,6 +959,7 @@ with measure_phase("data_init"):
         assert_distributed_train_loader_consistent(dataloader_state_dict)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device,
+    report_eval_stats=True,
     data_dir=args.dataset_path, independent_documents=args.independent_documents,
     buffer_size=args.packing_buffer_size,
     bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
@@ -1070,6 +1078,9 @@ def get_weight_decay(it):
 # Training loop
 
 # Loop state (variables updated by the training loop)
+validation_protocol = "finite-one-pass-v1"
+legacy_validation = resuming and meta_data.get("validation_protocol") != validation_protocol
+validation_details = meta_data.get("validation_details") if resuming else None
 if not resuming:
     step = 0
     val_bpb = None # will be set if eval_every > 0
@@ -1084,7 +1095,7 @@ else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
     val_bpb = meta_data["val_bpb"]
-    min_val_bpb = loop_state["min_val_bpb"]
+    min_val_bpb = float("inf") if legacy_validation else loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
     total_overflows = loop_state.get("total_overflows", 0)
@@ -1284,8 +1295,10 @@ while True:
     save_now = step != last_checkpoint_saved_step and not (signal_stopped and step == first_step) and (
         last_step or budget_stopped or signal_stopped
         or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
-        or (step > 0 and args.save_every_seconds > 0
-            and time.monotonic() - last_checkpoint_saved_at >= args.save_every_seconds)
+        or (step > 0 and args.save_every_seconds > 0 and checkpoint_timer_due_on_primary(
+            time.monotonic() - last_checkpoint_saved_at, args.save_every_seconds,
+            device=device, distributed=distributed,
+        ))
     )
     run_status = "signal_stopped" if signal_stopped else (
         "budget_stopped" if budget_stopped else ("complete" if last_step else "in_progress")
@@ -1327,10 +1340,16 @@ while True:
             model.eval()
             val_loader = build_val_loader()
             eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
-            with disable_fp8(model):
-                val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes,
-                                       reset_document_positions=args.reset_document_positions)
-            model.train()
+            try:
+                with disable_fp8(model):
+                    validation_details = evaluate_bpb(
+                        model, val_loader, eval_steps, token_bytes,
+                        reset_document_positions=args.reset_document_positions, return_details=True,
+                    )
+                val_bpb = validation_details["bpb"]
+            finally:
+                val_loader.close()
+                model.train()
         if validation_span is not None:
             phase_profiler.finish(validation_span)
         if args.train_profile_dir:
@@ -1341,7 +1360,9 @@ while True:
             if args.profile_compile:
                 timings["first_validation_compile"] = compile_timer.seconds - compile_before_validation
             report_timings(step, timings)
-        print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
+        print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f} | "
+               f"Unique documents: {validation_details['unique_documents']} | "
+               f"Scored bytes: {validation_details['scored_bytes']}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
             val_improved = True
@@ -1430,11 +1451,16 @@ while True:
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
                 "validation_data_fingerprint": validation_data_fingerprint,
+                "validation_protocol": (None if legacy_validation and validation_details is None
+                                        else validation_protocol),
+                "validation_details": validation_details,
                 "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
-                "model_config": model_config_kwargs,
+                **model_config_binding,
                 "precision_policy": precision.as_dict(),
                 "hardware_peaks": gpu_peaks,
                 "model_init_seed": args.model_seed,
+                "base_lr_scale": batch_lr_scale,
+                "optimizer_group_initial_lrs": optimizer_group_initial_lrs,
                 "context_policy": {
                     "train_context_len": model.config.sequence_len,
                     "validated_context_len": None,
@@ -1499,12 +1525,14 @@ while True:
             best_metric={
                 "name": "val_bpb", "value": val_bpb, "direction": "min",
                 "protocol": {
+                    "validation_protocol": validation_protocol,
                     "validation_data_fingerprint": validation_data_fingerprint,
                     "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
                     "reset_document_positions": args.reset_document_positions,
                     "tokenizer_sha256": tokenizer_sha256(tokenizer),
                 },
             } if val_improved else None,
+            replace_best_protocol=legacy_validation,
             final=bool(last_step and not budget_stopped and not signal_stopped),
         )
         if save_span is not None:
@@ -1548,9 +1576,10 @@ while True:
     synchronize()
     compile_before_step = compile_timer.seconds
     t0 = time.perf_counter()
-    window_start_state = copy.deepcopy(dataloader_state_dict)
-    cpu_rng_before_window = torch.get_rng_state()
-    cuda_rng_before_window = torch.cuda.get_rng_state(device) if device_type == "cuda" else None
+    if max_window_retries:
+        window_start_state = copy.deepcopy(dataloader_state_dict)
+        cpu_rng_before_window = torch.get_rng_state()
+        cuda_rng_before_window = torch.cuda.get_rng_state(device) if device_type == "cuda" else None
     # Backpropagate a nominal per-token mean, then correct for ignored targets
     # over the complete accumulation window. The optimizer averages gradients
     # across ranks, so nominal_global / actual_global yields equal weight for
@@ -1565,7 +1594,7 @@ while True:
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
     window_audit_attempts = []
-    for attempt in range(args.max_fp16_retries + 1):
+    for attempt in range(max_window_retries + 1):
         if attempt:
             # The state replays the first unconsumed batch of this window. This
             # also reconstructs its prefetched successor in the same order.
@@ -1691,7 +1720,7 @@ while True:
             if overflow:
                 total_overflows += 1
                 scaler.update()
-                if attempt == args.max_fp16_retries:
+                if attempt == max_window_retries:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue

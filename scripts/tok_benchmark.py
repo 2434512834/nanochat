@@ -9,13 +9,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import resource
 import statistics
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
 from nanochat.tokenizer import RustBPETokenizer
+
+try:
+    import resource
+except ImportError:  # Native Windows has no resource module.
+    resource = None
 
 
 BUILTIN_SLICES = (
@@ -43,6 +48,13 @@ def _grid(value: str) -> list[int]:
     if not grid or any(item < 1 for item in grid) or len(grid) != len(set(grid)):
         raise ValueError("thread and batch grids must contain distinct positive integers")
     return grid
+
+
+def _peak_rss_kib():
+    if resource is None:
+        return None
+    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return value / 1024 if sys.platform == "darwin" else value
 
 
 def benchmark(tokenizer, samples: list[tuple[str, str]], *, context_tokens: int = 2048,
@@ -98,7 +110,7 @@ def benchmark(tokenizer, samples: list[tuple[str, str]], *, context_tokens: int 
                           "first_wall_seconds": trials[0][0],
                           "subsequent_median_wall_seconds": statistics.median(item[0] for item in trials[1:]) if repeats > 1 else None,
                           "median_cpu_seconds": statistics.median(item[1] for item in trials),
-                          "process_peak_rss_kib_upper_bound": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss})
+                          "process_peak_rss_kib_upper_bound": _peak_rss_kib()})
     return {"schema_version": 1,
             "tokenizer_snapshot_sha256": hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest(),
             "sample_sha256": hashlib.sha256(json.dumps(samples, ensure_ascii=False).encode("utf-8")).hexdigest(),
@@ -111,6 +123,7 @@ def benchmark(tokenizer, samples: list[tuple[str, str]], *, context_tokens: int 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer-dir", required=True, type=Path)
+    parser.add_argument("--tokenizer-sha256", help="Independently trusted tokenizer snapshot SHA-256")
     parser.add_argument("--samples-jsonl", type=Path, help="Held-out JSONL with category and text")
     parser.add_argument("--context-tokens", type=int, default=2048)
     parser.add_argument("--threads", default="1,4,8")
@@ -124,7 +137,7 @@ def main(argv=None) -> int:
                        if line.strip() for row in [json.loads(line)]]
         else:
             samples = list(BUILTIN_SLICES)
-        tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
+        tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
         report = benchmark(tokenizer, samples, context_tokens=args.context_tokens,
                            threads=_grid(args.threads), batch_sizes=_grid(args.batch_sizes), repeats=args.repeats)
         report["sample_provenance"] = str(args.samples_jsonl.resolve()) if args.samples_jsonl else "builtin_probe_v1"

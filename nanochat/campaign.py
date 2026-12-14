@@ -17,12 +17,13 @@ import torch
 
 from filelock import FileLock, Timeout
 
+from nanochat.chat_protocol import require_training_chat_binding
 from nanochat.checkpoint_manager import (
     CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
     load_optimizer_checkpoint,
 )
 from nanochat.common import resolve_precision_policy
-from scripts.chat_sft_core import validate_training_rng_snapshot
+from scripts.chat_sft_core import validate_sft_final_eval_report, validate_training_rng_snapshot
 
 
 STAGES = ("base", "base_eval", "sft", "sft_eval")
@@ -734,6 +735,14 @@ class Campaign:
             early_stopped = (state.get("early_stop_state") or {}).get("stopped") is True
             budget_stopped = (sft["metadata"].get("sft_budget") or {}).get("budget_stopped") is True
             complete = not budget_stopped and (early_stopped or sft["step"] == self.manifest["target_steps"]["sft"])
+            if complete and (sft["metadata"].get("sft_final_eval_required") is True
+                             or sft["metadata"].get("sft_final_eval_pending") is True):
+                try:
+                    report_path = sft["directory"] / f"sft_eval_{sft['step']:06d}.json"
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                    validate_sft_final_eval_report(report, sft["step"], sft["checkpoint_id"])
+                except (OSError, ValueError):
+                    complete = False
             sft_stage.update(status="completed" if complete else "resumable",
                              step=sft["step"], checkpoint_id=sft["checkpoint_id"],
                              rejected_newer_steps=sft["rejected_newer_steps"])
@@ -754,6 +763,11 @@ class Campaign:
         if stages["base_eval"]["status"] != "completed":
             return ("base_eval", base["step"])
         if stages["sft"]["status"] != "completed":
+            if sft is not None:
+                try:
+                    require_training_chat_binding(sft["metadata"], "sft_resume", self.manifest["tokenizer_sha256"])
+                except ValueError as error:
+                    raise CampaignError(f"SFT step {sft['step']} cannot resume: {error}") from error
             return ("chat_sft", sft["step"] if sft else None)
         if stages["sft_eval"]["status"] != "completed":
             return ("sft_eval", sft["step"])

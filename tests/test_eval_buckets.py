@@ -93,15 +93,19 @@ def test_real_packed_parquet_grouped_overall_matches_existing_bpb(tmp_path, inde
     args = (tokenizer, 1, 7, "val")
     options = dict(device="cpu", data_dir=tmp_path, buffer_size=2,
                    tokenizer_batch_size=2, independent_documents=independent)
-    ordinary = tokenizing_distributed_data_loader_bos_bestfit(*args, **options)
+    ordinary = tokenizing_distributed_data_loader_bos_bestfit(*args, report_eval_stats=True, **options)
     traced = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         *args, track_packed_refs=True, **options,
     )
     token_bytes = torch.tensor([0] + [1] * 20)
     model = _ConstantLossModel()
-    plain_bpb = evaluate_bpb(model, ordinary, 2, token_bytes)
-    grouped = evaluate_grouped_bpb(model, traced, 2, token_bytes)
-    assert grouped["overall"]["bpb"] == pytest.approx(plain_bpb, abs=1e-10)
+    details = evaluate_bpb(model, ordinary, 20, token_bytes, return_details=True)
+    grouped = evaluate_grouped_bpb(model, traced, 20, token_bytes)
+    assert grouped["overall"]["bpb"] == pytest.approx(details["bpb"], abs=1e-10)
+    assert grouped["overall"]["documents_started"] == details["unique_documents"] == 11
+    assert grouped["overall"]["scored_bytes"] == details["scored_bytes"] == sum(
+        1 + number % 3 for number in range(1, 12)
+    )
     assert grouped["dimensions"]["domain"]["arithmetic"]["scored_bytes"] == grouped["overall"]["scored_bytes"]
     assert grouped["dimensions"]["language"]["unknown"]["target_count"] == grouped["overall"]["target_count"]
     assert grouped["dimensions"]["length"]["16384+"]["bpb"] is None

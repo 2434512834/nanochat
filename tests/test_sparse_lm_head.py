@@ -47,10 +47,11 @@ def test_sparse_projection_falls_back_when_capacity_is_too_small(model):
 
 
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
-def test_all_masked_sparse_window_has_zero_loss_and_connected_gradients(model, reduction):
+@pytest.mark.parametrize("capacity", [None, 2, 4])
+def test_all_masked_window_has_zero_loss_and_connected_gradients(model, reduction, capacity):
     inputs = torch.tensor([[1, 2, 3, 4]])
     targets = torch.full_like(inputs, -1)
-    loss = model(inputs, targets, loss_reduction=reduction, sparse_lm_head_capacity=2)
+    loss = model(inputs, targets, loss_reduction=reduction, sparse_lm_head_capacity=capacity)
     assert torch.isfinite(loss).all()
     assert (loss == 0).all()
     loss.sum().backward()
@@ -65,16 +66,22 @@ def test_sparse_projection_rejects_invalid_capacity(model):
         model(inputs, inputs, sparse_lm_head_capacity=0)
 
 
-def test_sparse_projection_compiles_without_graph_break(model):
+@pytest.mark.parametrize("verified", [False, True])
+def test_sparse_projection_compiles_without_graph_break(model, verified):
     inputs = torch.tensor([[1, 2, 3, 4]])
+    documents = torch.tensor([[0, 0, 1, 1]], dtype=torch.int32)
     compiled = torch.compile(model, backend="eager", fullgraph=True)
-    for targets in (
+    targets_examples = [
         torch.tensor([[-1, 2, -1, 4]]),  # sparse branch
-        torch.tensor([[1, 2, 3, -1]]),   # dense fallback
         torch.tensor([[-1, -1, -1, -1]]),  # all ignored
-    ):
-        expected = model(inputs, targets, sparse_lm_head_capacity=2)
-        actual = compiled(inputs, targets, sparse_lm_head_capacity=2)
+    ]
+    if not verified:
+        targets_examples.append(torch.tensor([[1, 2, 3, -1]]))  # dense fallback
+    for targets in targets_examples:
+        expected = model(inputs, targets, document_ids=documents, reset_document_positions=True)
+        actual = compiled(inputs, targets, sparse_lm_head_capacity=2,
+                          sparse_lm_head_targets_verified=verified,
+                          document_ids=documents, reset_document_positions=True)
         torch.testing.assert_close(actual, expected)
         actual.backward()
         assert model.lm_head.weight.grad is not None

@@ -1,6 +1,13 @@
 """Small, side-effect-free checks shared by training entry points."""
 
 DEFAULT_VOCAB_SIZE = 13_000
+BASE_REFERENCE_BATCH_SIZE = 2**19
+
+
+def base_batch_lr_scale(total_batch_size: int) -> float:
+    if type(total_batch_size) is not int or total_batch_size <= 0:
+        raise ValueError("Base total batch size must be a positive integer")
+    return (total_batch_size / BASE_REFERENCE_BATCH_SIZE) ** 0.5
 
 
 def validate_distributed_launch(environ, device_type: str) -> int:

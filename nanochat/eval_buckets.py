@@ -113,14 +113,16 @@ class _Counter:
     sample_count: int = 0
     observed_documents: int = 0
     packing_cropped_documents: int = 0
+    documents_started: int = 0
 
-    def add_document(self, nats: float, byte_count: int, target_count: int, cropped: bool):
+    def add_document(self, nats: float, byte_count: int, target_count: int, cropped: bool, started: bool):
         self.nll_nats += nats
         self.scored_bytes += byte_count
         self.target_count += target_count
         self.sample_count += int(byte_count > 0)
         self.observed_documents += 1
         self.packing_cropped_documents += int(cropped)
+        self.documents_started += int(started)
 
     def merge(self, other: "_Counter"):
         self.nll_nats += other.nll_nats
@@ -129,6 +131,7 @@ class _Counter:
         self.sample_count += other.sample_count
         self.observed_documents += other.observed_documents
         self.packing_cropped_documents += other.packing_cropped_documents
+        self.documents_started += other.documents_started
 
     def report(self) -> dict:
         return {
@@ -139,6 +142,7 @@ class _Counter:
             "target_count": self.target_count,
             "sample_count": self.sample_count,
             "observed_documents": self.observed_documents,
+            "documents_started": self.documents_started,
             "packing_cropped_documents": self.packing_cropped_documents,
             "packing_crop_ratio": self.packing_cropped_documents / self.observed_documents
             if self.observed_documents else None,
@@ -148,10 +152,12 @@ class _Counter:
 def _merge_partials(partials: list[dict]) -> dict:
     merged = {"overall": _Counter(),
               "dimensions": {"length": {}, "language": {}, "domain": {}},
+              "max_batches": 0,
               "direct_nll_nats": 0.0, "direct_scored_bytes": 0,
               "direct_target_count": 0}
     for partial in partials:
         merged["overall"].merge(partial["overall"])
+        merged["max_batches"] = max(merged["max_batches"], partial["batches"])
         merged["direct_nll_nats"] += partial["direct_nll_nats"]
         merged["direct_scored_bytes"] += partial["direct_scored_bytes"]
         merged["direct_target_count"] += partial["direct_target_count"]
@@ -167,7 +173,7 @@ def _merge_partials(partials: list[dict]) -> dict:
         raise ValueError("Grouped BPB attribution lost score-bearing NLL")
     for dimension, buckets in merged["dimensions"].items():
         for name in ("scored_bytes", "target_count", "sample_count",
-                     "observed_documents", "packing_cropped_documents"):
+                     "observed_documents", "packing_cropped_documents", "documents_started"):
             if sum(getattr(bucket, name) for bucket in buckets.values()) != getattr(overall, name):
                 raise ValueError(f"Grouped BPB {dimension} {name} does not match overall")
         if not math.isclose(sum(bucket.nll_nats for bucket in buckets.values()), overall.nll_nats,
@@ -183,11 +189,15 @@ def _evaluate_grouped_local(model, batches, steps, token_bytes, *,
     token_bytes_cpu = token_bytes.detach().to(device="cpu", dtype=torch.int64)
     local = {"overall": _Counter(),
              "dimensions": {"length": {}, "language": {}, "domain": {}},
+             "batches": 0,
              "direct_nll_nats": 0.0, "direct_scored_bytes": 0,
              "direct_target_count": 0}
     batch_iter = iter(batches)
     for _ in range(steps):
-        batch = next(batch_iter)
+        batch = next(batch_iter, None)
+        if batch is None:
+            break
+        local["batches"] += 1
         if len(batch) == 3:
             x, y, state = batch
             document_ids = None
@@ -233,7 +243,8 @@ def _evaluate_grouped_local(model, batches, steps, token_bytes, *,
             labels = {"length": length_bucket(length_bytes, length_edges),
                       "language": language, "domain": domain}
             values = (float(document_nats[index].item()), int(document_bytes[index].item()),
-                      int(document_targets[index].item()), bool(packed_ref.get("cropped_tokens", 0)))
+                      int(document_targets[index].item()), bool(packed_ref.get("cropped_tokens", 0)),
+                      packed_ref.get("document_offset", 1) == 1)
             local["overall"].add_document(*values)
             for dimension, label in labels.items():
                 local["dimensions"][dimension].setdefault(label, _Counter()).add_document(*values)
@@ -295,7 +306,8 @@ def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, 
         "length_unit": "original_utf8_bytes",
         "length_edges_bytes": list(length_edges),
         "sample_count_unit": "packed_document_exposures_with_scored_bytes",
-        "truncation_scope": "packing_crop_only; overlong documents are rejected by the loader",
+        "truncation_scope": "packing_crop_only; documents over configured limits are rejected before packing",
+        "max_batches": merged["max_batches"],
         "nll_tolerance": {"relative": NLL_REL_TOL, "absolute": NLL_ABS_TOL},
         "overall": merged["overall"].report(),
         "dimensions": {

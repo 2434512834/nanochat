@@ -208,6 +208,8 @@ def main(argv=None):
     cache_bench.add_argument("--dataset-dir", required=True, type=Path)
     cache_bench.add_argument("--tokenizer-dir", required=True, type=Path)
     cache_bench.add_argument("--repeats", type=_positive_int, default=3)
+    for cache_command in (cache_build, cache_verify, cache_bench):
+        cache_command.add_argument("--tokenizer-sha256", help="Independently trusted tokenizer snapshot SHA-256")
     args = parser.parse_args(argv)
 
     try:
@@ -261,7 +263,7 @@ def main(argv=None):
             return 0
         if args.command in ("token-cache-build", "token-cache-verify", "token-cache-benchmark"):
             from nanochat.tokenizer import RustBPETokenizer
-            tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
+            tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
             if args.command == "token-cache-build":
                 manifest = build_token_cache(
                     args.dataset_dir, args.output_dir, tokenizer,

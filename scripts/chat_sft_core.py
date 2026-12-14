@@ -16,6 +16,9 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from nanochat.chat_protocol import UnsupportedChatFieldError
+from nanochat.training_config import base_batch_lr_scale
+
 
 def capture_training_rng(device):
     """Capture the process RNGs at a committed SFT update boundary as JSON data."""
@@ -132,6 +135,36 @@ def resolve_sft_value(explicit_value, fallback, source, saved_resume_config=None
             raise ValueError(f"SFT resume configuration is missing {key}")
         return saved_resume_config[key]
     return source if source is not None else fallback
+
+
+def inherited_base_lr_scale(metadata):
+    """Find the effective Base batch correction, including pre-metadata checkpoints."""
+    scale = metadata.get("base_lr_scale")
+    if scale is None:
+        batch_size = metadata.get("training_schedule", {}).get("total_batch_size")
+        if batch_size is None:
+            batch_size = metadata.get("total_batch_size", metadata.get("user_config", {}).get("total_batch_size"))
+        scale = base_batch_lr_scale(batch_size) if type(batch_size) is int and batch_size > 0 else 1.0
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Base checkpoint LR scale must be positive and finite")
+    return scale
+
+
+def validation_capacity(batch_rows, context, dataset_examples):
+    """Upper bounds from the smallest complete, supervised conversation."""
+    # BOS, user start/text/end, assistant start/text/end occupy seven slots.
+    examples = min(dataset_examples, batch_rows * ((context + 1) // 7))
+    targets = batch_rows * max(0, context - 4)
+    return examples, targets
+
+
+def validate_sft_final_eval_report(report, step, checkpoint_id):
+    if not isinstance(report, dict) or report.get("step") != step or report.get("checkpoint_id") != checkpoint_id:
+        raise ValueError("SFT final evaluation report belongs to a different checkpoint")
+    if (not isinstance(report.get("chatcore"), dict)
+            or any(name not in report or (report[name] is not None and not isinstance(report[name], dict))
+                   for name in ("validation", "test"))):
+        raise ValueError("SFT final evaluation report is incomplete")
 
 
 def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac):
@@ -311,7 +344,7 @@ class PackedBatch:
 class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
-                 source_info=None, packing_policy="best_fit"):
+                 source_info=None, packing_policy="best_fit", data_binding=None, vocab_size=None):
         if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
@@ -330,6 +363,8 @@ class ConversationPacker:
         self.repeat = repeat
         self.seed = seed
         self.packing_policy = packing_policy
+        self.data_binding = data_binding
+        self.vocab_size = vocab_size
         self.epoch = 0
         self.epoch_position = 0
         self._epoch_valid_count = 0
@@ -401,6 +436,8 @@ class ConversationPacker:
             self.read_counts[index] += 1
             try:
                 conversation = self.dataset[index]
+            except UnsupportedChatFieldError as error:
+                self._fail_unsupported_chat_field(item_epoch, index, error)
             except (AssertionError, IndexError, KeyError, TypeError):
                 conversation = None
                 reason = "invalid_example"
@@ -415,6 +452,8 @@ class ConversationPacker:
                 except OversizedConversationError:
                     rendered = None
                     reason = "character_limit"
+                except UnsupportedChatFieldError as error:
+                    self._fail_unsupported_chat_field(item_epoch, index, error)
                 except (AssertionError, IndexError, KeyError, TypeError, ValueError):
                     rendered = None
                     reason = "invalid_conversation"
@@ -440,6 +479,11 @@ class ConversationPacker:
                         self._epoch_valid_count += 1
                         self.cropped_tokens += cropped
                         self._bad_cycle = 0
+
+    def _fail_unsupported_chat_field(self, epoch, index, error):
+        self._record_rejection(epoch, index, error.reason_code)
+        source = self.rejection_records[-1]["source"]
+        raise ValueError(f"SFT logical example {index}, {source}: {error}") from error
 
     def __next__(self):
         rows, masks, doc_rows, item_ids, epoch_ids, item_target_counts = [], [], [], [], [], []
@@ -514,6 +558,7 @@ class ConversationPacker:
             "repeat": self.repeat,
             "seed": self.seed,
             "packing_policy": self.packing_policy,
+            **({"data_binding": self.data_binding} if self.data_binding is not None else {}),
             "epoch": self.epoch,
             "epoch_position": self.epoch_position,
             "epoch_valid_count": self._epoch_valid_count,
@@ -552,6 +597,24 @@ class ConversationPacker:
         }
         if any(state.get(key) != value for key, value in expected.items()):
             raise ValueError("SFT packing state does not match this dataset or distributed layout")
+        if state.get("data_binding") != self.data_binding:
+            raise ValueError("SFT packed buffer has a different data, tokenizer or chat policy binding")
+        buffer = state.get("buffer")
+        if not isinstance(buffer, list) or len(buffer) > self.buffer_size:
+            raise ValueError("SFT checkpoint contains an invalid packed buffer")
+        for entry in buffer:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                raise ValueError("SFT checkpoint contains a malformed packed example")
+            epoch, index, ids, mask = entry
+            if (type(epoch) is not int or epoch < 0 or type(index) is not int or not 0 <= index < len(self.dataset)
+                    or not isinstance(ids, list) or not isinstance(mask, list)
+                    or not 2 <= len(ids) == len(mask) <= self.row_capacity
+                    or (self.vocab_size is not None and ids[0] != self.bos_token)
+                    or any(type(token) is not int or token < 0 or
+                           (self.vocab_size is not None and token >= self.vocab_size) for token in ids)
+                    or any(type(flag) not in (int, bool) or flag not in (0, 1) for flag in mask)
+                    or mask[0] or not any(mask[1:])):
+                raise ValueError("SFT checkpoint contains invalid packed example IDs or supervision mask")
         self.cursor = state["cursor"]
         self.epoch = state["epoch"]
         self.epoch_position = state["epoch_position"]
@@ -559,7 +622,7 @@ class ConversationPacker:
         self._empty_epoch_reported = state["empty_epoch_reported"]
         self._emit_empty = state["emit_empty"]
         self._local_order = self._make_local_order() if self.repeat else None
-        self.buffer = [(e, i, list(ids), list(mask)) for e, i, ids, mask in state["buffer"]]
+        self.buffer = [(e, i, list(ids), list(mask)) for e, i, ids, mask in buffer]
         self.rejected = Counter(state["rejected"])
         self.rejection_records = list(state["rejection_records"])
         self.read_counts = Counter({int(k): v for k, v in state["read_counts"].items()})

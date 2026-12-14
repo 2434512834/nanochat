@@ -7,6 +7,7 @@ python -m pytest tests/test_engine.py -v
 import pytest
 import torch
 import nanochat.engine as engine_module
+from nanochat.assistant_response import AssistantResponseParser, parse_generation_metadata
 from nanochat.engine import KVCache, Engine
 from dataclasses import dataclass
 
@@ -411,11 +412,12 @@ def test_default_generation_budget_rejects_full_prompt_without_forward():
     assert model.forward_lengths == []
 
 
-@pytest.mark.parametrize("budget,ids,masks", [
-    (4, [256, 49, 257, 65], [1, 1, 1, 1]),
-    (6, [256, 49, 257, 258, 49, 259], [1, 1, 1, 0, 0, 0]),
+@pytest.mark.parametrize("budget,ids,masks,status,event_index", [
+    (3, [256, 49, 257], [1, 1, 1], "budget_exceeded", 2),
+    (4, [256, 49, 257, 65], [1, 1, 1, 1], "budget_exceeded", 2),
+    (6, [256, 49, 257, 258, 49, 259], [1, 1, 1, 0, 0, 0], "success", 5),
 ])
-def test_tool_output_is_complete_and_counts_toward_generation_budget(budget, ids, masks):
+def test_tool_output_is_complete_and_counts_toward_generation_budget(budget, ids, masks, status, event_index):
     class ScriptedModel(CountingModel):
         def forward(self, ids, kv_cache=None, logits_mode="all"):
             B, T = ids.shape
@@ -434,6 +436,12 @@ def test_tool_output_is_complete_and_counts_toward_generation_budget(budget, ids
     assert [step.token_ids[0] for step in columns] == ids
     assert [step.token_masks[0] for step in columns] == masks
     assert model.forward_lengths == [2] + [1] * (budget - 1)
+    events = [(index, step.tool_events[0]) for index, step in enumerate(columns) if step.tool_events]
+    (index, event), = events
+    assert index == event.token_index == event_index
+    assert event.status == status and event.complete == (status == "success")
+    assert event.expression_token_ids == (49,)
+    assert event.result_token_ids == ((49,) if status == "success" else ())
 
 
 @pytest.mark.parametrize("expression", [[49, 47, 48], [256, 49], [258, 49]])
@@ -451,6 +459,53 @@ def test_tool_failure_does_not_inject_output_or_stop_generation(expression):
     assert tokens[0][2:] == scripted[:-1]
     assert masks[0][2:] == [1] * (len(scripted) - 1)
     assert metadata[0]["finish_reason"] == "eos"
+    event, = metadata[0]["tool_events"]
+    assert event["status"] == "error"
+    assert event["complete"] is True
+
+
+def test_engine_tool_events_preserve_each_candidates_raw_sample_metadata(monkeypatch):
+    scripted = ([256, 256], [49, 50], [257, 51], [260], [65], [260])
+    tokenizer = ByteTokenizer()
+
+    def run(batch):
+        draws = iter(scripted)
+
+        def draw(logits, *args):
+            ids = next(draws)
+            assert logits.size(0) == len(ids)
+            return torch.tensor(ids, dtype=torch.long, device=logits.device).unsqueeze(1)
+
+        monkeypatch.setattr(engine_module, "sample_next_token", draw)
+        engine = Engine(CountingModel(), tokenizer)
+        prompt = [261, 72]
+        return (engine.generate_batch(prompt, 2, max_tokens=8, return_metadata=True)
+                if batch else list(engine.generate_steps(prompt, 2, max_tokens=8)))
+
+    steps = run(False)
+    _, _, metadata = run(True)
+    for row in range(2):
+        parser = AssistantResponseParser(tokenizer, row=row)
+        for step in steps:
+            parser.feed(step)
+        parser.close()
+        assert parser.response == parse_generation_metadata(metadata[row], tokenizer)
+
+    first = parse_generation_metadata(metadata[0], tokenizer)
+    assert first.content == "A"
+    assert first.terminal_token_id == 260
+    assert first.history_token_ids == (256, 49, 257, 258, 49, 259, 65)
+    assert first.sample_masks == (1, 1, 1, 0, 0, 0, 1, 1)
+    event, = first.tool_results
+    assert (event.status, event.complete, event.result_token_ids) == ("success", True, (49,))
+
+    second = parse_generation_metadata(metadata[1], tokenizer)
+    assert second.content == ""
+    assert second.terminal_token_id == 260
+    assert second.history_token_ids == (256, 50, 51)
+    assert second.sample_masks == (1, 1, 1, 1)
+    event, = second.tool_results
+    assert (event.status, event.complete, event.expression_token_ids) == ("incomplete", False, (50, 51))
 
 
 def test_num_samples_count():

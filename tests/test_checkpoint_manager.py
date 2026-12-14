@@ -94,6 +94,7 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     legacy_weights = {f"_orig_mod.{key}": value for key, value in weights.items()}
     legacy_config = asdict(config)
     legacy_config.pop("window_pattern")
+    legacy_config.pop("backout_mode")
     write_legacy_checkpoint(tmp_path, 1, legacy_weights, {"model_config": legacy_config})
     tokenizer = SimpleNamespace(get_vocab_size=lambda: config.vocab_size)
     monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: tokenizer)
@@ -113,6 +114,8 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     assert meta["tokenizer_verified"] is False
     assert not model.training
     assert model.config.window_pattern == "L"
+    assert model.config.backout_mode == "legacy"
+    assert model.backout_layer == 0
     embedding = weights["transformer.wte.weight"]
     torch.testing.assert_close(model.transformer.wte.weight, embedding.float() if device_type == "cpu" else embedding)
     torch.testing.assert_close(model.resid_lambdas, torch.ones_like(reference.resid_lambdas))
@@ -225,18 +228,32 @@ def test_incomplete_save_keeps_previous_step_discoverable_and_can_retry(tmp_path
         save(tmp_path, 2, tokenizer)
 
 
-def test_legacy_pickle_fingerprint_is_checked_before_weights(tmp_path, monkeypatch):
+def test_legacy_pickle_fingerprint_needs_migration_before_weights(tmp_path, monkeypatch):
     tokenizer = make_tokenizer()
     digest = hashlib.sha256(pickle.dumps(tokenizer.enc, protocol=4)).hexdigest()
     metadata = {"model_config": asdict(small_config(tokenizer)), "dataloader": {"tokenizer_sha256": digest}}
     write_legacy_checkpoint(tmp_path, 1, {"test_weight": torch.tensor(1)}, metadata)
-    monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: tokenizer)
-    assert checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")[2]["tokenizer_verified"] is True
-
-    monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: make_tokenizer("rank"))
-    (tmp_path / "model_000001.pt").unlink()
-    with pytest.raises(checkpoint_manager.CheckpointError, match="legacy tokenizer SHA-256 mismatch"):
+    monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: pytest.fail("loaded a standalone tokenizer"))
+    monkeypatch.setattr(checkpoint_manager, "_read_torch", lambda *_: pytest.fail("loaded weights before tokenizer check"))
+    with pytest.raises(checkpoint_manager.CheckpointError, match="trust-local-pickle"):
         checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", allow_unverified_tokenizer=True)
+
+
+def test_historical_pattern_requires_matching_weight_binding(tmp_path, monkeypatch):
+    tokenizer = make_tokenizer("regex")
+    save(tmp_path, 1, tokenizer)
+    _, _, _, restored = checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path, 1, "cpu")
+    assert restored.to_snapshot_bytes() == tokenizer.to_snapshot_bytes()
+    read_torch = checkpoint_manager._read_torch
+
+    def read_mismatched_weights(*args, **kwargs):
+        payload = read_torch(*args, **kwargs)
+        return {**payload, "tokenizer_sha256": "f" * 64}
+
+    monkeypatch.setattr(checkpoint_manager, "_read_torch", read_mismatched_weights)
+    monkeypatch.setattr(tiktoken, "Encoding", lambda *_args, **_kwargs: pytest.fail("constructed unbound regex"))
+    with pytest.raises(checkpoint_manager.CheckpointError, match="model tokenizer SHA-256 mismatch"):
+        checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path, 1, "cpu")
 
 
 def test_migration_validates_legacy_fingerprint_and_carries_optimizer_shards(tmp_path):
@@ -245,8 +262,10 @@ def test_migration_validates_legacy_fingerprint_and_carries_optimizer_shards(tmp
     tokenizer = make_tokenizer()
     tokenizer_dir = tmp_path / "tokenizer"
     tokenizer.save(tokenizer_dir)
+    (tokenizer_dir / "tokenizer.pkl").write_bytes(pickle.dumps(tokenizer.enc, protocol=4))
     other_dir = tmp_path / "other-tokenizer"
-    make_tokenizer("rank").save(other_dir)
+    other_dir.mkdir()
+    (other_dir / "tokenizer.pkl").write_bytes(pickle.dumps(make_tokenizer("rank").enc, protocol=4))
     digest = hashlib.sha256(pickle.dumps(tokenizer.enc, protocol=4)).hexdigest()
     metadata = {
         "model_config": asdict(small_config(tokenizer)),
@@ -257,11 +276,13 @@ def test_migration_validates_legacy_fingerprint_and_carries_optimizer_shards(tmp
         torch.save({"state": torch.tensor(rank)}, source / f"optim_000001_rank{rank}.pt")
 
     target = tmp_path / "bound"
+    with pytest.raises(checkpoint_manager.CheckpointError, match="trust-local-pickle"):
+        checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir)
     with pytest.raises(checkpoint_manager.CheckpointError, match="legacy tokenizer SHA-256 mismatch"):
         checkpoint_manager.migrate_legacy_checkpoint(
-            source, 1, target, tokenizer_dir=other_dir, trust_legacy_tokenizer=True,
+            source, 1, target, tokenizer_dir=other_dir, trust_local_pickle=True,
         )
-    checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir)
+    checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir, trust_local_pickle=True)
     weights, _, bound_metadata, restored = checkpoint_manager.load_checkpoint_with_tokenizer(target, 1, "cpu")
     assert weights["test_weight"].item() == 1
     assert bound_metadata["tokenizer_verified"] is True
@@ -273,7 +294,7 @@ def test_migration_validates_legacy_fingerprint_and_carries_optimizer_shards(tmp
     assert json.loads((source / "meta_000001.json").read_text(encoding="utf-8")) == metadata
 
     with pytest.raises(checkpoint_manager.CheckpointError, match="target step already exists"):
-        checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir)
+        checkpoint_manager.migrate_legacy_checkpoint(source, 1, target, tokenizer_dir=tokenizer_dir, trust_local_pickle=True)
 
 
 def test_migration_requires_trusted_original_for_model_only_legacy_step(tmp_path):
@@ -442,8 +463,9 @@ def test_automatic_selection_does_not_hide_configuration_incompatibility(tmp_pat
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
     metadata["model_config"]["vocab_size"] += 1
     meta_path.write_text(json.dumps(metadata), encoding="utf-8")
-    assert checkpoint_manager.find_last_step(checkpoint_dir) == 2
-    with pytest.raises(checkpoint_manager.CheckpointError, match="tokenizer vocab size"):
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="model config SHA-256 mismatch"):
+        checkpoint_manager.find_last_step(checkpoint_dir)
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="model config SHA-256 mismatch"):
         checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1")
 
 

@@ -1,5 +1,7 @@
 import json
+import os
 import random
+import time
 from collections import defaultdict
 from itertools import islice
 
@@ -31,6 +33,70 @@ def training_shards(tmp_path):
 def read_batches(loader, count):
     # Retain each checkpoint after the generator advances, but copy the reused token buffers.
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
+
+
+def test_lossless_validation_replays_tail_and_counts_every_document_once(tmp_path):
+    class SequenceTokenizer(SyntheticTokenizer):
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend, *map(int, document.split())] for document in documents]
+
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": ["1 2 3", "4 5 6 7 8 9", "10"]}),
+                   split / "tiny.parquet")
+
+    def loader(state=None):
+        return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            SequenceTokenizer(), 1, 4, "val", device="cpu", data_dir=tmp_path,
+            buffer_size=2, tokenizer_batch_size=2, resume_state_dict=state,
+            track_packed_refs=True,
+        )
+
+    result = read_batches(loader(), 20)
+    assert len(result) == 3
+    assert [token for _, y, _ in result for token in y[0] if token > 0] == list(range(1, 11))
+    assert all(state["batch_metrics"]["cropped_tokens"] == 0 for _, _, state in result)
+    assert sum(state["batch_metrics"]["documents_started"] for _, _, state in result) == 3
+    assert result[0][2]["batch_metrics"]["documents_packed"] == 1
+    assert result[2][2]["buffer_offsets"][0] == 5
+    checkpoint = json.loads(json.dumps(result[2][2]))
+    assert [batch[:2] for batch in read_batches(loader(checkpoint), 20)] == [result[-1][:2]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ctime does not track inode changes")
+def test_parquet_byte_verification_reuses_unchanged_identity(tmp_path, monkeypatch):
+    path = tmp_path / "test.parquet"
+    path.write_bytes(b"first")
+    # Fresh files are deliberately rehashed until their change time clears the
+    # filesystem timestamp tick. Use an expired stat identity for the cache case.
+    time.sleep((dataloader._PARQUET_STAT_SETTLE_NS + 50_000_000) / 1_000_000_000)
+    calls = []
+    original = dataloader._sha256_file
+
+    def trace(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(dataloader, "_sha256_file", trace)
+    first = dataloader.verified_parquet_sha256(path)
+    assert dataloader.verified_parquet_sha256(path) == first
+    assert len(calls) == 1
+    stamp = path.stat()
+    path.write_bytes(b"other")
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    second = dataloader.verified_parquet_sha256(path)
+    assert second != first
+    assert len(calls) == 2
+
+    # Model the overlay filesystem reporting identical stat data for two
+    # writes in one tick. Both are recent and must be read from disk.
+    fresh_identity = dataloader._shard_stat(path)
+    monkeypatch.setattr(dataloader, "_shard_stat", lambda path: fresh_identity)
+    monkeypatch.setattr(dataloader, "_PARQUET_STAT_SETTLE_NS", 60_000_000_000)
+    assert dataloader.verified_parquet_sha256(path) == second
+    path.write_bytes(b"third")
+    assert dataloader.verified_parquet_sha256(path) != second
+    assert len(calls) == 4
 
 
 def make_loader(data_dir, state=None, *, shuffle_seed=42):

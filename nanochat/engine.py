@@ -13,14 +13,14 @@ The whole thing is made as efficient as possible.
 
 import torch
 import torch.nn.functional as F
-import math
-from numbers import Integral, Real
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from nanochat.assistant_response import ToolEvent
 from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
 from nanochat.context_policy import resolve_context_policy
+from nanochat.generation_config import validate_sampling_config
 
 # -----------------------------------------------------------------------------
 class KVCache:
@@ -145,22 +145,6 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     return candidate_ids.gather(1, choice)
 
 
-def validate_sampling_config(temperature, top_k):
-    """Reject invalid sampling settings before a model forward or KV mutation."""
-    if isinstance(temperature, bool) or not isinstance(temperature, Real):
-        raise TypeError("temperature must be a finite non-negative number")
-    temperature = float(temperature)
-    if not math.isfinite(temperature) or temperature < 0:
-        raise ValueError("temperature must be finite and non-negative")
-    if top_k is not None:
-        if isinstance(top_k, bool) or not isinstance(top_k, Integral):
-            raise TypeError("top_k must be a non-negative integer or None")
-        top_k = int(top_k)
-        if top_k < 0:
-            raise ValueError("top_k must be non-negative")
-    return temperature, top_k
-
-
 def sampling_candidates(logits, top_k=None):
     """Return at most K finite candidates, resolving all cutoff ties by token ID.
 
@@ -207,9 +191,68 @@ class RowState:
         self.current_tokens = current_tokens or [] # Current token sequence for this row
         self.forced_tokens = deque() # Queue of tokens to force inject
         self.in_python_block = False # Whether we are inside a python block
-        self.python_expr_tokens = None # None also marks a rejected or overflowing block
+        self.python_expr_tokens = []
+        self.tool_call_id = -1
+        self.tool_error = None
+        self.pending_tool_result = None
         self.completed = False # Whether this row has completed generation
         self.generated_count = 0
+
+    def tool_event(self, status, complete, *, result_tokens=(), reason=None):
+        return ToolEvent(self.tool_call_id, self.generated_count - 1, status, complete,
+                         tuple(self.python_expr_tokens), tuple(result_tokens), reason)
+
+
+def _advance_calculator(state, token, *, is_forced, finish_reason, control_ids, tokenizer, max_tokens):
+    """Run the calculator protocol and report the outcome after actual injection."""
+    python_start, python_end, output_start, output_end = control_ids
+    if is_forced:
+        if state.pending_tool_result is None:
+            return None
+        if token == output_end and not state.forced_tokens:
+            result = state.pending_tool_result
+            state.pending_tool_result = None
+            return state.tool_event("success", True, result_tokens=result)
+        if finish_reason is not None:
+            state.pending_tool_result = None
+            return state.tool_event("incomplete", False, reason="result_not_fully_injected")
+        return None
+
+    if token == python_start:
+        if state.in_python_block:
+            state.tool_error = "nested_tool_call"
+        else:
+            state.in_python_block = True
+            state.tool_call_id += 1
+            state.python_expr_tokens = []
+            state.tool_error = None
+    elif token == python_end and state.in_python_block:
+        state.in_python_block = False
+        if state.tool_error or not state.python_expr_tokens:
+            return state.tool_event("error", True, reason=state.tool_error or "empty_expression")
+        if finish_reason is not None:
+            return state.tool_event("budget_exceeded", False, reason="no_result_budget")
+        result = use_calculator(tokenizer.decode(state.python_expr_tokens))
+        if result is None:
+            return state.tool_event("error", True, reason="calculator_rejected_expression")
+        result_tokens = tokenizer.encode(str(result))
+        framed = [output_start, *result_tokens, output_end]
+        if len(framed) > max_tokens - state.generated_count:
+            return state.tool_event("budget_exceeded", False, reason="result_does_not_fit")
+        state.pending_tool_result = result_tokens
+        state.forced_tokens.extend(framed)
+    elif state.in_python_block and state.tool_error is None and finish_reason not in ("eos", "bos"):
+        if len(state.python_expr_tokens) >= MAX_EXPRESSION_CHARS:
+            state.tool_error = "expression_too_long"
+        elif token in (output_start, output_end):
+            state.tool_error = "invalid_tool_marker"
+        else:
+            state.python_expr_tokens.append(token)
+
+    if finish_reason is not None and state.in_python_block:
+        state.in_python_block = False
+        return state.tool_event("incomplete", False, reason="generation_ended_inside_call")
+    return None
 
 
 @dataclass(frozen=True)
@@ -222,6 +265,8 @@ class GenerationStep:
     next_active: list[bool]
     finish_reason: list[str | None]
     generated_count: list[int]
+    # When present, each slot corresponds to the same candidate as token_ids.
+    tool_events: tuple[ToolEvent | None, ...] = ()
 
 class Engine:
 
@@ -276,6 +321,7 @@ class Engine:
         python_end = get_special("<|python_end|>")
         output_start = get_special("<|output_start|>")
         output_end = get_special("<|output_end|>")
+        control_ids = (python_start, python_end, output_start, output_end)
         assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
         bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
 
@@ -332,6 +378,7 @@ class Engine:
             token_column = [assistant_end] * num_samples
             token_masks = [0] * num_samples
             finish_reason = [None] * num_samples
+            tool_events = [None] * num_samples if enable_tools else ()
             for i, state in enumerate(row_states):
                 if not active_mask[i]:
                     continue
@@ -349,37 +396,21 @@ class Engine:
                 elif state.generated_count >= max_tokens:
                     finish_reason[i] = "length"
 
+                if enable_tools:
+                    tool_events[i] = _advance_calculator(
+                        state, next_token, is_forced=is_forced, finish_reason=finish_reason[i],
+                        control_ids=control_ids, tokenizer=self.tokenizer, max_tokens=max_tokens,
+                    )
                 if finish_reason[i] is not None:
                     state.completed = True
                     state.forced_tokens.clear()
-                    continue
-                if not enable_tools or is_forced:
-                    continue
-                if next_token == python_start:
-                    state.python_expr_tokens = None if state.in_python_block else []
-                    state.in_python_block = True
-                elif next_token == python_end and state.in_python_block:
-                    state.in_python_block = False
-                    if state.python_expr_tokens:
-                        expr = self.tokenizer.decode(state.python_expr_tokens)
-                        result = use_calculator(expr)
-                        if result is not None:
-                            result_tokens = self.tokenizer.encode(str(result))
-                            framed = [output_start, *result_tokens, output_end]
-                            if len(framed) <= max_tokens - state.generated_count:
-                                state.forced_tokens.extend(framed)
-                    state.python_expr_tokens = None
-                elif state.python_expr_tokens is not None:
-                    if len(state.python_expr_tokens) >= MAX_EXPRESSION_CHARS or next_token in (output_start, output_end):
-                        state.python_expr_tokens = None
-                    else:
-                        state.python_expr_tokens.append(next_token)
 
             next_active = [not state.completed for state in row_states]
             first_iteration = False
             yield GenerationStep(
                 token_column, token_masks, active_mask, next_active, finish_reason,
                 [state.generated_count for state in row_states],
+                tuple(tool_events) if any(tool_events) else (),
             )
             if not any(next_active):
                 break
@@ -428,6 +459,8 @@ class Engine:
                     entry["generated_sample_masks"].append(mask)
                     entry["generated_count"] = step.generated_count[i]
                     entry["last_token_id"] = token
+                    if step.tool_events and step.tool_events[i] is not None:
+                        entry.setdefault("tool_events", []).append(asdict(step.tool_events[i]))
                     if step.finish_reason[i] is not None:
                         entry["finish_reason"] = step.finish_reason[i]
                         if step.finish_reason[i] in ("eos", "bos"):

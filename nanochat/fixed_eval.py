@@ -15,12 +15,15 @@ import random
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
 from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES, length_bucket
+from nanochat.assistant_response import AssistantResponseParser
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -59,7 +62,7 @@ def _regression_thresholds(case: dict, *, line_number=None) -> dict:
     return values
 
 
-def _repeated_ngram_ratio(tokens: list[int], n: int = 3) -> float:
+def _repeated_ngram_ratio(tokens: Sequence[int], n: int = 3) -> float:
     if len(tokens) < n:
         return 0.0
     grams = [tuple(tokens[i:i+n]) for i in range(len(tokens) - n + 1)]
@@ -67,55 +70,36 @@ def _repeated_ngram_ratio(tokens: list[int], n: int = 3) -> float:
 
 
 def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
-                       enable_tools: bool, seed: int = 42) -> dict:
+                       enable_tools: bool, temperature: float = 0.0,
+                       top_k: int | None = None, seed: int = 42) -> dict:
     """Keep the Engine's real terminal event and model/tool token provenance."""
-    visible = []
-    events = []
-    finish_reason = None
-    tool_start = tokenizer.encode_special("<|python_start|>")
-    tool_end = tokenizer.encode_special("<|python_end|>")
-    output_start = tokenizer.encode_special("<|output_start|>")
-    tool_open = False
-    tool_calls = tool_successes = 0
+    parser = AssistantResponseParser(tokenizer, enable_tools=enable_tools)
     for step in engine.generate_steps(
-        prompt, num_samples=1, max_tokens=max_tokens, temperature=0.0,
-        top_k=None, seed=seed, enable_tools=enable_tools,
+        prompt, num_samples=1, max_tokens=max_tokens, temperature=temperature,
+        top_k=top_k, seed=seed, enable_tools=enable_tools,
     ):
-        if not step.active_mask[0]:
-            continue
-        reason = step.finish_reason[0]
-        token_id = int(step.token_ids[0])
-        source = "model" if step.token_masks[0] else "tool"
-        terminal = reason in ("eos", "bos")
-        events.append({"token_id": token_id, "source": source,
-                       "terminal": terminal})
-        if enable_tools and source == "model" and token_id == tool_start and not tool_open:
-            tool_open = True
-            tool_calls += 1
-        elif enable_tools and source == "model" and token_id == tool_end and tool_open:
-            tool_open = False
-        elif source == "tool" and token_id == output_start:
-            tool_successes += 1
-        if not terminal:
-            visible.append(token_id)
-        if reason is not None:
-            finish_reason = reason
-    if finish_reason not in {"eos", "bos", "length"}:
-        raise RuntimeError("Generation ended without a terminal reason")
-    completion = tokenizer.decode(visible)
+        parser.feed(step)
+    parser.close()
+    response = parser.response
+    statuses = Counter(event.status for event in response.tool_results)
+    sampled_tokens = sum(response.sample_masks)
+    generated_tokens = len(response.raw_token_ids)
+    # Preserve the historical scoring projection, including framed tool tokens.
     return {
-        "completion": completion, "finish_reason": finish_reason,
-        "generated_tokens": len(events), "visible_output_tokens": len(visible),
-        "sampled_tokens": sum(event["source"] == "model" for event in events),
-        "tool_tokens": sum(event["source"] == "tool" for event in events),
-        "tool_call_count": tool_calls,
-        "tool_success_count": tool_successes,
-        "tool_failure_count": tool_calls - tool_successes,
-        "tool_incomplete_count": int(tool_open),
-        "terminal_token_id": events[-1]["token_id"] if finish_reason in ("eos", "bos") else None,
-        "repeated_3gram_ratio": _repeated_ngram_ratio(visible),
-        "replacement_character_count": completion.count("\ufffd"),
-        "token_provenance": events,
+        "completion": response.completion, "assistant_content": response.content,
+        "finish_reason": response.finish_reason,
+        "generated_tokens": generated_tokens, "visible_output_tokens": len(response.history_token_ids),
+        "sampled_tokens": sampled_tokens, "tool_tokens": generated_tokens - sampled_tokens,
+        "tool_call_count": len(response.tool_calls),
+        "tool_success_count": statuses["success"],
+        "tool_failure_count": len(response.tool_calls) - statuses["success"],
+        "tool_incomplete_count": statuses["incomplete"],
+        "tool_budget_exceeded_count": statuses["budget_exceeded"],
+        "terminal_token_id": response.terminal_token_id,
+        "repeated_3gram_ratio": _repeated_ngram_ratio(response.history_token_ids),
+        "replacement_character_count": response.completion.count("\ufffd"),
+        "token_provenance": [asdict(event) for event in response.provenance],
+        "tool_events": [asdict(event) for event in response.tool_results],
     }
 
 
@@ -556,6 +540,8 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
                 bucket["tool_tokens"] += generation["tool_tokens"]
                 for name in ("tool_call_count", "tool_success_count", "tool_failure_count"):
                     bucket[name] += generation[name]
+                for name in ("tool_incomplete_count", "tool_budget_exceeded_count"):
+                    bucket[name] += generation.get(name, 0)
         report["generation"] = {"overall": dict(counters),
                                 "by_domain": {key: dict(value) for key, value in sorted(domains.items())},
                                 "coverage": {"completed": len(items), "expected": len(cases)}}

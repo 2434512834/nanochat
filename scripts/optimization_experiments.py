@@ -435,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vocab-size", type=int, required=True)
     parser.add_argument("--sequence-len", type=int, required=True)
     parser.add_argument("--attention", choices=("mha", *GQA_KV_HEADS), default="gqa-2")
-    parser.add_argument("--window-pattern", default="SSSL")
+    parser.add_argument("--window-pattern", default="L")
     parser.add_argument("--long-window", type=int)
     parser.add_argument("--short-window", type=int)
     parser.add_argument("--ffn-ratio", type=Fraction, default=Fraction(4, 1))

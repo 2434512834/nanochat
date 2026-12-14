@@ -5,6 +5,10 @@ We use the "smol" version, which is more appropriate for smaller models.
 """
 
 from tasks.common import Task, load_hub_dataset
+from nanochat.chat_protocol import (
+    UNSUPPORTED_CHAT_ROLES, UNSUPPORTED_CONVERSATION_FIELDS, UnsupportedChatFieldError,
+    validate_chat_fields,
+)
 
 class SmolTalk(Task):
     """ smol-smoltalk dataset. train is 460K rows, test is 24K rows. """
@@ -18,9 +22,39 @@ class SmolTalk(Task):
     def num_examples(self):
         return self.length
 
+    def preflight_chat_fields(self):
+        # A fixed Arrow text schema only needs a vectorized scan of role values.
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        nested = self.ds.data.schema.field("messages").type
+        extra = [name for name in UNSUPPORTED_CONVERSATION_FIELDS if name in self.ds.column_names]
+        if not extra and (pa.types.is_list(nested) or pa.types.is_large_list(nested)):
+            message = nested.value_type
+            if (pa.types.is_struct(message) and {field.name for field in message} == {"role", "content"}
+                    and pa.types.is_string(message.field("content").type)
+                    and pa.types.is_string(message.field("role").type)):
+                roles = pc.struct_field(pc.list_flatten(self.ds.data.column("messages")), "role")
+                unsupported = pa.array(sorted(UNSUPPORTED_CHAT_ROLES), type=roles.type)
+                if not pc.any(pc.is_in(roles, value_set=unsupported)).as_py():
+                    return
+        for index, row in enumerate(self.ds.select_columns(["messages", *extra])):
+            try:
+                validate_chat_fields(row)
+            except UnsupportedChatFieldError as error:
+                raise ValueError(f"SmolTalk train logical source index {index}: {error}") from error
+            except ValueError:
+                continue  # Malformed rows retain the existing data rejection policy.
+
     def get_example(self, index):
         row = self.ds[index]
         messages = row["messages"]
+        try:
+            validate_chat_fields(row)
+        except UnsupportedChatFieldError:
+            raise
+        except ValueError:
+            pass  # Existing structural checks below handle malformed rows.
         # ---------------------------------------------------------------------
         # sanity checking asserts here
         # TODO: we could remove these asserts later, for now just don't want any footguns

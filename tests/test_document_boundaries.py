@@ -85,17 +85,21 @@ def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
     x, y, document_ids = x.clone(), y.clone(), document_ids.clone()
     ids = document_ids[0].tolist()
     assert ids[0] == 0
-    boundaries = [i for i in range(1, len(ids)) if ids[i] != ids[i - 1]]
+    stop = ids.index(-1) if -1 in ids else len(ids)
+    assert all(value == -1 for value in ids[stop:])
+    boundaries = [i for i in range(1, stop) if ids[i] != ids[i - 1]]
     assert boundaries
     assert all(ids[i] == ids[i - 1] + 1 for i in boundaries)
     assert x[0, 0].item() == 0
-    for i in range(1, len(ids)):
+    for i in range(1, stop):
         if i in boundaries:
             assert x[0, i].item() == 0
             assert y[0, i - 1].item() == -1
         else:
             assert y[0, i - 1].item() == x[0, i].item()
-    assert all(y[0, i].item() != -1 for i in range(len(ids) - 1) if i + 1 not in boundaries)
+    assert all(y[0, i].item() != -1 for i in range(stop - 1) if i + 1 not in boundaries)
+    if stop < len(ids):
+        assert torch.all(y[0, stop - 1:] == -1)
     # BOS occurs only at a document start in this tokenizer. Even the last
     # target (whose input position is outside document_ids) may not predict it.
     assert not torch.any(y == 0)
@@ -114,7 +118,8 @@ def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
     metrics = traced["batch_metrics"]
     assert len(traced["read_refs"]) == metrics["documents_read"]
     assert len(packed_refs) == metrics["documents_packed"]
-    assert sum(item["input_tokens"] for item in packed_refs) == metrics["input_tokens"]
+    assert (sum(item["input_tokens"] for item in packed_refs) + metrics["padding_tokens"]
+            == metrics["input_tokens"])
     assert sum(item["supervised_tokens"] for item in packed_refs) == metrics["supervised_tokens"]
     assert sum(item["cropped_tokens"] for item in packed_refs) == metrics["cropped_tokens"]
     assert all(len(item["ref"]) == 4 and item["file"].endswith("data.parquet")
@@ -570,6 +575,28 @@ def test_segmented_gpu_gqa_keeps_fused_backend_selection_from_leaking():
     torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
     grad_v = torch.autograd.grad(actual[:, 5:].float().sum(), v)[0]
     assert torch.count_nonzero(grad_v[:, :5]) == 0
+
+
+def test_gpt_reuses_one_document_attention_mask_for_each_window(monkeypatch):
+    import nanochat.flash_attention as attention_module
+
+    model = GPT(GPTConfig(sequence_len=12, vocab_size=32, n_layer=4, n_head=4,
+                          n_kv_head=2, n_embd=32, window_pattern="SSSL",
+                          short_window=3, compute_dtype="float32"))
+    model.init_weights()
+    model.configure_attention_backend("cpu", "sdpa")
+    original = attention_module._document_attention_mask
+    created = []
+
+    def count_masks(positions, same_document, left):
+        created.append(left)
+        return original(positions, same_document, left)
+
+    monkeypatch.setattr(attention_module, "_document_attention_mask", count_masks)
+    tokens = torch.arange(12).unsqueeze(0)
+    documents = torch.tensor([[0] * 7 + [1] * 5], dtype=torch.int32)
+    model(tokens, document_ids=documents, reset_document_positions=True)
+    assert created == [3, 12]
 
 
 @pytest.mark.parametrize("sliding", [False, True])

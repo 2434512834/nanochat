@@ -6,17 +6,21 @@ Trains a tiny throwaway tokenizer in-process so the test is hermetic
 python -m pytest tests/test_tokenizer.py -v
 """
 
+import hashlib
 import json
 import pickle
 
 import pytest
 import tiktoken
+import torch
 
 from nanochat.context_policy import ContextPolicy, render_completion_prompt
+from nanochat import tokenizer as tokenizer_module
 from nanochat.tokenizer import (
     RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes, render_complete_assistant_prefix,
 )
 from tasks.lccc import render_lccc_conversation
+from scripts.migrate_tokenizer_snapshot import migrate_tokenizer_snapshot
 
 # a small corpus is enough to exercise the BPE machinery
 CORPUS = [
@@ -128,6 +132,25 @@ def test_encode_batch(tokenizer):
     assert ids[0] == tokenizer.encode("hello")
 
 
+@pytest.mark.parametrize("value", [True, False, -1, 10000, "not-a-special-token"])
+@pytest.mark.parametrize("argument", ["prepend", "append"])
+def test_encode_rejects_invalid_boundaries(tokenizer, argument, value):
+    with pytest.raises(ValueError, match=argument):
+        tokenizer.encode("hello", **{argument: value})
+
+
+def test_batch_empty_inputs_and_thread_counts(tokenizer):
+    texts = ["", "你🙂\r\n", "e\u0301\t  ", "ASCII 012", ""]
+    expected = [tokenizer.encode(text) for text in texts]
+    assert tokenizer.encode([]) == []
+    assert tokenizer.encode([""], prepend=0) == [[0]]
+    for threads in (1, 4, 8):
+        assert tokenizer.encode(texts, num_threads=threads) == expected
+    for wrong in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="num_threads"):
+            tokenizer.encode([], num_threads=wrong)
+
+
 def test_regex_boundaries_survive_saving_for_inference(tmp_path):
     pieces = ["DIDN", "'T", " ", "１", "２", " cafe\u0301", "\r\n\n", "!?\r\n"]
     text = "".join(pieces)
@@ -137,7 +160,7 @@ def test_regex_boundaries_survive_saving_for_inference(tmp_path):
     inference_tokenizer = RustBPETokenizer.from_directory(tmp_path)
     versions = tokenizer.get_encoding_versions()
     assert versions.keys() == {"rustbpe", "tiktoken"}
-    assert inference_tokenizer.get_encoding_versions() == versions
+    assert inference_tokenizer.get_encoding_versions() == {}
     expected = [piece.encode("utf-8") for piece in pieces]
     snapshot_tokenizer = RustBPETokenizer.from_snapshot_bytes(tokenizer.to_snapshot_bytes(), versions=versions)
     assert snapshot_tokenizer.get_encoding_versions() == versions
@@ -167,10 +190,33 @@ def test_snapshot_rebuilds_tokenizer_with_canonical_order(tokenizer):
         assert restored.decode_single_token_bytes(token_id) == tokenizer.decode_single_token_bytes(token_id)
 
 
-def test_historical_pickle_loads_without_training_version(legacy_tokenizer, tmp_path):
-    with (tmp_path / "tokenizer.pkl").open("wb") as handle:
+def test_historical_pickle_requires_explicit_trust_and_preserves_ids(legacy_tokenizer, tmp_path, monkeypatch):
+    source, target = tmp_path / "legacy", tmp_path / "migrated"
+    source.mkdir()
+    with (source / "tokenizer.pkl").open("wb") as handle:
         pickle.dump(legacy_tokenizer.enc, handle)
-    restored = RustBPETokenizer.from_directory(tmp_path)
+    original = (source / "tokenizer.pkl").read_bytes()
+    old_metadata = b'{"old":true}\n'
+    (source / "training_manifest.json").write_bytes(old_metadata)
+    with monkeypatch.context() as guarded:
+        guarded.setattr(pickle, "load", lambda *_: pytest.fail("ordinary loader read a pickle"))
+        with pytest.raises(FileNotFoundError, match="migrate_tokenizer_snapshot"):
+            RustBPETokenizer.from_directory(source)
+        (source / "tokenizer.json").write_bytes(b"not-json")
+        with pytest.raises(ValueError, match="does not match its training manifest"):
+            RustBPETokenizer.from_directory(source)
+        standalone = tmp_path / "standalone"
+        standalone.mkdir()
+        (standalone / "tokenizer.json").write_bytes(b"not-json")
+        with pytest.raises(ValueError, match="Invalid tokenizer snapshot JSON"):
+            RustBPETokenizer.from_directory(standalone)
+        with pytest.raises(ValueError, match="trust-local-pickle"):
+            migrate_tokenizer_snapshot(source, target)
+    digest = migrate_tokenizer_snapshot(source, target, trust_local_pickle=True)
+    assert (source / "tokenizer.pkl").read_bytes() == original
+    assert (target / "legacy_training_manifest.json").read_bytes() == old_metadata
+    assert digest == hashlib.sha256(legacy_tokenizer.to_snapshot_bytes()).hexdigest()
+    restored = RustBPETokenizer.from_directory(target)
     snapshot = RustBPETokenizer.from_snapshot_bytes(restored.to_snapshot_bytes())
 
     assert restored.to_snapshot_bytes() == legacy_tokenizer.to_snapshot_bytes()
@@ -197,6 +243,47 @@ def test_snapshot_rejects_duplicate_ids(tokenizer):
         RustBPETokenizer.from_snapshot_bytes(corrupt)
 
 
+def test_snapshot_checks_duplicate_json_keys_and_vocab_size_before_decoding(tokenizer, monkeypatch):
+    payload = tokenizer.to_snapshot_bytes()
+    monkeypatch.setattr(tokenizer_module.base64, "b64decode", lambda *_args, **_kwargs: pytest.fail("decoded too early"))
+    for prefix in (b'{"format_version":1,', b'{"extra":{"key":1,"key":2},'):
+        with pytest.raises(ValueError, match="Duplicate JSON key"):
+            RustBPETokenizer.from_snapshot_bytes(prefix + payload[1:])
+    with pytest.raises(ValueError, match="does not match expected size"):
+        RustBPETokenizer.from_snapshot_bytes(payload, expected_vocab_size=258)
+
+
+def test_snapshot_limits_are_shared_between_memory_and_disk(tokenizer, tmp_path, monkeypatch):
+    tokenizer.save(tmp_path)
+    monkeypatch.setattr(tokenizer_module, "MAX_TOKENIZER_SNAPSHOT_BYTES", 10)
+    with pytest.raises(ValueError, match="exceeds 10 bytes"):
+        RustBPETokenizer.from_snapshot_bytes(tokenizer.to_snapshot_bytes())
+    with pytest.raises(ValueError, match="exceeds 10 bytes"):
+        RustBPETokenizer.from_directory(tmp_path)
+
+
+def test_unapproved_pattern_requires_independently_bound_sha(legacy_tokenizer, tmp_path):
+    encoding = legacy_tokenizer.enc
+    historical = RustBPETokenizer(tiktoken.Encoding(
+        name="historical", pat_str=r"(?s:.+)", mergeable_ranks=encoding._mergeable_ranks,
+        special_tokens=encoding._special_tokens,
+    ), "<|bos|>")
+    historical.save(tmp_path)
+    data = historical.to_snapshot_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    (tmp_path / "training_manifest.json").write_text(json.dumps({
+        "schema_version": 2, "tokenizer_snapshot_sha256": digest,
+        "actual_vocab_size": historical.get_vocab_size(), "encoding_versions": {},
+        "outputs": {"tokenizer.json": {"sha256": digest, "size": len(data)}},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unapproved tokenizer split pattern"):
+        RustBPETokenizer.from_directory(tmp_path)
+    with pytest.raises(ValueError, match="expected fingerprint"):
+        RustBPETokenizer.from_directory(tmp_path, expected_sha256="f" * 64)
+    restored = RustBPETokenizer.from_directory(tmp_path, expected_sha256=digest)
+    assert restored.encode("aaa\n你好") == historical.encode("aaa\n你好")
+
+
 def test_token_byte_lengths_come_from_the_active_encoding(tokenizer, monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     lengths = get_token_bytes(tokenizer=tokenizer)
@@ -205,6 +292,12 @@ def test_token_byte_lengths_come_from_the_active_encoding(tokenizer, monkeypatch
     assert lengths[list(FIXED_SPECIAL_IDS.values())].tolist() == [0] * len(FIXED_SPECIAL_IDS)
     for text in ["你好", "cafe\u0301", "👩\u200d💻"]:
         assert sum(lengths[tokenizer.encode(text)]).item() == len(text.encode("utf-8"))
+    tokenizer.save(tmp_path / "tokenizer")
+    corrupted = lengths.clone()
+    corrupted[byte_token_id] = 2
+    torch.save(corrupted, tmp_path / "tokenizer" / "token_bytes.pt")
+    monkeypatch.setattr(torch, "load", lambda *_args, **_kwargs: pytest.fail("BPB read the derived cache"))
+    assert torch.equal(get_token_bytes(), lengths)
 
 
 def test_render_conversation_masks(tokenizer):
@@ -275,6 +368,38 @@ def test_encoder_preserves_unicode_and_literal_control_markers(tokenizer):
     for value in (bad, [text, bad]):
         with pytest.raises(ValueError, match="Unicode surrogate"):
             tokenizer.encode(value)
+
+
+@pytest.mark.parametrize("marker", SPECIAL_TOKENS)
+@pytest.mark.parametrize("adjacent", ["中文", "abc", "123", "!?", "👩\u200d💻"])
+def test_literal_markers_do_not_change_chat_controls_or_supervision(tokenizer, marker, adjacent):
+    controls = set(FIXED_SPECIAL_IDS.values())
+    injected = adjacent + marker + adjacent
+    empty_example = [{"role": "system", "content": "system"}, {"role": "user", "content": "user"}]
+
+    def signature(messages):
+        ids, mask = tokenizer.render_conversation({"messages": messages})
+        return ids, mask, [(token, label) for token, label in zip(ids, mask, strict=True) if token in controls]
+
+    tool_parts = [{"type": "text", "text": "reply"}, {"type": "python", "text": "1+1"},
+                  {"type": "python_output", "text": "2"}]
+    baseline = empty_example + [{"role": "assistant", "content": "reply"}]
+    tool_baseline = empty_example + [{"role": "assistant", "content": tool_parts}]
+    for position in (0, 1, 2):
+        changed = [dict(message) for message in baseline]
+        changed[position]["content"] = injected
+        ids, _, actual = signature(changed)
+        assert actual == signature(baseline)[2]
+        assert injected in tokenizer.decode(ids)
+    for position in (0, 1, 2):
+        changed_parts = [dict(part) for part in tool_parts]
+        changed_parts[position]["text"] = injected
+        ids, mask, actual = signature(empty_example + [{"role": "assistant", "content": changed_parts}])
+        assert actual == signature(tool_baseline)[2]
+        assert injected in tokenizer.decode(ids)
+        start = ids.index(FIXED_SPECIAL_IDS["<|output_start|>"])
+        end = ids.index(FIXED_SPECIAL_IDS["<|output_end|>"])
+        assert not any(mask[start:end + 1])
 
 
 @pytest.mark.parametrize("oversize_role", ["user", "assistant"])
