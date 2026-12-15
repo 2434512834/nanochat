@@ -4,6 +4,8 @@ import codecs
 from dataclasses import dataclass
 from typing import Literal
 
+from nanochat.reasoning.protocol import ANSWER_MODES, parse_completion
+
 
 @dataclass(frozen=True)
 class ToolEvent:
@@ -44,8 +46,15 @@ class AssistantResponse:
     sample_masks: tuple[int, ...]
     terminal_token_id: int | None
     provenance: tuple[TokenProvenance, ...]
-    reasoning_content: None = None
+    reasoning_content: str | None = None
     content_token_ids: tuple[int, ...] = ()
+    visible_content: str = ""
+    verification_content: str | None = None
+    plan_content: str | None = None
+    format_valid: bool = True
+    truncated: bool = False
+    step_count: int = 0
+    reason_code: str | None = None
 
     @property
     def history_token_ids(self):
@@ -56,11 +65,16 @@ class AssistantResponse:
 class AssistantResponseParser:
     """Accumulate one candidate from Engine steps or serialized batch metadata."""
 
-    def __init__(self, tokenizer, *, enable_tools=True, row=0, stream=False):
+    def __init__(self, tokenizer, *, enable_tools=True, row=0, stream=False, answer_mode="chat", max_steps=None):
+        if answer_mode not in ANSWER_MODES:
+            raise ValueError(f"Invalid answer mode: {answer_mode!r}")
         self.tokenizer = tokenizer
         self.enable_tools = enable_tools
         self.row = row
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace") if stream else None
+        self.answer_mode = answer_mode
+        self.max_steps = max_steps
+        # Structured answers are released after uniqueness, format and budgets are known.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace") if stream and answer_mode == "chat" else None
         self._tool_start = tokenizer.encode_special("<|python_start|>") if enable_tools else None
         self._tool_end = tokenizer.encode_special("<|python_end|>") if enable_tools else None
         self._in_tool = False
@@ -124,8 +138,13 @@ class AssistantResponseParser:
             event.call_id, event.tool_name, self.tokenizer.decode(list(event.expression_token_ids)),
             event.expression_token_ids,
         ) for event in self._tool_results)
+        visible_content = self.tokenizer.decode(self._content_ids)
+        parsed = parse_completion(visible_content, self.answer_mode, max_steps=self.max_steps)
+        invalid_text = self.answer_mode != "chat" and "\ufffd" in visible_content
+        complete_reasoning = parsed.format_valid and self._finish_reason == "eos" and not invalid_text
+        content = visible_content if self.answer_mode == "chat" else (parsed.content if complete_reasoning else "")
         self.response = AssistantResponse(
-            content=self.tokenizer.decode(self._content_ids),
+            content=content,
             completion=self.tokenizer.decode(self._tokens[:-1] if terminal else self._tokens),
             tool_calls=tool_calls,
             tool_results=tuple(self._tool_results),
@@ -135,13 +154,21 @@ class AssistantResponseParser:
             terminal_token_id=self._tokens[-1] if terminal else None,
             provenance=tuple(self._provenance),
             content_token_ids=tuple(self._content_ids),
+            visible_content=visible_content,
+            reasoning_content=parsed.reasoning_content,
+            verification_content=parsed.verification_content,
+            plan_content=parsed.plan_content,
+            format_valid=parsed.format_valid and not invalid_text,
+            truncated=self._finish_reason == "length",
+            step_count=parsed.step_count,
+            reason_code=parsed.reason_code or ("invalid_text" if invalid_text else None),
         )
         return self._decoder.decode(b"", final=True) if self._decoder is not None else ""
 
 
-def parse_generation_metadata(metadata, tokenizer, *, enable_tools=True):
+def parse_generation_metadata(metadata, tokenizer, *, enable_tools=True, answer_mode="chat", max_steps=None):
     """Reconstruct the same response from Engine.generate_batch metadata."""
-    parser = AssistantResponseParser(tokenizer, enable_tools=enable_tools)
+    parser = AssistantResponseParser(tokenizer, enable_tools=enable_tools, answer_mode=answer_mode, max_steps=max_steps)
     tokens = metadata["generated_token_ids"]
     masks = metadata["generated_sample_masks"]
     events = {}

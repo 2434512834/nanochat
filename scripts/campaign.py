@@ -39,14 +39,7 @@ def _forward_stop(child, signum, deadline_ns):
         pass
 
 
-def _run_charged(args):
-    command = args.program[1:] if args.program[:1] == ["--"] else args.program
-    if not command:
-        raise CampaignError("charge needs a command after --")
-    if args.stage in ("base", "sft") and any(
-            token.startswith("--budget-spent-gpu-hours") for token in command):
-        raise CampaignError("training charge wrapper supplies --budget-spent-gpu-hours")
-    campaign = Campaign(args.run_dir)
+def _start_charged_attempt(campaign, args, command):
     with campaign.locked():
         campaign.load()
         if args.stage == "base":
@@ -71,10 +64,25 @@ def _run_charged(args):
                     campaign.manifest["external_evaluations"])
         deadline_ns = (attempts[-1]["started_monotonic_ns"] + int(time_limit * 1e9)
                        if time_limit is not None else None)
+        return attempt_id, deadline_ns
+
+
+def _run_charged(args):
+    command = args.program[1:] if args.program[:1] == ["--"] else list(args.program)
+    if not command:
+        raise CampaignError("charge needs a command after --")
+    if args.stage in ("base", "sft") and any(
+            token.startswith("--budget-spent-gpu-hours") for token in command):
+        raise CampaignError("training charge wrapper supplies --budget-spent-gpu-hours")
+    campaign = Campaign(args.run_dir)
+    attempt_id = None
+    deadline_ns = None
     child = None
     exit_code = 1
-    previous_term = signal.getsignal(signal.SIGTERM)
-    previous_int = signal.getsignal(signal.SIGINT)
+    stop_signals = (signal.SIGTERM, signal.SIGINT)
+    if hasattr(signal, "SIGHUP"):
+        stop_signals += (signal.SIGHUP,)
+    previous_handlers = {number: signal.getsignal(number) for number in stop_signals}
     pending_signal = None
 
     def interrupted(signum, _frame):
@@ -85,9 +93,10 @@ def _run_charged(args):
         if child is not None:
             raise _ChargedSignal(signum)
 
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGINT, interrupted)
+    for number in stop_signals:
+        signal.signal(number, interrupted)
     try:
+        attempt_id, deadline_ns = _start_charged_attempt(campaign, args, command)
         if pending_signal is not None:
             raise _ChargedSignal(pending_signal)
         if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
@@ -109,7 +118,10 @@ def _run_charged(args):
         exit_code = 124
     except _ChargedSignal as error:
         exit_code = 128 + error.signum
-        _forward_stop(child, error.signum, deadline_ns)
+        # A detached child may not handle hangup. TERM is the training
+        # entry points' cooperative checkpoint-and-stop signal.
+        forwarded = signal.SIGINT if error.signum == signal.SIGINT else signal.SIGTERM
+        _forward_stop(child, forwarded, deadline_ns)
     except KeyboardInterrupt:
         exit_code = 130
         _forward_stop(child, signal.SIGINT, deadline_ns)
@@ -120,8 +132,8 @@ def _run_charged(args):
             nonlocal pending_signal
             pending_signal = signum
 
-        signal.signal(signal.SIGTERM, record_cleanup_signal)
-        signal.signal(signal.SIGINT, record_cleanup_signal)
+        for number in stop_signals:
+            signal.signal(number, record_cleanup_signal)
         try:
             if child is not None and child.poll() is None:
                 if os.name == "posix":
@@ -132,12 +144,13 @@ def _run_charged(args):
                 else:
                     child.kill()
                 child.wait()
-            with campaign.locked():
-                campaign.load()
-                campaign.finish_external_evaluation(attempt_id, succeeded=exit_code == 0)
+            if attempt_id is not None:
+                with campaign.locked():
+                    campaign.load()
+                    campaign.finish_external_evaluation(attempt_id, succeeded=exit_code == 0)
         finally:
-            signal.signal(signal.SIGTERM, previous_term)
-            signal.signal(signal.SIGINT, previous_int)
+            for number, handler in previous_handlers.items():
+                signal.signal(number, handler)
     return exit_code
 
 

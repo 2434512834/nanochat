@@ -310,16 +310,39 @@ class MuonAdamW(torch.optim.Optimizer):
                 raise ValueError("max_grad_norm must be a positive finite number or None")
         self.max_grad_norm = max_grad_norm
 
-    def _validate_gradients(self, world_size: int) -> None:
-        """Make all ranks reject invalid inputs before any per-parameter collective."""
+    @staticmethod
+    def _muon_effective_lr(lr, shape):
+        return lr * max(1.0, shape[-2] / shape[-1]) ** 0.5
+
+    def _validate_step_inputs(self, world_size: int) -> None:
+        """Reject invalid step inputs on all ranks before reductions or state changes."""
         local_error = None
-        for group in self.param_groups:
+        for index, group in enumerate(self.param_groups):
             kind = group.get("kind")
             params = group["params"]
             if kind not in ("adamw", "muon") or not params:
                 local_error = local_error or f"Invalid optimizer group kind or empty group: {kind!r}"
                 continue
             first = params[0]
+            if kind == "muon" and (first.ndim != 2 or not first.numel()):
+                local_error = local_error or "Muon optimizer groups require nonempty matrices"
+                continue
+            dtype = first.dtype if kind == "muon" else torch.float32
+            # The fused kernels take FP32 scalars. Muon then converts those
+            # scalars to its parameter dtype after applying the matrix scaling.
+            try:
+                lr = group["lr"]
+                decay = group["weight_decay"]
+                if kind == "muon":
+                    lr = self._muon_effective_lr(lr, first.shape)
+                limit = min(torch.finfo(torch.float32).max, torch.finfo(dtype).max)
+                if not (0 <= lr <= limit and 0 <= decay <= limit and lr * decay <= limit):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, OverflowError):
+                local_error = local_error or (
+                    f"Optimizer group {index} ({kind}) has an invalid learning rate or weight decay "
+                    f"for {dtype}; the effective values and their product must be finite and nonnegative"
+                )
             for p in params:
                 grad = p.grad
                 if grad is None:
@@ -337,7 +360,7 @@ class MuonAdamW(torch.optim.Optimizer):
             bad = torch.tensor(int(local_error is not None), device=device, dtype=torch.int32)
             dist.all_reduce(bad, op=dist.ReduceOp.MAX)
             if bad.item():
-                raise ValueError(local_error or "A peer rank has an invalid optimizer gradient")
+                raise ValueError(local_error or "A peer rank has an invalid optimizer gradient or hyperparameter")
         elif local_error is not None:
             raise ValueError(local_error)
 
@@ -612,7 +635,7 @@ class MuonAdamW(torch.optim.Optimizer):
             # Fill 0-D tensors and run fused kernel
             self._muon_momentum_t.fill_(group["momentum"])
             self._muon_beta2_t.fill_(group["beta2"])
-            self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
+            self._muon_lr_t.fill_(self._muon_effective_lr(group["lr"], shape))
             self._muon_wd_t.fill_(group["weight_decay"])
             muon_step_fused(
                 grad_chunk[:num_owned], stacked_owned,
@@ -659,8 +682,8 @@ class MuonAdamW(torch.optim.Optimizer):
             rank = 0
             world_size = 1
 
-        # Phase 0: reject missing or incompatible gradients on every rank.
-        self._validate_gradients(world_size)
+        # Phase 0: reject incompatible gradients or hyperparameters on every rank.
+        self._validate_step_inputs(world_size)
 
         # Phase 1: launch all async reduce ops
         reduce_infos: list[dict] = []

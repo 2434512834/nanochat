@@ -17,6 +17,8 @@ import torch
 import torch.distributed as dist
 
 from nanochat.chat_protocol import UnsupportedChatFieldError
+from nanochat.reasoning.protocol import REGION_IDS, REGION_SCHEMA_VERSION
+from nanochat.supervised_loss import valid_region_ids
 from nanochat.training_config import base_batch_lr_scale
 
 
@@ -374,6 +376,7 @@ class PackedBatch:
     epoch_ids: tuple[int, ...]
     item_target_counts: tuple[int, ...]
     document_ids: list[list[int]]
+    region_ids: list[list[int]]
 
 
 class ConversationPacker:
@@ -477,8 +480,8 @@ class ConversationPacker:
                 self._record_rejection(item_epoch, index, reason)
                 self._bad_cycle += 1
             else:
-                ids, mask, cropped = rendered
-                self.buffer.append((item_epoch, index, ids, mask))
+                ids, mask, regions, cropped = rendered
+                self.buffer.append((item_epoch, index, ids, mask, regions))
                 self._epoch_valid_count += 1
                 self.cropped_tokens += cropped
                 self._bad_cycle = 0
@@ -503,16 +506,21 @@ class ConversationPacker:
             return None, "invalid_conversation"
         if rendered is None:
             return None, "no_complete_reply"
-        if len(rendered) == 2:
-            ids, mask = rendered
-            cropped = 0
+        if len(rendered) == 4:
+            ids, mask, regions, cropped = rendered
+        elif len(rendered) in (2, 3):
+            ids, mask = rendered[:2]
+            cropped = rendered[2] if len(rendered) == 3 else 0
+            regions = [REGION_IDS["general"] if flag else REGION_IDS["ignore"] for flag in mask]
         else:
-            ids, mask, cropped = rendered
+            raise ValueError("SFT renderer returned an invalid token and region record")
         if len(ids) > self.row_capacity:
             return None, "overlong"
         if len(ids) < 2 or len(ids) != len(mask) or mask[0] or not any(mask[1:]):
             return None, "zero_target"
-        return (ids, mask, cropped), None
+        if not valid_region_ids(mask, regions):
+            raise ValueError("SFT rendered region IDs do not match the supervision mask")
+        return (ids, mask, regions, cropped), None
 
     def _fail_unsupported_chat_field(self, epoch, index, error):
         self._record_rejection(epoch, index, error.reason_code)
@@ -520,11 +528,12 @@ class ConversationPacker:
         raise ValueError(f"SFT logical example {index}, {source}: {error}") from error
 
     def __next__(self):
-        rows, masks, doc_rows, item_ids, epoch_ids, item_target_counts = [], [], [], [], [], []
+        rows, masks, doc_rows, region_rows = [], [], [], []
+        item_ids, epoch_ids, item_target_counts = [], [], []
         batch_input_tokens = batch_padding_tokens = batch_padding_input_tokens = batch_targets = 0
         active_epoch = None
         for _ in range(self.batch_size):
-            row, mask_row, doc_row = [], [], []
+            row, mask_row, doc_row, region_row = [], [], [], []
             while len(row) < self.row_capacity:
                 if self._emit_empty:
                     break
@@ -538,16 +547,17 @@ class ConversationPacker:
                     best = 0
                 else:
                     best = max(
-                        (i for i, (_, _, ids, _) in enumerate(self.buffer) if len(ids) <= remaining),
+                        (i for i, entry in enumerate(self.buffer) if len(entry[2]) <= remaining),
                         key=lambda i: len(self.buffer[i][2]), default=None,
                     )
                 if best is None:
                     break
-                item_epoch, index, ids, mask = self.buffer.pop(best)
+                item_epoch, index, ids, mask, regions = self.buffer.pop(best)
                 active_epoch = item_epoch
                 document = len(item_ids)
                 row.extend(ids)
                 mask_row.extend(mask)
+                region_row.extend(regions)
                 doc_row.extend([document] * len(ids))
                 item_ids.append(index)
                 epoch_ids.append(item_epoch)
@@ -559,9 +569,11 @@ class ConversationPacker:
             if missing:
                 row.extend([self.bos_token] * missing)
                 mask_row.extend([0] * missing)
+                region_row.extend([REGION_IDS["ignore"]] * missing)
                 doc_row.extend([-1] * missing)
             rows.append(row)
             masks.append(mask_row)
+            region_rows.append(region_row)
             doc_rows.append(doc_row)
             batch_input_tokens += min(real_length, self.row_capacity - 1)
             batch_padding_tokens += missing
@@ -578,7 +590,7 @@ class ConversationPacker:
         if sum(item_target_counts) != batch_targets:
             raise RuntimeError("SFT per-item supervision counts disagree with final targets")
         return PackedBatch(rows, masks, tuple(item_ids), tuple(epoch_ids),
-                           tuple(item_target_counts), doc_rows)
+                           tuple(item_target_counts), doc_rows, region_rows)
 
     def state_dict(self):
         """State needed to resume at a committed batch boundary."""
@@ -592,6 +604,7 @@ class ConversationPacker:
             "repeat": self.repeat,
             "seed": self.seed,
             "packing_policy": self.packing_policy,
+            "region_schema_version": REGION_SCHEMA_VERSION,
             **({"data_binding": self.data_binding} if self.data_binding is not None else {}),
             **({"admission_fingerprint": self.prepared_examples.fingerprint}
                if self.prepared_examples is not None else {}),
@@ -601,7 +614,8 @@ class ConversationPacker:
             "empty_epoch_reported": self._empty_epoch_reported,
             "emit_empty": self._emit_empty,
             "cursor": self.cursor,
-            "buffer": [(e, i, list(ids), list(mask)) for e, i, ids, mask in self.buffer],
+            "buffer": [(e, i, list(ids), list(mask), list(regions))
+                       for e, i, ids, mask, regions in self.buffer],
             "rejected": dict(self.rejected),
             "rejection_records": list(self.rejection_records),
             "read_counts": dict(self.read_counts),
@@ -630,6 +644,7 @@ class ConversationPacker:
             "repeat": self.repeat,
             "seed": self.seed,
             "packing_policy": self.packing_policy,
+            "region_schema_version": REGION_SCHEMA_VERSION,
         }
         if any(state.get(key) != value for key, value in expected.items()):
             raise ValueError("SFT packing state does not match this dataset or distributed layout")
@@ -642,9 +657,9 @@ class ConversationPacker:
         if not isinstance(buffer, list) or len(buffer) > self.buffer_size:
             raise ValueError("SFT checkpoint contains an invalid packed buffer")
         for entry in buffer:
-            if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 5:
                 raise ValueError("SFT checkpoint contains a malformed packed example")
-            epoch, index, ids, mask = entry
+            epoch, index, ids, mask, regions = entry
             if (type(epoch) is not int or epoch < 0 or type(index) is not int or not 0 <= index < len(self.dataset)
                     or not isinstance(ids, list) or not isinstance(mask, list)
                     or not 2 <= len(ids) == len(mask) <= self.row_capacity
@@ -652,8 +667,8 @@ class ConversationPacker:
                     or any(type(token) is not int or token < 0 or
                            (self.vocab_size is not None and token >= self.vocab_size) for token in ids)
                     or any(type(flag) not in (int, bool) or flag not in (0, 1) for flag in mask)
-                    or mask[0] or not any(mask[1:])):
-                raise ValueError("SFT checkpoint contains invalid packed example IDs or supervision mask")
+                    or mask[0] or not any(mask[1:]) or not valid_region_ids(mask, regions)):
+                raise ValueError("SFT checkpoint contains invalid packed example IDs, supervision mask or regions")
         self.cursor = state["cursor"]
         self.epoch = state["epoch"]
         self.epoch_position = state["epoch_position"]
@@ -661,7 +676,7 @@ class ConversationPacker:
         self._empty_epoch_reported = state["empty_epoch_reported"]
         self._emit_empty = state["emit_empty"]
         self._local_order = self._make_local_order() if self.repeat else None
-        self.buffer = [(e, i, list(ids), list(mask)) for e, i, ids, mask in buffer]
+        self.buffer = [(e, i, list(ids), list(mask), list(regions)) for e, i, ids, mask, regions in buffer]
         self.rejected = Counter(state["rejected"])
         self.rejection_records = list(state["rejection_records"])
         self.read_counts = Counter({int(k): v for k, v in state["read_counts"].items()})

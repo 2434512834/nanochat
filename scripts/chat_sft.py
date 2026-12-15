@@ -33,12 +33,17 @@ from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
-from nanochat.tokenizer import get_token_bytes, render_complete_assistant_prefix
+from nanochat.tokenizer import get_token_bytes
 from nanochat.chat_protocol import (
-    chat_protocol_record, chat_resume_binding, require_training_chat_binding, validate_chat_fields,
+    chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
+    require_training_chat_binding, validate_chat_fields,
 )
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
 from nanochat.loss_eval import evaluate_sft_metrics
+from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
+from nanochat.supervised_loss import (
+    coefficients_for_window, count_target_regions, regional_metrics, resolve_region_weights, sum_region_losses,
+)
 from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_requested_across_ranks
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
@@ -122,13 +127,21 @@ parser.add_argument("--max-seq-len", type=int, default=None, help="max context l
 parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
 parser.add_argument("--total-batch-size", type=int, default=None, help="total batch size in tokens (default: inherit from pretrain)")
 # Optimization (default: inherit from pretrained checkpoint)
-parser.add_argument("--embedding-lr", type=float, default=None, help="learning rate for embedding parameters (Adam) (default: inherit from pretrain)")
-parser.add_argument("--unembedding-lr", type=float, default=None, help="learning rate for unembedding parameters (Adam) (default: inherit from pretrain)")
-parser.add_argument("--matrix-lr", type=float, default=None, help="learning rate for matrix parameters (Muon) (default: inherit from pretrain)")
+parser.add_argument("--embedding-lr", type=float, default=None,
+                    help="embedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
+parser.add_argument("--unembedding-lr", type=float, default=None,
+                    help="unembedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
+parser.add_argument("--matrix-lr", type=float, default=None,
+                    help="matrix LR bypassing Base batch scaling (default: inherit Base group LR)")
 parser.add_argument("--adamw-weight-decay", type=float, default=None,
                     help="AdamW weight decay for fresh SFT (default: 0)")
 parser.add_argument("--sparse-lm-head-capacity", type=int, default=None,
                     help="maximum supervised positions per sparse projection (default: 0, disabled)")
+parser.add_argument("--loss-mode", choices=("uniform", "token_weighted"),
+                    help="SFT objective (fresh default: uniform; exact resume inherits the checkpoint)")
+parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
+parser.add_argument("--region-loss-weight", action="append", default=[], metavar="REGION=WEIGHT",
+                    help="override one supervised region in token_weighted mode; may be repeated")
 parser.add_argument("--max-grad-norm", type=float, default=None,
                     help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
 parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
@@ -156,6 +169,8 @@ parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max pro
 # Data mixture
 parser.add_argument("--sft-dataset-path", help="Use local LCCC Parquet train/ and val/ shards with a turns column")
 parser.add_argument("--verifiable-task-dir", help="Use a generated, split-isolated JSONL task corpus")
+parser.add_argument("--reasoning-corpus", type=lambda path: str(Path(path).resolve()),
+                    help="Use a compiled reasoning train/dev bundle; SFT never reads sealed test data")
 parser.add_argument("--sft-sampling-recipe", help="Frozen next-run task sampling recipe JSON")
 parser.add_argument("--reject-cross-split-duplicates", action="store_true",
                     help="require a local converted manifest and reject normalized exact duplicates across splits")
@@ -169,17 +184,23 @@ args = parser.parse_args()
 def cli_supplied(name):
     option = "--" + name.replace("_", "-")
     return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
-if args.sft_dataset_path and args.verifiable_task_dir:
-    parser.error("--sft-dataset-path and --verifiable-task-dir are mutually exclusive")
-if args.sft_sampling_recipe and (args.sft_dataset_path or args.verifiable_task_dir):
-    parser.error("--sft-sampling-recipe requires the built-in TaskMixture")
-if args.verifiable_task_dir:
-    args.mmlu_epochs = 0
-    args.gsm8k_epochs = 0
-    if not cli_supplied("chatcore_every"):
-        args.chatcore_every = -1
-if args.sft_test_tokens < 0 or (args.sft_test_tokens and not (args.sft_dataset_path or args.verifiable_task_dir)):
-    parser.error("--sft-test-tokens requires a local SFT corpus and a nonnegative token count")
+
+def validate_data_policy():
+    local_sources = (args.sft_dataset_path, args.verifiable_task_dir, args.reasoning_corpus)
+    if sum(bool(path) for path in local_sources) > 1:
+        parser.error("--sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive")
+    if args.sft_sampling_recipe and any(local_sources):
+        parser.error("--sft-sampling-recipe requires the built-in TaskMixture")
+    if args.sft_test_tokens < 0 or (args.sft_test_tokens and not any(local_sources[:2])):
+        parser.error("--sft-test-tokens requires legacy LCCC or verifiable data; sealed reasoning test is separate")
+    if args.verifiable_task_dir or args.reasoning_corpus:
+        args.mmlu_epochs = 0
+        args.gsm8k_epochs = 0
+    if args.reasoning_corpus and args.chatcore_every > 0:
+        parser.error("--reasoning-corpus uses dev only during SFT. Run public and sealed evaluations separately.")
+
+
+validate_data_policy()
 if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
     parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
 if args.train_profile_steps < 1:
@@ -269,6 +290,7 @@ require_sft_offline_resources(
     load_optimizer=bool(args.load_optimizer),
     dataset_path=args.sft_dataset_path,
     verifiable_task_dir=args.verifiable_task_dir,
+    reasoning_corpus=args.reasoning_corpus,
     need_test_split=bool(args.sft_test_tokens),
     mmlu_epochs=args.mmlu_epochs,
     gsm8k_epochs=args.gsm8k_epochs,
@@ -313,6 +335,9 @@ model, tokenizer, meta = load_model(
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
 )
+print0(f"[SFT] {'Resume' if resuming else 'Base source'} | step {meta['step']} | "
+       f"checkpoint ID {meta.get('checkpoint_id')} | {meta['checkpoint_dir']}")
+print0(f"[SFT] Model config: {asdict(model.config)}")
 if resuming and not explicit_precision:
     effective_policy = meta["effective_precision_policy"]
     precision = resolve_precision_policy(
@@ -395,7 +420,7 @@ if resuming:
     if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
         parser.error("--chatcore-every conflicts with the SFT checkpoint training policy")
     args.chatcore_every = saved_chatcore_every
-    for name in ("verifiable_task_dir", "sft_sampling_recipe"):
+    for name in ("verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe"):
         saved_value = saved_sft_config.setdefault(name, None)
         if cli_supplied(name) and getattr(args, name) != saved_value:
             parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint")
@@ -418,6 +443,39 @@ if resuming:
             parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint training policy")
         setattr(args, name, saved_value)
     user_config.update(vars(args))
+    validate_data_policy()
+
+saved_loss_policy = saved_sft_config.get("loss_policy")
+requested_loss_flags = args.loss_mode is not None or args.answer_loss_weight is not None or args.region_loss_weight
+try:
+    if saved_loss_policy is not None and not requested_loss_flags:
+        region_weights = resolve_region_weights(
+            saved_loss_policy["mode"], overrides=(
+                [f"{name}={weight}" for name, weight in saved_loss_policy["region_weights"].items()
+                 if name != "ignore" and weight != 1.0]
+            ),
+        )
+        args.loss_mode = saved_loss_policy["mode"]
+    else:
+        args.loss_mode = args.loss_mode or (saved_loss_policy["mode"] if saved_loss_policy else "uniform")
+        region_weights = resolve_region_weights(args.loss_mode, args.answer_loss_weight, args.region_loss_weight)
+except (KeyError, TypeError, ValueError) as error:
+    parser.error(f"Invalid SFT loss policy: {error}")
+loss_policy = {
+    "mode": args.loss_mode, "normalization": "global-update-weight-sum-v1",
+    "region_schema_version": REGION_SCHEMA_VERSION, "region_weights": dict(zip(REGION_NAMES, region_weights)),
+}
+if resuming and loss_policy != saved_loss_policy:
+    parser.error("The effective SFT loss policy differs from the checkpoint")
+if args.loss_mode == "token_weighted" and not args.reasoning_corpus:
+    parser.error("--loss-mode token_weighted requires --reasoning-corpus with explicit supervision regions")
+track_regions = bool(args.reasoning_corpus)
+user_config["loss_policy"] = loss_policy
+if ddp:
+    loss_policies = [None] * ddp_world_size
+    dist.all_gather_object(loss_policies, (loss_policy, args.reasoning_corpus))
+    if any(policy != loss_policies[0] for policy in loss_policies):
+        raise ValueError("SFT ranks disagree on the loss policy or reasoning source")
 for name, fallback, source in [
     ("max_seq_len",       2048,  {"max_seq_len": meta.get("model_config", {}).get("sequence_len")}),
     ("device_batch_size", 32,    pretrain_user_config),
@@ -564,7 +622,12 @@ if not resuming:
 
 # SFT data mixture and DataLoader
 validation_partition = None
-if args.verifiable_task_dir:
+if args.reasoning_corpus:
+    from data.reasoning_corpus import load_split as load_reasoning_split
+    train_dataset = load_reasoning_split(args.reasoning_corpus, "train")
+    val_dataset = load_reasoning_split(args.reasoning_corpus, "dev")
+    print0(f"Reasoning SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} dev rows")
+elif args.verifiable_task_dir:
     train_dataset = load_verifiable_split(args.verifiable_task_dir, "train", for_training=True)
     val_dataset = load_verifiable_split(args.verifiable_task_dir, "dev")
     print0(f"Verifiable SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} dev rows")
@@ -632,9 +695,10 @@ if isinstance(val_dataset, TaskMixture):
         return type(val_dataset.tasks[val_dataset.index_map[index][0]]).__name__
 else:
     val_task_names = ({row["task"] for row in val_dataset}
-                      if args.verifiable_task_dir else {type(val_dataset).__name__})
+                      if args.verifiable_task_dir or args.reasoning_corpus else {type(val_dataset).__name__})
     def val_task_for_index(index):
-        return val_dataset[index]["task"] if args.verifiable_task_dir else type(val_dataset).__name__
+        return (val_dataset[index]["task"] if args.verifiable_task_dir or args.reasoning_corpus
+                else type(val_dataset).__name__)
 if test_eval_steps:
     datasets["test"] = (load_verifiable_split(args.verifiable_task_dir, "test")
                         if args.verifiable_task_dir else LCCC(args.sft_dataset_path, "test"))
@@ -665,7 +729,10 @@ if not use_dummy_wandb:
 
 def training_data_fingerprint():
     """Hash train and active evaluation shards plus their manifests."""
-    if args.verifiable_task_dir:
+    if args.reasoning_corpus:
+        root = Path(args.reasoning_corpus).resolve()
+        paths = [root / name for name in ("manifest.json", "train.jsonl", "dev.jsonl")]
+    elif args.verifiable_task_dir:
         root = Path(args.verifiable_task_dir).resolve()
         paths = [root / name for name in ("manifest.json", "train.jsonl", "dev.jsonl", "test.jsonl")]
     elif args.sft_dataset_path:
@@ -756,7 +823,7 @@ resume_config = {
         "num_iterations", "embedding_lr", "unembedding_lr", "matrix_lr", "max_grad_norm",
         "adamw_weight_decay", "sparse_lm_head_capacity",
         "init_lr_frac", "warmup_ratio", "warmdown_ratio", "final_lr_frac",
-        "sft_dataset_path", "verifiable_task_dir", "sft_sampling_recipe",
+        "sft_dataset_path", "verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe",
         "mmlu_epochs", "gsm8k_epochs",
         "isolate_conversations", "reset_conversation_positions",
         "attention_backend", "sft_shuffle_seed", "max_sft_chars",
@@ -770,6 +837,7 @@ resume_config = {
     )
 }
 resume_config["world_size"] = ddp_world_size
+resume_config["loss_policy"] = loss_policy
 resume_config["sampling_recipe_sha256"] = sampling_recipe_sha256
 resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256
 resume_config["compute_dtype"] = str(precision.dtype)
@@ -849,9 +917,12 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
                 raise OversizedConversationError("SFT conversation exceeds character cap")
         # Keep only complete assistant replies and account for every dropped
         # token after the last complete reply that fits this context.
-        return render_complete_assistant_prefix(tokenizer, conversation, capacity, assistant_end)
+        rendered = render_complete_supervised_prefix(tokenizer, conversation, capacity, assistant_end)
+        if args.reasoning_corpus and rendered and rendered[3]:
+            return None  # Do not admit only the prefix of a structured problem.
+        return rendered
     def source_info(index):
-        if args.verifiable_task_dir:
+        if args.verifiable_task_dir or args.reasoning_corpus:
             row = dataset[index]
             return {"task": row["task"], "task_instance": row["task"],
                     "sample_id": row["sample_id"], "source_index": index}
@@ -899,7 +970,11 @@ def packed_to_tensors(packed):
     else:
         document_ids = None
     exposures = tuple(zip(packed.epoch_ids, packed.item_ids, packed.item_target_counts))
-    return inputs, targets, exposures, document_ids
+    regions = None
+    if track_regions:
+        regions = torch.tensor(packed.region_ids, dtype=torch.int64, pin_memory=use_cuda)
+        regions = regions[:, 1:].to(device=device, non_blocking=use_cuda).contiguous()
+    return inputs, targets, exposures, document_ids, regions
 
 
 def packed_answer_mask(split, packed):
@@ -962,7 +1037,7 @@ train_packer = build_packer("train")
 admission_store = None
 admission_plan = None
 lr_epoch_examples = len(train_dataset)
-if lr_progress_policy == ADMITTED_LR_POLICY:
+if lr_progress_policy == ADMITTED_LR_POLICY or args.reasoning_corpus:
     admission_started = time.monotonic()
     admission_error = None
     try:
@@ -988,7 +1063,10 @@ if lr_progress_policy == ADMITTED_LR_POLICY:
         raise ValueError("SFT admission preparation failed: " + "; ".join(errors))
     plan_error = None
     try:
-        admission_plan = combine_admission_plans([item for item, _ in admissions], len(train_dataset))
+        plans = [item for item, _ in admissions]
+        if train_packer.repeat and any(plan != plans[0] for plan in plans[1:]):
+            raise ValueError("SFT ranks disagree on full-corpus admission")
+        admission_plan = combine_admission_plans(plans[:1] if train_packer.repeat else plans, len(train_dataset))
         if resuming and resume_meta.get("admission_plan") != admission_plan:
             raise ValueError("SFT effective admission budget or rendered data differs from the checkpoint")
     except Exception as error:
@@ -1049,7 +1127,7 @@ if lr_setup_errors:
     raise ValueError("Invalid SFT learning-rate policy: " + "; ".join(lr_setup_errors))
 if any(setup != lr_setups[0][0] for setup, _ in lr_setups):
     raise ValueError("SFT ranks disagree on warmup policy or optimizer peak learning rates")
-print0("SFT optimizer groups (initial LR, weight decay): " + ", ".join(
+print0("[SFT] Optimizer groups (initial LR, weight decay): " + ", ".join(
     f"{index}:{group['kind']}={group['initial_lr']:.8g},{group['weight_decay']:.8g}"
     for index, group in enumerate(optimizer.param_groups)
 ))
@@ -1061,7 +1139,10 @@ if args.num_iterations > 0:
     preflight_error = None
     preflight_has_data = False
     try:
-        preflight_has_data = bool(next(build_packer("train", repeat=False, packing_policy="best_fit")).item_ids)
+        if admission_store is not None:
+            preflight_has_data = admission_store.plan["accepted_examples"] > 0
+        else:
+            preflight_has_data = bool(next(build_packer("train", repeat=False, packing_policy="best_fit")).item_ids)
     except StopIteration:
         pass  # the dataset can have fewer items than ranks
     except Exception as error:
@@ -1081,11 +1162,16 @@ def empty_batch():
     inputs = torch.full(shape, tokenizer.get_bos_token_id(), dtype=torch.int32, device=device)
     targets = torch.full(shape, -1, dtype=torch.int64, device=device)
     docs = torch.full(shape, -1, dtype=torch.int32, device=device) if args.isolate_conversations else None
-    return inputs, targets, (), docs
+    regions = torch.full_like(targets, REGION_IDS["ignore"]) if track_regions else None
+    return inputs, targets, (), docs, regions
 
 def evaluation_batches(split):
     for packed in build_packer(split, repeat=False):
-        yield (*packed_to_tensors(packed), packed_answer_mask(split, packed))
+        x, y, exposures, docs, regions = packed_to_tensors(packed)
+        if regions is not None:
+            yield x, y, exposures, docs, regions.eq(REGION_IDS["answer"]), regions
+        else:
+            yield x, y, exposures, docs, packed_answer_mask(split, packed)
 
 def build_val_loader():
     return evaluation_batches("val")
@@ -1295,7 +1381,7 @@ def content_hash_for_index(index):
 def task_for_train_index(index):
     if isinstance(train_dataset, TaskMixture):
         return type(train_dataset.tasks[train_dataset.index_map[index][0]]).__name__
-    if args.verifiable_task_dir:
+    if args.verifiable_task_dir or args.reasoning_corpus:
         return train_dataset[index]["task"]
     return "LCCC"
 
@@ -1447,7 +1533,6 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         {
             "step": step,
             "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
-            "checkpoint_saved_wall_time": time.time(),
             "sft_budget": budget_snapshot,
             "sft_final_eval_pending": final_eval_pending,
             "sft_final_eval_required": True,
@@ -1675,6 +1760,7 @@ while True:
             reset_document_positions=bool(args.reset_conversation_positions),
             task_for_index=val_task_for_index,
             should_stop=lambda: stop_reason() is not None,
+            region_weights=region_weights if track_regions else None,
         )
         if val_metrics is not None:
             early_stop_state, val_verdict = advance_early_stopping(
@@ -1864,23 +1950,28 @@ while True:
             break
 
         expected_batch_targets = [sum(targets for _, _, targets in exposures)
-                                  for _, _, exposures, _ in window]
+                                  for _, _, exposures, _, _ in window]
         local_targets = sum(expected_batch_targets)
-        local_examples = sum(len(exposures) for _, _, exposures, _ in window)
+        local_examples = sum(len(exposures) for _, _, exposures, _, _ in window)
         sparse_capacity = args.sparse_lm_head_capacity
         sparse_batches = [sparse_capacity > 0 and count <= sparse_capacity
                           for count in expected_batch_targets]
-        actual_batch_targets = torch.stack([(y != -1).sum() for _, y, _, _ in window])
+        actual_batch_targets = torch.stack([(y != -1).sum() for _, y, _, _, _ in window])
         expected_targets = torch.tensor(expected_batch_targets, dtype=torch.int64, device=device)
         target_mismatch = actual_batch_targets.ne(expected_targets).any().reshape(1).to(dtype=torch.int64)
         totals = torch.tensor([local_targets, local_examples, sum(sparse_batches)],
                               dtype=torch.int64, device=device)
         counts = torch.cat((target_mismatch, totals))
+        if track_regions:
+            local_region_counts = torch.stack([count_target_regions(regions) for *_, regions in window]).sum(dim=0)
+            counts = torch.cat((counts, local_region_counts))
         if ddp:
             dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-        mismatches, global_targets, global_examples, global_sparse_batches = counts.tolist()
+        mismatches, global_targets, global_examples, global_sparse_batches, *global_region_counts = counts.tolist()
         if mismatches:
             raise RuntimeError("SFT logical-item supervision counts disagree with final targets")
+        if track_regions and sum(global_region_counts[1:]) != global_targets:
+            raise RuntimeError("SFT region counts disagree with final targets")
         if global_targets:
             break
         skipped_empty_windows += 1
@@ -1921,23 +2012,44 @@ while True:
         if group["kind"] == "muon":
             group["momentum"] = muon_momentum
 
+    # Positive supervised weights imply zero global mass exactly when there
+    # are no valid targets, already skipped before advancing the optimizer.
+    coefficients = (torch.tensor(coefficients_for_window(global_region_counts, region_weights, ddp_world_size),
+                                 dtype=torch.float32, device=device)
+                    if track_regions else None)
+
     for attempt in range(args.max_fp16_retries + 1):
         model.zero_grad(set_to_none=True)
         local_loss_sum = torch.zeros((), device=device)
+        if track_regions:
+            local_region_ce = torch.zeros(len(REGION_NAMES), dtype=torch.float32, device=device)
+            local_text_ce_and_bytes = torch.zeros(2, dtype=torch.float64 if device_type != "mps" else torch.float32,
+                                                 device=device)
         compute_error = None
-        for (x, y, exposures, docs), use_sparse in zip(window, sparse_batches):
+        for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
             try:
                 forward_span = phase_profiler.start("train_forward", step + 1) if phase_profiler else None
                 loss_sum = model(
-                    x, y, loss_reduction="sum", document_ids=docs,
+                    x, y, loss_reduction="none" if track_regions else "sum", document_ids=docs,
                     reset_document_positions=bool(args.reset_conversation_positions),
                     sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
                     sparse_lm_head_targets_verified=use_sparse,
                 )
                 if forward_span is not None:
                     phase_profiler.finish(forward_span)
-                local_loss_sum += loss_sum.detach()
-                loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
+                if track_regions:
+                    per_token = loss_sum.view_as(y)
+                    detached = per_token.detach()
+                    local_loss_sum += detached.sum()
+                    local_region_ce += sum_region_losses(detached, regions)
+                    byte_lengths = torch.where(y.ne(-1), token_bytes[y.clamp_min(0)], 0)
+                    local_text_ce_and_bytes[0] += torch.where(byte_lengths.gt(0), detached, 0).sum()
+                    local_text_ce_and_bytes[1] += byte_lengths.sum()
+                    # Keep a connected zero objective on locally masked ranks.
+                    loss = (per_token * coefficients[regions]).sum()
+                else:
+                    local_loss_sum += loss_sum.detach()
+                    loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
                 backward_span = phase_profiler.start("train_backward", step + 1) if phase_profiler else None
                 if scaler is None:
                     loss.backward()
@@ -1949,6 +2061,8 @@ while True:
             except Exception as error:
                 compute_error = f"{type(error).__name__}: {error}"
                 break
+        if track_regions and compute_error is None and not torch.isfinite(local_loss_sum).item():
+            compute_error = "nonfinite regional SFT cross-entropy"
         compute_errors = [compute_error] if not ddp else [None] * ddp_world_size
         if ddp:
             dist.all_gather_object(compute_errors, compute_error)
@@ -1994,7 +2108,19 @@ while True:
 
     # Only the successful update advances coverage, schedule and loss logging.
     loss_total = local_loss_sum.clone()
-    if ddp:
+    region_log = {}
+    if track_regions:
+        aggregates = torch.cat((loss_total.reshape(1).to(local_text_ce_and_bytes.dtype),
+                                local_text_ce_and_bytes, local_region_ce.to(local_text_ce_and_bytes.dtype)))
+        if ddp:
+            dist.all_reduce(aggregates, op=dist.ReduceOp.SUM)
+        total, text_ce, byte_count, *region_sums = aggregates.tolist()
+        loss_total = aggregates[0]
+        region_log = regional_metrics(global_region_counts, region_sums, region_weights) | {
+            "assistant_ce": total / global_targets,
+            "bpb": text_ce / (math.log(2) * byte_count) if byte_count else None,
+        }
+    elif ddp:
         dist.all_reduce(loss_total, op=dist.ReduceOp.SUM)
     train_loss = loss_total / global_targets
     model.zero_grad(set_to_none=True)
@@ -2005,7 +2131,7 @@ while True:
     step += 1
     committed_examples += global_examples
     committed_targets += global_targets
-    for _, _, exposures, _ in window:
+    for _, _, exposures, _, _ in window:
         committed_counts.update(index for _, index, _ in exposures)
         for _, logical_index, item_targets in exposures:
             committed_item_targets[logical_index] += item_targets
@@ -2024,7 +2150,8 @@ while True:
         "update", step=step, valid_targets=global_targets,
         loss_nats_sum=loss_total.item(), loss_target_count=global_targets,
         committed_examples=committed_examples,
-        lr_progress=progress, lr_multiplier=lrm, lr_epoch_examples=lr_epoch_examples,
+        lr_progress=progress, lr_multiplier=lrm, learning_rates=learning_rates,
+        lr_epoch_examples=lr_epoch_examples,
         committed_targets=committed_targets,
         processed_input_tokens=processed_input_tokens,
         lm_head_sparse_microbatches=global_sparse_batches,
@@ -2032,7 +2159,15 @@ while True:
         skipped_empty_windows=skipped_empty_windows,
         gradient_stats=optimizer.last_step_stats if step % 10 == 0 else None,
         parameter_update_probe=update_probe_stats,
+        **region_log,
     )
+    if not first_update_reported or step % 10 == 0 or step == args.num_iterations:
+        horizon = str(args.num_iterations) if args.num_iterations > 0 else "epoch horizon"
+        print0(f"[SFT] Update {step}/{horizon} | {global_targets:,} supervised tokens | "
+               f"LR multiplier {lrm:.8g} | Group LR {', '.join(f'{rate:.8g}' for rate in learning_rates)}")
+        if track_regions:
+            print0(f"[SFT] Weighted loss {region_log['weighted_loss']:.6f} | "
+                   f"Assistant CE {region_log['assistant_ce']:.6f}")
     if not first_update_reported:
         report_sft_timings(step, {
             "first_update": dt,
@@ -2050,8 +2185,7 @@ while True:
         gpu_peak_flops * ddp_world_size if gpu_peak_flops is not None else None,
     )
     mfu_text = f"{mfu:.2f}" if mfu is not None else "N/A"
-    if step > 10:
-        total_training_time += dt # only count the time after the first 10 steps
+    total_training_time += dt
     print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | supervised tok/sec: {tok_per_sec:,} | mfu: {mfu_text} | rank0 epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
         gradient_log = ({
@@ -2151,7 +2285,7 @@ if device_type == "cuda":
         dist.all_reduce(peak_memory, op=dist.ReduceOp.MAX)
     print0(f"SFT CUDA peak | allocated: {peak_memory[0].item() / 1024 / 1024:.2f}MiB "
            f"| reserved: {peak_memory[1].item() / 1024 / 1024:.2f}MiB")
-print0(f"Total training time: {total_training_time/60:.2f}m")
+print0(f"Cumulative measured update time: {total_training_time:.3f}s")
 print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
 report_sft_timings(step, {"compile_total": compile_timer.seconds})
 record_run_event(

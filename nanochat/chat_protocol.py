@@ -3,9 +3,13 @@
 import hashlib
 import json
 
+from nanochat.reasoning.protocol import (
+    HEADINGS, MODE_INSTRUCTIONS, REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION,
+    normalize_part_text, structured_answer_mode,
+)
 
-CHAT_PROTOCOL_VERSION = 1
-CHAT_ADMISSION_VERSION = 1
+CHAT_PROTOCOL_VERSION = 2
+CHAT_ADMISSION_VERSION = 2
 _DESCRIPTOR = {
     "version": CHAT_PROTOCOL_VERSION,
     "roles": ["system", "user", "assistant"],
@@ -13,6 +17,11 @@ _DESCRIPTOR = {
     "markers": ["bos", "user_start", "user_end", "assistant_start", "assistant_end",
                 "python_start", "python_end", "output_start", "output_end"],
     "text": "Encode ordinary text per existing part boundary without normalization",
+    "reasoning_text": "Encode each heading plus newline and each trimmed body separately, encode inter-section newline separately",
+    "reasoning_headings": HEADINGS,
+    "reasoning_mode_instructions": MODE_INSTRUCTIONS,
+    "region_names": REGION_NAMES,
+    "region_schema_version": REGION_SCHEMA_VERSION,
     "supervise": ["assistant_text", "python_expression_and_markers", "assistant_end"],
     "ignore": ["bos", "user_turn", "assistant_start", "python_output_and_markers"],
     "sft_truncation": "Latest supervised assistant_end at or before the limit, or no example",
@@ -24,7 +33,7 @@ _PROTOCOL_SHA256 = hashlib.sha256(json.dumps(
 ).encode("utf-8")).hexdigest()
 _MESSAGE_FIELDS = frozenset(("role", "content", "metadata"))
 _PART_FIELDS = frozenset(("type", "text", "metadata"))
-_PART_TYPES = frozenset(("text", "python", "python_output"))
+_PART_TYPES = frozenset(("text", "python", "python_output", *HEADINGS))
 UNSUPPORTED_CONVERSATION_FIELDS = ("reasoning_content", "reasoning", "thinking", "tool_calls",
                                    "tool_call_id", "tools", "function_call", "tool_results")
 UNSUPPORTED_CHAT_ROLES = frozenset(("tool", "developer", "function"))
@@ -141,13 +150,23 @@ def render_conversation(tokenizer, conversation, max_tokens=None, *, allow_empty
     - mask: list[int] of same length, mask = 1 for tokens that the Assistant is expected to train on.
     An explicit max_tokens retains a raw prefix. Use render_complete_assistant_prefix for SFT.
     """
-    # ids, masks that we will return and a helper function to help build them up.
-    ids, mask = [], []
-    def add_tokens(token_ids, mask_val):
+    ids, mask, _ = render_supervised_conversation(
+        tokenizer, conversation, max_tokens, allow_empty_assistant=allow_empty_assistant,
+    )
+    return ids, mask
+
+
+def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, allow_empty_assistant=False):
+    """Render canonical token IDs, binary supervision mask and aligned region IDs."""
+    ids, mask, regions = [], [], []
+
+    def add_tokens(token_ids, region="ignore"):
         if isinstance(token_ids, int):
             token_ids = [token_ids]
+        region_id = REGION_IDS[region]
         ids.extend(token_ids)
-        mask.extend([mask_val] * len(token_ids))
+        mask.extend([int(region_id != REGION_IDS["ignore"])] * len(token_ids))
+        regions.extend([region_id] * len(token_ids))
 
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 0):
         raise ValueError("max_tokens must be a nonnegative integer or None")
@@ -172,7 +191,7 @@ def render_conversation(tokenizer, conversation, max_tokens=None, *, allow_empty
     output_start, output_end = tokenizer.encode_special("<|output_start|>"), tokenizer.encode_special("<|output_end|>")
 
     # now we can tokenize the conversation
-    add_tokens(bos, 0)
+    add_tokens(bos)
     for i, message in enumerate(messages):
 
         # some sanity checking here around assumptions, to prevent footguns
@@ -189,57 +208,60 @@ def render_conversation(tokenizer, conversation, max_tokens=None, *, allow_empty
             if i == 0 and system_parts:
                 content = "\n\n".join([*system_parts, content])
             value_ids = tokenizer.encode(content)
-            add_tokens(user_start, 0)
-            add_tokens(value_ids, 0)
-            add_tokens(user_end, 0)
+            add_tokens(user_start)
+            add_tokens(value_ids)
+            add_tokens(user_end)
         elif message["role"] == "assistant":
-            add_tokens(assistant_start, 0)
+            add_tokens(assistant_start)
             if isinstance(content, str):
                 # simple string => simply add the tokens
                 if not content.strip() and not allow_empty_assistant:
                     raise ValueError("Assistant messages must contain nonempty text or a tool call")
                 value_ids = tokenizer.encode(content)
-                add_tokens(value_ids, 1)
+                add_tokens(value_ids, "general")
             elif isinstance(content, list):
+                if any(not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in content):
+                    raise ValueError("Assistant parts must contain a type and string text")
+                metadata = message.get("metadata")
+                mode = metadata.get("answer_mode") if isinstance(metadata, dict) else None
+                mode = structured_answer_mode([part["type"] for part in content], mode)
                 previous_part = None
                 has_assistant_content = False
+                started_sections = False
                 for part in content:
-                    if not isinstance(part, dict) or not isinstance(part.get("text"), str):
-                        raise ValueError("Assistant parts must contain a type and string text")
-                    kind = part.get("type")
+                    kind, text = part["type"], part["text"]
                     if kind == "python_output" and previous_part != "python":
                         raise ValueError("A tool result must immediately follow its tool call")
-                    if kind == "python" and not part["text"].strip():
+                    if kind == "python" and not text.strip():
                         raise ValueError("A tool call must contain a nonempty expression")
-                    value_ids = tokenizer.encode(part["text"])
                     if kind == "text":
-                        # string part => simply add the tokens
-                        add_tokens(value_ids, 1)
+                        add_tokens(tokenizer.encode(text), "general")
                     elif kind == "python":
-                        # python tool call => add the tokens inside <|python_start|> and <|python_end|>
-                        add_tokens(python_start, 1)
-                        add_tokens(value_ids, 1)
-                        add_tokens(python_end, 1)
+                        add_tokens(python_start, "tool_call")
+                        add_tokens(tokenizer.encode(text), "tool_call")
+                        add_tokens(python_end, "tool_call")
                     elif kind == "python_output":
-                        # python output => add the tokens inside <|output_start|> and <|output_end|>
-                        # none of these tokens are supervised because the tokens come from Python at test time
-                        add_tokens(output_start, 0)
-                        add_tokens(value_ids, 0)
-                        add_tokens(output_end, 0)
-                    else:
-                        raise ValueError(f"Unknown part type: {kind!r}")
-                    has_assistant_content |= kind in ("text", "python") and bool(part["text"].strip())
+                        add_tokens(output_start)
+                        add_tokens(tokenizer.encode(text))
+                        add_tokens(output_end)
+                    elif kind in HEADINGS:
+                        body = normalize_part_text(text)
+                        if mode == "steps":
+                            if started_sections:
+                                add_tokens(tokenizer.encode("\n"), "format")
+                            add_tokens(tokenizer.encode(HEADINGS[kind] + "\n"), "format")
+                            started_sections = True
+                        add_tokens(tokenizer.encode(body), "answer" if kind == "final" else kind)
+                    has_assistant_content |= (kind != "python_output" and bool(text.strip()))
                     previous_part = kind
                 if not has_assistant_content:
                     raise ValueError("Assistant messages must contain nonempty text or a tool call")
             else:
                 raise ValueError(f"Unknown content type: {type(content)}")
-            add_tokens(assistant_end, 1)
+            add_tokens(assistant_end, "end")
 
     # truncate to max_tokens tokens MAX (helps prevent OOMs)
-    ids = ids[:max_tokens]
-    mask = mask[:max_tokens]
-    return ids, mask
+    return ids[:max_tokens], mask[:max_tokens], regions[:max_tokens]
 
 def render_for_completion(tokenizer, conversation, *, max_tokens=None):
     """
@@ -292,4 +314,15 @@ def render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assist
     for end in range(min(len(ids), max_tokens), 0, -1):
         if ids[end - 1] == assistant_end and mask[end - 1]:
             return ids[:end], mask[:end], len(ids) - end
+    return None
+
+
+def render_complete_supervised_prefix(tokenizer, conversation, max_tokens, assistant_end):
+    """Keep aligned data up to the last fully supervised assistant boundary."""
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("SFT max_tokens must be a positive integer")
+    ids, mask, regions = render_supervised_conversation(tokenizer, conversation)
+    for end in range(min(len(ids), max_tokens), 0, -1):
+        if ids[end - 1] == assistant_end and regions[end - 1] == REGION_IDS["end"]:
+            return ids[:end], mask[:end], regions[:end], len(ids) - end
     return None

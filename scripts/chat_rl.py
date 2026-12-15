@@ -21,6 +21,7 @@ from dataclasses import asdict
 import json
 import os
 import math
+import re
 import sys
 from pathlib import Path
 import wandb
@@ -54,7 +55,8 @@ from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding, re
 
 # -----------------------------------------------------------------------------
 # CLI arguments
-parser = argparse.ArgumentParser(description="Reinforcement learning on GSM8K")
+parser = argparse.ArgumentParser(description="Reinforcement learning on GSM8K",
+                                 allow_abbrev="--require-explicit-source" not in sys.argv[1:])
 add_attention_backend_argument(parser)
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -67,6 +69,7 @@ parser.add_argument("--model-tag", type=str, default=None, help="model tag to lo
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--resume-from-step", type=int, default=-1,
                     help="resume an exact RL checkpoint step (-1 starts from SFT)")
+parser.add_argument("--require-explicit-source", action="store_true", help=argparse.SUPPRESS)
 # Training horizon
 parser.add_argument("--num-epochs", type=int, default=1, help="number of epochs over GSM8K")
 # Batch sizes / sampling
@@ -83,7 +86,9 @@ parser.add_argument("--sampling-base-seed", type=int, default=42,
 parser.add_argument("--embedding-lr", type=float, default=0.2, help="learning rate for embedding parameters (Adam)")
 parser.add_argument("--unembedding-lr", type=float, default=0.004, help="learning rate for unembedding parameters (Adam)")
 parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
-parser.add_argument("--weight-decay", type=float, default=0.0, help="weight decay for embedding/unembedding parameters (Adam)")
+parser.add_argument("--weight-decay", type=float, default=0.0, help="weight decay for Muon matrix parameters")
+parser.add_argument("--adamw-weight-decay", type=float, default=None,
+                    help="override AdamW weight decay for all groups (default: model group defaults)")
 parser.add_argument("--init-lr-frac", type=float, default=0.05, help="initial LR as fraction of base LR")
 # Evaluation / checkpointing
 parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k every N steps")
@@ -99,6 +104,15 @@ args = parser.parse_args()
 def cli_supplied(name):
     option = "--" + name.replace("_", "-")
     return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+
+if args.require_explicit_source:
+    if not args.model_tag or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", args.model_tag):
+        parser.error("runs/rl.sh requires an explicit --model-tag for the selected run")
+    if cli_supplied("model_step") == cli_supplied("resume_from_step"):
+        parser.error("runs/rl.sh requires exactly one of --model-step or --resume-from-step")
+    source_step = args.resume_from_step if cli_supplied("resume_from_step") else args.model_step
+    if source_step is None or source_step < 0:
+        parser.error("runs/rl.sh requires a nonnegative checkpoint step")
 
 if args.resume_from_step < -1 or (args.resume_from_step >= 0 and args.model_tag is None):
     parser.error("--resume-from-step must be -1 or require --model-tag")
@@ -208,11 +222,12 @@ if resuming:
         if cli_supplied(option) and getattr(args, option) != saved_value:
             parser.error(f"--{option.replace('_', '-')} conflicts with the RL checkpoint")
         setattr(args, option, saved_value)
-    for option in ("model_step", "compute_dtype", "strict_fp32", "attention_backend"):
+    for option in ("model_step", "compute_dtype", "strict_fp32", "attention_backend", "adamw_weight_decay"):
         saved_value = saved_config.get(option)
         if cli_supplied(option) and getattr(args, option) != saved_value:
             parser.error(f"--{option.replace('_', '-')} conflicts with the RL checkpoint")
         setattr(args, option, saved_value)
+    validate_runtime_config(args, ddp_world_size)
     if (saved_rl_resume.get("compute_dtype") != str(model.cos.dtype)
             or saved_rl_resume.get("attention_backend") != model.attention_backend
             or saved_rl_resume.get("world_size") != ddp_world_size
@@ -411,6 +426,7 @@ optimizer = model.setup_optimizer(
     embedding_lr=args.embedding_lr,
     matrix_lr=args.matrix_lr,
     weight_decay=args.weight_decay,
+    adamw_weight_decay=args.adamw_weight_decay,
 )
 
 # Set the initial learning rate as a fraction of the base learning rate

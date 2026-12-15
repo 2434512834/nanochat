@@ -14,9 +14,11 @@ import sqlite3
 import tempfile
 
 from filelock import FileLock
+from nanochat.reasoning.protocol import REGION_SCHEMA_VERSION
+from nanochat.supervised_loss import valid_region_ids
 
 
-ADMISSION_VERSION = 1
+ADMISSION_VERSION = 2
 ADMITTED_LR_POLICY = "admitted-examples-v1"
 LEGACY_LR_POLICY = "legacy-examples-v1"
 STEP_LR_POLICY = "optimizer-steps-v1"
@@ -123,15 +125,15 @@ class PreparedExamples:
             if not isinstance(reason, str) or not reason:
                 raise ValueError("Invalid SFT admission rejection")
             return
-        if not isinstance(rendered, list) or len(rendered) != 3 or reason is not None:
+        if not isinstance(rendered, list) or len(rendered) != 4 or reason is not None:
             raise ValueError("Invalid rendered SFT admission")
-        ids, mask, cropped = rendered
+        ids, mask, regions, cropped = rendered
         if (not isinstance(ids, list) or not isinstance(mask, list)
                 or not 2 <= len(ids) == len(mask) <= identity["row_capacity"]
                 or any(type(token) is not int or token < 0 or
                        (identity["vocab_size"] is not None and token >= identity["vocab_size"]) for token in ids)
                 or any(type(value) not in (int, bool) or value not in (0, 1) for value in mask)
-                or mask[0] or not any(mask[1:])
+                or mask[0] or not any(mask[1:]) or not valid_region_ids(mask, regions)
                 or type(cropped) is not int or cropped < 0):
             raise ValueError("Invalid SFT admission tokens or supervision")
 
@@ -156,10 +158,13 @@ class PreparedExamples:
 
 def prepare_examples(packer, cache_root, binding):
     """Atomically publish a deterministic admission plan and its rendered rows."""
+    # Repeating epochs reshuffle membership across ranks, so their admission
+    # store is a shared full-corpus plan. A finite epoch has frozen partitions.
+    rank, world_size = (0, 1) if packer.repeat else (packer.rank, packer.world_size)
     identity = {
-        "version": ADMISSION_VERSION, "binding": binding,
-        "dataset_size": len(packer.dataset), "rank": packer.rank,
-        "world_size": packer.world_size, "row_capacity": packer.row_capacity,
+        "version": ADMISSION_VERSION, "region_schema_version": REGION_SCHEMA_VERSION, "binding": binding,
+        "dataset_size": len(packer.dataset), "rank": rank,
+        "world_size": world_size, "row_capacity": packer.row_capacity,
         "vocab_size": packer.vocab_size,
     }
     key = hashlib.sha256(_json(identity).encode("utf-8")).hexdigest()
@@ -179,7 +184,7 @@ def prepare_examples(packer, cache_root, binding):
             try:
                 connection.execute("CREATE TABLE examples(logical_id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
                 with connection:
-                    for index in range(packer.rank, len(packer.dataset), packer.world_size):
+                    for index in range(rank, len(packer.dataset), world_size):
                         rendered, reason = packer.prepare_example(index)
                         # Reject malformed render output before publishing any
                         # directory, rather than leaving an unusable cache.

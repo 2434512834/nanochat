@@ -155,6 +155,7 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     for run_root in (reference_root, resumed_root):
         saved = run_root / checkpoint
         metadata = json.loads((saved / "meta_000002.json").read_text())
+        assert metadata["sft_resume"]["total_training_time"] > 0
         report = json.loads((saved / "sft_eval_000002.json").read_text())
         assert metadata["sft_final_eval_pending"] is True
         assert report["checkpoint_id"] == metadata["checkpoint_id"]

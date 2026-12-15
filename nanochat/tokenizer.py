@@ -543,6 +543,14 @@ class RustBPETokenizer:
         """
         return chat_protocol.render_conversation(self, conversation, max_tokens, allow_empty_assistant=allow_empty_assistant)
 
+    def render_supervised_conversation(self, conversation, max_tokens=None, *, allow_empty_assistant=False):
+        return chat_protocol.render_supervised_conversation(
+            self, conversation, max_tokens, allow_empty_assistant=allow_empty_assistant,
+        )
+
+    def render_complete_supervised_prefix(self, conversation, max_tokens, assistant_end):
+        return chat_protocol.render_complete_supervised_prefix(self, conversation, max_tokens, assistant_end)
+
     def visualize_tokenization(self, ids, mask, with_token_id=False):
         """Small helper function useful in debugging: visualize the tokenization of render_conversation"""
         RED = '\033[91m'

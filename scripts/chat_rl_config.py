@@ -20,6 +20,13 @@ def validate_sampling_config(num_samples: int, device_batch_size: int) -> int:
 
 def validate_runtime_config(args, world_size: int) -> None:
     """Reject RL schedules that would fail after loading a model or dataset."""
+    for name in ("embedding_lr", "unembedding_lr", "matrix_lr", "weight_decay", "init_lr_frac",
+                 "adamw_weight_decay"):
+        value = getattr(args, name)
+        if name == "adamw_weight_decay" and value is None:
+            continue
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be finite and nonnegative")
     for name in ("num_epochs", "examples_per_step", "max_new_tokens", "eval_every",
                  "eval_examples", "save_every", "max_no_signal_windows"):
         if getattr(args, name) <= 0:

@@ -30,7 +30,7 @@ _UNPROBED_OPTIONS = {"--device-type", "--resume-from-step", "--train-profile-dir
 _PREFLIGHT_OPTIONS = {
     "--depth", "--aspect-ratio", "--head-dim", "--max-seq-len", "--attention",
     "--window-pattern", "--long-window", "--short-window", "--ffn-expansion",
-    "--ffn-align", "--embedding-precision", "--device-batch-size",
+    "--ffn-activation", "--ffn-hidden-dim", "--ffn-align", "--embedding-precision", "--device-batch-size",
     "--total-batch-size", "--attention-backend", "--model-seed",
     "--data-shuffle-seed", "--embedding-lr", "--unembedding-lr", "--scalar-lr",
     "--matrix-lr", "--weight-decay", "--independent-documents",

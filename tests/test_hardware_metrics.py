@@ -35,3 +35,18 @@ def test_training_memory_components_count_live_parameter_gradient_and_state_stor
     assert report["gradient_bytes"] == report["parameter_bytes"]
     assert report["optimizer_state_bytes"] > 0
     assert report["live_allocated_bytes"] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_training_memory_components_resolves_the_current_cuda_device():
+    device = torch.device("cuda", torch.cuda.current_device())
+    model = torch.nn.Linear(4, 4, device=device)
+    optimizer = torch.optim.AdamW(model.parameters())
+    model(torch.ones(1, 4, device=device)).sum().backward()
+    optimizer.step()
+
+    report = training_memory_components(model, optimizer, "cuda")
+    assert report == training_memory_components(model, optimizer, device)
+    assert report["parameter_bytes"] == sum(p.numel() * p.element_size() for p in model.parameters())
+    assert report["gradient_bytes"] == report["parameter_bytes"]
+    assert report["optimizer_state_bytes"] > 0

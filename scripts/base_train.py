@@ -158,6 +158,8 @@ parser.add_argument("--max-grad-norm", type=float, default=None,
                     help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
+parser.add_argument("--eval-final-only", action="store_true",
+                    help="evaluate val bpb only at the final step when validation is enabled")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
 parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
 parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
@@ -373,13 +375,14 @@ if resuming:
             checkpoint_dir, args.resume_from_step, device,
         )
     tokenizer_verified = meta_data["tokenizer_verified"]
-    saved_user_options = meta_data.get("user_config", {})
+    # Historical checkpoints used periodic validation by default.
+    saved_user_options = {"eval_final_only": False, **meta_data.get("user_config", {})}
     frozen_options = (
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
         "device_batch_size", "target_flops", "target_param_data_ratio",
         "embedding_lr", "unembedding_lr", "weight_decay", "matrix_lr", "scalar_lr",
         "warmup_steps", "warmdown_ratio", "final_lr_frac", "fp8", "fp8_recipe",
-        "eval_tokens", "eval_every", "core_metric_every", "core_metric_max_per_task",
+        "eval_tokens", "eval_every", "eval_final_only", "core_metric_every", "core_metric_max_per_task",
         "sample_every", "save_every", "save_every_seconds", "max_fp16_retries", "max_grad_norm",
         "compute_dtype", "strict_fp32",
     )
@@ -910,7 +913,10 @@ optimizer_lr_policy = (
     meta_data.get("optimizer_lr_policy", {"version": 1, "smear_lr": 0.2}) if resuming
     else {"version": 2, "smear_scalar_lr_ratio": 0.4}
 )
-print0(f"Base optimizer peak learning rates: {optimizer_group_initial_lrs}")
+print0("[BASE] Initial LR by optimizer group: " + ", ".join(
+    f"{index}/{group['kind']}={group['initial_lr']:.8g}"
+    for index, group in enumerate(optimizer.param_groups)
+))
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -1332,7 +1338,8 @@ while True:
     # The checkpoint was written after all evaluations at this step. Repeating
     # them on resume could consume RNG and break continuation.
     already_evaluated = resuming and step == first_step and not resume_terminal_work
-    eval_now = args.eval_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or step % args.eval_every == 0)
+    eval_now = (args.eval_every > 0 and not (budget_stopped or signal_stopped or already_evaluated)
+                and (last_step or (not args.eval_final_only and step % args.eval_every == 0)))
     val_improved = False
     flops_so_far = num_flops_per_token * total_batch_size * step
 
@@ -1347,7 +1354,6 @@ while True:
             print0(f"Step {step:05d} | Steady-state throughput: {throughput:,.0f} tok/s | steps: {window_steps}")
             wandb_run.log({
                 "step": step,
-                "checkpoint_saved_wall_time": time.time(),
                 "train/steady_tok_per_sec": throughput,
                 "train/steady_window_steps": window_steps,
             })
@@ -1913,7 +1919,11 @@ while True:
     read_epoch = dataloader_state_dict["epoch"] # last refilled document, not every document in the packed batch
     read_position = f"{read_epoch} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
     cache_stats = dataloader_state_dict.get("row_group_cache_stats", {})
+    learning_rates = [group["lr"] for group in optimizer.param_groups]
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | input tok/sec: {tok_per_sec:,} | valid tok/sec: {supervised_tok_per_sec:,} | mfu: {mfu_text} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
+    if step == first_step or (step + 1) % 100 == 0 or step + 1 == num_iterations:
+        print0(f"[BASE] Update {step + 1}/{num_iterations} | LR multiplier {lrm:.8g} | "
+               f"Group LR {', '.join(f'{rate:.8g}' for rate in learning_rates)}")
     if (step + 1) % 100 == 0:
         log_data = {
             "step": step + 1,
@@ -1971,6 +1981,7 @@ while True:
     log_run_event(
         "update", step=step, valid_targets=valid_targets,
         loss_nats_sum=window_nats.item(), loss_target_count=valid_targets,
+        lr_multiplier=lrm, learning_rates=learning_rates,
         fp16_overflows=total_overflows,
         gradient_stats=optimizer.last_step_stats if step % 100 == 0 else None,
         parameter_update_probe=update_probe_stats,
@@ -2092,7 +2103,11 @@ log_run_event("finished", step=step, status=run_status,
               checkpoint_saved_this_launch=bool(save_now),
               attempt_updates=step - first_step,
               attempt_wall_seconds=time.monotonic() - launch_started,
-              nominal_tokens=(step - first_step) * total_batch_size)
+              nominal_tokens=(step - first_step) * total_batch_size,
+              parameter_counts=param_counts, scaling_parameters=num_scaling_params,
+              total_batch_size=total_batch_size, model_width=orig_model.config.n_embd,
+              validation_bpb=val_bpb if final_evaluation_complete else None,
+              core_score=results.get("core_metric"))
 
 # cleanup
 wandb_run.finish() # wandb run finish

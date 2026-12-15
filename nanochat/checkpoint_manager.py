@@ -11,6 +11,7 @@ import pickle
 import re
 import shutil
 import stat
+import time
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -36,6 +37,8 @@ setup_default_logging()
 logger = logging.getLogger(__name__)
 
 CHECKPOINT_FORMAT_VERSION = 2
+CHECKPOINT_FAMILIES = {"base": "base_checkpoints", "sft": "chatsft_checkpoints", "rl": "chatrl_checkpoints"}
+_CHECKPOINT_FAMILIES = set(CHECKPOINT_FAMILIES.values())
 _FORMAT_FIELDS = {"checkpoint_format_version", "checkpoint_id", "tokenizer", "optimizer_ranks", "checkpoint_manifest"}
 _MODEL_ENVELOPE_FIELDS = {"checkpoint_format_version", "tokenizer_sha256", "model_state_dict", "model_config_sha256"}
 
@@ -268,6 +271,7 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
         "tokenizer": {"sha256": digest, "versions": tokenizer.get_encoding_versions()},
         "optimizer_ranks": ranks,
         "checkpoint_manifest": manifest,
+        "checkpoint_saved_wall_time": time.time(),
     }
     _save_bytes(stage / meta_name, json.dumps(metadata, indent=2).encode("utf-8"))
     for filename in filenames:
@@ -553,14 +557,14 @@ def _load_legacy_tokenizer(directory, step, meta_data, allow_unverified_tokenize
     return tokenizer, has_digest
 
 
-def _load_optimizer_checkpoint(directory, step, device, rank, required, meta_data):
+def _load_optimizer_checkpoint(directory, step, device, rank, required, meta_data, *, mmap=False):
     optimizer_path = directory / _optimizer_filename(step, rank)
     if "checkpoint_id" in meta_data:
         if rank not in meta_data["optimizer_ranks"]:
             if required:
                 raise _checkpoint_error(directory, step, f"no optimizer shard was saved for rank {rank}")
             return None
-        data = _read_torch(optimizer_path, device, directory, step)
+        data = _read_torch(optimizer_path, device, directory, step, mmap=mmap)
         if (not isinstance(data, dict) or data.get("checkpoint_format_version") != meta_data["checkpoint_format_version"]
                 or data.get("checkpoint_id") != meta_data["checkpoint_id"] or data.get("rank") != rank
                 or not isinstance(data.get("optimizer_state_dict"), dict)):
@@ -920,20 +924,118 @@ def _verify_v1_or_legacy_files(directory, step, metadata, *, require_optimizer):
             _load_optimizer_checkpoint(directory, step, "cpu", rank, True, metadata)
 
 
-def _verify_candidate_checkpoint(directory, step, *, purpose):
+def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=False):
     metadata = _read_metadata(directory, step)
     resume = purpose == "resume"
     if resume:
         _verify_resume_metadata(directory, step, metadata)
     if metadata.get("checkpoint_format_version") == 2:
-        _verify_manifest_files(directory, step, metadata,
-                               optimizer_ranks=metadata["optimizer_ranks"] if resume else [])
+        ranks = metadata["optimizer_ranks"]
+        if not resume:
+            ranks = [0] if inspect_optimizer and 0 in ranks else []
+        _verify_manifest_files(directory, step, metadata, optimizer_ranks=ranks)
         _verify_v2_model_config_envelope(directory, step, metadata)
     else:
         _verify_v1_or_legacy_files(directory, step, metadata, require_optimizer=resume)
     if "checkpoint_format_version" in metadata:
         _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
     return metadata
+
+
+def quarantine_rejected_checkpoint(checkpoint_dir, step, *,
+                                   reason, fallback_step, fallback_id, run_id):
+    """Move a rejected resume boundary aside without overwriting its published files."""
+    directory = Path(checkpoint_dir).resolve()
+    basename = f"{step:06d}"
+    metadata_path = directory / f"meta_{basename}.json"
+    quarantine = directory / "quarantine"
+    pending = quarantine / f".step_{basename}.pending"
+    with FileLock(str(directory / f".step_{basename}.lock")), FileLock(str(directory / ".labels.lock")):
+        if not metadata_path.exists() and not metadata_path.is_symlink():
+            raise _checkpoint_error(directory, step, "rejected checkpoint changed before quarantine")
+        try:
+            _verify_candidate_checkpoint(directory, step, purpose="resume")
+        except CheckpointCompatibilityError:
+            raise
+        except CheckpointError:
+            pass
+        else:
+            raise _checkpoint_error(directory, step, "checkpoint is now resumable; refresh the recovery plan")
+
+        if not metadata_path.is_symlink():
+            try:
+                raw = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeError):
+                raw = None
+            identity = raw.get("run_identity") if isinstance(raw, dict) else None
+            if isinstance(identity, dict) and identity.get("run_id") not in (None, run_id):
+                raise _checkpoint_error(directory, step, "cannot quarantine a different campaign's checkpoint")
+
+        for folder in (quarantine, pending):
+            if folder.is_symlink():
+                raise _checkpoint_error(directory, step, f"quarantine path is a symbolic link: {folder}")
+            folder.mkdir(exist_ok=True)
+        # A crash after moving the metadata leaves a complete recoverable archive.
+        if (pending / metadata_path.name).exists() or (pending / metadata_path.name).is_symlink():
+            pending.rename(quarantine / f"step_{basename}-{uuid4().hex}")
+            pending.mkdir()
+
+        labels_path = directory / "labels.json"
+        if labels_path.is_symlink():
+            raise _checkpoint_error(directory, step, "checkpoint label index is a symbolic link")
+        labels = json.loads(labels_path.read_text(encoding="utf-8")) if labels_path.exists() else None
+        if labels is not None and (not isinstance(labels, dict) or labels.get("version") != 1):
+            raise _checkpoint_error(directory, step, "invalid checkpoint label index")
+
+        files = [
+            directory / f"model_{basename}.pt",
+            *sorted(directory.glob(f"optim_{basename}_rank*.pt")),
+            directory / f"sft_eval_{basename}.json",
+        ]
+        for source in [*files, metadata_path]:
+            if source.exists() and not source.is_file() and not source.is_symlink():
+                raise _checkpoint_error(directory, step, f"unexpected checkpoint member: {source.name}")
+            dest = pending / source.name
+            if ((source.exists() or source.is_symlink()) and (dest.exists() or dest.is_symlink())):
+                raise _checkpoint_error(directory, step, f"quarantine already contains {source.name}")
+
+        reason_path = pending / "reason.json"
+        if not reason_path.exists():
+            _save_bytes(reason_path, json.dumps({
+                "step": step, "reason": reason, "run_id": run_id,
+                "fallback": {"step": fallback_step, "checkpoint_id": fallback_id},
+            }, indent=2).encode("utf-8"))
+        if labels is not None:
+            affected = [role for role in ("latest", "best", "final")
+                        if isinstance(labels.get(role), dict) and labels[role].get("step") == step]
+            if affected:
+                backup = pending / "labels.json"
+                if not backup.exists():
+                    _save_bytes(backup, labels_path.read_bytes())
+                for role in affected:
+                    del labels[role]
+                if "latest" in affected:
+                    labels["latest"] = {"step": fallback_step, "checkpoint_id": fallback_id}
+                temporary = directory / f".labels-{uuid4().hex}.tmp"
+                try:
+                    _save_bytes(temporary, json.dumps(labels, sort_keys=True, indent=2).encode("utf-8"))
+                    os.replace(temporary, labels_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+
+        for source in files:
+            if source.exists() or source.is_symlink():
+                source.rename(pending / source.name)
+        _sync_directory(pending)
+        # Removing the live publication last allows the next invocation to
+        # continue a partially completed move while holding the same locks.
+        metadata_path.rename(pending / metadata_path.name)
+        _sync_directory(pending)
+        archive = quarantine / f"step_{basename}-{uuid4().hex}"
+        pending.rename(archive)
+        _sync_directory(quarantine)
+        _sync_directory(directory)
+        return archive
 
 
 def export_checkpoint_model_config(checkpoint_dir, step):
@@ -944,6 +1046,17 @@ def export_checkpoint_model_config(checkpoint_dir, step):
         "source_checkpoint_id": metadata.get("checkpoint_id"),
         "source_model_config_verified": "model_config_sha256" in metadata,
     }
+
+
+def read_checkpoint_summary_data(checkpoint_dir, step):
+    """Verify one model checkpoint and read its saved rank-zero rates when available."""
+    directory = Path(checkpoint_dir).resolve()
+    metadata = _verify_candidate_checkpoint(directory, step, purpose="model", inspect_optimizer=True)
+    groups = None
+    if metadata.get("checkpoint_format_version") == 2 and 0 in metadata["optimizer_ranks"]:
+        state = _load_optimizer_checkpoint(directory, step, "cpu", 0, True, metadata, mmap=True)
+        groups = state.get("param_groups")
+    return metadata, groups
 
 
 def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
@@ -1181,6 +1294,10 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
     for path in scope.rglob("*.json"):
         if "tokenizers" in path.relative_to(scope).parts:
             continue
+        if path.is_relative_to(directory / "quarantine") or any(
+                parent.name == "quarantine" and parent.parent.parent.name in _CHECKPOINT_FAMILIES
+                for parent in path.parents if parent.is_relative_to(scope)):
+            continue  # Rejected snapshots can contain unreadable metadata and stale references.
         if path.is_symlink():
             raise CheckpointError(f"reference file is a symbolic link: {path}")
         if path.parent == directory and re.fullmatch(r"meta_\d+\.json", path.name):
@@ -1333,22 +1450,14 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     return model, tokenizer, meta_data
 
 def load_model(source, *args, **kwargs):
-    model_dir = {
-        "base": "base_checkpoints",
-        "sft": "chatsft_checkpoints",
-        "rl": "chatrl_checkpoints",
-    }[source]
+    model_dir = CHECKPOINT_FAMILIES[source]
     base_dir = get_base_dir()
     checkpoints_dir = os.path.join(base_dir, model_dir)
     return load_model_from_dir(checkpoints_dir, *args, **kwargs)
 
 def load_optimizer_state(source, device, rank, model_tag=None, step=None):
     """Load just the optimizer shard for a given rank, without re-loading the model."""
-    model_dir = {
-        "base": "base_checkpoints",
-        "sft": "chatsft_checkpoints",
-        "rl": "chatrl_checkpoints",
-    }[source]
+    model_dir = CHECKPOINT_FAMILIES[source]
     base_dir = get_base_dir()
     checkpoints_dir = os.path.join(base_dir, model_dir)
     if model_tag is None:

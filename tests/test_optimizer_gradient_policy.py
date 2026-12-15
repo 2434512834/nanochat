@@ -107,12 +107,36 @@ def _distributed_worker(rank, store_path):
             optimizer.step()
         assert optimizer.last_step_stats is None
         assert not optimizer.state
+
+        optimizer, _ = _make_optimizer(rank)
+        if rank == 1:
+            optimizer.param_groups[-1]["lr"] = 1e100
+        optimizer._reduce_adamw = lambda *args: pytest.fail("reduction ran before input check")
+        optimizer._reduce_muon = lambda *args: pytest.fail("reduction ran before input check")
+        with pytest.raises(ValueError, match="learning rate|hyperparameter"):
+            optimizer.step()
+        assert not optimizer.state
     finally:
         dist.destroy_process_group()
 
 
 def test_two_rank_global_norm_clip_and_preupdate_rejection(tmp_path):
     mp.spawn(_distributed_worker, args=(str(tmp_path / "optimizer-store"),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("lr", 1e100), ("lr", float("nan")), ("lr", -0.01),
+    ("weight_decay", float("inf")), ("weight_decay", -0.1),
+])
+def test_invalid_later_group_leaves_all_parameters_and_optimizer_state_untouched(field, invalid):
+    optimizer, params = _make_optimizer(rank=0)
+    optimizer.param_groups[1][field] = invalid
+    before = [param.detach().clone() for param in params]
+    with pytest.raises(ValueError, match=r"group 1 .*invalid learning rate or weight decay"):
+        optimizer.step()
+    assert all(torch.equal(param, value) for param, value in zip(params, before))
+    assert not optimizer.state
+    assert optimizer.last_step_stats is None
 
 
 def test_single_rank_norm_and_clip_use_one_scalar_read(monkeypatch):

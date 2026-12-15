@@ -2,7 +2,7 @@ data:
   source_dir: /hy-tmp/datasets/LCCC-Base/source
   parquet_output_dir: /hy-tmp/datasets/LCCC-Base/parquet
 tokenizer:
-  vocab_size: 13000
+  vocab_size: 32768
   max_chars: 2000000
 model:
   depth: 2

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # Showing an example run for exercising some of the code paths on the CPU (or MPS on Macbooks)
 # This script was last updated/tuned on Jan 17, 2026.
@@ -10,31 +11,21 @@
 # Think of this run as educational/fun demo, not something you should expect to work well.
 # You may also want to run this script manually and one by one, copy pasting commands into your terminal.
 
-if [[ ! -d "${NANOCHAT_DATASET_DIR:-}" ]]; then
-    echo "Set NANOCHAT_DATASET_DIR to an existing local Parquet dataset directory." >&2
-    exit 1
-fi
-
-# all the setup stuff
-export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"
-mkdir -p $NANOCHAT_BASE_DIR
-command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
-[ -d ".venv" ] || uv venv
-uv sync --extra cpu
-source .venv/bin/activate
-python -c 'from nanochat.dataset import list_parquet_files; list_parquet_files()' || exit $?
-if [ -z "$WANDB_RUN" ]; then
-    WANDB_RUN=dummy
-fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/training_helpers.sh"
+nanochat_training_environment cpu
+nanochat_new_training_run runcpu
+WANDB_RUN=${WANDB_RUN:-dummy}
+model_tag=d6
 
 # train tokenizer on ~2B characters (~34 seconds on my MacBook Pro M3 Max)
-python -m scripts.tok_train --max-chars=2000000000
-python -m scripts.tok_eval
+"$python" -m scripts.tok_train --max-chars=2000000000
+"$python" -m scripts.tok_eval
 
 # train a small 6 layer model
 # I tuned this run to complete in about 30 minutes on my MacBook Pro M3 Max.
 # To get better results, try increasing num_iterations, or get other ideas from your favorite LLM.
-python -m scripts.base_train \
+"$python" -m scripts.base_train \
+    --model-tag="$model_tag" \
     --depth=6 \
     --head-dim=64 \
     --window-pattern=L \
@@ -46,18 +37,23 @@ python -m scripts.base_train \
     --core-metric-every=-1 \
     --sample-every=100 \
     --num-iterations=5000 \
-    --run=$WANDB_RUN
-python -m scripts.base_eval --device-batch-size=1 --split-tokens=16384 --max-per-task=16
+    --run="$WANDB_RUN"
+base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
+"$python" -m scripts.base_eval --model-tag="$model_tag" --step="$base_step" \
+    --device-batch-size=1 --split-tokens=16384 --max-per-task=16
 
 # SFT (~10 minutes on my MacBook Pro M3 Max)
-python -m scripts.chat_sft \
+"$python" -m scripts.chat_sft \
+    --model-tag="$model_tag" --model-step="$base_step" \
     --eval-every=200 \
     --eval-tokens=524288 \
     --num-iterations=1500 \
-    --run=$WANDB_RUN
+    --run="$WANDB_RUN"
+sft_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" sft)
+printf 'Completed Base step %s and SFT step %s in %s\n' "$base_step" "$sft_step" "$NANOCHAT_BASE_DIR"
 
 # Chat with the model over CLI
 # The model should be able to say that it is Paris.
 # It might even know that the color of the sky is blue.
 # Sometimes the model likes it if you first say Hi before you ask it questions.
-# python -m scripts.chat_cli -p "What is the capital of France?"
+# NANOCHAT_BASE_DIR=/path/to/the/run python -m scripts.chat_cli --model-tag=d6 --step=1500 -p "What is the capital of France?"

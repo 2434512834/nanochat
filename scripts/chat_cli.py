@@ -1,6 +1,8 @@
 """Run interactive or single-response chat with a nanochat checkpoint."""
 
 import argparse
+from contextlib import nullcontext, redirect_stdout
+from dataclasses import asdict
 import json
 import sys
 
@@ -13,6 +15,7 @@ from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.generation_config import (
     CLI_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
 )
+from nanochat.reasoning.protocol import ANSWER_MODES, condition_prompt
 
 
 def main(argv=None):
@@ -26,24 +29,40 @@ def main(argv=None):
                         help="Allow a legacy checkpoint with no verified tokenizer binding")
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
+    parser.add_argument("--answer-mode", choices=ANSWER_MODES, default="chat")
+    parser.add_argument("--show-reasoning", type=int, choices=(0, 1), default=0,
+                        help="Display the generated steps in text mode")
+    parser.add_argument("--max-steps", type=int,
+                        help="Reject a stepwise response with more than this many steps after generation")
+    parser.add_argument("--enable-tools", type=int, choices=(0, 1), help="Override tool execution")
+    parser.add_argument("--json", action="store_true", help="Emit the full structured one-shot response")
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
     one_shot = args.prompt is not None
     if one_shot and not args.prompt.strip():
         parser.error("--prompt must contain nonempty text")
+    if args.json and not one_shot:
+        parser.error("--json requires --prompt")
+    if args.max_steps is not None and (args.max_steps < 1 or args.answer_mode != "steps"):
+        parser.error("--max-steps requires steps mode and a positive integer")
+    if args.enable_tools is not None:
+        if args.tools is not None:
+            parser.error("Select one of --enable-tools or --tools")
+        args.tools = "calculator" if args.enable_tools else "off"
     try:
         generation = resolve_generation_config(args, defaults=CLI_GENERATION_DEFAULTS)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    device_type = args.device_type or autodetect_device_type()
-    _, _, _, _, device = compute_init(device_type)
-    model, tokenizer, meta = load_model(
-        args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
-        attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
-    )
-    engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
+    with redirect_stdout(sys.stderr) if args.json else nullcontext():
+        device_type = args.device_type or autodetect_device_type()
+        _, _, _, _, device = compute_init(device_type)
+        model, tokenizer, meta = load_model(
+            args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
+            attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+        )
+        engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = generation.max_new_tokens + (0 if one_shot else 1)
     generation_kwargs = generation.engine_kwargs()
@@ -79,19 +98,24 @@ def main(argv=None):
         try:
             # Build the next turn separately so a refused request cannot corrupt history.
             candidate_tokens = tokenizer.render_next_turn(
-                user_input, history_tokens=conversation_tokens, system_text=args.system,
+                condition_prompt(user_input, args.answer_mode),
+                history_tokens=conversation_tokens, system_text=args.system,
             )
             engine.context_policy.check_request(len(candidate_tokens), generation_budget, model=model)
         except ValueError as error:
             if one_shot:
-                print(f"Request rejected: {error}")
+                print(f"Request rejected: {error}", file=sys.stderr if args.json else sys.stdout)
                 return 2
             print(f"Request rejected: {error}. Use 'clear' or a smaller --max-new-tokens.")
             continue
 
-        print("\nAssistant: ", end="", flush=True)
+        if not args.json:
+            print("\nAssistant: ", end="", flush=True)
         try:
-            response_parser = AssistantResponseParser(tokenizer, enable_tools=generation.enable_tools, stream=True)
+            response_parser = AssistantResponseParser(
+                tokenizer, enable_tools=generation.enable_tools, stream=not args.json,
+                answer_mode=args.answer_mode, max_steps=args.max_steps,
+            )
             for step in engine.generate_steps(candidate_tokens, **generation_kwargs):
                 chunk = response_parser.feed(step)
                 if chunk:
@@ -100,7 +124,16 @@ def main(argv=None):
             if tail:
                 print(tail, end="", flush=True)
             response = response_parser.response
-            if not response.content.strip():
+            if args.json:
+                print(json.dumps(asdict(response), ensure_ascii=False))
+            elif args.answer_mode != "chat":
+                if response.content:
+                    display = response.visible_content if args.show_reasoning else response.content
+                    print(display, end="", flush=True)
+                else:
+                    reason = response.reason_code or response.finish_reason
+                    print(f"[回复不完整 · {reason}]", end="", flush=True)
+            elif not response.content.strip():
                 displayed_results = [
                     tokenizer.decode(list(event.result_token_ids))
                     for event in response.tool_results if event.status == "success" and event.complete
@@ -108,13 +141,14 @@ def main(argv=None):
                 if displayed_results:
                     print("\n".join(displayed_results), end="", flush=True)
         except ValueError as error:
-            print(f"\nRequest rejected: {error}")
+            print(f"\nRequest rejected: {error}", file=sys.stderr if args.json else sys.stdout)
             if one_shot:
                 return 2
             continue
-        print()
+        if not args.json:
+            print()
         if one_shot:
-            break
+            return 3 if args.answer_mode != "chat" and not response.content else 0
         # Replay the original model and tool tokens. The synthetic ending belongs
         # to history separately from the actual EOS/BOS stored on the response.
         history_assistant_end = tokenizer.encode_special("<|assistant_end|>")

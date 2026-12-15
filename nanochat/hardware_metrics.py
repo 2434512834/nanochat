@@ -56,6 +56,8 @@ def training_memory_components(model, optimizer, device) -> dict[str, int | None
     The unassigned amount includes allocator and temporary tensors still live.
     """
     device = torch.device(device)
+    if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+        device = torch.device("cuda", torch.cuda.current_device())
     seen = set()
 
     def storage_bytes(tensors):

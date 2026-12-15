@@ -15,7 +15,7 @@ from nanochat.chat_protocol import require_training_chat_binding
 def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        world_size, dataset_path, need_test_split, mmlu_epochs,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
-                       inspect_shared=True, verifiable_task_dir=None):
+                       inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -59,6 +59,8 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                         issues.append("legacy source checkpoint has a historical tokenizer digest; migrate it before SFT training")
 
                 if source == "sft":
+                    state = metadata.get("sft_resume") or {}
+                    reasoning_corpus = reasoning_corpus or state.get("config", {}).get("reasoning_corpus")
                     # An explicit SFT resume needs every rank's optimizer and
                     # data state, even though the initial model load is model-only.
                     try:
@@ -76,7 +78,14 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                     model_paths.extend(checkpoint_dir / f"optim_{chosen_step:06d}_rank{rank}.pt"
                                        for rank in range(world_size))
 
-        if dataset_path:
+        if reasoning_corpus:
+            from data.reasoning_corpus import load_split
+            try:
+                for split in ("train", "dev"):
+                    load_split(reasoning_corpus, split)
+            except (OSError, ValueError, KeyError) as error:
+                issues.append(f"reasoning training corpus: {error}")
+        elif dataset_path:
             dataset_paths.append(dataset_path)
         elif verifiable_task_dir:
             from data.verifiable_tasks import load_split

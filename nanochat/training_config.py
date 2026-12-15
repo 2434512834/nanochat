@@ -1,6 +1,6 @@
 """Small, side-effect-free checks shared by training entry points."""
 
-DEFAULT_VOCAB_SIZE = 13_000
+DEFAULT_VOCAB_SIZE = 32_768
 BASE_REFERENCE_BATCH_SIZE = 2**19
 
 

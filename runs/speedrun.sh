@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # This script is configured to train your own GPT-2 grade LLM (pretraining + finetuning)
 # It is designed to run on a blank 8XH100 GPU node and takes approximately 1.5 hours to complete.
@@ -11,28 +12,12 @@
 # 3) Example launch with wandb logging, but see below for setting up wandb first:
 # WANDB_RUN=speedrun screen -L -Logfile runs/speedrun.log -S speedrun bash runs/speedrun.sh
 
-if [[ ! -d "${NANOCHAT_DATASET_DIR:-}" ]]; then
-    echo "Set NANOCHAT_DATASET_DIR to an existing local Parquet dataset directory." >&2
-    exit 1
-fi
-
-# Default intermediate artifacts directory is in ~/.cache/nanochat
+source "$(dirname -- "${BASH_SOURCE[0]}")/training_helpers.sh"
 export OMP_NUM_THREADS=1
-export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"
-mkdir -p $NANOCHAT_BASE_DIR
-
-# -----------------------------------------------------------------------------
-# Python venv setup with uv
-
-# install uv (if not already installed)
-command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
-# create a .venv local virtual environment (if it doesn't exist)
-[ -d ".venv" ] || uv venv
-# install the repo dependencies
-uv sync --extra gpu
-# activate venv so that `python` uses the project's venv instead of system python
-source .venv/bin/activate
-python -c 'from nanochat.dataset import list_parquet_files; list_parquet_files()' || exit $?
+nanochat_training_environment gpu
+nanochat_new_training_run speedrun
+model_tag=d24
+torchrun=("$python" -m torch.distributed.run --standalone --nproc_per_node=8)
 
 # -----------------------------------------------------------------------------
 # wandb setup
@@ -41,33 +26,34 @@ python -c 'from nanochat.dataset import list_parquet_files; list_parquet_files()
 #    `wandb login`
 # 2) Set the WANDB_RUN environment variable when running this script, e.g.:
 #    `WANDB_RUN=d26 bash speedrun.sh`
-if [ -z "$WANDB_RUN" ]; then
-    # by default use "dummy" : it's handled as a special case, skips logging to wandb
-    WANDB_RUN=dummy
-fi
+WANDB_RUN=${WANDB_RUN:-dummy}
 
 # -----------------------------------------------------------------------------
 # Tokenizer
 
-# train the default 13,000-token vocabulary on ~2B characters of data
-python -m scripts.tok_train
+# train the default 32,768-token vocabulary on ~2B characters of data
+"$python" -m scripts.tok_train
 # evaluate the tokenizer (report compression ratio etc.)
-python -m scripts.tok_eval
+"$python" -m scripts.tok_eval
 
 # -----------------------------------------------------------------------------
 # Base model (pretraining)
 
 # d24 model (slightly undertrained to beat GPT-2 => decrease data:params ratio from compute optimal 10.5 (default) to 8)
-torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- --depth=24 --target-param-data-ratio=8 --device-batch-size=16 --fp8 --run=$WANDB_RUN
+"${torchrun[@]}" -m scripts.base_train --depth=24 --target-param-data-ratio=8 \
+    --device-batch-size=16 --fp8 --run="$WANDB_RUN" --model-tag="$model_tag" \
+    --eval-final-only --eval-tokens=$((80 * 524288))
+base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
 # evaluate the model: CORE metric, BPB on train/val, and draw samples
-torchrun --standalone --nproc_per_node=8 -m scripts.base_eval -- --device-batch-size=16
+"${torchrun[@]}" -m scripts.base_eval --device-batch-size=16 --model-tag="$model_tag" --step="$base_step"
 
 # -----------------------------------------------------------------------------
 # SFT (teach the model conversation special tokens, tool use, multiple choice)
 
 # run SFT and eval the model
-torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --run=$WANDB_RUN
-torchrun --standalone --nproc_per_node=8 -m scripts.chat_eval -- -i sft
+"${torchrun[@]}" -m scripts.chat_sft --run="$WANDB_RUN" --model-tag="$model_tag" --model-step="$base_step"
+sft_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" sft)
+"${torchrun[@]}" -m scripts.chat_eval -i sft --model-tag="$model_tag" --step="$sft_step"
 
 # chat with the model over CLI! Leave out the -p to chat interactively
 # python -m scripts.chat_cli -p "Why is the sky blue?"

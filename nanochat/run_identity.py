@@ -27,6 +27,7 @@ SOURCE_SUFFIXES = {".py"}
 SOURCE_ROOT_FILES = ("pyproject.toml",)
 SOURCE_ADDITIONAL_FILES = (
     "data/cli.py", "data/dataset_reader.py", "data/verifiable_tasks.py", "runs/4060.sh", "runs/4060.yaml",
+    "data/reasoning_corpus.py", "runs/reasoning_smoke.yaml", "runs/reasoning_pilot.yaml",
 )
 ENVIRONMENT_KEYS = (
     "CUDA_VISIBLE_DEVICES", "NANOCHAT_DTYPE", "NANOCHAT_RUN_ID", "NANOCHAT_ATTENTION_BACKEND",

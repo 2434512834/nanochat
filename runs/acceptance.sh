@@ -18,7 +18,7 @@ mkdir -p -- "$report_root"
 report_root=$(realpath -e -- "$report_root")
 report_dir=$(mktemp -d -- "$report_root/${mode#--}-XXXXXXXX")
 log="$report_dir/output.log"
-project_python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
+project_python="${NANOCHAT_4060_PYTHON:-${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python}"
 run_dir=
 stage=preflight
 reason='preflight failed; inspect output.log'
@@ -121,10 +121,15 @@ case "$mode" in
     --cpu)
         stage=cpu_regression
         reason='CPU pytest regression failed; inspect output.log'
-        targets=(tests data/tests)
+        [[ -x $project_python ]] || {
+            printf 'Project Python is not executable: %s\n' "$project_python" >&2
+            exit 2
+        }
+        targets=(tests data/tests data/data_auditor/tests)
         if (( $# )); then targets=("$@"); fi
         command_description="pytest -q ${targets[*]}"
-        CUDA_VISIBLE_DEVICES='' "$project_python" -m pytest -q "${targets[@]}"
+        CUDA_VISIBLE_DEVICES='' PYTHONPATH="$PWD/data:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+            "$project_python" -m pytest -q "${targets[@]}"
         ;;
     --gpu)
         stage=gpu_smoke

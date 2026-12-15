@@ -110,13 +110,13 @@ def test_packing_restore_rejects_invalid_buffer_values(tokenizer):
     row = {"messages": [{"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}]}
     packer = ConversationPacker([row], tokenizer.render_conversation, tokenizer.get_bos_token_id(),
                                 32, 1, vocab_size=tokenizer.get_vocab_size())
-    ids, mask = tokenizer.render_conversation(row)
+    ids, mask, regions = protocol.render_supervised_conversation(tokenizer, row)
     state = packer.state_dict()
-    state["buffer"] = [(0, 0, list(ids), list(mask))]
+    state["buffer"] = [(0, 0, list(ids), list(mask), list(regions))]
     packer.load_state_dict(state)
-    for index, invalid in ((2, tokenizer.get_vocab_size()), (3, 2)):
+    for index, invalid in ((2, tokenizer.get_vocab_size()), (3, 2), (4, 10_000)):
         corrupted = copy.deepcopy(state)
         corrupted["buffer"][0][index][-1] = invalid
-        with pytest.raises(ValueError, match="IDs or supervision mask"):
+        with pytest.raises(ValueError, match="IDs, supervision mask or regions"):
             packer.load_state_dict(corrupted)
     assert packer.buffer == state["buffer"]

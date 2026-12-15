@@ -1,0 +1,17 @@
+device: cuda
+compute_dtype: bfloat16
+seed: 42
+depth: 2
+aspect_ratio: 64
+head_dim: 32
+ffn_hidden_dim: 384
+context: 1024
+vocab_size: 13000
+batch_size: 1
+base_steps: 3
+sft_steps: 2
+sft_accumulation: 2
+eval_tokens: 8192
+max_new_tokens: 256
+tokenizer_max_chars: 2000000
+answer_weights: [2.0]

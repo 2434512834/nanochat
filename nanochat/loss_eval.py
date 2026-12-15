@@ -5,6 +5,8 @@ import math
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES
+from nanochat.supervised_loss import count_target_regions, regional_metrics, sum_region_losses
 
 
 def _require_finite_scored_losses(losses, label):
@@ -114,8 +116,8 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
                                    reset_document_positions=True)
                 else:
                     loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
-                loss2d = loss2d.view(-1)
-                targets = y.view(-1)
+                loss2d = loss2d.reshape(-1)
+                targets = y.reshape(-1)
                 valid = targets >= 0
                 safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
                 byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
@@ -150,7 +152,8 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
 
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
-                         reset_document_positions=False, task_for_index=None, should_stop=None):
+                         reset_document_positions=False, task_for_index=None, should_stop=None,
+                         region_weights=None):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
     A local rank may have no examples. Input and scoring failures are shared
@@ -168,6 +171,9 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     _synchronize_eval_error(setup_error, "SFT evaluation setup failed", steps=steps)
     nats = torch.zeros(3, dtype=torch.float64, device=device)
     counts = torch.zeros(5, dtype=torch.int64, device=device)
+    if region_weights is not None:
+        region_sums = torch.zeros(len(REGION_NAMES), dtype=torch.float64, device=device)
+        region_counts = torch.zeros(len(REGION_NAMES), dtype=torch.int64, device=device)
     local_example_ids = set()
     local_exposure_verified = True
     local_answer_mask_verified = True
@@ -181,7 +187,10 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             batch = next(batch_iter, end_of_batches)
             exhausted = batch is end_of_batches
             if not exhausted:
-                if len(batch) == 5:
+                regions = None
+                if len(batch) == 6 and region_weights is not None:
+                    x, y, exposures, document_ids, answer_mask, regions = batch
+                elif len(batch) == 5:
                     x, y, exposures, document_ids, answer_mask = batch
                 elif len(batch) == 4:
                     x, y, exposures, document_ids = batch
@@ -192,6 +201,13 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 else:
                     raise ValueError("SFT evaluation batches require targets and document IDs.")
                 _validate_eval_batch_tensors(x, y, document_ids)
+                if region_weights is not None:
+                    if (not torch.is_tensor(regions) or regions.dtype != torch.int64 or regions.shape != y.shape
+                            or ((regions < 0) | (regions >= len(REGION_NAMES))).any()
+                            or not torch.equal(regions.ne(REGION_IDS["ignore"]), y.ne(-1))):
+                        raise ValueError("SFT evaluation region IDs do not align with supervised targets")
+                    if answer_mask is None or not torch.equal(answer_mask, regions.eq(REGION_IDS["answer"])):
+                        raise ValueError("SFT evaluation answer mask does not match answer regions")
                 if answer_mask is None:
                     local_answer_mask_verified = False
                 elif (not torch.is_tensor(answer_mask) or answer_mask.dtype != torch.bool
@@ -255,12 +271,18 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 counts[3] += (logits[stop_targets].argmax(dim=-1) == assistant_end_id).sum()
                 if answer_mask is not None:
                     counts[4] += answer_mask.sum(dtype=torch.int64)
+                if region_weights is not None:
+                    region_sums += sum_region_losses(losses.to(torch.float64), regions)
+                    region_counts += count_target_regions(regions)
         except Exception as error:
             batch_error = error
         _synchronize_eval_error(batch_error, f"SFT batch {batch_index} scoring failed")
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.all_reduce(nats, op=dist.ReduceOp.SUM)
         dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        if region_weights is not None:
+            dist.all_reduce(region_sums, op=dist.ReduceOp.SUM)
+            dist.all_reduce(region_counts, op=dist.ReduceOp.SUM)
         per_rank = [None] * dist.get_world_size()
         dist.all_gather_object(per_rank, (local_example_ids, local_exposure_verified,
                                           local_answer_mask_verified))
@@ -278,7 +300,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         int(value) for value in counts.tolist())
     if bytes_total <= 0 or targets_total <= 0:
         raise ValueError("SFT evaluation has zero valid target bytes or supervised targets across all ranks.")
-    return {
+    metrics = {
         "bpb": float(nats[0].item() / (math.log(2) * bytes_total)),
         "target_ce": float(nats[1].item() / targets_total),
         "assistant_end_accuracy": (stop_correct / stop_total if stop_total else None),
@@ -296,3 +318,6 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             if answer_mask_verified and answer_total else None
         ),
     }
+    if region_weights is not None:
+        metrics.update(regional_metrics(region_counts.tolist(), region_sums.tolist(), region_weights))
+    return metrics

@@ -23,6 +23,9 @@ from nanochat.context_policy import resolve_context_policy
 from nanochat.generation_config import validate_sampling_config
 
 _FLOAT32_INFO = torch.finfo(torch.float32)
+# A gap that overflows FP32 centering cannot contribute below this
+# temperature: its scaled magnitude exceeds 128 and exp(-128) is zero in FP32.
+_FLOAT32_CENTERING_TEMPERATURE = _FLOAT32_INFO.max / 128
 
 # -----------------------------------------------------------------------------
 class KVCache:
@@ -146,9 +149,10 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     candidate_ids, candidate_logits = sampling_candidates(logits, top_k)
     scaling_logits = candidate_logits
     scaling_temperature = temperature
-    if temperature < _FLOAT32_INFO.tiny or temperature > _FLOAT32_INFO.max:
-        # Python accepts temperatures outside FP32's range. Use FP64 only for
-        # those rare requests so scaling cannot turn 0/0 or -inf/inf into NaN.
+    if temperature < _FLOAT32_INFO.tiny or temperature > _FLOAT32_CENTERING_TEMPERATURE:
+        # Very small temperatures can underflow during scaling. At very high
+        # temperatures even an FP32-overflowing logit gap can have nonzero
+        # probability, so promote the logits before centering.
         # MPS lacks FP64 kernels; its exceptional path computes probabilities
         # on CPU and returns them to the sampling device below.
         scaling_logits = candidate_logits.to(

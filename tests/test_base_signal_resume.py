@@ -169,6 +169,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     checkpoint_dir = base_dir / "base_checkpoints" / "signal-test"
     assert sorted(path.name for path in checkpoint_dir.glob("meta_*.json")) == ["meta_000001.json"]
     first_metadata = json.loads((checkpoint_dir / "meta_000001.json").read_text(encoding="utf-8"))
+    assert first_metadata["checkpoint_saved_wall_time"] > 0
     assert first_metadata["optimization_run"]["status"] == "signal_stopped"
     assert first_metadata["training_schedule"]["num_iterations"] == 2
     assert first_metadata["training_policy"]["max_grad_norm"] == 0.1
@@ -279,12 +280,13 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
         "--embedding-precision=C", "--device-batch-size=1",
         "--total-batch-size=8", "--num-iterations=1", "--packing-buffer-size=4",
-        "--eval-every=1", "--eval-tokens=8", "--core-metric-every=-1",
+        "--eval-every=1", "--eval-final-only", "--eval-tokens=8", "--core-metric-every=-1",
         "--sample-every=-1", "--save-every=-1", "--model-tag=terminal-test",
         f"--dataset-path={dataset_dir}",
     ]
     interrupted = _run_training(args, base_dir=base_dir, send_signal=True)
     assert interrupted.returncode == 0, interrupted.stdout + interrupted.stderr
+    assert "Validation bpb:" not in interrupted.stdout
     checkpoint_dir = base_dir / "base_checkpoints" / "terminal-test"
     metadata_path = checkpoint_dir / "meta_000001.json"
     interrupted_meta = json.loads(metadata_path.read_text())
@@ -292,6 +294,7 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
     assert not interrupted_meta["optimization_run"]["final_evaluation_complete"]
     original_files = {path.name: path.read_bytes() for path in checkpoint_dir.glob("*000001*.pt")}
     interrupted_labels = json.loads((checkpoint_dir / "labels.json").read_text())
+    assert "best" not in interrupted_labels
 
     # Dataset path and disabled CORE must be inherited before offline preflight.
     resume_args = ["--device-type=cpu", "--attention-backend=sdpa",
@@ -300,6 +303,7 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert resumed.stdout.count("Validation bpb:") == 1
     completed_meta = json.loads(metadata_path.read_text())
+    assert completed_meta["user_config"]["eval_final_only"]
     assert completed_meta["checkpoint_id"] == interrupted_meta["checkpoint_id"]
     assert completed_meta["checkpoint_manifest"] == interrupted_meta["checkpoint_manifest"]
     assert completed_meta["run_identity"] == interrupted_meta["run_identity"]
@@ -315,7 +319,7 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
     # Repeating a completed terminal resume must not consume evaluation RNG or
     # mutate metadata. Replay labels after a crash between metadata completion
     # and label publication, including an improved best candidate.
-    interrupted_labels["best"]["value"] = completed_meta["val_bpb"] + 1.0
+    interrupted_labels["best"] = {**labels["best"], "value": completed_meta["val_bpb"] + 1.0}
     (checkpoint_dir / "labels.json").write_text(json.dumps(interrupted_labels))
     completed_bytes = metadata_path.read_bytes()
     again = _run_training(resume_args, base_dir=base_dir, send_signal=False, offline=True)

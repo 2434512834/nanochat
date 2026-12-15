@@ -19,6 +19,7 @@ from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
 from nanochat.training_config import base_batch_lr_scale
 from scripts.chat_sft_core import ConversationPacker, lr_multiplier
 from scripts.sft_admission import combine_admission_plans, prepare_examples
+from nanochat.reasoning.protocol import REGION_IDS
 
 
 def _model(tokenizer=None):
@@ -169,7 +170,7 @@ def test_admission_recomputes_logical_fingerprint_even_if_file_checksum_is_updat
     store.close()
     connection = sqlite3.connect(path)
     connection.execute("UPDATE examples SET payload=? WHERE logical_id=0",
-                       (json.dumps([[[0, 2], [0, 1], 0], None]),))
+                       (json.dumps([[[0, 2], [0, 1], [REGION_IDS["ignore"], REGION_IDS["general"]], 0], None]),))
     connection.commit()
     connection.close()
     manifest_path = directory / "manifest.json"
@@ -197,7 +198,7 @@ def test_admission_never_reads_wal_rows_outside_verified_main_database(tmp_path)
     try:
         before = path.stat()
         writer.execute("UPDATE examples SET payload=? WHERE logical_id=0",
-                       (json.dumps([[[0, 2], [0, 1], 0], None]),))
+                       (json.dumps([[[0, 2], [0, 1], [REGION_IDS["ignore"], REGION_IDS["general"]], 0], None]),))
         writer.commit()
         after = path.stat()
         assert (before.st_ino, before.st_size, before.st_mtime_ns) == (

@@ -68,6 +68,16 @@ def test_bpb_passes_document_boundaries_to_model():
     assert model.seen_position_reset
 
 
+def test_bpb_accepts_noncontiguous_targets_and_token_losses():
+    model = _ConstantLossModel()
+    targets = torch.tensor([[1, 2], [1, -1], [2, 1]]).t()
+    inputs = targets.clamp_min(0)
+    assert not targets.is_contiguous()
+    assert not torch.ones_like(targets).is_contiguous()
+    result = evaluate_bpb(model, [(inputs, targets)], 1, torch.tensor([0, 1, 2]))
+    assert result == pytest.approx(5 / (7 * math.log(2)))
+
+
 def test_bpb_ignores_nonfinite_unscored_loss_but_rejects_scored_loss():
     class Model(_ConstantLossModel):
         def __init__(self, scored_nan):

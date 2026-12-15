@@ -1,0 +1,32 @@
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+from scripts.reasoning_run import check_pretrain_overlap, read_config, require_finite
+
+
+def test_smoke_and_pilot_use_the_config_loader():
+    root = Path(__file__).resolve().parents[1]
+    smoke = read_config(root / "runs" / "reasoning_smoke.yaml")
+    pilot = read_config(root / "runs" / "reasoning_pilot.yaml")
+    assert smoke.sft_steps < pilot.sft_steps
+    assert smoke.vocab_size == 13000
+    assert smoke.answer_weights == (2.0,)
+    assert pilot.answer_weights == (2.0, 4.0)
+
+
+def test_heldout_exact_match_in_base_train_is_rejected(tmp_path):
+    path = tmp_path / "train.parquet"
+    pq.write_table(pa.table({"text": ["你好世界", "给 １２ 支铅笔加上 ８ 支"]}), path)
+    check_pretrain_overlap([path], [{"sample_id": "ok", "prompt": "给12支铅笔减去8支"}])
+    with pytest.raises(ValueError, match="heldout"):
+        check_pretrain_overlap([path], [{"sample_id": "heldout", "prompt": "给 12 支铅笔加上 8 支"}])
+
+
+def test_finite_gate_reports_nested_optimizer_state():
+    require_finite({"weights": torch.tensor([1.0]), "step": 2}, "checkpoint")
+    with pytest.raises(ValueError, match="checkpoint/state/0/moment"):
+        require_finite({"state": [{"moment": torch.tensor([float("nan")])}]}, "checkpoint")

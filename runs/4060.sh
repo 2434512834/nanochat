@@ -79,13 +79,11 @@ try:
     paths = (data["source_dir"], data["parquet_output_dir"])
     if any(not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value for value in paths):
         raise ValueError("dataset paths must be nonempty, single-line strings")
-    sizes = (tokenizer["vocab_size"], tokenizer["max_chars"], model["depth"],
+    sizes = (tokenizer.get("vocab_size", DEFAULT_VOCAB_SIZE), tokenizer["max_chars"], model["depth"],
              model["aspect_ratio"], model["head_dim"], model["context"], evaluation["tokens"])
     if any(type(value) is not int or value <= 0 for value in sizes):
         raise ValueError("token and model sizes must be positive integers")
     vocab, max_chars, depth, aspect, head, context, eval_tokens = sizes
-    if vocab != DEFAULT_VOCAB_SIZE:
-        raise ValueError(f"the 4060 preset requires a {DEFAULT_VOCAB_SIZE}-token vocabulary")
     if context < 2 or eval_tokens < context or eval_tokens % context:
         raise ValueError("evaluation tokens must be a multiple of the training context (at least 2)")
     attention, ffn = model["attention"], model["ffn_activation"]
@@ -381,14 +379,15 @@ for ((transition=0; transition<12; transition++)); do
                 --chatcore-every=-1 --save-every=2 --save-every-seconds=900 --run="${WANDB_RUN:-dummy}"
             ;;
         sft_eval)
-            report="$NANOCHAT_BASE_DIR/eval/sft_dev_step${action_step}.json"
+            report_id=$("$python" -c 'from uuid import uuid4; print(uuid4().hex)')
+            report="$NANOCHAT_BASE_DIR/eval/sft_dev_step${action_step}_${report_id}.json"
             stage "Run diagnostic Chinese development suite on SFT step $action_step"
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=sft_eval --gpus=1 -- "$python" -m scripts.fixed_eval \
                 "${gpu_args[@]}" --source=sft --step="$action_step" \
                 --suite="$suite" --suite-sha256="$suite_sha" --train-dataset-dir="$parquet_dir" \
                 "${split_audit_args[@]}" \
-                --max-new-tokens=64 --tools=off --output="$report" --overwrite
+                --max-new-tokens=64 --tools=off --output="$report"
             "$python" -m scripts.campaign record-eval --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=sft_eval --report="$report"
             ;;
@@ -405,15 +404,17 @@ for ((transition=0; transition<12; transition++)); do
     esac
 done
 [[ $action == done ]] || fail 'Campaign exceeded its bounded transition count.'
+sft_step=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["checkpoints"]["sft"]["step"])' \
+    "$NANOCHAT_BASE_DIR/acceptance.json")
 
 if [[ ${PUBLIC_EVAL:-0} == 1 ]]; then
     stage 'Run optional public BASE and chat benchmarks'
     "$python" -m scripts.base_eval "${gpu_args[@]}" --step="$base_steps" --eval=core,sample \
         --dataset-path="$parquet_dir" --device-batch-size=1 --split-tokens="$eval_tokens"
-    "$python" -m scripts.chat_eval "${gpu_args[@]}" --source=sft --batch-size=1
+    "$python" -m scripts.chat_eval "${gpu_args[@]}" --source=sft --step="$sft_step" --batch-size=1
 fi
 
 stage "Run inference from final SFT"
-"$python" -m scripts.chat_cli "${gpu_args[@]}" --source=sft --prompt="$inference_prompt"
+"$python" -m scripts.chat_cli "${gpu_args[@]}" --source=sft --step="$sft_step" --prompt="$inference_prompt"
 stage "4060 workflow complete. Logs and checkpoints: $NANOCHAT_BASE_DIR"
 

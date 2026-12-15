@@ -20,7 +20,7 @@ from filelock import FileLock, Timeout
 from nanochat.chat_protocol import require_training_chat_binding
 from nanochat.checkpoint_manager import (
     CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
-    load_optimizer_checkpoint,
+    load_optimizer_checkpoint, quarantine_rejected_checkpoint,
 )
 from nanochat.common import resolve_precision_policy
 from scripts.chat_sft_core import validate_sft_final_eval_report, validate_training_rng_snapshot
@@ -357,6 +357,21 @@ class Campaign:
         if initial.get("source_checkpoint_id") != base["checkpoint_id"]:
             raise CampaignError("SFT source checkpoint ID differs from the completed Base checkpoint")
 
+    def _quarantine_newer_checkpoints(self, phase, checkpoint):
+        if checkpoint is None:
+            return
+        for item in checkpoint["rejected_newer_steps"]:
+            archive = quarantine_rejected_checkpoint(
+                checkpoint["directory"], item["step"], reason=item["reason"],
+                fallback_step=checkpoint["step"], fallback_id=checkpoint["checkpoint_id"],
+                run_id=self.manifest["run_id"],
+            )
+            self.manifest.setdefault("quarantined_checkpoints", []).append({
+                **item, "phase": phase, "path": str(archive.relative_to(self.root)),
+                "resumed_from_step": checkpoint["step"],
+            })
+            self._save()
+
     def _validate_report(self, stage, record, checkpoint):
         path = self.root / record["path"]
         if not path.is_file() or _digest(path) != record["sha256"]:
@@ -643,6 +658,7 @@ class Campaign:
             if cap - used <= 360.0 * gpu_count:
                 raise CampaignError("insufficient campaign GPU budget for SFT reserve and first step")
             limit = (cap - used) / gpu_count - 1.0
+        self._quarantine_newer_checkpoints("sft", sft)
         self.manifest["sft_seed_base_eval_gpu_seconds"] = self._external_gpu_seconds("base_eval")
         attempt_id = self._start_gpu_attempt(
             "sft", gpu_count, sft["checkpoint_id"] if sft else base["checkpoint_id"],
@@ -669,6 +685,7 @@ class Campaign:
             if cap - used <= minimum_gpu_seconds + gpu_count:
                 raise CampaignError("insufficient campaign GPU budget for another Base step and save")
             limit = (cap - used) / gpu_count - 1.0
+        self._quarantine_newer_checkpoints("base", base)
         attempt_id = self._start_gpu_attempt(
             "base", gpu_count, base["checkpoint_id"] if base else None,
             worker_pid, used=used,
@@ -749,7 +766,8 @@ class Campaign:
         for stage, source in (("base_eval", base), ("sft_eval", sft)):
             current = self.manifest["stages"][stage]
             if current.get("status") == "completed" and "report" in current and source is not None:
-                if self._validate_report(stage, current["report"], source):
+                if (current.get("checkpoint_id", source["checkpoint_id"]) == source["checkpoint_id"]
+                        and self._validate_report(stage, current["report"], source)):
                     continue
             self.manifest["stages"][stage] = {"status": "pending"}
         self._save()

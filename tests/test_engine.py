@@ -798,6 +798,22 @@ def test_extreme_temperature_keeps_ties_and_masked_probabilities_valid(monkeypat
     assert sampled[1].item() == 0
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_high_temperature_preserves_mass_across_an_overflowing_fp32_gap(monkeypatch, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    temperature = 3e38
+    logits = torch.tensor([[3e38, -3e38, -torch.inf]], device=device)
+    expected = ((logits.double() - logits.double().amax(dim=-1, keepdim=True)) / temperature).softmax(dim=-1)
+
+    def sample(probabilities, *, num_samples, generator):
+        torch.testing.assert_close(probabilities.double(), expected)
+        return probabilities.argmax(dim=-1, keepdim=True)
+
+    monkeypatch.setattr(engine_module.torch, "multinomial", sample)
+    engine_module.sample_next_token(logits, None, temperature, top_k=0)
+
+
 @pytest.mark.parametrize("temperature", [0.6, 1., 1e-20, 1e20])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_ordinary_temperature_preserves_fp32_probabilities_and_seeded_sample(monkeypatch, temperature, device):

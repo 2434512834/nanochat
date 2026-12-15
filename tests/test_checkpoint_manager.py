@@ -51,6 +51,28 @@ def save(directory, step, tokenizer, *, optimizer=None, weights=None):
     checkpoint_manager.save_checkpoint(directory, step, weights, optimizer, metadata, tokenizer=tokenizer)
 
 
+def test_checkpoint_summary_reads_bound_groups_without_modifying_checkpoint(tmp_path):
+    from scripts.inspect_checkpoint import summarize_checkpoint
+
+    tokenizer = make_tokenizer()
+    directory = tmp_path / "base_checkpoints" / "test"
+    config = small_config(tokenizer)
+    model = GPT(config)
+    optimizer = model.setup_optimizer()
+    optimizer.param_groups[0]["lr"] *= 0.25
+    save(directory, 2, tokenizer, optimizer=optimizer.state_dict(), weights=model.state_dict())
+    before = {path: path.stat().st_mtime_ns for path in directory.rglob("*")}
+    report = summarize_checkpoint(tmp_path, "base", "test", 2)
+    assert report["tokenizer_sha256"] == checkpoint_manager.tokenizer_sha256(tokenizer)
+    assert report["model_parameters"] == model.num_scaling_params()["total"]
+    assert report["global_step"] == 2 and report["stage"] == "base"
+    assert report["optimizer_type"] == ["adamw", "muon"]
+    group = report["learning_rate_groups"][0]
+    assert group["saved_lr"] == group["initial_lr"] * 0.25
+    assert report["validation_metrics"] is None
+    assert {path: path.stat().st_mtime_ns for path in directory.rglob("*")} == before
+
+
 def test_checkpoint_labels_share_verified_steps_without_removing_history(tmp_path):
     tokenizer = make_tokenizer()
     metric = {"name": "val_bpb", "value": 1.0, "direction": "min",

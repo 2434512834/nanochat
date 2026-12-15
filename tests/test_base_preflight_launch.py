@@ -124,6 +124,7 @@ def test_stale_or_mixed_recommendation_is_rejected(report, change):
     ["--attention-b", "fa3"], ["--fp8"], ["--resume-from-step=4"],
     ["--no-independent-documents"], ["--train-profile-dir=/tmp/trace"],
     ["--max-grad-norm=100"],
+    ["--ffn-hidden-dim", "256"], ["--ffn-activation=swiglu"], ["--ffn-h", "256"],
 ])
 def test_extra_args_cannot_override_probed_configuration(report, extra):
     with pytest.raises(ValueError, match="override or bypass"):

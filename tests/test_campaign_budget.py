@@ -265,6 +265,37 @@ def test_command_wrapper_forwards_stop_before_killing_child(tmp_path, monkeypatc
         assert campaign.manifest["external_evaluations"][0]["status"] == "failed"
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="requires POSIX hangup")
+def test_command_wrapper_translates_hangup_and_settles_ledger(tmp_path, monkeypatch):
+    campaign = _campaign(tmp_path, monkeypatch, cap=None)
+    previous = signal.getsignal(signal.SIGHUP)
+    sent = []
+
+    class Child:
+        pid = 987654
+        done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def wait(self, timeout=None):
+            if not sent:
+                signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)
+            self.done = True
+            return 0
+
+    child = Child()
+    monkeypatch.setattr(campaign_script.subprocess, "Popen", lambda *_args, **_kwargs: child)
+    monkeypatch.setattr(campaign_script.os, "killpg", lambda pid, signum: sent.append((pid, signum)))
+    args = SimpleNamespace(run_dir=campaign.root, stage="base_eval", gpus=1,
+                           program=[sys.executable, "-c", "pass"])
+    assert _run_charged(args) == 128 + signal.SIGHUP
+    assert sent == [(child.pid, signal.SIGTERM)]
+    assert child.done
+    assert signal.getsignal(signal.SIGHUP) == previous
+    assert campaign.load()["external_evaluations"][0]["status"] == "failed"
+
+
 @pytest.mark.parametrize("interrupt_at", ["spawn", "register"])
 def test_command_wrapper_forwards_stop_during_startup(tmp_path, monkeypatch, interrupt_at):
     campaign = _campaign(tmp_path, monkeypatch, cap=None)
