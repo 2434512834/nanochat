@@ -169,6 +169,7 @@ def main(argv=None):
                             "runtime_max_len": context_policy.runtime_max_len},
                 "scoring": {
                     "rules_version": SCORING_RULES_VERSION,
+                    "answer_projection": "assistant_text",
                     "legacy_exact_v1": "Unicode NFC and outer whitespace trim",
                     "legacy_numeric_last_v1": "last decimal number in completion",
                     "literal_v2": "raw string equality",

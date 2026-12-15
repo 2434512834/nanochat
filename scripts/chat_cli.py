@@ -24,11 +24,14 @@ def main(argv=None):
     parser.add_argument("-s", "--step", type=int, help="Step to load")
     parser.add_argument("--allow-unverified-tokenizer", action="store_true",
                         help="Allow a legacy checkpoint with no verified tokenizer binding")
-    parser.add_argument("-p", "--prompt", default="", help="Prompt the model, get a single response back")
+    parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    one_shot = args.prompt is not None
+    if one_shot and not args.prompt.strip():
+        parser.error("--prompt must contain nonempty text")
     try:
         generation = resolve_generation_config(args, defaults=CLI_GENERATION_DEFAULTS)
     except (OSError, ValueError) as error:
@@ -41,18 +44,20 @@ def main(argv=None):
         attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
     )
     engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
-    history_assistant_end = tokenizer.encode_special("<|assistant_end|>")
+    # Interactive history needs a synthetic end marker for a length-limited reply.
+    generation_budget = generation.max_new_tokens + (0 if one_shot else 1)
     generation_kwargs = generation.engine_kwargs()
     print("Generation settings " + json.dumps(generation.as_dict(), sort_keys=True), file=sys.stderr)
-    print("\nNanoChat Interactive Mode")
-    print("-" * 50)
-    print("Type 'quit' or 'exit' to end the conversation")
-    print("Type 'clear' to start a new conversation")
-    print("-" * 50)
+    if not one_shot:
+        print("\nNanoChat Interactive Mode")
+        print("-" * 50)
+        print("Type 'quit' or 'exit' to end the conversation")
+        print("Type 'clear' to start a new conversation")
+        print("-" * 50)
 
     conversation_tokens = None
     while True:
-        if args.prompt:
+        if one_shot:
             user_input = args.prompt
         else:
             try:
@@ -60,32 +65,28 @@ def main(argv=None):
             except (EOFError, KeyboardInterrupt):
                 print("\nGoodbye!")
                 break
-        command = user_input.lower()
-        if command in ("quit", "exit"):
-            print("Goodbye!")
-            break
-        if command == "clear":
-            conversation_tokens = None
-            print("Conversation cleared.")
-            if args.prompt:
+            command = user_input.lower()
+            if command in ("quit", "exit"):
+                print("Goodbye!")
                 break
-            continue
-        if not user_input:
-            continue
+            if command == "clear":
+                conversation_tokens = None
+                print("Conversation cleared.")
+                continue
+            if not user_input:
+                continue
 
         try:
             # Build the next turn separately so a refused request cannot corrupt history.
             candidate_tokens = tokenizer.render_next_turn(
                 user_input, history_tokens=conversation_tokens, system_text=args.system,
             )
-            # Leave room for a synthetic history boundary after a length-limited reply.
-            engine.context_policy.check_request(
-                len(candidate_tokens), generation.max_new_tokens + 1, model=model,
-            )
+            engine.context_policy.check_request(len(candidate_tokens), generation_budget, model=model)
         except ValueError as error:
-            print(f"Request rejected: {error}. Use 'clear' or a smaller --max-new-tokens.")
-            if args.prompt:
+            if one_shot:
+                print(f"Request rejected: {error}")
                 return 2
+            print(f"Request rejected: {error}. Use 'clear' or a smaller --max-new-tokens.")
             continue
 
         print("\nAssistant: ", end="", flush=True)
@@ -108,15 +109,16 @@ def main(argv=None):
                     print("\n".join(displayed_results), end="", flush=True)
         except ValueError as error:
             print(f"\nRequest rejected: {error}")
-            if args.prompt:
+            if one_shot:
                 return 2
             continue
         print()
+        if one_shot:
+            break
         # Replay the original model and tool tokens. The synthetic ending belongs
         # to history separately from the actual EOS/BOS stored on the response.
+        history_assistant_end = tokenizer.encode_special("<|assistant_end|>")
         conversation_tokens = [*candidate_tokens, *response.history_token_ids, history_assistant_end]
-        if args.prompt:
-            break
     return 0
 
 

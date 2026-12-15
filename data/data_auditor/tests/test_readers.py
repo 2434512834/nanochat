@@ -1,3 +1,5 @@
+import csv
+from contextlib import closing
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
@@ -143,6 +145,18 @@ def test_csv_preserves_multiline_cells_and_reports_physical_start(tmp_path):
     assert records[2].raw == {'question': 'last', 'answer': ''}
     path.write_bytes(b'')
     assert list(_records(path, 'csv')) == []
+
+
+def test_csv_keeps_long_fields_and_restores_the_global_field_limit(tmp_path):
+    field = "你" * 131073
+    path = tmp_path / "long.csv"
+    path.write_text(f'text\n"{field}"\nnext\n', encoding="utf-8")
+    previous_limit = csv.field_size_limit()
+    with closing(_records(path, "csv")) as records:
+        first = next(records)
+        assert first.raw == {"text": field}
+        assert csv.field_size_limit() == previous_limit
+        assert next(records).raw == {"text": "next"}
 
 
 def test_csv_custom_columns_and_non_utf8_encoding(tmp_path):

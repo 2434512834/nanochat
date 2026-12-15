@@ -16,7 +16,8 @@ def test_valid_sampling_groups_use_all_requested_samples(num_samples, device_bat
 @pytest.mark.parametrize(("num_samples", "device_batch_size", "message"), [
     (10, 8, "divisible"),
     (4, 8, "divisible"),
-    (0, 8, "positive"),
+    (0, 8, "at least 2"),
+    (1, 1, "at least 2"),
     (8, 0, "positive"),
 ])
 def test_invalid_sampling_groups_fail_before_training(num_samples, device_batch_size, message):

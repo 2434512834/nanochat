@@ -39,12 +39,13 @@ from nanochat.dataloader import (
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
-from nanochat.dataset import add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
+from nanochat.dataset import BASE_VALIDATION_PROTOCOL, add_dataset_path_argument, fingerprint_base_validation
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, print_banner,
                              get_base_dir, autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import (
+    finalize_base_checkpoint,
     load_checkpoint_with_tokenizer,
     load_optimizer_checkpoint,
     model_config_from_checkpoint,
@@ -147,7 +148,7 @@ parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning ra
 parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
 parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
 parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
-parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
+parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")
 parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
@@ -268,7 +269,10 @@ try:
     launch_world_size = validate_distributed_launch(os.environ, device_type)
 except ValueError as error:
     parser.error(str(error))
-if offline_enabled():
+def check_offline_resources():
+    """Check the effective run configuration, including inherited resume options."""
+    if not offline_enabled():
+        return
     offline_base_dir = Path(get_base_dir())
     offline_checkpoint_dir = (offline_base_dir / "base_checkpoints"
                               / (args.model_tag or f"d{args.depth}"))
@@ -294,6 +298,10 @@ if offline_enabled():
         missing.append("dataset: specify --dataset-path or NANOCHAT_DATASET_DIR")
     if missing:
         parser.error("Offline resources are missing:\n" + "\n".join(missing))
+
+
+if args.resume_from_step < 0:
+    check_offline_resources()
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 try:
     precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
@@ -471,6 +479,7 @@ if resuming:
     if args.token_cache_dir is not None and args.token_cache_dir != saved_token_caches:
         parser.error("--token-cache-dir conflicts with the checkpoint data policy.")
     args.token_cache_dir = saved_token_caches
+    check_offline_resources()
 if args.token_cache_dir:
     data_directories = args.dataset_path or [os.environ.get("NANOCHAT_DATASET_DIR")]
     if not all(data_directories) or len(data_directories) != len(args.token_cache_dir):
@@ -897,6 +906,10 @@ if resuming:
         del optimizer_data
 optimizer.set_gradient_policy(args.max_grad_norm)
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
+optimizer_lr_policy = (
+    meta_data.get("optimizer_lr_policy", {"version": 1, "smear_lr": 0.2}) if resuming
+    else {"version": 2, "smear_scalar_lr_ratio": 0.4}
+)
 print0(f"Base optimizer peak learning rates: {optimizer_group_initial_lrs}")
 
 # -----------------------------------------------------------------------------
@@ -969,13 +982,12 @@ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     legacy_full_shard_sha256=args.legacy_full_shard_sha256,
 )
 
-def fingerprint_validation_files():
-    return fingerprint_parquet_files(get_parquet_paths("val", args.dataset_path))
-
 validation_status = [None]
 if master_process:
     try:
-        validation_status[0] = (fingerprint_validation_files(), None)
+        validation_status[0] = (fingerprint_base_validation(
+            args.dataset_path, checkpoint_metadata=meta_data if resuming else None,
+        ), None)
     except Exception as error:
         validation_status[0] = (None, f"{type(error).__name__}: {error}")
 if distributed:
@@ -983,12 +995,8 @@ if distributed:
 validation_data_fingerprint, validation_error = validation_status[0]
 if validation_error:
     raise ValueError(f"Cannot fingerprint Base validation data: {validation_error}")
-if resuming:
-    saved_validation_fingerprint = meta_data.get("validation_data_fingerprint")
-    if saved_validation_fingerprint is not None and saved_validation_fingerprint != validation_data_fingerprint:
-        raise ValueError("Base validation data bytes changed since the checkpoint.")
-    if saved_validation_fingerprint is None:
-        print0("Resuming an older Base checkpoint without a validation-data fingerprint.")
+if resuming and meta_data.get("validation_data_fingerprint") is None:
+    print0("Resuming an older Base checkpoint without a validation-data fingerprint.")
 
 exposure_audit = None
 if args.exposure_audit_dir:
@@ -1078,8 +1086,13 @@ def get_weight_decay(it):
 # Training loop
 
 # Loop state (variables updated by the training loop)
-validation_protocol = "finite-one-pass-v1"
+validation_protocol = BASE_VALIDATION_PROTOCOL
 legacy_validation = resuming and meta_data.get("validation_protocol") != validation_protocol
+# Preserve the old metric's identity if interrupted before the first v2
+# validation. The first v2 score then replaces the old best protocol.
+checkpoint_validation_protocol = meta_data.get("validation_protocol") if legacy_validation else validation_protocol
+checkpoint_validation_fingerprint = (meta_data.get("validation_data_fingerprint") if legacy_validation
+                                     else validation_data_fingerprint)
 validation_details = meta_data.get("validation_details") if resuming else None
 if not resuming:
     step = 0
@@ -1114,8 +1127,19 @@ DATA_METRIC_NAMES = (
 )
 
 first_step = step
+resume_terminal_work = bool(
+    resuming and step == num_iterations
+    and meta_data.get("optimization_run", {}).get("status") in ("signal_stopped", "budget_stopped")
+    and not meta_data.get("optimization_run", {}).get("terminal_work_complete", False)
+)
+final_evaluation_complete = bool(
+    resuming and meta_data.get("optimization_run", {}).get("final_evaluation_complete", False)
+)
 last_checkpoint_saved_step = step if resuming else None
 last_checkpoint_saved_at = time.monotonic()
+if resuming and step < num_iterations and meta_data.get("best_validation_metric") is not None:
+    # The checkpoint can commit before the atomic label update is published.
+    publish_checkpoint_labels(checkpoint_dir, step, best_metric=meta_data["best_validation_metric"])
 if resuming and args.save_every_seconds > 0:
     saved_wall_time = meta_data.get("checkpoint_saved_wall_time")
     if isinstance(saved_wall_time, (int, float)) and math.isfinite(saved_wall_time):
@@ -1307,7 +1331,7 @@ while True:
     # quality work is skipped because the hard campaign cap takes priority.
     # The checkpoint was written after all evaluations at this step. Repeating
     # them on resume could consume RNG and break continuation.
-    already_evaluated = resuming and step == first_step
+    already_evaluated = resuming and step == first_step and not resume_terminal_work
     eval_now = args.eval_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or step % args.eval_every == 0)
     val_improved = False
     flops_so_far = num_flops_per_token * total_batch_size * step
@@ -1347,6 +1371,8 @@ while True:
                         reset_document_positions=args.reset_document_positions, return_details=True,
                     )
                 val_bpb = validation_details["bpb"]
+                checkpoint_validation_protocol = validation_protocol
+                checkpoint_validation_fingerprint = validation_data_fingerprint
             finally:
                 val_loader.close()
                 model.train()
@@ -1372,6 +1398,8 @@ while True:
             "total_training_time": total_training_time,
             "val/bpb": val_bpb,
         })
+        if last_step:
+            final_evaluation_complete = True
 
     # once in a while: estimate the CORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
@@ -1423,6 +1451,16 @@ while True:
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if save_now:
         save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
+        best_validation_metric = {
+            "name": "val_bpb", "value": val_bpb, "direction": "min",
+            "protocol": {
+                "validation_protocol": validation_protocol,
+                "validation_data_fingerprint": validation_data_fingerprint,
+                "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
+                "reset_document_positions": args.reset_document_positions,
+                "tokenizer_sha256": tokenizer_sha256(tokenizer),
+            },
+        } if val_improved else None
         # x and y are already prefetched. Each rank saves the state that replays its current batch.
         if ddp_world_size > 1:
             dataloader_states = [None] * ddp_world_size if master_process else None
@@ -1450,10 +1488,10 @@ while True:
             { # metadata saved as json
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
-                "validation_data_fingerprint": validation_data_fingerprint,
-                "validation_protocol": (None if legacy_validation and validation_details is None
-                                        else validation_protocol),
+                "validation_data_fingerprint": checkpoint_validation_fingerprint,
+                "validation_protocol": checkpoint_validation_protocol,
                 "validation_details": validation_details,
+                "best_validation_metric": best_validation_metric,
                 "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
                 **model_config_binding,
                 "precision_policy": precision.as_dict(),
@@ -1461,6 +1499,7 @@ while True:
                 "model_init_seed": args.model_seed,
                 "base_lr_scale": batch_lr_scale,
                 "optimizer_group_initial_lrs": optimizer_group_initial_lrs,
+                "optimizer_lr_policy": optimizer_lr_policy,
                 "context_policy": {
                     "train_context_len": model.config.sequence_len,
                     "validated_context_len": None,
@@ -1480,6 +1519,7 @@ while True:
                     "status": run_status,
                     "eligible_for_full_schedule_ranking": bool(last_step and eval_now and val_bpb is not None),
                     "final_evaluation_complete": bool(last_step and eval_now and val_bpb is not None),
+                    "terminal_work_complete": bool(last_step and not budget_stopped and not signal_stopped),
                     "budget": (
                         budget_snapshot(run_status, reserve_save=True)
                         if budget_guard is not None else None
@@ -1522,16 +1562,7 @@ while True:
         )
         publish_checkpoint_labels(
             checkpoint_dir, step,
-            best_metric={
-                "name": "val_bpb", "value": val_bpb, "direction": "min",
-                "protocol": {
-                    "validation_protocol": validation_protocol,
-                    "validation_data_fingerprint": validation_data_fingerprint,
-                    "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
-                    "reset_document_positions": args.reset_document_positions,
-                    "tokenizer_sha256": tokenizer_sha256(tokenizer),
-                },
-            } if val_improved else None,
+            best_metric=best_validation_metric,
             replace_best_protocol=legacy_validation,
             final=bool(last_step and not budget_stopped and not signal_stopped),
         )
@@ -1545,6 +1576,53 @@ while True:
         log_run_event("checkpoint", step=step, checkpoint_dir=checkpoint_dir,
                       status=run_status)
         persist_budget_ledger(run_status)
+
+    # A terminal update may have been saved before its quality work ran. Finish
+    # only its metadata; the published model/optimizer files and ID stay intact.
+    if last_step and resuming and not save_now and not budget_stopped and not signal_stopped:
+        finalization_span = phase_profiler.start("checkpoint_finalize", step) if phase_profiler else None
+        if resume_terminal_work:
+            local_rng_state = {
+                "cpu": torch.get_rng_state().tolist(),
+                "cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
+            }
+            if distributed:
+                final_rng_states = [None] * ddp_world_size if master_process else None
+                dist.gather_object(local_rng_state, final_rng_states, dst=0)
+            else:
+                final_rng_states = [local_rng_state]
+            finalize_base_checkpoint(
+                checkpoint_dir, step, checkpoint_id=meta_data["checkpoint_id"],
+                evaluation={
+                    "val_bpb": val_bpb,
+                    "validation_data_fingerprint": checkpoint_validation_fingerprint,
+                    "validation_protocol": checkpoint_validation_protocol,
+                    "validation_details": validation_details,
+                },
+                loop_updates={"min_val_bpb": min_val_bpb, "torch_rng_states": final_rng_states},
+                final_evaluation_complete=final_evaluation_complete,
+                budget=budget_snapshot(run_status) if budget_guard is not None else None,
+                finalized_by=run_identity,
+            )
+        publish_checkpoint_labels(
+            checkpoint_dir, step,
+            best_metric={
+                "name": "val_bpb", "value": val_bpb, "direction": "min",
+                "protocol": {
+                    "validation_protocol": validation_protocol,
+                    "validation_data_fingerprint": validation_data_fingerprint,
+                    "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
+                    "reset_document_positions": args.reset_document_positions,
+                    "tokenizer_sha256": tokenizer_sha256(tokenizer),
+                },
+            } if val_improved or (final_evaluation_complete and not legacy_validation) else None,
+            replace_best_protocol=legacy_validation, final=True,
+        )
+        if finalization_span is not None:
+            phase_profiler.finish(finalization_span)
+        if resume_terminal_work:
+            log_run_event("checkpoint_finalized", step=step, checkpoint_dir=checkpoint_dir)
+            persist_budget_ledger(run_status)
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step or budget_stopped or signal_stopped:
@@ -1938,8 +2016,8 @@ if phase_profiler is not None:
         raise RuntimeError(f"Base phase profile summary failed: {profile_error[0]}")
 summary = {"step": step, "total_training_time": total_training_time}
 summary["optimization_run/status"] = run_status
-summary["optimization_run/eligible_for_full_schedule_ranking"] = run_status == "complete"
-summary["optimization_run/final_evaluation_complete"] = run_status == "complete"
+summary["optimization_run/eligible_for_full_schedule_ranking"] = run_status == "complete" and final_evaluation_complete
+summary["optimization_run/final_evaluation_complete"] = final_evaluation_complete
 if budget_guard is not None:
     summary["optimization_run/budget"] = {
         **budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped),
@@ -2010,6 +2088,7 @@ if distributed:
 if final_record_error[0]:
     raise RuntimeError(f"Base final run record write failed: {final_record_error[0]}")
 log_run_event("finished", step=step, status=run_status,
+              final_evaluation_complete=final_evaluation_complete,
               checkpoint_saved_this_launch=bool(save_now),
               attempt_updates=step - first_step,
               attempt_wall_seconds=time.monotonic() - launch_started,

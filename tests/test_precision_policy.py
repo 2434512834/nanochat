@@ -66,6 +66,20 @@ def test_explicit_model_dtype_controls_cache_and_muon_policy():
         optimizer.load_state_dict(state)
 
 
+def test_muon_bf16_momentum_can_warm_start_fp32_without_changing_precision_policy():
+    source = tiny_model("bfloat16").setup_optimizer()
+    target = tiny_model("float32").setup_optimizer()
+    source_group = next(group for group in source.param_groups if group["kind"] == "muon")
+    target_group_index = next(index for index, group in enumerate(target.param_groups) if group["kind"] == "muon")
+    source_param = source_group["params"][0]
+    momentum = torch.ones(len(source_group["params"]), *source_param.shape)
+    source.state[source_param]["momentum_buffer"] = momentum
+    target.load_state_dict(source.state_dict(), allow_muon_precision_change=True)
+    target_group = target.param_groups[target_group_index]
+    assert target_group["use_bf16"] is False
+    torch.testing.assert_close(target.state[target_group["params"][0]]["momentum_buffer"], momentum)
+
+
 def test_eval_linear_residency_preserves_logits_and_sensitive_parameters():
     model = tiny_model("bfloat16")
     inputs = torch.tensor([[1, 2, 3, 4]])

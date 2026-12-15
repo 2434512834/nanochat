@@ -41,6 +41,7 @@ def test_streaming_batches_keep_unicode_raw_history_and_provenance():
     chunks.append(parser.close())
     response = parser.response
     assert "".join(chunks) == response.content == answer + "B\ufffd"
+    assert response.content_token_ids == (*answer.encode(), 66, 0xe4)
     assert response.completion == answer + "<|python_start|>1<|python_end|><|output_start|>1<|output_end|>B\ufffd"
     assert response.raw_token_ids == tuple(tokens)
     assert response.history_token_ids == tuple(tokens[:-1])

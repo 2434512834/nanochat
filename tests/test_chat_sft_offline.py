@@ -70,6 +70,24 @@ def test_builtin_sft_dev_preflight_does_not_require_public_test_data(monkeypatch
     assert not any(issue.startswith("task ") and "/test:" in issue for issue in issues)
 
 
+def test_sft_offline_requires_warm_start_shards_only_at_matching_world_size(monkeypatch, tmp_path):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    checkpoint = tmp_path / "base_checkpoints" / "d1"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "meta_000001.json").write_text(json.dumps({
+        "checkpoint_format_version": 1,
+        "checkpoint_id": "0" * 32,
+        "step": 1,
+        "optimizer_ranks": [0, 1],
+    }), encoding="utf-8")
+    (checkpoint / "model_000001.pt").write_bytes(b"model exists")
+    changed = sft_offline_issues(**options(tmp_path, world_size=1, load_optimizer=True))
+    matching = sft_offline_issues(**options(tmp_path, world_size=2, load_optimizer=True))
+    assert not any("optim_000001_rank" in issue for issue in changed)
+    assert any("optim_000001_rank0.pt" in issue for issue in matching)
+    assert any("optim_000001_rank1.pt" in issue for issue in matching)
+
+
 def _gloo_sft_offline_worker(rank, init_file, result_dir):
     os.environ["NANOCHAT_OFFLINE"] = "1"
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)

@@ -250,7 +250,9 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 counts[0] += byte_lengths.sum()
                 counts[1] += valid.sum()
                 counts[2] += stop_targets.sum()
-                counts[3] += ((logits.argmax(dim=-1) == assistant_end_id) & stop_targets).sum()
+                # Only EOS targets contribute to this metric. Reducing the
+                # entire BxTxV tensor discards predictions at all other rows.
+                counts[3] += (logits[stop_targets].argmax(dim=-1) == assistant_end_id).sum()
                 if answer_mask is not None:
                     counts[4] += answer_mask.sum(dtype=torch.int64)
         except Exception as error:

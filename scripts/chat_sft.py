@@ -10,6 +10,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 """
 
 import gc
+import atexit
 import argparse
 import json
 import math
@@ -61,13 +62,19 @@ from data.verifiable_tasks import load_split as load_verifiable_split
 from nanochat.mix_calibration import (normalized_content_hash, summarize_content_exposures,
                                       weighted_index_map)
 from scripts.chat_sft_core import (
+    BOUNDED_WARMUP_POLICY, LEGACY_WARMUP_POLICY,
     ConversationPacker, OversizedConversationError, advance_early_stopping,
     capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
-    effective_token_scale, lr_multiplier, record_sft_event, resolve_sft_value, restore_training_rng,
+    effective_token_scale, lr_multiplier, scheduled_learning_rates,
+    record_sft_event, resolve_sft_value, restore_training_rng,
     split_task_holdout, supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
+from scripts.sft_admission import (
+    ADMITTED_LR_POLICY, LEGACY_LR_POLICY, STEP_LR_POLICY,
+    combine_admission_plans, prepare_examples,
+)
 from scripts.optimization_profile import (BudgetGuard, TrainingPhaseProfiler,
                                           write_phase_summary)
 
@@ -485,6 +492,14 @@ optimizer = model.setup_optimizer(
     weight_decay=0.0, adamw_weight_decay=args.adamw_weight_decay,
 )
 base_group_lrs = meta.get("optimizer_group_initial_lrs") if not resuming else None
+if (not resuming and base_group_lrs is None
+        and meta.get("optimizer_lr_policy", {}).get("version", 1) == 1):
+    # Historical Base used a fixed 0.2 for this group, including small batches.
+    # A new SFT run inherits that actual source peak, rather than pretending
+    # that the source had been trained with the corrected scalar-LR policy.
+    for group in optimizer.param_groups:
+        if any(param is orig_model.smear_lambda for param in group["params"]):
+            group["lr"] = 0.2
 if base_group_lrs is not None:
     if (not isinstance(base_group_lrs, list) or len(base_group_lrs) != len(optimizer.param_groups)
             or any(type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0 for lr in base_group_lrs)):
@@ -505,19 +520,35 @@ if base_group_lrs is not None:
 # A warm start transfers optimizer buffers. A resume retains the committed SFT policy.
 base_dir = get_base_dir()
 if not resuming and args.load_optimizer:
-    optimizer_data = load_optimizer_checkpoint(
-        meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=False,
-    )
-    if optimizer_data is not None:
+    saved_ranks = meta.get("optimizer_ranks", [])
+    if not saved_ranks:
+        print0("WARNING: Base checkpoint has no optimizer state, starting with fresh optimizer")
+    elif len(saved_ranks) != ddp_world_size:
+        print0(f"WARNING: Base optimizer has {len(saved_ranks)} rank shards for SFT world size "
+               f"{ddp_world_size}, starting with fresh optimizer")
+    else:
         sft_group_settings = [{key: value for key, value in group.items() if key != "params"}
                               for group in optimizer.param_groups]
-        optimizer.load_state_dict(optimizer_data)
+        optimizer_data = None
+        warm_start_error = None
+        try:
+            optimizer_data = load_optimizer_checkpoint(
+                meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=False,
+            )
+            if optimizer_data is None:
+                raise ValueError("expected Base optimizer shard is missing")
+            optimizer.load_state_dict(optimizer_data, allow_muon_precision_change=True)
+        except Exception as error:
+            warm_start_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
         del optimizer_data
+        warm_start_errors = [warm_start_error] if not ddp else [None] * ddp_world_size
+        if ddp:
+            dist.all_gather_object(warm_start_errors, warm_start_error)
+        if any(warm_start_errors):
+            raise ValueError("SFT optimizer warm start failed: " + "; ".join(filter(None, warm_start_errors)))
         for group, settings in zip(optimizer.param_groups, sft_group_settings):
             group.update(settings)
         print0("Loaded Base optimizer buffers and applied SFT group settings")
-    else:
-        print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
 optimizer.set_gradient_policy(args.max_grad_norm)
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
@@ -550,8 +581,8 @@ else:
     if master_process:
         try:
             smol_source.preflight_chat_fields()
-        except (OSError, ValueError, TypeError) as error:
-            admission_error[0] = str(error)
+        except Exception as error:
+            admission_error[0] = f"{type(error).__name__}: {error}"
     if ddp:
         dist.broadcast_object_list(admission_error, src=0)
     if admission_error[0] is not None:
@@ -744,6 +775,20 @@ resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256
 resume_config["compute_dtype"] = str(precision.dtype)
 resume_config["strict_fp32"] = precision.strict_fp32
 resume_config["tf32_enabled"] = precision.tf32_enabled
+lr_progress_policy = (
+    saved_sft_config.setdefault("lr_progress_policy", STEP_LR_POLICY if args.num_iterations > 0 else LEGACY_LR_POLICY)
+    if resuming else STEP_LR_POLICY if args.num_iterations > 0 else ADMITTED_LR_POLICY
+)
+if lr_progress_policy not in (STEP_LR_POLICY, LEGACY_LR_POLICY, ADMITTED_LR_POLICY):
+    raise ValueError("Unsupported SFT learning-rate progress policy")
+if (lr_progress_policy == STEP_LR_POLICY) != (args.num_iterations > 0):
+    raise ValueError("SFT learning-rate progress policy differs from its training horizon")
+resume_config["lr_progress_policy"] = lr_progress_policy
+lr_warmup_policy = (saved_sft_config.setdefault("lr_warmup_policy", LEGACY_WARMUP_POLICY)
+                    if resuming else BOUNDED_WARMUP_POLICY)
+if lr_warmup_policy not in (LEGACY_WARMUP_POLICY, BOUNDED_WARMUP_POLICY):
+    raise ValueError("Unsupported SFT warmup policy")
+resume_config["lr_warmup_policy"] = lr_warmup_policy
 if validation_partition is not None:
     resume_config["validation_partition"] = validation_partition
 resume_meta = meta.get("sft_resume") if resuming else None
@@ -914,6 +959,54 @@ def packed_answer_mask(split, packed):
 
 
 train_packer = build_packer("train")
+admission_store = None
+admission_plan = None
+lr_epoch_examples = len(train_dataset)
+if lr_progress_policy == ADMITTED_LR_POLICY:
+    admission_started = time.monotonic()
+    admission_error = None
+    try:
+        admission_store = prepare_examples(
+            train_packer, Path(base_dir) / "sft_admission",
+            {"data_fingerprint": data_fingerprint, "chat": chat_binding,
+             "max_sft_chars": args.max_sft_chars,
+             "mmlu_epochs": args.mmlu_epochs, "gsm8k_epochs": args.gsm8k_epochs,
+             "sampling_recipe_sha256": sampling_recipe_sha256,
+             "content_cluster_map_sha256": content_cluster_map_sha256},
+        )
+        local_admission = {"plan": admission_store.plan, "fingerprint": admission_store.fingerprint}
+    except Exception as error:
+        local_admission = None
+        admission_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    admissions = [(local_admission, admission_error)] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(admissions, (local_admission, admission_error))
+    errors = [error for _, error in admissions if error is not None]
+    if errors:
+        if admission_store is not None:
+            admission_store.close()
+        raise ValueError("SFT admission preparation failed: " + "; ".join(errors))
+    plan_error = None
+    try:
+        admission_plan = combine_admission_plans([item for item, _ in admissions], len(train_dataset))
+        if resuming and resume_meta.get("admission_plan") != admission_plan:
+            raise ValueError("SFT effective admission budget or rendered data differs from the checkpoint")
+    except Exception as error:
+        plan_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    plan_errors = [plan_error] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(plan_errors, plan_error)
+    if any(plan_errors):
+        admission_store.close()
+        raise ValueError("SFT admission plan differs across ranks or resume: " +
+                         "; ".join(error for error in plan_errors if error))
+    train_packer.prepared_examples = admission_store
+    lr_epoch_examples = admission_plan["accepted_examples"]
+    atexit.register(admission_store.close)
+    print0(f"SFT admission: {lr_epoch_examples:,}/{len(train_dataset):,} usable examples; "
+           f"local cache {'reused' if admission_store.reused else 'prepared'} in "
+           f"{time.monotonic() - admission_started:.2f}s")
+    mark_startup_phase("admission_prepare")
 if resuming:
     packer_error = None
     try:
@@ -937,6 +1030,25 @@ if resuming:
     print0(f"Restored SFT optimizer from committed step {args.resume_step}")
     if scaler is not None:
         scaler.load_state_dict(resume_meta["scaler_state"])
+# Check the common schedule and restored peak LRs once across ranks. Per-step
+# checks below then need no new collective or device-to-host synchronization.
+lr_setup_error = None
+try:
+    lr_multiplier(0.0, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac,
+                  warmup_policy=lr_warmup_policy)
+    lr_setup = (lr_warmup_policy, args.warmup_ratio, args.warmdown_ratio,
+                args.final_lr_frac, tuple(scheduled_learning_rates(optimizer.param_groups, 1.0)))
+except (KeyError, TypeError, ValueError, OverflowError) as error:
+    lr_setup = None
+    lr_setup_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+lr_setups = [(lr_setup, lr_setup_error)] if not ddp else [None] * ddp_world_size
+if ddp:
+    dist.all_gather_object(lr_setups, (lr_setup, lr_setup_error))
+lr_setup_errors = [error for _, error in lr_setups if error is not None]
+if lr_setup_errors:
+    raise ValueError("Invalid SFT learning-rate policy: " + "; ".join(lr_setup_errors))
+if any(setup != lr_setups[0][0] for setup, _ in lr_setups):
+    raise ValueError("SFT ranks disagree on warmup policy or optimizer peak learning rates")
 print0("SFT optimizer groups (initial LR, weight decay): " + ", ".join(
     f"{index}:{group['kind']}={group['initial_lr']:.8g},{group['weight_decay']:.8g}"
     for index, group in enumerate(optimizer.param_groups)
@@ -987,7 +1099,8 @@ progress = 0.0
 # Same shape as base_train but uses progress (0→1) instead of absolute step counts,
 # because SFT doesn't always know num_iterations in advance (dataset-driven stopping).
 def get_lr_multiplier(progress):
-    return lr_multiplier(progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
+    return lr_multiplier(progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac,
+                         warmup_policy=lr_warmup_policy)
 
 # Momentum scheduler for Muon optimizer
 def get_muon_momentum(it):
@@ -1369,6 +1482,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "data_fingerprint": data_fingerprint,
                 "config": resume_config,
                 "optimizer_groups": optimizer_group_policy,
+                "admission_plan": admission_plan,
                 "rank_states": rank_states,
                 "rng_lineage_verified": rng_lineage_verified,
                 "scaler_state": scaler.state_dict() if scaler is not None else None,
@@ -1798,11 +1912,12 @@ while True:
     # can be shorter than that length.
     lrm = get_lr_multiplier(
         step / args.num_iterations if args.num_iterations > 0
-        else committed_examples / len(train_dataset)
+        else committed_examples / lr_epoch_examples
     )
     muon_momentum = get_muon_momentum(step)
-    for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * lrm
+    learning_rates = scheduled_learning_rates(optimizer.param_groups, lrm)
+    for group, learning_rate in zip(optimizer.param_groups, learning_rates):
+        group["lr"] = learning_rate
         if group["kind"] == "muon":
             group["momentum"] = muon_momentum
 
@@ -1900,7 +2015,7 @@ while True:
     current_epoch = train_packer.epoch + 1
     progress = (
         min(step / args.num_iterations, 1.0) if args.num_iterations > 0
-        else min(committed_examples / len(train_dataset), 1.0)
+        else min(committed_examples / lr_epoch_examples, 1.0)
     )
     actual_input_tokens = len(window) * world_tokens_per_fwdbwd
     processed_input_tokens += actual_input_tokens
@@ -1909,6 +2024,7 @@ while True:
         "update", step=step, valid_targets=global_targets,
         loss_nats_sum=loss_total.item(), loss_target_count=global_targets,
         committed_examples=committed_examples,
+        lr_progress=progress, lr_multiplier=lrm, lr_epoch_examples=lr_epoch_examples,
         committed_targets=committed_targets,
         processed_input_tokens=processed_input_tokens,
         lm_head_sparse_microbatches=global_sparse_batches,
@@ -2077,6 +2193,8 @@ if phase_profiler is not None:
         raise RuntimeError(f"SFT phase profile summary failed: {profile_error[0]}")
 
 # cleanup
+if admission_store is not None:
+    admission_store.close()
 stop_signals.restore()
 wandb_run.finish() # wandb run finish
 compute_cleanup()

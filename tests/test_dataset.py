@@ -6,7 +6,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from nanochat.dataset import (
-    add_dataset_path_argument, fingerprint_parquet_files, get_parquet_paths,
+    BASE_VALIDATION_PROTOCOL, add_dataset_path_argument, fingerprint_base_validation,
+    fingerprint_parquet_files, get_parquet_paths,
     list_parquet_files, parquets_iter_batched,
 )
 
@@ -94,6 +95,31 @@ def _write_split_shard(dataset, split, texts, shard=0):
     path = split_dir / f"part-{shard:05d}.parquet"
     pq.write_table(pa.table({"text": texts}), path, row_group_size=1)
     return str(path)
+
+
+def test_base_validation_fingerprint_checks_order_and_reads_legacy_checkpoints(tmp_path):
+    directories = [tmp_path / "z-first", tmp_path / "a-second"]
+    paths = [_write_split_shard(root, "val", [root.name]) for root in directories]
+    ordered = fingerprint_base_validation(directories)
+    assert ordered != fingerprint_base_validation(directories[::-1])
+    checkpoint = {"validation_data_fingerprint": ordered, "validation_protocol": BASE_VALIDATION_PROTOCOL}
+    assert fingerprint_base_validation(directories, checkpoint_metadata=checkpoint) == ordered
+    with pytest.raises(ValueError, match="shard bytes differ"):
+        fingerprint_base_validation(directories[::-1], checkpoint_metadata=checkpoint)
+
+    old_digest = fingerprint_parquet_files(paths, legacy_sorted=True)
+    assert old_digest == fingerprint_parquet_files(paths[::-1], legacy_sorted=True)
+    legacy = {"validation_data_fingerprint": old_digest, "validation_protocol": "finite-one-pass-v1",
+              "user_config": {"dataset_path": [str(path) for path in directories]}}
+    assert fingerprint_base_validation(directories, checkpoint_metadata=legacy) == ordered
+    with pytest.raises(ValueError, match="dataset order differs"):
+        fingerprint_base_validation(directories[::-1], checkpoint_metadata=legacy)
+
+    legacy.pop("user_config")
+    with pytest.raises(ValueError, match="does not record the order"):
+        fingerprint_base_validation(directories, checkpoint_metadata=legacy)
+    legacy["validation_data_fingerprint"] = fingerprint_parquet_files(paths[:1], legacy_sorted=True)
+    assert fingerprint_base_validation(directories[0], checkpoint_metadata=legacy) == legacy["validation_data_fingerprint"]
 
 
 def test_repeated_dataset_arguments_read_only_the_requested_split(tmp_path):

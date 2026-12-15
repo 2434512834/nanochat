@@ -167,19 +167,54 @@ def validate_sft_final_eval_report(report, step, checkpoint_id):
         raise ValueError("SFT final evaluation report is incomplete")
 
 
-def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac):
+LEGACY_WARMUP_POLICY = "legacy-epsilon-v1"
+BOUNDED_WARMUP_POLICY = "bounded-epsilon-v2"
+
+
+def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac, *,
+                  warmup_policy=BOUNDED_WARMUP_POLICY):
     """Nonnegative schedule evaluated at committed progress in [0, 1]."""
+    if warmup_policy not in (LEGACY_WARMUP_POLICY, BOUNDED_WARMUP_POLICY):
+        raise ValueError("Unsupported SFT warmup policy")
+    if not all(math.isfinite(value) for value in (
+            progress, warmup_ratio, warmdown_ratio, final_lr_frac)):
+        raise ValueError("SFT schedule values must be finite")
     if not 0 <= warmup_ratio <= 1 or not 0 <= warmdown_ratio <= 1:
         raise ValueError("SFT schedule ratios must be in [0, 1]")
     if warmup_ratio + warmdown_ratio > 1 or final_lr_frac < 0:
         raise ValueError("SFT schedule needs nonoverlapping phases and nonnegative final LR")
     progress = min(max(progress, 0.0), 1.0)
     if progress < warmup_ratio:
-        return (progress + 1e-8) / warmup_ratio
+        numerator = progress + 1e-8
+        if warmup_policy == BOUNDED_WARMUP_POLICY:
+            # Cap before division: a tiny positive ratio must not overflow or
+            # turn the historical first-step epsilon into a multiplier > 1.
+            numerator = min(numerator, warmup_ratio)
+        multiplier = numerator / warmup_ratio
+        if not math.isfinite(multiplier) or not 0 <= multiplier <= 1:
+            raise ValueError("Legacy SFT warmup exceeds its peak; start a new run "
+                             "with the bounded warmup policy")
+        return multiplier
     if progress <= 1.0 - warmdown_ratio or warmdown_ratio == 0:
         return 1.0
     decay = (progress - (1.0 - warmdown_ratio)) / warmdown_ratio
     return 1.0 + decay * (final_lr_frac - 1.0)
+
+
+def scheduled_learning_rates(param_groups, multiplier):
+    """Validate every CPU scalar LR before the caller mutates any group."""
+    if not math.isfinite(multiplier) or multiplier < 0:
+        raise ValueError("SFT learning-rate multiplier must be nonnegative and finite")
+    values = []
+    for index, group in enumerate(param_groups):
+        peak = group["initial_lr"]
+        if not math.isfinite(peak) or peak < 0:
+            raise ValueError(f"SFT optimizer group {index} has an invalid peak learning rate")
+        value = peak * multiplier
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"SFT optimizer group {index} learning rate is not finite and nonnegative")
+        values.append(value)
+    return values
 
 
 def effective_token_scale(world_size, global_targets):
@@ -344,7 +379,8 @@ class PackedBatch:
 class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
-                 source_info=None, packing_policy="best_fit", data_binding=None, vocab_size=None):
+                 source_info=None, packing_policy="best_fit", data_binding=None, vocab_size=None,
+                 prepared_examples=None):
         if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
@@ -365,6 +401,7 @@ class ConversationPacker:
         self.packing_policy = packing_policy
         self.data_binding = data_binding
         self.vocab_size = vocab_size
+        self.prepared_examples = prepared_examples
         self.epoch = 0
         self.epoch_position = 0
         self._epoch_valid_count = 0
@@ -434,51 +471,48 @@ class ConversationPacker:
                 item_epoch = 0
             self.fetched += 1
             self.read_counts[index] += 1
-            try:
-                conversation = self.dataset[index]
-            except UnsupportedChatFieldError as error:
-                self._fail_unsupported_chat_field(item_epoch, index, error)
-            except (AssertionError, IndexError, KeyError, TypeError):
-                conversation = None
-                reason = "invalid_example"
-            else:
-                reason = "empty"
-            if conversation is None:
+            rendered, reason = (self.prepared_examples.get(index) if self.prepared_examples is not None
+                                else self.prepare_example(index, item_epoch))
+            if rendered is None:
                 self._record_rejection(item_epoch, index, reason)
                 self._bad_cycle += 1
             else:
-                try:
-                    rendered = self.render(conversation)
-                except OversizedConversationError:
-                    rendered = None
-                    reason = "character_limit"
-                except UnsupportedChatFieldError as error:
-                    self._fail_unsupported_chat_field(item_epoch, index, error)
-                except (AssertionError, IndexError, KeyError, TypeError, ValueError):
-                    rendered = None
-                    reason = "invalid_conversation"
-                else:
-                    reason = "no_complete_reply"
-                if rendered is None:
-                    self._record_rejection(item_epoch, index, reason)
-                    self._bad_cycle += 1
-                else:
-                    if len(rendered) == 2:
-                        ids, mask = rendered
-                        cropped = 0
-                    else:
-                        ids, mask, cropped = rendered
-                    if len(ids) > self.row_capacity:
-                        self._record_rejection(item_epoch, index, "overlong")
-                        self._bad_cycle += 1
-                    elif len(ids) < 2 or len(ids) != len(mask) or mask[0] or not any(mask[1:]):
-                        self._record_rejection(item_epoch, index, "zero_target")
-                        self._bad_cycle += 1
-                    else:
-                        self.buffer.append((item_epoch, index, ids, mask))
-                        self._epoch_valid_count += 1
-                        self.cropped_tokens += cropped
-                        self._bad_cycle = 0
+                ids, mask, cropped = rendered
+                self.buffer.append((item_epoch, index, ids, mask))
+                self._epoch_valid_count += 1
+                self.cropped_tokens += cropped
+                self._bad_cycle = 0
+
+    def prepare_example(self, index, item_epoch=0):
+        """The single admission path used by streaming and prepared epochs."""
+        try:
+            conversation = self.dataset[index]
+        except UnsupportedChatFieldError as error:
+            self._fail_unsupported_chat_field(item_epoch, index, error)
+        except (AssertionError, IndexError, KeyError, TypeError):
+            return None, "invalid_example"
+        if conversation is None:
+            return None, "empty"
+        try:
+            rendered = self.render(conversation)
+        except OversizedConversationError:
+            return None, "character_limit"
+        except UnsupportedChatFieldError as error:
+            self._fail_unsupported_chat_field(item_epoch, index, error)
+        except (AssertionError, IndexError, KeyError, TypeError, ValueError):
+            return None, "invalid_conversation"
+        if rendered is None:
+            return None, "no_complete_reply"
+        if len(rendered) == 2:
+            ids, mask = rendered
+            cropped = 0
+        else:
+            ids, mask, cropped = rendered
+        if len(ids) > self.row_capacity:
+            return None, "overlong"
+        if len(ids) < 2 or len(ids) != len(mask) or mask[0] or not any(mask[1:]):
+            return None, "zero_target"
+        return (ids, mask, cropped), None
 
     def _fail_unsupported_chat_field(self, epoch, index, error):
         self._record_rejection(epoch, index, error.reason_code)
@@ -559,6 +593,8 @@ class ConversationPacker:
             "seed": self.seed,
             "packing_policy": self.packing_policy,
             **({"data_binding": self.data_binding} if self.data_binding is not None else {}),
+            **({"admission_fingerprint": self.prepared_examples.fingerprint}
+               if self.prepared_examples is not None else {}),
             "epoch": self.epoch,
             "epoch_position": self.epoch_position,
             "epoch_valid_count": self._epoch_valid_count,
@@ -599,6 +635,9 @@ class ConversationPacker:
             raise ValueError("SFT packing state does not match this dataset or distributed layout")
         if state.get("data_binding") != self.data_binding:
             raise ValueError("SFT packed buffer has a different data, tokenizer or chat policy binding")
+        fingerprint = self.prepared_examples.fingerprint if self.prepared_examples is not None else None
+        if state.get("admission_fingerprint") != fingerprint:
+            raise ValueError("SFT packed buffer has a different admission plan")
         buffer = state.get("buffer")
         if not isinstance(buffer, list) or len(buffer) > self.buffer_size:
             raise ValueError("SFT checkpoint contains an invalid packed buffer")

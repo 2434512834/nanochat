@@ -309,6 +309,8 @@ class RustBPETokenizer:
     @cached_property
     def _snapshot_bytes(self) -> bytes:
         _validate_encoding_runtime()
+        if any(len(token) > MAX_TOKEN_BYTES for token in self.enc._mergeable_ranks):
+            raise ValueError(f"Tokenizer merge token exceeds the snapshot limit of {MAX_TOKEN_BYTES} bytes.")
         # This is the actual encoder configuration, including any stored training pattern.
         data = _encode_snapshot(
             self.enc._pat_str, self.enc._mergeable_ranks, self.enc._special_tokens, self._bos_token,

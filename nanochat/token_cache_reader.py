@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import sys
+import threading
+import time
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -21,6 +23,12 @@ from typing import BinaryIO, Sequence
 import pyarrow.parquet as pq
 
 from data.parquet.token_cache import verify_token_cache
+
+
+_VERIFICATION_STAT_SETTLE_NS = 1_000_000_000
+_VERIFIED_BINDINGS = OrderedDict()
+_VERIFIED_BINDINGS_LOCK = threading.RLock()
+_MAX_VERIFIED_BINDINGS = 16
 
 
 def _file_identity(stat):
@@ -34,6 +42,68 @@ def _require_same_file(path, identity, stream=None):
         same_path = False
     if not same_path or (stream is not None and _file_identity(os.fstat(stream.fileno())) != identity):
         raise ValueError(f"Verified Token cache file changed: {path}")
+
+
+def _verification_inventory(dataset, cache):
+    """Bind all files checked by verify_token_cache, including other splits.
+
+    Only a small digest is retained between readers. Directory membership is
+    included so added or removed files invalidate the full byte verification.
+    """
+    digest = hashlib.sha256()
+    files = set(cache.rglob("*"))
+    files = {path for path in files if path.is_file()}
+    source_manifest = dataset / "manifest.json"
+    source_bytes = source_manifest.read_bytes()
+    source = json.loads(source_bytes)
+    files.add(source_manifest)
+    files.update(dataset.rglob("*.parquet"))
+    for relative in source.get("audit_integrity", {}):
+        path = dataset / relative
+        if not path.resolve().is_relative_to(dataset):
+            raise ValueError(f"Dataset audit path escapes directory: {relative}")
+        files.add(path)
+    # Read the small manifests even on a hit, rather than trusting timestamps
+    # for changes to the inventory that defines the verification boundary.
+    digest.update(source_bytes)
+    digest.update((cache / "manifest.json").read_bytes())
+    stable = os.name != "nt"
+    now = time.time_ns()
+    for path in sorted(files):
+        identity = _file_identity(path.stat())
+        link_identity = _file_identity(path.lstat())
+        digest.update(str(path).encode("utf-8"))
+        digest.update(repr((identity, link_identity)).encode("ascii"))
+        # Match the loader's existing protection for files written within a
+        # filesystem timestamp tick, and never reuse Windows creation ctime.
+        stable &= now - identity[-1] >= _VERIFICATION_STAT_SETTLE_NS
+    return digest.hexdigest(), stable
+
+
+def _tokenizer_identity(tokenizer):
+    return (
+        hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest(),
+        tokenizer.get_bos_token_id(), tokenizer.get_vocab_size(),
+        json.dumps(tokenizer.get_encoding_versions(), sort_keys=True, separators=(",", ":")),
+    )
+
+
+def _verify_unchanged_binding(cache, dataset, tokenizer):
+    """Reuse a full byte check only while its complete file identity is intact."""
+    tokenizer_identity = _tokenizer_identity(tokenizer)
+    key = os.getpid(), str(dataset), str(cache), tokenizer_identity
+    with _VERIFIED_BINDINGS_LOCK:
+        before, stable = _verification_inventory(dataset, cache)
+        previous = _VERIFIED_BINDINGS.pop(key, None)
+        if not stable or previous != before:
+            verify_token_cache(cache, dataset, tokenizer)
+        after, _ = _verification_inventory(dataset, cache)
+        if before != after or tokenizer_identity != _tokenizer_identity(tokenizer):
+            raise ValueError("Token cache binding changed during verification")
+        if stable:
+            _VERIFIED_BINDINGS[key] = after
+            while len(_VERIFIED_BINDINGS) > _MAX_VERIFIED_BINDINGS:
+                _VERIFIED_BINDINGS.popitem(last=False)
 
 
 @dataclass
@@ -97,7 +167,7 @@ class TokenCacheReader:
                     raise ValueError(f"Token cache or source path escapes its dataset: {relative}")
                 files = (source_path, token_path, index_path)
                 pending.append((relative, files, tuple(_file_identity(path.stat()) for path in files)))
-            verify_token_cache(cache, dataset, tokenizer)
+            _verify_unchanged_binding(cache, dataset, tokenizer)
             _require_same_file(manifest_path, manifest_identity)
             manifest_hashes.append(hashlib.sha256(manifest_bytes).hexdigest())
             if split not in manifest["splits"]:

@@ -85,6 +85,33 @@ def test_presplit_dialogues_keep_splits_and_trailing_shards(tmp_path):
     assert pq.ParquetFile(output / "lccc" / "train" / "part-00000.parquet").num_row_groups == 2
 
 
+def test_exact_dedup_keeps_row_group_limit_and_checks_legacy_reuse(tmp_path, monkeypatch):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    for split, values in (("train", ["shared", "first", "second"]),
+                          ("val", ["shared"]), ("test", ["testing"])):
+        (sources / f"{split}.jsonl").write_text(
+            "".join(json.dumps({"text": value}) + "\n" for value in values), encoding="utf-8",
+        )
+    config = {"row_group_size": 1, "datasets": [{"name": "sample", "path": ".",
+              "duplicate_policy": "drop", "split_files": {split: f"{split}.jsonl" for split in SPLITS}}]}
+    output = tmp_path / "output"
+    [manifest] = convert_datasets(config, sources, output)
+    assert _read_split(output, "sample", "train") == ["first", "second"]
+    shard = manifest["splits"]["train"]["shards"][0]
+    assert pq.ParquetFile(output / "sample" / shard).num_row_groups == 2
+    assert convert_datasets(config, sources, output, reuse_existing=True) == [manifest]
+
+    rewrite = conversion._drop_exact_duplicates
+    monkeypatch.setattr(conversion, "_drop_exact_duplicates",
+                        lambda directory, splits, integrity, connection, size:
+                        rewrite(directory, splits, integrity, connection, 1024))
+    legacy = tmp_path / "legacy"
+    convert_datasets(config, sources, legacy)
+    with pytest.raises(ValueError, match="exceeds row_group_size=1"):
+        convert_datasets(config, sources, legacy, reuse_existing=True)
+
+
 def test_multiple_datasets_and_stable_unsplit_groups(tmp_path):
     sources = tmp_path / "sources"
     sources.mkdir()

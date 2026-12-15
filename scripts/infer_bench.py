@@ -201,13 +201,19 @@ def bench_prefill_forward(engine, prompt_tokens):
 def build_prompt(tokenizer, num_tokens):
     """A natural-language prompt of exactly num_tokens tokens (random ids would
     do for speed, but a real prompt keeps argmax decoding from degenerating)."""
+    if type(num_tokens) is not int or num_tokens < 1:
+        raise ValueError("prompt length must be a positive integer")
     paragraph = ("The history of science is the study of the development of science, "
                  "including both the natural and social sciences. Science is a body of "
                  "empirical, theoretical, and practical knowledge about the natural world. ")
-    text = paragraph * (num_tokens // 10) # more than enough tokens
-    tokens = tokenizer.encode(text, prepend=tokenizer.get_bos_token_id())
-    assert len(tokens) >= num_tokens, "prompt text too short, increase the repetition"
-    return tokens[:num_tokens]
+    repetitions = max(1, num_tokens // 10)
+    while True:
+        tokens = tokenizer.encode(paragraph * repetitions, prepend=tokenizer.get_bos_token_id())
+        if len(tokens) >= num_tokens:
+            return tokens[:num_tokens]
+        # Token counts depend on the tokenizer; grow using the observed result
+        # rather than assuming a minimum number of tokens per paragraph.
+        repetitions *= 2
 
 # -----------------------------------------------------------------------------
 

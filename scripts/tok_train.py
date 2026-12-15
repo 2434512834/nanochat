@@ -14,6 +14,7 @@ from bisect import bisect_right
 from collections import Counter
 from fractions import Fraction
 from importlib.metadata import version
+from itertools import chain
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -257,6 +258,14 @@ def _sampled_report(stats):
     return report
 
 
+def _require_nonempty_sample(sampled):
+    if (not isinstance(sampled, dict) or any(
+            type(sampled.get(name)) is not int or sampled[name] <= 0
+            for name in ("documents", "characters", "utf8_bytes"))):
+        raise ValueError("Tokenizer training requires nonempty sampled text; "
+                         "no eligible documents or characters were sampled")
+
+
 def _matching_manifest(directory, policy, identity):
     try:
         manifest = read_tokenizer_manifest(directory)
@@ -267,6 +276,7 @@ def _matching_manifest(directory, policy, identity):
         raise ValueError(f"Tokenizer directory belongs to different source or settings: {directory}; use a new --output-dir")
     if manifest.get("encoding_versions") != {name: policy[name] for name in ("rustbpe", "tiktoken")}:
         raise ValueError("Tokenizer manifest encoding versions disagree with the sampling identity")
+    _require_nonempty_sample(manifest.get("sampled"))
     stream_sha = manifest.get("sampled_text_stream_sha256")
     if (not isinstance(stream_sha, str) or len(stream_sha) != 64
             or any(char not in "0123456789abcdef" for char in stream_sha)):
@@ -360,7 +370,12 @@ def _train_or_reuse(args, directory):
         raise ValueError("--verify-sampled-stream requires an existing reusable tokenizer directory")
 
     started = time.perf_counter()
-    tokenizer = RustBPETokenizer.train_from_iterator(texts, args.vocab_size)
+    first_text = next(texts, None)
+    _check_shard_stamps(paths, stamps)
+    _require_nonempty_sample(stats)
+    # Keep the first sampled window in the same stream without scanning or
+    # tokenizing the corpus again just to reject empty training data.
+    tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts), args.vocab_size)
     train_time = time.perf_counter() - started
     print(f"Training time: {train_time:.2f}s")
     _check_shard_stamps(paths, stamps)
@@ -396,6 +411,7 @@ def _train_or_reuse(args, directory):
         (stage / "training_manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
         )
+        RustBPETokenizer.from_directory(stage)
         if directory.exists():
             raise FileExistsError(directory)
         os.rename(stage, directory)

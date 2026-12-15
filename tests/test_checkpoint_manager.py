@@ -4,6 +4,7 @@ import json
 import os
 import pickle
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ import tiktoken
 import torch
 
 from nanochat import checkpoint_manager
+from nanochat.dataset import BASE_VALIDATION_PROTOCOL
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
 
@@ -73,6 +75,104 @@ def test_checkpoint_labels_share_verified_steps_without_removing_history(tmp_pat
     (tmp_path / "model_000002.pt").write_bytes(b"corrupt")
     with pytest.raises(checkpoint_manager.CheckpointError, match="do not match"):
         checkpoint_manager.publish_checkpoint_labels(tmp_path, 2, require_optimizer=False)
+
+
+def test_base_best_label_can_recover_after_validation_protocol_migration(tmp_path):
+    tokenizer = make_tokenizer()
+    metric = {"name": "val_bpb", "direction": "min", "value": 1.0}
+    run = {"run_id": "a" * 32}
+    old_protocol = "finite-one-pass-v1"
+    protocols = (old_protocol, BASE_VALIDATION_PROTOCOL, BASE_VALIDATION_PROTOCOL)
+    for step, validation_protocol in enumerate(protocols, start=1):
+        checkpoint_manager.save_checkpoint(
+            tmp_path, step, {"weight": torch.tensor(step)}, None,
+            {"model_config": asdict(small_config(tokenizer)), "run_identity": run,
+             "validation_protocol": validation_protocol}, tokenizer=tokenizer,
+        )
+
+    checkpoint_manager.publish_checkpoint_labels(tmp_path, 1, require_optimizer=False, best_metric={
+        **metric, "protocol": {"validation_protocol": old_protocol, "eval_steps": 1},
+    })
+    new_metric = {**metric, "value": 2.0,
+                  "protocol": {"validation_protocol": BASE_VALIDATION_PROTOCOL, "eval_steps": 1}}
+    # Step 2 is already committed on retry, while its previous best label is still v1.
+    labels = checkpoint_manager.publish_checkpoint_labels(
+        tmp_path, 2, best_metric=new_metric, require_optimizer=False,
+    )
+    assert labels["best"]["step"] == 2
+    with pytest.raises(checkpoint_manager.CheckpointError, match="protocol differs"):
+        checkpoint_manager.publish_checkpoint_labels(tmp_path, 3, require_optimizer=False, best_metric={
+            **new_metric, "protocol": {**new_metric["protocol"], "eval_steps": 2},
+        })
+
+
+def _interrupted_terminal_checkpoint(directory, *, terminal_step=2):
+    tokenizer = make_tokenizer()
+    rng = [{"cpu": torch.get_rng_state().tolist(), "cuda": None}]
+    checkpoint_manager.save_checkpoint(
+        directory, 2, {"weight": torch.ones(1)}, {},
+        {"model_config": asdict(small_config(tokenizer)), "step": 2,
+         "training_schedule": {"num_iterations": terminal_step},
+         "dataloader": {"states": [{"rank": 0, "cursor": "keep"}]},
+         "loop_state": {"min_val_bpb": 2.0, "torch_rng_states": rng, "smooth_train_loss": 3.0},
+         "optimization_run": {"status": "signal_stopped", "final_evaluation_complete": False}},
+        tokenizer=tokenizer,
+    )
+    metadata = json.loads((directory / "meta_000002.json").read_text())
+    arguments = {
+        "checkpoint_id": metadata["checkpoint_id"],
+        "evaluation": {"val_bpb": 1.0, "validation_protocol": "finite-one-pass-v1",
+                       "validation_data_fingerprint": "a" * 64, "validation_details": {"bpb": 1.0}},
+        "loop_updates": {"min_val_bpb": 1.0, "torch_rng_states": rng},
+        "final_evaluation_complete": True,
+    }
+    return metadata, arguments
+
+
+@pytest.mark.parametrize("problem", ["identity", "nonterminal", "fields", "rng", "nonfinite"])
+def test_terminal_completion_rejects_mismatched_or_unsafe_updates(tmp_path, problem):
+    _, arguments = _interrupted_terminal_checkpoint(tmp_path, terminal_step=3 if problem == "nonterminal" else 2)
+    before = (tmp_path / "meta_000002.json").read_bytes()
+    if problem == "identity":
+        arguments["checkpoint_id"] = "0" * 32
+    elif problem == "fields":
+        arguments["loop_updates"]["smooth_train_loss"] = 0.0
+    elif problem == "rng":
+        arguments["loop_updates"]["torch_rng_states"] = [{"cpu": [0], "cuda": None}]
+    elif problem == "nonfinite":
+        arguments["evaluation"]["validation_details"]["bpb"] = float("nan")
+    with pytest.raises(checkpoint_manager.CheckpointError):
+        checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, **arguments)
+    assert (tmp_path / "meta_000002.json").read_bytes() == before
+
+
+def test_terminal_completion_is_atomic_and_preserves_step_identity(tmp_path, monkeypatch):
+    original, arguments = _interrupted_terminal_checkpoint(tmp_path)
+    metadata_path = tmp_path / "meta_000002.json"
+    before = metadata_path.read_bytes()
+    files = {path.name: path.read_bytes() for path in tmp_path.glob("*.pt")}
+    original_replace = checkpoint_manager.os.replace
+    with monkeypatch.context() as patch:
+        def fail_publication(source, destination):
+            if Path(destination) == metadata_path:
+                raise OSError("injected metadata publication failure")
+            return original_replace(source, destination)
+        patch.setattr(checkpoint_manager.os, "replace", fail_publication)
+        with pytest.raises(checkpoint_manager.CheckpointError, match="injected"):
+            checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, **arguments)
+    assert metadata_path.read_bytes() == before
+    assert not list(tmp_path.glob(".meta-finalize-*.tmp"))
+
+    result = checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, **arguments)
+    for key in ("checkpoint_id", "checkpoint_manifest", "dataloader", "model_config", "tokenizer"):
+        assert result[key] == original[key]
+    assert result["loop_state"]["smooth_train_loss"] == 3.0
+    assert result["optimization_run"]["status"] == "complete"
+    for name, content in files.items():
+        assert (tmp_path / name).read_bytes() == content
+    completed = metadata_path.read_bytes()
+    checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, **arguments)
+    assert metadata_path.read_bytes() == completed
 
 
 @pytest.mark.parametrize("device_type", [
@@ -534,6 +634,59 @@ def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_pat
     assert {row["step"] for row in plan["entries"] if row["eligible_for_manual_cleanup"]} == {3}
     assert plan["future_bytes"] == 2 * plan["estimated_version_bytes"]
     assert plan["eligible_bytes"] == plan["entries"][2]["bytes"]
+
+
+def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
+    from nanochat.campaign import Campaign
+
+    tokenizer = make_tokenizer()
+    digest = "a" * 64
+    campaign = Campaign(tmp_path / "run")
+    with campaign.locked():
+        manifest = campaign.open(
+            mode="fresh", model_tag="small", base_steps=1, sft_steps=5,
+            settings_sha256=digest, dataset_sha256=digest,
+            tokenizer_sha256=checkpoint_manager.tokenizer_sha256(tokenizer),
+        )
+        common = {
+            "model_config": asdict(small_config(tokenizer)),
+            "run_identity": {"run_id": manifest["run_id"]},
+            "campaign_dataset_sha256": digest,
+        }
+
+        def save_step(directory, step, metadata):
+            checkpoint_manager.save_checkpoint(
+                directory, step, {"weight": torch.tensor(step)}, {"step": step},
+                {**common, **metadata}, tokenizer=tokenizer,
+            )
+            return json.loads((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))["checkpoint_id"]
+
+        base_dir = campaign.root / "base_checkpoints" / "small"
+        sft_dir = campaign.root / "chatsft_checkpoints" / "small"
+        base_id = save_step(base_dir, 1, {
+            "dataloader": {"states": [{"rank": 0}]},
+            "optimization_run": {"status": "complete"},
+        })
+        source_id = base_id
+        for step in (1, 2, 3, 4):
+            sft_id = save_step(sft_dir, step, {
+                "sft_resume": {"step": step, "rank_states": [{"rank": 0}]},
+                "source_checkpoint_id": source_id,
+            })
+            if step == 1:
+                source_id = sft_id
+        checkpoint_manager.publish_checkpoint_labels(sft_dir, 4)
+        _, before = campaign.reconcile()
+
+        plan = checkpoint_manager.plan_checkpoint_retention(sft_dir, run_root=campaign.root, keep_recent=2)
+        assert "sft_base_source" in plan["entries"][0]["retained_reasons"]
+        assert [row["step"] for row in plan["entries"] if row["eligible_for_manual_cleanup"]] == [2]
+        for name in ("meta_000002.json", "model_000002.pt", "optim_000002_rank0.pt"):
+            (sft_dir / name).unlink()
+
+        _, after = campaign.reconcile()
+        assert after["checkpoint_id"] == before["checkpoint_id"] == sft_id
+        assert campaign.manifest["stages"]["sft"]["status"] == "resumable"
 
 
 def test_misassigned_rank_data_state_is_not_selected_for_resume(tmp_path):

@@ -205,6 +205,41 @@ def test_resume_rejects_older_dataloader_states(training_shards, monkeypatch):
             next(make_loader(training_shards, old_state))
 
 
+def test_resume_replays_zero_target_batch_before_next_shuffled_epoch(tmp_path, monkeypatch):
+    class OneTokenDocument(SyntheticTokenizer):
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend, int(document)] for document in documents]
+
+    train = tmp_path / "train"
+    train.mkdir()
+    pq.write_table(pa.table({"text": [None, "7"]}), train / "tiny.parquet", row_group_size=1)
+    monkeypatch.setattr(dataloader, "get_dist_info", lambda: (True, 0, 0, 2))
+
+    def loader(state=None):
+        return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            OneTokenDocument(), 1, 1, "train", tokenizer_batch_size=1,
+            device="cpu", resume_state_dict=state, buffer_size=1, data_dir=tmp_path,
+            shuffle_seed=1, bad_sample_policy="skip",
+        )
+
+    uninterrupted = read_batches(loader(), 12)
+    assert [batch[1] for batch in uninterrupted[:2]] == [[[-1]], [[7]]]
+    assert any(y == [[-1]] for _, y, _ in uninterrupted[2:])
+    legacy_first = {key: value for key, value in uninterrupted[0][2].items()
+                    if key != "read_epoch_progress"}
+    assert [batch[:2] for batch in read_batches(loader(legacy_first), 4)] == [
+        batch[:2] for batch in uninterrupted[:4]
+    ]
+    for index, (_, _, state) in enumerate(uninterrupted[:8]):
+        resumed = read_batches(loader(json.loads(json.dumps(state))), 4)
+        assert [batch[:2] for batch in resumed] == [
+            batch[:2] for batch in uninterrupted[index:index + 4]
+        ]
+        assert [batch[2]["bad_sample_stats"] for batch in resumed] == [
+            batch[2]["bad_sample_stats"] for batch in uninterrupted[index:index + 4]
+        ]
+
+
 def test_resume_replays_buffer_with_cross_epoch_duplicate_refs(tmp_path, monkeypatch):
     train = tmp_path / "train"
     train.mkdir()

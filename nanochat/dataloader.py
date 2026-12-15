@@ -17,11 +17,13 @@ import sys
 import tempfile
 import time
 from collections import OrderedDict, defaultdict
-from functools import lru_cache
+from contextlib import ExitStack
+from functools import lru_cache, wraps
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+import pyarrow as pa
 import pyarrow.parquet as pq
 from data.parquet.quality import normalized_hash, remaining_cross_split_count
 
@@ -161,6 +163,156 @@ class _ParquetFileCache:
 
 class DatasetChangedError(ValueError):
     """A shard changed after its identity was established for this loader."""
+
+
+class _SpilledProvenance:
+    """Bounded-batch random access when compact Arrow metadata exceeds RAM."""
+
+    batch_size = 256
+
+    def __init__(self, schema):
+        self.stream = tempfile.TemporaryFile(prefix="nanochat-provenance-")
+        try:
+            self.writer = pa.ipc.new_file(self.stream, schema)
+        except BaseException:
+            self.stream.close()
+            raise
+        self.pending = None
+        self.reader = None
+
+    def append(self, batch):
+        table = pa.Table.from_batches([batch])
+        self.pending = table if self.pending is None else pa.concat_tables([self.pending, table])
+        while self.pending.num_rows >= self.batch_size:
+            fixed = self.pending.slice(0, self.batch_size).combine_chunks().to_batches()[0]
+            self.writer.write_batch(fixed)
+            self.pending = self.pending.slice(self.batch_size)
+        if not self.pending.num_rows:
+            self.pending = None
+
+    def finish(self):
+        if self.pending is not None:
+            self.writer.write_batch(self.pending.combine_chunks().to_batches()[0])
+            self.pending = None
+        self.writer.close()
+        self.writer = None
+        self.stream.seek(0)
+        self.reader = pa.ipc.open_file(self.stream)
+
+    def row(self, index):
+        batch = self.reader.get_batch(index // self.batch_size)
+        offset = index % self.batch_size
+        return {name: batch.column(i)[offset].as_py() for i, name in enumerate(batch.schema.names)}
+
+    def close(self):
+        try:
+            if self.writer is not None:
+                self.writer.close()
+        finally:
+            self.writer = None
+            self.reader = None
+            self.stream.close()
+
+
+class _RowGroupProvenanceCache:
+    """Compact Arrow LRU, with streaming disk spill for oversized groups.
+
+    The RAM cache has a byte bound. A miss retains at most another max_bytes of
+    pending Arrow blocks and one decoded 256-row batch before spilling.
+    Temporary IPC handles are bounded by max_groups and are closed on eviction
+    or loader close. Only the requested row becomes Python objects, avoiding a
+    row-group-sized list of Python dictionaries.
+    """
+
+    def __init__(self, paths, max_bytes=16 * 1024 * 1024, max_groups=8):
+        if type(max_bytes) is not int or max_bytes < 0 or type(max_groups) is not int or max_groups < 1:
+            raise ValueError("Provenance cache needs nonnegative bytes and positive group capacity")
+        self.paths = paths
+        self.identities = [_shard_stat(path) for path in paths]
+        self.max_bytes = max_bytes
+        self.max_groups = max_groups
+        self.entries = OrderedDict()
+        self.current_bytes = 0
+
+    def _check_file(self, index):
+        if _shard_stat(self.paths[index]) != self.identities[index]:
+            raise DatasetChangedError(f"Parquet shard changed during provenance reading: {self.paths[index]}")
+
+    def _read(self, index, group):
+        spill = None
+        try:
+            with pq.ParquetFile(self.paths[index]) as parquet:
+                columns = [name for name in ("sample_id", "source_id", "domain")
+                           if name in parquet.schema_arrow.names]
+                if not columns:
+                    return None, 0
+                batches = []
+                size = 0
+                for batch in parquet.iter_batches(
+                        batch_size=_SpilledProvenance.batch_size, row_groups=[group], columns=columns):
+                    batch_bytes = batch.get_total_buffer_size()
+                    if spill is None and size + batch_bytes <= self.max_bytes:
+                        batches.append(batch)
+                        size += batch_bytes
+                    else:
+                        if spill is None:
+                            spill = _SpilledProvenance(batch.schema)
+                            for previous in batches:
+                                spill.append(previous)
+                            batches.clear()
+                        spill.append(batch)
+                if spill is not None:
+                    spill.finish()
+                    return spill, 0
+                return pa.Table.from_batches(batches), size
+        except BaseException:
+            if spill is not None:
+                spill.close()
+            raise
+
+    def _evict(self):
+        _, (entry, size) = self.entries.popitem(last=False)
+        self.current_bytes -= size
+        if isinstance(entry, _SpilledProvenance):
+            entry.close()
+
+    def get(self, index, group, row):
+        self._check_file(index)
+        key = index, group
+        cached = self.entries.pop(key, None)
+        if cached is None:
+            entry, size = self._read(index, group)
+            try:
+                self._check_file(index)
+            except BaseException:
+                if isinstance(entry, _SpilledProvenance):
+                    entry.close()
+                raise
+            while self.entries and (self.current_bytes + size > self.max_bytes
+                                    or len(self.entries) >= self.max_groups):
+                self._evict()
+            self.current_bytes += size
+        else:
+            entry, size = cached
+        self.entries[key] = entry, size
+        if entry is None:
+            return {}
+        if isinstance(entry, _SpilledProvenance):
+            return entry.row(row)
+        return {name: entry.column(i)[row].as_py() for i, name in enumerate(entry.schema.names)}
+
+    def close(self):
+        while self.entries:
+            self._evict()
+
+
+def _managed_loader(function):
+    @wraps(function)
+    def managed(*args, **kwargs):
+        with ExitStack() as resources:
+            kwargs["_resources"] = resources
+            yield from function(*args, **kwargs)
+    return managed
 
 
 class _RowGroupTextCache:
@@ -621,6 +773,7 @@ def _restore_buffer_texts(parquet_paths, doc_refs):
     return texts
 
 
+@_managed_loader
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
@@ -635,6 +788,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     finite=None,
     _track_state=True,
     profile_phases=False,
+    _resources=None,
 ):
     """
     BOS-aligned packing with an oldest-first document at each row start.
@@ -700,6 +854,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         token_cache_reader = TokenCacheReader(
             canonical_cache_bindings, tokenizer, split, parquet_paths,
         )
+        _resources.callback(token_cache_reader.close)
     exact_resume = resume_state_dict is not None and "version" in resume_state_dict
     if resume_state_dict is not None and not exact_resume:
         raise ValueError("Unsupported dataloader state without a version.")
@@ -813,6 +968,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     pq_idx, rg_idx, epoch = 0, 0, 1
     empty_rank = False
     bad_sample_stats = {"rejected_rows": 0, "by_reason": {}, "recent": []}
+    epoch_progress = None
     if exact_resume:
         if resume_state_dict["version"] != _STATE_VERSION:
             raise ValueError(f"Unsupported dataloader state version {resume_state_dict['version']}.")
@@ -840,6 +996,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         epoch = resume_state_dict.get("epoch", epoch)
         doc_refs = [tuple(ref) for ref in resume_state_dict["buffer"]]
         empty_rank = bool(resume_state_dict.get("empty_rank", False))
+        epoch_progress = resume_state_dict.get("read_epoch_progress")
+        if epoch_progress is not None:
+            if (not isinstance(epoch_progress, dict)
+                    or set(epoch_progress) != {"epoch", "accepted", "complete_from_start"}
+                    or (epoch_progress["epoch"] is not None
+                        and (type(epoch_progress["epoch"]) is not int or epoch_progress["epoch"] < 1))
+                    or type(epoch_progress["accepted"]) is not int or epoch_progress["accepted"] < 0
+                    or type(epoch_progress["complete_from_start"]) is not bool
+                    or (epoch_progress["epoch"] is None and epoch_progress["accepted"] != 0)):
+                raise ValueError("Invalid dataloader read epoch progress in the checkpoint.")
         if "bad_sample_stats" in resume_state_dict:
             bad_sample_stats = json.loads(json.dumps(resume_state_dict["bad_sample_stats"]))
         if token_cache_reader is not None:
@@ -867,6 +1033,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                           and (not _track_state or allow_empty_eval_rank)),
         finite=finite,
     )
+    _resources.callback(batches.close)
 
     def reject_sample(ref, reason, error=None, *, count=1):
         source_epoch, source_pq, source_rg, source_row = ref
@@ -918,9 +1085,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             return None
         return result[0] if validate_tokens(result[0], ref) else None
 
-    read_epoch = None
-    accepted_in_epoch = 0
-    epoch_check_armed = not exact_resume
+    # Legacy v2 states lack the accepted count for their partial first epoch.
+    # Keep their previous resume behavior until the next complete read epoch.
+    read_epoch = epoch_progress["epoch"] if epoch_progress is not None else None
+    accepted_in_epoch = epoch_progress["accepted"] if epoch_progress is not None else 0
+    cursor_at_start = cursor is None or cursor == {"epoch": 1, "group_pos": rank, "row_pos": 0}
+    epoch_check_armed = (epoch_progress["complete_from_start"] if epoch_progress is not None
+                         else not exact_resume or cursor_at_start)
     pending_batch = None
     source_exhausted = False
     profile_timing = None
@@ -967,11 +1138,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if bad_sample_policy == "skip" and world_size > 1:
                     empty_rank = True
                     pending_batch = (doc_batch, position)
+                    exhausted_epoch = read_epoch
                     read_epoch = epoch
                     accepted_in_epoch = 0
                     logger.warning(
                         "Rank %s had no valid documents in complete read epoch %s; "
-                        "yielding zero-target batches for global training.", rank, read_epoch,
+                        "yielding zero-target batches for global training.", rank, exhausted_epoch,
                     )
                     return
                 raise ValueError(
@@ -1056,37 +1228,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     inputs = gpu_buffer[:B * T].view(B, T)
     targets = gpu_buffer[B * T:].view(B, T)
     document_ids = torch.empty((B, T), dtype=torch.int32, device=device) if independent_documents else None
-    provenance_groups = OrderedDict()
-    provenance_bytes = 0
-    provenance_limit = 16 * 1024 * 1024
+    provenance_cache = None
+    if track_packed_refs and _track_state and token_cache_reader is None:
+        provenance_cache = _RowGroupProvenanceCache(parquet_paths)
+        _resources.callback(provenance_cache.close)
 
     def provenance_by_ref(ref):
-        nonlocal provenance_bytes
         if token_cache_reader is not None:
             return token_cache_reader.get_provenance_by_ref(ref)
         _, source_pq, source_rg, source_row = ref
-        key = source_pq, source_rg
-        cached = provenance_groups.pop(key, None)
-        if cached is None:
-            with pq.ParquetFile(parquet_paths[source_pq]) as parquet_file:
-                columns = [name for name in ("sample_id", "source_id", "domain")
-                           if name in parquet_file.schema_arrow.names]
-                rows = (parquet_file.read_row_group(source_rg, columns=columns).to_pylist()
-                        if columns else None)
-            size_bytes = (sys.getsizeof(rows) + sum(
-                sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
-                for row in rows
-            )) if rows is not None else 0
-            if size_bytes <= provenance_limit:
-                while provenance_bytes + size_bytes > provenance_limit:
-                    _, (_, evicted_bytes) = provenance_groups.popitem(last=False)
-                    provenance_bytes -= evicted_bytes
-                provenance_groups[key] = rows, size_bytes
-                provenance_bytes += size_bytes
-        else:
-            rows, size_bytes = cached
-            provenance_groups[key] = cached
-        return rows[source_row] if rows is not None else {}
+        return provenance_cache.get(source_pq, source_rg, source_row)
 
     while True:
         if profile_phases:
@@ -1104,6 +1255,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "buffer": doc_refs.copy(),
                 "bad_sample_stats": json.loads(json.dumps(bad_sample_stats)),
                 "empty_rank": empty_rank,
+                "read_epoch_progress": {"epoch": read_epoch, "accepted": accepted_in_epoch,
+                                        "complete_from_start": epoch_check_armed},
             }
             if lossless:
                 state_dict["buffer_offsets"] = doc_offsets.copy()

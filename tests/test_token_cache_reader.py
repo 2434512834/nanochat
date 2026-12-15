@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
@@ -9,6 +10,7 @@ from data.parquet import token_cache
 from data.parquet.token_cache import build_token_cache
 from nanochat.dataset import get_parquet_paths
 from nanochat.token_cache_reader import TokenCacheReader
+from nanochat import token_cache_reader as reader_module
 
 
 class _ByteTokenizer:
@@ -150,3 +152,109 @@ def test_concurrent_cache_builds_do_not_both_tokenize(token_cache_fixture, tmp_p
         assert sorted(pool.map(lambda _: build(), range(2))) == [False, True]
     assert len(built) == 1
     token_cache.verify_token_cache(output, dataset, tokenizer)
+
+
+def test_repeated_validation_readers_reuse_full_verification(token_cache_fixture, monkeypatch):
+    dataset, cache, tokenizer = token_cache_fixture
+    monkeypatch.setattr(reader_module, "_VERIFICATION_STAT_SETTLE_NS", 0)
+    verified = []
+    original = reader_module.verify_token_cache
+
+    def verify(*args):
+        verified.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(reader_module, "verify_token_cache", verify)
+    paths = get_parquet_paths("val", dataset)
+    with TokenCacheReader([(dataset, cache)], tokenizer, "val", paths) as first:
+        first_ids = first.get_document(0, 0, 0)
+        fingerprint = first.fingerprint
+    with TokenCacheReader([(dataset, cache)], tokenizer, "val", paths) as second:
+        assert second.get_document(0, 0, 0) == first_ids
+        assert second.fingerprint == fingerprint
+    assert len(verified) == 1
+
+
+@pytest.mark.parametrize("changed", ["source", "token", "index", "audit", "source_manifest", "cache_manifest"])
+def test_validation_reuse_rechecks_every_split_and_binding_file(token_cache_fixture, monkeypatch, changed):
+    dataset, cache, tokenizer = token_cache_fixture
+    monkeypatch.setattr(reader_module, "_VERIFICATION_STAT_SETTLE_NS", 0)
+    paths = get_parquet_paths("val", dataset)
+    with TokenCacheReader([(dataset, cache)], tokenizer, "val", paths):
+        pass
+    manifest = json.loads((cache / "manifest.json").read_text())
+    train = manifest["splits"]["train"]["shards"][0]
+    candidates = {
+        "source": dataset / train["source_shard"], "token": cache / train["token_file"],
+        "index": cache / train["index_file"], "audit": dataset / "quality_report.json",
+        "source_manifest": dataset / "manifest.json", "cache_manifest": cache / "manifest.json",
+    }
+    path = candidates[changed]
+    if changed.endswith("manifest"):
+        payload = json.loads(path.read_text())
+        payload["source_fingerprint"] = "changed"
+        path.write_text(json.dumps(payload))
+    else:
+        # A same-length mutation with restored mtime must still invalidate via
+        # ctime/inode identity, including files outside the requested val split.
+        stamp = path.stat()
+        data = path.read_bytes()
+        path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        import os
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises((ValueError, json.JSONDecodeError)):
+        TokenCacheReader([(dataset, cache)], tokenizer, "val", paths)
+
+
+@pytest.mark.parametrize("kind", ["cache", "source"])
+def test_verification_reuse_detects_extra_directory_members(token_cache_fixture, monkeypatch, kind):
+    dataset, cache, tokenizer = token_cache_fixture
+    monkeypatch.setattr(reader_module, "_VERIFICATION_STAT_SETTLE_NS", 0)
+    paths = get_parquet_paths("val", dataset)
+    with TokenCacheReader([(dataset, cache)], tokenizer, "val", paths):
+        pass
+    if kind == "cache":
+        (cache / "unexpected.bin").write_bytes(b"extra")
+    else:
+        (dataset / "unexpected.parquet").write_bytes(Path(paths[0]).read_bytes())
+    with pytest.raises(ValueError, match="files on disk"):
+        TokenCacheReader([(dataset, cache)], tokenizer, "val", paths)
+
+
+def test_verification_reuse_rechecks_tokenizer_and_recent_files(token_cache_fixture, monkeypatch):
+    dataset, cache, tokenizer = token_cache_fixture
+    paths = get_parquet_paths("val", dataset)
+    monkeypatch.setattr(reader_module, "_VERIFICATION_STAT_SETTLE_NS", 10**30)
+    verified = []
+    original = reader_module.verify_token_cache
+
+    def verify(*args):
+        verified.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(reader_module, "verify_token_cache", verify)
+    for _ in range(2):
+        with TokenCacheReader([(dataset, cache)], tokenizer, "val", paths):
+            pass
+    assert len(verified) == 2
+    monkeypatch.setattr(reader_module, "_VERIFICATION_STAT_SETTLE_NS", 0)
+    with TokenCacheReader([(dataset, cache)], tokenizer, "val", paths):
+        pass
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        TokenCacheReader([(dataset, cache)], _ByteTokenizer(b"changed"), "val", paths)
+
+
+def test_binding_change_during_full_verification_is_not_cached(token_cache_fixture, monkeypatch):
+    dataset, cache, tokenizer = token_cache_fixture
+    manifest = json.loads((cache / "manifest.json").read_text())
+    path = cache / manifest["splits"]["train"]["shards"][0]["token_file"]
+    original = reader_module.verify_token_cache
+
+    def mutate_after_verify(*args):
+        result = original(*args)
+        path.write_bytes(path.read_bytes() + b"x")
+        return result
+
+    monkeypatch.setattr(reader_module, "verify_token_cache", mutate_after_verify)
+    with pytest.raises(ValueError, match="changed during verification"):
+        TokenCacheReader([(dataset, cache)], tokenizer, "val", get_parquet_paths("val", dataset))

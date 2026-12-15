@@ -159,3 +159,54 @@ def test_new_config_requires_all_fields_and_duplicate_json_keys_are_rejected(tmp
     path.write_text('{"model_config":{"n_head":1,"n_head":2}}', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate model config key: n_head"):
         load_fp8_config(path)
+
+
+@pytest.mark.parametrize("short_window", [1, 2, 7])
+@pytest.mark.parametrize("num_tokens", [1, 2, 8])
+def test_window_cost_estimates_match_visible_attention_keys(short_window, num_tokens):
+    config = GPTConfig(
+        sequence_len=8, vocab_size=32, n_layer=2, n_head=2, n_kv_head=1,
+        n_embd=32, window_pattern="SL", short_window=short_window,
+        compute_dtype="float32",
+    )
+    model = GPT(config)
+    # Count the actual causal pairs from the public left-window semantics,
+    # including q == k. The final full-attention layer remains unrestricted.
+    pairs = sum(
+        1 for left, _ in model.window_sizes
+        for q in range(num_tokens) for k in range(num_tokens)
+        if k <= q and q - k <= left
+    )
+    decode_keys = sum(
+        1 for left, _ in model.window_sizes for k in range(num_tokens)
+        if num_tokens - 1 - k <= left
+    )
+    training_keys = sum(
+        1 for left, _ in model.window_sizes for k in range(config.sequence_len)
+        if config.sequence_len - 1 - k <= left
+    )
+    head_dim = config.n_embd // config.n_head
+    matmul_params = model.num_matmul_params()
+    assert model.estimate_decode_flops(num_tokens) == (
+        2 * matmul_params + 4 * config.n_head * head_dim * decode_keys
+    )
+    assert model.estimate_prefill_flops(num_tokens) == (
+        2 * matmul_params * num_tokens + 4 * config.n_head * head_dim * pairs
+    )
+    assert model.kv_read_bytes(num_tokens) == (
+        2 * config.n_kv_head * head_dim * model.compute_dtype.itemsize * decode_keys
+    )
+    # Training retains its existing full-row approximation, with consistent
+    # left-window capacity rather than changing the full-attention convention.
+    assert model.estimate_flops() == (
+        6 * matmul_params + 12 * config.n_head * head_dim * training_keys
+    )
+
+
+def test_full_attention_training_estimate_keeps_existing_formula():
+    config = GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=2,
+                       n_kv_head=1, n_embd=32, window_pattern="L")
+    model = GPT(config)
+    assert model.estimate_flops() == (
+        6 * model.num_matmul_params() + 12 * config.n_embd * config.sequence_len * config.n_layer
+    )

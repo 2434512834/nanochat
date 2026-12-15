@@ -1,9 +1,27 @@
 """Read CSV rows with their physical starting lines."""
 
 import csv
+from threading import Lock
 from typing import Any, Iterator, Mapping, TextIO
 
 from . import ReaderItem, has_undecoded_bytes
+
+
+_FIELD_SIZE_LOCK = Lock()
+# The Python 3.10 CSV extension uses a C long for this setting.
+_LARGE_FIELD_LIMIT = 2**31 - 1
+
+
+def _read_row(reader):
+    # The limit is shared by all CSV readers in this process. Restore it before
+    # yielding a record to the caller or allowing another auditor read.
+    with _FIELD_SIZE_LOCK:
+        previous = csv.field_size_limit()
+        csv.field_size_limit(max(previous, _LARGE_FIELD_LIMIT))
+        try:
+            return next(reader, None)
+        finally:
+            csv.field_size_limit(previous)
 
 
 def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
@@ -24,7 +42,7 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
     reader = csv.reader(stream, delimiter=delimiter, quotechar=quotechar, strict=True)
     if has_header:
         try:
-            header = next(reader, None)
+            header = _read_row(reader)
         except csv.Error:
             yield ReaderItem(None, error='Invalid CSV header')
             return
@@ -45,7 +63,7 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
     while True:
         line_number = reader.line_num + 1
         try:
-            row = next(reader, None)
+            row = _read_row(reader)
         except csv.Error:
             yield ReaderItem(line_number, error='Invalid CSV row')
             if reader.line_num < line_number:

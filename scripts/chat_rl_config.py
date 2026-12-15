@@ -11,8 +11,8 @@ def validate_sampling_config(num_samples: int, device_batch_size: int) -> int:
     """
     if device_batch_size <= 0:
         raise ValueError("--device-batch-size must be positive")
-    if num_samples <= 0:
-        raise ValueError("--num-samples must be positive")
+    if num_samples < 2:
+        raise ValueError("--num-samples must be at least 2 for group-relative rewards")
     if num_samples % device_batch_size:
         raise ValueError("--num-samples must be divisible by --device-batch-size")
     return num_samples // device_batch_size

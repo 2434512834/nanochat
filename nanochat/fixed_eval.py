@@ -30,7 +30,7 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _NUMBER = re.compile(r"(?<![\w.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?![\w.])")
 _METRICS = {"exact", "numeric_last"}
 _SLICES = {"fixed", "unseen"}
-SCORING_RULES_VERSION = 2
+SCORING_RULES_VERSION = 3
 SCORING_RULES = {
     "legacy_exact_v1", "legacy_numeric_last_v1", "literal_v2",
     "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2",
@@ -84,11 +84,11 @@ def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
     statuses = Counter(event.status for event in response.tool_results)
     sampled_tokens = sum(response.sample_masks)
     generated_tokens = len(response.raw_token_ids)
-    # Preserve the historical scoring projection, including framed tool tokens.
     return {
-        "completion": response.completion, "assistant_content": response.content,
+        "completion": response.content, "assistant_content": response.content,
+        "raw_completion": response.completion,
         "finish_reason": response.finish_reason,
-        "generated_tokens": generated_tokens, "visible_output_tokens": len(response.history_token_ids),
+        "generated_tokens": generated_tokens, "visible_output_tokens": len(response.content_token_ids),
         "sampled_tokens": sampled_tokens, "tool_tokens": generated_tokens - sampled_tokens,
         "tool_call_count": len(response.tool_calls),
         "tool_success_count": statuses["success"],
@@ -96,8 +96,8 @@ def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
         "tool_incomplete_count": statuses["incomplete"],
         "tool_budget_exceeded_count": statuses["budget_exceeded"],
         "terminal_token_id": response.terminal_token_id,
-        "repeated_3gram_ratio": _repeated_ngram_ratio(response.history_token_ids),
-        "replacement_character_count": response.completion.count("\ufffd"),
+        "repeated_3gram_ratio": _repeated_ngram_ratio(response.content_token_ids),
+        "replacement_character_count": response.content.count("\ufffd"),
         "token_provenance": [asdict(event) for event in response.provenance],
         "tool_events": [asdict(event) for event in response.tool_results],
     }
@@ -266,12 +266,13 @@ def _iter_train_hashes_from_dataset(dataset_dir: str | Path):
             if not columns:
                 raise ValueError(f"Train shard has no source hash columns: {path}")
             for batch in parquet.iter_batches(batch_size=4096, columns=columns):
-                for column in batch.to_pydict().values():
-                    for value in column:
-                        if value is not None:
-                            if not _valid_sha256(value):
-                                raise ValueError(f"Invalid source hash in {path}")
-                            yield value
+                for name, column in zip(batch.schema.names, batch.columns, strict=True):
+                    if column.null_count:
+                        raise ValueError(f"Missing source hash in {path} column {name!r}")
+                    for value in column.to_pylist():
+                        if not _valid_sha256(value):
+                            raise ValueError(f"Invalid source hash in {path}")
+                        yield value
 
 
 def scan_unseen_train_hashes(cases, *, hash_file: str | Path | None = None,

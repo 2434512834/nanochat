@@ -72,6 +72,56 @@ def _shard(root, table):
     pq.write_table(pa.table(table), train / "same.parquet")
 
 
+@pytest.mark.parametrize("texts", [[], [""], [None, ""]])
+def test_empty_sample_is_rejected_before_training_or_publication(tmp_path, monkeypatch, capsys, texts):
+    data = tmp_path / "empty-data"
+    _shard(data, {"text": pa.array(texts, type=pa.string())})
+    output = tmp_path / "empty-tokenizer"
+
+    def unexpected_training(*args, **kwargs):
+        pytest.fail("RustBPE training started with no eligible text")
+
+    monkeypatch.setattr(RustBPETokenizer, "train_from_iterator", unexpected_training)
+    with pytest.raises(SystemExit) as rejected:
+        main(["--dataset-path", str(data), "--output-dir", str(output)])
+    assert rejected.value.code == 2
+    assert "requires nonempty sampled text" in capsys.readouterr().err
+    assert not output.exists()
+    assert not list(tmp_path.glob(".empty-tokenizer.*"))
+
+
+def test_reuse_rejects_a_manifest_claiming_an_empty_sample(tmp_path, capsys):
+    data = tmp_path / "data"
+    _shard(data, {"text": ["A small but nonempty tokenizer training corpus."]})
+    output = tmp_path / "tokenizer"
+    args = ["--dataset-path", str(data), "--output-dir", str(output),
+            "--vocab-size", "280", "--max-chars", "100"]
+    assert main(args) == 0
+    manifest_path = output / "training_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["sampled"].update(documents=0, characters=0, utf8_bytes=0)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    before = manifest_path.read_bytes()
+    with pytest.raises(SystemExit) as rejected:
+        main(args)
+    assert rejected.value.code == 2
+    assert "requires nonempty sampled text" in capsys.readouterr().err
+    assert manifest_path.read_bytes() == before
+
+
+def test_training_does_not_publish_an_unloadable_oversized_merge(tmp_path, capsys):
+    data = tmp_path / "long-run"
+    _shard(data, {"text": ["a" * 8192]})
+    output = tmp_path / "tokenizer"
+    with pytest.raises(SystemExit) as rejected:
+        main(["--dataset-path", str(data), "--output-dir", str(output),
+              "--max-chars", "8192", "--vocab-size", "300"])
+    assert rejected.value.code == 2
+    assert "merge token exceeds the snapshot limit of 4096 bytes" in capsys.readouterr().err
+    assert not output.exists()
+    assert not list(tmp_path.glob(".tokenizer.*"))
+
+
 def test_ordered_shard_identity_matches_actual_sampler_and_portable_roots(tmp_path):
     left = tmp_path / "first"
     right = tmp_path / "second"

@@ -271,19 +271,23 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     return is_correct
 
 
-def evaluate_task(model, tokenizer, data, device, task_meta):
+def evaluate_task(model, tokenizer, data, device, task_meta, *, max_examples=None):
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.
+    max_examples limits scoring only; all data remains available for few-shot.
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     if not data:
         raise ValueError("CORE task has no examples")
-    correct = torch.zeros(len(data), dtype=torch.float32, device=device)
+    if max_examples is not None and (type(max_examples) is not int or max_examples < 1):
+        raise ValueError("CORE max_examples must be a positive integer or None")
+    num_examples = len(data) if max_examples is None else min(len(data), max_examples)
+    correct = torch.zeros(num_examples, dtype=torch.float32, device=device)
     # stride the examples to each rank
     local_error = None
-    for idx in range(rank, len(data), world_size):
+    for idx in range(rank, num_examples, world_size):
         try:
             is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
             correct[idx] = float(is_correct)
@@ -293,8 +297,9 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     # sync results across all the processes if running distributed
     if world_size > 1:
         statuses = [None] * world_size
-        dist.all_gather_object(statuses, (len(data), local_error))
-        if any(length != len(data) for length, _ in statuses):
+        task_size = (len(data), num_examples)
+        dist.all_gather_object(statuses, (task_size, local_error))
+        if any(size != task_size for size, _ in statuses):
             raise ValueError("CORE ranks disagree on task size")
         errors = [f"rank {i}: {error}" for i, (_, error) in enumerate(statuses) if error]
         if errors:

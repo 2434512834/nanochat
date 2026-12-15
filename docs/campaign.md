@@ -124,6 +124,9 @@ checkpoint/report references, and the recent-step reserve. It estimates future
 write space on the checkpoint filesystem. This command is a dry run and does
 not remove any artifact.
 
+The plan also protects the first campaign SFT checkpoint because its metadata
+identifies the Base source.
+
 The CPU process test exercises Base termination and resume, SFT crash and
 resume, both evaluations, acceptance, and the synthetic task SFT adapter:
 

@@ -7,6 +7,43 @@ import pytest
 from scripts import infer_bench
 
 
+@pytest.mark.parametrize("num_tokens", [1, *range(2, 10), 10, 2048])
+def test_build_prompt_has_exact_requested_length(num_tokens):
+    from test_engine import ByteTokenizer
+
+    tokenizer = ByteTokenizer()
+    tokens = infer_bench.build_prompt(tokenizer, num_tokens)
+    assert len(tokens) == num_tokens
+    assert tokens[0] == tokenizer.get_bos_token_id()
+
+
+def test_build_prompt_grows_until_actual_encoding_is_long_enough():
+    class CompressedTokenizer:
+        def __init__(self):
+            self.calls = 0
+
+        def get_bos_token_id(self):
+            return 999
+
+        def encode(self, text, *, prepend):
+            self.calls += 1
+            # A tokenizer with very long merges invalidates any fixed estimate
+            # of how many tokens each paragraph supplies.
+            return [prepend, *range((len(text) + 511) // 512)]
+
+    tokenizer = CompressedTokenizer()
+    tokens = infer_bench.build_prompt(tokenizer, 19)
+    assert len(tokens) == 19
+    assert tokens[0] == 999
+    assert tokenizer.calls > 1
+
+
+@pytest.mark.parametrize("num_tokens", [0, -1, True, 1.5])
+def test_build_prompt_rejects_invalid_length(num_tokens):
+    with pytest.raises(ValueError, match="positive integer"):
+        infer_bench.build_prompt(None, num_tokens)
+
+
 def make_step(tokens, active, masks, next_active, reasons, counts):
     return SimpleNamespace(
         token_ids=tokens,

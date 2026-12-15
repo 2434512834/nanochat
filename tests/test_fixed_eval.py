@@ -1,5 +1,6 @@
 import hashlib
 import json
+from dataclasses import asdict
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -136,6 +137,64 @@ def test_train_hash_inputs_and_protocol_identity(tmp_path):
     assert first["run_sha256"] != second["run_sha256"]
 
 
+def test_train_hash_scan_rejects_null_hashes_in_declared_columns(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    shared = "held-out source"
+    shared_hash = hashlib.sha256(shared.encode()).hexdigest()
+    other_hash = hashlib.sha256(b"different source").hexdigest()
+    cases = [_case("held-out", slice_name="unseen", source_hashes=[shared_hash])]
+    shard = train / "part.parquet"
+    pq.write_table(pa.table({"normalized_sha256": [other_hash]}), shard)
+    assert scan_unseen_train_hashes(cases, dataset_dirs=[tmp_path])["train_hash_values_scanned"] == 1
+    pq.write_table(pa.table({"text": [shared, "different source"],
+                             "raw_sha256": [None, other_hash],
+                             "normalized_sha256": [None, other_hash]}), shard)
+    with pytest.raises(ValueError, match="Missing source hash.*part.parquet.*raw_sha256"):
+        scan_unseen_train_hashes(cases, dataset_dirs=[tmp_path])
+
+
+def test_fixed_eval_cli_pins_assistant_projection_in_protocol(tmp_path, monkeypatch):
+    from nanochat.checkpoint_manager import save_checkpoint
+    from nanochat.gpt import GPT, GPTConfig
+    from nanochat.tokenizer import RustBPETokenizer
+    from scripts import fixed_eval
+
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    tokenizer = RustBPETokenizer.train_from_iterator(iter(["Hi A\n"] * 4), vocab_size=265)
+    config = GPTConfig(sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
+                       n_head=1, n_kv_head=1, n_embd=32, window_pattern="L", compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    save_checkpoint(tmp_path / "base_checkpoints" / "projection", 1, model.state_dict(), None,
+                    {"model_config": asdict(config)}, tokenizer=tokenizer)
+    suite = tmp_path / "suite.jsonl"
+    digest = _write_suite(suite, [_case("copy")])
+    args = ["--source", "base", "--model-tag", "projection", "--step", "1",
+            "--device-type", "cpu", "--attention-backend", "sdpa", "--tools", "calculator",
+            "--suite", str(suite), "--suite-sha256", digest, "--max-new-tokens", "2"]
+    output = tmp_path / "current.json"
+    assert fixed_eval.main([*args, "--output", str(output)]) == 0
+    current = json.loads(output.read_text(encoding="utf-8"))
+    protocol = current["protocol"]
+    assert current["scoring"]["rules_version"] == protocol["settings"]["scoring"]["rules_version"] == 3
+    assert protocol["settings"]["scoring"]["answer_projection"] == "assistant_text"
+    assert "raw_completion" in current["items"][0]["generation"]
+    fields = {key: protocol[key] for key in ("suite_sha256", "tokenizer_sha256", "checkpoint_id")}
+    assert fingerprint_protocol(**fields, settings=protocol["settings"]) == protocol
+
+    current["scoring"]["rules_version"] = 2
+    protocol["settings"]["scoring"]["rules_version"] = 2
+    del protocol["settings"]["scoring"]["answer_projection"]
+    current["protocol"] = fingerprint_protocol(**fields, settings=protocol["settings"])
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps(current), encoding="utf-8")
+    rejected = tmp_path / "rejected.json"
+    with pytest.raises(ValueError, match="same pinned evaluation protocol"):
+        fixed_eval.main([*args, "--output", str(rejected), "--compare-with", str(legacy)])
+    assert not rejected.exists()
+
+
 def test_scoring_rules_are_explicit():
     assert score_completion("exact", "é", "  e\u0301  ")
     assert not score_completion("exact", "2", "答案是 2")
@@ -157,7 +216,7 @@ def test_versioned_task_rules_report_strict_and_normalized_separately(tmp_path):
         "copy": "Ab 1", "unicode": " e\u0301 ", "zh": " 北京。 ", "number": "−２",
     })
     assert report["overall"] == {"correct": 3, "total": 4, "accuracy": 0.75}
-    assert report["scoring"]["rules_version"] == 2
+    assert report["scoring"]["rules_version"] == 3
     assert report["scoring"]["strict"]["overall"]["correct"] == 0
     assert report["scoring"]["normalized"]["overall"]["correct"] == 3
     assert report["items"][0]["scoring_rule"] == "literal_v2"
@@ -200,37 +259,55 @@ def test_free_generation_accuracy_groups_by_original_question_bytes():
                           prompt_info={"short": {"tokens": 20}})
 
 
-def test_generation_uses_real_stop_reason_and_tool_provenance():
+@pytest.mark.parametrize("status", ["success", "budget_exceeded"])
+def test_generation_scores_only_assistant_text_with_tool_provenance(status):
     class Tokenizer:
         def encode_special(self, value):
             return {"<|python_start|>": 10, "<|python_end|>": 11,
                     "<|output_start|>": 12, "<|output_end|>": 13}[value]
 
         def decode(self, tokens):
-            return "".join(chr(value) for value in tokens if value >= 65)
+            return "".join(chr(value) for value in tokens if value >= 32)
 
     class Engine:
         def generate_steps(self, prompt, **kwargs):
             assert kwargs["enable_tools"] is True
-            for index, (token, sampled, reason) in enumerate([
-                (10, 1, None), (65, 1, None), (11, 1, None),
-                (12, 0, None), (66, 0, None), (13, 0, None), (99, 1, "eos"),
-            ]):
-                events = (ToolEvent(0, index, "success", True, (65,), (66,)),) if token == 13 else ()
+            tokens = [(10, 1, None), (ord("1"), 1, None), (11, 1, None)]
+            if status == "success":
+                tokens.extend([(12, 0, None), (ord("9"), 0, None), (13, 0, None)])
+            end_of_tool = len(tokens) - 1
+            tokens.append((99, 1, "eos"))
+            for index, (token, sampled, reason) in enumerate(tokens):
+                events = ()
+                if index == end_of_tool:
+                    if status == "success":
+                        events = (ToolEvent(0, index, status, True, (ord("1"),), (ord("9"),)),)
+                    else:
+                        events = (ToolEvent(0, index, status, False, (ord("1"),),
+                                            reason="result_does_not_fit"),)
                 yield GenerationStep([token], [sampled], [True], [reason is None],
                                      [reason], [index + 1], events)
 
-    result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=8, enable_tools=True)
-    assert result["completion"] == "AB"
+    success = status == "success"
+    result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=8 if success else 4,
+                                enable_tools=True)
+    assert result["raw_completion"] == ("19" if success else "1")
     assert result["finish_reason"] == "eos"
-    assert result["assistant_content"] == ""
-    assert result["generated_tokens"] == 7
-    assert result["tool_tokens"] == 3
+    assert result["completion"] == result["assistant_content"] == ""
+    assert result["generated_tokens"] == (7 if success else 4)
+    assert result["visible_output_tokens"] == 0
+    assert result["tool_tokens"] == (3 if success else 0)
     assert result["tool_call_count"] == 1
-    assert result["tool_success_count"] == 1
-    assert result["tool_failure_count"] == 0
+    assert result["tool_success_count"] == int(success)
+    assert result["tool_failure_count"] == result["tool_budget_exceeded_count"] == int(not success)
     assert result["terminal_token_id"] == 99
     assert result["token_provenance"][-1]["terminal"] is True
+    case = _case("number", metric="numeric_last", answer="9" if success else "1")
+    report = summarize_results([case], {"number": result["completion"]},
+                               generation_info={"number": result})
+    assert report["overall"] == {"correct": 0, "total": 1, "accuracy": 0.0}
+    assert report["items"][0]["generation"]["empty_answer"] is True
+    assert report["items"][0]["generation"]["degraded"] is True
 
 
 def test_unfinished_tool_call_is_counted_as_failure():
@@ -267,7 +344,8 @@ def test_forced_output_start_does_not_count_as_tool_success():
                                      ["length" if final else None], [index + 1], (event,) if final else ())
 
     result = collect_generation(Engine(), [1], Tokenizer(), max_tokens=4, enable_tools=True)
-    assert result["completion"] == "A"
+    assert result["completion"] == ""
+    assert result["raw_completion"] == "A"
     assert result["tool_success_count"] == 0
     assert result["tool_failure_count"] == result["tool_incomplete_count"] == 1
     assert result["tool_events"][0]["reason"] == "result_not_fully_injected"

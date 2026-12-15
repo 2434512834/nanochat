@@ -420,7 +420,7 @@ class MuonAdamW(torch.optim.Optimizer):
             "clipped": coefficient < 1.0,
         }
 
-    def load_state_dict(self, state_dict: dict) -> None:
+    def load_state_dict(self, state_dict: dict, *, allow_muon_precision_change: bool = False) -> None:
         """Restore FP32 AdamW moments without PyTorch downcasting them to BF16.
 
         PyTorch 2.9 casts floating optimizer state to the parameter dtype while
@@ -428,6 +428,9 @@ class MuonAdamW(torch.optim.Optimizer):
         after the usual parameter/group mapping, we move them to the parameter
         device without changing their dtype. Restoring from an already cast
         tensor would irreversibly lose its low bits.
+
+        A warm start may change Muon's compute precision while reusing its
+        momentum. Exact resumes must keep the saved compute policy.
         """
         saved_groups = state_dict["param_groups"]
         if len(saved_groups) != len(self.param_groups):
@@ -445,7 +448,7 @@ class MuonAdamW(torch.optim.Optimizer):
             if current_group["kind"] == "muon":
                 current_bf16 = current_group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
                 saved_bf16 = saved_group.get("use_bf16", current_bf16)
-                if current_bf16 != saved_bf16:
+                if current_bf16 != saved_bf16 and not allow_muon_precision_change:
                     raise ValueError("Optimizer Muon precision policy does not match checkpoint")
             current_policy = current_group.get("state_dtype", "param")
             saved_policy = saved_group.get("state_dtype", "param")
@@ -454,7 +457,7 @@ class MuonAdamW(torch.optim.Optimizer):
             current_params, saved_ids = current_group["params"], saved_group["params"]
             if len(current_params) != len(saved_ids):
                 raise ValueError("Optimizer parameter group size does not match checkpoint")
-            if current_group["kind"] != "adamw" or saved_policy != "float32":
+            if current_group["kind"] != "adamw":
                 continue
             for param, saved_id in zip(current_params, saved_ids):
                 saved_param_state = state_dict["state"].get(saved_id)
@@ -464,16 +467,19 @@ class MuonAdamW(torch.optim.Optimizer):
                     (param.shape[0] // world_size, *param.shape[1:])
                     if world_size > 1 and param.numel() >= 1024 else param.shape
                 )
-                wrapped_param_state = dict(saved_param_state)
                 for key in ("exp_avg", "exp_avg_sq"):
-                    value = wrapped_param_state.get(key)
-                    if not isinstance(value, Tensor) or value.dtype != torch.float32:
+                    value = saved_param_state.get(key)
+                    if not isinstance(value, Tensor) or value.shape != expected_shape:
+                        raise ValueError(f"AdamW checkpoint has invalid {key} shape")
+                    if saved_policy == "float32" and value.dtype != torch.float32:
                         raise ValueError(f"FP32 AdamW checkpoint requires FP32 {key}")
-                    if value.shape != expected_shape:
-                        raise ValueError(f"FP32 AdamW checkpoint has invalid {key} shape")
-                    wrapped_param_state[key] = _PreservedStateTensor(value)
-                wrapped_state[saved_id] = wrapped_param_state
-                preserved_params.append(param)
+                if saved_policy == "float32":
+                    wrapped_state[saved_id] = {
+                        **saved_param_state,
+                        "exp_avg": _PreservedStateTensor(saved_param_state["exp_avg"]),
+                        "exp_avg_sq": _PreservedStateTensor(saved_param_state["exp_avg_sq"]),
+                    }
+                    preserved_params.append(param)
 
         # Give the standard loader its usual parameter/group mapping and hooks.
         # _PreservedStateTensor is deliberately neither a Tensor nor Iterable,

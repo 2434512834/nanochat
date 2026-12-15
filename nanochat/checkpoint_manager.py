@@ -22,6 +22,7 @@ import torch.distributed as dist
 from filelock import FileLock
 
 from nanochat.common import apply_precision_policy, get_base_dir, resolve_precision_policy
+from nanochat.dataset import BASE_VALIDATION_PROTOCOL, LEGACY_BASE_VALIDATION_PROTOCOLS
 from nanochat.disk_preflight import check_free_space, target_filesystem
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
@@ -945,6 +946,122 @@ def export_checkpoint_model_config(checkpoint_dir, step):
     }
 
 
+def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
+                             loop_updates, final_evaluation_complete, budget=None,
+                             finalized_by=None):
+    """Finish interrupted terminal quality work without replacing step files.
+
+    Only the final Base step can receive these restricted annotations. The
+    original checkpoint ID, weights, optimizer, data cursor and provenance stay
+    unchanged; publication is atomic and uses the same per-step writer lock.
+    """
+    directory = Path(checkpoint_dir).resolve()
+    distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    rank = dist.get_rank() if distributed else 0
+    problem = [None]
+    metadata = None
+    if rank == 0:
+        try:
+            with FileLock(str(directory / f".step_{step:06d}.lock")):
+                metadata = _verify_candidate_checkpoint(directory, step, purpose="resume")
+                if (metadata.get("checkpoint_format_version") != 2
+                        or metadata.get("checkpoint_id") != checkpoint_id):
+                    raise ValueError("terminal completion checkpoint identity differs")
+                if (metadata.get("training_schedule", {}).get("num_iterations") != step
+                        or "sft_resume" in metadata or "rl_resume" in metadata):
+                    raise ValueError("terminal completion requires the final Base step")
+                allowed_evaluation = {"val_bpb", "validation_data_fingerprint",
+                                      "validation_protocol", "validation_details"}
+                if not isinstance(evaluation, dict) or set(evaluation) != allowed_evaluation:
+                    raise ValueError("terminal completion has invalid evaluation fields")
+                # Existing disabled-validation checkpoints can contain an
+                # infinite minimum loss, but new evaluation annotations must
+                # still be ordinary finite JSON values.
+                json.dumps(evaluation, allow_nan=False)
+                json.dumps(budget, allow_nan=False)
+                json.dumps(finalized_by, allow_nan=False)
+                if (not isinstance(loop_updates, dict)
+                        or set(loop_updates) != {"min_val_bpb", "torch_rng_states"}):
+                    raise ValueError("terminal completion has invalid loop fields")
+                if type(final_evaluation_complete) is not bool:
+                    raise ValueError("final_evaluation_complete must be a boolean")
+                val_bpb = evaluation["val_bpb"]
+                if (val_bpb is not None and
+                        (isinstance(val_bpb, bool) or not isinstance(val_bpb, (int, float))
+                         or not math.isfinite(val_bpb))):
+                    raise ValueError("val_bpb must be finite or absent")
+                if final_evaluation_complete and val_bpb is None:
+                    raise ValueError("completed final evaluation requires a finite val_bpb")
+                minimum = loop_updates["min_val_bpb"]
+                if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+                        or math.isnan(minimum) or minimum == -math.inf
+                        or final_evaluation_complete and not math.isfinite(minimum)):
+                    raise ValueError("invalid minimum validation bpb")
+                rng_states = loop_updates["torch_rng_states"]
+                if (not isinstance(rng_states, list)
+                        or len(rng_states) != len(metadata["optimizer_ranks"])):
+                    raise ValueError("final RNG states do not cover every optimizer rank")
+                original_rng = metadata["loop_state"].get("torch_rng_states", [])
+                for rank_id, state in enumerate(rng_states):
+                    if not isinstance(state, dict) or set(state) != {"cpu", "cuda"}:
+                        raise ValueError("invalid final RNG state")
+                    cpu = state["cpu"]
+                    if (not isinstance(cpu, list) or not cpu
+                            or any(type(value) is not int or not 0 <= value <= 255 for value in cpu)):
+                        raise ValueError("invalid final CPU RNG state")
+                    torch.Generator(device="cpu").set_state(torch.tensor(cpu, dtype=torch.uint8))
+                    cuda = state["cuda"]
+                    expected_cuda = original_rng[rank_id].get("cuda") if rank_id < len(original_rng) else None
+                    if ((cuda is None) != (expected_cuda is None)
+                            or cuda is not None and (
+                                not isinstance(cuda, list) or len(cuda) != len(expected_cuda)
+                                or any(type(value) is not int or not 0 <= value <= 255 for value in cuda))):
+                        raise ValueError("invalid final CUDA RNG state")
+                optimization = metadata.get("optimization_run", {})
+                completed = optimization.get("status") == "complete" and optimization.get("terminal_work_complete")
+                if not completed:
+                    if optimization.get("status") not in ("signal_stopped", "budget_stopped"):
+                        raise ValueError("terminal completion requires an interrupted checkpoint")
+                    metadata = {**metadata, **evaluation}
+                    metadata["loop_state"] = {**metadata["loop_state"], **loop_updates}
+                    metadata["optimization_run"] = {
+                        **optimization, "status": "complete", "terminal_work_complete": True,
+                        "final_evaluation_complete": final_evaluation_complete,
+                        "eligible_for_full_schedule_ranking": final_evaluation_complete,
+                        "budget": budget, "finalized_by": finalized_by,
+                    }
+                    temporary = directory / f".meta-finalize-{step:06d}-{uuid4().hex}.tmp"
+                    try:
+                        _save_bytes(temporary, json.dumps(metadata, indent=2).encode("utf-8"))
+                        os.replace(temporary, directory / f"meta_{step:06d}.json")
+                        _sync_directory(directory)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+        except Exception as error:
+            problem[0] = f"{type(error).__name__}: {error}"
+    if distributed:
+        dist.broadcast_object_list(problem, src=0)
+    if problem[0]:
+        raise CheckpointError(f"Checkpoint terminal completion failed: {problem[0]}")
+    return metadata
+
+
+def _upgrades_base_validation_label(directory, metadata, old_best, best_metric):
+    """Recover if a checkpoint migrated the validation protocol before its label."""
+    if (best_metric["protocol"].get("validation_protocol") != BASE_VALIDATION_PROTOCOL
+            or metadata.get("validation_protocol") != BASE_VALIDATION_PROTOCOL
+            or best_metric["name"] != "val_bpb" or old_best.get("name") != "val_bpb"
+            or best_metric["direction"] != "min" or old_best.get("direction") != "min"
+            or old_best["step"] >= metadata["step"]):
+        return False
+    previous = _read_metadata(directory, old_best["step"])
+    previous_run = (previous.get("run_identity") or {}).get("run_id")
+    current_run = (metadata.get("run_identity") or {}).get("run_id")
+    return (previous.get("checkpoint_id") == old_best["checkpoint_id"]
+            and previous.get("validation_protocol") in LEGACY_BASE_VALIDATION_PROTOCOLS
+            and (previous_run is None or previous_run == current_run))
+
+
 def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=False,
                               require_optimizer=True, replace_best_protocol=False):
     """Atomically index verified immutable steps without deleting checkpoint files."""
@@ -997,7 +1114,8 @@ def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=F
                         or old_best.get("direction") != proposed["direction"]
                         or old_best.get("protocol_sha256") != protocol_sha
                     ):
-                        if not replace_best_protocol:
+                        if not (replace_best_protocol or _upgrades_base_validation_label(
+                                directory, metadata, old_best, best_metric)):
                             raise ValueError("best-checkpoint metric protocol differs from existing label")
                         old_best = None
                     if (old_best is None or
@@ -1086,7 +1204,7 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         referenced.update(reference_ids(labels))
 
     entries = []
-    for path in sorted(directory.glob("meta_*.json")):
+    for path in directory.glob("meta_*.json"):
         match = re.fullmatch(r"meta_(\d+)\.json", path.name)
         if not match:
             raise CheckpointError(f"unexpected checkpoint metadata filename: {path.name}")
@@ -1111,11 +1229,19 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
     if not entries:
         raise FileNotFoundError(f"no published checkpoints in {directory}")
 
+    entries.sort(key=lambda row: row["step"])
     newest = {row["step"] for row in entries[-max(keep_recent, 1):]}
+    # The campaign reads the first SFT metadata to verify which Base checkpoint
+    # started the run. Later SFT saves can name an SFT checkpoint as their source.
+    campaign_sft = (directory.parent.name == "chatsft_checkpoints"
+                    and (directory.parent.parent / "run_manifest.json").is_file())
+    source_step = entries[0]["step"] if campaign_sft else None
     for row in entries:
         reasons = []
         if row["step"] in newest:
             reasons.append("recent")
+        if row["step"] == source_step:
+            reasons.append("sft_base_source")
         if row["checkpoint_id"] in referenced:
             reasons.append("referenced")
         if not row["valid_resume"]:

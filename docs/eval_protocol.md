@@ -6,7 +6,7 @@
 
 `scripts.fixed_eval` 读取本地 JSONL，每行需有唯一 `id`、`domain`、`slice`（`fixed` 或 `unseen`）、`metric`、交替的 `messages` 和参考 `answer`。可选 `family_id` 表示同一模板/实体/对话族，`origin` 记来源。多轮闭环题另需 `episode_id` 和从 0 连续的 `turn_index`；第 N 轮的标准历史必须严格等于前一轮输入加其参考答案。完整文件 SHA256 是题集版本标识，任何改题或改答案都需新版本。
 
-评分器版本为 `SCORING_RULES_VERSION=2`。所有题都保存原始字符串严格相等结果和声明规则的结果：`literal_v2` 完全相等；`nfc_trim_v2` 只做 NFC 与首尾空白处理；`zh_short_v2` 再允许至多一个句末标点；`decimal_literal_v2` 要求整个输出是一个十进制数字，可接受有限全角数字映射。旧 `exact`/`numeric_last` 规则仍可读取，但 `numeric_last` 可能把带错误过程的最后一个数字判对，正式新题应显式指定 v2 规则。模型错答、空答或长度停止依然进入题目分母；缺题、空题集、坏 schema、非有限分数则使运行失败。
+评分器版本为 `SCORING_RULES_VERSION=3`。严格评分和题目声明的规则均使用助手正文 `completion`。含计算器表达式与结果的原始生成保存在 `generation.raw_completion`。`literal_v2` 要求完全相等，`nfc_trim_v2` 只做 NFC 与首尾空白处理，`zh_short_v2` 再允许至多一个句末标点，`decimal_literal_v2` 要求整个输出是一个十进制数字并接受有限全角数字映射。旧 `exact` 和 `numeric_last` 题集仍可读取。模型错答、空答或长度停止依然进入题目分母。只有计算器调用或工具结果的输出按空答处理。缺题、空题集、坏 schema 或非有限分数会使运行失败。
 
 题目来源及 split 要先按原始文档、完整对话、题目族划分，再生成改写。对所有 Base/SFT/RL 训练、开发验证、最终测试及量化校准来源登记数据版本、原文/规范化哈希、group ID。精确跨 split 重叠必须为零；近重复候选要人工复核并留下调整记录。`python -m data.cli split-audit` 可对转换后的数据集生成审计 JSON；若传 `--split-audit-report`，固定评测校验报告已通过且其 `source_manifest_sha256` 与当前数据清单字节一致。报告还单列 `group_audit_available`：原数据没有 group ID 时不能据精确哈希检查声称题族隔离完成。`unseen` 题须声明 `source_hashes` 并提供训练哈希或 `--train-dataset-dir`；这只证明已登记来源的精确无重叠，改写及语义泄漏仍需人工确认。缺完整训练/校准清单时，报告是开发探索结果。
 
@@ -25,7 +25,7 @@ sha256sum eval/zh_capability_dev_v1.jsonl
   --output /data/eval/results/sft-dev-001.json
 ```
 
-`--train-dataset-dir` 可重复；审计报告必须按相同顺序逐个提供。有 `unseen` 题而没有训练哈希时拒绝执行。也可用 `--train-hashes` 指向每行一个小写 SHA256 的文件。当前精确重叠核查把训练哈希载入内存，超大语料须预留 CPU 内存。题集和训练数据是本地输入，不会下载。
+`--train-dataset-dir` 可重复，审计报告必须按相同顺序逐个提供。每个训练分片至少需要一个哈希列，提供的哈希列每行都必须有有效 SHA256。有 `unseen` 题时必须提供训练哈希，也可用 `--train-hashes` 指向每行一个小写 SHA256 的文件。精确重叠核查分批扫描训练哈希。题集和训练数据从本地读取。
 
 默认 `--tools off` 报模型本体能力；`--tools calculator` 是不同协议，不能合并正确率。`--history gold` 使用题目给定的标准历史；`--history self` 把同一 `episode_id` 之前各轮**实际生成**的答案接回下一轮，报告逐轮及整段成功率与首个失败轮。两种历史模式也不能混成一个成绩。Base 可用 `--source base` 跑共同题集，但 Base 未经 SFT 聊天模板训练，格式差异应与原生文本 BPB/CORE 一起解释。
 

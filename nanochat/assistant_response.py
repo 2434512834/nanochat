@@ -45,6 +45,7 @@ class AssistantResponse:
     terminal_token_id: int | None
     provenance: tuple[TokenProvenance, ...]
     reasoning_content: None = None
+    content_token_ids: tuple[int, ...] = ()
 
     @property
     def history_token_ids(self):
@@ -133,6 +134,7 @@ class AssistantResponseParser:
             sample_masks=tuple(self._masks),
             terminal_token_id=self._tokens[-1] if terminal else None,
             provenance=tuple(self._provenance),
+            content_token_ids=tuple(self._content_ids),
         )
         return self._decoder.decode(b"", final=True) if self._decoder is not None else ""
 

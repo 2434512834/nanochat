@@ -435,7 +435,7 @@ def _convert_file(job):
     }
 
 
-def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
+def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, row_group_size):
     """Rewrite only shards with duplicate IDs, retaining the original schema."""
     for split in SPLITS:
         info = split_info[split]
@@ -454,7 +454,7 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
             writer = None
             kept = 0
             try:
-                for batch in parquet.iter_batches(batch_size=1024):
+                for batch in parquet.iter_batches(batch_size=row_group_size):
                     rows = [
                         row for row in batch.to_pylist()
                         if row["sample_id"] not in dropped_ids
@@ -465,7 +465,8 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
                                 temporary, parquet.schema_arrow, compression="zstd", compression_level=3,
                                 use_dictionary=False, write_statistics=False,
                             )
-                        writer.write_table(pa.Table.from_pylist(rows, schema=parquet.schema_arrow))
+                        writer.write_table(pa.Table.from_pylist(rows, schema=parquet.schema_arrow),
+                                           row_group_size=row_group_size)
                         kept += len(rows)
             finally:
                 if writer is not None:
@@ -480,7 +481,7 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection):
                 shard_integrity.pop(shard)
 
 
-def _audit_exact_duplicates(directory, split_info, shard_integrity, policy):
+def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_group_size):
     """Audit normalized repeats and optionally exclude all but one sample.
 
     Drop mode keeps validation before test before training, protecting held-out
@@ -543,7 +544,7 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy):
             raise ValueError(f"{duplicates['cross_split']} normalized exact duplicates cross dataset splits")
         if policy == "drop":
             connection.execute("CREATE INDEX drops_by_shard ON drops(shard)")
-            _drop_exact_duplicates(directory, split_info, shard_integrity, connection)
+            _drop_exact_duplicates(directory, split_info, shard_integrity, connection, row_group_size)
     finally:
         connection.close()
         index_path.unlink(missing_ok=True)
@@ -590,7 +591,7 @@ def _finalize_dataset(plan, results, directory, *, preserve_turns=False):
     rows_after_quality = sum(info["rows"] for info in split_info.values())
     rows_by_split_after_quality = {split: split_info[split]["rows"] for split in SPLITS}
     duplicate_report, dropped_by_source, dropped_by_split, dropped_by_source_split = _audit_exact_duplicates(
-        directory, split_info, shard_integrity, plan.duplicate_policy,
+        directory, split_info, shard_integrity, plan.duplicate_policy, plan.row_group_size,
     )
     for result in results:
         dropped = dropped_by_source[result["source_file"]]
@@ -716,6 +717,18 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
             if (manifest.get("source_fingerprint") != _source_fingerprint_for_plan(plan)
                     or manifest.get("conversion_fingerprint") != _conversion_fingerprint(plan, preserve_turns)):
                 raise ValueError(f"Existing converted dataset source or settings changed: {destination}")
+            if plan.duplicate_policy == "drop":
+                # Previous deduplication could publish intact files with an
+                # oversized row group. Keep compatible outputs reusable.
+                for split in manifest["splits"].values():
+                    for shard in split["shards"]:
+                        with pq.ParquetFile(destination / shard) as parquet:
+                            if any(parquet.metadata.row_group(index).num_rows > plan.row_group_size
+                                   for index in range(parquet.num_row_groups)):
+                                raise ValueError(
+                                    f"Existing converted shard exceeds row_group_size={plan.row_group_size}: "
+                                    f"{destination / shard}. Reconvert into a new output directory."
+                                )
             manifests.append(manifest)
         return manifests
     # Staging and duplicate filtering can temporarily retain multiple copies.

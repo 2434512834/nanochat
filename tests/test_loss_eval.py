@@ -128,6 +128,58 @@ def test_sft_metrics_report_text_and_stop_targets_separately():
     assert result["valid_bytes"] == 1
 
 
+@pytest.mark.parametrize("has_stop_targets", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sft_stop_accuracy_reduces_only_eos_rows(monkeypatch, has_stop_targets, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    logits = torch.zeros((2, 4, 5), device=device)
+    predictions = torch.tensor([[1, 4, 3, 1], [0, 1, 2, 0]], device=device)
+    logits.scatter_(-1, predictions.unsqueeze(-1), 4.0)
+    y = torch.tensor([[1, 4, -1, 1], [-1, 1, 4, -1]], device=device)
+    if not has_stop_targets:
+        y = torch.where(y == 4, 1, y)
+    stop_targets = y == 4
+    expected_correct = ((logits.argmax(-1) == 4) & stop_targets).sum().item()
+    expected_loss = torch.nn.functional.cross_entropy(
+        logits.reshape(-1, 5), y.reshape(-1), ignore_index=-1,
+    ).item()
+
+    class Model:
+        calls = 0
+
+        def get_device(self):
+            return torch.device(device)
+
+        def __call__(self, x, **kwargs):
+            self.calls += 1
+            return logits
+
+    reductions = []
+    original_argmax = torch.Tensor.argmax
+
+    def argmax(tensor, *args, **kwargs):
+        reductions.append(tuple(tensor.shape))
+        return original_argmax(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "argmax", argmax)
+    model = Model()
+    x = torch.zeros_like(y)
+    batches = [
+        (x, y, ((0, 5, 5),), None, y >= 0),
+        (x, torch.full_like(y, -1), (), None, torch.zeros_like(y, dtype=torch.bool)),
+    ]
+    result = evaluate_sft_metrics(model, batches, 3, torch.tensor([0, 1, 0, 0, 0], device=device), 4)
+    stop_count = int(stop_targets.sum().item())
+    assert model.calls == 1
+    assert reductions == [(stop_count, 5)]
+    assert result["assistant_end_count"] == stop_count
+    assert result["assistant_end_accuracy"] == (expected_correct / stop_count if stop_count else None)
+    assert result["target_ce"] == pytest.approx(expected_loss, abs=1e-6)
+    assert result["valid_targets"] == 5
+    assert result["valid_bytes"] == (3 if has_stop_targets else 5)
+
+
 def test_sft_metrics_reject_global_zero_targets():
     model = _FixedLogitsModel()
     batch = [(torch.tensor([[0, 1]]), torch.tensor([[-1, -1]]), (), None)]
@@ -309,3 +361,47 @@ def test_two_rank_bpb_stops_after_uneven_iterator_exhaustion(tmp_path):
         assert result["scored_bytes"] == 7
         assert result["max_batches"] == 2
         assert result["bpb"] == pytest.approx(3 / (7 * math.log(2)))
+
+
+def _distributed_sparse_sft_worker(rank, directory, store_uri):
+    dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=15))
+    try:
+        class Model(_FixedLogitsModel):
+            def __call__(self, x, **kwargs):
+                logits = super().__call__(x, **kwargs)
+                if rank == 1:
+                    logits[0, 1] = torch.tensor([0., 4., 0.])
+                return logits
+
+        x = torch.tensor([[0, 1]])
+        stop_batch = (x, torch.tensor([[1, 2]]), ((0, rank * 10, 2),), None,
+                      torch.tensor([[True, False]]))
+        batches = [stop_batch]
+        if rank == 1:
+            no_stop = (x, torch.tensor([[1, 1]]), ((0, 11, 2),), None,
+                       torch.tensor([[True, True]]))
+            empty = (x, torch.full_like(x, -1), (), None,
+                     torch.zeros_like(x, dtype=torch.bool))
+            batches = [no_stop, empty, stop_batch]
+        result = evaluate_sft_metrics(Model(), batches, 10, torch.tensor([0, 1, 0]), 2)
+        (Path(directory) / f"sparse_sft_rank_{rank}.json").write_text(json.dumps(result), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_sft_stop_counts_include_sparse_and_empty_local_batches(tmp_path):
+    mp.spawn(_distributed_sparse_sft_worker,
+             args=(str(tmp_path), (tmp_path / "sparse_sft_gloo").as_uri()), nprocs=2, join=True)
+    expected_text_ce = torch.nn.functional.cross_entropy(
+        torch.tensor([[0., 4., 0.]]), torch.tensor([1]),
+    ).item()
+    for rank in range(2):
+        result = json.loads((tmp_path / f"sparse_sft_rank_{rank}.json").read_text(encoding="utf-8"))
+        assert result["assistant_end_count"] == 2
+        assert result["assistant_end_accuracy"] == 0.5
+        assert result["valid_targets"] == 6
+        assert result["valid_bytes"] == 4
+        assert result["evaluated_examples"] == 3
+        assert result["bpb"] == pytest.approx(expected_text_ce / math.log(2), abs=1e-6)
+        assert result["target_ce"] == pytest.approx(expected_text_ce + 4 / 6, abs=1e-6)

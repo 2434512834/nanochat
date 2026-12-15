@@ -27,20 +27,21 @@ class SmolTalk(Task):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        nested = self.ds.data.schema.field("messages").type
-        extra = [name for name in UNSUPPORTED_CONVERSATION_FIELDS if name in self.ds.column_names]
-        if not extra and (pa.types.is_list(nested) or pa.types.is_large_list(nested)):
+        table = self.ds.table
+        nested = table.schema.field("messages").type
+        has_extra_fields = any(name in table.column_names for name in UNSUPPORTED_CONVERSATION_FIELDS)
+        if not has_extra_fields and (pa.types.is_list(nested) or pa.types.is_large_list(nested)):
             message = nested.value_type
             if (pa.types.is_struct(message) and {field.name for field in message} == {"role", "content"}
                     and pa.types.is_string(message.field("content").type)
                     and pa.types.is_string(message.field("role").type)):
-                roles = pc.struct_field(pc.list_flatten(self.ds.data.column("messages")), "role")
+                roles = pc.struct_field(pc.list_flatten(table.column("messages")), "role")
                 unsupported = pa.array(sorted(UNSUPPORTED_CHAT_ROLES), type=roles.type)
                 if not pc.any(pc.is_in(roles, value_set=unsupported)).as_py():
                     return
-        for index, row in enumerate(self.ds.select_columns(["messages", *extra])):
+        for index in range(len(self.ds)):
             try:
-                validate_chat_fields(row)
+                validate_chat_fields(self.ds[index])
             except UnsupportedChatFieldError as error:
                 raise ValueError(f"SmolTalk train logical source index {index}: {error}") from error
             except ValueError:

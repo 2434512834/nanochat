@@ -40,7 +40,10 @@ from nanochat.core_eval import evaluate_task
 from nanochat.dataloader import (tokenizing_distributed_data_loader_bos_bestfit,
                                  tokenizing_distributed_data_loader_with_state_bos_bestfit,
                                  verified_parquet_sha256)
-from nanochat.dataset import DATASET_SPLITS, _dataset_directories, add_dataset_path_argument, get_parquet_paths, fingerprint_parquet_files
+from nanochat.dataset import (
+    DATASET_SPLITS, _dataset_directories, add_dataset_path_argument, fingerprint_base_validation,
+    fingerprint_parquet_files, get_parquet_paths,
+)
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.eval_buckets import (DEFAULT_LENGTH_EDGES_BYTES, evaluate_grouped_bpb,
                                    validate_length_edges)
@@ -169,10 +172,10 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         # Shuffle for consistent subsampling when using max_per_task
         shuffle_rng = random.Random(1337)
         shuffle_rng.shuffle(data)
-        if max_per_task > 0:
-            data = data[:max_per_task]
-
-        accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
+        accuracy = evaluate_task(
+            model, tokenizer, data, device, task_meta,
+            max_examples=max_per_task if max_per_task > 0 else None,
+        )
         if not math.isfinite(accuracy):
             raise ValueError(f"CORE task {label!r} produced a nonfinite accuracy")
         results[label] = accuracy
@@ -395,7 +398,7 @@ def main():
                     if ddp_rank == 0:
                         try:
                             fingerprint_status[0] = (
-                                fingerprint_parquet_files(get_parquet_paths("val", args.dataset_path)), None,
+                                fingerprint_base_validation(args.dataset_path, checkpoint_metadata=meta), None,
                             )
                         except Exception as error:
                             fingerprint_status[0] = (None, f"{type(error).__name__}: {error}")
@@ -403,9 +406,8 @@ def main():
                         dist.broadcast_object_list(fingerprint_status, src=0)
                     current_fingerprint, fingerprint_error = fingerprint_status[0]
                     if fingerprint_error:
-                        raise ValueError(f"Cannot fingerprint validation data: {fingerprint_error}")
-                    if current_fingerprint != saved_fingerprint:
-                        raise ValueError("Validation shard bytes differ from the checkpoint protocol; use --allow-different-val-data for a separate evaluation.")
+                        raise ValueError(f"Cannot verify validation data: {fingerprint_error} "
+                                         "Use --allow-different-val-data for a separate evaluation.")
             loader_function = (tokenizing_distributed_data_loader_with_state_bos_bestfit
                                if args.bpb_breakdown else tokenizing_distributed_data_loader_bos_bestfit)
             loader = loader_function(

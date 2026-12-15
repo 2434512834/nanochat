@@ -62,14 +62,16 @@ def _write_shard(path, *, offset):
     pq.write_table(pa.table({"text": texts}), path, row_group_size=4)
 
 
-def _run_training(args, *, base_dir, send_signal):
+def _run_training(args, *, base_dir, send_signal, offline=False):
     env = os.environ.copy()
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
         env.pop(name, None)
+    env.pop("NANOCHAT_DATASET_DIR", None)
     env.update(
         NANOCHAT_BASE_DIR=str(base_dir), NANOCHAT_DTYPE="float32",
         OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", WANDB_MODE="disabled",
         NANOCHAT_TEST_SIGNAL_AFTER_UPDATE="1" if send_signal else "0",
+        NANOCHAT_OFFLINE="1" if offline else "0",
     )
     return subprocess.run(
         [sys.executable, "-c", _RUN_BASE, *args,
@@ -183,6 +185,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
                 ("update", 1), ("checkpoint", 1), ("finished", 1),
             ]
     assert _events(first_attempt)[-1]["status"] == "signal_stopped"
+    assert not _events(first_attempt)[-1]["final_evaluation_complete"]
 
     resumed = _run_training([*args, "--resume-from-step=1"], base_dir=base_dir, send_signal=False)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
@@ -202,6 +205,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     assert final_identity["attempt_id"] != first_identity["attempt_id"]
     second_attempt = checkpoint_dir / "run_records" / final_identity["run_id"] / final_identity["attempt_id"]
     second_events = _events(second_attempt)
+    assert not second_events[-1]["final_evaluation_complete"], "validation is disabled for this run"
     assert [(event["event"], event["step"]) for event in second_events
             if event["event"] in {"resumed", "update", "checkpoint", "finished"}] == [
                 ("resumed", 1), ("update", 2), ("checkpoint", 2), ("finished", 2),
@@ -261,3 +265,66 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
                 (event["step"], event["valid_targets"], event["loss_nats_sum"])
                 for event in reference_updates
             ]
+
+
+def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_weights(tmp_path):
+    base_dir = tmp_path / "base"
+    dataset_dir = tmp_path / "dataset"
+    _make_tokenizer(base_dir / "tokenizer")
+    _write_shard(dataset_dir / "train" / "tiny.parquet", offset=0)
+    _write_shard(dataset_dir / "val" / "tiny.parquet", offset=100)
+    args = [
+        "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
+        "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
+        "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
+        "--embedding-precision=C", "--device-batch-size=1",
+        "--total-batch-size=8", "--num-iterations=1", "--packing-buffer-size=4",
+        "--eval-every=1", "--eval-tokens=8", "--core-metric-every=-1",
+        "--sample-every=-1", "--save-every=-1", "--model-tag=terminal-test",
+        f"--dataset-path={dataset_dir}",
+    ]
+    interrupted = _run_training(args, base_dir=base_dir, send_signal=True)
+    assert interrupted.returncode == 0, interrupted.stdout + interrupted.stderr
+    checkpoint_dir = base_dir / "base_checkpoints" / "terminal-test"
+    metadata_path = checkpoint_dir / "meta_000001.json"
+    interrupted_meta = json.loads(metadata_path.read_text())
+    assert interrupted_meta["optimization_run"]["status"] == "signal_stopped"
+    assert not interrupted_meta["optimization_run"]["final_evaluation_complete"]
+    original_files = {path.name: path.read_bytes() for path in checkpoint_dir.glob("*000001*.pt")}
+    interrupted_labels = json.loads((checkpoint_dir / "labels.json").read_text())
+
+    # Dataset path and disabled CORE must be inherited before offline preflight.
+    resume_args = ["--device-type=cpu", "--attention-backend=sdpa",
+                   "--model-tag=terminal-test", "--resume-from-step=1"]
+    resumed = _run_training(resume_args, base_dir=base_dir, send_signal=False, offline=True)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert resumed.stdout.count("Validation bpb:") == 1
+    completed_meta = json.loads(metadata_path.read_text())
+    assert completed_meta["checkpoint_id"] == interrupted_meta["checkpoint_id"]
+    assert completed_meta["checkpoint_manifest"] == interrupted_meta["checkpoint_manifest"]
+    assert completed_meta["run_identity"] == interrupted_meta["run_identity"]
+    assert completed_meta["optimization_run"]["status"] == "complete"
+    assert completed_meta["optimization_run"]["final_evaluation_complete"]
+    assert completed_meta["optimization_run"]["terminal_work_complete"]
+    assert completed_meta["dataloader"] == interrupted_meta["dataloader"]
+    labels = json.loads((checkpoint_dir / "labels.json").read_text())
+    assert labels["final"] == {"step": 1, "checkpoint_id": interrupted_meta["checkpoint_id"]}
+    for name, data in original_files.items():
+        assert (checkpoint_dir / name).read_bytes() == data
+
+    # Repeating a completed terminal resume must not consume evaluation RNG or
+    # mutate metadata. Replay labels after a crash between metadata completion
+    # and label publication, including an improved best candidate.
+    interrupted_labels["best"]["value"] = completed_meta["val_bpb"] + 1.0
+    (checkpoint_dir / "labels.json").write_text(json.dumps(interrupted_labels))
+    completed_bytes = metadata_path.read_bytes()
+    again = _run_training(resume_args, base_dir=base_dir, send_signal=False, offline=True)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "Validation bpb:" not in again.stdout
+    assert metadata_path.read_bytes() == completed_bytes
+    repaired_labels = json.loads((checkpoint_dir / "labels.json").read_text())
+    assert repaired_labels["best"]["step"] == repaired_labels["final"]["step"] == 1
+    assert repaired_labels["best"]["value"] == completed_meta["val_bpb"]
+    summaries = [json.loads(path.read_text()) for path in (base_dir / "profile").glob("phase-summary-*.json")]
+    assert len(summaries) == 3
+    assert sum("checkpoint_finalize" in item["phases"] for item in summaries) == 2

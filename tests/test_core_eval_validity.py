@@ -1,3 +1,4 @@
+import json
 import random
 from unittest.mock import patch
 
@@ -70,7 +71,7 @@ def test_core_remote_rank_failure_is_reported_before_score_reduction(monkeypatch
     monkeypatch.setattr(core_eval, "evaluate_example", lambda *args: True)
 
     def gather(statuses, local):
-        statuses[:] = [local, (1, "example 0: ValueError: bad score")]
+        statuses[:] = [local, (local[0], "example 0: ValueError: bad score")]
 
     with patch.object(core_eval.dist, "is_initialized", return_value=True), \
          patch.object(core_eval.dist, "get_rank", return_value=0), \
@@ -89,3 +90,112 @@ def test_core_bundle_rejects_empty_task_list(tmp_path, monkeypatch):
     monkeypatch.setattr(base_eval, "ensure_core_bundle", lambda: str(tmp_path))
     with pytest.raises(ValueError, match="no evaluation tasks"):
         base_eval.evaluate_core(None, None, torch.device("cpu"))
+
+
+def test_core_subsample_keeps_full_fewshot_pool(tmp_path, monkeypatch):
+    from scripts import base_eval
+
+    (tmp_path / "eval_data").mkdir()
+    (tmp_path / "core.yaml").write_text(json.dumps({"icl_tasks": [{
+        "label": "demo", "dataset_uri": "demo.jsonl",
+        "icl_task_type": "multiple_choice", "num_fewshot": [2],
+    }]}), encoding="utf-8")
+    (tmp_path / "eval_meta_data.csv").write_text(
+        "Eval Task,Random baseline\ndemo,50\n", encoding="utf-8",
+    )
+    rows = [{"query": f"Question {index}?", "choices": ["A", "B"], "gold": 0}
+            for index in range(10)]
+    (tmp_path / "eval_data" / "demo.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8",
+    )
+    monkeypatch.setattr(base_eval, "ensure_core_bundle", lambda: str(tmp_path))
+    rendered = []
+    original_render = core_eval.render_prompts_mc
+
+    def render(item, delimiter, fewshot):
+        rendered.append((item, fewshot))
+        return original_render(item, delimiter, fewshot)
+
+    monkeypatch.setattr(core_eval, "render_prompts_mc", render)
+
+    class Tokenizer:
+        def get_bos_token_id(self):
+            return 0
+
+        def __call__(self, prompts, *, prepend):
+            return [[prepend, *prompt.encode("utf-8")] for prompt in prompts]
+
+    class Model:
+        def __call__(self, tokens):
+            # Equal option likelihoods select the first option, the reference.
+            return torch.zeros((*tokens.shape, 256), device=tokens.device)
+
+    results = base_eval.evaluate_core(Model(), Tokenizer(), torch.device("cpu"), max_per_task=1)
+    assert results["results"] == {"demo": 1.0}
+    assert len(rendered) == 1
+    query, fewshot = rendered[0]
+    assert len(fewshot) == 2
+    assert all(example != query for example in fewshot)
+
+
+def test_core_score_limit_keeps_the_same_fewshot_prompts(monkeypatch):
+    data = list(range(10))
+    observed = []
+
+    def evaluate(index, model, tokenizer, pool, device, meta):
+        assert pool is data
+        observed.append((index, core_eval.sample_fewshot_indices(len(pool), index, 2)))
+        return index % 2 == 0
+
+    monkeypatch.setattr(core_eval, "evaluate_example", evaluate)
+    core_eval.evaluate_task(None, None, data, torch.device("cpu"), _META)
+    full_prompts = observed[:]
+    observed.clear()
+    score = core_eval.evaluate_task(None, None, data, torch.device("cpu"), _META, max_examples=3)
+    assert observed == full_prompts[:3]
+    assert score == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_core_distributed_score_limit_covers_only_selected_queries(monkeypatch, rank):
+    visited = []
+
+    def evaluate(index, *args):
+        visited.append(index)
+        return index == 0
+
+    def gather(statuses, local):
+        assert local == ((5, 2), None)
+        statuses[:] = [local] * 3
+
+    def reduce(correct, op):
+        assert tuple(correct.shape) == (2,)
+        correct.copy_(torch.tensor([1., 0.]))
+
+    monkeypatch.setattr(core_eval, "evaluate_example", evaluate)
+    with patch.object(core_eval.dist, "is_initialized", return_value=True), \
+         patch.object(core_eval.dist, "get_rank", return_value=rank), \
+         patch.object(core_eval.dist, "get_world_size", return_value=3), \
+         patch.object(core_eval.dist, "all_gather_object", side_effect=gather), \
+         patch.object(core_eval.dist, "all_reduce", side_effect=reduce):
+        score = core_eval.evaluate_task(None, None, [{}] * 5, torch.device("cpu"),
+                                        _META, max_examples=2)
+    assert visited == list(range(rank, 2, 3))
+    assert score == 0.5
+
+
+def test_core_distributed_score_limit_mismatch_is_rejected_before_reduction(monkeypatch):
+    monkeypatch.setattr(core_eval, "evaluate_example", lambda *args: True)
+
+    def gather(statuses, local):
+        statuses[:] = [local, ((5, 3), None)]
+
+    with patch.object(core_eval.dist, "is_initialized", return_value=True), \
+         patch.object(core_eval.dist, "get_rank", return_value=0), \
+         patch.object(core_eval.dist, "get_world_size", return_value=2), \
+         patch.object(core_eval.dist, "all_gather_object", side_effect=gather), \
+         patch.object(core_eval.dist, "all_reduce") as reduce:
+        with pytest.raises(ValueError, match="ranks disagree on task size"):
+            core_eval.evaluate_task(None, None, [{}] * 5, torch.device("cpu"),
+                                    _META, max_examples=2)
+        reduce.assert_not_called()

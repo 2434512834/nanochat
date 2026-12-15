@@ -57,9 +57,10 @@ def test_state_policy_mismatch_rejected_before_loading():
     assert not default_optimizer.state
 
 
-def test_moment_shape_mismatch_rejected_before_loading():
+@pytest.mark.parametrize("state_dtype", ["float32", "param"])
+def test_moment_shape_mismatch_rejected_before_loading(state_dtype):
     param = torch.nn.Parameter(torch.ones(8, 4, dtype=torch.bfloat16))
-    optimizer = make_optimizer(param)
+    optimizer = make_optimizer(param, state_dtype=state_dtype)
     optimizer.state[param] = {
         "step": 1,
         "exp_avg": torch.ones_like(param, dtype=torch.float32),
@@ -68,7 +69,7 @@ def test_moment_shape_mismatch_rejected_before_loading():
     saved = deepcopy(optimizer.state_dict())
     saved["state"][0]["exp_avg_sq"] = torch.ones(2, 16, dtype=torch.float32)
     restored_param = torch.nn.Parameter(param.detach().clone())
-    restored = make_optimizer(restored_param)
+    restored = make_optimizer(restored_param, state_dtype=state_dtype)
     with pytest.raises(ValueError, match="invalid exp_avg_sq shape"):
         restored.load_state_dict(saved)
     assert not restored.state

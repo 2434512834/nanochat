@@ -163,3 +163,26 @@ def test_lccc_decisions_trace_tail_trim_and_rejections(tmp_path):
     assert [record["sample_id"] for record in records] == ["one", "two", "three", "four"]
     assert all("messages" not in record for record in records)
     assert classify_lccc_turns(["user", None])["reason_code"] == "invalid_turn_type"
+
+
+@pytest.mark.parametrize("completion,expected", [
+    ("def add(a, b): return a + b", True),
+    ("def add(a, b): return 0", False),
+    ("raise SystemExit(0)", False),
+    ("import sys\nsys.exit(0)", False),
+    ("import os\nos._exit(0)", False),
+    ("def add(a, b): raise SystemExit(0)", False),
+    ("print('candidate output', end='')\ndef add(a, b): return a + b", True),
+    ("print = None\ndef add(a, b): return a + b", True),
+])
+def test_humaneval_requires_tests_to_finish(completion, expected):
+    from tasks.humaneval import HumanEval
+
+    # Avoid downloading a dataset: exercise its real subprocess scoring path.
+    task = object.__new__(HumanEval)
+    conversation = {
+        "messages": [{"role": "user", "content": "def add(a, b):\n    pass\n"}],
+        "entry_point": "add",
+        "test": "def check(candidate):\n    assert candidate(2, 3) == 5",
+    }
+    assert task.evaluate(conversation, completion) is expected

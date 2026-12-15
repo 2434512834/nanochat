@@ -71,15 +71,10 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                     ranks = metadata.get("optimizer_ranks")
                     if isinstance(ranks, list) and len(ranks) != world_size:
                         issues.append(f"SFT resume optimizer rank count {len(ranks)} differs from world size {world_size}")
-                elif load_optimizer:
-                    # Base optimizer warm-start is optional when no shard was
-                    # published; a declared shard is an actual read dependency.
-                    ranks = metadata.get("optimizer_ranks")
-                    for rank in range(world_size):
-                        shard = checkpoint_dir / f"optim_{chosen_step:06d}_rank{rank}.pt"
-                        if (isinstance(ranks, list) and rank in ranks) or (
-                                ranks is None and shard.exists()):
-                            model_paths.append(shard)
+                elif load_optimizer and metadata.get("optimizer_ranks") == list(range(world_size)):
+                    # Fresh SFT only loads optimizer shards at a matching world size.
+                    model_paths.extend(checkpoint_dir / f"optim_{chosen_step:06d}_rank{rank}.pt"
+                                       for rank in range(world_size))
 
         if dataset_path:
             dataset_paths.append(dataset_path)

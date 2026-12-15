@@ -22,6 +22,8 @@ from nanochat.checkpoint_manager import load_model
 from nanochat.context_policy import resolve_context_policy
 from nanochat.generation_config import validate_sampling_config
 
+_FLOAT32_INFO = torch.finfo(torch.float32)
+
 # -----------------------------------------------------------------------------
 class KVCache:
     """
@@ -136,25 +138,38 @@ class KVCache:
 def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
     temperature, top_k = validate_sampling_config(temperature, top_k)
-    candidate_ids, candidate_logits = sampling_candidates(logits, top_k)
     if temperature == 0.0:
-        return candidate_ids.gather(1, candidate_logits.argmax(dim=-1, keepdim=True))
-    centered = (candidate_logits - candidate_logits.max(dim=-1, keepdim=True).values) / temperature
+        # Positive top-k never changes the greedy maximum or its lowest-ID
+        # tie break. Validate logits without building and sorting candidates.
+        work, _ = _validated_sampling_logits(logits)
+        return work.argmax(dim=-1, keepdim=True)
+    candidate_ids, candidate_logits = sampling_candidates(logits, top_k)
+    scaling_logits = candidate_logits
+    scaling_temperature = temperature
+    if temperature < _FLOAT32_INFO.tiny or temperature > _FLOAT32_INFO.max:
+        # Python accepts temperatures outside FP32's range. Use FP64 only for
+        # those rare requests so scaling cannot turn 0/0 or -inf/inf into NaN.
+        # MPS lacks FP64 kernels; its exceptional path computes probabilities
+        # on CPU and returns them to the sampling device below.
+        scaling_logits = candidate_logits.to(
+            device="cpu" if candidate_logits.device.type == "mps" else candidate_logits.device,
+            dtype=torch.float64,
+        )
+        # A CPU scalar denominator is optimized to multiplication by its
+        # reciprocal on CUDA, which overflows for the smallest FP64 values.
+        scaling_temperature = torch.tensor(temperature, device=scaling_logits.device, dtype=torch.float64)
+    centered = (scaling_logits - scaling_logits.max(dim=-1, keepdim=True).values) / scaling_temperature
     probs = F.softmax(centered, dim=-1)
+    if probs.device != candidate_ids.device:
+        probs = probs.to(device=candidate_ids.device, dtype=torch.float32)
     choice = torch.multinomial(probs, num_samples=1, generator=rng)
     return candidate_ids.gather(1, choice)
 
 
-def sampling_candidates(logits, top_k=None):
-    """Return at most K finite candidates, resolving all cutoff ties by token ID.
-
-    Candidate columns are ordered by token ID. If a row has fewer than K finite
-    tokens, trailing columns have -inf logits and zero sampling probability.
-    ``top_k=0`` and ``None`` both mean the full finite vocabulary.
-    """
+def _validated_sampling_logits(logits):
+    """Share finite-logit admission between greedy and stochastic sampling."""
     if logits.ndim != 2 or not logits.is_floating_point() or not logits.shape[0] or not logits.shape[1]:
         raise ValueError("logits must be a non-empty floating BxV tensor")
-    _, top_k = validate_sampling_config(1.0, top_k)
     work = logits.float()
     invalid = torch.isnan(work) | torch.isposinf(work)
     if invalid.any():
@@ -164,6 +179,18 @@ def sampling_candidates(logits, top_k=None):
     if (~finite.any(dim=-1)).any():
         rows = torch.nonzero(~finite.any(dim=-1), as_tuple=False).flatten().tolist()
         raise ValueError(f"all logits are masked in rows {rows}")
+    return work, finite
+
+
+def sampling_candidates(logits, top_k=None):
+    """Return at most K finite candidates, resolving all cutoff ties by token ID.
+
+    Candidate columns are ordered by token ID. If a row has fewer than K finite
+    tokens, trailing columns have -inf logits and zero sampling probability.
+    ``top_k=0`` and ``None`` both mean the full finite vocabulary.
+    """
+    _, top_k = validate_sampling_config(1.0, top_k)
+    work, finite = _validated_sampling_logits(logits)
     batch, vocab = work.shape
     token_ids = torch.arange(vocab, device=work.device).expand(batch, -1)
     if not top_k or top_k >= vocab:

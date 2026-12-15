@@ -5,6 +5,7 @@ It is a coding benchmark.
 """
 
 import re
+from uuid import uuid4
 from nanochat.execution import execute_code
 from tasks.common import Task, load_hub_dataset
 
@@ -92,6 +93,14 @@ class HumanEval(Task):
             + "\n"
             + f"check({conversation['entry_point']})"
         )
-        result = execute_code(program)
-        success = result.success
-        return success
+        # A zero exit status alone does not prove that check() ran: a candidate
+        # can call sys.exit(0) or os._exit(0) before reaching the tests. Keep the
+        # completion signal outside the candidate's globals and emit it only
+        # after the entire program (including check) returns normally.
+        completion_marker = "nanochat-humaneval-" + uuid4().hex
+        checked_program = (
+            f"exec(compile({program!r}, '<humaneval>', 'exec'), {{'__name__': '__main__'}})\n"
+            f"print('\\n' + {completion_marker!r})\n"
+        )
+        result = execute_code(checked_program)
+        return result.success and completion_marker in result.stdout.splitlines()

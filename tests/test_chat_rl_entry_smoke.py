@@ -200,6 +200,24 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     assert updates[0]["fixed_policy_kl_before_after"] >= 0
     assert updates[0]["sampled_parameter_update_ratio"] > 0
 
+    no_signal = tmp_path / "no-signal"
+    with monkeypatch.context() as patch:
+        patch.setattr(TinyTask, "reward", lambda *_: 0.0)
+        with pytest.raises(RuntimeError, match="without a successful optimizer update"):
+            _run_rl(patch, no_signal)
+    no_signal_dir = no_signal / "chatrl_checkpoints" / "tiny"
+    labels = json.loads((no_signal_dir / "labels.json").read_text(encoding="utf-8"))
+    assert labels["latest"]["step"] == 2
+    assert "final" not in labels
+    _, _, failure_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(
+        no_signal_dir, 2, "cpu", load_optimizer=True,
+    )
+    assert failure_meta["rl_resume"]["successful_update_step"] == 0
+    event_files = (no_signal_dir / "run_records").rglob("events.jsonl")
+    events = [json.loads(line) for path in event_files
+              for line in path.read_text(encoding="utf-8").splitlines()]
+    assert any(row["event"] == "finished" and row["status"] == "no_learning_signal" for row in events)
+
     original_example = TinyTask.get_example
 
     def reject_generation(*args, **kwargs):

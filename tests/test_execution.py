@@ -23,6 +23,10 @@ def test_exception_is_captured():
     assert "ZeroDivisionError" in result.error
 
 
+def test_zero_system_exit_remains_successful_generic_execution():
+    assert execute_code("raise SystemExit(0)").success
+
+
 def test_timeout_kills_infinite_loop():
     start = time.time()
     result = execute_code("while True: pass", timeout=2.0)

@@ -1,6 +1,8 @@
 import copy
+import json
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from nanochat import chat_protocol as protocol
@@ -77,21 +79,31 @@ def test_protocol_binding_refuses_legacy_exact_resume_and_partial_records():
 
 
 @pytest.mark.parametrize("extra, role, match", [
-    ({}, "tool", "role='tool'"),
+    ({}, "assistant", None),
+    ({}, "tool", r"index 0:.*role='tool'"),
     ({"tool_calls": None}, "assistant", "tool_calls"),
 ])
-def test_smoltalk_raw_preflight_catches_unconsumed_fields(extra, role, match):
-    class Source:
-        data = pa.Table.from_pylist([{"messages": [{"role": role, "content": "text"}], **extra}])
-        column_names = data.column_names
-
-        def select_columns(self, columns):
-            return self.data.select(columns).to_pylist()
-
-    task = object.__new__(SmolTalk)
-    task.ds = Source()
-    with pytest.raises(ValueError, match=match):
+def test_smoltalk_raw_preflight_uses_cached_parquet(tmp_path, monkeypatch, extra, role, match):
+    repo_id = "HuggingFaceTB/smol-smoltalk"
+    cache = tmp_path / "task_data" / "HuggingFaceTB--smol-smoltalk" / "default" / "train"
+    cache.mkdir(parents=True)
+    table = pa.Table.from_pylist([{"messages": [
+        {"role": "user", "content": "question"}, {"role": role, "content": "answer"},
+    ], **extra}])
+    pq.write_table(table, cache / "00000.parquet")
+    (cache / "manifest.json").write_text(json.dumps({
+        "cache_version": 1, "repo_id": repo_id, "subset": "default", "split": "train",
+        "files": ["00000.parquet"],
+    }), encoding="utf-8")
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    task = SmolTalk(split="train")
+    if match is None:
         task.preflight_chat_fields()
+        assert task[0]["messages"][1]["content"] == "answer"
+    else:
+        with pytest.raises(ValueError, match=match):
+            task.preflight_chat_fields()
 
 
 def test_packing_restore_rejects_invalid_buffer_values(tokenizer):

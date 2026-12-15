@@ -35,6 +35,11 @@ def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
 
 
+def _window_key_count(left, context_len):
+    """A left window counts earlier keys; the current position is also visible."""
+    return context_len if left < 0 else min(context_len, left + 1)
+
+
 def _supervised_cross_entropy(logits, targets, reduction):
     targets = targets.reshape(-1)
     logits = logits.reshape(-1, logits.size(-1))
@@ -407,7 +412,7 @@ class GPT(nn.Module):
         attn_flops = 0
         for window_size in self.window_sizes:
             window = window_size[0]  # (left, right) tuple, we use left
-            effective_seq = t if window < 0 else min(window, t)
+            effective_seq = _window_key_count(window, t)
             attn_flops += 12 * h * q * effective_seq
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
@@ -427,11 +432,12 @@ class GPT(nn.Module):
     def estimate_decode_flops(self, context_len):
         """
         Forward FLOPs to decode one token at a given context length during inference:
-        2 FLOPs per matmul param, plus attention over min(context, window) per layer.
+        2 FLOPs per matmul param, plus attention over visible keys per layer.
         """
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
-        attn_flops = sum(4 * h * q * min(context_len, window) for window, _ in self.window_sizes)
+        attn_flops = sum(4 * h * q * _window_key_count(window, context_len)
+                         for window, _ in self.window_sizes)
         decode_flops = 2 * self.num_matmul_params() + attn_flops
         return decode_flops
 
@@ -443,7 +449,7 @@ class GPT(nn.Module):
         q = self.config.n_embd // self.config.n_head
         attn_flops = 0
         for window, _ in self.window_sizes:
-            w = min(window, num_tokens)
+            w = _window_key_count(window, num_tokens)
             attended_tokens = w * (w + 1) // 2 + (num_tokens - w) * w # ramp up to w, then flat
             attn_flops += 4 * h * q * attended_tokens
         prefill_flops = 2 * self.num_matmul_params() * num_tokens + attn_flops
@@ -459,12 +465,13 @@ class GPT(nn.Module):
 
     def kv_read_bytes(self, context_len):
         """Bytes of KV cache *read* by one decode step at a given context length, per row.
-        Sliding window layers only attend to (and read) the last `window` tokens."""
+        A left window reads up to `window + 1` keys, including the current one."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = self.compute_dtype.itemsize
         total = 0
         for window, _ in self.window_sizes:
-            total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * min(context_len, window)
+            total += (2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
+                      * _window_key_count(window, context_len))
         return total
 
     def num_scaling_params(self):
@@ -526,7 +533,9 @@ class GPT(nn.Module):
                  state_dtype='float32' if self.config.embedding_precision == 'B' else 'param'),
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
-            dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
+            # Preserve the reference peak (scalar_lr=0.5 -> 0.2), while
+            # respecting the caller's batch scaling and scalar LR override.
+            dict(kind='adamw', params=smear_params, lr=scalar_lr * 0.4, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
         if adamw_weight_decay is not None:
             for group in param_groups:

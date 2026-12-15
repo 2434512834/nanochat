@@ -580,7 +580,7 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
     )
     publish_checkpoint_labels(
         checkpoint_dir, completed_attempts,
-        final=completed_attempts == num_steps, require_optimizer=True,
+        final=completed_attempts == num_steps and successful_updates > 0, require_optimizer=True,
     )
     log_run_event("checkpoint", step=completed_attempts,
                   successful_update_step=successful_updates,
@@ -866,10 +866,15 @@ while attempt_step < num_steps:
 
 if stopped and attempt_step > last_saved_attempt:
     save_rl_boundary(attempt_step, successful_update_step, no_signal_windows)
-log_run_event("finished", step=attempt_step, status="signal_stopped" if stopped else "complete",
+run_status = "signal_stopped" if stopped else "complete"
+if not stopped and successful_update_step == 0:
+    run_status = "no_learning_signal"
+log_run_event("finished", step=attempt_step, status=run_status,
               successful_update_step=successful_update_step)
 if run_recorder is not None:
     run_recorder.close()
 wandb_run.finish() # wandb run finish
 stop_signals.restore()
 compute_cleanup()
+if run_status == "no_learning_signal":
+    raise RuntimeError("RL exhausted its scheduled attempts without a successful optimizer update")

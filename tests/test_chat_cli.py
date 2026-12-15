@@ -1,10 +1,57 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from nanochat.assistant_response import ToolEvent
 from nanochat.engine import GenerationStep
 from scripts import chat_cli
 from test_engine import ByteTokenizer
+
+
+@pytest.mark.parametrize("prompt", ["clear", "quit", "exit"])
+def test_one_shot_treats_commands_as_text_and_uses_full_context(prompt, monkeypatch, capsys):
+    calls = []
+    tokenizer = ByteTokenizer()
+    prompt_ids = [tokenizer.get_bos_token_id(), 65, 66, 67, 68]
+
+    def render_next_turn(user_input, *, history_tokens, system_text):
+        assert user_input == prompt and history_tokens is None
+        return prompt_ids
+
+    monkeypatch.setattr(tokenizer, "render_next_turn", render_next_turn, raising=False)
+    monkeypatch.setattr(tokenizer, "decode_single_token_bytes", lambda token_id: bytes([token_id]),
+                        raising=False)
+
+    class Engine:
+        def __init__(self, model, tokenizer, policy):
+            self.context_policy = policy
+
+        def generate_steps(self, prompt, **settings):
+            calls.append((prompt, settings["max_tokens"]))
+            yield GenerationStep([65], [1], [True], [False], ["length"], [1])
+
+    monkeypatch.setattr(chat_cli, "compute_init", lambda _: (False, 0, 0, 1, "cpu"))
+    model = SimpleNamespace(config=SimpleNamespace(sequence_len=24))
+    monkeypatch.setattr(chat_cli, "load_model", lambda *args, **kw: (model, tokenizer, {}))
+    monkeypatch.setattr(chat_cli, "Engine", Engine)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("one-shot mode read interactive input"))
+
+    args = ["--device-type", "cpu", "--prompt", prompt]
+    assert chat_cli.main([*args, "-m", "19"]) == 0
+    assert "Assistant: A" in capsys.readouterr().out
+    assert calls == [(prompt_ids, 19)]
+    assert chat_cli.main([*args, "-m", "20"]) == 2
+    assert "25 tokens, above context limit 24" in capsys.readouterr().out
+    assert calls == [(prompt_ids, 19)]
+
+
+def test_empty_explicit_prompt_is_a_usage_error(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("one-shot mode read interactive input"))
+    with pytest.raises(SystemExit) as error:
+        chat_cli.main(["--prompt", ""])
+    assert error.value.code == 2
+    assert "--prompt must contain nonempty text" in capsys.readouterr().err
 
 
 def test_cli_displays_complete_calculator_result_without_reencoding_history(tmp_path, monkeypatch, capsys):
