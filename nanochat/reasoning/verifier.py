@@ -4,6 +4,10 @@ import json
 import re
 import unicodedata
 
+from nanochat.reasoning.arithmetic import (
+    METHODS, derivation, exact_divide, integer_answer, plan_for, verification_target, verification_value,
+)
+
 
 VERIFIER_VERSION = "typed-reasoning-verifier-v1"
 PROC_NA = "not_applicable"
@@ -43,7 +47,12 @@ def _reverse_int(value):
     return result
 
 
-def _compute(op, args):
+def _compute(op, args, *, arithmetic=False):
+    if arithmetic and op in {"abs", "neg"} and len(args) == 1:
+        value = _require_int(args[0])
+        return abs(value) if op == "abs" else -value
+    if arithmetic and op == "div_exact" and len(args) == 2:
+        return _require_int(exact_divide(*map(_require_int, args)))
     if op in {"extract_integer", "reverse_digits"} and len(args) == 1:
         return (_digits if op == "extract_integer" else _reverse_int)(args[0])
     if op not in {"add", "mul", "sub"} or len(args) != 2:
@@ -88,6 +97,9 @@ def _oracle(case):
     """Independently solve the given goal and return its required data flow."""
     facts = case["facts"]
     kind = case["goal"]["kind"]
+    if kind == "arithmetic":
+        value = integer_answer(case["goal"]["operation"], _require_int(facts["a"]), _require_int(facts["b"]))
+        return _require_int(value), None
     if kind == "net_payment":
         value = sum(facts[name] * facts["unit_price"] for name in ("first_quantity", "second_quantity"))
         value -= facts["discount"]
@@ -155,7 +167,7 @@ def _start(facts):
     return values, {ref: ref for ref in values}
 
 
-def _evaluate_step(step, values, expressions):
+def _evaluate_step(step, values, expressions, *, arithmetic=False):
     if (set(step) != {"id", "op", "inputs", "result"}
             or type(step["id"]) is not str or not STEP_ID.fullmatch(step["id"])
             or type(step["op"]) is not str or type(step["inputs"]) is not list
@@ -166,7 +178,7 @@ def _evaluate_step(step, values, expressions):
     if ref in values or any(input_ref not in values for input_ref in step["inputs"]):
         raise KeyError("invalid, repeated, or forward reference")
     inputs = step["inputs"]
-    expected = _compute(step["op"], [values[item] for item in inputs])
+    expected = _compute(step["op"], [values[item] for item in inputs], arithmetic=arithmetic)
     if step["result"] != expected:
         raise ArithmeticError("incorrect result")
     values[ref] = expected
@@ -244,12 +256,114 @@ def _score_verified_steps(case, parsed, status, expected_value, goal):
     return status
 
 
+def arithmetic_steps(operation, a, b):
+    return derivation(operation, a, b, lambda op, args: _compute(op, args, arithmetic=True))
+
+
+def _matches_record(text, expected):
+    try:
+        record = _json_record(text or "")
+        return record == expected and all(type(record[key]) is type(value) for key, value in expected.items())
+    except (ValueError, RecursionError):
+        return False
+
+
+def _score_arithmetic(case, completion, parsed):
+    from nanochat.reasoning.protocol import HEADINGS
+
+    arm = case["arithmetic_arm"]
+    a, b = (case["facts"][name] for name in ("a", "b"))
+    operation = case["goal"]["operation"]
+    answer = format_answer(case)
+    expected = arithmetic_steps(operation, a, b) if arm != "A" else []
+    raw_answer = parsed.content
+    if not parsed.format_valid and arm != "A":
+        prefix, separator, suffix = _normalize(completion).rpartition(HEADINGS["final"])
+        raw_answer = suffix.strip() if separator and HEADINGS["final"] not in prefix else _normalize(completion)
+    content_correct = _matches_answer(raw_answer, answer)
+    status = _finish(
+        format_valid=parsed.format_valid, final_answer_correct=parsed.format_valid and content_correct,
+        arithmetic_answer_content_correct=content_correct, arithmetic_plan_correct=None,
+        arithmetic_step_correct=[False] * len(expected), arithmetic_required_steps=len(expected),
+        arithmetic_dependency_correct=None if arm == "A" else False, arithmetic_verification_correct=None,
+        reason_code=parsed.reason_code or ("ok" if content_correct else "wrong_final_answer"),
+    )
+    if arm == "A":
+        return {**status, "process_status": PROC_NA, "dependency_status": PROC_NA}
+    if arm == "C":
+        status["arithmetic_plan_correct"] = _matches_record(parsed.plan_content, plan_for(operation, a, b))
+        status.update(arithmetic_verification_correct=False, verification_status="incorrect")
+    if not parsed.format_valid:
+        return status
+
+    lines = [line for line in parsed.reasoning_content.splitlines() if line.strip()]
+    values, expressions = _start(case["facts"])
+    reference_map = {ref: ref for ref in values}
+    dependencies_ok = len(lines) == len(expected)
+    reasons = {}
+    for index, gold in enumerate(expected):
+        try:
+            step = _json_record(lines[index])
+            ref = _evaluate_step(step, values, expressions, arithmetic=True)
+            if step["op"] != gold["op"] or [reference_map.get(key) for key in step["inputs"]] != gold["inputs"]:
+                raise KeyError("derivation does not use the required operation and references")
+        except IndexError:
+            dependencies_ok = False
+            reasons[index] = "missing_step"
+        except KeyError:
+            dependencies_ok = False
+            reasons[index] = "invalid_step_dependency"
+        except ArithmeticError:
+            reasons[index] = "wrong_step_result"
+            # Keep valid reference lineage so a later step can be diagnosed independently.
+            ref = f"step:{step['id']}"
+            if step["op"] == gold["op"] and [reference_map.get(key) for key in step["inputs"]] == gold["inputs"]:
+                reference_map[ref] = f"step:{gold['id']}"
+            else:
+                dependencies_ok = False
+        except (ValueError, RecursionError):
+            dependencies_ok = False
+            reasons[index] = "unparseable_step"
+        else:
+            reference_map[ref] = f"step:{gold['id']}"
+            status["arithmetic_step_correct"][index] = True
+
+    process_ok = dependencies_ok and not reasons
+    status.update(
+        process_status="correct" if process_ok else "incorrect",
+        dependency_status="correct" if dependencies_ok else "incorrect",
+        arithmetic_dependency_correct=dependencies_ok,
+    )
+    if reasons:
+        index = min(reasons)
+        status.update(first_error_step=f"s{index + 1}", reason_code=reasons[index])
+    elif not dependencies_ok:
+        status["reason_code"] = "unexpected_extra_steps"
+    if arm == "C":
+        result_ref = next((ref for ref, name in reference_map.items() if name == f"step:{expected[-1]['id']}"), None)
+        target = verification_target(operation, a, b)
+        check_ok = (result_ref in values and verification_value(operation, a, b, values[result_ref]) == target
+                    and _matches_record(parsed.verification_content,
+                                        {"ref": result_ref, "method": METHODS[operation], "value": target}))
+        status.update(arithmetic_verification_correct=check_ok,
+                      verification_status="correct" if check_ok else "incorrect")
+        if process_ok and not status["arithmetic_plan_correct"]:
+            status["reason_code"] = "missing_or_wrong_plan"
+        elif process_ok and not check_ok:
+            status["reason_code"] = "missing_or_wrong_verification"
+    elif parsed.plan_content is not None or parsed.verification_content is not None:
+        status.update(format_valid=False, reason_code="unexpected_arithmetic_sections")
+    return status
+
+
 def score_completion(case, completion):
     """Score visible model output. Never use its asserted success or gold derivation."""
     from nanochat.reasoning.protocol import parse_completion
 
     mode = case["output_mode"]
     parsed = parse_completion(completion, mode)
+    if case.get("goal", {}).get("kind") == "arithmetic":
+        return _score_arithmetic(case, completion, parsed)
     if not parsed.format_valid:
         return _finish(reason_code=parsed.reason_code)
     if mode == "chat":

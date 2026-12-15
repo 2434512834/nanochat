@@ -5,6 +5,7 @@ from collections import defaultdict
 import hashlib
 import json
 from pathlib import Path
+from time import perf_counter
 
 from data.reasoning_corpus import load_manifest, load_split
 from nanochat.assistant_response import AssistantResponseParser
@@ -19,6 +20,7 @@ from nanochat.generation_config import (
     FIXED_EVAL_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
 )
 from nanochat.reasoning.verifier import VERIFIER_VERSION, score_completion
+from nanochat.reasoning.arithmetic import sign_pair
 from nanochat.run_identity import _write_json_atomic
 
 
@@ -64,6 +66,8 @@ def _score_response(case, response):
     process_ok = (case["output_mode"] != "steps" or (
         grade["process_status"] == "correct" and grade["dependency_status"] == "correct"
         and grade["verification_status"] in ("correct", "not_applicable")))
+    if case.get("arithmetic_arm") == "C":
+        process_ok = process_ok and grade["arithmetic_plan_correct"] and grade["arithmetic_verification_correct"]
     tool_ok = all(event.status not in ("incomplete", "budget_exceeded") for event in response.tool_results)
     reason = response.reason_code or grade["reason_code"]
     if not terminated:
@@ -98,6 +102,13 @@ def evaluate_cases(cases, engine, tokenizer, generation, *, history_mode="self",
             item = {key: case[key] for key in (
                 "sample_id", "group_id", "task", "slice", "output_mode", "answer",
             )}
+            arithmetic = case.get("arithmetic_arm") is not None
+            if arithmetic:
+                operation = case["goal"]["operation"]
+                operands = case["facts"]
+                item.update(arithmetic_arm=case["arithmetic_arm"], operation=operation,
+                            signs=sign_pair(operands["a"], operands["b"]),
+                            arithmetic_required_steps=len(case["steps"]))
             if case["output_mode"] == "steps" and "steps" in case:
                 item["reference_step_count"] = len(case["steps"])
             if "episode_id" in case:
@@ -122,12 +133,18 @@ def evaluate_cases(cases, engine, tokenizer, generation, *, history_mode="self",
             response_parser = AssistantResponseParser(
                 tokenizer, enable_tools=generation.enable_tools, answer_mode=case["output_mode"], max_steps=max_steps,
             )
+            started = perf_counter() if arithmetic else None
+            first_token = None
             for step in engine.generate_steps(prompt, **generation.engine_kwargs()):
+                if started is not None and first_token is None:
+                    first_token = perf_counter() - started
                 response_parser.feed(step)
             response_parser.close()
             response = response_parser.response
             # The final marker frames the next turn without changing the recorded finish reason.
             history_tokens = [*prompt, *response.history_token_ids, assistant_end]
+            if started is not None:
+                item.update(first_token_seconds=first_token, generation_seconds=perf_counter() - started)
             items.append({**item, **_score_response(case, response)})
     return items
 
@@ -172,6 +189,63 @@ def summarize(items):
         if "reference_step_count" in item:
             step_groups[item["reference_step_count"]].append(item)
     result["by_reference_step_count"] = {str(value): _metrics(rows) for value, rows in sorted(step_groups.items())}
+    arithmetic = [item for item in items if "arithmetic_arm" in item]
+    if arithmetic:
+        result["arithmetic"] = {
+            "all": _arithmetic_metrics(arithmetic),
+            "by_operation": {op: _arithmetic_metrics([item for item in arithmetic if item["operation"] == op])
+                             for op in ("addition", "subtraction", "multiplication", "division")},
+            "by_signs": {sign: _arithmetic_metrics([item for item in arithmetic if item["signs"] == sign])
+                         for sign in ("two_positive", "two_negative", "opposite_signs", "zero_operand")},
+        }
+    return result
+
+
+def _arithmetic_metrics(items):
+    if not items:
+        return {"total": 0}
+    result = _metrics(items)
+    steps = [item for item in items if item["arithmetic_arm"] != "A"]
+    plans = [item for item in items if item["arithmetic_arm"] == "C"]
+    total_steps = sum(item.get("arithmetic_required_steps", 0) for item in steps)
+
+    def fraction(rows, matches):
+        return sum(bool(matches(item)) for item in rows) / len(rows) if rows else None
+
+    first_times = [item["first_token_seconds"] for item in items if item.get("first_token_seconds") is not None]
+    timed_tokens = sum(max(0, item["sampled_tokens"] - 1) for item in items if item.get("first_token_seconds") is not None)
+    result.update(
+        answer_content_accuracy=fraction(items, lambda item: item.get("arithmetic_answer_content_correct")),
+        plan_accuracy=fraction(plans, lambda item: item.get("arithmetic_plan_correct")),
+        first_step_accuracy=fraction(steps, lambda item: (item.get("arithmetic_step_correct", []) or [False])[0]),
+        step_accuracy=(sum(sum(item.get("arithmetic_step_correct", ())) for item in steps) / total_steps
+                       if total_steps else None),
+        required_steps=total_steps,
+        all_steps_accuracy=fraction(steps, lambda item: item["process_status"] == "correct"),
+        dependency_accuracy=fraction(steps, lambda item: item.get("arithmetic_dependency_correct")),
+        verification_accuracy=fraction(plans, lambda item: item.get("arithmetic_verification_correct")),
+        repetitive_completion_rate=fraction(items, lambda item: item["repeated_3gram_ratio"] > 0),
+        mean_first_token_seconds=sum(first_times) / len(first_times) if first_times else None,
+        mean_post_first_token_seconds=(
+            sum(item["generation_seconds"] - item["first_token_seconds"] for item in items
+                if item.get("first_token_seconds") is not None) / timed_tokens if timed_tokens else None),
+        failure_counts={
+            "right_answer_wrong_steps": sum(item.get("arithmetic_answer_content_correct", False)
+                                            and item["process_status"] != "correct" for item in steps),
+            "right_steps_wrong_answer": sum(not item.get("arithmetic_answer_content_correct", False)
+                                            and item["process_status"] == "correct" for item in steps),
+            "right_answer_wrong_or_missing_plan": sum(item.get("arithmetic_answer_content_correct", False)
+                                                      and not item.get("arithmetic_plan_correct") for item in plans),
+            "right_answer_wrong_or_missing_verification": sum(item.get("arithmetic_answer_content_correct", False)
+                                                              and not item.get("arithmetic_verification_correct") for item in plans),
+            "right_content_without_eos": sum(item.get("arithmetic_answer_content_correct", False)
+                                             and item["finish_reason"] != "eos"
+                                             and (item["arithmetic_arm"] == "A" or item["process_status"] == "correct")
+                                             and (item["arithmetic_arm"] != "C" or (item["arithmetic_plan_correct"]
+                                                                                  and item["arithmetic_verification_correct"]))
+                                             for item in items),
+        },
+    )
     return result
 
 
@@ -182,7 +256,8 @@ def main(argv=None):
     parser.add_argument("--source", choices=("base", "sft", "rl"), default="sft")
     parser.add_argument("--corpus-dir", type=Path, required=True)
     parser.add_argument("--corpus-manifest-sha256", help="Pin evaluation to this externally recorded corpus manifest digest")
-    parser.add_argument("--split", choices=("dev", "test"), default="dev")
+    parser.add_argument("--split", choices=("dev", "test", "seen"), default="dev",
+                        help="seen is a diagnostic over the arithmetic training rows")
     parser.add_argument("--mode", choices=("chat", "direct", "steps"), help="Evaluate only this output mode")
     parser.add_argument("--history", choices=("self", "gold"), default="self")
     parser.add_argument("--model-tag", required=True)
@@ -206,13 +281,16 @@ def main(argv=None):
     try:
         generation = resolve_generation_config(args, defaults=FIXED_EVAL_GENERATION_DEFAULTS)
         manifest_sha = args.corpus_manifest_sha256 or sha256_file(args.corpus_dir / "manifest.json")
-        cases = load_split(args.corpus_dir, args.split, expected_manifest_sha256=manifest_sha)
+        corpus_split = "train" if args.split == "seen" else args.split
+        cases = load_split(args.corpus_dir, corpus_split, expected_manifest_sha256=manifest_sha)
+        if args.split == "seen" and (generation.enable_tools or any("arithmetic_arm" not in row for row in cases)):
+            raise ValueError("seen evaluation is restricted to tool-free arithmetic diagnostics")
         if args.mode is not None:
             cases = [case for case in cases if case["output_mode"] == args.mode]
         if not cases:
             raise ValueError("The selected reasoning split has no cases")
         manifest = load_manifest(args.corpus_dir, expected_sha256=manifest_sha)
-        suite_sha = manifest["files"][args.split]["sha256"]
+        suite_sha = manifest["files"][corpus_split]["sha256"]
     except (ValueError, OSError) as error:
         parser.error(str(error))
 

@@ -211,6 +211,8 @@ def _group_payload(case):
         facts["source"] = "".join(ch for ch in facts["source"] if "0" <= ch <= "9")
     if goal["kind"] == "net_payment":
         facts["first_quantity"], facts["second_quantity"] = sorted((facts["first_quantity"], facts["second_quantity"]))
+    if goal["kind"] == "arithmetic" and goal["operation"] in {"addition", "multiplication"}:
+        facts["a"], facts["b"] = sorted((facts["a"], facts["b"]))
     return [facts, goal]
 
 
@@ -361,6 +363,13 @@ def _file_record(raw, rows):
 def write_corpus(output_dir, sealed_test_dir, *, train_count=3000, dev_count=300, test_count=600,
                  seed=42, lccc_dir=None):
     """Write two mutually bound immutable bundles. Never replace an existing bundle."""
+    splits = generate_splits(train_count=train_count, dev_count=dev_count, test_count=test_count,
+                             seed=seed, lccc_dir=lccc_dir)
+    return publish_splits(output_dir, sealed_test_dir, splits, seed=seed)
+
+
+def publish_splits(output_dir, sealed_test_dir, splits, *, seed):
+    """Publish precompiled reasoning rows through the same isolation and manifest checks."""
     development, sealed = (Path(item).expanduser().resolve() for item in (output_dir, sealed_test_dir))
     if development == sealed or development.is_relative_to(sealed) or sealed.is_relative_to(development):
         raise ValueError("development and sealed test directories must be distinct and non-nested")
@@ -368,8 +377,9 @@ def write_corpus(output_dir, sealed_test_dir, *, train_count=3000, dev_count=300
         if target.exists():
             raise FileExistsError(f"refusing to overwrite existing corpus bundle: {target}")
         target.parent.mkdir(parents=True, exist_ok=True)
-    splits = generate_splits(train_count=train_count, dev_count=dev_count, test_count=test_count,
-                             seed=seed, lccc_dir=lccc_dir)
+    for split in SPLITS:
+        for row in splits[split]:
+            _check_row(row, split)
     audits = _audit_splits(splits)
     raw_splits = {split: _jsonl(rows) for split, rows in splits.items()}
     records = {split: _file_record(raw_splits[split], rows) for split, rows in splits.items()}
@@ -473,6 +483,13 @@ def _check_row(row, split):
         raise ValueError("wrong typed assistant parts")
     if mode == "direct" and [part["type"] for part in typed] != ["final"]:
         raise ValueError("direct supervision must be final-only")
+    if row["goal"]["kind"] == "arithmetic":
+        sections = {"A": ["final"], "B": ["reasoning", "final"],
+                    "C": ["plan", "reasoning", "verification", "final"]}
+        arm = row.get("arithmetic_arm")
+        if (row["task"] != "arithmetic" or row["goal"].get("version") != 1
+                or arm not in sections or [part["type"] for part in typed] != sections[arm]):
+            raise ValueError("wrong arithmetic goal version or supervision sections")
     result = score_completion(row, teacher_completion(row))
     if result["reason_code"] != "ok":
         raise ValueError(f"teacher completion refused: {result['reason_code']}")
