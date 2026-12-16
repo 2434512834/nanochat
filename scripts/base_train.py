@@ -577,13 +577,14 @@ print0(f"Vocab size: {vocab_size:,}")
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
-def build_model_meta(depth, attention):
+def build_model_meta(depth, attention, *, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
     try:
         model_dim, num_heads, num_kv_heads = head_layout(
-            depth, args.aspect_ratio, args.head_dim, GQA_KV_HEADS.get(attention),
+            depth, args.aspect_ratio if aspect_ratio is None else aspect_ratio,
+            args.head_dim, GQA_KV_HEADS.get(attention),
         )
     except ValueError as error:
         parser.error(str(error))
@@ -613,7 +614,11 @@ def get_scaling_params(m):
 def resolve_training_batch(m):
     scaling_params = get_scaling_params(m)
     target_tokens = int(args.target_param_data_ratio * scaling_params)
-    d12_ref = build_model_meta(12, "mha")
+    # The scaling reference must satisfy Smear's minimum width even when the
+    # requested model reaches it by using more layers with a smaller aspect ratio.
+    reference_width = math.ceil(12 * args.aspect_ratio / args.head_dim) * args.head_dim
+    reference_aspect = args.aspect_ratio if reference_width >= 24 else 2
+    d12_ref = build_model_meta(12, "mha", aspect_ratio=reference_aspect)
     d_ref = args.target_param_data_ratio * get_scaling_params(d12_ref)
     b_ref = BASE_REFERENCE_BATCH_SIZE
     batch_size = args.total_batch_size

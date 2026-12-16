@@ -1,4 +1,4 @@
-"""Compare width-24 nanochat decoders on disjoint decimal addition problems.
+"""Compare nanochat decoders on disjoint decimal addition problems.
 
 Run from the repository root with the GPU environment's Python interpreter.
 """
@@ -192,12 +192,21 @@ def main():
     parser.add_argument("--sft-steps", type=int, default=1000)
     parser.add_argument("--batch", type=int)
     parser.add_argument("--reasoning", action="store_true", help="Train BASE and SFT with a column trace before the answer")
+    parser.add_argument("--depth", type=int, action="append",
+                        help="Decoder depth to train. Repeat to select multiple depths.")
+    parser.add_argument("--hidden-size", type=int, default=24)
     args = parser.parse_args()
     context = REASONING_CONTEXT if args.reasoning else CONTEXT
     if args.batch is None:
         args.batch = 11 if args.reasoning else 32
     if min(args.base_steps, args.sft_steps, args.batch) < 1:
         parser.error("steps and batch must be positive")
+    if args.hidden_size < 24 or args.hidden_size % 4:
+        parser.error("hidden size must be at least 24 and a multiple of four for two rotary heads")
+    depths = list(dict.fromkeys(args.depth or (1, 2)))
+    if any(depth < 1 or args.hidden_size % depth for depth in depths):
+        parser.error("each decoder depth must be a positive divisor of the hidden size")
+    ffn_size = 4 * args.hidden_size
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     device = torch.device("cuda")
@@ -208,7 +217,7 @@ def main():
     tokenizer = RustBPETokenizer.from_directory(root / "tokenizer")
     if any(len(tokenizer.encode(char)) != 1 for char in "0123456789"):
         raise ValueError("Each digit must encode to one token")
-    report = dict(seed=SEED, hidden_size=24, attention_heads=2, ffn_size=96,
+    report = dict(seed=SEED, hidden_size=args.hidden_size, attention_heads=2, ffn_size=ffn_size,
                   dtype="float32", attention_backend="sdpa", gpu=torch.cuda.get_device_name(device),
                   torch=torch.__version__, batch=args.batch, context=context, reasoning=args.reasoning,
                   tokenizer_size=tokenizer.get_vocab_size(),
@@ -220,7 +229,7 @@ def main():
     common = ("--device-type", "cuda", "--compute-dtype", "float32", "--attention-backend", "sdpa",
               "--model-tag", TAG, "--device-batch-size", args.batch, "--total-batch-size", tokens,
               "--max-seq-len", context, "--eval-tokens", 4 * tokens)
-    for depth in (1, 2):
+    for depth in depths:
         arm_path = root / f"d{depth}"
         arm_path.mkdir()
         (arm_path / "tokenizer").symlink_to(root / "tokenizer", target_is_directory=True)
@@ -228,9 +237,9 @@ def main():
         report["models"][str(depth)] = arm
         for stage, family, steps, module, options in (
             ("base", "base_checkpoints", args.base_steps, "scripts.base_train",
-             ("--dataset-path", dataset, "--depth", depth, "--aspect-ratio", 24 // depth,
-              "--head-dim", 12, "--attention", "mha", "--ffn-activation", "relu2",
-              "--ffn-hidden-dim", 96, "--ffn-align", 8, "--window-pattern", "L",
+             ("--dataset-path", dataset, "--depth", depth, "--aspect-ratio", args.hidden_size // depth,
+              "--head-dim", args.hidden_size // 2, "--attention", "mha", "--ffn-activation", "relu2",
+              "--ffn-hidden-dim", ffn_size, "--ffn-align", 8, "--window-pattern", "L",
               "--model-seed", SEED, "--data-shuffle-seed", SEED, "--warmup-steps", 2,
               "--independent-documents", "--reset-document-positions",
               "--core-metric-every=-1", "--sample-every=-1", "--eval-final-only",
@@ -247,7 +256,7 @@ def main():
             model, snapshot, metadata = load_model_from_dir(
                 arm_path / family, device, "eval", model_tag=TAG, step=steps, attention_backend="sdpa")
             config = model.config
-            if (config.n_embd, config.n_layer) != (24, depth):
+            if (config.n_embd, config.n_layer) != (args.hidden_size, depth):
                 raise ValueError("Checkpoint architecture differs from the requested architecture")
             arm["parameters"] = sum(p.numel() for p in model.parameters())
             arm[stage] = {"checkpoint_id": metadata["checkpoint_id"],
