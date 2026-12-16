@@ -20,7 +20,7 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 
-from nanochat.checkpoint_manager import load_model, tokenizer_sha256
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat import chat_protocol
@@ -62,7 +62,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
     add_generation_arguments(parser)
-    parser.add_argument("--source", choices=("base", "sft", "rl"), required=True)
+    parser.add_argument("--source", choices=tuple(CHECKPOINT_FAMILIES), required=True)
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--suite-sha256", required=True,
                         help="Lowercase SHA256 from sha256sum; changes require a new protocol")

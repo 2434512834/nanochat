@@ -1,4 +1,4 @@
-"""Exercise rule routing with test doubles while the rule packages are empty."""
+"""Exercise rule routing and audit error handling."""
 
 from collections import Counter
 import json

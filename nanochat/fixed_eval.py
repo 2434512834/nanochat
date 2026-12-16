@@ -146,6 +146,7 @@ def load_suite(path: str | Path, *, expected_sha256: str):
     cases = []
     seen_ids = set()
     seen_prompts = {}
+    contrasts = defaultdict(list)
     with io.StringIO(suite_bytes.decode("utf-8"), newline=None) as stream:
         for line_number, line in enumerate(stream, 1):
             if not line.strip():
@@ -207,11 +208,21 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                 raise ValueError(f"Suite line {line_number}: source_hashes must contain SHA256 digests")
             if case["slice"] == "unseen" and not hashes:
                 raise ValueError(f"Suite line {line_number}: unseen case requires source_hashes")
+            if "contrast_id" in case:
+                contrast_id = case["contrast_id"]
+                if not isinstance(contrast_id, str) or not contrast_id or "episode_id" in case:
+                    raise ValueError(f"Suite line {line_number}: invalid contrast identity")
+                contrasts[contrast_id].append(case)
             _regression_thresholds(case, line_number=line_number)
             cases.append(case)
     if not cases:
         raise ValueError("Evaluation suite has no cases")
     case_groups(cases, self_history=True)
+    for contrast_id, group in contrasts.items():
+        if (len(group) < 2 or len({case["answer"] for case in group}) < 2
+                or len({(case.get("family_id"), case["slice"]) for case in group}) != 1
+                or not group[0].get("family_id")):
+            raise ValueError(f"Contrast {contrast_id!r} requires different answers in one family and split")
     return cases, actual
 
 
@@ -469,6 +480,7 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
                       "family_id": case.get("family_id"), "origin": case.get("origin"),
                       "episode_id": case.get("episode_id"), "turn_index": case.get("turn_index"),
                       "metric": case["metric"], "correct": scores["normalized_correct"],
+                      **({"contrast_id": case["contrast_id"]} if "contrast_id" in case else {}),
                       **scores, "answer": case["answer"], "completion": completion,
                       "question_utf8_bytes": question_bytes,
                       "length_bucket": length_bucket(question_bytes),
@@ -560,6 +572,18 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
                                         "first_failed_turn": first_failure}
         report["episodes"] = {"items": episode_rows, "total": len(episode_rows),
                               "all_correct": sum(row["all_correct"] for row in episode_rows.values())}
+    contrasts = defaultdict(list)
+    for item in items:
+        if "contrast_id" in item:
+            contrasts[item["contrast_id"]].append(item)
+    if contrasts:
+        contrast_rows = {
+            contrast_id: {"cases": len(group),
+                          "all_correct": all(item["normalized_correct"] for item in group)}
+            for contrast_id, group in sorted(contrasts.items())
+        }
+        report["contrasts"] = {"items": contrast_rows, "total": len(contrast_rows),
+                               "all_correct": sum(row["all_correct"] for row in contrast_rows.values())}
     return report
 
 

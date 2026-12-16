@@ -1,0 +1,29 @@
+"""Objectives for checkpoint-initialized language-model training."""
+
+import torch
+import torch.nn.functional as F
+
+
+def completion_logps(logits, targets):
+    token_nll = F.cross_entropy(logits.float().transpose(1, 2), targets, reduction="none")
+    return -token_nll.sum(dim=1)
+
+
+def dpo_loss(policy_logps, reference_logps, beta):
+    rewards = beta * (policy_logps - reference_logps)
+    margin = rewards[0] - rewards[1]
+    return -F.logsigmoid(margin), margin.detach()
+
+
+def distillation_loss(student_logits, teacher_logits, targets, temperature, weight):
+    active = targets != -100
+    student = student_logits[active].float()
+    teacher = teacher_logits.detach()[active].float()
+    soft_loss = F.kl_div(
+        F.log_softmax(student / temperature, dim=-1),
+        F.log_softmax(teacher / temperature, dim=-1),
+        reduction="batchmean",
+        log_target=True,
+    ) * temperature**2
+    hard_loss = F.cross_entropy(student, targets[active])
+    return (1 - weight) * hard_loss + weight * soft_loss

@@ -450,10 +450,9 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, r
                 continue
             path = directory / shard
             temporary = path.with_suffix(".filtered")
-            parquet = pq.ParquetFile(path)
             writer = None
             kept = 0
-            try:
+            with pq.ParquetFile(path) as parquet, ExitStack() as shard_output:
                 for batch in parquet.iter_batches(batch_size=row_group_size):
                     rows = [
                         row for row in batch.to_pylist()
@@ -461,16 +460,13 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, r
                     ]
                     if rows:
                         if writer is None:
-                            writer = pq.ParquetWriter(
+                            writer = shard_output.enter_context(pq.ParquetWriter(
                                 temporary, parquet.schema_arrow, compression="zstd", compression_level=3,
                                 use_dictionary=False, write_statistics=False,
-                            )
+                            ))
                         writer.write_table(pa.Table.from_pylist(rows, schema=parquet.schema_arrow),
                                            row_group_size=row_group_size)
                         kept += len(rows)
-            finally:
-                if writer is not None:
-                    writer.close()
             info["rows"] -= drop_count
             if kept:
                 temporary.replace(path)
@@ -504,42 +500,42 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
         with duplicates_path.open("w", encoding="utf-8") as stream, (directory / "rejections.jsonl").open("a", encoding="utf-8") as rejected, connection:
             for split in order:
                 for shard in split_info[split]["shards"]:
-                    parquet = pq.ParquetFile(directory / shard)
-                    fields = ["sample_id", "source_id", "source_file", "source_position", "domain", "raw_sha256", "normalized_sha256"]
-                    for batch in parquet.iter_batches(batch_size=4096, columns=fields):
-                        for row in batch.to_pylist():
-                            digest = row["normalized_sha256"]
-                            cursor = connection.execute(
-                                "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)",
-                                (digest, row["sample_id"], split, row["raw_sha256"]),
-                            )
-                            if cursor.rowcount:
-                                continue
-                            first_id, first_split, first_raw = connection.execute(
-                                "SELECT sample_id, split, raw_digest FROM seen WHERE digest = ?", (digest,),
-                            ).fetchone()
-                            cross_split = first_split != split
-                            duplicates["total"] += 1
-                            duplicates["cross_split" if cross_split else "within_split"] += 1
-                            duplicates[f"split:{split}"] += 1
-                            duplicate = {
-                                **row, "split": split, "first_sample_id": first_id,
-                                "first_split": first_split, "cross_split": cross_split,
-                                "raw_exact": row["raw_sha256"] == first_raw,
-                                "dropped": policy == "drop",
-                            }
-                            stream.write(json.dumps(duplicate, ensure_ascii=False) + "\n")
-                            if policy == "drop":
-                                connection.execute("INSERT INTO drops VALUES (?, ?)", (row["sample_id"], shard))
-                                dropped_by_source[row["source_file"]] += 1
-                                dropped_by_split[split] += 1
-                                dropped_by_source_split[(row["source_file"], split)] += 1
-                                rejected.write(json.dumps({
-                                    **row, "split": split, "kept_sample_id": first_id,
-                                    "kept_split": first_split,
-                                    "reason_codes": ["normalized_exact_duplicate"],
-                                    "reasons": [{"rule_id": "normalized_exact_duplicate", "detail": "Repeated normalized SHA256"}],
-                                }, ensure_ascii=False) + "\n")
+                    with pq.ParquetFile(directory / shard) as parquet:
+                        fields = ["sample_id", "source_id", "source_file", "source_position", "domain", "raw_sha256", "normalized_sha256"]
+                        for batch in parquet.iter_batches(batch_size=4096, columns=fields):
+                            for row in batch.to_pylist():
+                                digest = row["normalized_sha256"]
+                                cursor = connection.execute(
+                                    "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)",
+                                    (digest, row["sample_id"], split, row["raw_sha256"]),
+                                )
+                                if cursor.rowcount:
+                                    continue
+                                first_id, first_split, first_raw = connection.execute(
+                                    "SELECT sample_id, split, raw_digest FROM seen WHERE digest = ?", (digest,),
+                                ).fetchone()
+                                cross_split = first_split != split
+                                duplicates["total"] += 1
+                                duplicates["cross_split" if cross_split else "within_split"] += 1
+                                duplicates[f"split:{split}"] += 1
+                                duplicate = {
+                                    **row, "split": split, "first_sample_id": first_id,
+                                    "first_split": first_split, "cross_split": cross_split,
+                                    "raw_exact": row["raw_sha256"] == first_raw,
+                                    "dropped": policy == "drop",
+                                }
+                                stream.write(json.dumps(duplicate, ensure_ascii=False) + "\n")
+                                if policy == "drop":
+                                    connection.execute("INSERT INTO drops VALUES (?, ?)", (row["sample_id"], shard))
+                                    dropped_by_source[row["source_file"]] += 1
+                                    dropped_by_split[split] += 1
+                                    dropped_by_source_split[(row["source_file"], split)] += 1
+                                    rejected.write(json.dumps({
+                                        **row, "split": split, "kept_sample_id": first_id,
+                                        "kept_split": first_split,
+                                        "reason_codes": ["normalized_exact_duplicate"],
+                                        "reasons": [{"rule_id": "normalized_exact_duplicate", "detail": "Repeated normalized SHA256"}],
+                                    }, ensure_ascii=False) + "\n")
         if policy == "error_cross_split" and duplicates["cross_split"]:
             raise ValueError(f"{duplicates['cross_split']} normalized exact duplicates cross dataset splits")
         if policy == "drop":

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, Mapping
 
 from .readers.csv_reader import read_csv
+from .readers.code_reader import read_code
 from .readers.json_reader import read_json
 from .readers.jsonl_reader import read_jsonl
 from .readers.parquet_reader import read_parquet
@@ -19,6 +20,7 @@ _TEXT_READERS = {
     'jsonl': lambda stream, source: read_jsonl(stream),
     'txt': read_txt,
     'csv': read_csv,
+    'code': read_code,
 }
 SUPPORTED_FORMATS = frozenset((*_TEXT_READERS, 'parquet'))
 _BYTE_ORDER_MARKS = (
@@ -48,7 +50,7 @@ def iter_records(
         raise ValueError('source_id must be a non-empty string')
     source_format = source.get('format')
     if not isinstance(source_format, str) or source_format.lower() not in SUPPORTED_FORMATS:
-        raise ValueError('format must be json, jsonl, txt, csv, or parquet')
+        raise ValueError('format must be json, jsonl, txt, csv, parquet, or code')
     source_format = source_format.lower()
 
     path_setting = source.get('path')
@@ -63,7 +65,7 @@ def iter_records(
         raise ValueError('batch_size must be a positive integer')
     encoding = _encoding_option(source) if source_format != 'parquet' else None
 
-    for source_file in _source_paths(path, source_format):
+    for source_file in _source_paths(path, source_format, source_extensions(source)):
         if protected_paths and _resolve(source_file) in protected_paths:
             raise SourcePathConflict(f'Source file is an audit output: {source_file}')
         metadata: dict[str, Any] = {}
@@ -98,26 +100,41 @@ def _resolve(path: Path) -> Path:
         raise ValueError(f'Cannot resolve source path: {path}') from error
 
 
-def _source_paths(path: Path, source_format: str) -> Iterator[Path]:
-    extension = f'.{source_format}'
+def source_extensions(source: Mapping[str, Any]) -> frozenset[str]:
+    if source.get('format', '').lower() != 'code':
+        return frozenset(('.' + source['format'].lower(),))
+    extensions = source.get('extensions')
+    if extensions is None:
+        return frozenset()
+    if not isinstance(extensions, list) or not extensions or any(
+        not isinstance(item, str) or not item.startswith('.') or not item[1:].isascii()
+        or not item[1:].isalnum() for item in extensions
+    ):
+        raise ValueError('code extensions must be a non-empty list such as [".py", ".js"]')
+    return frozenset(item.lower() for item in extensions)
+
+
+def _source_paths(path: Path, source_format: str, extensions: frozenset[str]) -> Iterator[Path]:
     if path.is_file():
-        if path.suffix.lower() != extension:
+        if extensions and path.suffix.lower() not in extensions:
             raise ValueError(f'File extension does not match format {source_format}: {path}')
         yield path
         return
     if not path.is_dir():
         raise FileNotFoundError(f'Source file or directory does not exist: {path}')
+    if not extensions:
+        raise ValueError('extensions must be specified when auditing a code directory')
 
     found = False
     for directory, subdirectories, files in os.walk(path, onerror=_raise_walk_error):
         subdirectories.sort()
         for name in sorted(files):
             candidate = Path(directory) / name
-            if candidate.suffix.lower() == extension and candidate.is_file():
+            if candidate.suffix.lower() in extensions and candidate.is_file():
                 found = True
                 yield candidate
     if not found:
-        raise FileNotFoundError(f'No {extension} files found in source directory: {path}')
+        raise FileNotFoundError(f'No {", ".join(sorted(extensions))} files found in source directory: {path}')
 
 
 def _raise_walk_error(error: OSError) -> None:
@@ -146,7 +163,7 @@ def _encoding_metadata(binary: io.BufferedReader, encoding: str, source_format: 
     for marker, structured_codec, text_codec in _BYTE_ORDER_MARKS:
         if probe.startswith(marker):
             return {
-                'encoding': text_codec if source_format == 'txt' else structured_codec,
+                'encoding': text_codec if source_format in ('txt', 'code') else structured_codec,
                 'encoding_confidence': 1.0,
                 'encoding_detection': 'bom',
                 'encoding_bom': text_codec,

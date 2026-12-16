@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch.distributed as dist
 
-from nanochat.checkpoint_manager import load_model, tokenizer_sha256
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.context_eval import (
     KINDS, POSITIONS, PROBE_VERSION, build_probe, probe_suite_sha256,
@@ -41,7 +41,7 @@ def _target_lengths(raw: str | None, max_input: int) -> list[int]:
 
 
 def _render_prompt(tokenizer, source: str, prompt: str) -> list[int]:
-    if source == "base":
+    if source in ("base", "cpt"):
         return tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
     conversation = {"messages": [{"role": "user", "content": prompt},
                                  {"role": "assistant", "content": ""}]}
@@ -51,7 +51,7 @@ def _render_prompt(tokenizer, source: str, prompt: str) -> list[int]:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
-    parser.add_argument("--source", choices=("base", "sft", "rl"), default="sft")
+    parser.add_argument("--source", choices=tuple(CHECKPOINT_FAMILIES), default="sft")
     parser.add_argument("--model-tag")
     parser.add_argument("--step", type=int)
     parser.add_argument("--target-lengths", help="Comma-separated input Token targets; default: 25/50/75/100%% of available context")

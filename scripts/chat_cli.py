@@ -15,7 +15,33 @@ from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.generation_config import (
     CLI_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
 )
+from nanochat.reasoning.answer_verification import arithmetic_goal, verify_arithmetic_answer
 from nanochat.reasoning.protocol import ANSWER_MODES, condition_prompt
+
+
+def verified_arithmetic_response(engine, tokenizer, prompt, retry_prompt, settings, goal):
+    """Use the remaining generation budget for at most one evidence-triggered retry."""
+    def generate(tokens, budget):
+        parser = AssistantResponseParser(tokenizer, enable_tools=settings["enable_tools"], stream=False,
+                                         answer_mode="direct")
+        for step in engine.generate_steps(tokens, **{**settings, "max_tokens": budget}):
+            parser.feed(step)
+        parser.close()
+        return parser.response
+
+    first = generate(prompt, settings["max_tokens"])
+    status = verify_arithmetic_answer(goal, first.content)
+    spent = len(first.raw_token_ids)
+    report = {"status": status, "attempts": 1, "generated_tokens": spent}
+    remaining = settings["max_tokens"] - spent
+    if status == "failed" and remaining >= 2:
+        revised_prompt = retry_prompt(remaining)
+        if revised_prompt is not None:
+            revised = generate(revised_prompt, remaining)
+            status = verify_arithmetic_answer(goal, revised.content)
+            report.update(status=status, attempts=2, generated_tokens=spent + len(revised.raw_token_ids))
+            return revised if status == "passed" else None, report
+    return first if status == "passed" else None, report
 
 
 def main(argv=None):
@@ -30,6 +56,8 @@ def main(argv=None):
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
     parser.add_argument("--answer-mode", choices=ANSWER_MODES, default="chat")
+    parser.add_argument("--verify-arithmetic", action="store_true",
+                        help="Verify explicit integer arithmetic answers and retry one clear mismatch")
     parser.add_argument("--show-reasoning", type=int, choices=(0, 1), default=0,
                         help="Display the generated steps in text mode")
     parser.add_argument("--max-steps", type=int,
@@ -44,6 +72,8 @@ def main(argv=None):
         parser.error("--prompt must contain nonempty text")
     if args.json and not one_shot:
         parser.error("--json requires --prompt")
+    if args.verify_arithmetic and args.answer_mode != "direct":
+        parser.error("--verify-arithmetic requires --answer-mode direct")
     if args.max_steps is not None and (args.max_steps < 1 or args.answer_mode != "steps"):
         parser.error("--max-steps requires steps mode and a positive integer")
     if args.enable_tools is not None:
@@ -112,6 +142,37 @@ def main(argv=None):
         if not args.json:
             print("\nAssistant: ", end="", flush=True)
         try:
+            goal = arithmetic_goal(user_input) if args.verify_arithmetic else None
+            if goal is not None:
+                def retry_prompt(remaining):
+                    retry_text = f"{user_input}\n\n上一次结果未通过算式校验。请重新计算，并只输出最终整数。"
+                    try:
+                        tokens = tokenizer.render_next_turn(
+                            condition_prompt(retry_text, "direct"),
+                            history_tokens=conversation_tokens, system_text=args.system,
+                        )
+                        engine.context_policy.check_request(len(tokens), remaining + (0 if one_shot else 1),
+                                                            model=model)
+                    except ValueError:
+                        return None
+                    return tokens
+
+                response, verification = verified_arithmetic_response(
+                    engine, tokenizer, candidate_tokens, retry_prompt, generation_kwargs, goal,
+                )
+                if args.json:
+                    result = asdict(response) if response is not None else {"content": ""}
+                    print(json.dumps({**result, "arithmetic_verification": verification}, ensure_ascii=False))
+                elif response is not None:
+                    print(response.content)
+                else:
+                    print("[未得到通过整数校验的答案]")
+                if one_shot:
+                    return 0 if response is not None else 3
+                if response is not None:
+                    assistant_end = tokenizer.encode_special("<|assistant_end|>")
+                    conversation_tokens = [*candidate_tokens, *response.history_token_ids, assistant_end]
+                continue
             response_parser = AssistantResponseParser(
                 tokenizer, enable_tools=generation.enable_tools, stream=not args.json,
                 answer_mode=args.answer_mode, max_steps=args.max_steps,
@@ -125,7 +186,10 @@ def main(argv=None):
                 print(tail, end="", flush=True)
             response = response_parser.response
             if args.json:
-                print(json.dumps(asdict(response), ensure_ascii=False))
+                result = asdict(response)
+                if args.verify_arithmetic:
+                    result["arithmetic_verification"] = {"status": "unsupported"}
+                print(json.dumps(result, ensure_ascii=False))
             elif args.answer_mode != "chat":
                 if response.content:
                     display = response.visible_content if args.show_reasoning else response.content

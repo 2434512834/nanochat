@@ -1,6 +1,6 @@
 # 文本审计
 
-在 WSL 中读取一个或多个语料来源，将记录转换为统一的对话样本，并生成结果明细、统计和 Excel 报告。读取和标准化保留原始文本。公用、单轮和多轮规则目录已预留，当前可以验证数据来源、格式和样本结构。
+读取一个或多个语料来源，将记录映射为统一的样本结构。默认执行空白文本和 Unicode 完整性检查。读取和字段映射保留原始文本。
 
 ## 在 WSL 中运行
 
@@ -8,15 +8,15 @@
 
 ~~~bash
 cd /mnt/d/Python/nanochat
-uv run --no-project --with-requirements data_auditor/requirements.txt \
-  python -m data_auditor.audit
+uv run --no-project --with-requirements data/data_auditor/requirements.txt \
+  python -m data.data_auditor.audit
 ~~~
 
 也可以直接运行同一个入口文件，或用以下参数覆盖配置和输出位置。
 
 ~~~bash
-uv run --no-project --with-requirements data_auditor/requirements.txt \
-  python data_auditor/audit.py --config /path/to/sources.yaml \
+uv run --no-project --with-requirements data/data_auditor/requirements.txt \
+  python data/data_auditor/audit.py --config /path/to/sources.yaml \
   --output-dir /path/to/audit-outputs --batch-size 1024
 ~~~
 
@@ -28,7 +28,7 @@ uv run --no-project --with-requirements data_auditor/requirements.txt \
 
 ## 配置来源
 
-每个来源需要唯一的 `source_id`，启用的来源还要填写 `path` 和 `format`。配置使用 UTF-8。相对数据路径以仓库根目录解析，绝对路径使用 WSL 格式。目录来源会递归读取对应扩展名的文件。
+每个来源需要唯一的 `source_id`，启用的来源还要填写 `path` 和 `format`。配置使用 UTF-8。相对数据路径从仓库的 `data/` 目录解析。目录来源会递归读取对应扩展名的文件。
 
 | 格式 | 读取选项 |
 | --- | --- |
@@ -37,10 +37,36 @@ uv run --no-project --with-requirements data_auditor/requirements.txt \
 | `txt` | `text_mode` 支持 `line`、`file` 和 `separator`。分隔模式需填写 `separator`，分隔符保留在前一条记录末尾。 |
 | `csv` | 可设置 `delimiter`、`quotechar`、`column_names` 和 `has_header`。无表头时需提供列名。 |
 | `parquet` | 使用 `columns` 投影所需列，可设置来源的 `batch_size`。 |
+| `code` | 每个文件读为一条记录，保留缩进和行尾。目录来源需指定 `extensions`，例如 `[".py", ".pyi"]`。 |
 
 文本来源的 `encoding` 默认为 `utf-8`。`auto` 根据 BOM 或 UTF-8 兼容性选择解码方式，置信度写入统计和 Excel 报告。其他编码可显式指定，例如 `gb18030`。
 
 `field_mapping` 以原字段为键、目标字段为值，例如 `客户提问: question`。常用目标字段包括 `question`、`answer`、`messages`、`text`、`role` 和 `metadata`。消息子字段可映射到 `messages.role` 和 `messages.text`。通过 `role_mapping` 可声明来源自定义角色。`sample_type` 支持 `single`、`multi` 和 `unknown`。识别到明确的问答边界时，标准化模块可以从 `unknown` 推断样本类型。
+
+## 按来源配置规则
+
+```yaml
+sources:
+  - source_id: python_files
+    path: corpora/python
+    format: code
+    extensions: [".py", ".pyi"]
+    audit_rules: [python_syntax]
+  - source_id: troubleshooting
+    path: corpora/code_questions.jsonl
+    format: jsonl
+    field_mapping: {prompt: question, response: answer}
+    audit_rules: [dialogue_pair]
+    required_fields: [dataset_split, license]
+```
+
+`python_syntax` 适用于完整 Python 样本，使用 AST 做语法检查。包含错误示例或不完整代码片段的数据集可选用自己的规则。`required_fields` 检查原始顶层字段是否存在且有值，数值 `0` 和布尔 `false` 均为有效值。`--rules` 可在各来源已配置的规则中再做筛选。命中质量规则只作标记。
+
+从仓库根目录执行以下命令，可运行规则并跳过报告文件和汇总输出。
+
+```bash
+uv run --no-project --with-requirements data/data_auditor/requirements.txt python -m data.data_auditor.audit --config sources.yaml --no-reports
+```
 
 ## 输出
 
@@ -55,6 +81,6 @@ uv run --no-project --with-requirements data_auditor/requirements.txt \
 ## 测试
 
 ~~~bash
-uv run --no-project --with-requirements data_auditor/requirements.txt --with pytest \
+uv run --no-project --with-requirements data/data_auditor/requirements.txt --with pytest \
   python -m pytest data_auditor/tests
 ~~~

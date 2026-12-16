@@ -1,0 +1,172 @@
+"""Exercise each stage through its entry point and a real verified checkpoint."""
+
+import json
+import os
+import runpy
+import sys
+
+import pytest
+import torch
+
+from nanochat.checkpoint_manager import build_model, save_checkpoint
+from nanochat.gpt import GPT
+from nanochat.model_config import bind_model_config
+from scripts.stage_train import encode_row, sampling_schedule
+from test_checkpoint_manager import make_tokenizer, small_config
+
+
+def chat_row(prompt, answer):
+    return {"messages": [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]}
+
+
+@pytest.mark.parametrize("entry,train,validation,logits_kd", [
+    ("cpt_train", {"text": "中国"}, {"text": "中文"}, False),
+    ("distill_train", chat_row("一", "二"), chat_row("三", "四"), False),
+    ("distill_train", chat_row("一", "二"), chat_row("三", "四"), True),
+    ("chat_dpo", {"prompt": "一", "chosen": "二", "rejected": "三"},
+     {"prompt": "四", "chosen": "五", "rejected": "六"}, False),
+])
+def test_stage_publishes_loadable_checkpoint(tmp_path, monkeypatch, entry, train, validation, logits_kd):
+    tokenizer = make_tokenizer()
+    config = small_config(tokenizer)
+    config.sequence_len = 32
+    config.compute_dtype = "float32"
+    model = GPT(config)
+    model.init_weights()
+
+    source = tmp_path / "source"
+    output = tmp_path / "output"
+    save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+    argv = [entry, "--source-dir", str(source), "--source-step", "0", "--output-dir", str(output),
+            "--steps", "1", "--device", os.getenv("NANOCHAT_STAGE_TEST_DEVICE", "cpu")]
+    for name, row in (("train", train), ("validation", validation)):
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        argv.extend((f"--{name}", str(path)))
+    if logits_kd:
+        argv.extend(("--teacher-dir", str(source), "--teacher-step", "0"))
+    monkeypatch.setattr(sys, "argv", argv)
+    runpy.run_module(f"scripts.{entry}", run_name="__main__")
+
+    restored, _, metadata = build_model(output, 1, torch.device("cpu"), "eval")
+    assert any(not torch.equal(restored.state_dict()[name], value) for name, value in model.state_dict().items())
+    training = metadata["stage_training"]
+    assert training["source"]["step"] == 0
+    assert len(training["inputs"]["train"]["sha256"]) == 64
+    assert training["after"]["validation"]["loss"] >= 0
+    if entry == "chat_dpo":
+        assert training["before"]["validation"]["preference_accuracy"] == 0.5
+
+
+def test_dpo_masks_assistant_history():
+    tokenizer = make_tokenizer()
+    prompt = chat_row("一", "二")["messages"] + [{"role": "user", "content": "三"}]
+    pair, = encode_row({"prompt": prompt, "chosen": "四", "rejected": "五"}, "dpo", tokenizer, 64)
+    for (_, targets), reply in zip(pair, ("四", "五")):
+        assert [token for token in targets if token != -100] == (
+            tokenizer.encode(reply) + [tokenizer.encode_special("<|assistant_end|>")]
+        )
+
+
+def test_curriculum_changes_weights_at_configured_step(tmp_path):
+    path = tmp_path / "schedule.json"
+    path.write_text(json.dumps([
+        {"start_step": 1, "weights": {"train": 1}},
+        {"start_step": 4, "weights": {"hard": 1}},
+    ]), encoding="utf-8")
+    phases, _ = sampling_schedule(path, {"train", "hard"}, 4)
+    assert phases == {1: (("train",), (1,)), 4: (("hard",), (1,))}
+    with pytest.raises(ValueError):
+        sampling_schedule(path, {"train", "hard"}, 3)
+
+
+def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch):
+    from scripts import stage_train
+    from nanochat.checkpoint_manager import find_last_step
+
+    tokenizer = make_tokenizer()
+    config = small_config(tokenizer)
+    config.compute_dtype = "float32"
+    model = GPT(config)
+    model.init_weights()
+    source = tmp_path / "source"
+    save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    train.write_text('{"text":"abc"}\n{"text":"defgh"}\n', encoding="utf-8")
+    val.write_text('{"text":"ijk"}\n', encoding="utf-8")
+    argv = ["cpt", "--source-dir", str(source), "--source-step", "0",
+            "--train", str(train), "--validation", str(val), "--steps", "3",
+            "--accumulation-steps", "2", "--device", "cpu"]
+    uninterrupted = tmp_path / "uninterrupted"
+    resumed = tmp_path / "resumed"
+    monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(uninterrupted)])
+    stage_train.main("cpt")
+
+    class PendingStop:
+        requested = True
+
+        def install(self):
+            pass
+
+        def restore(self):
+            pass
+
+    monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(resumed)])
+    with monkeypatch.context() as stop_patch:
+        stop_patch.setattr(stage_train, "StopSignals", PendingStop)
+        with pytest.raises(SystemExit) as interrupted:
+            stage_train.main("cpt")
+    assert interrupted.value.code == 130
+    assert find_last_step(resumed, purpose="resume") == 1
+    monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(resumed), "--resume-step", "1"])
+    original = train.read_bytes()
+    train.write_bytes(original + b"\n")
+    with pytest.raises(ValueError, match="Resume contract"):
+        stage_train.main("cpt")
+    train.write_bytes(original)
+    stage_train.main("cpt")
+
+    expected, _, _ = build_model(uninterrupted, 3, torch.device("cpu"), "eval")
+    actual, _, _ = build_model(resumed, 3, torch.device("cpu"), "eval")
+    assert all(torch.equal(actual.state_dict()[key], value) for key, value in expected.state_dict().items())
+
+
+def test_pipeline_halts_on_failed_gate_and_reuses_accepted_checkpoint(tmp_path, monkeypatch):
+    from scripts.stage_pipeline import run_pipeline
+
+    tokenizer = make_tokenizer()
+    config = small_config(tokenizer)
+    config.compute_dtype = "float32"
+    model = GPT(config)
+    model.init_weights()
+    source = tmp_path / "source"
+    output = tmp_path / "out"
+    blocked = tmp_path / "blocked"
+    save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    train.write_text('{"text":"abc"}\n', encoding="utf-8")
+    val.write_text('{"text":"def"}\n', encoding="utf-8")
+    args = ["--train", str(train), "--validation", str(val), "--device", "cpu"]
+    manifest = tmp_path / "pipeline.json"
+    definition = {
+        "version": 1, "source": {"dir": str(source), "step": 0}, "stages": [
+            {"name": "first", "mode": "cpt", "output_dir": str(output), "steps": 1, "args": args,
+             "gates": [{"split": "validation", "metric": "loss", "op": "max", "value": -1}]},
+            {"name": "second", "mode": "cpt", "output_dir": str(blocked), "steps": 1, "args": args},
+        ],
+    }
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    manifest.write_text(json.dumps(definition), encoding="utf-8")
+    with pytest.raises(ValueError, match="failed gate"):
+        run_pipeline(manifest)
+    assert not blocked.exists()
+    checkpoint = (output / "meta_000001.json").read_bytes()
+    definition["stages"][0]["gates"][0]["value"] = 100
+    manifest.write_text(json.dumps(definition), encoding="utf-8")
+    run_pipeline(manifest)
+    assert (output / "meta_000001.json").read_bytes() == checkpoint
+    second = json.loads((blocked / "meta_000001.json").read_bytes())
+    assert second["stage_training"]["source"]["checkpoint_id"] == json.loads(checkpoint)["checkpoint_id"]
+    train.write_bytes(train.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="input train changed"):
+        run_pipeline(manifest)

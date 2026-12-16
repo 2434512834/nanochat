@@ -63,6 +63,7 @@ from tasks.gsm8k import GSM8K, extract_answer
 from tasks.lccc import LCCC
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
+from data.capability_tasks import VERSION as CAPABILITY_TASK_VERSION
 from data.verifiable_tasks import load_split as load_verifiable_split
 from nanochat.mix_calibration import (normalized_content_hash, summarize_content_exposures,
                                       weighted_index_map)
@@ -97,6 +98,8 @@ parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 for
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
+parser.add_argument("--init-source", choices=("base", "cpt", "distill", "dpo"), default="base",
+                    help="checkpoint family for a fresh SFT run")
 parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
 parser.add_argument("--save-every-seconds", type=float, default=0.0,
                     help="also save after this many wall seconds since the last published checkpoint (0=off)")
@@ -284,7 +287,7 @@ offline_base_dir = os.environ.get("NANOCHAT_BASE_DIR") or str(Path.home() / ".ca
 require_sft_offline_resources(
     rank=ddp_rank, world_size=ddp_world_size, ddp=ddp,
     base_dir=offline_base_dir,
-    source="sft" if args.resume_step is not None else "base",
+    source="sft" if args.resume_step is not None else args.init_source,
     model_tag=args.model_tag,
     step=args.resume_step if args.resume_step is not None else args.model_step,
     load_optimizer=bool(args.load_optimizer),
@@ -329,7 +332,7 @@ mark_startup_phase("process_and_resources")
 resuming = args.resume_step is not None
 explicit_precision = args.compute_dtype is not None or args.strict_fp32
 model, tokenizer, meta = load_model(
-    "sft" if resuming else "base", device, phase="train", model_tag=args.model_tag,
+    "sft" if resuming else args.init_source, device, phase="train", model_tag=args.model_tag,
     step=args.resume_step if resuming else args.model_step,
     attention_backend=args.attention_backend,
     precision_policy=precision if explicit_precision or not resuming else None,
@@ -577,7 +580,7 @@ if base_group_lrs is not None:
 # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
 # A warm start transfers optimizer buffers. A resume retains the committed SFT policy.
 base_dir = get_base_dir()
-if not resuming and args.load_optimizer:
+if not resuming and args.load_optimizer and args.init_source == "base":
     saved_ranks = meta.get("optimizer_ranks", [])
     if not saved_ranks:
         print0("WARNING: Base checkpoint has no optimizer state, starting with fresh optimizer")
@@ -918,8 +921,10 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
         # Keep only complete assistant replies and account for every dropped
         # token after the last complete reply that fits this context.
         rendered = render_complete_supervised_prefix(tokenizer, conversation, capacity, assistant_end)
-        if args.reasoning_corpus and rendered and rendered[3]:
-            return None  # Do not admit only the prefix of a structured problem.
+        if rendered and rendered[3] and (
+            args.reasoning_corpus or conversation.get("generator_version") == CAPABILITY_TASK_VERSION
+        ):
+            return None  # Keep the full problem or memory episode.
         return rendered
     def source_info(index):
         if args.verifiable_task_dir or args.reasoning_corpus:
@@ -991,11 +996,11 @@ def packed_answer_mask(split, packed):
                 if isinstance(dataset, TaskMixture) else
                 dataset[index]["task"] if args.verifiable_task_dir else type(dataset).__name__)
         flags = [False] * len(doc_tokens[document])
-        if task in {"MMLU", "GSM8K", "copy", "extract", "add_3digit"}:
+        if task in {"MMLU", "GSM8K"} or args.verifiable_task_dir:
             content = dataset[index]["messages"][-1]["content"]
             if task != "GSM8K":
                 if not isinstance(content, str) or not content:
-                    raise ValueError("MMLU validation answer is missing")
+                    raise ValueError("Verifiable validation answer is missing")
                 text, start, end = content, 0, len(content)
             else:
                 if (not isinstance(content, list) or not content

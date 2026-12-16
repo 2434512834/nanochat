@@ -74,3 +74,13 @@ export NANOCHAT_BASE_DIR="$RUN_PARENT/experiment/weighted-1"
 封存包中的追问分别用 `self` 和 `gold` 历史运行，第二轮的输入 token 哈希不同。短程模型在 dev 的完整成功率为 0，按平局规则选中均匀 CE；封存评分和推理 CLI 均保留格式失败等状态。另验证了 3,000/300/600 的 pilot 数据包发布，未执行 pilot 训练。
 
 [逐题评分、区域统计和云端验收日志](reasoning_smoke_evidence.zip)
+
+## CLI 整数答案校验
+
+```sh
+python -m scripts.chat_cli --model-tag MODEL --answer-mode direct --verify-arithmetic --prompt "请计算 12 + 30？" --max-new-tokens 128 --json
+```
+
+该开关校验完整表达式里的两个整数和一个运算符，支持加减乘及整除。也支持项目算术语料的中文题式，并要求文字和括号里的算式一致。任意长文本、复合算式和非整数商沿用普通生成路径。
+
+首个结果通过时直接返回。只有完整的整数答案与算式结果冲突时，才使用剩余生成预算尝试修正一次。修正提示只有校验失败反馈，最终答案由模型生成。没有通过校验时，CLI 标记失败，单次请求模式返回非零状态。JSON 中的 `arithmetic_verification` 记录验证状态、尝试次数以及累计生成 token 数量。格式不确定、剩余预算不足或修正提示无法放进上下文时结束当前请求。

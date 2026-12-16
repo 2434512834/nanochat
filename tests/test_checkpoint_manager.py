@@ -239,7 +239,8 @@ def test_build_model_assigns_legacy_checkpoint_without_initializing_weights(tmp_
     assert model.config.backout_mode == "legacy"
     assert model.backout_layer == 0
     embedding = weights["transformer.wte.weight"]
-    torch.testing.assert_close(model.transformer.wte.weight, embedding.float() if device_type == "cpu" else embedding)
+    expected_embedding = embedding.float() if model.compute_dtype == torch.float32 else embedding
+    torch.testing.assert_close(model.transformer.wte.weight, expected_embedding)
     torch.testing.assert_close(model.resid_lambdas, torch.ones_like(reference.resid_lambdas))
     torch.testing.assert_close(model.x0_lambdas, torch.zeros_like(reference.x0_lambdas))
     torch.testing.assert_close(model.cos, rotary_reference.cos, atol=0, rtol=0)

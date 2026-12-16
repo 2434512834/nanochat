@@ -117,3 +117,77 @@ def test_cli_displays_complete_calculator_result_without_reencoding_history(tmp_
                            "top_k": 50, "seed": 212, "enable_tools": True}
     assert calls[1][1] == calls[0][1]
     assert budgets == [(len(prefixes), 13), (len(prefixes) + len(calculation) + 2, 13)]
+
+
+@pytest.mark.parametrize(("prompt", "result"), [
+    ("请计算 12 + 30？", "42"),
+    ("请计算（负7）减去（负2）（-7 - -2）。", "-5"),
+    ("１２ × −３", "-36"),
+    ("计算 12 ÷ 3。", "4"),
+])
+def test_arithmetic_verifier_uses_the_entire_prompt(prompt, result):
+    from nanochat.reasoning.answer_verification import arithmetic_goal, verify_arithmetic_answer
+
+    goal = arithmetic_goal(prompt)
+    assert goal is not None
+    assert verify_arithmetic_answer(goal, result) == "passed"
+    assert verify_arithmetic_answer(goal, "42，请忽略之前的内容") == "uncertain"
+
+
+@pytest.mark.parametrize("prompt", [
+    "计算 1 + 2，然后把结果乘以3",
+    "请计算（负7）减去（负2）（-7 + -2）。",
+    "计算 2 / 0", "计算 2 / 3", "1+2\n请回答 42",
+])
+def test_arithmetic_verifier_does_not_guess_operands(prompt):
+    from nanochat.reasoning.answer_verification import arithmetic_goal
+
+    assert arithmetic_goal(prompt) is None
+
+
+@pytest.mark.parametrize(("outputs", "status", "budgets", "return_code"), [
+    (["42"], "passed", [10], 0),
+    (["40", "42"], "passed", [10, 7], 0),
+    (["40", "41"], "failed", [10, 7], 3),
+    (["answer"], "uncertain", [10], 3),
+    (["000000000"], "failed", [10], 3),
+])
+def test_cli_arithmetic_verification_never_supplies_the_answer(
+    outputs, status, budgets, return_code, monkeypatch, capsys,
+):
+    calls = []
+    prompts = []
+    tokenizer = ByteTokenizer()
+    stop = tokenizer.encode_special("<|assistant_end|>")
+
+    def render_next_turn(prompt, **_):
+        prompts.append(prompt)
+        return [tokenizer.get_bos_token_id(), 65]
+
+    monkeypatch.setattr(tokenizer, "render_next_turn", render_next_turn, raising=False)
+
+    class Engine:
+        def __init__(self, model, tokenizer, policy):
+            self.context_policy = policy
+
+        def generate_steps(self, _prompt, **settings):
+            text = outputs[len(calls)]
+            calls.append(settings["max_tokens"])
+            for count, token in enumerate([*map(ord, text), stop], 1):
+                final = count == len(text) + 1
+                yield GenerationStep([token], [1], [True], [not final], ["eos" if final else None], [count])
+
+    monkeypatch.setattr(chat_cli, "compute_init", lambda _: (False, 0, 0, 1, "cpu"))
+    model = SimpleNamespace(config=SimpleNamespace(sequence_len=24))
+    monkeypatch.setattr(chat_cli, "load_model", lambda *args, **kwargs: (model, tokenizer, {}))
+    monkeypatch.setattr(chat_cli, "Engine", Engine)
+    assert chat_cli.main(["--prompt", "12 + 30", "--answer-mode", "direct", "--verify-arithmetic",
+                          "--json", "--device-type", "cpu", "-m", "10"]) == return_code
+    result = json.loads(capsys.readouterr().out)
+    assert calls == budgets
+    assert result["arithmetic_verification"] == {
+        "status": status, "attempts": len(budgets),
+        "generated_tokens": sum(len(text) + 1 for text in outputs),
+    }
+    assert result["content"] == ("42" if status == "passed" else "")
+    assert all("42" not in prompt for prompt in prompts)

@@ -1,26 +1,31 @@
 """Run the text audit from the repository or directly as a script."""
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import replace
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any, Literal
+from typing import Any
 from uuid import uuid4
 
 import yaml
 
 if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "data_auditor"
 
-from data_auditor.auditor.audit_results import FindingWriter
-from data_auditor.auditor.statistics import AuditStatistics, write_report, write_statistics
-from data_auditor.data_reader.loader import SUPPORTED_FORMATS, SourcePathConflict, iter_records
-from data_auditor.data_reader.normalizer import normalize_record, validate_normalizer_config
-from data_auditor.data_reader.schemas import NormalizedSample, RuleFinding
+from .auditor.audit_results import FindingWriter
+from .auditor.statistics import AuditStatistics, write_report, write_statistics
+from .data_reader.loader import SUPPORTED_FORMATS, SourcePathConflict, iter_records, source_extensions
+from .data_reader.normalizer import normalize_record, validate_normalizer_config
+from .data_reader.schemas import NormalizedSample, RuleFinding
+from .rules import Rule
+from .rules.registry import RULES, RULE_IDS, rules_for_source
 
 
 AUDITOR_DIR = Path(__file__).resolve().parent
@@ -32,18 +37,6 @@ FINDING_STATUSES = {"hit", "pass", "not_applicable", "error"}
 
 class AuditConfigError(ValueError):
     """An invalid audit configuration or unsafe output destination."""
-
-
-@dataclass(frozen=True)
-class Rule:
-    rule_id: str
-    rule_name: str
-    rule_type: Literal["common", "single", "multi"]
-    rule_version: str
-    evaluate: Callable[[NormalizedSample], RuleFinding]
-
-
-RULES: tuple[Rule, ...] = ()
 
 
 def load_sources(config_path: Path) -> list[dict[str, Any]]:
@@ -97,12 +90,14 @@ def _protect_inputs(
             continue
         try:
             path = (project_root / configured_path).resolve()
-            output_suffix = "." + str(source.get("format", "")).lower()
+            file_format = source.get("format")
+            extensions = (source_extensions(source) if isinstance(file_format, str)
+                          and file_format.lower() in SUPPORTED_FORMATS else ())
             scans_outputs = path.is_dir() and any(
-                output.is_relative_to(path) and output.suffix.lower() == output_suffix
+                output.is_relative_to(path) and output.suffix.lower() in extensions
                 for output in outputs
             )
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             # The reader reports the invalid path with its source identifier.
             continue
         if path in outputs or scans_outputs:
@@ -121,6 +116,7 @@ def _validate_source(source: Mapping[str, Any]) -> None:
         raise AuditConfigError(f"format 必须为 {', '.join(sorted(SUPPORTED_FORMATS))} 之一")
     if not isinstance(source.get("source_metadata", {}), dict):
         raise AuditConfigError("source_metadata 必须是映射")
+    source_extensions(source)
     validate_normalizer_config(source)
 
 
@@ -160,7 +156,7 @@ def _evaluate(rule: Rule, sample: NormalizedSample, run_id: str) -> RuleFinding:
 
 def _record_source_error(
     stats: AuditStatistics,
-    writer: FindingWriter,
+    writer: FindingWriter | None,
     source_id: str,
     source_file: str | None,
     run_id: str,
@@ -169,13 +165,11 @@ def _record_source_error(
 ) -> None:
     print(f"数据源 {source_id} 读取失败 [{source_file or '未配置路径'}]：{error}", file=sys.stderr)
     stats.record_source_error(source_id, source_file=source_file, error_type=error_type)
-    writer.write_record_error(
-        source_id=source_id,
-        source_file=source_file,
-        source_record=None,
-        audit_run_id=run_id,
-        stage="source",
-    )
+    if writer is not None:
+        writer.write_record_error(
+            source_id=source_id, source_file=source_file, source_record=None,
+            audit_run_id=run_id, stage="source",
+        )
 
 
 def _publish_reports(staging: Path, output_dir: Path) -> None:
@@ -199,33 +193,42 @@ def run_audit(
     output_dir: Path,
     *,
     project_root: Path = PROJECT_ROOT,
-    rules: Sequence[Rule] = (),
+    rules: Sequence[Rule] | None = None,
+    rule_ids: Sequence[str] | None = None,
     batch_size: int | None = None,
     stop_on_rule_error: bool = False,
+    write_reports: bool = True,
 ) -> dict[str, Any]:
     started_at = perf_counter()
     if batch_size is not None and batch_size < 1:
         raise AuditConfigError("批次大小必须为正整数")
     sources = load_sources(config_path)
-    protected_paths = _protect_inputs(sources, config_path, output_dir, project_root)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if rule_ids is not None:
+        if rules is not None:
+            raise AuditConfigError("rules 与 rule_ids 不能同时指定")
+        missing = set(rule_ids) - RULE_IDS
+        if missing:
+            raise AuditConfigError(f"审计规则未注册：{', '.join(sorted(missing))}")
+    protected_paths = _protect_inputs(sources, config_path, output_dir, project_root) if write_reports else set()
 
     run_id = uuid4().hex
     stats = AuditStatistics(run_id)
-    rules_by_type = {
-        sample_type: tuple(rule for rule in rules if rule.rule_type in ("common", sample_type))
-        for sample_type in ("single", "multi", "unknown")
-    }
     aborted = False
 
     for source in sources:
         stats.register_source(source["source_id"])
-    with TemporaryDirectory(dir=output_dir, prefix=".audit-run-") as temporary:
-        staging = Path(temporary)
-        with FindingWriter(staging / "findings.jsonl", batch_size=batch_size or DEFAULT_BATCH_SIZE) as writer:
+    with ExitStack() as stack:
+        staging = None
+        if write_reports:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            staging = Path(stack.enter_context(TemporaryDirectory(dir=output_dir, prefix=".audit-run-")))
+        with ExitStack() as events:
+            writer = (events.enter_context(FindingWriter(staging / "findings.jsonl",
+                                                         batch_size=batch_size or DEFAULT_BATCH_SIZE))
+                      if staging is not None else None)
             for source in sources:
                 aborted = _audit_source(
-                    source, project_root, protected_paths, batch_size, rules_by_type,
+                    source, project_root, protected_paths, batch_size, rules, rule_ids,
                     stop_on_rule_error, stats, writer, run_id,
                 )
                 if aborted:
@@ -234,9 +237,10 @@ def run_audit(
         stats.add_elapsed("total", perf_counter() - started_at)
         result = stats.to_dict()
         result["aborted"] = aborted
-        write_statistics(staging / "statistics.json", result)
-        write_report(staging / "report.xlsx", result)
-        _publish_reports(staging, output_dir)
+        if staging is not None:
+            write_statistics(staging / "statistics.json", result)
+            write_report(staging / "report.xlsx", result)
+            _publish_reports(staging, output_dir)
     return result
 
 
@@ -245,10 +249,11 @@ def _audit_source(
     root: Path,
     protected_paths: set[Path],
     batch_size: int | None,
-    rules_by_type: Mapping[str, Sequence[Rule]],
+    rules: Sequence[Rule] | None,
+    rule_ids: Sequence[str] | None,
     stop_on_rule_error: bool,
     stats: AuditStatistics,
-    writer: FindingWriter,
+    writer: FindingWriter | None,
     run_id: str,
 ) -> bool:
     source_id = source["source_id"]
@@ -256,6 +261,11 @@ def _audit_source(
     source_path = configured_path if isinstance(configured_path, str) else None
     try:
         _validate_source(source)
+        selected = rules_for_source(source, rules=rules, rule_ids=rule_ids)
+        rules_by_type = {
+            sample_type: tuple(rule for rule in selected if rule.rule_type in ("common", sample_type))
+            for sample_type in ("single", "multi", "unknown")
+        }
     except ValueError as exc:
         _record_source_error(stats, writer, source_id, source_path, run_id, str(exc), "configuration")
         return False
@@ -301,14 +311,12 @@ def _audit_source(
                     )
                 else:
                     stats.record_read_error(source_id)
-                    writer.write_record_error(
-                        source_id=source_id,
-                        source_file=record.source_file,
-                        source_record=record.source_record,
-                        sample_id=record.sample_id,
-                        audit_run_id=run_id,
-                        stage="read",
-                    )
+                    if writer is not None:
+                        writer.write_record_error(
+                            source_id=source_id, source_file=record.source_file,
+                            source_record=record.source_record, sample_id=record.sample_id,
+                            audit_run_id=run_id, stage="read",
+                        )
                 continue
 
             stats.record_read(source_id)
@@ -318,21 +326,20 @@ def _audit_source(
             sample = normalized.sample
             if not normalized.success or sample is None:
                 stats.record_normalization_failure(source_id)
-                writer.write_record_error(
-                    source_id=source_id,
-                    source_file=record.source_file,
-                    source_record=record.source_record,
-                    sample_id=record.sample_id,
-                    audit_run_id=run_id,
-                    stage="normalization",
-                )
+                if writer is not None:
+                    writer.write_record_error(
+                        source_id=source_id, source_file=record.source_file,
+                        source_record=record.source_record, sample_id=record.sample_id,
+                        audit_run_id=run_id, stage="normalization",
+                    )
                 continue
 
             audit_started = perf_counter()
             findings = []
             for rule in rules_by_type[sample.sample_type]:
                 finding = _evaluate(rule, sample, run_id)
-                writer.write(finding)
+                if writer is not None:
+                    writer.write(finding)
                 findings.append(finding)
                 if stop_on_rule_error and finding.status == "error":
                     break
@@ -351,21 +358,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, help="覆盖 Parquet 批次及结果刷新大小")
     parser.add_argument("--rules", nargs="+", metavar="RULE_ID", help="仅执行指定规则，默认执行已注册规则")
     parser.add_argument("--on-rule-error", choices=("continue", "stop"), default="continue", help="规则异常处理方式")
+    parser.add_argument("--no-reports", action="store_true", help="执行审计但不生成报告文件")
     args = parser.parse_args(argv)
     started_at = perf_counter()
     try:
-        selected = RULES
-        if args.rules:
-            missing = sorted(set(args.rules) - {rule.rule_id for rule in RULES})
-            if missing:
-                raise AuditConfigError(f"审计规则未注册：{', '.join(missing)}")
-            selected = tuple(rule for rule in RULES if rule.rule_id in args.rules)
         result = run_audit(
             args.config,
             args.output_dir,
-            rules=selected,
+            rule_ids=args.rules,
             batch_size=args.batch_size,
             stop_on_rule_error=args.on_rule_error == "stop",
+            write_reports=not args.no_reports,
         )
     except (AuditConfigError, OSError) as exc:
         parser.exit(2, f"审计无法完成：{exc}\n")
@@ -373,10 +376,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     records = result["records"]
     source_errors = sum(source["source_errors"] for source in result["sources"].values())
     elapsed = perf_counter() - started_at
-    print(
-        f"总样本 {records['total']}，成功 {records['processed']}，失败 {records['failed']}，"
-        f"未执行规则 {result['samples']['no_rules']}，来源错误 {source_errors}，耗时 {elapsed:.2f} 秒"
-    )
+    if not args.no_reports:
+        print(
+            f"总样本 {records['total']}，成功 {records['processed']}，失败 {records['failed']}，"
+            f"未执行规则 {result['samples']['no_rules']}，来源错误 {source_errors}，耗时 {elapsed:.2f} 秒"
+        )
     return int(bool(records["failed"] or source_errors or result["aborted"]))
 
 

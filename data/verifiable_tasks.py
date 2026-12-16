@@ -152,24 +152,31 @@ def write_dataset(output_dir: str | Path, *, train_per_task: int = 1000,
 def load_split(dataset_dir: str | Path, split: str, *, for_training: bool = False) -> list[dict]:
     """Read a bound task split; callers must opt into train-only usage."""
     from nanochat.chat_protocol import UnsupportedChatFieldError, validate_chat_fields
+    from data.capability_tasks import VERSION as CAPABILITY_VERSION, load_rows as load_capability_rows
 
     if split not in SPLITS or (for_training and split != "train"):
         raise ValueError("training may only read the train split")
     directory = Path(dataset_dir).resolve()
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("generator_version") != VERSION or set(manifest.get("files", {})) != set(SPLITS):
+    version = manifest.get("generator_version")
+    if version not in (VERSION, CAPABILITY_VERSION) or set(manifest.get("files", {})) != set(SPLITS):
         raise ValueError("invalid or unsupported verifiable task manifest")
     rows = []
     for name in SPLITS:
         path = directory / f"{name}.jsonl"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != manifest["files"][name]["sha256"]:
+        payload = path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != manifest["files"][name]["sha256"]:
             raise ValueError(f"verifiable task split hash mismatch: {name}")
         if name == split:
-            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            rows = (load_capability_rows(payload, name, manifest) if version == CAPABILITY_VERSION
+                    else [json.loads(line) for line in payload.decode("utf-8").splitlines()])
             if len(rows) != manifest["files"][name]["rows"]:
                 raise ValueError("verifiable task split row count mismatch")
             for row in rows:
-                if row.get("split") != name or row.get("generator_version") != VERSION or row.get("answer") != answer_for(row["task"], row["operands"]):
+                if version == VERSION and (
+                    row.get("split") != name or row.get("generator_version") != VERSION
+                    or row.get("answer") != answer_for(row["task"], row["operands"])
+                ):
                     raise ValueError("verifiable task row identity or answer mismatch")
                 try:
                     validate_chat_fields(row)

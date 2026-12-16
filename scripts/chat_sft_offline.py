@@ -5,6 +5,7 @@ from pathlib import Path
 import torch.distributed as dist
 
 from nanochat.checkpoint_manager import (
+    CHECKPOINT_FAMILIES,
     _read_metadata, _verify_bound_tokenizer_snapshot, _verify_candidate_checkpoint,
     find_largest_model, find_last_step,
 )
@@ -28,7 +29,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
     task_caches = set()
 
     if inspect_shared:
-        checkpoint_root = base / ("chatsft_checkpoints" if source == "sft" else "base_checkpoints")
+        checkpoint_root = base / CHECKPOINT_FAMILIES[source]
         try:
             chosen_tag = model_tag if model_tag is not None else find_largest_model(checkpoint_root)
             checkpoint_dir = checkpoint_root / chosen_tag

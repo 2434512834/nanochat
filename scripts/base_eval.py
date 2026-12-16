@@ -205,6 +205,7 @@ def main():
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--split', choices=DATASET_SPLITS, help='Evaluate only this BPB split (default: train and val)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
+    parser.add_argument('--source', choices=('base', 'cpt'), default='base')
     parser.add_argument('--step', type=int, default=None, help='Model step to load (default = last)')
     parser.add_argument('--allow-unverified-tokenizer', action='store_true', help='Allow a legacy checkpoint with no verified tokenizer binding')
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
@@ -265,7 +266,7 @@ def main():
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # Load model and tokenizer
     model, tokenizer, meta = load_model(
-        "base", device, phase="eval", model_tag=args.model_tag, step=args.step,
+        args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
         attention_backend=args.attention_backend,
         allow_unverified_tokenizer=args.allow_unverified_tokenizer,
     )

@@ -37,7 +37,10 @@ setup_default_logging()
 logger = logging.getLogger(__name__)
 
 CHECKPOINT_FORMAT_VERSION = 2
-CHECKPOINT_FAMILIES = {"base": "base_checkpoints", "sft": "chatsft_checkpoints", "rl": "chatrl_checkpoints"}
+CHECKPOINT_FAMILIES = {
+    "base": "base_checkpoints", "cpt": "cpt_checkpoints", "sft": "chatsft_checkpoints",
+    "distill": "distill_checkpoints", "dpo": "chatdpo_checkpoints", "rl": "chatrl_checkpoints",
+}
 _CHECKPOINT_FAMILIES = set(CHECKPOINT_FAMILIES.values())
 _FORMAT_FIELDS = {"checkpoint_format_version", "checkpoint_id", "tokenizer", "optimizer_ranks", "checkpoint_manifest"}
 _MODEL_ENVELOPE_FIELDS = {"checkpoint_format_version", "tokenizer_sha256", "model_state_dict", "model_config_sha256"}
@@ -854,9 +857,11 @@ def _verify_resume_metadata(directory, step, metadata):
     rank_states = sft_resume.get("rank_states") if isinstance(sft_resume, dict) else None
     rl_resume = metadata.get("rl_resume")
     rl_rank_states = rl_resume.get("rank_states") if isinstance(rl_resume, dict) else None
+    stage_resume = metadata.get("stage_resume")
+    stage_rank_states = stage_resume.get("rank_states") if isinstance(stage_resume, dict) else None
     if not any(isinstance(states, list) and len(states) == len(ranks)
                and all(isinstance(state, dict) for state in states)
-               for states in (data_states, rank_states, rl_rank_states)):
+               for states in (data_states, rank_states, rl_rank_states, stage_rank_states)):
         raise _checkpoint_error(directory, step, "resume data state does not cover every optimizer rank")
     if isinstance(sft_resume, dict) and sft_resume.get("step") != step:
         raise _checkpoint_error(directory, step, "SFT resume state belongs to a different step")
@@ -880,10 +885,12 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
     dataloader = metadata.get("dataloader")
     sft_resume = metadata.get("sft_resume")
     rl_resume = metadata.get("rl_resume")
+    stage_resume = metadata.get("stage_resume")
     for states in (
         dataloader.get("states") if isinstance(dataloader, dict) else None,
         sft_resume.get("rank_states") if isinstance(sft_resume, dict) else None,
         rl_resume.get("rank_states") if isinstance(rl_resume, dict) else None,
+        stage_resume.get("rank_states") if isinstance(stage_resume, dict) else None,
     ):
         if states is None:
             continue
@@ -895,6 +902,8 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
         raise _checkpoint_error(directory, step, "SFT resume state belongs to a different step")
     if isinstance(rl_resume, dict) and rl_resume.get("step") != step:
         raise _checkpoint_error(directory, step, "RL resume state belongs to a different step")
+    if isinstance(stage_resume, dict) and stage_resume.get("completed") != step:
+        raise _checkpoint_error(directory, step, "stage resume state belongs to a different step")
 
 
 def _verify_v1_or_legacy_files(directory, step, metadata, *, require_optimizer):

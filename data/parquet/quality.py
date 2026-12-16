@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
+from data.text_signals import count_control_characters
 
 NORMALIZATION_VERSION = "nfc-newlines-v1"
 RULESET_VERSION = "explicit-thresholds-v1"
@@ -120,10 +121,12 @@ def evaluate_quality(text: str, rules: Mapping) -> list[dict]:
     if "max_chars" in rules and length > rules["max_chars"]:
         reasons.append({"rule_id": "max_chars", "observed": length, "threshold": rules["max_chars"]})
     if length:
-        replacement_ratio = text.count("\ufffd") / length
-        control_ratio = sum(unicodedata.category(char) == "Cc" and char not in "\n\r\t" for char in text) / length
-        for key, observed in (("max_replacement_ratio", replacement_ratio), ("max_control_ratio", control_ratio)):
-            if key in rules and observed > rules[key]:
+        for key in ("max_replacement_ratio", "max_control_ratio"):
+            if key not in rules:
+                continue
+            count = text.count("\ufffd") if key == "max_replacement_ratio" else count_control_characters(text)
+            observed = count / length
+            if observed > rules[key]:
                 reasons.append({"rule_id": key, "observed": observed, "threshold": rules[key]})
     return reasons
 

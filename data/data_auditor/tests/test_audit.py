@@ -37,7 +37,7 @@ def test_runs_multiple_sources_once_without_rules(tmp_path, monkeypatch):
         yield from real_iter_records(source, **options)
 
     monkeypatch.setattr(audit, "iter_records", observe_records)
-    result = audit.run_audit(config, output, project_root=tmp_path, batch_size=1)
+    result = audit.run_audit(config, output, project_root=tmp_path, batch_size=1, rules=())
 
     assert reads == {"jsonl": 1, "csv": 1}
     assert result["records"] == {"total": 2, "processed": 2, "failed": 0}
@@ -81,6 +81,7 @@ def test_cli_keeps_processing_after_source_and_record_errors(tmp_path):
     assert "总样本 3，成功 1，失败 2" in completed.stdout
     data = (output / "findings.jsonl").read_text(encoding="utf-8")
     events = [json.loads(line) for line in data.splitlines()]
+    events = [event for event in events if "stage" in event]
     assert [event["stage"] for event in events] == ["source", "normalization", "read"]
     assert [event["source_record"] for event in events] == [None, 1, 3]
     assert "confidential sample" not in data
