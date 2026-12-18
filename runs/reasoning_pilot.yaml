@@ -9,6 +9,7 @@ context: 1024
 batch_size: 1
 base_steps: 2000
 sft_steps: 240
+sft_save_every: 20
 sft_accumulation: 4
 eval_tokens: 32768
 max_new_tokens: 256

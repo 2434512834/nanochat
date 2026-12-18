@@ -17,7 +17,7 @@ from test_checkpoint_manager import make_tokenizer
     ("B", torch.bfloat16, "float32"),
     ("C", torch.float32, "param"),
 ])
-def test_embedding_precision_controls_wte_ve_and_moments(monkeypatch, precision, expected_dtype, expected_state):
+def test_embedding_precision_controls_wte_and_moments(monkeypatch, precision, expected_dtype, expected_state):
     monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.bfloat16)
     model = GPT(GPTConfig(
         sequence_len=8, vocab_size=64, n_layer=2, n_head=1, n_kv_head=1,
@@ -25,10 +25,9 @@ def test_embedding_precision_controls_wte_ve_and_moments(monkeypatch, precision,
     ))
     model.init_weights()
     assert model.transformer.wte.weight.dtype == expected_dtype
-    assert all(ve.weight.dtype == expected_dtype for ve in model.value_embeds.values())
+    assert [m for m in model.modules() if isinstance(m, torch.nn.Embedding)] == [model.transformer.wte]
     optimizer = model.setup_optimizer()
     assert optimizer.param_groups[1]["state_dtype"] == expected_state
-    assert optimizer.param_groups[2]["state_dtype"] == expected_state
 
 
 def test_flops_estimate_is_stable_after_fp8_linear_conversion():

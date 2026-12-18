@@ -29,6 +29,14 @@ def test_entry_defaults_are_preserved(defaults, settings):
     assert effective.num_samples == 1
 
 
+def test_pure_override(tmp_path):
+    path = tmp_path / "pure.json"
+    path.write_text('{"generation_config_version":1,"pure_llm_mode":true}')
+    for flags in (["--generation-config", str(path)], ["--pure-llm-mode"]):
+        config = _resolve([*flags, "--tools", "calculator"])
+        assert config.engine_kwargs()["pure_llm_mode"] and not config.enable_tools
+
+
 def test_explicit_cli_overrides_file_without_resetting_other_values(tmp_path):
     path = tmp_path / "generation_config.json"
     path.write_text(json.dumps({"generation_config_version": 1, "temperature": 0.4,

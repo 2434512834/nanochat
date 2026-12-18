@@ -1,5 +1,7 @@
 # 训练阶段审计与扩展
 
+正式模式、跨阶段查重、磁盘样本存储、离线 KD 兼容和本地 SFT 留出证明见 [训练链路整改复审](training_audit_followup_20261217.md)。
+
 审计以当前工作区的训练入口、数据协议、检查点和评测代码为准。
 
 | 阶段 | 当前实现 |
@@ -11,9 +13,27 @@
 | KD | 新增教师回答交叉熵和同 tokenizer 的在线 logits 蒸馏。 |
 | DPO | 新增选择/拒绝数据、冻结参考模型和留出偏好评测。 |
 | 工具调用 | 已有 GSM8K 计算器轨迹、聊天协议和执行器。多工具选择和失败恢复专项训练尚缺。 |
-| 长上下文 | 已有模型长度配置、上下文策略和评测。长序列语料、RoPE 扩展与训练专项尚缺。 |
+| 长上下文 | CPT 可显式扩展检查点上下文、重建 RoPE 并统计真实训练长度。需提供长文档并另行评测长程能力。 |
 | Memory | 已有对话历史；持久化记忆写入、检索及专项训练尚缺。 |
 | 对比学习、多模态、自我改进 | 未发现完整训练流程，按审计清单暂缓。 |
+
+## CPT 扩窗、蒸馏和填空
+
+在 WSL 中设置 SOURCE、STEP、OUTPUT、TRAIN、VALID 后运行。每个训练阶段使用独立输出目录。
+
+```bash
+python -m scripts.cpt_train --source-dir "$SOURCE" --source-step "$STEP" \
+  --output-dir "$OUTPUT" --train "$TRAIN" --validation "$VALID" --steps 100 \
+  --extend-context-to 4096 --extension-rope linear --data-guard reject \
+  --reject-overlap-tokens 64 --recompute block --loss-chunk-size 128
+```
+
+- `--extend-context-to` 必须大于源模型长度。普通 `--max-seq-len` 仍受检查点上限约束。扩展时同步重建窗口、旋转位置缓冲和注意力后端。auto 对原生 RoPE 使用线性插值，已缩放模型沿用原算法并按长度比累乘系数。可显式选 linear、ntk 或 native。不要在连续扩窗时更换缩放族。
+- 训练和主验证集都需要至少一条能覆盖目标长度的样本。训练结束前如果从未实际训练过完整长度序列，程序会拒绝发布最终检查点。建议在课程末段明确抽取长文本。长度覆盖不代表长距离检索或推理准确率。
+- `--reject-overlap-tokens 64` 在分块前检查训练与验证文档共有的连续 64 Token，包括额外任务和回放集。默认关闭。该功能按每个滑动窗口保存验证指纹，开销随验证语料增大。不会识别语义改写。
+- 训练代码补全时可增加 `--fim-rate 0.25`。按样本概率使用普通文本标记 `<fim_prefix>前缀<fim_suffix>后缀<fim_middle>中段<fim_end>`，只监督中段和结束标记。过短或无法安全切分的样本保留原任务。该格式无需新增词表项，使用时要沿用相同的标记和分段编码。验证集保持原文顺序。
+- CPT 和 distill_train 可增加 `--teacher-dir "$T1" --teacher-step 100 --extra-teacher "$T2" 200 0.5 --kd-loss forward --temperature 2 --soft-weight 0.5`。主教师权重固定为 1，可重复传入额外教师。按归一化权重混合温度缩放后的概率，再计算选定蒸馏损失。各教师共享学生分词器且必须能处理目标长度。所有教师权重同时驻留设备，在线蒸馏不支持分块交叉熵。CPT 验证始终记录学生对原始文本的交叉熵。
+- `stage_training.exposure` 记录全进程累计的序列数、完整长度序列数、输入 Token、监督 Token 和填空样本数。恢复旧版无计数检查点时从恢复点开始统计。续训需要重复相同的阶段选项，额外教师按检查点身份和权重校验。
 
 ## 入口和数据格式
 
@@ -82,3 +102,14 @@ CPT 验证结果分别记录领域损失与回放验证集损失，训练前后�
 门槛支持 `min`、`max` 和 `max_increase`。门槛失败会保留检查点供分析并停止下游。再次运行同一清单会复核已完成阶段，或继续最近一次已保存的训练更新。此调度入口覆盖新增的三个原生阶段，BASE、SFT 和 RL 仍有各自的训练入口。
 
 续训设计参考了 [Hugging Face Trainer](https://huggingface.co/docs/transformers/main_classes/trainer) 和 [PyTorch 检查点示例](https://pytorch.org/tutorials/beginner/saving_loading_models.html)。
+
+## 从 DPO 或蒸馏进入 GSM8K 强化学习
+
+使用带 GSM8K 留出集记录的 SFT v3 作为起点。通过 scripts.distill_train 或 scripts.chat_dpo 训练后，将输出保存在对应的 distill_checkpoints/TAG 或 chatdpo_checkpoints/TAG。以下示例假定已设置 NANOCHAT_BASE_DIR，两个命令任选其一。
+
+~~~bash
+bash runs/rl.sh --init-source dpo --model-tag preferred --model-step 200
+bash runs/rl.sh --init-source distill --model-tag student --model-step 100
+~~~
+
+首次启动会重新读取各阶段训练和验证 JSONL 的原始绝对路径，核对 SHA-256，并按空白归一化后的用户消息全文检查 GSM8K 验证题重复。该检查无法识别改写、嵌入长提示的题目或教师模型预训练数据中的重复。缺少来源记录的旧后训练检查点不能直接使用。默认入口仍为 SFT。RL 续训使用原标签和 --resume-from-step，自动恢复初始来源。

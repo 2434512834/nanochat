@@ -1,0 +1,87 @@
+"""Parse optional stage policies and preserve legacy checkpoint contracts."""
+import math
+from pathlib import Path
+
+from .recompute import memory_options
+
+
+def parse_routes(parser, mode):
+    if mode == "cpt":
+        parser.add_argument("--extend-context-to", type=int)
+        parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native"), default="auto")
+        parser.add_argument("--fim-rate", type=float, default=0.0)
+        parser.add_argument("--reject-overlap-tokens", type=int, default=0)
+    if mode in ("distill", "cpt"):
+        parser.add_argument("--extra-teacher", nargs=3, action="append", default=[],
+                            metavar=("DIR", "STEP", "WEIGHT"))
+        parser.add_argument("--kd-loss", choices=("forward", "reverse", "topk"), default="forward")
+        parser.add_argument("--teacher-top-k", type=int, default=32)
+    if mode == "distill":
+        parser.add_argument("--on-policy-fraction", type=float, default=0.)
+    if mode == "dpo":
+        parser.add_argument("--online-reward", type=Path)
+        parser.add_argument("--preference", choices=("dpo", "ipo", "simpo"), default="dpo")
+        parser.add_argument("--simpo-margin", type=float, default=0.5)
+    memory_options(parser)
+    parser.add_argument("--example-storage", choices=("memory", "disk"), default="memory")
+    parser.add_argument("--parallel", choices=("single", "data"), default="single")
+    parser.add_argument("--optimizer", choices=("adamw", "cpu-adamw"), default="adamw")
+    parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
+    parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="off")
+    parser.add_argument("--sampler", choices=("uniform", "length", "hard"), default="uniform")
+    parser.add_argument("--initial-fraction", type=float, default=0.25)
+    parser.add_argument("--hard-candidates", type=int, default=4)
+    parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
+    args = parser.parse_args()
+    if not 0 < args.initial_fraction <= 1 or args.hard_candidates < 1:
+        parser.error("Invalid sampler parameters")
+    if mode == "cpt":
+        if args.reject_overlap_tokens < 0 or args.reject_overlap_tokens == 1:
+            parser.error("reject-overlap-tokens must be zero or at least two")
+        if not 0 <= args.fim_rate <= 1:
+            parser.error("fim-rate must be in [0, 1]")
+        if args.extend_context_to is None and args.extension_rope != "auto":
+            parser.error("extension-rope requires --extend-context-to")
+        if args.extend_context_to is not None and args.max_seq_len not in (None, args.extend_context_to):
+            parser.error("max-seq-len must match the extension target")
+    if mode in ("distill", "cpt") and (args.extra_teacher or args.kd_loss != "forward") and not args.teacher_dir:
+        parser.error("Selected KD objective requires --teacher-dir")
+    if mode == "distill" and args.on_policy_fraction and (
+            not 0 < args.on_policy_fraction <= 1 or not args.teacher_dir or args.soft_weight != 1
+            or args.parallel != "single"):
+        parser.error("On-policy KD needs a fraction in (0,1], single device, teacher and --soft-weight 1")
+    if mode == "dpo" and args.online_reward and (
+            args.preference != "dpo" or args.parallel != "single" or args.sampler == "hard"):
+        parser.error("Online ranking requires single-device DPO without hard sampling")
+    if mode == "dpo" and (not math.isfinite(args.simpo_margin) or args.simpo_margin < 0):
+        parser.error("Invalid SimPO margin")
+    if args.loss_chunk_size and (mode == "dpo" or getattr(args, "teacher_dir", None)):
+        parser.error("Chunked CE requires hard labels only")
+    return args
+
+
+def stage_settings(args):
+    settings = {
+        key: str(value.resolve()) if isinstance(value, Path) else value
+        for key, value in vars(args).items() if key not in ("save_every", "resume_step", "gpu_budget_hours")
+        and not key.startswith("budget_")
+    }
+    # Extra teachers are bound by resolved checkpoint identities and numeric weights.
+    settings.pop("extra_teacher", None)
+    if settings.get("example_storage") == "memory":
+        settings.pop("example_storage")
+    for key, default in {"recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
+                         "optimizer": "adamw", "compute_dtype": "float32",
+                         "parallel": "single", "data_guard": "off", "sampler": "uniform", "initial_fraction": 0.25,
+                         "hard_candidates": 4, "lr_decay": "linear",
+                         "on_policy_fraction": 0., "online_reward": None, "simpo_margin": 0.5, "kd_loss": "forward", "teacher_top_k": 32}.items():
+        if key in settings and settings[key] == default:
+            settings.pop(key)
+    if hasattr(args, "fim_rate"):
+        for key, default in {"extend_context_to": None, "extension_rope": "auto", "fim_rate": 0.0,
+                             "reject_overlap_tokens": 0,
+                             "teacher_dir": None, "teacher_step": None, "temperature": 2.0,
+                             "soft_weight": 0.5}.items():
+            if settings[key] == default:
+                settings.pop(key)
+    return settings

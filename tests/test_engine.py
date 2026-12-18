@@ -103,6 +103,32 @@ class ByteTokenizer:
         byte_tokens = [t for t in tokens if t < 256]
         return bytes(byte_tokens).decode("utf-8", errors="replace")
 
+@pytest.mark.parametrize("prompt", ["2+3", "extract a73b", "reverse 123", "copy 042", "uppercase cat", "double 2 then add 1"])
+@pytest.mark.parametrize("pure", [True, False])
+def test_pure_llm_provenance(prompt, pure, monkeypatch):
+    import nanochat.engine as module
+    script = [256, *b"2+3", 257, 88, 260]
+
+    class Probe(CountingModel):
+        def forward(self, ids, kv_cache=None, logits_mode="all"):
+            token = script[min(len(self.forward_lengths), len(script)-1)]
+            self.forward_lengths.append(ids.shape[1])
+            kv_cache.advance(ids.shape[1])
+            logits = torch.full((*ids.shape, self.vocab_size), -100.0)
+            logits[..., token] = 100.0
+            return logits[:, -1:, :]
+
+    if pure:
+        monkeypatch.setattr(module, "_advance_calculator", lambda *a, **kw: pytest.fail("tool entered"))
+    steps = list(Engine(Probe(), ByteTokenizer()).generate_steps(
+        [261, *prompt.encode()], temperature=0, max_tokens=16, enable_tools=True, pure_llm_mode=pure))
+    forced = [s.token_ids[0] for s in steps if not s.token_masks[0]]
+    assert forced == ([] if pure else [258, 53, 259])
+    if pure:
+        assert [s.token_ids[0] for s in steps] == script
+        assert not any(s.tool_events for s in steps)
+
+
 def test_kv_cache_basic():
     """Test basic KVCache functionality for FA3."""
     batch_size = 2

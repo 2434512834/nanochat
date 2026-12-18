@@ -8,6 +8,28 @@ from data.verifiable_tasks import load_split
 from nanochat.fixed_eval import load_suite, scan_unseen_train_hashes, summarize_results
 
 
+def test_everyday_training_and_structured_eval(tmp_path):
+    from nanochat.fixed_eval import score_case
+
+    root = tmp_path / "daily"
+    manifest = write_dataset(root, train_count=6, dev_count=3, test_count=30, everyday=True)
+    rows = load_split(root, "train", for_training=True)
+    original, _ = generate_split("train", 6, 42)
+    assert [row for row in rows if row in original] == original
+    assert len(rows) == len(original) + 72
+    cases, _ = load_suite(root / "test-eval.jsonl", expected_sha256=manifest["evaluation"]["test"]["sha256"])
+    assert scan_unseen_train_hashes(cases, hash_file=root / "train-hashes.txt")["exact_overlap_checked"]
+    answers = {case["answer"] for case in cases if case["domain"] == "missing_info"}
+    assert UNKNOWN in answers and any(a.isdigit() for a in answers)
+    case = next(c for c in cases if c["domain"] == "json_order")
+    fields = json.loads(case["answer"])
+    reordered = json.dumps(dict(reversed(list(fields.items()))))
+    assert score_case(case, reordered)["normalized_correct"]
+    for bad in [reordered + "。", '{"数量":2,' + reordered[1:],
+                json.dumps(dict(fields, 数量=str(fields["数量"]))), "[]", '{"x":NaN}']:
+        assert not score_case(case, bad)["normalized_correct"]
+
+
 def test_capability_corpus_and_fixed_eval_round_trip(tmp_path):
     output = tmp_path / "capabilities"
     manifest = write_dataset(output, train_count=6, dev_count=3, test_count=3, seed=7)

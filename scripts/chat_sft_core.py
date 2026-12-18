@@ -248,6 +248,7 @@ def initial_early_stop_state():
         "best_bpb": None,
         "best_step": None,
         "bad_evaluations": 0,
+        "ineligible_streak": 0,
         "last_evaluation_step": None,
         "stopped": False,
     }
@@ -282,7 +283,9 @@ def advance_early_stopping(state, step, metrics, *, patience, min_delta,
     else:
         reason = "accepted"
     if reason != "accepted":
+        updated["ineligible_streak"] += 1
         return updated, {"accepted": False, "improved": False, "reason": reason}
+    updated["ineligible_streak"] = 0
     best = updated["best_bpb"]
     improved = best is None or bpb < best - min_delta
     if improved:

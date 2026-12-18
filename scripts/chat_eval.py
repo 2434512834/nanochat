@@ -138,6 +138,7 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
     # Run the evaluation
     num_passed, total = 0, 0
     local_items = []
+    pending = []
     local_error = None
     for i in range(ddp_rank, num_problems, ddp_world_size):
         try:
@@ -167,6 +168,16 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
                 completions = [response.completion for response in responses]
             else:
                 completions = [tokenizer.decode(tokens[prefix_length:]) for tokens in results]
+            pending.append((i, conversation, encoded_prompt, completions, responses,
+                            metadata if report_items else None))
+        except Exception as error:
+            local_error = f"example {i}: {type(error).__name__}: {error}"
+            break
+
+    if ddp:
+        dist.barrier()
+    for i, conversation, encoded_prompt, completions, responses, metadata in pending:
+        try:
             outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
             passed = any(outcomes)
             if report_items:

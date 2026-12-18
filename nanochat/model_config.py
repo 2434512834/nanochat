@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
+from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
 
 
 MODEL_CONFIG_SCHEMA_VERSION = 1
@@ -32,6 +33,11 @@ class GPTConfig:
     embedding_precision: str = "A"
     compute_dtype: str | None = None
     backout_mode: str = "midpoint"
+    experts: int = 0
+    expert_top_k: int = 1
+    shared_expert: bool = False
+    rope_mode: str = "native"
+    rope_factor: float = 1.0
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))
@@ -90,14 +96,19 @@ def validate_model_config(config):
         raise ValueError(f"Unknown compute dtype {config.compute_dtype!r}")
     if config.backout_mode not in ("legacy", "midpoint"):
         raise ValueError("backout_mode must be 'legacy' or 'midpoint'")
+    validate_extensions(config)
 
 
 def model_config_document(config):
     validate_model_config(config)
+    values = asdict(config)
+    for key, default in DEFAULTS.items():
+        if values[key] == default:
+            del values[key]
     return {
         "model_config_schema_version": MODEL_CONFIG_SCHEMA_VERSION,
-        "architecture": MODEL_ARCHITECTURE,
-        "model_config": asdict(config) | {"window_pattern": config.window_pattern.upper()},
+        "architecture": "nanochat_moe_gpt" if config.experts else MODEL_ARCHITECTURE,
+        "model_config": values | {"window_pattern": config.window_pattern.upper()},
     }
 
 
@@ -125,9 +136,9 @@ def parse_model_config(document, *, require_digest=False):
         version = document["model_config_schema_version"]
         if type(version) is not int or version != MODEL_CONFIG_SCHEMA_VERSION:
             raise ValueError(f"unsupported model config schema version {version!r}")
-        if document["architecture"] != MODEL_ARCHITECTURE:
+        if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
-        missing = _CONFIG_FIELDS - values.keys()
+        missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys()
     else:
         missing = _REQUIRED_LEGACY_FIELDS - values.keys()
         if not missing:

@@ -90,7 +90,43 @@ def grounding_group(split, entity, original, revised, distractor):
             for task, record, answer in alternatives]
 
 
-def generate_split(split, count, seed):
+def everyday_groups(split, index, rng):
+    """Independent random stream so enabling this pack preserves the original rows."""
+    number = 1001 + 3 * index + SPLITS.index(split)
+    item = rng.choice(("面包", "牛奶", "苹果", "橙汁", "酸奶"))
+    price, qty = rng.randint(3, 18), rng.randint(2, 8)
+    discount = rng.randint(1, price)
+    minute, duration = rng.randrange(1440), rng.randint(15, 150)
+    def clock(t):
+        return f"{t // 60 % 24:02d}:{t % 60:02d}"
+
+    a, b, c = rng.sample(("小林", "小周", "小吴", "小陈", "小方"), 3)
+    intent, utterance = rng.choice((
+        ("查件", ("快递到哪儿了", "包裹现在在哪", "能查一下物流进度吗")),
+        ("退货", ("想把东西退回去", "买错了，怎么退货", "我不想要了，能退回去吗")),
+        ("改址", ("能换个收货地址吗", "地址写错了，帮我改下", "想改成寄到公司")),
+        ("催发货", ("麻烦早点发货", "能赶紧发出来吗", "急用，帮忙催一下发货")),
+    ))
+    rank = rng.randrange(3)
+    evidence = rng.choice((f"每份{price}元", "当天送达"))
+    requests = {
+        "shopping": (f"订单{number}买了{qty}份{item}，每份{price}元，整单减{discount}元。实付多少元？只写数字。", str(price * qty - discount)),
+        "time": (f"{number}次列车{clock(minute)}出发，行驶{duration}分钟到站。只写到站时间，格式为24小时制HH:MM。", clock(minute + duration)),
+        "intent": (f"订单{number}，{utterance[SPLITS.index(split)]}？只选一项：查件、退货、改址、催发货。", intent),
+        "ordering": (f"{number}号窗口前，{b}排在{c}前面，{a}又排在{b}前面。三人中谁排第{'一二三'[rank]}？只写名字。", (a, b, c)[rank]),
+        "privacy": (f"把订单号{number}的最后两位换成两个星号，其他位保留。只写处理后的号码。", str(number)[:-2] + "**"),
+        "json_order": (f"订单{number}订了{qty}份{item}。只返回JSON对象，品名用字符串，数量用整数，键为“品名”和“数量”。", json.dumps({"品名": item, "数量": qty}, ensure_ascii=False)),
+        "code_trace": (f"Python 表达式 ({number} // {qty}) % {price} 的值是多少？只写整数。", str(number // qty % price)),
+        "inventory": (f"{number}号仓库今日入库：上午{price}箱，下午{qty}箱。出库{discount}箱。库存净增多少箱？只写数字。", str(price + qty - discount)),
+        "translation": (f"请把“订单{number}”译成英文。用 Order 开头，空一格后写编号，只写译文。", f"Order {number}"),
+        "missing_info": (f"订单{number}买了{qty}份{item}，{evidence}。每份多少元？只写数字，无法确定写资料不足。", UNKNOWN if evidence == "当天送达" else str(price)),
+        "correction": (f"{number}号桌原订{qty}份{item}，后来又加了{discount}份。有人说现在共{qty}份。请纠正，只写最新份数。", str(qty + discount)),
+        "format": (f"取件码是{number}，请按“姓名-取件码”的格式回复，姓名填{a}，不要加其他内容。", f"{a}-{number}"),
+    }
+    return {task: [(task, [pair])] for task, pair in requests.items()}
+
+
+def generate_split(split, count, seed, *, everyday=False):
     if split not in SPLITS or type(count) is not int or count < 1 or type(seed) is not int:
         raise ValueError("Expected a valid split, positive count and integer seed")
     rng = random.Random(digest([VERSION, split, seed]))
@@ -111,6 +147,8 @@ def generate_split(split, count, seed):
             "memory": memory_group(split, entity, old, new, distractor),
             "grounding": grounding_group(split, entity, old, new, distractor),
         }
+        if everyday:
+            groups.update(everyday_groups(split, index, random.Random(digest([seed, split, index]))))
         for task_family, transcripts in groups.items():
             group_id = digest([VERSION, split, seed, task_family, index])
             for task, turns in transcripts:
@@ -125,6 +163,8 @@ def generate_split(split, count, seed):
                         "messages": messages.copy(), "answer": answer,
                         "source_hashes": [digest(messages)],
                     }
+                    if task == "json_order":
+                        case["scoring_rule"] = "json_object_v1"
                     if task_family == "memory":
                         case.update(episode_id=group_id, turn_index=turn_index)
                         case["domain"] = f"memory_{MEMORY_TURNS[turn_index]}"
@@ -140,7 +180,7 @@ def generate_split(split, count, seed):
     return rows, cases
 
 
-def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, seed=42):
+def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, seed=42, everyday=False):
     if type(train_count) is not int or train_count < len(ATOMICS):
         raise ValueError("train-count must cover every atomic operation and training order")
     target = Path(output_dir).resolve()
@@ -151,12 +191,14 @@ def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, s
     manifest = {"schema_version": 1, "generator_version": VERSION, "seed": seed,
                 "groups_per_family": counts, "files": {}, "evaluation": {},
                 "operation_orders": COMPOSITIONS}
+    if everyday:
+        manifest["everyday"] = True
     with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as temporary:
         stage = Path(temporary) / "dataset"
         stage.mkdir()
         previous_hashes = set()
         for split, count in counts.items():
-            rows, cases = generate_split(split, count, seed)
+            rows, cases = generate_split(split, count, seed, everyday=everyday)
             hashes = {case["source_hashes"][0] for case in cases}
             if len(hashes) != len(cases) or hashes & previous_hashes:
                 raise ValueError(f"Duplicate prompt within or across splits: {split}")
@@ -184,7 +226,7 @@ def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, s
 def load_rows(payload, split, manifest):
     rows = [json.loads(line) for line in payload.decode("utf-8").splitlines()]
     count = manifest["groups_per_family"][split]
-    expected, _ = generate_split(split, count, manifest["seed"])
+    expected, _ = generate_split(split, count, manifest["seed"], everyday=manifest.get("everyday", False))
     if rows != expected:
         raise ValueError(f"{split} rows do not match the recorded capability generator and seed")
     return rows
@@ -197,6 +239,7 @@ def main(argv=None):
     parser.add_argument("--dev-count", type=int, default=30)
     parser.add_argument("--test-count", type=int, default=60)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--everyday", action="store_true", help="Include Chinese everyday tasks")
     args = parser.parse_args(argv)
     try:
         manifest = write_dataset(**vars(args))

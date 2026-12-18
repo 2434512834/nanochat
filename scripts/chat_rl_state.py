@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -14,6 +15,56 @@ from scripts.chat_sft_core import capture_training_rng, restore_training_rng
 
 RL_RESUME_VERSION = 3
 ROLLOUT_SEED_MODULUS = 2**31
+
+
+def stage_provenance(source, binding):
+    """Carry only the SFT holdout evidence and intervening chat datasets."""
+    from nanochat.chat_protocol import require_training_chat_binding
+
+    state = source.get("sft_resume")
+    if isinstance(state, dict) and state.get("config", {}).get("validation_partition"):
+        require_training_chat_binding(source, "sft_resume", binding["chat_binding"]["tokenizer_sha256"])
+        root = {key: state.get(key) for key in ("format_version", "data_fingerprint")}
+        root["config"] = {"validation_partition": state["config"]["validation_partition"]}
+        history = []
+    else:
+        previous = source.get("stage_training", {}).get("rl_provenance")
+        if not previous:
+            return None
+        require_training_chat_binding(source, "stage_training", binding["chat_binding"]["tokenizer_sha256"])
+        root, history = previous["sft_resume"], previous["datasets"]
+    current = [dict(info, objective=binding["objective"])
+               for name, info in binding["inputs"].items() if name != "schedule"]
+    return {"sft_resume": root, "datasets": history + current}
+
+
+def verify_stage_partition(meta, family, expected, dev):
+    from nanochat.training_routes.admission import distill_messages, prompt_key, questions as user_keys
+    stage = meta["stage_training"]
+    allowed = {"dpo": ("dpo", "ipo", "simpo"), "distill": ("response_ce", "logits_kd")}
+    proof = stage.get("rl_provenance")
+    if (stage.get("objective") not in allowed[family] or not isinstance(proof, dict)
+            or not proof.get("datasets")):
+        raise ValueError("Missing matching post-training SFT provenance for RL")
+    partition = verify_sft_validation_partition(proof, expected)
+    questions = {prompt_key(dev[i]["messages"][0]["content"]) for i in range(len(dev))}
+    for info in proof["datasets"]:
+        digest = hashlib.sha256()
+        with Path(info["path"]).open("rb") as stream:
+            for line in stream:
+                digest.update(line)
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                messages = row["prompt"] if info["objective"] in allowed["dpo"] else row.get("messages")
+                if messages is None:
+                    messages = distill_messages(row)
+                keys = set(user_keys(messages))
+                if not keys or keys & questions:
+                    raise ValueError("Unverifiable prompt or GSM8K dev overlap in post-training data")
+        if digest.hexdigest() != info["sha256"]:
+            raise ValueError("Post-training data fingerprint changed")
+    return partition
 
 
 def partition_view_fingerprint(source_fingerprint: str, partition: dict, view: str) -> str:
@@ -45,6 +96,12 @@ def verify_sft_validation_partition(metadata: dict, expected: dict) -> dict:
         raise ValueError("SFT checkpoint lacks v3 resume data identity for RL dev provenance")
     config = sft_resume.get("config")
     record = config.get("validation_partition") if isinstance(config, dict) else None
+    if isinstance(record, dict) and "local_overlap_check" in record:
+        audit = record["local_overlap_check"]
+        if (not isinstance(audit, dict) or audit.get("method") != "nfkc-whitespace-v1"
+                or audit.get("data_fingerprint") != sft_resume["data_fingerprint"]
+                or not isinstance(audit.get("rows"), dict) or not audit["rows"].get("train")):
+            raise ValueError("Local SFT holdout evidence does not match the training data")
     return _matching_sft_validation_partition(record, expected)
 
 

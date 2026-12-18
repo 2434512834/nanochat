@@ -450,3 +450,32 @@ def test_episode_gold_history_is_validated_and_grouped(tmp_path):
     second["messages"][2]["content"] = "错误的历史"
     with pytest.raises(ValueError, match="gold history"):
         load_suite(suite, expected_sha256=_write_suite(suite, [first, second]))
+
+
+def test_stage_development_gate(tmp_path, monkeypatch):
+    from nanochat.checkpoint_manager import save_checkpoint
+    from nanochat.gpt import GPT, GPTConfig
+    from nanochat.tokenizer import RustBPETokenizer
+    from scripts import stage_pipeline, fixed_eval
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    tokenizer = RustBPETokenizer.train_from_iterator(iter(["Hi A\n"] * 4), vocab_size=265)
+    config = GPTConfig(sequence_len=128, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
+                       n_head=1, n_kv_head=1, n_embd=32, window_pattern="L", compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    path = tmp_path / "stage"
+    for step in (1, 2):
+        save_checkpoint(path, step, model.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tokenizer)
+    suite = tmp_path / "dev.jsonl"
+    gate = dict(suite=str(suite), sha256=_write_suite(suite, [_case("probe", answer="impossible")]),
+                min_accuracy=1., max_drop=0., max_new_tokens=2)
+    def call(cmd, check):
+        assert check and fixed_eval.main(cmd[3:]) == 0
+    monkeypatch.setattr(stage_pipeline, "subprocess", SimpleNamespace(run=call))
+    def identity(step):
+        return json.loads((path / f"meta_{step:06d}.json").read_text())["checkpoint_id"]
+    baseline = stage_pipeline.evaluate_dev(gate, path, 1, identity(1), tmp_path)
+    with pytest.raises(ValueError, match="Development regression"):
+        stage_pipeline.evaluate_dev(gate, path, 2, identity(2), tmp_path, baseline)

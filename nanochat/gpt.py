@@ -31,6 +31,13 @@ from nanochat.model_config import (
 )
 
 
+from nanochat.training_routes.recompute import recompute
+from nanochat.training_routes.chunked_loss import projected_loss
+from nanochat.training_routes.experts import SparseExperts
+from nanochat.training_routes.rotary import scale_frequencies
+from nanochat.training_routes.mtp import auxiliary_loss
+
+
 def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
 
@@ -58,10 +65,6 @@ class Linear(nn.Linear):
         return F.linear(x, self.weight.to(dtype=x.dtype))
 
 
-def has_ve(layer_idx, n_layer):
-    """Returns True if GPT layer should have Value Embedding (alternating, last layer always included)."""
-    return layer_idx % 2 == (n_layer - 1) % 2
-
 def apply_rotary_emb(x, cos, sin):
     # note: this rotates by -theta, the transpose of the textbook convention. Functionally
     # equivalent (only the relative q/k rotation matters), kept for checkpoint compatibility.
@@ -86,10 +89,8 @@ class CausalSelfAttention(nn.Module):
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
-        self.ve_gate_channels = 12
-        self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None,
+    def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None):
         B, T, C = x.size()
 
@@ -98,12 +99,6 @@ class CausalSelfAttention(nn.Module):
         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
         k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
         v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
-
-        # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
-        if ve is not None:
-            ve = ve.view(B, T, self.n_kv_head, self.head_dim)
-            gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
-            v = v + gate.unsqueeze(-1) * ve
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
@@ -161,20 +156,32 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
+    recompute_mlp = False
+
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
-        self.mlp = MLP(config)
+        self.mlp = SparseExperts(config, MLP) if config.experts else MLP(config)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, *, _validated_pos=None):
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache,
+    def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
+                document_mask=None, report_router=False, *, _validated_pos=None):
+        x = x + self.attn(norm(x), cos_sin, window_size, kv_cache,
                           attention_backend, document_mask, _validated_pos=_validated_pos)
-        x = x + self.mlp(norm(x))
-        return x
+        extra = (True,) if report_router else ()
+        if self.recompute_mlp and self.training and torch.is_grad_enabled() and kv_cache is None:
+            result = recompute(self.mlp, norm(x), *extra)
+        else:
+            result = self.mlp(norm(x), *extra)
+        if report_router:
+            output, balance, z_loss = result
+            return x + output, balance, z_loss
+        return x + result
 
 
 class GPT(nn.Module):
+    recompute_mode = "off"
+    loss_chunk_size = 0
+
     def __init__(self, config, pad_vocab_size_to=64):
         """
         NOTE a major footgun: this __init__ function runs in meta device context (!!)
@@ -217,10 +224,7 @@ class GPT(nn.Module):
         else:
             self.backout_layer = (config.n_layer - 1) // 2 if config.n_layer > 1 else None
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1), requires_grad=self.backout_layer is not None)
-        # Value embeddings (ResFormer-style): alternating layers, last layer always included
         head_dim = config.n_embd // config.n_head
-        kv_dim = config.n_kv_head * head_dim
-        self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(padded_vocab_size, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
@@ -306,10 +310,14 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
-            torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
-            if block.mlp.c_gate is not None:
-                torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
-            torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            if isinstance(block.mlp, SparseExperts):
+                torch.nn.init.uniform_(block.mlp.router.weight, -s, s)
+            for mlp in block.mlp.modules():
+                if isinstance(mlp, MLP):
+                    torch.nn.init.uniform_(mlp.c_fc.weight, -s * 0.4, s * 0.4)
+                    if mlp.c_gate is not None:
+                        torch.nn.init.uniform_(mlp.c_gate.weight, -s * 0.4, s * 0.4)
+                    torch.nn.init.zeros_(mlp.c_proj.weight)
 
         # Per-layer scalars
         # Per-layer resid init: stronger residual at early layers, weaker at deep layers
@@ -325,15 +333,6 @@ class GPT(nn.Module):
         torch.nn.init.constant_(self.backout_lambda, 0.2)
         torch.nn.init.uniform_(self.smear_gate.weight, 0.0, 0.02)
 
-        # Value embeddings (init like c_v: uniform with same std)
-        for ve in self.value_embeds.values():
-            torch.nn.init.uniform_(ve.weight, -s, s)
-
-        # Gate weights init with small positive values so gates start slightly above neutral
-        for block in self.transformer.h:
-            if block.attn.ve_gate is not None:
-                torch.nn.init.uniform_(block.attn.ve_gate.weight, 0.0, 0.02)
-
         self.init_rotary_embeddings()
 
         # Cast embeddings to the resolved model compute dtype: optimizer can tolerate reduced-precision
@@ -341,8 +340,6 @@ class GPT(nn.Module):
         # because GradScaler cannot unscale fp16 gradients.
         if self.compute_dtype != torch.float16 and self.config.embedding_precision != "C":
             self.transformer.wte.to(dtype=self.compute_dtype)
-            for ve in self.value_embeds.values():
-                ve.to(dtype=self.compute_dtype)
 
     def init_rotary_embeddings(self):
         """Rebuild the non-persistent RoPE buffers on the embedding device."""
@@ -357,6 +354,7 @@ class GPT(nn.Module):
         # stride the channels
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
         inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        inv_freq = scale_frequencies(inv_freq, channel_range, head_dim, self.config)
         # stride the time steps
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
         # calculate the rotation frequencies at each (time, channel) pair
@@ -427,6 +425,10 @@ class GPT(nn.Module):
         # FP8 conversion replaces our Linear with another nn.Linear subclass;
         # the model FLOPs must not change with the chosen matmul precision.
         matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        if self.config.experts:
+            inactive = self.config.experts - self.config.expert_top_k
+            matmul_params -= inactive * sum(
+                p.numel() for block in self.transformer.h for p in block.mlp.experts[0].parameters())
         return matmul_params
 
     def estimate_decode_flops(self, context_len):
@@ -488,15 +490,13 @@ class GPT(nn.Module):
         """
         # Count each group separately (mirrors the grouping in setup_optimizers)
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
-        value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
         scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel() + self.smear_lambda.numel() + self.backout_lambda.numel()
-        total = wte + value_embeds + lm_head + transformer_matrices + scalars
+        total = wte + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
             'wte': wte,
-            'value_embeds': value_embeds,
             'lm_head': lm_head,
             'transformer_matrices': transformer_matrices,
             'scalars': scalars,
@@ -509,7 +509,6 @@ class GPT(nn.Module):
 
         # Separate out all parameters into groups
         matrix_params = list(self.transformer.h.parameters())
-        value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
@@ -517,7 +516,7 @@ class GPT(nn.Module):
         smear_params = [self.smear_gate.weight, self.smear_lambda]
         if self.backout_lambda.requires_grad:
             smear_params.append(self.backout_lambda)
-        assert sum(p.requires_grad for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
+        assert sum(p.requires_grad for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(resid_params) + len(x0_params) + len(smear_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -528,8 +527,6 @@ class GPT(nn.Module):
             # AdamW groups (embeddings, lm_head, scalars)
             dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.001,
-                 state_dtype='float32' if self.config.embedding_precision == 'B' else 'param'),
-            dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01,
                  state_dtype='float32' if self.config.embedding_precision == 'B' else 'param'),
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
@@ -602,9 +599,11 @@ class GPT(nn.Module):
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
-                sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False):
+                sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
+                mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
+                router_balance=0.0, router_z_loss=0.0):
         B, T = idx.size()
-        if logits_mode not in ('all', 'last', 'none'):
+        if logits_mode not in ('all', 'last', 'none', 'hidden'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
         if logits_mode != 'all' and targets is not None:
             raise ValueError(f"logits_mode={logits_mode!r} does not support targets")
@@ -707,12 +706,25 @@ class GPT(nn.Module):
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
         x_backout = None
+        report_router = bool(router_balance or router_z_loss)
+        if report_router and (not self.config.experts or targets is None or loss_reduction != "sum"
+                              or sparse_lm_head_capacity is not None):
+            raise ValueError("Router losses require MoE and dense summed targets")
+        penalties = 0
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
             window_size = self.window_sizes[i]
-            x = block(x, ve, cos_sin, window_size, kv_cache, attention_backend,
-                      document_masks.get(window_size), _validated_pos=T0 if kv_cache is not None else None)
+            if (self.training and torch.is_grad_enabled() and kv_cache is None
+                    and (self.recompute_mode == "block" or (self.recompute_mode == "alternate" and i % 2 == 0))):
+                x = recompute(block, x, cos_sin, window_size, None, attention_backend,
+                              document_masks.get(window_size), report_router)
+            else:
+                x = block(x, cos_sin, window_size, kv_cache, attention_backend,
+                          document_masks.get(window_size), report_router,
+                          _validated_pos=T0 if kv_cache is not None else None)
+            if report_router:
+                x, balance, z_loss = x
+                penalties = penalties + router_balance * balance + router_z_loss * z_loss
             if i == self.backout_layer:
                 x_backout = x
         # Intermediate prefill chunks need their KV and smear state, not logits.
@@ -723,8 +735,22 @@ class GPT(nn.Module):
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
 
+        if logits_mode == 'hidden':
+            return x
         if logits_mode == 'last':
             x = x[:, -1:, :]
+
+        if mtp_depth or report_router:
+            if (targets is None or loss_reduction != "sum" or (mtp_depth and mtp_bos is None) or
+                    not 0 <= mtp_depth < T or sparse_lm_head_capacity is not None):
+                raise ValueError("MTP requires dense summed targets, BOS and depth below sequence length")
+            size = self.loss_chunk_size or targets.numel()
+            primary = projected_loss(self._project_logits, x, targets, size, "sum")
+            if report_router:
+                primary = primary + penalties * targets.ne(-1).sum() / self.config.n_layer
+            if mtp_depth:
+                primary = primary + mtp_weight * auxiliary_loss(self, x, targets, mtp_depth, mtp_bos)
+            return primary
 
         if sparse_lm_head_capacity is not None:
             sparse_loss = self._sparse_supervised_loss(
@@ -732,6 +758,9 @@ class GPT(nn.Module):
             )
             if sparse_loss is not None:
                 return sparse_loss
+
+        if targets is not None and self.loss_chunk_size:
+            return projected_loss(self._project_logits, x, targets, self.loss_chunk_size, loss_reduction)
 
         # Forward the lm_head (compute logits)
         logits = self._project_logits(x)

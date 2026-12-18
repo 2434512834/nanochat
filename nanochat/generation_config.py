@@ -9,7 +9,7 @@ from pathlib import Path
 
 GENERATION_CONFIG_VERSION = 1
 _MAX_GENERATION_CONFIG_BYTES = 16 * 1024
-_GENERATION_KEYS = frozenset(("temperature", "top_k", "max_new_tokens", "seed", "enable_tools", "num_samples"))
+_GENERATION_KEYS = frozenset(("temperature", "top_k", "max_new_tokens", "seed", "enable_tools", "num_samples", "pure_llm_mode"))
 
 
 def validate_sampling_config(temperature, top_k):
@@ -39,6 +39,7 @@ class GenerationConfig:
     seed: int = 42
     enable_tools: bool = False
     num_samples: int = 1
+    pure_llm_mode: bool = False
 
     def __post_init__(self):
         try:
@@ -55,18 +56,26 @@ class GenerationConfig:
             raise ValueError("seed must be an integer in the Torch RNG seed range")
         if type(self.enable_tools) is not bool:
             raise ValueError("enable_tools must be a boolean")
+        if type(self.pure_llm_mode) is not bool:
+            raise ValueError("pure_llm_mode must be a boolean")
+        if self.pure_llm_mode:
+            object.__setattr__(self, "enable_tools", False)
 
     @property
     def tools(self):
         return "calculator" if self.enable_tools else "off"
 
     def as_dict(self):
-        return {"generation_config_version": GENERATION_CONFIG_VERSION, **asdict(self)}
+        settings = asdict(self)
+        if not self.pure_llm_mode:  # Preserve existing v1 fingerprints.
+            settings.pop("pure_llm_mode")
+        return {"generation_config_version": GENERATION_CONFIG_VERSION, **settings}
 
     def engine_kwargs(self):
         return {"num_samples": self.num_samples, "max_tokens": self.max_new_tokens,
                 "temperature": self.temperature, "top_k": self.top_k,
-                "seed": self.seed, "enable_tools": self.enable_tools}
+                "seed": self.seed, "enable_tools": self.enable_tools,
+                **({"pure_llm_mode": True} if self.pure_llm_mode else {})}
 
 
 CLI_GENERATION_DEFAULTS = GenerationConfig(0.6, 50, 256, enable_tools=True)
@@ -116,6 +125,7 @@ def add_generation_arguments(parser, *, short_flags=False, multiple_samples=Fals
         add("-n", "--num-samples", type=int, help="Number of candidates per request")
     parser.add_argument("--seed", type=int, help="Seed used by the generation RNG for each request")
     parser.add_argument("--tools", choices=("off", "calculator"), help="Tool mode for generation")
+    parser.add_argument("--pure-llm-mode", action="store_true", default=None)
 
 
 def resolve_generation_config(args, *, defaults, allow_multiple_samples=False):
@@ -127,7 +137,7 @@ def resolve_generation_config(args, *, defaults, allow_multiple_samples=False):
         # Diagnose invalid files even when the caller supplies a CLI override.
         GenerationConfig(**file_settings)
         values = file_settings
-    for name in ("temperature", "top_k", "max_new_tokens", "seed", "num_samples"):
+    for name in ("temperature", "top_k", "max_new_tokens", "seed", "num_samples", "pure_llm_mode"):
         value = getattr(args, name, None)
         if value is not None:
             values[name] = value

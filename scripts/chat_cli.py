@@ -197,7 +197,7 @@ def main(argv=None):
                 else:
                     reason = response.reason_code or response.finish_reason
                     print(f"[回复不完整 · {reason}]", end="", flush=True)
-            elif not response.content.strip():
+            elif generation.enable_tools and not response.content.strip():
                 displayed_results = [
                     tokenizer.decode(list(event.result_token_ids))
                     for event in response.tool_results if event.status == "success" and event.complete

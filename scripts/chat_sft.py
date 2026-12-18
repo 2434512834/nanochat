@@ -183,6 +183,10 @@ parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for r
 parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first"), default=None,
                     help="packing policy (new fixed-step runs default to epoch_first)")
 parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
+from nanochat.training_routes.recompute import memory_options, configure_memory
+memory_options(parser)
+parser.add_argument("--verify-rl-holdout", action="store_true",
+                    help="Check local SFT prompts against the GSM8K RL development partition")
 args = parser.parse_args()
 def cli_supplied(name):
     option = "--" + name.replace("_", "-")
@@ -297,6 +301,7 @@ require_sft_offline_resources(
     need_test_split=bool(args.sft_test_tokens),
     mmlu_epochs=args.mmlu_epochs,
     gsm8k_epochs=args.gsm8k_epochs,
+    verify_rl_holdout=args.verify_rl_holdout,
     chatcore_enabled=args.chatcore_every > 0,
     attention_backend=requested_backend,
 )
@@ -419,6 +424,11 @@ if args.sft_packing_policy is None:
 if resuming:
     # Checkpoints created before this optional leakage gate used False.
     saved_sft_config.setdefault("reject_cross_split_duplicates", False)
+    for key, default in (("recompute", "off"), ("loss_chunk_size", 0)):
+        saved = meta.get("user_config", {}).get(key, default)
+        if cli_supplied(key) and getattr(args, key) != saved:
+            parser.error(f"{key} conflicts with the SFT checkpoint")
+        setattr(args, key, saved)
     saved_chatcore_every = saved_sft_config.get("chatcore_every", 200)
     if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
         parser.error("--chatcore-every conflicts with the SFT checkpoint training policy")
@@ -533,6 +543,7 @@ if args.sft_test_tokens and test_eval_steps == 0:
 user_config = vars(args).copy()  # include inherited, effective training values in checkpoint metadata
 
 orig_model = model
+configure_memory(model, args)
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
@@ -570,7 +581,6 @@ if base_group_lrs is not None:
         explicit_params.add(id(orig_model.lm_head.weight))
     if cli_supplied("embedding_lr"):
         explicit_params.add(id(orig_model.transformer.wte.weight))
-        explicit_params.update(id(param) for param in orig_model.value_embeds.parameters())
     for group, peak_lr in zip(optimizer.param_groups, base_group_lrs):
         if (group["kind"] == "muon" and cli_supplied("matrix_lr")
                 or any(id(param) in explicit_params for param in group["params"])):
@@ -798,6 +808,29 @@ if ddp:
 data_fingerprint, fingerprint_error = fingerprint_status[0]
 if fingerprint_error:
     raise ValueError(f"Could not fingerprint SFT training data: {fingerprint_error}")
+
+if resuming and (saved_sft_config.get("validation_partition") or {}).get("local_overlap_check"):
+    args.verify_rl_holdout = True
+if args.verify_rl_holdout:
+    if validation_partition is not None:
+        parser.error("--verify-rl-holdout is for local SFT sources only")
+    from nanochat.training_routes.holdout import local_proof
+    result = [None, None]
+    if master_process:
+        try:
+            _, dev, boundary = split_task_holdout(GSM8K(subset="main", split="train"), max_holdout=420)
+            gsm_hash = fingerprint_manifested_parquet(
+                Path(base_dir) / "task_data" / "openai--gsm8k" / "main" / "train" / "manifest.json")
+            result[0] = local_proof(datasets, dev, boundary, gsm_hash, data_fingerprint)
+            if training_data_fingerprint() != data_fingerprint:
+                raise ValueError("Local data changed during RL holdout check")
+        except Exception as error:
+            result[1] = str(error)
+    if ddp:
+        dist.broadcast_object_list(result, src=0)
+    if result[1] is not None:
+        raise ValueError(f"RL holdout check failed: {result[1]}")
+    validation_partition = result[0]
 
 sampling_recipe_sha256 = None
 content_cluster_map_sha256 = None
@@ -1776,6 +1809,9 @@ while True:
             )
             val_metrics["qualification"] = val_verdict
             early_stop_improved = val_verdict["improved"]
+            if early_stop_state["ineligible_streak"] == 2:
+                print0("WARNING: two consecutive ineligible SFT validations. Check task coverage, "
+                       f"sample and target counts. Latest reason: {val_verdict['reason']}")
             last_step = last_step or early_stop_state["stopped"]
             val_bpb = val_metrics["bpb"]
             last_val_bpb = val_bpb

@@ -25,7 +25,10 @@ import torch
 import torch.distributed as dist
 import pyarrow as pa
 import pyarrow.parquet as pq
-from data.parquet.quality import normalized_hash, remaining_cross_split_count
+from data.parquet.quality import (
+    listed_shards, normalized_hash, remaining_cross_split_count, sha256_file as _sha256_file,
+    verify_quality_report,
+)
 
 from nanochat.common import get_dist_info
 from nanochat.dataset import _dataset_directories, get_parquet_paths
@@ -592,14 +595,6 @@ def _dataset_signature(parquet_paths):
     return hashlib.sha256(json.dumps(shards).encode()).hexdigest()
 
 
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _shard_stat(path):
     stat = Path(path).stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
@@ -629,7 +624,7 @@ def verified_parquet_sha256(path):
 
 @lru_cache(maxsize=2)
 def _verify_combined_split_isolation(shards):
-    """Check normalized text across a frozen multi-directory split selection."""
+    """Index held-out splits only. Stream train last, regardless of caller order."""
     with tempfile.TemporaryDirectory(prefix="nanochat-split-union-") as temporary:
         connection = sqlite3.connect(Path(temporary) / "texts.sqlite3")
         try:
@@ -637,7 +632,7 @@ def _verify_combined_split_isolation(shards):
             connection.execute("PRAGMA synchronous=OFF")
             connection.execute("CREATE TABLE seen (hash TEXT PRIMARY KEY, split TEXT) WITHOUT ROWID")
             with connection:
-                for split, path, identity in shards:
+                for split, path, identity in sorted(shards, key=lambda row: row[0] == "train"):
                     if _shard_stat(path) != identity:
                         raise ValueError(f"Dataset shard changed during combined split audit: {path}")
                     with pq.ParquetFile(path) as parquet:
@@ -646,18 +641,16 @@ def _verify_combined_split_isolation(shards):
                                 if not isinstance(text, str) or not text.strip():
                                     continue
                                 fingerprint = normalized_hash(text)
-                                cursor = connection.execute(
-                                    "INSERT OR IGNORE INTO seen VALUES (?, ?)", (fingerprint, split),
-                                )
-                                if not cursor.rowcount:
-                                    previous = connection.execute(
-                                        "SELECT split FROM seen WHERE hash = ?", (fingerprint,),
-                                    ).fetchone()[0]
-                                    if previous != split:
-                                        raise ValueError(
-                                            f"Combined dataset has an exact duplicate across splits "
-                                            f"({previous} and {split}): {path}"
-                                        )
+                                previous = connection.execute(
+                                    "SELECT split FROM seen WHERE hash = ?", (fingerprint,)
+                                ).fetchone()
+                                if previous and previous[0] != split:
+                                    raise ValueError(
+                                        f"Combined dataset has an exact duplicate across splits "
+                                        f"({previous[0]} and {split}): {path}"
+                                    )
+                                if not previous and split != "train":
+                                    connection.execute("INSERT INTO seen VALUES (?, ?)", (fingerprint, split))
             for _, path, identity in shards:
                 if _shard_stat(path) != identity:
                     raise ValueError(f"Dataset shard changed during combined split audit: {path}")
@@ -669,7 +662,7 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
                                 reject_cross_split_duplicates=False):
     """Verify manifest-backed corpus bytes once at stateful loader startup.
 
-    Legacy directories without a manifest keep their metadata-only identity.
+    In strict mode, scan all splits if a verified duplicate report is unavailable.
     A manifest and its shards are not an authenticity guarantee against an actor
     able to rewrite both, but bind resume to the exact converted corpus version.
     """
@@ -680,17 +673,7 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
     if not data_dir:
         return [], {}
 
-    if reject_cross_split_duplicates and len(data_dir) > 1:
-        directories = list(_dataset_directories(data_dir))
-        union = tuple(
-            (split, str(Path(path).resolve()), _shard_stat(path))
-            for split in ("val", "test", "train")
-            for directory in directories
-            if split != "test" or (directory / split).is_dir()
-            for path in get_parquet_paths(split, directory)
-        )
-        _verify_combined_split_isolation(union)
-
+    need_scan = len(data_dir) > 1
     selected_paths = {Path(path).resolve() for path in parquet_paths}
     identities = []
     verified_hashes = {}
@@ -698,13 +681,19 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
         directory = Path(dataset_path).expanduser().resolve()
         manifest_path = directory / "manifest.json"
         if not manifest_path.is_file():
+            need_scan = True
             continue
         manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
         if manifest.get("schema_version") != 2:
             raise ValueError(f"Unsupported dataset manifest schema in {manifest_path}.")
-        cross_split = remaining_cross_split_count(
-            manifest.get("quality_report", {}).get("exact_duplicates", {}))
+        report = manifest.get("quality_report", {})
+        exact = report.get("exact_duplicates", {})
+        cross_split = remaining_cross_split_count(exact)
+        if "cross_split" not in exact or "audit_integrity" not in manifest:
+            need_scan = True
+        elif reject_cross_split_duplicates:
+            verify_quality_report(directory, manifest)
         if cross_split:
             message = (
                 f"Dataset manifest reports {cross_split} exact duplicates across splits: "
@@ -717,11 +706,7 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
         expected = manifest.get("shard_integrity")
         if not isinstance(splits, dict) or not isinstance(expected, dict):
             raise ValueError(f"Dataset manifest lacks splits or shard_integrity: {manifest_path}")
-        listed = {
-            relative
-            for split_info in splits.values()
-            for relative in split_info["shards"]
-        }
+        listed = listed_shards(splits)
         if set(expected) != listed:
             raise ValueError(f"Dataset manifest shard index differs from its split lists: {manifest_path}")
         actual = {path.relative_to(directory).as_posix() for path in directory.rglob("*.parquet")}
@@ -753,6 +738,17 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
             "cleaning_fingerprint": manifest.get("cleaning_fingerprint"),
             "source_fingerprint": manifest.get("source_fingerprint"),
         })
+    if reject_cross_split_duplicates and need_scan:
+        directories = list(_dataset_directories(data_dir))
+        union = tuple(
+            (split, str(Path(path).resolve()), _shard_stat(path))
+            for split in ("val", "test", "train")
+            for directory in directories
+            if split != "test" or (directory / split).is_dir()
+            for path in get_parquet_paths(split, directory)
+        )
+        _verify_combined_split_isolation(union)
+
     return identities, verified_hashes
 
 

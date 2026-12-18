@@ -448,7 +448,7 @@ def load_manifest(directory, *, expected_sha256=None):
     return manifest
 
 
-def _check_row(row, split):
+def _check_row(row, split, *, check_teacher=True):
     if (not isinstance(row, dict) or row.get("schema_version") != SCHEMA_VERSION or row.get("split") != split
             or row.get("output_mode") not in {"steps", "direct", "chat"} or not _is_digest(row.get("sample_id"))
             or not _is_digest(row.get("group_id")) or not isinstance(row.get("answer"), str) or not row["answer"]):
@@ -474,6 +474,8 @@ def _check_row(row, split):
     if mode == "chat":
         if row["task"] != "ordinary" or messages[-1]["content"] != row["answer"]:
             raise ValueError("wrong ordinary dialogue target")
+        return
+    if not check_teacher:
         return
     if row["answer"] != format_answer(row):
         raise ValueError("gold answer does not match the public task")
@@ -513,7 +515,7 @@ def _validate_episode_rows(rows):
                 raise ValueError("episode prior gold history disagrees")
 
 
-def load_split(directory, split, *, expected_manifest_sha256=None):
+def load_split(directory, split, *, expected_manifest_sha256=None, check_teacher=True):
     """Read only the requested, role-qualified split and verify its byte identity."""
     directory = Path(directory)
     manifest = load_manifest(directory, expected_sha256=expected_manifest_sha256)
@@ -527,7 +529,7 @@ def load_split(directory, split, *, expected_manifest_sha256=None):
     for index, line in enumerate(raw.splitlines(), 1):
         try:
             row = json.loads(line)
-            _check_row(row, split)
+            _check_row(row, split, check_teacher=check_teacher)
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ValueError(f"invalid reasoning row {split}:{index}: {error}") from error
         rows.append(row)

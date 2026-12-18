@@ -147,25 +147,16 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
         work, _ = _validated_sampling_logits(logits)
         return work.argmax(dim=-1, keepdim=True)
     candidate_ids, candidate_logits = sampling_candidates(logits, top_k)
-    scaling_logits = candidate_logits
-    scaling_temperature = temperature
-    if temperature < _FLOAT32_INFO.tiny or temperature > _FLOAT32_CENTERING_TEMPERATURE:
-        # Very small temperatures can underflow during scaling. At very high
-        # temperatures even an FP32-overflowing logit gap can have nonzero
-        # probability, so promote the logits before centering.
-        # MPS lacks FP64 kernels; its exceptional path computes probabilities
-        # on CPU and returns them to the sampling device below.
-        scaling_logits = candidate_logits.to(
-            device="cpu" if candidate_logits.device.type == "mps" else candidate_logits.device,
-            dtype=torch.float64,
-        )
-        # A CPU scalar denominator is optimized to multiplication by its
-        # reciprocal on CUDA, which overflows for the smallest FP64 values.
-        scaling_temperature = torch.tensor(temperature, device=scaling_logits.device, dtype=torch.float64)
-    centered = (scaling_logits - scaling_logits.max(dim=-1, keepdim=True).values) / scaling_temperature
-    probs = F.softmax(centered, dim=-1)
-    if probs.device != candidate_ids.device:
-        probs = probs.to(device=candidate_ids.device, dtype=torch.float32)
+    # Keep intermediate values in FP32, including extreme temperatures.
+    if temperature > _FLOAT32_CENTERING_TEMPERATURE:
+        candidate_logits = candidate_logits * (2.0**-120)
+        temperature = min(temperature * (2.0**-120), _FLOAT32_INFO.max)
+    centered = candidate_logits - candidate_logits.amax(-1, keepdim=True)
+    if temperature < _FLOAT32_INFO.tiny:
+        # Keep the reciprocal finite on CUDA without changing ties.
+        centered = centered * (2.0**32)
+        temperature = max(temperature * (2.0**32), _FLOAT32_INFO.tiny)
+    probs = F.softmax(centered / temperature, dim=-1)
     choice = torch.multinomial(probs, num_samples=1, generator=rng)
     return candidate_ids.gather(1, choice)
 
@@ -309,7 +300,7 @@ class Engine:
     @torch.inference_mode()
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
                        top_k=None, seed=42, *, prefill_observer=None,
-                       phase_observer=None, stop_on_terminal=True, enable_tools=True):
+                       phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -329,6 +320,10 @@ class Engine:
             raise TypeError("phase_observer must be callable")
         if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
             raise TypeError("stop_on_terminal and enable_tools must be bool")
+        if type(pure_llm_mode) is not bool:
+            raise TypeError("pure_llm_mode must be bool")
+        if pure_llm_mode:
+            enable_tools = False
         if not stop_on_terminal and enable_tools:
             raise ValueError("fixed-step generation must disable tools")
         if max_tokens is None:
@@ -510,7 +505,7 @@ if __name__ == "__main__":
     """
     import argparse
     import time
-    import time
+    from itertools import zip_longest
     parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
     parser.add_argument("--allow-unverified-tokenizer", action="store_true",
                         help="Use the original global tokenizer for a legacy checkpoint without a fingerprint")
@@ -546,7 +541,7 @@ if __name__ == "__main__":
     # generate tokens with Engine
     generated_tokens = []
     engine = Engine(model, tokenizer)
-    stream = engine.generate_steps(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
+    stream = engine.generate_steps(prompt_tokens, num_samples=1, stop_on_terminal=False, enable_tools=False, **kwargs)
     synchronize()
     t0 = time.perf_counter()
     for step in stream:
@@ -559,8 +554,8 @@ if __name__ == "__main__":
     print(tokenizer.decode(generated_tokens))
     print(f"Engine time: {t1 - t0:.2f}s")
     # compare the two sequences
-    for i in range(len(reference_ids)):
-        if reference_ids[i] != generated_tokens[i]:
-            print(f"Mismatch at {i}: {reference_ids[i]} != {generated_tokens[i]}")
+    for i, (expected, actual) in enumerate(zip_longest(reference_ids, generated_tokens)):
+        if expected != actual:
+            print(f"Mismatch at {i}: {expected} != {actual}")
             break
     print(f"Match: {reference_ids == generated_tokens}")

@@ -666,3 +666,16 @@ def test_gpt_b_logits_loss_and_gradients_ignore_changed_a(monkeypatch, sliding):
     legacy_2 = model(changed_a)[:, 4:]
     assert not torch.allclose(legacy_1, legacy_2, atol=1e-6, rtol=1e-6)
 
+
+
+@pytest.mark.parametrize("other", ["train", "test"])
+def test_single_unmanifested_split_leak(tmp_path, other):
+    texts = {"train": "训练", "val": "早安\n你好", other: "早安\r\n你好"}
+    for split, text in texts.items():
+        directory = tmp_path / split
+        directory.mkdir()
+        pq.write_table(pa.table({"text": [text]}), directory / "data.parquet")
+    with pytest.raises(ValueError, match="exact duplicate across splits"):
+        next(tokenizing_distributed_data_loader_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tmp_path,
+            tokenizer_batch_size=1, buffer_size=1, reject_cross_split_duplicates=True))

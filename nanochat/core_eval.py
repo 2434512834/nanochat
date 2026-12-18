@@ -188,8 +188,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     # Sample few-shot examples (excluding current item)
     fewshot_examples = []
     if num_fewshot > 0:
-        fewshot_indices = sample_fewshot_indices(len(data), idx, num_fewshot)
-        fewshot_examples = [data[i] for i in fewshot_indices]
+        raise ValueError("CORE cannot use labeled evaluation rows as demonstrations")
 
     # Render prompts and batch sequences based on task type
     if task_type == 'multiple_choice':

@@ -1,0 +1,91 @@
+"""Shared prompt identity and input contracts for training and provenance checks."""
+import hashlib
+import unicodedata
+
+
+def required_text(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Expected nonempty {name}")
+    return value
+
+
+def distill_messages(row):
+    if "messages" in row:
+        if "response" in row or "prompt" in row:
+            raise ValueError("Ambiguous distillation formats")
+        messages = row["messages"]
+        if (not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages)
+                or messages[-1].get("role") != "assistant"):
+            raise ValueError("Distillation requires a final assistant reply")
+        return messages
+    required_text(row.get("teacher"), "teacher")
+    return [{"role": "user", "content": required_text(row.get("prompt"), "prompt")},
+            {"role": "assistant", "content": required_text(row.get("response"), "response")}]
+
+
+def rlvr_messages(row):
+    if "messages" in row:
+        messages = distill_messages({"messages": row["messages"]})
+        if "prompt" in row and (len(messages) != 2 or row["prompt"] != messages[0]["content"]):
+            raise ValueError("Conflicting RLVR prompt and messages")
+    else:
+        messages = [{"role": "user", "content": required_text(row.get("prompt"), "prompt")},
+                    {"role": "assistant", "content": row.get("response", row.get("answer"))}]
+    gold = required_text(messages[-1]["content"], "gold")
+    if any(k in row and row[k] != gold for k in ("response", "answer")):
+        raise ValueError("Conflicting RLVR answers")
+    return messages
+
+
+def prompt_key(text):
+    normalized = unicodedata.normalize("NFKC", required_text(text, "user prompt"))
+    return hashlib.sha256(" ".join(normalized.split()).encode()).digest()
+
+
+def questions(messages):
+    if isinstance(messages, str):
+        yield prompt_key(messages)
+        return
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise ValueError("Invalid prompt messages")
+    for message in messages:
+        if message["role"] == "user":
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join(required_text(part["text"], "prompt part") for part in content)
+            yield prompt_key(content)
+
+
+class SplitGuard:
+    """Register all validation identities before admitting any training source."""
+    def __init__(self, mode, *, held_out=None, include_documents=False):
+        self.mode = mode
+        self.held_out = set() if held_out is None else held_out
+        self.include_documents = include_documents
+
+    def check(self, row, validation):
+        keys = set()
+        if self.mode == "cpt" and self.include_documents:
+            keys.add(("prompt", prompt_key(row["text"])))
+        if self.mode != "cpt":
+            if self.mode == "rlvr":
+                if row.get("split") == "test" or (not validation and row.get("split", "train") != "train"):
+                    raise ValueError("Forbidden RLVR split")
+                messages = rlvr_messages(row)
+            else:
+                messages = row["prompt"] if self.mode == "dpo" else distill_messages(row)
+            users = list(questions(messages))
+            if not users:
+                raise ValueError("Missing user prompt")
+            # DPO scores only the last answer. KD supervises all assistant turns.
+            keys.update(("prompt", item) for item in (users[-1:] if self.mode == "dpo" else users))
+        for field in ("group_id", "parent_id", "sample_id"):
+            value = row.get(field)
+            if value is not None:
+                if type(value) not in (str, int) or not str(value).strip():
+                    raise ValueError(f"Invalid {field}")
+                keys.add(("group" if field == "group_id" else "sample", str(value).strip()))
+        if validation:
+            self.held_out.update(keys)
+        elif keys & self.held_out:
+            raise ValueError("Validation leakage: shared prompt, group or parent sample")

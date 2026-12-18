@@ -17,6 +17,7 @@ import torch
 
 from filelock import FileLock, Timeout
 
+from data.parquet.quality import sha256_file
 from nanochat.chat_protocol import require_training_chat_binding
 from nanochat.checkpoint_manager import (
     CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
@@ -47,14 +48,6 @@ def _process_start_ticks(pid):
         return Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()[19]
     except (OSError, IndexError):
         return None
-
-
-def _digest(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _is_sha256(value):
@@ -374,7 +367,7 @@ class Campaign:
 
     def _validate_report(self, stage, record, checkpoint):
         path = self.root / record["path"]
-        if not path.is_file() or _digest(path) != record["sha256"]:
+        if not path.is_file() or sha256_file(path) != record["sha256"]:
             raise CampaignError(f"{stage} report is missing or changed: {path}")
         report = json.loads(path.read_text(encoding="utf-8"))
         model = report.get("checkpoint") if stage == "base_eval" else report.get("model")
@@ -821,7 +814,7 @@ class Campaign:
         path = Path(report_path).resolve()
         if not path.is_relative_to(self.root):
             raise CampaignError("evaluation report must be inside the run directory")
-        record = {"path": path.relative_to(self.root).as_posix(), "sha256": _digest(path)}
+        record = {"path": path.relative_to(self.root).as_posix(), "sha256": sha256_file(path)}
         if not self._validate_report(stage, record, source):
             raise CampaignError("evaluation report belongs to a different checkpoint")
         self.manifest["stages"][stage] = {"status": "completed", "report": record,

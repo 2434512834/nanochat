@@ -80,7 +80,8 @@ def test_curriculum_changes_weights_at_configured_step(tmp_path):
         sampling_schedule(path, {"train", "hard"}, 3)
 
 
-def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch):
+@pytest.mark.parametrize("storage", ["memory", "disk"])
+def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage):
     from scripts import stage_train
     from nanochat.checkpoint_manager import find_last_step
 
@@ -96,7 +97,7 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch):
     val.write_text('{"text":"ijk"}\n', encoding="utf-8")
     argv = ["cpt", "--source-dir", str(source), "--source-step", "0",
             "--train", str(train), "--validation", str(val), "--steps", "3",
-            "--accumulation-steps", "2", "--device", "cpu"]
+            "--accumulation-steps", "2", "--device", "cpu", "--example-storage", storage]
     uninterrupted = tmp_path / "uninterrupted"
     resumed = tmp_path / "resumed"
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(uninterrupted)])
@@ -113,7 +114,13 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(resumed)])
     with monkeypatch.context() as stop_patch:
-        stop_patch.setattr(stage_train, "StopSignals", PendingStop)
+        if storage == "disk":
+            from scripts.optimization_profile import BudgetGuard
+            decisions = iter([True, True, False])
+            stop_patch.setattr(BudgetGuard, "can_start_step", lambda *_: next(decisions))
+            stop_patch.setattr(sys, "argv", sys.argv + ["--gpu-budget-hours", "1"])
+        else:
+            stop_patch.setattr(stage_train, "StopSignals", PendingStop)
         with pytest.raises(SystemExit) as interrupted:
             stage_train.main("cpt")
     assert interrupted.value.code == 130

@@ -50,11 +50,14 @@ class RunConfig:
     tokenizer_max_chars: int
     answer_weights: tuple[float, ...]
     vocab_size: int = DEFAULT_VOCAB_SIZE
+    sft_save_every: int = 1
+    require_pinned_tokenizer: bool = False
 
     def validate(self):
         sizes = (self.depth, self.aspect_ratio, self.head_dim, self.ffn_hidden_dim, self.context,
                  self.batch_size, self.base_steps, self.sft_steps, self.sft_accumulation,
-                 self.eval_tokens, self.max_new_tokens, self.tokenizer_max_chars, self.vocab_size)
+                 self.eval_tokens, self.max_new_tokens, self.tokenizer_max_chars, self.vocab_size,
+                 self.sft_save_every)
         if any(type(value) is not int or value < 1 for value in sizes):
             raise ValueError("Model sizes, budgets and step counts must be positive integers")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
@@ -202,7 +205,7 @@ def train(args):
     manifest_sha = sha256_file(corpus / "manifest.json")
     manifest = load_manifest(corpus, expected_sha256=manifest_sha)
     train_rows = load_split(corpus, "train", expected_manifest_sha256=manifest_sha)
-    dev_rows = load_split(corpus, "dev", expected_manifest_sha256=manifest_sha)
+    dev_rows = load_split(corpus, "dev", expected_manifest_sha256=manifest_sha, check_teacher=False)
     paths = get_parquet_paths("train", pretrain_data)
     check_pretrain_overlap(paths, dev_rows)
     train_sha = fingerprint_parquet_files(paths)
@@ -214,10 +217,20 @@ def train(args):
               "--device-batch-size", cfg.batch_size, "--max-seq-len", cfg.context,
               "--eval-tokens", cfg.eval_tokens)
     microbatch = cfg.batch_size * cfg.context
-    run_module(base_dir, base_dir / "tokenizer.log", "scripts.tok_train", "--dataset-path", pretrain_data,
-               "--vocab-size", cfg.vocab_size, "--max-chars", cfg.tokenizer_max_chars, "--seed", cfg.seed)
-    tokenizer_manifest = json.loads((base_dir / "tokenizer" / "training_manifest.json").read_text(encoding="utf-8"))
-    actual_vocab_size = tokenizer_manifest["actual_vocab_size"]
+    from nanochat.tokenizer import RustBPETokenizer
+    from nanochat.checkpoint_manager import tokenizer_sha256
+    source = os.getenv("NANOCHAT_TOKENIZER_DIR")
+    expected = os.getenv("NANOCHAT_TOKENIZER_SHA256")
+    if bool(source) != bool(expected) or (cfg.require_pinned_tokenizer and not source):
+        raise ValueError("Provide both NANOCHAT_TOKENIZER_DIR and NANOCHAT_TOKENIZER_SHA256")
+    if source:
+        tokenizer = RustBPETokenizer.from_directory(source, expected_sha256=expected)
+        tokenizer.save(base_dir / "tokenizer")
+    else:
+        run_module(base_dir, base_dir / "tokenizer.log", "scripts.tok_train", "--dataset-path", pretrain_data,
+                   "--vocab-size", cfg.vocab_size, "--max-chars", cfg.tokenizer_max_chars, "--seed", cfg.seed)
+        tokenizer = RustBPETokenizer.from_directory(base_dir / "tokenizer")
+    actual_vocab_size = tokenizer.get_vocab_size()
     if actual_vocab_size != cfg.vocab_size:
         raise ValueError(f"Tokenizer reached {actual_vocab_size} of {cfg.vocab_size} requested tokens. "
                          "Provide a larger tokenizer training sample or set vocab_size to a supported size.")
@@ -247,7 +260,7 @@ def train(args):
                    "--model-step", cfg.base_steps, "--load-optimizer", 0, "--num-iterations", cfg.sft_steps,
                    "--total-batch-size", microbatch * cfg.sft_accumulation, "--sparse-lm-head-capacity", 0,
                    "--isolate-conversations", 1, "--reset-conversation-positions", 1,
-                   "--sft-test-tokens", 0, "--chatcore-every=-1", "--eval-every=-1", "--save-every", 1,
+                   "--sft-test-tokens", 0, "--chatcore-every=-1", "--eval-every=-1", "--save-every", cfg.sft_save_every,
                    "--min-val-examples", 1, "--min-val-targets", 1, "--min-val-task-examples", 1,
                    "--early-stop-patience", 0)
         metadata = verify_completed(arm, "sft", cfg.sft_steps, cfg.vocab_size)
@@ -262,6 +275,7 @@ def train(args):
     selected = max(arms, key=lambda arm: arm["dev"]["complete_success_rate"])
     _write_json_atomic(run_dir / "selection.json", {
         "version": RUN_VERSION, "config": config, "pretrain_data": str(pretrain_data),
+        "tokenizer_sha256": tokenizer_sha256(tokenizer),
         "pretrain_train_sha256": train_sha, "development_corpus": str(corpus),
         "publication_id": manifest["publication_id"], "development_manifest_sha256": manifest_sha,
         "base_checkpoint_id": base_checkpoint_id,
@@ -280,7 +294,7 @@ def score_test(args):
     sealed_sha = sha256_file(corpus / "manifest.json")
     if load_manifest(corpus, expected_sha256=sealed_sha)["publication_id"] != selection["publication_id"]:
         raise ValueError("Sealed corpus does not belong to the development publication")
-    test_rows = load_split(corpus, "test", expected_manifest_sha256=sealed_sha)
+    test_rows = load_split(corpus, "test", expected_manifest_sha256=sealed_sha, check_teacher=False)
     paths = get_parquet_paths("train", selection["pretrain_data"])
     if fingerprint_parquet_files(paths) != selection["pretrain_train_sha256"]:
         raise ValueError("Base training shards changed since the paired experiment")

@@ -7,7 +7,7 @@ simpler and more similar to just REINFORCE:
 1) Delete trust region, so there is no KL regularization to a reference model
 2) We are on policy, so there's no need for PPO ratio+clip.
 3) We use DAPO style normalization that is token-level, not sequence-level.
-4) Instead of z-score normalization (r - mu)/sigma, only use (r - mu) as the advantage.
+4) Center rewards by default. --advantage also supports group normalization and RLOO.
 
 1 GPU:
 python -m scripts.chat_rl
@@ -29,7 +29,7 @@ import torch
 import torch.distributed as dist
 from nanochat.common import (compute_init, compute_cleanup, print0, get_base_dir, DummyWandb,
                              autodetect_device_type, resolve_precision_policy, apply_precision_policy)
-from nanochat.checkpoint_manager import (save_checkpoint, load_model, load_optimizer_checkpoint,
+from nanochat.checkpoint_manager import (CHECKPOINT_FAMILIES, save_checkpoint, load_model, load_optimizer_checkpoint,
                                          publish_checkpoint_labels, tokenizer_sha256)
 from nanochat.engine import Engine
 from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
@@ -47,7 +47,7 @@ from scripts.chat_rl_state import (
     capture_parameter_samples, capture_policy_logits, derive_rollout_seed,
     example_index, full_policy_kl, parameter_sample_update_ratio,
     partition_view_fingerprint, policy_probe_hash, update_decision,
-    validate_resume_state, verify_sft_validation_partition,
+    validate_resume_state, verify_sft_validation_partition, verify_stage_partition,
     parse_resume_launch_hint,
 )
 from tasks.gsm8k import GSM8K
@@ -78,6 +78,7 @@ parser.add_argument("--examples-per-step", type=int, default=16, help="total exa
 parser.add_argument("--num-samples", type=int, default=16, help="number of samples per example/question")
 # Generation
 parser.add_argument("--max-new-tokens", type=int, default=256, help="max tokens to generate per sample")
+parser.add_argument("--tools", choices=("off", "calculator"), default="off")
 parser.add_argument("--temperature", type=float, default=1.0, help="sampling temperature")
 parser.add_argument("--top-k", type=int, default=0, help="top-k sampling (RL training requires 0)")
 parser.add_argument("--sampling-base-seed", type=int, default=42,
@@ -92,6 +93,7 @@ parser.add_argument("--adamw-weight-decay", type=float, default=None,
 parser.add_argument("--init-lr-frac", type=float, default=0.05, help="initial LR as fraction of base LR")
 # Evaluation / checkpointing
 parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k every N steps")
+parser.add_argument("--eval-samples", type=int, help="fixed pass@k sample count up to device batch size")
 parser.add_argument("--eval-examples", type=int, default=400, help="number of examples for pass@k evaluation")
 parser.add_argument("--save-every", type=int, default=60, help="save checkpoint every N steps")
 parser.add_argument("--policy-probe-every", type=int, default=60,
@@ -100,7 +102,14 @@ parser.add_argument("--policy-probe-examples", type=int, default=2,
                     help="number of fixed validation prompts for policy diagnostics")
 parser.add_argument("--max-no-signal-windows", type=int, default=16,
                     help="abort after this many consecutive rollout windows without mixed rewards")
+parser.add_argument("--init-source", choices=("sft", "dpo", "distill"), default="sft")
+from nanochat.training_routes.advantages import group_advantages
+parser.add_argument("--advantage", choices=("center", "grpo", "rloo"), default="center")
+from scripts.optimization_profile import add_stage_budget, stage_budget
+add_stage_budget(parser)
 args = parser.parse_args()
+if args.resume_from_step < 0 and args.init_source != "sft" and (not args.model_tag or args.model_step is None):
+    parser.error("post-training initialization requires --model-tag and --model-step")
 def cli_supplied(name):
     option = "--" + name.replace("_", "-")
     return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
@@ -165,7 +174,7 @@ if offline_enabled():
         offline_model_paths.extend(source_dir / f"optim_{label}_rank{rank}.pt"
                                    for rank in range(world_size))
     elif args.model_tag is not None and args.model_step is not None:
-        source_dir = offline_base / "chatsft_checkpoints" / args.model_tag
+        source_dir = offline_base / CHECKPOINT_FAMILIES[args.init_source] / args.model_tag
         label = f"{args.model_step:06d}"
         offline_model_paths = [source_dir / f"meta_{label}.json",
                                source_dir / f"model_{label}.pt"]
@@ -177,6 +186,7 @@ if offline_enabled():
     if missing:
         parser.error("Offline resources are missing:\n" + "\n".join(missing))
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+guard = stage_budget(args, ddp_world_size)
 try:
     precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
     apply_precision_policy(precision)
@@ -193,14 +203,15 @@ master_process = ddp_rank == 0 # this process will do logging, checkpointing etc
 # Init model and tokenizer
 resuming = args.resume_from_step >= 0
 model, tokenizer, meta = load_model(
-    "rl" if resuming else "sft", device, phase="train", model_tag=args.model_tag,
+    "rl" if resuming else args.init_source, device, phase="train", model_tag=args.model_tag,
     step=args.resume_from_step if resuming else args.model_step,
     attention_backend=args.attention_backend,
     precision_policy=precision if args.compute_dtype is not None or args.strict_fp32 else None,
 )
 saved_rl_resume = meta.get("rl_resume") if resuming else None
 chat_binding = chat_resume_binding(tokenizer_sha256(tokenizer))
-require_training_chat_binding(meta, "rl_resume" if resuming else "sft_resume",
+source_state = "sft_resume" if args.init_source == "sft" else "stage_training"
+require_training_chat_binding(meta, "rl_resume" if resuming else source_state,
                               chat_binding["tokenizer_sha256"])
 if resuming:
     if not isinstance(saved_rl_resume, dict):
@@ -208,13 +219,22 @@ if resuming:
     saved_config = saved_rl_resume.get("config")
     if not isinstance(saved_config, dict):
         raise ValueError("RL checkpoint has no frozen training configuration")
+    if "tools" in saved_config and saved_config["tools"] not in ("off", "calculator"):
+        raise ValueError("Invalid RL checkpoint tools setting")
+    saved_config = {"advantage": "center", **saved_config}
     frozen_options = (
+        "advantage",
+        "tools",
         "num_epochs", "device_batch_size", "examples_per_step", "num_samples",
         "max_new_tokens", "temperature", "top_k", "sampling_base_seed",
         "embedding_lr", "unembedding_lr", "matrix_lr", "weight_decay",
         "init_lr_frac", "eval_every", "eval_examples", "save_every",
         "policy_probe_every", "policy_probe_examples", "max_no_signal_windows",
     )
+    saved_source = saved_config.get("init_source", "sft")
+    if cli_supplied("init_source") and args.init_source != saved_source:
+        parser.error("--init-source conflicts with the RL checkpoint")
+    args.init_source = saved_source
     for option in frozen_options:
         if option not in saved_config:
             raise ValueError(f"RL checkpoint is missing frozen option {option}")
@@ -244,6 +264,15 @@ if args.compute_dtype is None and not args.strict_fp32:
     )
 if precision.dtype == torch.float16:
     parser.error("RL training does not support FP16 without a synchronized GradScaler")
+if resuming:
+    saved_samples = saved_config.get("eval_samples", args.device_batch_size)
+    if args.eval_samples is not None and args.eval_samples != saved_samples:
+        parser.error("--eval-samples conflicts with the RL checkpoint")
+    args.eval_samples = saved_samples
+if args.eval_samples is None:
+    args.eval_samples = args.device_batch_size
+if not 1 <= args.eval_samples <= args.device_batch_size:
+    parser.error("--eval-samples must be between 1 and device batch size")
 user_config = vars(args).copy()
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
@@ -304,7 +333,10 @@ if resuming:
     successful_update_step = saved_rl_resume["successful_update_step"]
     local_example_cursor = local_resume_state["local_example_cursor"]
 else:
-    source_sft_partition = verify_sft_validation_partition(meta, validation_partition)
+    if args.init_source == "sft":
+        source_sft_partition = verify_sft_validation_partition(meta, validation_partition)
+    else:
+        source_sft_partition = verify_stage_partition(meta, args.init_source, validation_partition, val_task)
     attempt_start = successful_update_step = local_example_cursor = 0
     eval_fingerprint_lineage_verified = True
 
@@ -338,6 +370,7 @@ def get_batch(start_cursor):
                 tokens,
                 num_samples=args.device_batch_size,
                 max_tokens=args.max_new_tokens,
+                enable_tools=args.tools == "calculator",
                 temperature=args.temperature,
                 top_k=args.top_k,
                 seed=seed, # must make sure to change the seed for each sampling step
@@ -363,9 +396,8 @@ def get_batch(start_cursor):
             tokens, rollout_metadata, assistant_end, device,
         )
         rewards = torch.tensor(rewards, dtype=torch.float, device=device)
-        # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
-        mu = rewards.mean()
-        advantages = rewards - mu
+        # Use one group per prompt.
+        advantages = group_advantages(rewards, args.advantage)
         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
         yield generated_token_sequences, inputs, targets, rewards, advantages, rollout_metadata
 
@@ -399,6 +431,7 @@ def run_gsm8k_eval(task, tokenizer, engine, *,
             num_samples=num_samples,
             max_tokens=max_completion_tokens,
             temperature=temperature,
+            enable_tools=args.tools == "calculator",
             top_k=top_k
         )
         # Check each sample for correctness
@@ -647,19 +680,23 @@ last_saved_attempt = attempt_start if resuming else 0
 stop_signals = StopSignals()
 stop_signals.install()
 stopped = False
-while attempt_step < num_steps:
-    stopped = stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp)
+budget_stopped = False
+while attempt_step <= num_steps:
+    if guard and attempt_step < num_steps:
+        budget_stopped = stop_requested_across_ranks(
+            not guard.can_start_step(args.budget_expected_step_seconds), device=device, distributed=ddp)
+    stopped = budget_stopped or stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp)
     if stopped:
         break
 
     # Evaluate the model once in a while and log to wandb
-    if attempt_step % args.eval_every == 0:
+    if attempt_step == num_steps or attempt_step % args.eval_every == 0:
         model.eval()
-        passk = torch.zeros(args.device_batch_size, device=device) # pass@k for k=1..device_batch_size
+        passk = torch.zeros(args.eval_samples, device=device) # pass@k for k=1..device_batch_size
         eval_error = None
         try:
             records_iter = run_gsm8k_eval(
-                val_task, tokenizer, engine, num_samples=args.device_batch_size,
+                val_task, tokenizer, engine, num_samples=args.eval_samples,
                 max_examples=args.eval_examples, max_completion_tokens=args.max_new_tokens,
                 temperature=1.0,
             )
@@ -669,7 +706,7 @@ while attempt_step < num_steps:
         raise_if_rank_failed("evaluation", eval_error, attempt_step=attempt_step)
         score_error = None
         try:
-            for k in range(1, args.device_batch_size + 1):
+            for k in range(1, args.eval_samples + 1):
                 passk[k - 1] = sum(any(o["is_correct"] for o in r["outcomes"][:k])
                                    for r in records)
         except Exception as error:
@@ -683,9 +720,9 @@ while attempt_step < num_steps:
                              "RL evaluation has no valid examples" if not num_records.item() else None,
                              attempt_step=attempt_step)
         passk = passk / num_records.item() # normalize by the total number of records
-        print_passk = [f"Pass@{k}: {passk[k - 1].item():.4f}" for k in range(1, args.device_batch_size + 1)]
+        print_passk = [f"Pass@{k}: {passk[k - 1].item():.4f}" for k in range(1, args.eval_samples + 1)]
         print0(f"Attempt {attempt_step} | {', '.join(print_passk)}")
-        log_passk = {f"pass@{k}": passk[k - 1].item() for k in range(1, args.device_batch_size + 1)}
+        log_passk = {f"pass@{k}": passk[k - 1].item() for k in range(1, args.eval_samples + 1)}
         wandb_run.log({
             "step": attempt_step,
             **log_passk,
@@ -694,6 +731,12 @@ while attempt_step < num_steps:
                       successful_update_step=successful_update_step,
                       evaluated_examples=int(num_records.item()), max_new_tokens=args.max_new_tokens)
 
+    if attempt_step == num_steps:
+        break
+    if guard and stop_requested_across_ranks(
+            not guard.can_start_step(args.budget_expected_step_seconds), device=device, distributed=ddp):
+        stopped = budget_stopped = True
+        break
     stopped = stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp)
     if stopped:
         break
@@ -813,6 +856,7 @@ while attempt_step < num_steps:
                       valid_targets=int(valid_targets_local.item()),
                       consecutive_windows=no_signal_windows, **reward_diagnostics)
         if no_signal_windows >= args.max_no_signal_windows:
+            save_rl_boundary(attempt_step + 1, successful_update_step, no_signal_windows)
             raise RuntimeError("RL rollout reward groups provided no learning signal after "
                                f"{no_signal_windows} consecutive windows")
     else:
@@ -883,6 +927,8 @@ while attempt_step < num_steps:
 if stopped and attempt_step > last_saved_attempt:
     save_rl_boundary(attempt_step, successful_update_step, no_signal_windows)
 run_status = "signal_stopped" if stopped else "complete"
+if budget_stopped:
+    run_status = "budget_stopped"
 if not stopped and successful_update_step == 0:
     run_status = "no_learning_signal"
 log_run_event("finished", step=attempt_step, status=run_status,
@@ -892,5 +938,7 @@ if run_recorder is not None:
 wandb_run.finish() # wandb run finish
 stop_signals.restore()
 compute_cleanup()
+if budget_stopped:
+    raise SystemExit(130)
 if run_status == "no_learning_signal":
     raise RuntimeError("RL exhausted its scheduled attempts without a successful optimizer update")

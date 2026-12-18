@@ -11,10 +11,11 @@ import sys
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import _verify_candidate_checkpoint, find_last_step
-from nanochat.fixed_eval import sha256_file
+from nanochat.fixed_eval import sha256_file, load_suite
+from nanochat.training_routes.pipeline_audit import audit_stage_splits
 
 
-ENTRY_POINTS = {"cpt": "cpt_train", "distill": "distill_train", "dpo": "chat_dpo"}
+ENTRY_POINTS = {"cpt": "cpt_train", "distill": "distill_train", "dpo": "chat_dpo", "rlvr": "rlvr_train"}
 MANAGED_OPTIONS = {"--source-dir", "--source-step", "--output-dir", "--steps",
                    "--resume-step", "--pipeline-id"}
 
@@ -24,6 +25,9 @@ def read_manifest(path):
     if manifest.get("version") != 1:
         raise ValueError("Expected a version 1 pipeline manifest")
     source, stages = manifest["source"], manifest["stages"]
+    profile = manifest.get("profile", "diagnostic")
+    if profile not in ("formal", "diagnostic"):
+        raise ValueError("Unknown training profile")
     if type(source["step"]) is not int or source["step"] < 0:
         raise ValueError("Source step must be a nonnegative integer")
     if not isinstance(stages, list) or not stages:
@@ -43,12 +47,48 @@ def read_manifest(path):
         if (not isinstance(args, list) or any(not isinstance(arg, str) for arg in args)
                 or any(arg.split("=", 1)[0] in MANAGED_OPTIONS for arg in args)):
             raise ValueError(f"{name} args must be strings and cannot override pipeline checkpoint options")
-        for gate in stage.get("gates", []):
+        gates = stage.get("gates", [])
+        if not isinstance(gates, list) or (profile == "formal" and not gates):
+            raise ValueError(f"{name} requires evaluation gates in a formal pipeline")
+        stage["_formal"] = profile == "formal"
+        if any(not isinstance(g, dict) or not {"split", "metric", "op", "value"} <= g.keys()
+               or type(g["value"]) not in (int, float) or not math.isfinite(g["value"]) for g in gates):
+            raise ValueError(f"{name} has an invalid evaluation gate")
+        if profile == "formal":
+            if not any(g.get("split") == "validation" for g in gates):
+                raise ValueError(f"{name} needs a primary validation gate")
+            if any(a.split("=", 1)[0] == "--data-guard" for a in args):
+                options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+                options.add_argument("--data-guard")
+                if options.parse_known_args(args)[0].data_guard not in ("reject", "dedup"):
+                    raise ValueError(f"{name} cannot disable formal data checks")
+            else:
+                stage["args"] = [*args, "--data-guard=reject"]
+        for gate in gates:
+            if profile == "formal" and (
+                    (gate["metric"] == "loss" and gate["op"] == "min")
+                    or (gate["metric"] == "verified_accuracy" and
+                        (stage["mode"] != "rlvr" or gate["op"] != "min" or not 0 <= gate["value"] <= 1))
+                    or (gate["metric"] == "preference_accuracy" and
+                        (stage["mode"] != "dpo" or gate["op"] != "min" or not 0 <= gate["value"] <= 1))
+                    or (gate["split"] == "replay_validation" and stage["mode"] != "cpt")):
+                raise ValueError(f"{name} has an incompatible formal gate")
+            if gate["split"] == "replay_validation" and not any(
+                    arg.split("=", 1)[0] == "--replay-validation" for arg in args):
+                raise ValueError(f"{name} replay gate requires --replay-validation")
             if (gate["split"] not in ("validation", "replay_validation")
-                    or gate["metric"] not in ("loss", "preference_accuracy")
+                    or gate["metric"] not in ("loss", "preference_accuracy", "verified_accuracy")
                     or gate["op"] not in ("min", "max", "max_increase")
                     or type(gate["value"]) not in (int, float) or not math.isfinite(gate["value"])):
                 raise ValueError(f"{name} has an invalid evaluation gate")
+    if "dev_gate" in manifest:
+        gate = manifest["dev_gate"]
+        if profile != "formal" or not isinstance(gate, dict) or not {"suite", "sha256", "min_accuracy", "max_drop"} <= gate.keys():
+            raise ValueError("dev_gate requires formal mode, suite, sha256, min_accuracy and max_drop")
+        if any(type(gate[k]) not in (int, float) or not 0 <= gate[k] <= 1 for k in ("min_accuracy", "max_drop")):
+            raise ValueError("Invalid development thresholds")
+        for stage in stages:
+            stage["_dev_gate"] = gate
     return source, stages
 
 
@@ -68,18 +108,64 @@ def enforce_gates(name, training, gates):
             raise ValueError(f"{name} failed gate {split}.{metric} ({op} {limit}, observed {value:.6g})")
 
 
+def verify_teachers(record):
+    references = list(record["settings"].get("extra_teachers", []))
+    if record.get("reference") is not None:
+        references.append(record["reference"])
+    for identity in references:
+        directory = Path(identity["checkpoint_dir"])
+        step = identity["step"]
+        current = _verify_candidate_checkpoint(directory, step, purpose="model")
+        expected_id = identity.get("checkpoint_id")
+        if expected_id:
+            matches = current.get("checkpoint_id") == expected_id
+        else:
+            matches = sha256_file(directory / f"model_{step:06d}.pt") == identity.get("model_sha256")
+        if not matches:
+            raise ValueError(f"Teacher/reference checkpoint changed at {directory}, step {step}")
+
+
+def evaluate_dev(gate, directory, step, checkpoint_id, reports, baseline=None):
+    report = reports / (hashlib.sha256(checkpoint_id.encode()).hexdigest() + ".json")
+    command = [sys.executable, "-m", "scripts.fixed_eval", "--checkpoint-dir", str(directory),
+               "--step", str(step), "--suite", gate["suite"], "--suite-sha256", gate["sha256"],
+               "--temperature", "0", "--max-new-tokens", str(gate.get("max_new_tokens", 64)),
+               "--device-type", gate.get("device", "cpu"), "--output", str(report)]
+    if baseline:
+        command.extend(["--compare-with", str(baseline), "--max-accuracy-drop", str(gate["max_drop"])])
+    subprocess.run(command, check=True)
+    result = json.loads(report.read_bytes())
+    if result["model"]["checkpoint_id"] != checkpoint_id:
+        raise ValueError("Model changed during evaluation")
+    if baseline and (result["scoring"]["normalized"]["overall"]["accuracy"] < gate["min_accuracy"]
+                     or not result["paired_comparison"]["observed_threshold_passed"]):
+        raise ValueError(f"Development regression or accuracy below threshold: {report}")
+    return report
+
+
 def run_pipeline(path):
     source, stages = read_manifest(path)
+    gate = stages[0].get("_dev_gate")
+    cases = load_suite(gate["suite"], expected_sha256=gate["sha256"])[0] if gate else []
+    checked = audit_stage_splits(stages, cases) if stages[0].get("_formal") else {}
     source_dir, source_step = Path(source["dir"]).resolve(), source["step"]
     source_meta = _verify_candidate_checkpoint(source_dir, source_step, purpose="model")
     if not source_meta.get("checkpoint_id"):
         raise ValueError("Pipeline requires a versioned source checkpoint with a checkpoint ID")
+    if gate:
+        from tempfile import mkdtemp
+        reports = Path(mkdtemp(prefix="dev-eval-", dir=path.parent))
+        print(json.dumps({"development_reports": str(reports)}), flush=True)
+        baseline = evaluate_dev(gate, source_dir, source_step, source_meta["checkpoint_id"], reports)
     for stage in stages:
         name, output, step = stage["name"], Path(stage["output_dir"]).resolve(), stage["steps"]
         identity = {
             "mode": stage["mode"], "args": stage.get("args", []), "steps": step,
             "output": str(output), "source_id": source_meta["checkpoint_id"],
         }
+        if checked:
+            identity["formal_split_protocol"] = 1
+            identity["gates"] = stage["gates"]
         pipeline_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
         def verify_binding(metadata):
@@ -87,9 +173,17 @@ def run_pipeline(path):
             if (record.get("settings", {}).get("pipeline_id") != pipeline_id
                     or record.get("source", {}).get("checkpoint_id") != source_meta["checkpoint_id"]):
                 raise ValueError(f"{name} output does not belong to the requested pipeline stage")
+            if checked and set(record["inputs"]) - {"schedule"} != set(checked[name]):
+                raise ValueError(f"{name} checkpoint inputs do not match the formal split audit")
             for split, identity in record["inputs"].items():
+                if checked and split != "schedule" and checked[name].get(split) != (identity["path"], identity["sha256"]):
+                    raise ValueError(f"{name} input {split} differs from the formal split audit")
                 if sha256_file(identity["path"]) != identity["sha256"]:
                     raise ValueError(f"{name} input {split} changed after the checkpoint was published")
+            settings = record["settings"]
+            if settings.get("online_reward") and sha256_file(settings["online_reward"]) != settings["reward_sha256"]:
+                raise ValueError(f"{name} reward model changed")
+            verify_teachers(record)
             return record
 
         final_path = output / f"meta_{step:06d}.json"
@@ -106,7 +200,10 @@ def run_pipeline(path):
         metadata = _verify_candidate_checkpoint(output, step, purpose="model")
         training = verify_binding(metadata)
         enforce_gates(name, training, stage.get("gates", []))
+        if gate:
+            evaluate_dev(gate, output, step, metadata["checkpoint_id"], reports, baseline)
         print(json.dumps({"stage": name, "step": step, "checkpoint_id": metadata["checkpoint_id"],
+                          "gate_status": "passed" if stage.get("gates") else "not_evaluated",
                           "metrics": training["after"]}), flush=True)
         source_dir, source_step, source_meta = output, step, metadata
 

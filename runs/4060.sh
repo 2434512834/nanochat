@@ -3,9 +3,39 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+if [[ ${1:-} == sum ]]; then
+    shift
+    exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m scripts.window_sum "$@"
+fi
+if [[ ${1:-} == addition2 ]]; then
+    shift
+    exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m scripts.addition2_4060 "$@"
+fi
+if [[ ${1:-} == addition ]]; then
+    shift
+    exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m scripts.addition_4060 "$@"
+fi
+
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 stage() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
 
+profile=${NANOCHAT_4060_PROFILE:-smoke}
+accept_args=()
+sft_holdout_args=()
+case "${NANOCHAT_VERIFY_RL_HOLDOUT:-0}" in
+    0) ;;
+    1) sft_holdout_args+=(--verify-rl-holdout) ;;
+    *) fail 'NANOCHAT_VERIFY_RL_HOLDOUT must be 0 or 1.' ;;
+esac
+case "$profile" in
+    formal)
+        [[ -n ${BASE_STEPS:-} && -n ${SFT_STEPS:-} ]] || fail 'Formal training requires explicit BASE_STEPS and SFT_STEPS.'
+        [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} && -n ${NANOCHAT_4060_SPLIT_AUDIT_REPORT:-} && -n ${NANOCHAT_4060_EVAL_SUITE:-} ]] || fail 'Formal training requires a quality policy, split audit and sealed suite.'
+        accept_args+=(--require-quality)
+        ;;
+    smoke) ;;
+    *) fail 'NANOCHAT_4060_PROFILE must be smoke or formal.' ;;
+esac
 if [[ -n ${NANOCHAT_4060_RUN_DIR:-} ]]; then
     run_dir=$NANOCHAT_4060_RUN_DIR
 else
@@ -50,6 +80,12 @@ if [[ -n ${NANOCHAT_4060_PYTHON:-} ]]; then
     python="$(realpath -e -- "$(dirname -- "$NANOCHAT_4060_PYTHON")")/$(basename -- "$NANOCHAT_4060_PYTHON")"
     [[ -x $python ]] || fail 'NANOCHAT_4060_PYTHON must name an executable Python environment.'
     convert_python=("$python")
+    if ! "$python" -c 'import ijson' 2>/dev/null; then
+        uv=$(command -v uv || true)
+        [[ -n $uv ]] || uv="$HOME/.local/bin/uv"
+        [[ -x $uv ]] || fail 'LCCC JSON conversion needs ijson. Install data/requirements.txt or provide uv.'
+        convert_python=("$uv" run --no-project --with-requirements data/requirements.txt python)
+    fi
 else
     uv=$(command -v uv || true)
     [[ -n $uv ]] || uv="$HOME/.local/bin/uv"
@@ -120,12 +156,14 @@ print(*paths, vocab, max_chars, depth, aspect, head, context, eval_tokens, atten
 PY
 ) || fail 'Invalid 4060 YAML configuration.'
 mapfile -t config <<<"$config_values"
-source_dir=$(realpath -e -- "${LCCC_SOURCE_DIR:-${config[0]}}")
+source_dir=$(realpath -e -- "${LCCC_SOURCE_DIR:-${config[0]}}") || fail 'Set LCCC_SOURCE_DIR to the existing LCCC source directory.'
+[[ -d $source_dir && -r $source_dir && -x $source_dir ]] || fail "Cannot read source directory $source_dir"
 output_root=$(realpath -m -- "${PARQUET_OUTPUT_DIR:-${config[1]}}")
 parquet_dir="$output_root/lccc_base"
 vocab_size=${config[2]} tokenizer_max_chars=${config[3]}
 depth=${config[4]} aspect_ratio=${config[5]} head_dim=${config[6]}
 context=${config[7]} eval_tokens=${config[8]}
+stage "Profile $profile, planned token positions BASE=$((base_steps * context)) SFT=$((sft_steps * context)) before masking"
 attention=${config[9]} ffn_activation=${config[10]}
 requested_backend=${config[11]}
 isolate=${config[12]} reset_positions=${config[13]}
@@ -238,6 +276,9 @@ if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} && -z ${NANOCHAT_4060_EVAL_SUITE:-} ]
     fail 'A quality policy requires an explicit sealed NANOCHAT_4060_EVAL_SUITE.'
 fi
 suite=$(realpath -e -- "$suite")
+if [[ $profile == formal ]] && cmp -s -- "$suite" eval/zh_capability_dev_v1.jsonl; then
+    fail 'Formal training cannot use the development suite as a sealed test.'
+fi
 suite_sha=$(sha256sum "$suite" | cut -d' ' -f1)
 split_audit_args=()
 split_audit_sha=none
@@ -273,6 +314,12 @@ settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d$depth/aspect$aspect_r
     "dependency-$dependency_sha" "budget-${NANOCHAT_GPU_BUDGET_HOURS:-none}" \
     "reserve-${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}" \
     "expected-step-${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}")
+if [[ $profile == formal ]]; then
+    settings+=$'\nprofile-formal'
+fi
+if (( ${#sft_holdout_args[@]} )); then
+    settings+=$'\nverify-rl-holdout'
+fi
 if [[ $convert_config_sha != none ]]; then
     settings+=$'\n'"convert-config-$convert_config_sha"
 fi
@@ -294,6 +341,10 @@ else
     "$python" -m scripts.tok_train --dataset-path "$parquet_dir" --max-chars="$tokenizer_max_chars" --vocab-size="$vocab_size"
     (cd -- "$tokenizer_dir" && sha256sum tokenizer.json token_bytes.pt) >"$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp"
     mv -- "$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp" "$NANOCHAT_BASE_DIR/tokenizer.sha256"
+fi
+if [[ $profile == formal ]]; then
+    "$python" -m scripts.pretraining_audit --dataset "$parquet_dir" --tokenizer "$tokenizer_dir" \
+        --context "$context" --output "$NANOCHAT_BASE_DIR/pretraining-audit.json"
 fi
 if [[ ! -f $NANOCHAT_BASE_DIR/tokenizer-eval.done ]]; then
     stage 'Evaluate the tokenizer'
@@ -368,6 +419,7 @@ for ((transition=0; transition<12; transition++)); do
                 --reserve-seconds="${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}" \
                 --expected-step-seconds="${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}" \
                 -- "$python" -m scripts.chat_sft \
+                "${sft_holdout_args[@]}" \
                 "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" --reject-cross-split-duplicates \
                 "${budget_args[@]}" \
                 --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" \
@@ -393,7 +445,7 @@ for ((transition=0; transition<12; transition++)); do
             ;;
         accept)
             stage 'Verify checkpoint restoration and publish campaign acceptance'
-            "$python" -m scripts.campaign accept --run-dir "$NANOCHAT_BASE_DIR"
+            "$python" -m scripts.campaign accept --run-dir "$NANOCHAT_BASE_DIR" "${accept_args[@]}"
             ;;
         done)
             break

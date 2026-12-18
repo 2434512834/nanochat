@@ -16,7 +16,8 @@ from nanochat.chat_protocol import require_training_chat_binding
 def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        world_size, dataset_path, need_test_split, mmlu_epochs,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
-                       inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None):
+                       inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None,
+                       verify_rl_holdout=False):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -103,6 +104,8 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
             })
             if mmlu_epochs:
                 task_caches.add(("cais/mmlu", "all", "auxiliary_train"))
+        if verify_rl_holdout:
+            task_caches.add(("openai/gsm8k", "main", "train"))
         if chatcore_enabled:
             task_caches.update({
                 ("allenai/ai2_arc", "ARC-Easy", "test"),

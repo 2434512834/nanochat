@@ -46,7 +46,8 @@ class TinyEngine:
         self.tokenizer = tokenizer
 
     def generate_batch(self, tokens, *, num_samples, max_tokens, temperature,
-                       top_k, seed=None, return_metadata=False):
+                       top_k, enable_tools, seed=None, return_metadata=False):
+        assert enable_tools is False
         # The second attempt's explicit seed is above one million.
         if return_metadata and self.fail_second_attempt and seed >= 1_000_000:
             raise RuntimeError("synthetic stop before second attempt")
@@ -65,14 +66,15 @@ class TinyEngine:
         return sequences, masks, metadata
 
 
-def _run_rl(monkeypatch, base_dir, *, resume_step=-1):
+def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16):
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(base_dir))
     monkeypatch.setenv("WANDB_MODE", "disabled")
     arguments = [
         "chat_rl", "--device-type=cpu", "--model-tag=tiny", "--num-epochs=1",
         "--examples-per-step=1", "--num-samples=2", "--device-batch-size=2",
         "--max-new-tokens=1", "--eval-every=10", "--eval-examples=1",
-        "--save-every=1", "--policy-probe-every=1",
+        "--save-every=60" if signal_limit == 1 else "--save-every=1", "--policy-probe-every=1",
+        f"--max-no-signal-windows={signal_limit}", "--eval-samples=1",
         "--policy-probe-examples=1",
     ]
     if resume_step >= 0:
@@ -174,6 +176,18 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     assert step_one_optimizer["state"] == {}
 
     TinyEngine.fail_second_attempt = False
+    assert step_one_meta["rl_resume"]["config"]["tools"] == "off"
+
+    def load_without_tools(*args, **kwargs):
+        model, tokenizer, meta = fake_source_model(*args, **kwargs)
+        del meta["rl_resume"]["config"]["tools"]
+        return model, tokenizer, meta
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoint_manager, "load_model", load_without_tools)
+        with pytest.raises(ValueError, match="missing frozen option tools"):
+            _run_rl(monkeypatch, interrupted, resume_step=1)
+
     source_fingerprint["value"] = "b" * 64
     with pytest.raises(ValueError, match="RL checkpoint train/dev partition differs"):
         _run_rl(monkeypatch, interrupted, resume_step=1)
@@ -194,11 +208,20 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
                row["reason"] == "zero_valid_targets" and
                row["successful_update_step"] == 0 for row in events)
     updates = [row for row in events if row["event"] == "update"]
+    assert any(row["event"] == "evaluation" and row["step"] == 2 and
+               row["successful_update_step"] == 1 for row in events)
     assert len(updates) == 1
     assert updates[0]["successful_update_step"] == 1
     assert updates[0]["policy_probe_count"] == 1
     assert updates[0]["fixed_policy_kl_before_after"] >= 0
     assert updates[0]["sampled_parameter_update_ratio"] > 0
+
+    threshold = tmp_path / "threshold"
+    with monkeypatch.context() as patch:
+        with pytest.raises(RuntimeError, match="no learning signal"):
+            _run_rl(patch, threshold, signal_limit=1)
+    saved = threshold / "chatrl_checkpoints" / "tiny" / "labels.json"
+    assert json.loads(saved.read_text())["latest"]["step"] == 1
 
     no_signal = tmp_path / "no-signal"
     with monkeypatch.context() as patch:

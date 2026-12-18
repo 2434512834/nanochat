@@ -20,7 +20,7 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 
-from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, load_model, tokenizer_sha256
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, build_model, load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat import chat_protocol
@@ -62,7 +62,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
     add_generation_arguments(parser)
-    parser.add_argument("--source", choices=tuple(CHECKPOINT_FAMILIES), required=True)
+    origin = parser.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--source", choices=tuple(CHECKPOINT_FAMILIES))
+    origin.add_argument("--checkpoint-dir", type=Path)
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--suite-sha256", required=True,
                         help="Lowercase SHA256 from sha256sum; changes require a new protocol")
@@ -79,13 +81,14 @@ def main(argv=None):
                         help="Explicitly replace an existing evaluation report")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"), default=None)
     parser.add_argument("--allow-unverified-tokenizer", action="store_true")
-    parser.add_argument("--history", choices=("gold", "self"), default="gold",
-                        help="gold history or model-generated previous turns for episode cases")
+    parser.add_argument("--history", choices=("self",), default="self")
     parser.add_argument("--compare-with", type=Path,
                         help="Earlier item-level report under the identical protocol")
     parser.add_argument("--max-accuracy-drop", type=float, default=0.0,
                         help="Predeclared paired accuracy regression threshold, as a fraction")
     args = parser.parse_args(argv)
+    if args.checkpoint_dir and (args.model_tag or args.step is None):
+        parser.error("--checkpoint-dir requires --step and excludes --model-tag")
     try:
         generation_config = resolve_generation_config(args, defaults=FIXED_EVAL_GENERATION_DEFAULTS)
     except (OSError, ValueError) as error:
@@ -137,11 +140,13 @@ def main(argv=None):
         model = tokenizer = meta = context_policy = None
         local_error = None
         try:
-            model, tokenizer, meta = load_model(
-                args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
-                attention_backend=args.attention_backend,
-                allow_unverified_tokenizer=args.allow_unverified_tokenizer,
-            )
+            options = dict(attention_backend=args.attention_backend,
+                           allow_unverified_tokenizer=args.allow_unverified_tokenizer)
+            if args.checkpoint_dir:
+                model, tokenizer, meta = build_model(args.checkpoint_dir, args.step, device, "eval", **options)
+            else:
+                model, tokenizer, meta = load_model(
+                    args.source, device, phase="eval", model_tag=args.model_tag, step=args.step, **options)
             if not isinstance(meta.get("checkpoint_id"), str) or not meta["checkpoint_id"]:
                 raise ValueError("Fixed evaluation requires a checkpoint with checkpoint_id")
             context_policy = resolve_context_policy(model.config, meta)
@@ -213,13 +218,15 @@ def main(argv=None):
                 group = groups[group_index]
                 for case in group:
                     messages = [dict(message) for message in case["messages"]]
+                    if sum(m["role"] == "assistant" for m in messages) != case.get("turn_index", 0):
+                        raise ValueError("unbound assistant history in evaluation prompt")
                     if args.history == "self" and "episode_id" in case:
                         for earlier in group[:case["turn_index"]]:
                             messages[len(earlier["messages"])] = {
                                 "role": "assistant", "content": local_predictions[earlier["id"]],
                             }
                     prompt = render_completion_prompt(
-                        tokenizer, {"messages": [*messages, {"role": "assistant", "content": case["answer"]}]},
+                        tokenizer, {"messages": [*messages, {"role": "assistant", "content": ""}]},
                         context_policy, model=model, max_new_tokens=generation_config.max_new_tokens, label=f"Case {case['id']!r}",
                     )
                     prompt_info[case["id"]] = {
@@ -284,7 +291,7 @@ def main(argv=None):
                                "attention_backend": model.attention_backend,
                                "source_sha256": source_fingerprint(Path(__file__).resolve().parents[1])["sha256"],
                            },
-                           "model": {"source": args.source, "step": meta.get("step"),
+                           "model": {"source": args.source or str(args.checkpoint_dir.resolve()), "step": meta.get("step"),
                                      "checkpoint_id": meta["checkpoint_id"],
                                      "checkpoint_chat_protocol": chat_protocol.checkpoint_chat_protocol(meta),
                                      "model_config_sha256": meta.get("model_config_sha256"),

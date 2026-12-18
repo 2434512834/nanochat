@@ -489,7 +489,6 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
     connection = sqlite3.connect(index_path)
     duplicates = Counter()
     dropped_by_source = Counter()
-    dropped_by_split = Counter()
     dropped_by_source_split = Counter()
     try:
         connection.execute("PRAGMA journal_mode=OFF")
@@ -528,7 +527,6 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                                 if policy == "drop":
                                     connection.execute("INSERT INTO drops VALUES (?, ?)", (row["sample_id"], shard))
                                     dropped_by_source[row["source_file"]] += 1
-                                    dropped_by_split[split] += 1
                                     dropped_by_source_split[(row["source_file"], split)] += 1
                                     rejected.write(json.dumps({
                                         **row, "split": split, "kept_sample_id": first_id,
@@ -545,12 +543,12 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
         connection.close()
         index_path.unlink(missing_ok=True)
     return {
-        "policy": policy, "dropped": sum(dropped_by_split.values()),
+        "policy": policy, "dropped": sum(dropped_by_source.values()),
         "total": duplicates["total"], "cross_split": duplicates["cross_split"],
         "within_split": duplicates["within_split"],
         "by_split": {split: duplicates[f"split:{split}"] for split in SPLITS},
         "records_file": duplicates_path.name,
-    }, dropped_by_source, dropped_by_split, dropped_by_source_split
+    }, dropped_by_source, dropped_by_source_split
 
 
 def _finalize_dataset(plan, results, directory, *, preserve_turns=False):
@@ -586,7 +584,7 @@ def _finalize_dataset(plan, results, directory, *, preserve_turns=False):
 
     rows_after_quality = sum(info["rows"] for info in split_info.values())
     rows_by_split_after_quality = {split: split_info[split]["rows"] for split in SPLITS}
-    duplicate_report, dropped_by_source, dropped_by_split, dropped_by_source_split = _audit_exact_duplicates(
+    duplicate_report, dropped_by_source, dropped_by_source_split = _audit_exact_duplicates(
         directory, split_info, shard_integrity, plan.duplicate_policy, plan.row_group_size,
     )
     for result in results:

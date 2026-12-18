@@ -187,7 +187,7 @@ def main(argv=None):
                 tokens = tokens_by_index[index]
                 output, _ = engine.generate_batch(
                     tokens, num_samples=1, max_tokens=args.max_new_tokens,
-                    temperature=0.0, top_k=None, seed=probes[index]["seed"],
+                    enable_tools=False, temperature=0.0, top_k=None, seed=probes[index]["seed"],
                 )
                 local_predictions[index] = (
                     tokenizer.decode(output[0][len(tokens):]), len(output[0]) - len(tokens),

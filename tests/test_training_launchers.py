@@ -111,7 +111,7 @@ def test_sweep_uses_structured_metrics_and_effective_batch(tmp_path, monkeypatch
             "training_schedule": {"total_batch_size": 320}, "checkpoint_id": "abc"}
     event = {"validation_bpb": 1.234567, "core_score": 0.2, "attempt_wall_seconds": 3.0,
              "final_evaluation_complete": True, "total_batch_size": 320, "scaling_parameters": 80,
-             "parameter_counts": {"total": 120, "wte": 10, "value_embeds": 10, "lm_head": 10,
+             "parameter_counts": {"total": 110, "wte": 10, "lm_head": 10,
                                   "transformer_matrices": 70, "scalars": 20}}
     (tmp_path / "train.log").write_text("Validation bpb: 1.234567 | Scored bytes: 9000\n")
     monkeypatch.setattr(training_result, "_completed_checkpoint", lambda *_: (5, meta, event))

@@ -95,6 +95,8 @@ class AssistantResponseParser:
                              step.finish_reason[self.row], tool_event)
 
     def _consume(self, token_id, mask, finish_reason, tool_event):
+        if not self.enable_tools and (mask != 1 or tool_event is not None):
+            raise ValueError("unexpected tool provenance with tools disabled")
         if self._finish_reason is not None:
             raise ValueError("received another active token after generation stopped")
         terminal = finish_reason in ("eos", "bos")

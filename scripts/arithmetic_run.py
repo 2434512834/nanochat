@@ -56,7 +56,7 @@ def check_tokenizer(base, corpus, cohort, config):
         development = corpus / arm / "development"
         train = load_split(development, "train")
         current = load_split(cohort / arm / "development", "train")
-        rows = train + load_split(development, "dev") + load_split(corpus / arm / "sealed_test", "test")
+        rows = train + load_split(development, "dev", check_teacher=False) + load_split(corpus / arm / "sealed_test", "test", check_teacher=False)
         lengths = []
         supervision = {}
         for row in rows:
@@ -174,8 +174,8 @@ def _run(config, inputs, pretrain, root, manifest):
     manifest["source_manifest_sha256"] = sha256_file(corpus / "audit" / "source_manifest.json")
     paths = get_parquet_paths("train", pretrain)
     base_text_check = [*load_split(corpus / "A" / "development", "train"),
-                       *load_split(corpus / "A" / "development", "dev"),
-                       *load_split(corpus / "A" / "sealed_test", "test")]
+                       *load_split(corpus / "A" / "development", "dev", check_teacher=False),
+                       *load_split(corpus / "A" / "sealed_test", "test", check_teacher=False)]
     check_pretrain_overlap(paths, base_text_check)
     manifest["pretrain"] = {"path": str(pretrain), "train_sha256": fingerprint_parquet_files(paths)}
     base = root / "base"

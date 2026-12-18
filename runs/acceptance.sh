@@ -159,6 +159,7 @@ case "$mode" in
         export NANOCHAT_4060_RUN_DIR="$run_dir"
         export NANOCHAT_4060_EVAL_SUITE="$suite"
         export NANOCHAT_4060_QUALITY_POLICY="$policy"
+        export NANOCHAT_4060_PROFILE=formal
         export NANOCHAT_4060_SPLIT_AUDIT_REPORT="$audit"
         command_description='bash runs/4060.sh with sealed suite and quality policy'
         stage=sealed_quality_workflow

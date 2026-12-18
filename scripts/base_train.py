@@ -172,6 +172,17 @@ parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "
 parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 when using float32")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
+from nanochat.training_routes.recompute import memory_options, configure_memory
+from nanochat.training_routes.decay import decay_fraction
+
+memory_options(parser)
+from nanochat.training_routes.architecture import architecture_options, DEFAULTS
+architecture_options(parser)
+parser.add_argument("--router-balance", type=float, default=0.0)
+parser.add_argument("--router-z-loss", type=float, default=0.0)
+parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
+parser.add_argument("--mtp-weight", type=float, default=0.1)
+parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
 args = parser.parse_args()
 def cli_supplied(name):
     option = "--" + name.replace("_", "-")
@@ -376,8 +387,13 @@ if resuming:
         )
     tokenizer_verified = meta_data["tokenizer_verified"]
     # Historical checkpoints used periodic validation by default.
-    saved_user_options = {"eval_final_only": False, **meta_data.get("user_config", {})}
+    saved_user_options = {"eval_final_only": False, "lr_decay": "linear", "recompute": "off",
+                          "mtp_depth": 0, "mtp_weight": 0.1,
+                          "router_balance": 0.0, "router_z_loss": 0.0,
+                          "loss_chunk_size": 0, **meta_data.get("user_config", {})}
     frozen_options = (
+        "router_balance", "router_z_loss",
+        "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
         "device_batch_size", "target_flops", "target_param_data_ratio",
         "embedding_lr", "unembedding_lr", "weight_decay", "matrix_lr", "scalar_lr",
@@ -594,6 +610,7 @@ def build_model_meta(depth, attention, *, aspect_ratio=None):
         parser.error("--ffn-hidden-dim must be a multiple of --ffn-align")
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
+        **{key: getattr(args, key) for key in DEFAULTS},
         n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
         ffn_hidden_dim=ffn_hidden_dim, ffn_activation=args.ffn_activation, long_window=args.long_window,
@@ -661,6 +678,10 @@ def resolve_training_horizon(m, batch_size, target_tokens):
 
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
+    for key in DEFAULTS:
+        if cli_supplied(key) and getattr(args, key) != getattr(model_config, key):
+            parser.error(f"{key} conflicts with the checkpoint architecture")
+        setattr(args, key, getattr(model_config, key))
     if model_config.compute_dtype not in (None, precision.dtype_name):
         parser.error("checkpoint compute dtype conflicts with this training launch")
     model_config.compute_dtype = precision.dtype_name
@@ -754,6 +775,8 @@ if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pa
 
 model_config_binding = bind_model_config(model.config)
 model_config_kwargs = model_config_binding["model_config"]
+if args.experts and args.fp8:
+    parser.error("Sparse expert dispatch does not support FP8 padding yet")
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 user_config = vars(args).copy()  # for logging
 use_dummy_wandb = args.run == "dummy" or not master_process
@@ -862,7 +885,16 @@ def disable_fp8(model):
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+configure_memory(model, args)
+if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
+    parser.error("MTP depth must be below context length and weight finite and nonnegative")
+mtp_options = (dict(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
+                    mtp_bos=tokenizer.get_bos_token_id()) if args.mtp_depth else {})
+if args.router_balance or args.router_z_loss:
+    if not args.experts or any(not math.isfinite(w) or w < 0 for w in (args.router_balance, args.router_z_loss)):
+        parser.error("Router penalties require experts and finite nonnegative weights")
+    mtp_options.update(router_balance=args.router_balance, router_z_loss=args.router_z_loss)
+model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -1073,7 +1105,7 @@ def get_lr_multiplier(it):
     elif it <= num_iterations - warmdown_iters:
         return 1.0
     else:
-        progress = (num_iterations - it) / warmdown_iters
+        progress = decay_fraction(args.lr_decay, (num_iterations - it) / warmdown_iters)
         return progress * 1.0 + (1 - progress) * args.final_lr_frac
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
@@ -1735,10 +1767,10 @@ while True:
                 with (torch.profiler.record_function("nanochat.train.forward")
                       if args.train_profile_dir else nullcontext()):
                     if document_ids is None:
-                        loss_sum = model(x, y, loss_reduction="sum")
+                        loss_sum = model(x, y, loss_reduction="sum", **mtp_options)
                     else:
                         loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
-                                         reset_document_positions=args.reset_document_positions)
+                                         reset_document_positions=args.reset_document_positions, **mtp_options)
                 if forward_span is not None:
                     phase_profiler.finish(forward_span)
                 window_nats += loss_sum.detach().to(torch.float64)

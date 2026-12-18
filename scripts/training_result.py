@@ -18,7 +18,7 @@ from scripts.chat_sft_core import validate_sft_final_eval_report
 
 SERIES_FIELDS = ("depth", "model_dim", "num_params", "num_scaling_params", "num_iterations",
                  "tokens_trained", "param_data_ratio", "val_bpb", "core_score", "train_time_sec")
-SCALING_FIELDS = ("flops_budget", "depth", "model_dim", "params_wte", "params_value_embeds",
+SCALING_FIELDS = ("flops_budget", "depth", "model_dim", "params_wte",
                   "params_lm_head", "params_transformer", "params_scalars", "params_total",
                   "num_iterations", "tokens_trained", "val_bpb", "core_score", "train_time_sec")
 
@@ -76,7 +76,7 @@ def _sweep_row(root, tag, depth, budget):
     return {
         "flops_budget": budget, "depth": depth, "model_dim": meta["model_config"]["n_embd"],
         "num_params": params["total"], "num_scaling_params": scaling,
-        "params_wte": params["wte"], "params_value_embeds": params["value_embeds"],
+        "params_wte": params["wte"],
         "params_lm_head": params["lm_head"], "params_transformer": params["transformer_matrices"],
         "params_scalars": params["scalars"], "params_total": params["total"],
         "num_iterations": step, "tokens_trained": tokens, "param_data_ratio": tokens / scaling,

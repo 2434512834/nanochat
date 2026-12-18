@@ -92,7 +92,7 @@ def test_core_bundle_rejects_empty_task_list(tmp_path, monkeypatch):
         base_eval.evaluate_core(None, None, torch.device("cpu"))
 
 
-def test_core_subsample_keeps_full_fewshot_pool(tmp_path, monkeypatch):
+def test_core_subsample_excludes_test_demonstrations(tmp_path, monkeypatch):
     from scripts import base_eval
 
     (tmp_path / "eval_data").mkdir()
@@ -134,8 +134,7 @@ def test_core_subsample_keeps_full_fewshot_pool(tmp_path, monkeypatch):
     assert results["results"] == {"demo": 1.0}
     assert len(rendered) == 1
     query, fewshot = rendered[0]
-    assert len(fewshot) == 2
-    assert all(example != query for example in fewshot)
+    assert fewshot == []
 
 
 def test_core_score_limit_keeps_the_same_fewshot_prompts(monkeypatch):

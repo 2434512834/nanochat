@@ -4,6 +4,7 @@ import argparse
 from itertools import islice
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import ijson
 import pyarrow as pa
@@ -14,10 +15,19 @@ SCHEMA = pa.schema([("text", pa.string()), ("turns", pa.list_(pa.string())), ("s
 
 
 def convert(source, output):
-    staging = output.with_name(output.name + ".staging")
     if output.exists():
         raise FileExistsError(output)
-    staging.mkdir(parents=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=output.name + ".staging-") as tmp:
+        staging = Path(tmp) / "dataset"
+        staging.mkdir()
+        _write_splits(source, staging)
+        if output.exists():
+            raise FileExistsError(output)
+        staging.rename(output)
+
+
+def _write_splits(source, staging):
     counts = {}
     for split, (suffix, expected) in SPLITS.items():
         directory = staging / split
@@ -44,12 +54,12 @@ def convert(source, output):
                         remaining -= len(turns)
                 if (shard + 1) % 10 == 0:
                     print(f"{split}: {count:,}/{expected:,}", flush=True)
-            if next(rows, None) is not None:
+            sentinel = object()
+            if next(rows, sentinel) is not sentinel:
                 raise ValueError(f"{split} has extra rows")
         counts[split] = count
         print(f"{split}: {count:,} original rows", flush=True)
     (staging / "original_split_counts.json").write_text(json.dumps(counts, indent=2) + "\n", encoding="utf-8")
-    staging.rename(output)
 
 
 if __name__ == "__main__":

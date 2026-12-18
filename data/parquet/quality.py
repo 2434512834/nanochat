@@ -31,9 +31,9 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: str | Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with Path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -131,6 +131,29 @@ def evaluate_quality(text: str, rules: Mapping) -> list[dict]:
     return reasons
 
 
+def listed_shards(splits):
+    """Reject repeated or misplaced paths before comparing the inventory as a set."""
+    listed = set()
+    for split, info in splits.items():
+        for shard in info["shards"]:
+            if not isinstance(shard, str) or shard in listed or not shard.startswith(split + "/"):
+                raise ValueError(f"Duplicate or misplaced shard in {split}: {shard}")
+            listed.add(shard)
+    return listed
+
+
+def verify_quality_report(directory, manifest):
+    path = directory / "quality_report.json"
+    expected = manifest["audit_integrity"].get(path.name, {})
+    if not path.resolve().is_relative_to(directory):
+        raise ValueError("Invalid quality report path")
+    raw = path.read_bytes()
+    if len(raw) != expected.get("size_bytes") or sha256_bytes(raw) != expected.get("sha256"):
+        raise ValueError("audit integrity mismatch: quality_report.json")
+    if json.loads(raw) != manifest.get("quality_report"):
+        raise ValueError("Manifest quality_report differs from verified quality_report.json")
+
+
 def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False,
                     shard_sha256=None) -> dict:
     """Read every shard and compare its bytes and size with the manifest.
@@ -144,7 +167,7 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
     expected = manifest.get("shard_integrity")
     if not isinstance(expected, dict):
         raise ValueError("manifest has no shard_integrity index")
-    listed = {shard for split in manifest["splits"].values() for shard in split["shards"]}
+    listed = listed_shards(manifest["splits"])
     if set(expected) != listed:
         raise ValueError("shard_integrity does not match listed shards")
     actual = {path.relative_to(directory).as_posix() for path in directory.rglob("*.parquet")}
@@ -161,14 +184,19 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
         "rejections.jsonl", "exact_duplicates.jsonl", "quality_report.json",
     }:
         raise ValueError("manifest has an incomplete audit_integrity index")
+    verify_quality_report(directory, manifest)
     for relative, metadata in audit_integrity.items():
+        if relative == "quality_report.json":
+            continue
         candidate = (directory / relative).resolve()
         if not candidate.is_relative_to(directory) or candidate.suffix not in (".json", ".jsonl"):
             raise ValueError(f"invalid audit path: {relative}")
         if candidate.stat().st_size != metadata["size_bytes"] or sha256_file(candidate) != metadata["sha256"]:
             raise ValueError(f"audit integrity mismatch: {relative}")
-    cross_split = remaining_cross_split_count(
-        manifest.get("quality_report", {}).get("exact_duplicates", {}))
+    exact = manifest["quality_report"].get("exact_duplicates", {})
+    if reject_cross_split and "cross_split" not in exact:
+        raise ValueError("Missing exact cross-split audit")
+    cross_split = remaining_cross_split_count(exact)
     if reject_cross_split and cross_split:
         raise ValueError(f"{cross_split} exact duplicates cross dataset splits")
     return {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}

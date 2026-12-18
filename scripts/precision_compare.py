@@ -131,7 +131,7 @@ def _evaluate_prefixes(model, prompts: list[list[int]], device: torch.device) ->
 def _paired_generation(model, tokenizer, cases: list[dict], prompts: list[list[int]],
                        prompt_hashes: list[str], device: torch.device, *,
                        max_new_tokens: int, protocol: dict) -> dict:
-    """Score the same gold-history cases with real terminal events and timing."""
+    """Score the same independent cases with real terminal events and timing."""
     engine = Engine(model, tokenizer)
     predictions, prompt_info, generations = {}, {}, {}
     latency = {}
@@ -151,6 +151,26 @@ def _paired_generation(model, tokenizer, cases: list[dict], prompts: list[list[i
         for case, prompt, prompt_hash in zip(cases, prompts, prompt_hashes, strict=True):
             case_id = case["id"]
             engine.context_policy.check_request(len(prompt), max_new_tokens, model=model)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            start = time.perf_counter()
+            generation = collect_generation(
+                engine, prompt, tokenizer, max_tokens=max_new_tokens,
+                enable_tools=False, seed=42,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            elapsed = time.perf_counter() - start
+            if not math.isfinite(elapsed) or elapsed <= 0:
+                raise ValueError(f"Generation latency is invalid: {case_id}")
+            predictions[case_id] = generation["completion"]
+            prompt_info[case_id] = {"sha256": prompt_hash, "tokens": len(prompt),
+                                    "truncated": False}
+            generations[case_id] = generation
+            latency[case_id] = elapsed
+        # Teacher-forced BPB is a separate diagnostic after every prediction is frozen.
+        for case, prompt in zip(cases, prompts, strict=True):
+            case_id = case["id"]
             full, full_mask = tokenizer.render_conversation({
                 "messages": [*case["messages"],
                              {"role": "assistant", "content": case["answer"]}],
@@ -173,23 +193,6 @@ def _paired_generation(model, tokenizer, cases: list[dict], prompts: list[list[i
             answer_nats += nats
             answer_bytes += byte_count
             answer_bpb[case_id] = nats / (math.log(2) * byte_count)
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            start = time.perf_counter()
-            generation = collect_generation(
-                engine, prompt, tokenizer, max_tokens=max_new_tokens,
-                enable_tools=False, seed=42,
-            )
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            elapsed = time.perf_counter() - start
-            if not math.isfinite(elapsed) or elapsed <= 0:
-                raise ValueError(f"Generation latency is invalid: {case_id}")
-            predictions[case_id] = generation["completion"]
-            prompt_info[case_id] = {"sha256": prompt_hash, "tokens": len(prompt),
-                                    "truncated": False}
-            generations[case_id] = generation
-            latency[case_id] = elapsed
     quality = summarize_results(cases, predictions, prompt_info=prompt_info,
                                 generation_info=generations)
     quality["protocol"] = protocol
@@ -301,8 +304,12 @@ def run(args: argparse.Namespace) -> dict:
     )
     reference_id = reference_meta["checkpoint_id"]
     tokenizer_hash = tokenizer_sha256(tokenizer)
+    # Exclude turns requiring reference assistant history from paired prefixes.
+    cases = [case for case in cases if all(m["role"] != "assistant" for m in case["messages"])]
+    if not cases:
+        raise ValueError("No independent prompts for precision comparison")
     prompts = [tokenizer.render_for_completion({
-        "messages": [*case["messages"], {"role": "assistant", "content": case["answer"]}],
+        "messages": [*case["messages"], {"role": "assistant", "content": ""}],
     }, max_tokens=None) for case in cases]
     prompt_hashes = [hashlib.sha256(json.dumps(
         prompt, separators=(",", ":"),
@@ -325,7 +332,7 @@ def run(args: argparse.Namespace) -> dict:
                     inspect.getfile(type(tokenizer).render_for_completion)),
                 "scorer_sha256": sha256_file(inspect.getfile(score_case)),
                 "scoring_rules_version": SCORING_RULES_VERSION,
-                "history": "gold", "tools": "off",
+                "history": "independent", "tools": "off",
                 "generation": {"temperature": 0.0, "top_k": None, "seed": 42,
                                "max_new_tokens": paired_max_new_tokens,
                                "stop": "assistant_end_or_bos_or_length"},
@@ -353,7 +360,7 @@ def run(args: argparse.Namespace) -> dict:
         "selected_case_ids": [case["id"] for case in cases],
         "reference": {"compute_dtype": "float32", "strict_fp32": True,
                       "device": str(device), "attention_backend": reference_backend},
-        "protocol": {"prefix": "fixed_eval gold-history assistant prefix; one next-token position per case",
+        "protocol": {"prefix": "fixed_eval independent assistant prefix; one next-token position per case",
                      "top_k": args.top_k, "small_reference_margin_logit": args.small_margin,
                      "kl_direction": "KL(reference FP32 || candidate) over full vocabulary",
                      "tie_break": "ascending token ID",
@@ -450,7 +457,7 @@ def main(argv=None) -> int:
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--small-margin", type=float, default=0.1)
     parser.add_argument("--paired-max-new-tokens", type=int, default=0,
-                        help="also compare greedy gold-history answers, answer BPB, latency and peak memory")
+                        help="also compare greedy independent answers, answer BPB, latency and peak memory")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)

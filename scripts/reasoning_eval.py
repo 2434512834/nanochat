@@ -93,6 +93,9 @@ def _score_response(case, response):
 
 
 def evaluate_cases(cases, engine, tokenizer, generation, *, history_mode="self", max_steps=None):
+    if history_mode != "self":
+        raise ValueError("gold history cannot be used for inference")
+    pending = []
     items = []
     assistant_end = tokenizer.encode_special("<|assistant_end|>")
     for group in _ordered_groups(cases):
@@ -120,8 +123,11 @@ def evaluate_cases(cases, engine, tokenizer, generation, *, history_mode="self",
                 user_text = case["messages"][-2]["content"]
                 prompt = tokenizer.render_next_turn(user_text, history_tokens=history_tokens)
             else:
-                # render_for_completion removes this gold final assistant turn.
-                prompt = tokenizer.render_for_completion({"messages": case["messages"]})
+                if len(case["messages"]) != 2:
+                    raise ValueError("unexpected reference history")
+                prompt = tokenizer.render_for_completion({"messages": [
+                    case["messages"][-2], {"role": "assistant", "content": ""}
+                ]})
             item["prompt_tokens"] = len(prompt)
             item["prompt_sha256"] = hashlib.sha256(json.dumps(prompt, separators=(",", ":")).encode("ascii")).hexdigest()
             try:
@@ -145,7 +151,10 @@ def evaluate_cases(cases, engine, tokenizer, generation, *, history_mode="self",
             history_tokens = [*prompt, *response.history_token_ids, assistant_end]
             if started is not None:
                 item.update(first_token_seconds=first_token, generation_seconds=perf_counter() - started)
-            items.append({**item, **_score_response(case, response)})
+            pending.append((case, response, item))
+            items.append(item)
+    for case, response, item in pending:
+        item.update(_score_response(case, response))
     return items
 
 
@@ -259,7 +268,7 @@ def main(argv=None):
     parser.add_argument("--split", choices=("dev", "test", "seen"), default="dev",
                         help="seen is a diagnostic over the arithmetic training rows")
     parser.add_argument("--mode", choices=("chat", "direct", "steps"), help="Evaluate only this output mode")
-    parser.add_argument("--history", choices=("self", "gold"), default="self")
+    parser.add_argument("--history", choices=("self",), default="self")
     parser.add_argument("--model-tag", required=True)
     parser.add_argument("--step", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -282,7 +291,7 @@ def main(argv=None):
         generation = resolve_generation_config(args, defaults=FIXED_EVAL_GENERATION_DEFAULTS)
         manifest_sha = args.corpus_manifest_sha256 or sha256_file(args.corpus_dir / "manifest.json")
         corpus_split = "train" if args.split == "seen" else args.split
-        cases = load_split(args.corpus_dir, corpus_split, expected_manifest_sha256=manifest_sha)
+        cases = load_split(args.corpus_dir, corpus_split, expected_manifest_sha256=manifest_sha, check_teacher=False)
         if args.split == "seen" and (generation.enable_tools or any("arithmetic_arm" not in row for row in cases)):
             raise ValueError("seen evaluation is restricted to tool-free arithmetic diagnostics")
         if args.mode is not None:
@@ -303,6 +312,7 @@ def main(argv=None):
         context_policy = resolve_context_policy(model.config, meta)
         engine = Engine(model, tokenizer, context_policy)
         items = evaluate_cases(cases, engine, tokenizer, generation, history_mode=args.history, max_steps=args.max_steps)
+        load_split(args.corpus_dir, corpus_split, expected_manifest_sha256=manifest_sha)
         protocol = fingerprint_protocol(
             suite_sha256=suite_sha, tokenizer_sha256=tokenizer_sha256(tokenizer), checkpoint_id=meta["checkpoint_id"],
             settings={"chat_protocol": chat_protocol_record(), "verifier_version": VERIFIER_VERSION,

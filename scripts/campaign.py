@@ -174,7 +174,9 @@ def main(argv=None):
     for name in ("next", "find-base-report", "record-eval", "accept", "spent-for-sft"):
         command = commands.add_parser(name)
         command.add_argument("--run-dir", type=Path, required=True)
-        if name == "find-base-report":
+        if name == "accept":
+            command.add_argument("--require-quality", action="store_true")
+        elif name == "find-base-report":
             command.add_argument("--split", default="test")
         elif name == "record-eval":
             command.add_argument("--stage", choices=("base_eval", "sft_eval"), required=True)
@@ -234,6 +236,8 @@ def main(argv=None):
                 campaign.load()
                 accepted = campaign.accept()
                 print(campaign.root / "acceptance.json")
+                if args.require_quality and accepted["quality_passed"] is not True:
+                    parser.exit(3, "campaign: formal quality was not established\n")
                 if (not accepted["resumable"] or not accepted["inferable"]
                         or accepted["quality_passed"] is False):
                     parser.exit(3, "campaign: acceptance gate failed; inspect acceptance.json\n")

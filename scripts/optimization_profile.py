@@ -21,6 +21,23 @@ from typing import Callable
 import torch
 
 
+def add_stage_budget(parser):
+    parser.add_argument("--gpu-budget-hours", type=float)
+    parser.add_argument("--budget-spent-gpu-hours", type=float, default=0.)
+    parser.add_argument("--budget-reserve-seconds", type=float, default=300.)
+    parser.add_argument("--budget-expected-step-seconds", type=float, default=0.)
+
+
+def stage_budget(args, world_size):
+    if args.gpu_budget_hours is None:
+        return None
+    guard = BudgetGuard(args.gpu_budget_hours * 3600, gpu_count=world_size,
+                        spent_gpu_seconds=args.budget_spent_gpu_hours * 3600,
+                        reserve_seconds=args.budget_reserve_seconds)
+    guard.can_start_step(args.budget_expected_step_seconds)
+    return guard
+
+
 class BudgetGuard:
     """Decide whether another complete optimizer step fits the campaign cap.
 

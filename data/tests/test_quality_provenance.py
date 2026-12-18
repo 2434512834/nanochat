@@ -346,3 +346,27 @@ def test_quality_review_is_stratified_and_requires_human_labels(tmp_path):
     first.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     with pytest.raises(ValueError, match="should_keep"):
         summarize_quality_review_labels(first)
+
+
+def test_lccc_manifest_integrity(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    files = {s: s + ".json" for s in ("train", "val", "test")}
+    for split, name in files.items():
+        (raw / name).write_text(json.dumps([[split, "你好"], ["共同", "再见"]]))
+    config = dict(datasets=[dict(name="lccc", path="raw", record_type="dialogue_turns",
+                                 split_files=files, duplicate_policy="drop")])
+    [manifest] = convert_datasets(config, tmp_path, tmp_path / "out", preserve_turns=True)
+    dataset = tmp_path / "out/lccc"
+    path = dataset / "manifest.json"
+    assert verify_manifest(dataset, reject_cross_split=True)["verified_shards"] == 3
+    shards = manifest["splits"]["train"]["shards"]
+    shards.append(shards[0])
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Duplicate or misplaced"):
+        verify_manifest(dataset)
+    shards.pop()
+    manifest["quality_report"]["exact_duplicates"]["cross_split"] = 0
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="quality_report differs"):
+        verify_manifest(dataset)

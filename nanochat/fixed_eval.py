@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from data.parquet.quality import sha256_file
 from nanochat.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES, length_bucket
 from nanochat.assistant_response import AssistantResponseParser
 
@@ -33,7 +34,7 @@ _SLICES = {"fixed", "unseen"}
 SCORING_RULES_VERSION = 3
 SCORING_RULES = {
     "legacy_exact_v1", "legacy_numeric_last_v1", "literal_v2",
-    "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2",
+    "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2", "json_object_v1",
 }
 _LEGACY_RULES = {"exact": "legacy_exact_v1", "numeric_last": "legacy_numeric_last_v1"}
 _DECIMAL_LITERAL = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
@@ -101,14 +102,6 @@ def collect_generation(engine, prompt: list[int], tokenizer, *, max_tokens: int,
         "token_provenance": [asdict(event) for event in response.provenance],
         "tool_events": [asdict(event) for event in response.tool_results],
     }
-
-
-def sha256_file(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _valid_sha256(value) -> bool:
@@ -191,6 +184,8 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                     raise ValueError(f"Suite line {line_number}: invalid numeric answer") from error
                 if not number.is_finite():
                     raise ValueError(f"Suite line {line_number}: invalid numeric answer")
+            if rule == "json_object_v1" and _canonical_object(case["answer"]) is None:
+                raise ValueError(f"Suite line {line_number}: invalid json_object_v1 answer")
             if rule == "decimal_literal_v2" and _decimal_literal_value(case["answer"]) is None:
                 raise ValueError(f"Suite line {line_number}: invalid decimal_literal_v2 answer")
             _validate_messages(case.get("messages"), line_number)
@@ -411,6 +406,22 @@ def _decimal_literal_value(value: str) -> Decimal | None:
         return None
 
 
+def _canonical_object(text):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    try:
+        value = json.loads(text, object_pairs_hook=unique)
+        if isinstance(value, dict):
+            return json.dumps(value, sort_keys=True, allow_nan=False)
+    except (ValueError, RecursionError):
+        return None
+    return None
+
+
 def score_case(case: dict, completion: str) -> dict:
     """Return raw equality and a declared, versioned task-rule judgment."""
     answer = case["answer"]
@@ -420,6 +431,9 @@ def score_case(case: dict, completion: str) -> dict:
     strict = answer == completion
     if rule == "literal_v2":
         normalized = strict
+    elif rule == "json_object_v1":
+        expected = _canonical_object(answer)
+        normalized = expected is not None and expected == _canonical_object(completion)
     elif rule in ("legacy_exact_v1", "nfc_trim_v2"):
         normalized = (unicodedata.normalize("NFC", answer).strip()
                       == unicodedata.normalize("NFC", completion).strip())
