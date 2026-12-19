@@ -10,7 +10,7 @@ import random
 import torch
 import torch.nn.functional as F
 
-from nanochat.stage_prefetch import batches, pair_tensors
+from nanochat.stage_prefetch import batches, pair_plan
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
 from nanochat.stage_objectives import dpo_margin_loss
@@ -191,7 +191,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
             pool = replay if rng.random() < a.replay_ratio else train
             examples, ref = rng.choice(pool)
             length = sum(t != -1 for t in examples[0][1])
-            yield (index, ref, length), pair_tensors(examples)
+            yield (index, ref, length), pair_plan(examples)
 
     for (step, ref, length), tensors in batches(train_batches(), device):
         check_budget()

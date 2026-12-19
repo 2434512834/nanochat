@@ -4,11 +4,17 @@ from threading import Condition, Event, Thread, current_thread
 from contextlib import nullcontext
 import os
 
+import numpy as np
 import torch
 from torch.utils._pytree import tree_map_only
 
+from .prefetch import SUPPORTED
+from .prefetch_worker import Matrix, Supervised, arrays
+
 
 def depth(device):
+    if SUPPORTED and torch.device(device).type == "cuda" and "NANOCHAT_PREFETCH_BATCHES" not in os.environ:
+        return -1  # Linux automatic byte budget, no fixed item count.
     default = 8 if torch.device(device).type == "cuda" else 0
     n = int(os.environ.get("NANOCHAT_PREFETCH_BATCHES", default))
     if not 0 <= n <= 256:
@@ -28,11 +34,8 @@ def _produce(source, device, pending, condition, stopped):
                 item = next(source, None)
                 if item is None:
                     return
-                metadata, tensors = item
-                if device.type == "cuda" and tensors is not None:
-                    tensors = tree_map_only(torch.Tensor, lambda t: t.pin_memory(), tensors)
                 with condition:
-                    pending.append((metadata, tensors))
+                    pending.append(item)
                     condition.notify()
     finally:
         if hasattr(source, "close"):
@@ -42,6 +45,10 @@ def _produce(source, device, pending, condition, stopped):
 def _ordered(source, slots, device):
     if not slots:
         yield from source
+        return
+    if SUPPORTED:
+        from .stage_ring import ordered
+        yield from ordered(source, max(0, slots))
         return
     # A full deque must never silently evict a batch. Exactly one writer
     # checks for a free slot before advancing the dataset.
@@ -91,8 +98,6 @@ class Transfer:
 
     def stage(self, tensors):
         """Stage data that depends on the current policy or replay decision."""
-        if self.stream is not None:
-            tensors = tree_map_only(torch.Tensor, lambda t: t.pin_memory(), tensors)
         return self(tensors)
 
     def __call__(self, tensors):
@@ -102,7 +107,7 @@ class Transfer:
             return tree_map_only(torch.Tensor, lambda t: t.to(self.device), tensors)
         consumer = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self.stream):
-            tensors = tree_map_only(torch.Tensor, lambda t: t.to(self.device, non_blocking=True), tensors)
+            tensors = tree_map_only(torch.Tensor, lambda t: t.pin_memory().to(self.device, non_blocking=True), tensors)
         consumer.wait_stream(self.stream)
         tree_map_only(torch.Tensor, lambda t: t.record_stream(consumer), tensors)
         return tensors
@@ -112,7 +117,8 @@ def batches(source, device, *, region=nullcontext):
     """Yield host metadata and device tensors. Packing time here measures consumer wait."""
     device = torch.device(device)
     transfer = Transfer(device)
-    iterator = _ordered(source, depth(device), device)
+    slots = depth(device)
+    iterator = _ordered(source, slots, device)
     try:
         while True:
             with region("nanochat.data.packing"):
@@ -121,10 +127,16 @@ def batches(source, device, *, region=nullcontext):
                 return
             metadata, tensors = item
             with region("nanochat.data.h2d"):
+                if not (slots and SUPPORTED):
+                    tensors = tree_map_only(np.ndarray, torch.from_numpy, arrays(tensors))
                 result = transfer(tensors)
             yield metadata, result
     finally:
         iterator.close()
+
+
+def pair_plan(example):
+    return tuple((Matrix([ids]), Matrix([labels])) for ids, labels in example)
 
 
 def pair_tensors(example):

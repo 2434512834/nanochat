@@ -1,0 +1,27 @@
+{
+  "prompt": "Update the virtual file paging helper in nanochat/agent to allow count=100 while rejecting count=101. Update its error message too. Each turn return a JSON object with tool and its parameters. Tools: list(prefix,start,count), repo_search(query,prefix), read(path,start,count), edit(path,old,new), repo_test, finish. Lines are zero-based. Pass repo_test before finish.",
+  "environment": {
+    "tools": ["list", "repo_search", "read", "edit", "repo_test"],
+    "editable": ["nanochat/agent/tools.py"],
+    "build": {
+      "argv": ["python3", "-B", "-c", "from nanochat.agent.tools import page; print(len(page({'count':100},list(range(200)))['data']))"],
+      "expected": "100"
+    },
+    "goal": {
+      "required": ["edit","repo_test"],
+      "build": {
+        "argv": ["python3", "-B", "-c", "from nanochat.agent.tools import page\nassert page({'start':5,'count':99},list(range(130)))['data']==list(range(5,104))\ntry: page({'count':101},[])\nexcept ValueError as e: print(str(e))"],
+        "expected": "Use start >= 0 and count in [1,100]"
+      }
+    }
+  },
+  "actions": [
+    {"tool":"repo_search","query":"def page(","prefix":"nanochat/agent/"},
+    {"tool":"read","path":"nanochat/agent/tools.py","start":30,"count":6},
+    {"tool":"repo_test"},
+    {"tool":"edit","path":"nanochat/agent/tools.py","old":"1 <= count <= 64","new":"1 <= count <= 100"},
+    {"tool":"edit","path":"nanochat/agent/tools.py","old":"count in [1,64]","new":"count in [1,100]"},
+    {"tool":"repo_test"},
+    {"tool":"finish"}
+  ]
+}

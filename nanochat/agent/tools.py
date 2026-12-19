@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from . import database, sandbox
 
 TOOLS = {"list", "read", "write", "edit", "move", "delete", "python", "test",
-         "stats", "document", "search", "sql", "project_test", "repo_test"}
+         "stats", "document", "search", "sql", "project_test", "repo_test", "repo_search"}
 
 
 def path(value):
@@ -45,6 +45,17 @@ class Workspace:
         self.tables = env.get("tables", {})
         self.public = env.get("public_tests", {})
 
+        self._sources = None
+
+    @property
+    def sources(self):
+        if not self.build or not self.build.get("bundle"):
+            raise ValueError("Expected a repository bundle")
+        if self._sources is None:
+            from .snapshot import Sources
+            self._sources = Sources(self.build)
+        return self._sources
+
     def project(self, suite, *, feedback=False):
         # Each function runs in a fresh sandbox. Only JSON values cross file boundaries.
         pipeline, tests = suite["pipeline"], suite["tests"]
@@ -60,6 +71,8 @@ class Workspace:
         return dict(passed=True, count=len(tests)) if feedback else True
 
     def handle(self, tool, a):
+        if tool == "repo_search":
+            return self.sources.search(self.files, a)
         if tool == "repo_test":
             from .repository import build
             return build(self.files, self.build)
@@ -67,36 +80,34 @@ class Workspace:
             return self.project(self.public["project"], feedback=True)
         if tool == "list":
             if self.build and self.build.get("bundle"):
-                from .repository import bundle_mount
-                from pathlib import Path
-                fixed = Path(bundle_mount(self.build,self.files)[1])/"project"
                 prefix = a.get("prefix","")
-                names = set(self.files)
-                names.update(p.relative_to(fixed).as_posix() for p in fixed.rglob("*") if p.is_file())
+                names = self.files.keys() | self.sources.index.keys()
                 return page(a,sorted(name for name in names if name.startswith(prefix)))
             return sorted(self.files)
         if tool in {"read", "write", "edit", "move", "delete", "python", "test"}:
             name = path(a["path"])
             if tool == "read":
                 if name not in self.files and self.build and self.build.get("bundle"):
-                    from .repository import bundle_mount
-                    from pathlib import Path
-                    source = Path(bundle_mount(self.build,self.files)[1])/"project"/name
-                    if not source.is_file() or source.stat().st_size > 2097152:
-                        raise ValueError("Missing or oversized repository source")
-                    try:
-                        return page(a,source.read_text(encoding="utf8").splitlines())
-                    except UnicodeDecodeError:
-                        raise ValueError("Expected a UTF-8 source file") from None
+                    return page(a, self.sources.text(name).splitlines())
                 return page(a, self.files[name].splitlines())
             if tool == "python":
                 return sandbox.run_function(self.files[name], a["function"], a.get("args", []))
             if tool == "test":
                 return sandbox.run_tests(self.files[name], self.public[name], feedback=True)
-            if self.build is not None and (name not in self.editable or
+            updated = self.files.copy()
+            if self.build and "overlay" in self.build:
+                from .repository import permitted
+                from .snapshot import safe
+                if tool not in {"edit", "write"} or not permitted(safe(name), self.editable):
+                    raise ValueError("Read-only repository file")
+                if name in self.sources.index and name not in updated:
+                    updated[name] = self.sources.text(name)
+                elif any(p in self.sources.index for p in map(str, PurePosixPath(name).parents)) or any(
+                        k.startswith(name+"/") for k in self.sources.index):
+                    raise ValueError("File and directory conflict")
+            elif self.build is not None and (name not in self.editable or
                     (tool == "move" and path(a["to"]) not in self.editable)):
                 raise ValueError("Read-only repository file")
-            updated = self.files.copy()
             if tool == "write":
                 updated[name] = a["text"]
             elif tool == "edit":

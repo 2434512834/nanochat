@@ -33,8 +33,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("root", "spec", "output"):
         parser.add_argument(field, type=Path)
+    parser.add_argument("--git-ref", help="Package a committed tree in NANOCHAT_BUILD_BUNDLES")
     args = parser.parse_args()
-    row = package(args.root, json.loads(args.spec.read_bytes()))
+    spec = json.loads(args.spec.read_bytes())
+    if args.git_ref:
+        from nanochat.agent.snapshot import package_git
+        row = package_git(args.root, spec, args.git_ref)
+    else:
+        row = package(args.root, spec)
     with args.output.open("x", encoding="utf8") as stream:
         print(json.dumps(row, ensure_ascii=False), file=stream)
 

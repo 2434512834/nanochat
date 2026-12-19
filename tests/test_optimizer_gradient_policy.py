@@ -32,6 +32,54 @@ def _make_optimizer(rank):
     return optimizer, [small, large, *muon]
 
 
+@pytest.mark.parametrize("steps", [0, -1, 6, 8, True, 3.0, None])
+def test_muon_rejects_invalid_steps_before_update(steps):
+    optimizer, params = _make_optimizer(0)
+    saved = optimizer.state_dict()
+    saved["param_groups"][-1]["ns_steps"] = steps
+    with pytest.raises(ValueError, match="ns_steps"):
+        optimizer.load_state_dict(saved)
+    assert optimizer.param_groups[-1]["ns_steps"] == 5
+    optimizer.param_groups[-1]["ns_steps"] = steps
+    with pytest.raises(ValueError, match="ns_steps"):
+        MuonAdamW(optimizer.param_groups)
+    with pytest.raises(ValueError, match="ns_steps"):
+        optimizer.step()
+    assert not optimizer.state
+    assert all(torch.count_nonzero(p) == 0 for p in params)
+
+
+def test_muon_restore_requires_explicit_steps_change():
+    optimizer, params = _make_optimizer(0)
+    buffer = torch.ones(3, 2, 2)
+    optimizer.state[params[2]]["momentum_buffer"] = buffer
+    source, _ = _make_optimizer(0)
+    saved = source.state_dict()
+    saved["param_groups"][0]["lr"] = 0.5
+    saved["param_groups"][-1]["ns_steps"] = 3
+    with pytest.raises(ValueError, match="group 2 ns_steps mismatch: checkpoint=3, current=5"):
+        optimizer.load_state_dict(saved, allow_muon_precision_change=True)
+    assert optimizer.param_groups[0]["lr"] == 0.01
+    assert optimizer.param_groups[-1]["ns_steps"] == 5
+    assert optimizer.state[params[2]]["momentum_buffer"] is buffer
+    optimizer.load_state_dict(saved, allow_muon_ns_steps_change=True)
+    assert optimizer.param_groups[-1]["ns_steps"] == 3
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_muon_restore_steps_override_still_validates(missing):
+    optimizer, _ = _make_optimizer(0)
+    saved = optimizer.state_dict()
+    group = saved["param_groups"][-1]
+    if missing:
+        del group["ns_steps"]
+    else:
+        group["ns_steps"] = 8
+    with pytest.raises(ValueError, match="group 2.*ns_steps"):
+        optimizer.load_state_dict(saved, allow_muon_ns_steps_change=True)
+    assert optimizer.param_groups[-1]["ns_steps"] == 5
+
+
 def _without_fused_updates(optimizer, monkeypatch):
     """Capture update inputs after clipping, avoiding CPU compiler warmup."""
     captured = []

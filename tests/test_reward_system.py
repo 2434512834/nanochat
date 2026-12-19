@@ -78,10 +78,22 @@ def test_dapo_update(tmp_path, monkeypatch, adaptive):
     replies = iter(["3","0","0","1+1","0","2","1","2"])
     stop = tok.encode_special("<|assistant_end|>")
     monkeypatch.setattr(GPT, "generate", lambda *a, **kw: iter(tok.encode(next(replies)) + [stop]))
-    from types import SimpleNamespace
+
+    class StopAfterUpdate:
+        polls = iter([False, True])  # first poll precedes the update
+
+        @property
+        def requested(self):
+            return next(self.polls)
+
+        def install(self):
+            pass
+
+        def restore(self):
+            pass
+
     with monkeypatch.context() as interrupt:
-        interrupt.setattr("scripts.stage_train.StopSignals", lambda: SimpleNamespace(
-            requested=True, install=lambda:None, restore=lambda:None))
+        interrupt.setattr("scripts.stage_train.StopSignals", StopAfterUpdate)
         with pytest.raises(SystemExit) as stopped:
             main("rlvr")
         assert stopped.value.code == 130

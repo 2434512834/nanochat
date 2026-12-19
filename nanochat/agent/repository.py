@@ -9,7 +9,11 @@ import tempfile
 from .sandbox import check_runtime
 
 
-def bundle_digest(root):
+def permitted(name, scope):
+    return any(name == p or name.startswith(p + "/") for p in scope)
+
+
+def bundle_digest(root, index=None):
     """Hash a curated plain-file tree, including executable bits."""
     digest = hashlib.sha256()
     for item in sorted(root.rglob("*")):
@@ -26,10 +30,12 @@ def bundle_digest(root):
             for chunk in iter(lambda: stream.read(1024*1024), b""):
                 contents.update(chunk)
             digest.update(contents.digest())
+            if index is not None and item.is_relative_to(root/"project"):
+                index[item.relative_to(root/"project").as_posix()] = (stream.tell(), contents.digest())
     return digest.hexdigest()
 
 
-def bundle_mount(spec, files):
+def bundle_mount(spec, files, *, index=None):
     key = spec.get("bundle")
     if key is None:
         return []
@@ -37,11 +43,16 @@ def bundle_mount(spec, files):
         raise ValueError("Expected bundle SHA-256")
     store = Path(os.environ["NANOCHAT_BUILD_BUNDLES"]).resolve(strict=True)
     root = store/key
-    if root.is_symlink() or not root.is_dir() or bundle_digest(root) != key:
+    if root.is_symlink() or not root.is_dir() or bundle_digest(root, index) != key:
         raise ValueError("Missing or modified build bundle")
     for name in files:
         project = root/"project"
         dest = project/name
+        if "overlay" in spec:
+            if not permitted(name, spec["overlay"]) or dest.is_dir():
+                raise ValueError("Outside editable scope")
+            if dest.is_file():
+                continue
         if dest.exists() or any(p.is_file() for p in dest.parents if p.is_relative_to(project)):
             raise ValueError("Keep editable sources outside the immutable bundle")
     return ["--ro-bind",str(root),"/bundle"]

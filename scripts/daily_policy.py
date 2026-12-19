@@ -20,13 +20,13 @@ def _scores(model, sequences, batch):
     device = next(model.parameters()).device
     if batch < 1 or max(len(ids) - 1 for ids, _ in sequences) > model.config.sequence_len:
         raise ValueError("invalid daily classification batch or context")
-    from nanochat.stage_prefetch import batches
+    from nanochat.stage_prefetch import Matrix, batches
 
     def padded():
         for offset in range(0, len(sequences), batch):
             group = sequences[offset:offset + batch]
             width = max(len(ids) for ids, _ in group)
-            yield group, torch.tensor([ids + [0] * (width - len(ids)) for ids, _ in group])
+            yield group, Matrix([ids + [0] * (width - len(ids)) for ids, _ in group])
 
     for group, tokens in batches(padded(), device):
         logits = model(tokens[:, :-1].contiguous())

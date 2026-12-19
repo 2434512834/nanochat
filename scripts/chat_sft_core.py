@@ -375,7 +375,7 @@ class PackedBatch:
 
 def training_batches(packer, device, *, isolate, track_regions, region=nullcontext):
     """Pack speculatively, committing only the state of a consumed batch."""
-    from nanochat.stage_prefetch import batches
+    from nanochat.stage_prefetch import Supervised, batches
 
     def prepare():
         producer = copy(packer)
@@ -390,20 +390,21 @@ def training_batches(packer, device, *, isolate, track_regions, region=nullconte
                 producer.packed_counts = Counter()
                 producer.rejected = Counter()
                 producer.rejection_records = []
+                # Retained examples have immutable contents and unique (epoch, index) keys.
+                # Refer to the previous consumer buffer instead of sending all tokens again.
+                previous = {entry[:2]: i for i, entry in enumerate(producer.buffer)}
                 packed = next(producer, None)
-                snapshot = copy(producer)
-                snapshot.buffer = list(producer.buffer)
+                # Never serialize the dataset, callbacks, SQLite reader or full epoch permutation.
+                snapshot = {k: v for k, v in vars(producer).items() if k not in
+                            {"dataset", "render", "source_info", "prepared_examples", "_local_order", "data_binding"}}
+                snapshot["buffer"] = [previous.get(entry[:2], entry) for entry in producer.buffer]
                 if packed is None:
-                    # The tail may contain only rejected conversations.
                     yield (snapshot, None), None
                     return
-                ids = torch.tensor(packed.rows, dtype=torch.long)
-                targets = ids[:, 1:].contiguous().clone()
-                targets.masked_fill_(~torch.tensor(packed.masks, dtype=torch.bool)[:, 1:], -1)
-                docs = torch.tensor(packed.document_ids, dtype=torch.int32)[:, :-1].contiguous() if isolate else None
-                regions = torch.tensor(packed.region_ids, dtype=torch.long)[:, 1:].contiguous() if track_regions else None
                 exposures = tuple(zip(packed.epoch_ids, packed.item_ids, packed.item_target_counts))
-                yield (snapshot, exposures), (ids[:, :-1].int().contiguous(), targets, docs, regions)
+                yield (snapshot, exposures), Supervised(
+                    packed.rows, packed.masks, packed.document_ids if isolate else None,
+                    packed.region_ids if track_regions else None)
         finally:
             if store is not None:
                 producer.prepared_examples.close()
@@ -411,13 +412,18 @@ def training_batches(packer, device, *, isolate, track_regions, region=nullconte
     stream = batches(prepare(), device, region=region)
     try:
         for (snapshot, exposures), tensors in stream:
-            for key, value in vars(snapshot).items():
+            epoch = packer.epoch
+            for key, value in snapshot.items():
                 if key in ("read_counts", "packed_counts", "rejected"):
                     getattr(packer, key).update(value)
                 elif key == "rejection_records":
                     packer.rejection_records.extend(value)
-                elif key != "prepared_examples":
+                elif key == "buffer":
+                    packer.buffer = [packer.buffer[v] if isinstance(v, int) else v for v in value]
+                else:
                     setattr(packer, key, value)
+            if packer.repeat and packer.epoch != epoch:
+                packer._local_order = packer._make_local_order()
             if tensors is None:
                 return
             inputs, targets, docs, regions = tensors

@@ -189,10 +189,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         kl_sum = torch.zeros((), device=device, dtype=torch.float64)
         if joint and beta:
             by_task = {n:[torch.zeros_like(kl_sum),0] for n in joint.names}
-        from nanochat.stage_prefetch import batches, pair_tensors
+        from nanochat.stage_prefetch import batches, pair_plan
         # Only stage the current policy's sampled trajectories. Old and reference
         # log probabilities already live on the device and stay outside the queue.
-        source = ((index, pair_tensors([record[0]])[0]) for index, record in enumerate(records))
+        source = ((index, pair_plan([record[0]])[0]) for index, record in enumerate(records))
         for index, seq in batches(source, device):
             _, adv, old, ref, task = records[index]
             logps = token_logps(model, seq, device)

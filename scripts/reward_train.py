@@ -42,12 +42,13 @@ def examples(row, kind):
 
 
 def _feature_inputs(tok, rows, kind, length):
+    from nanochat.stage_prefetch import Matrix
     for row in rows:
         if kind == "quality":
             tokens = tok.encode(required_text(row["text"], "text"))
             if not tokens or len(tokens) > length or type(row["label"]) not in (int, bool) or row["label"] not in (0, 1):
                 raise ValueError("Need a nonempty in-context document and binary quality label")
-            yield (row["label"], None), [torch.tensor([tokens], dtype=torch.long)]
+            yield (row["label"], None), [Matrix([tokens])]
             continue
         user = {"role": "user", "content": required_text(row["prompt"], "prompt")}
         for replies, label in examples(row, kind):
@@ -57,7 +58,7 @@ def _feature_inputs(tok, rows, kind, length):
             for reply in replies:
                 ids, mask = tok.render_conversation({"messages": [user, {"role": "assistant", "content": reply}]})
                 starts.append(mask.index(1))
-                inputs.append(torch.tensor([ids], dtype=torch.long))
+                inputs.append(Matrix([ids]))
             yield (label, starts), inputs
 
 

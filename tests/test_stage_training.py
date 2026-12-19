@@ -124,7 +124,14 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
         if storage == "disk":
             from scripts.optimization_profile import BudgetGuard
             decisions = iter([True, True, False])
-            stop_patch.setattr(BudgetGuard, "can_start_step", lambda *_: next(decisions))
+
+            def can_start_step(*_):
+                allowed = next(decisions)
+                if not allowed:
+                    assert find_last_step(resumed, purpose="resume") == 1
+                return allowed
+
+            stop_patch.setattr(BudgetGuard, "can_start_step", can_start_step)
             stop_patch.setattr(stage_train, "checkpoint_timer_due_on_primary",
                                lambda elapsed, interval, **kwargs: interval == 5)
             stop_patch.setattr(sys, "argv", sys.argv + [

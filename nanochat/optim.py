@@ -110,6 +110,13 @@ polar_express_coeffs = [
 ]
 
 
+def _ns_steps_error(steps):
+    limit = len(polar_express_coeffs)
+    if type(steps) is not int or not 1 <= steps <= limit:
+        return f"Muon ns_steps must be an integer in [1, {limit}], got {steps!r}"
+    return None
+
+
 @torch.compile(dynamic=False, fullgraph=True)
 def muon_step_fused(
     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
@@ -130,6 +137,8 @@ def muon_step_fused(
     Some of the constants are 0-D CPU tensors to avoid recompilation when values change.
     """
 
+    if error := _ns_steps_error(ns_steps):
+        raise ValueError(error)
     # Nesterov momentum
     momentum = momentum_t.to(stacked_grads.dtype)
     momentum_buffer.lerp_(stacked_grads, 1 - momentum)
@@ -276,6 +285,9 @@ class MuonAdamW(torch.optim.Optimizer):
     """
     def __init__(self, param_groups: list[dict]):
         for group in param_groups:
+            if group["kind"] == "muon":
+                if error := _ns_steps_error(group.get("ns_steps")):
+                    raise ValueError(error)
             if group["kind"] == "adamw" and group.get("state_dtype", "param") not in ("param", "float32"):
                 raise ValueError("AdamW state_dtype must be 'param' or 'float32'")
         super().__init__(param_groups, defaults={})
@@ -329,6 +341,8 @@ class MuonAdamW(torch.optim.Optimizer):
             if kind == "muon" and (first.ndim != 2 or not first.numel()):
                 local_error = local_error or "Muon optimizer groups require nonempty matrices"
                 continue
+            if kind == "muon":
+                local_error = local_error or _ns_steps_error(group.get("ns_steps"))
             dtype = first.dtype if kind == "muon" else torch.float32
             # The fused kernels take FP32 scalars. Muon then converts those
             # scalars to its parameter dtype after applying the matrix scaling.
@@ -455,7 +469,10 @@ class MuonAdamW(torch.optim.Optimizer):
             "clipped": coefficient < 1.0,
         }
 
-    def load_state_dict(self, state_dict: dict, *, allow_muon_precision_change: bool = False) -> None:
+    def load_state_dict(
+        self, state_dict: dict, *, allow_muon_precision_change: bool = False,
+        allow_muon_ns_steps_change: bool = False,
+    ) -> None:
         """Restore FP32 AdamW moments without PyTorch downcasting them to BF16.
 
         PyTorch 2.9 casts floating optimizer state to the parameter dtype while
@@ -466,6 +483,8 @@ class MuonAdamW(torch.optim.Optimizer):
 
         A warm start may change Muon's compute precision while reusing its
         momentum. Exact resumes must keep the saved compute policy.
+        Set allow_muon_ns_steps_change=True to adopt a different valid
+        iteration count from the checkpoint instead of rejecting the mismatch.
         """
         saved_groups = state_dict["param_groups"]
         if len(saved_groups) != len(self.param_groups):
@@ -477,10 +496,23 @@ class MuonAdamW(torch.optim.Optimizer):
             group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16) if group["kind"] == "muon" else None
             for group in self.param_groups
         ]
-        for current_group, saved_group in zip(self.param_groups, saved_groups):
+        for index, (current_group, saved_group) in enumerate(zip(self.param_groups, saved_groups)):
             if current_group["kind"] != saved_group.get("kind"):
                 raise ValueError("Optimizer parameter group kind does not match checkpoint")
             if current_group["kind"] == "muon":
+                if "ns_steps" not in saved_group:
+                    raise ValueError(f"Muon checkpoint group {index} is missing ns_steps")
+                saved_steps = saved_group["ns_steps"]
+                if error := _ns_steps_error(saved_steps):
+                    raise ValueError(f"Checkpoint group {index}: {error}")
+                current_steps = current_group.get("ns_steps")
+                if error := _ns_steps_error(current_steps):
+                    raise ValueError(f"Current group {index}: {error}")
+                if saved_steps != current_steps and not allow_muon_ns_steps_change:
+                    raise ValueError(
+                        f"Muon group {index} ns_steps mismatch: checkpoint={saved_steps}, current={current_steps}. "
+                        "Pass allow_muon_ns_steps_change=True to adopt the checkpoint value."
+                    )
                 current_bf16 = current_group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
                 saved_bf16 = saved_group.get("use_bf16", current_bf16)
                 if current_bf16 != saved_bf16 and not allow_muon_precision_change:

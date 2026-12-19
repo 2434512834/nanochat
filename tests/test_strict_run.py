@@ -1,0 +1,85 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from eval import strict_run as runner
+from eval import strict
+
+
+def prepare(folder, split, policy, selection=None):
+    folder.mkdir()
+    (folder/"A").mkdir()
+    for key in strict.REQUIRED:
+        path = runner.source(folder, key)
+        rows = []
+        for index in range(2):
+            prompt = f"{split} {key} {index}"
+            if key in strict.LOWER:
+                row = dict(text=prompt)
+            elif key in runner.EXTERNAL:
+                row = dict(prompt=prompt)
+            elif key in runner.CHOICE:
+                row = dict(question=prompt, options=["1", "2"], answer="A")
+            else:
+                row = dict(question=prompt, answer="1")
+            rows.append(row)
+        path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+        if key in runner.EXTERNAL:
+            scores = {runner.prompt_key(r["prompt"]).hex(): 1 for r in rows}
+            data = dict(scores=scores, metric=key, checkpoint_id="A", split=split,
+                        protocol=policy["metrics"][key]["protocol"], dataset_sha256=runner.sha256_file(path))
+            if selection:
+                data["selection_id"] = selection
+            strict.publish(folder/"A"/(key+".json"), data)
+    runner.pin(folder, split)
+
+
+def test_full_cycle(tmp_path, monkeypatch):
+    policy = strict.read(Path("eval/strict_policy.json"))
+    for rule in policy["metrics"].values():
+        rule["min_samples"] = 2
+    inventory = tmp_path/"training.sha256"
+    inventory.write_text("a"*64+"\n")
+    strict.publish(tmp_path/"training_candidates.json", dict(policy=policy, training_probes=["b"*64],
+                   candidates=[dict(dir="model", step=1, checkpoint_id="A")]))
+    dev, held = tmp_path/"dev", tmp_path/"held"
+    prepare(dev, "dev", policy)
+    monkeypatch.setattr(strict, "verify", lambda entry: None)
+    seen = []
+    monkeypatch.setattr(runner, "fixed", lambda k, *a: seen.append(k) or 1.)
+    monkeypatch.setattr(runner, "language", lambda *a: dict(total=2, validation_loss=1., bpb=.5))
+    out = tmp_path/"reports"
+    runner.run(tmp_path, dev, out, "dev", "cpu", check=True)
+    assert not out.exists() and not seen
+    runner.run(tmp_path, dev, out, "dev", "cpu")
+    assert set(seen) == runner.LOCAL and len(seen) == 11
+    selection = strict.select(tmp_path, out, inventory)
+    prepare(held, "final", policy, selection["selection_id"])
+    target = tmp_path/"final-reports"
+    path = held/"A"/"bfcl.json"
+    evidence = strict.read(path)
+    for invalid in (dict(evidence, selection_id="x"), dict(evidence, scores={}),
+                    dict(evidence, scores=dict.fromkeys(evidence["scores"], .5))):
+        strict.publish(path, invalid)
+        with pytest.raises(ValueError):
+            runner.run(tmp_path, held, target, "final", "cpu")
+        assert not target.exists() and len(seen) == 11
+    strict.publish(path, evidence)
+    runner.run(tmp_path, held, target, "final", "cpu")
+    assert len(strict.read(tmp_path/"final.json")["results"]) == 22
+    assert not (target/"A.json").exists()
+    assert (target/"A"/"scores.md").read_text().count("外部逐题评分") == 9
+    with pytest.raises(ValueError, match="closed"):
+        runner.run(tmp_path, held, target, "final", "cpu")
+
+
+def test_dataset_checks(tmp_path):
+    path = tmp_path/"gsm8k.jsonl"
+    path.write_text('{"question":"one","answer":"1"}\n'*2)
+    with pytest.raises(ValueError, match="Duplicate"):
+        runner.dataset(tmp_path, "gsm8k", runner.sha256_file(path), 2)
+    with pytest.raises(ValueError, match="changed"):
+        runner.dataset(tmp_path, "gsm8k", "a"*64, 2)
+    with pytest.raises(ValueError, match="Missing dataset"):
+        runner.pin(tmp_path, "dev")

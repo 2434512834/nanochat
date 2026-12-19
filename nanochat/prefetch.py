@@ -11,6 +11,7 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
 HEADER = struct.Struct("<Q")
+DIRECT = b"ncdirect"
 SUPPORTED = sys.platform == "linux" and all(
     hasattr(os, name) for name in ("memfd_create", "eventfd", "eventfd_read", "eventfd_write", "EFD_SEMAPHORE")
 )
@@ -48,6 +49,8 @@ def memory_limits():
 
 
 def ring_capacity(total, local_ranks):
+    if local_ranks < 1:
+        raise ValueError("Expected a positive local world size")
     return total * 4 // (5 * local_ranks)
 
 
@@ -63,6 +66,40 @@ class Ring:
         self.buf[:len(data) - first] = data[first:]
         self.pos = (self.pos + len(data)) % len(self.buf)
 
+    def frame_size(self, length):
+        # Whole pages can be returned to shmem as soon as a record is consumed.
+        size = HEADER.size + length
+        if len(self.buf) % mmap.PAGESIZE == 0:
+            return (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+        return size
+
+    def put(self, data):
+        start = self.pos
+        self.write(HEADER.pack(len(data)))
+        self.write(data)
+        self.pos = (start + self.frame_size(len(data))) % len(self.buf)
+
+    def pop(self):
+        start = self.pos
+        length, = HEADER.unpack(self.read(HEADER.size))
+        size = self.frame_size(length)
+        if size > len(self.buf):
+            raise RuntimeError("Corrupt prefetch frame")
+        data = self.read(length)
+        self.pos = (start + size) % len(self.buf)
+        self.discard(start, size)
+        return data, size
+
+    def discard(self, start, size):
+        # Reclaim complete pages only. Border pages may hold adjacent records.
+        page = mmap.PAGESIZE
+        first = min(size, len(self.buf) - start)
+        for offset, length in ((start, first), (0, size-first)):
+            lo = (offset + page - 1) // page * page
+            hi = (offset + length) // page * page
+            if hi > lo:
+                self.buf.madvise(mmap.MADV_REMOVE, lo, hi-lo)
+
     def read(self, size):
         if size > len(self.buf):
             raise RuntimeError("Corrupt prefetch record length")
@@ -74,7 +111,7 @@ class Ring:
 
 def _produce(fd, ready, released, count):
     # Only this parent process owns the anonymous descriptors and stdin pipe.
-    args, kwargs = pickle.load(sys.stdin.buffer)
+    args, kwargs, budget = pickle.load(sys.stdin.buffer)
     from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
     import torch
     torch.set_num_threads(1)
@@ -92,22 +129,44 @@ def _produce(fd, ready, released, count):
             # The CPU loader reuses its tensors. Freeze data AND pre-batch
             # replay state together before requesting the next batch.
             data = pickle.dumps((x.numpy(), y.numpy(), state, [d.numpy() for d in docs]), protocol=5)
-            needed = HEADER.size + len(data)
+            needed = ring.frame_size(len(data))
             if needed > size:
                 raise MemoryError(f"Batch requires {needed} bytes, ring holds {size}")
-            while free < needed or (pressure and free < size):
-                readable, _, _ = select.select([released, 0], [], [])
+            if needed > budget.rank_limit:
+                raise MemoryError(f"Batch requires {needed} bytes, exceeds rank budget")
+            direct = False
+            while True:
+                if select.select([released], [], [], 0)[0]:
+                    free += os.eventfd_read(released)
+                    budget.resize(size-free)
+                if free >= needed and not pressure and budget.resize(size-free+needed):
+                    break
+                if free == size:
+                    # A paused outer queue may hold the whole budget. Hand one
+                    # record straight to the reader, then wait for its ACK.
+                    direct = True
+                    output = sys.__stdout__.buffer
+                    output.write(DIRECT + HEADER.pack(len(data)))
+                    output.write(data)
+                    output.flush()
+                    if 0 in select.select([released, 0], [], [])[0]:
+                        return
+                    os.eventfd_read(released)
+                    break
+                readable, _, _ = select.select([released, 0], [], [], 0.05)
                 if 0 in readable:
                     return
-                free += os.eventfd_read(released)
-            if pressure:
-                # Avoid touching new pages indefinitely under memory pressure.
-                # All earlier batches have been copied out by the consumer.
-                mapping.madvise(mmap.MADV_REMOVE)
-            ring.write(HEADER.pack(len(data)))
-            ring.write(data)
-            free -= needed
-            os.eventfd_write(ready, 1)
+            if not direct:
+                ring.put(data)
+                free -= needed
+                os.eventfd_write(ready, 1)
+        # Keep the lease alive until the last buffered record has been copied out.
+        while free < size:
+            readable, _, _ = select.select([released, 0], [], [])
+            if 0 in readable:
+                return
+            free += os.eventfd_read(released)
+            budget.resize(size-free)
 
 
 def prefetch(*args, batches, capacity, **kwargs):
@@ -116,31 +175,44 @@ def prefetch(*args, batches, capacity, **kwargs):
     device = torch.device(kwargs["device"])
     kwargs["device"] = "cpu"
     transfer = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+    if capacity >= mmap.PAGESIZE:
+        capacity -= capacity % mmap.PAGESIZE
     with ExitStack() as stack:
         def own(fd):
             stack.callback(os.close, fd)
             return fd
 
+        from nanochat.prefetch_budget import Budget
+        # The consumer owns the lease even if the producer is killed mid-batch.
+        budget = stack.enter_context(Budget())
         fd = own(os.memfd_create("nanochat-batches"))
         os.ftruncate(fd, capacity)
         ring = Ring(stack.enter_context(mmap.mmap(fd, capacity)))
         ready = own(os.eventfd(0, os.EFD_SEMAPHORE))
         released = own(os.eventfd(0))
         cmd = [sys.executable, "-m", "nanochat.prefetch", *map(str, (fd, ready, released, batches))]
-        proc = subprocess.Popen(cmd, pass_fds=(fd, ready, released), stdin=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, pass_fds=(fd, ready, released, budget.fd, budget.lock), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, start_new_session=True,
                                 env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
         try:
-            pickle.dump((args, kwargs), proc.stdin, protocol=5)
+            pickle.dump((args, kwargs, budget), proc.stdin, protocol=5)
             proc.stdin.flush()
             for _ in range(batches):
                 readable, _, _ = select.select([ready, proc.stdout], [], [])
-                if ready not in readable and not select.select([ready], [], [], 0)[0]:
-                    raise RuntimeError(f"Prefetch process stopped: {proc.stdout.read().decode()}")
-                os.eventfd_read(ready)
-                length, = HEADER.unpack(ring.read(HEADER.size))
-                data = ring.read(length)
-                os.eventfd_write(released, HEADER.size + length)
+                if ready in readable or select.select([ready], [], [], 0)[0]:
+                    os.eventfd_read(ready)
+                    data, consumed = ring.pop()
+                    os.eventfd_write(released, consumed)
+                else:
+                    marker = proc.stdout.read(len(DIRECT))
+                    if marker != DIRECT:
+                        error = (marker + proc.stdout.read()).decode(errors="replace")
+                        raise RuntimeError(f"Prefetch process stopped: {error}")
+                    length, = HEADER.unpack(proc.stdout.read(HEADER.size))
+                    data = proc.stdout.read(length)
+                    if len(data) != length:
+                        raise RuntimeError("Incomplete prefetch handoff")
+                    os.eventfd_write(released, 1)
                 x, y, state, docs = pickle.loads(data)
                 x, y = torch.from_numpy(x), torch.from_numpy(y)
                 docs = [torch.from_numpy(d) for d in docs]

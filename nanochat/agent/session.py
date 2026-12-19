@@ -29,8 +29,16 @@ def validate_interactive(verifier, steps, env):
             raise ValueError("Required tools must be enabled")
         if "repo_test" in tools or "build" in goal or "build" in env:
             from .repository import command
+            overlay = env["build"].get("overlay")
+            if overlay != goal.get("build", {}).get("overlay"):
+                raise ValueError("Inconsistent editable scope")
+            if overlay is not None:
+                if not env["build"].get("bundle") or overlay != env["editable"] or env["files"]:
+                    raise ValueError("Invalid repository overlay")
+                for name in overlay:
+                    path(name)
             if ("repo_test" not in tools or not env.get("editable")
-                    or not set(env["editable"]) <= env["files"].keys()
+                    or (overlay is None and not set(env["editable"]) <= env["files"].keys())
                     or not isinstance(goal.get("build", {}).get("expected"), str)
                     or not goal["build"]["expected"].strip()):
                 raise ValueError("Missing editable files or hidden repository checks")
@@ -88,6 +96,10 @@ class Session:
             return False
         if "build" in goal:
             from .repository import build
+            if "overlay" in goal["build"] and not any(
+                    name not in space.sources.index or text != space.sources.text(name)
+                    for name, text in space.files.items()):
+                return False
             if not self.build_green or not build(space.files, goal["build"])["passed"]:
                 return False
         if "project" in goal and not space.project(goal["project"]):

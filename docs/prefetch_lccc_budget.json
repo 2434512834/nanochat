@@ -1,0 +1,27 @@
+{
+  "effective_bytes": 16685744128,
+  "budget_bytes": 13348595302,
+  "gpu": "NVIDIA GeForce RTX 4060 Ti",
+  "corpus": "LCCC-BASE",
+  "mode": "functional",
+  "rows": 2048,
+  "concurrent_reserved_bytes": [
+    2097152,
+    2097152,
+    16777216
+  ],
+  "base_batches": 64,
+  "offline_batches": 256,
+  "sft_batches": 96,
+  "sft_restart_at": 24,
+  "leases_after_close": [],
+  "sample_after_first_batch_seconds": 0.4,
+  "local_ranks": 1,
+  "checks": [
+    "Base input, target and replay state match synchronous loader",
+    "SFT input and full committed packer state match synchronous loader across restart",
+    "Offline inputs, targets and FIFO order match 2048 tokenized rows",
+    "Combined sampled reservations under shared budget",
+    "No active lease records for the training process after early close"
+  ]
+}

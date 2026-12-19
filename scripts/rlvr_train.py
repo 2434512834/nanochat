@@ -37,8 +37,8 @@ def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=Fals
 
 def backward_group(model, group, device, scale):
     # One update per sampled group, no stale-policy reuse. Free each graph immediately.
-    from nanochat.stage_prefetch import batches, pair_tensors
-    source = ((adv, pair_tensors([seq])[0]) for seq, adv in group if adv)
+    from nanochat.stage_prefetch import batches, pair_plan
+    source = ((adv, pair_plan([seq])[0]) for seq, adv in group if adv)
     for advantage, (inputs, targets) in batches(source, device):
         logits = model(inputs)
         loss = -completion_logps(logits, targets).sum() * advantage

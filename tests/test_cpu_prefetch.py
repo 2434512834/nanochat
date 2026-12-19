@@ -23,7 +23,7 @@ def test_ring_wraparound_and_rank_budget():
 @pytest.fixture
 def inputs(tmp_path):
     if not prefetch.SUPPORTED:
-        pytest.skip("Linux eventfd required")
+        pytest.skip("Linux Python with memfd_create and eventfd required")
     tokenizer = RustBPETokenizer(tiktoken.Encoding(
         "prefetch-bytes", pat_str=SPLIT_PATTERN,
         mergeable_ranks={bytes([i]): i for i in range(256)},

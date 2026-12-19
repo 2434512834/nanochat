@@ -45,3 +45,28 @@
 - Python 支持单函数和有限内建函数，不支持导入、属性访问、任意脚本或项目级 pytest。虚拟文件中的代码通过标准输入传入，模型不能访问宿主路径。数据库每次查询重新构建，写入语句被拒绝。
 - 文档和搜索只使用任务内资料，不联网。观察上限为 4096 个字符，还须适配模型上下文。文件、测试和资料均由数据集提供。
 - 旧版状态图和脚本式 agent_steps 继续可用。旧入口 scripts.agent_train、nanochat.rollout.trajectories、nanochat.rewards.sandbox 保留兼容导入。
+
+## Git 仓库任务
+
+在 WSL 使用 Git、bubblewrap 和已安装的离线工具链。以下例子针对 nanochat 历史提交，任务是修改分页上限并保留越界检查。仓库路径、受信任的构建指令和可写范围由任务提供者选择，模型只获得题面与工具反馈。
+
+```bash
+export NANOCHAT_BUILD_BUNDLES="$HOME/.cache/nanochat/build-bundles"
+out=$(mktemp -d)
+python -m scripts.repository_task . nanochat/agent/examples/git_repair.json "$out/task.jsonl" \
+  --git-ref 95d7fdf075ce04b5fae117cd1f9926d4681680e3
+python -m nanochat.agent "$out/task.jsonl" --replay \
+  --patch-dir "$out/reference" --report "$out/replay.json"
+python -m nanochat.agent "$out/task.jsonl" --source-dir checkpoints/cold --source-step 100 \
+  --device cuda --patch-dir "$out/model" --report "$out/model.json"
+```
+
+在对应基准提交的干净工作树中运行 `git apply --check "$out/model/00000.patch"` 检查通过任务导出的补丁。执行器不会自动应用补丁。报告的 mode 区分参考回放与模型推理，只有 model 能反映模型能力。输出路径须为新文件。执行日志含源码片段，应妥善保管。
+
+### 接入其他仓库
+
+- 将第一个参数换为本地仓库，指定 --git-ref HEAD 或固定提交。只导入提交中的普通文件，忽略工作区改动。默认导入全部，建议用任务顶层 include 数组列出审核过的文件或目录，例如 ["src", "tests", "Makefile"]。排除密钥、答案、任务定义和隐藏测试。拒绝符号链接、子模块、.git 和 .env 前缀路径。需要离线依赖时可在 environment.build.bundle 指定 scripts.build_bundle 安装的依赖包，不得含 project 目录。
+- environment.editable 指定快照中现有文件或目录，目录内允许创建文件。模型可用 list、read 和 repo_search 搜索只读区域，用 edit 或 write 修改授权范围。repo_search 使用区分大小写的字面量 query，可选 prefix 与从零开始的 start，每页至多 5 条，next 非空时可继续。行号从零起算。新快照不支持 move 或 delete。
+- environment.build 提供公开命令，environment.goal.build 提供独立验收命令和期望输出。测试在隔离临时目录中运行，修改后需重跑 repo_test，finish 时检查非空变更和隐藏测试。只有通过才导出补丁。对未知仓库应先审核内容和测试方式，隐藏命令与被测代码共享沙箱，不能保证对抗恶意作弊。
+- 自主推理可删除 actions。提供 actions 时打包器先验证参考动作，每个动作只允许一个 JSON 对象。长交互在推理时优先保留题面和最近完整的动作与观察，最小上下文仍需容纳题面、最近一轮和新回复。
+- 当前快照上限 1.5 GiB，构建临时目录 2 GiB，单次构建超时 150 秒。可搜索 UTF-8 源码单文件上限 2 MiB，修改层最多 2048 个文件、单文件 524288 字符、合计 8388608 字符。更大的项目可按子目录打包。快照按 SHA-256 存放，首次访问建立会话索引，后续读取复核单文件摘要，每次构建前复核整包。

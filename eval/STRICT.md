@@ -67,3 +67,55 @@ python -m eval.collect_dev outputs/strict-cycle parts reports/dev
 
 缺少项目时输出候选检查点的缺项清单并以状态码 2 退出。齐备后验证样本数、协议、检查点及训练集重叠，
 生成供 eval.strict select 使用的独立开发报告。此命令不启动外部评测器，不接收 final 报告。
+
+## 直接运行 22 项评测
+
+在独立评测环境中运行 `eval.strict_run`。它使用上面的训练清单与候选记录。13 项由本地模型测量，另外 9 项需提供专用评测器的逐题判定。这里的得分遵循项目协议，不能作为原基准排行榜认证。请在运行前确认题源、授权、划分、答案及评分方式。不得将训练探针或开发集改名当作最终测试。
+
+### 题集目录
+
+每个分区单独建目录。除两个共用 language.jsonl 的指标外，每项使用指标名加 .jsonl，每行一个 JSON 对象。按 strict_policy.json 的 min_samples 准备独立题目，使用原始题干做指纹，不拼接模板或答案。
+
+| 指标 | 输入字段与计分方式 |
+|---|---|
+| validation_loss、bpb | language.jsonl 每行一个 text。窗口 2048，按 token 和 UTF-8 字节分别汇总 |
+| ceval、cmmlu、mmlu_pro、gpqa_diamond | question、options 字符串数组、answer 大写选项字母。使用 eval.prepare 转换，最多生成 8 个 token |
+| gsm8k、aime | question 或 problem、answer。取最后数值 |
+| math | problem、answer 最终表达式。使用项目数学验证器 |
+| bbh、fact_qa、unanswerable、ruler | question 和单个标准 answer，规范化精确匹配。RULER 使用包含上下文的单答案检索题。拒答任务须预先约定固定回复 |
+| humaneval、mbpp、livecodebench、swe_bench_verified、ifeval、longbench、bfcl、terminal_bench、zh_multiturn | 每行 prompt 为稳定原始任务描述。外部执行器另交逐题评分，代码和终端任务应在隔离环境运行，中文多轮按整段盲评 |
+
+非选择生成题最多生成 512 个 token，温度为 0。使用完整上下文，超出模型容量会报错。精确匹配不能判定开放问答的语义等价。
+
+### 外部逐题结果
+
+在分区目录的 `<checkpoint_id>/<指标名>.json` 保存以下形式的记录。dataset_sha256 为该项 JSONL 的文件摘要。scores 的键是 prompt_key(prompt).hex()，逐题填 0 或 1，只有 longbench 可用 0 至 1 的连续值。开发阶段省略 selection_id，最终阶段必须填入锁定值。校验绑定和覆盖率不能代替对外部执行过程的审计。
+
+```json
+{
+  "split": "final",
+  "checkpoint_id": "<selected checkpoint_id>",
+  "selection_id": "<selection_id>",
+  "metric": "humaneval",
+  "protocol": "humaneval-pass-at-1-v1",
+  "dataset_sha256": "<sha256>",
+  "scores": {"<prompt hash>": 1, "<another prompt hash>": 0}
+}
+```
+
+### 执行顺序
+
+```bash
+root=outputs/strict-cycle
+python -m eval.strict_run pin dev suites/dev
+python -m eval.strict_run check dev suites/dev "$root"
+python -m eval.strict_run run dev suites/dev "$root" reports/dev --device cuda
+python -m eval.strict "$root" select reports/dev "$root/training.sha256"
+
+# 锁定后由独立评测方提供保留题和获选模型的外部逐题判定
+python -m eval.strict_run pin final suites/final
+python -m eval.strict_run check final suites/final "$root"
+python -m eval.strict_run run final suites/final "$root" reports/held --device cuda
+```
+
+pin 创建 manifest.json，不覆盖已有清单。check 检查数据、模型和外部判定，不运行推理。run 要求新的输出目录。开发阶段写出每个候选的 JSON、逐题详情和 scores.md。最终阶段自动调用 strict.final，仅持久化汇总表、语言统计和运行目录下的 final.json，无需再次提交。最终评测应在受控目录中执行并限制日志访问。

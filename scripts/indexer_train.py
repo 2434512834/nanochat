@@ -110,14 +110,14 @@ def _execute(a, p, group, evaluate):
             p.error("Expected one training document per planned step")
         if not count:
             p.error("Empty dataset")
-        from nanochat.stage_prefetch import batches
+        from nanochat.stage_prefetch import Matrix, batches
 
         def documents():
             for index, line in enumerate(filter(str.strip, f), 1):
                 ids = tok.encode(json.loads(line)["text"])[:model.config.sequence_len]
                 if len(ids) < 2:
                     raise ValueError("Need at least two tokens")
-                yield index, torch.tensor([ids], dtype=torch.long)
+                yield index, Matrix([ids])
 
         for step, tokens in batches(documents(), a.device):
             if not evaluate:

@@ -528,7 +528,7 @@ def train_stage(mode, parser, args, group, resources):
                 return max(candidates, key=lambda ex: objective(ex)[0].item())
         return fim.transform(example, rng) if fim else example
 
-    from nanochat.stage_prefetch import batches, pair_tensors
+    from nanochat.stage_prefetch import batches, pair_plan
 
     def offline_batches():
         # Only the consumer advances the RNG published in a checkpoint.
@@ -537,7 +537,7 @@ def train_stage(mode, parser, args, group, resources):
         for index in range(completed + 1, args.steps + 1):
             splits = []
             items = [sample(index, producer_rng, splits) for _ in range(args.accumulation_steps)]
-            yield (items, splits, producer_rng.getstate()), tuple(map(pair_tensors, items))
+            yield (items, splits, producer_rng.getstate()), tuple(map(pair_plan, items))
 
     future_batches = None
     if mode != "rlvr" and not (online or student_fraction or adaptive or joint or args.sampler == "hard"):
@@ -658,7 +658,7 @@ def train_stage(mode, parser, args, group, resources):
                     total_weight = group.total(sum(weights))
                     # Hard/online examples must be selected with the current model.
                     if future_batches is None:
-                        staged = batches(((i, pair_tensors(ex)) for i, ex in enumerate(examples)), device)
+                        staged = batches(((i, pair_plan(ex)) for i, ex in enumerate(examples)), device)
                     else:
                         staged = enumerate(prepared)
                     for i, tensors in staged:
