@@ -62,3 +62,34 @@ def test_strict_promotion():
     cfg = dict(type="fixed", floor=.8, confidence_z=1.96, min_samples=3, max_regression=.1)
     assert not decide({"example":cfg}, {"example":dict(score=1., total=3)})["passed"]
     assert decide({"example":cfg}, {"example":dict(score=1., total=300)})["passed"]
+
+
+def test_on_policy_candidates(tmp_path, monkeypatch):
+    import sys
+    from nanochat.checkpoint_manager import save_checkpoint, build_model
+    from nanochat.model_config import bind_model_config
+    from scripts.stage_train import main
+
+    tok = make_tokenizer()
+    cfg = small_config(tok)
+    cfg.sequence_len = 64
+    cfg.compute_dtype = "float32"
+    for seed, folder in enumerate(["src", "teacher"]):
+        torch.manual_seed(seed)
+        model = GPT(cfg)
+        model.init_weights()
+        save_checkpoint(tmp_path/folder, 0, model.state_dict(), None, bind_model_config(cfg), tokenizer=tok)
+    for split in ["train", "validation"]:
+        (tmp_path/split).write_text(json.dumps(dict(prompt=split, response="hello", teacher="sample")))
+    generated = []
+    def generate(*a, **kwargs):
+        generated.append(kwargs["seed"])
+        return iter(tok.encode("a" if len(generated) == 1 else "bb") + [tok.encode_special("<|assistant_end|>")])
+    monkeypatch.setattr(GPT, "generate", generate)
+    monkeypatch.setattr(sys, "argv", ["distill", "--source-dir", str(tmp_path/"src"), "--source-step=0",
+        "--teacher-dir", str(tmp_path/"teacher"), "--teacher-step=0", "--train", str(tmp_path/"train"),
+        "--validation", str(tmp_path/"validation"), "--output-dir", str(tmp_path/"dst"), "--steps=1",
+        "--device=cpu", "--on-policy-fraction=1", "--soft-weight=1", "--student-candidates=2"])
+    main("distill")
+    assert len(generated) == 2
+    build_model(tmp_path/"dst", 1, torch.device("cpu"), "eval")
