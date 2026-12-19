@@ -33,7 +33,8 @@ def add_attention_backend_argument(parser, *, training=False):
     env = "NANOCHAT_TRAIN_ATTENTION_BACKEND" if training else BACKEND_ENV
     parser.add_argument(
         "--attention-backend", choices=ATTENTION_BACKENDS,
-        help=f"Attention backend (default: ${env}, or auto)",
+        help=(f"Attention backend (default: ${env}, or FA2 for CUDA half-precision dense attention)"
+              if training else f"Attention backend (default: ${env}, or auto)"),
     )
 
 

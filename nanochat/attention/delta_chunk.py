@@ -1,4 +1,4 @@
-"""Block-parallel gated delta rule for multi-token CUDA training and prefill."""
+"""Block-parallel gated delta rule for multi-token training and prefill."""
 import torch
 import torch.nn.functional as F
 
@@ -46,7 +46,9 @@ def _blocks(q, k, v, beta, log_decay, state, keep, size):
     q = q.reshape(b, n, size, h, d).transpose(2, 3)
     # Cumulative log decay gives the weight from write j to read i.
     # All writes at the same token share a single decay.
-    acc = log_decay.reshape(b, n, size, h, -1).transpose(2, 3).cumsum(-2)
+    # Smaller factors already underflow in FP32. Bound extreme forget rates
+    # before the prefix sum to avoid inf-inf and loss of later deltas.
+    acc = log_decay.float().clamp(min=-104., max=0.).reshape(b, n, size, h, -1).transpose(2, 3).cumsum(-2)
     diff = acc.unsqueeze(-2) - acc.unsqueeze(-3)
     past = torch.ones(size, size, dtype=torch.bool, device=q.device).tril()
     if keep is not None:

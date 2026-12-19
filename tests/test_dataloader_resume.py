@@ -99,18 +99,18 @@ def test_parquet_byte_verification_reuses_unchanged_identity(tmp_path, monkeypat
     assert len(calls) == 4
 
 
-def make_loader(data_dir, state=None, *, shuffle_seed=42):
+def make_loader(data_dir, state=None, *, shuffle_seed=42, **kwargs):
     return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
         SyntheticTokenizer(), 2, 6, "train", tokenizer_batch_size=2,
         device="cpu", resume_state_dict=state, buffer_size=4, data_dir=data_dir,
-        shuffle_seed=shuffle_seed,
+        shuffle_seed=shuffle_seed, **kwargs,
     )
 
 
-def read_document_epochs(data_dir, monkeypatch, rank, world_size, *, seed=42, epochs=2):
+def read_document_epochs(data_dir, monkeypatch, rank, world_size, *, seed=42, epochs=2, **kwargs):
     monkeypatch.setattr(dataloader, "get_dist_info", lambda: (world_size > 1, rank, rank, world_size))
     batches = dataloader._document_batches(
-        "train", None, 2, data_dir=data_dir, shuffle_seed=seed,
+        "train", None, 2, data_dir=data_dir, shuffle_seed=seed, **kwargs,
     )
     reads = defaultdict(list)
     while True:
@@ -122,6 +122,26 @@ def read_document_epochs(data_dir, monkeypatch, rank, world_size, *, seed=42, ep
             (document, tuple(ref)) for document, ref in zip(documents, info["refs"])
         )
     return dict(reads)
+
+
+def test_window_coverage_and_resume(training_shards, monkeypatch):
+    opts = dict(shuffle_buffer_size=9, shuffle_active_groups=3)
+    ranks = [read_document_epochs(training_shards, monkeypatch, r, 2, **opts) for r in range(2)]
+    for epoch in (1, 2):
+        docs = [int(doc) for rank in ranks for doc, ref in rank[epoch]]
+        assert sorted(docs) == list(range(1, 26))
+    assert len({ref[1:3] for _, ref in ranks[0][1][:5]}) > 1
+    batches = read_batches(make_loader(training_shards, **opts), 30)
+    for _, _, snapshot in batches:
+        metrics = snapshot["batch_metrics"]
+        assert metrics["packed_adjacent_pairs"] == max(0, metrics["documents_started"] - 1)
+        assert 0 <= metrics["packed_same_group_pairs"] <= metrics["packed_adjacent_pairs"]
+    i = next(i for i, (_, _, state) in enumerate(batches) if "window_offset" in state["cursor"])
+    state = json.loads(json.dumps(batches[i][2]))
+    resumed = read_batches(make_loader(training_shards, state, **opts), 12)
+    assert [b[:2] for b in resumed] == [b[:2] for b in batches[i:i+12]]
+    with pytest.raises(ValueError, match="shuffle_algorithm"):
+        next(make_loader(training_shards, state))
 
 
 def expected_physical_ref(document):

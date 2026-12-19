@@ -1,0 +1,40 @@
+{
+  "base": {
+    "depth": 8,
+    "aspect-ratio": 64,
+    "head-dim": 64,
+    "num-iterations": 100,
+    "total-batch-size": 32768,
+    "device-batch-size": 2,
+    "max-seq-len": 2048,
+    "eval-every": 100,
+    "attention": "gqa-2",
+    "attention-backend": "sdpa",
+    "model-type": "moe",
+    "ngram-buckets": 0,
+    "experts": 64,
+    "expert-top-k": 4,
+    "shared-expert": true,
+    "first-dense-layers": 2,
+    "expert-hidden-dim": 1024,
+    "router-bias-rate": 0.001
+  },
+  "variants": {
+    "attention": {
+      "residual-mode": "attention"
+    },
+    "learned": {
+      "residual-mode": "learned"
+    },
+    "streams": {
+      "residual-mode": "streams"
+    },
+    "latent": {
+      "expert-latent-dim": 256
+    },
+    "auxiliary": {
+      "router-bias-rate": 0,
+      "router-balance": 0.01
+    }
+  }
+}

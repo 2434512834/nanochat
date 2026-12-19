@@ -1,0 +1,16 @@
+{
+  "base": {
+    "total-batch-size": 32768,
+    "device-batch-size": 2,
+    "max-seq-len": 2048,
+    "eval-every": 100
+  },
+  "depths": [
+    8,
+    12
+  ],
+  "target_flops": [
+    1000000000000000,
+    2000000000000000
+  ]
+}

@@ -1,0 +1,75 @@
+"""Build the actual training architecture on meta tensors before allocating weights."""
+import math
+import torch
+
+from nanochat.attention import BUDGETED, VARIANTS
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.model_config import bind_model_config
+from nanochat.training_config import head_layout, flops_budget_steps
+from nanochat.training_routes.architecture import DEFAULTS
+from scripts.training_cli import GQA_KV_HEADS, DEFAULT_TRAIN_ATTENTION
+
+
+def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
+    """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
+    # The fixed D12 MHA reference must not inherit variant-only options.
+    extensions = {key: getattr(args, key) for key in DEFAULTS}
+    if aspect_ratio is not None and attention == "mha":
+        for name in ("dsa_score_gap", "qsa_multiscale", "qsa_adaptive",
+                     "index_refresh_threshold", "csa_learned_pool"):
+            extensions[name] = DEFAULTS[name]
+    # Model dim is nudged up to nearest multiple of head_dim for clean division
+    # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
+    model_dim, num_heads, num_kv_heads = head_layout(
+        depth, args.aspect_ratio if aspect_ratio is None else aspect_ratio,
+        args.head_dim, GQA_KV_HEADS.get(attention),
+    )
+    ffn_hidden_dim = (args.ffn_hidden_dim if args.ffn_hidden_dim is not None else
+                      math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align)
+    if ffn_hidden_dim % args.ffn_align:
+        raise ValueError("--ffn-hidden-dim must be a multiple of --ffn-align")
+    config = GPTConfig(
+        sequence_len=args.max_seq_len, vocab_size=vocab_size,
+        **extensions,
+        n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
+        use_mla=attention == "mla",
+        dsa_top_k=args.dsa_top_k if attention == "dsa" else None,
+        qsa_budget=args.qsa_budget if attention == "gdn+qsa" else None,
+        attention_variant=attention if attention in VARIANTS else None,
+        sparse_budget=args.sparse_budget if attention in BUDGETED else 128,
+        window_pattern=args.window_pattern,
+        ffn_hidden_dim=ffn_hidden_dim, ffn_activation=args.ffn_activation, long_window=args.long_window,
+        short_window=args.short_window, embedding_precision=args.embedding_precision,
+        compute_dtype=dtype,
+    )
+    with torch.device("meta"):
+        model_meta = GPT(config)
+    return model_meta
+
+
+def estimate(args, vocab_size):
+    from copy import copy
+    args = copy(args)
+    attention = args.attention or DEFAULT_TRAIN_ATTENTION
+    args.ffn_activation = args.ffn_activation or "relu2"
+    args.embedding_precision = args.embedding_precision or "A"
+    args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
+    args.ffn_expansion = 4. if args.ffn_expansion is None else args.ffn_expansion
+    if args.model_type == "moe" and not args.experts:
+        args.experts = 8
+    for name in ("dsa_top_k", "qsa_budget", "sparse_budget"):
+        if getattr(args, name) is None:
+            setattr(args, name, 128)
+    model = build_model_meta(args, args.depth, attention, vocab_size, "float32")
+    bind_model_config(model.config)
+    batch = args.total_batch_size
+    if batch <= 0 or args.device_batch_size <= 0 or batch % (args.device_batch_size * args.max_seq_len):
+        raise ValueError("Preview needs a positive whole number of microbatches")
+    per_token = model.estimate_flops()
+    steps = (flops_budget_steps(args.target_flops, per_token, batch)
+             if args.target_flops > 0 else args.num_iterations)
+    if steps < 1:
+        raise ValueError("Budget cannot fund a complete optimizer step")
+    return dict(depth=args.depth, width=model.config.n_embd, heads=model.config.n_head,
+                params=model.num_scaling_params()["total"], active_matmul_params=model.num_matmul_params(),
+                steps=steps, tokens=steps*batch, estimated_flops=steps*batch*per_token)

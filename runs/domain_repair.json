@@ -1,0 +1,23 @@
+{
+  "source": {
+    "dir": "checkpoints/cold",
+    "step": 100
+  },
+  "run_dir": "out/domain-repair",
+  "device": "cpu",
+  "steps": 10,
+  "lr": 5e-06,
+  "rounds": 3,
+  "patience": 2,
+  "search": {
+    "budget": 768,
+    "candidates": 4,
+    "refinements": 1,
+    "consensus": 3
+  },
+  "train": "data/repair/train.jsonl",
+  "validation": "data/repair/validation.jsonl",
+  "dev": "data/repair/dev.jsonl",
+  "retry_failed": true,
+  "test": "data/repair/test.jsonl"
+}

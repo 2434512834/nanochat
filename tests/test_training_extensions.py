@@ -62,6 +62,16 @@ def test_episode():
 def test_experiments():
     configs = [json.loads(Path(f"runs/{name}.example.json").read_bytes()) for name in ("scaling", "ablation")]
     assert len(list(plan(configs[0]))) == 4
+    compute = dict(configs[0], target_flops=[10**15])
+    del compute["steps"]
+    for _, flags in plan(compute):
+        assert "--target-flops=1000000000000000" in flags
+        assert not any(flag.startswith("--num-iterations") for flag in flags)
+    jobs = dict(plan(dict(configs[1], seeds=[1,2]), True))
+    rows = {k:dict(tokens=10,bpb=1 if k.startswith("baseline") else 2) for k in jobs}
+    report = summarize(rows, True)
+    assert len(report["paired_delta_bpb"]) == 2
+    assert all(r["stdev"] == 0 for r in report["delta_bpb_stats"].values())
     assert list(dict(plan(configs[1], True)))[0] == "baseline"
     rows = {
         f"{p}-{t}": dict(params=p, tokens=t, bpb=3 * p**-0.3 * t**-0.1) for p in (10, 20) for t in (50, 100)

@@ -1,0 +1,2 @@
+{"prompt": "Python 中空列表怎么写？", "response": "[]"}
+{"prompt": "Python 求列表 a 的最大值，只输出表达式。", "response": "max(a)"}

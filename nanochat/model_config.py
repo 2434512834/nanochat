@@ -34,6 +34,12 @@ class GPTConfig:
     embedding_precision: str = "A"
     compute_dtype: str | None = None
     backout_mode: str = "midpoint"
+    first_dense_layers: int = 0
+    expert_hidden_dim: int | None = None
+    expert_latent_dim: int | None = None
+    router_bias_rate: float = 0.
+    residual_mode: str = "standard"
+    residual_streams: int = 3
     experts: int = 0
     expert_top_k: int = 1
     shared_expert: bool = False
@@ -41,9 +47,14 @@ class GPTConfig:
     rope_factor: float = 1.0
     use_mla: bool = False
     dsa_top_k: int | None = None
+    dsa_score_gap: float | None = None
     qsa_budget: int | None = None
     attention_variant: str | None = None
     sparse_budget: int = 128
+    index_refresh_threshold: float | None = None
+    qsa_multiscale: bool = False
+    qsa_adaptive: bool = False
+    csa_learned_pool: bool = False
     residual_span: int = 0
     ngram_buckets: int = 0
     gated_residual: bool = False

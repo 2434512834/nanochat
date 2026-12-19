@@ -49,6 +49,28 @@ def _without_fused_updates(optimizer, monkeypatch):
     return captured
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA batched norm path")
+def test_cuda_mixed_gradient_norm_and_nonfinite(monkeypatch):
+    optimizer, params = _make_optimizer(0)
+    for p in params:
+        dtype = torch.bfloat16 if p is params[1] else torch.float32
+        p.data = p.data.to(device="cuda", dtype=dtype)
+        p.grad = p.grad.to(p)
+    captured = _without_fused_updates(optimizer, monkeypatch)
+    norm = math.sqrt(25 + 1024 + 4 * (1 + 4 + 9))
+    optimizer.set_gradient_policy(norm / 2)
+    optimizer.step()
+    assert optimizer.last_step_stats["global_grad_norm"] == pytest.approx(norm)
+    torch.testing.assert_close(captured[0], torch.tensor([1.5, 2.0], device="cuda"))
+    assert captured[1].eq(0.5).all()
+    assert captured[2][-1].eq(1.5).all()
+    captured.clear()
+    params[-1].grad.fill_(float("nan"))
+    with pytest.raises(NonFiniteGradientError):
+        optimizer.step()
+    assert not captured
+
+
 def _distributed_worker(rank, store_path):
     dist.init_process_group(
         "gloo", init_method=f"file://{store_path}", rank=rank, world_size=2,

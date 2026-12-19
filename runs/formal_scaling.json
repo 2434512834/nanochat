@@ -1,0 +1,33 @@
+{
+  "base": {
+    "dataset-path": "data/base",
+    "attention": "mha",
+    "head-dim": 128,
+    "aspect-ratio": 64,
+    "ffn-activation": "swiglu",
+    "ffn-expansion": 2.667,
+    "ffn-align": 128,
+    "max-seq-len": 2048,
+    "total-batch-size": 262144,
+    "device-batch-size": 1,
+    "eval-every": 500,
+    "eval-tokens": 1048576,
+    "core-metric-every": -1,
+    "sample-every": -1,
+    "ngram-buckets": 0
+  },
+  "depths": [
+    16,
+    24,
+    32,
+    40
+  ],
+  "vocab_size": 32768,
+  "target_flops": [
+    10000000000000000000,
+    30000000000000000000,
+    100000000000000000000
+  ],
+  "forecast_flops": 300000000000000000000,
+  "flops_tolerance": 0.01
+}

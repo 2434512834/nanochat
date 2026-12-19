@@ -1,0 +1,136 @@
+{
+  "metrics": {
+    "validation_loss": {
+      "protocol": "validation_loss-mean-token-nats-v1",
+      "min_samples": 500,
+      "max_regression": 0.03,
+      "ceiling": 3.5
+    },
+    "bpb": {
+      "protocol": "bpb-bits-per-byte-v1",
+      "min_samples": 500,
+      "max_regression": 0.03,
+      "ceiling": 1.5
+    },
+    "ceval": {
+      "protocol": "ceval-accuracy-v1",
+      "min_samples": 300,
+      "max_regression": 0.02,
+      "floor": 0.6
+    },
+    "cmmlu": {
+      "protocol": "cmmlu-accuracy-v1",
+      "min_samples": 300,
+      "max_regression": 0.02,
+      "floor": 0.6
+    },
+    "mmlu_pro": {
+      "protocol": "mmlu_pro-accuracy-v1",
+      "min_samples": 300,
+      "max_regression": 0.02,
+      "floor": 0.5
+    },
+    "gsm8k": {
+      "protocol": "gsm8k-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.75
+    },
+    "math": {
+      "protocol": "math-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.5
+    },
+    "aime": {
+      "protocol": "aime-accuracy-v1",
+      "min_samples": 15,
+      "max_regression": 0.02,
+      "floor": 0.2
+    },
+    "gpqa_diamond": {
+      "protocol": "gpqa_diamond-accuracy-v1",
+      "min_samples": 80,
+      "max_regression": 0.02,
+      "floor": 0.4
+    },
+    "bbh": {
+      "protocol": "bbh-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.6
+    },
+    "humaneval": {
+      "protocol": "humaneval-pass-at-1-v1",
+      "min_samples": 80,
+      "max_regression": 0.02,
+      "floor": 0.6
+    },
+    "mbpp": {
+      "protocol": "mbpp-pass-at-1-v1",
+      "min_samples": 150,
+      "max_regression": 0.02,
+      "floor": 0.6
+    },
+    "livecodebench": {
+      "protocol": "livecodebench-pass-at-1-v1",
+      "min_samples": 100,
+      "max_regression": 0.02,
+      "floor": 0.35
+    },
+    "swe_bench_verified": {
+      "protocol": "swe_bench_verified-isolated-resolved-v1",
+      "min_samples": 100,
+      "max_regression": 0.02,
+      "floor": 0.2
+    },
+    "ifeval": {
+      "protocol": "ifeval-prompt-strict-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.7
+    },
+    "longbench": {
+      "protocol": "longbench-normalized-mean-v1",
+      "min_samples": 150,
+      "max_regression": 0.02,
+      "floor": 0.45
+    },
+    "ruler": {
+      "protocol": "ruler-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.8
+    },
+    "bfcl": {
+      "protocol": "bfcl-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.6
+    },
+    "terminal_bench": {
+      "protocol": "terminal_bench-isolated-success-v1",
+      "min_samples": 30,
+      "max_regression": 0.02,
+      "floor": 0.2
+    },
+    "fact_qa": {
+      "protocol": "fact_qa-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.75
+    },
+    "unanswerable": {
+      "protocol": "unanswerable-accuracy-v1",
+      "min_samples": 200,
+      "max_regression": 0.02,
+      "floor": 0.8
+    },
+    "zh_multiturn": {
+      "protocol": "zh_multiturn-blind-episode-pass-v1",
+      "min_samples": 100,
+      "max_regression": 0.02,
+      "floor": 0.65
+    }
+  }
+}

@@ -9,9 +9,10 @@ from nanochat.rewards import NAMES
 from .advantages import group_advantages
 from .episodes import prompt, sample_group, stream_groups
 
-DEFAULTS = dict(policy_epochs=1, clip_low=.2, clip_high=.28, kl_coef=0., kl_target=0.,
+DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.2, clip_high=.28, kl_coef=0., kl_target=0.,
                 dynamic_retries=0, length_mode="sequence", normalize_tasks=False,
-                difficulty_start=1., max_repeat=0)
+                difficulty_start=1., max_repeat=0, joint_policy=False, task_controls="{}",
+                turn_discount=1., rollout_queue="", rollout_timeout=300., max_policy_lag=1)
 
 
 def add_options(parser):
@@ -26,8 +27,23 @@ def add_options(parser):
 
 
 def check_options(parser, args):
+    if not 0 <= args.rollout_retries <= 10:
+        parser.error("Expected 0 to 10 rollout retries")
+    if args.episode_budget < 0:
+        parser.error("Episode budget must be nonnegative")
     if args.policy_epochs is None:
         args.policy_epochs = 2 if args.advantage == "dapo" else 1
+    if args.joint_policy and args.policy_epochs - 1 > args.max_policy_lag:
+        parser.error("Policy epochs exceed --max-policy-lag. Reduce reuse or raise the lag limit")
+    if args.joint_policy and (args.sampler != "uniform" or args.adaptive_tasks):
+        parser.error("--joint-policy uses its own task and difficulty scheduler")
+    if not 0 < args.turn_discount <= 1 or not 0 < args.rollout_timeout < math.inf:
+        parser.error("Invalid turn discount or worker timeout")
+    if not args.joint_policy and (args.task_controls != "{}" or args.turn_discount != 1.
+                                  or args.rollout_queue or args.max_policy_lag != 1):
+        parser.error("Task controls, discount and rollout queue require --joint-policy")
+    if args.rollout_queue and args.ffn_sharding:
+        parser.error("Worker snapshots require unsharded model weights")
     if args.dynamic_retries is None:
         args.dynamic_retries = 1 if args.advantage == "dapo" else 0
     if args.difficulty_start < 1 and args.sampler != "uniform":
@@ -83,26 +99,41 @@ def scales(groups, group, device):
 
 
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
-                  reference, beta, optimizer, observed=None):
-    def collect(example, generator):
-        samples = sample_group(model, tokenizer, example, generator, limit, args, scorer, False, tasks)
-        seqs, rewards = zip(*samples)
-        return tasks[prompt(example)][0], seqs, torch.tensor(rewards, dtype=torch.float32)
+                  reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None):
+    from .joint import credit
+    if joint:
+        joint.begin()
 
-    pending = examples
+    def collect(item, generator):
+        name, example = item
+        values = (sampler if sampler is not None else model, tokenizer, example, generator,
+                  limit, args, scorer, False, tasks)
+        if joint:
+            return sample_group(*values, audit=True)
+        return sample_group(*values)
+
+    pending = list(zip(splits if joint else [None]*len(examples), examples, strict=True))
     groups = []
     attempts = 0
-    for _ in range(args.dynamic_retries+1):
+    for attempt in range(args.dynamic_retries+1):
         retry = []
-        for ex, result in zip(pending, stream_groups(pending, collect, rng, args.prefetch_groups)):
+        for item, samples in zip(pending, stream_groups(pending, collect, rng, args.prefetch_groups)):
             attempts += 1
-            rewards = result[2]
-            if observed is not None and pending is examples:
+            name, ex = item
+            task = tasks[prompt(ex)]
+            if joint:
+                rewards, verified = joint.shape(name, samples, args.reply_budget, task[4])
+                result = (name, [s[0] for s in samples], rewards, [s[2] for s in samples], verified)
+            else:
+                seqs, raw = zip(*samples)
+                rewards = torch.tensor(raw, dtype=torch.float32)
+                result = (task[0], seqs, rewards, [(1,)]*len(seqs), int((rewards >= 1).sum()))
+            if observed is not None and attempt == 0:
                 observed.append((rewards >= 1).float().mean().item())
             if not torch.isfinite(rewards).all():
                 raise ValueError("Nonfinite rewards")
             if rewards.max() == rewards.min():
-                retry.append(ex)
+                retry.append(item)
             else:
                 groups.append(result)
         pending = retry
@@ -111,28 +142,38 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
 
     active = group.total(len(groups))
     if not active:
+        if joint:
+            _, report = joint.finish(group, device)
+            raise ValueError(f"No reward variation, refusing a zero-signal RLVR update: {report}")
         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
-    norms = scales(groups, group, device) if args.normalize_tasks else {}
+    if joint:
+        norms, summary = joint.finish(group, device)
+    else:
+        norms = scales([g[:3] for g in groups], group, device) if args.normalize_tasks else {}
     records = []
     hits = 0
-    for task, seqs, rewards in groups:
-        hits += int((rewards >= 1).sum())
+    for task, seqs, rewards, lengths, verified in groups:
+        hits += verified
         method = "grpo" if args.advantage == "dapo" else args.advantage
         if norms and method == "grpo":
             method = "center"
         advantages = group_advantages(rewards, method) / norms.get(task, 1.)
-        for seq, adv in zip(seqs, advantages.tolist()):
+        for seq, adv, turns in zip(seqs, advantages.tolist(), lengths):
+            if joint:
+                adv = credit(turns, adv, args.turn_discount, device)
             with torch.no_grad():
                 old = token_logps(model, seq, device) if args.policy_epochs > 1 else None
                 ref = token_logps(reference, seq, device) if beta else None
-            records.append((seq,adv,old,ref))
+            records.append((seq,adv,old,ref,task))
     tokens = group.total(sum(sum(t != -100 for t in seq[1]) for seq,*_ in records))
     mode = "token" if args.advantage == "dapo" else args.length_mode
     denominator = tokens if mode == "token" else active*args.group_size
     for epoch in range(args.policy_epochs):
         optimizer.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=device, dtype=torch.float64)
-        for seq, adv, old, ref in records:
+        if joint and beta:
+            by_task = {n:[torch.zeros_like(kl_sum),0] for n in joint.names}
+        for seq, adv, old, ref, task in records:
             logps = token_logps(model, seq, device)
             objective = clipped(logps, old if old is not None else logps.detach(), adv,
                                 args.clip_low, args.clip_high)
@@ -140,7 +181,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 delta = (ref-logps).clamp(-20,20)
                 kl = delta.expm1()-delta
                 kl_sum += kl.detach().double().sum()
-                objective = objective + beta*kl
+                if joint:
+                    by_task[task][0] += kl.detach().double().sum()
+                    by_task[task][1] += kl.numel()
+                objective = objective + (joint.state[task]["beta"] if joint else beta)*kl
             loss = objective.mean() if mode == "mean" else objective.sum()
             if not torch.isfinite(loss):
                 raise ValueError("Nonfinite policy loss")
@@ -151,11 +195,21 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 if p.requires_grad and p.grad is None:
                     p.grad = torch.zeros_like(p)
         observed = kl_sum.item()/tokens
-        beta = adapt(beta, observed, args.kl_target)
+        if joint:
+            if beta:
+                joint.adjust_kl(by_task, group, device, summary)
+        else:
+            beta = adapt(beta, observed, args.kl_target)
         if epoch+1 < args.policy_epochs:
+            if continual:
+                continual.mix(divisor=group.size)
             group.sync_gradients(model)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-            optimizer.step()
+            if continual:
+                continual.step(optimizer)
+            else:
+                optimizer.step()
     return beta, dict(active_groups=active, sampled_groups=group.total(attempts),
                       active_verified_fraction=group.total(hits)/(active*args.group_size),
-                      kl=observed, kl_coef=beta, policy_tokens=tokens)
+                      kl=observed, policy_tokens=tokens,
+                      **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if sampler else "local"} if joint else {"kl_coef":beta}))

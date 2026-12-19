@@ -40,7 +40,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
         selected = model.configure_attention_backend(
             device, requested, preflight_batch_size=batch_size, report=report,
         )
-        report.update(training_backend="sdpa" if independent else selected,
+        report.update(training_backend=("fa2-varlen" if selected == "fa2" else "sdpa") if independent else selected,
                       status="passed" if report["checks"] else "not_applicable", stage="完成")
     except Exception as error:
         report.update(status="failed", error_type=type(error).__name__, error=str(error))

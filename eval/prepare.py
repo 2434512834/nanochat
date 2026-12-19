@@ -89,6 +89,7 @@ def convert(name, row, index, seed=42):
         "ifeval",
         "bfcl",
         "agent",
+        "terminal_bench",
         "ruler",
     ):
         raise ValueError("Use normalized messages with verifier rules, or import the original harness report")

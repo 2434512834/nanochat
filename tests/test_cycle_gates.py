@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 import torch
+import pytest
 
 from nanochat.checkpoint_manager import save_checkpoint, load_optimizer_checkpoint
 from nanochat.gpt import GPT
@@ -74,9 +75,25 @@ def test_skipped_and_best(tmp_path, monkeypatch):
     assert best["mode"] == "joint"
     assert json.loads((root / "promoted.json").read_bytes())["mode"] == "dpo"
     assert not json.loads((root / "decision-5.json").read_bytes())["passed"]
+    from scripts import self_improve
+    scores = iter([.2, .3, .4, .6, .2, .7, .9, .85, .1, .95])
+    def repair(config, promotion_check, **kwargs):
+        assert config["source"]["dir"] == json.loads((root/"promoted.json").read_bytes())["dir"]
+        candidate = dict(dir="candidate", checkpoint_id="candidate", step=1)
+        assert not promotion_check(candidate, 0)
+        assert promotion_check(candidate, 1)
+        return candidate
+    monkeypatch.setattr(self_improve, "run", repair)
+    root = tmp_path / "repair"
+    best = cycle.run_cycle(dict(stages=stages, evaluations=gates, run_dir=str(root), self_improve={}),
+                           native, evaluate, GateRejected)
+    assert best["mode"] == "self_improve"
+    assert cycle.run_cycle(dict(stages=stages, evaluations=gates, run_dir=str(root), self_improve={}),
+                           native, evaluate, GateRejected) == best
 
 
-def test_parallel_rlvr(tmp_path):
+@pytest.mark.parametrize("joint", [False, True])
+def test_parallel_rlvr(tmp_path, joint):
     tok = make_tokenizer()
     config = small_config(tok)
     config.compute_dtype = "float32"
@@ -105,9 +122,13 @@ main("rlvr")
                     str(worker), "--parallel", "data", "--rollout-workers=2", "--device=cpu", "--steps=1",
                     "--train", str(tmp_path / "train"), "--validation", str(tmp_path / "validation"),
                     "--source-dir", str(src), "--source-step=0", "--output-dir", str(out),
+                    *(["--joint-policy", "--kl-coef=.01", "--kl-target=.01"] if joint else []),
                     "--verifier=mixed", "--group-size=8", "--accumulation-steps=3", "--prefetch-groups=2"],
                    env={**os.environ, "OMP_NUM_THREADS":"1", "PYTHONPATH":os.pathsep.join(
                        [str(Path.cwd()), str(Path.cwd() / "tests")])}, check=True, timeout=180)
     states = [load_optimizer_checkpoint(out, 1, torch.device("cpu"), rank=r) for r in range(2)]
+    if joint:
+        assert states[0]["joint_control"] == states[1]["joint_control"]
+        assert states[0]["joint_control"]["train"]["count"] == 48
     assert states[0]["state"]
     torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)

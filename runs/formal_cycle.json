@@ -1,0 +1,210 @@
+{
+  "version": 2,
+  "run_dir": "outputs/formal-d32",
+  "evaluations": [
+    {
+      "suite": "eval/zh_capability_dev_v1.jsonl",
+      "sha256": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+      "device": "cuda",
+      "min_accuracy": 0.6,
+      "max_drop": 0.02
+    },
+    {
+      "suite": "eval/zh_multiturn_dev_v2.jsonl",
+      "sha256": "d504439b0d7f771ed3909faf219994537fb130d940536a24998389173c5ba955",
+      "min_accuracy": 0.5,
+      "max_drop": 0.02,
+      "device": "cuda",
+      "max_new_tokens": 128
+    }
+  ],
+  "stages": [
+    {
+      "mode": "tokenizer",
+      "args": [
+        "--dataset-path=data/base",
+        "--vocab-size=32768"
+      ]
+    },
+    {
+      "mode": "base",
+      "steps": 131072,
+      "args": [
+        "--dataset-path=data/base",
+        "--max-seq-len=2048",
+        "--model-type=dense",
+        "--independent-documents",
+        "--fim-rate=0.1",
+        "--core-metric-every=-1",
+        "--lr-phases=[[0,0.05],[0.05,1],[0.7,1],[1,0.1]]",
+        "--depth=32",
+        "--aspect-ratio=64",
+        "--head-dim=128",
+        "--ffn-activation=swiglu",
+        "--ffn-expansion=2.667",
+        "--ffn-align=128",
+        "--total-batch-size=262144",
+        "--device-batch-size=1",
+        "--attention=dsa",
+        "--dsa-top-k=128",
+        "--dsa-score-gap=4",
+        "--residual-mode=attention-gated",
+        "--ngram-buckets=0",
+        "--eval-tokens=1048576",
+        "--eval-every=500",
+        "--sample-every=-1"
+      ]
+    },
+    {
+      "mode": "indexer",
+      "train": "data/formal/index-train.jsonl",
+      "validation": "data/formal/index-validation.jsonl",
+      "steps": 32,
+      "device": "cuda",
+      "initial_k": 512,
+      "lm_weight": 0.2,
+      "min_mass": 0.5
+    },
+    {
+      "mode": "sft",
+      "steps": 500,
+      "args": [
+        "--sft-dataset-path=data/dialogue",
+        "--mmlu-epochs=0",
+        "--gsm8k-epochs=0",
+        "--chatcore-every=-1"
+      ]
+    },
+    {
+      "mode": "cold_start",
+      "steps": 100,
+      "args": [
+        "--train",
+        "data/formal/cold-train.jsonl",
+        "--validation",
+        "data/formal/cold-validation.jsonl",
+        "--lr",
+        "0.000005"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0
+        }
+      ],
+      "require_all_skills": true
+    },
+    {
+      "mode": "joint",
+      "steps": 500,
+      "args": [
+        "--train=data/formal/math.jsonl",
+        "--validation=data/formal/validation.jsonl",
+        "--task",
+        "science",
+        "data/formal/science.jsonl",
+        "--task",
+        "logic",
+        "data/formal/logic.jsonl",
+        "--task",
+        "evidence",
+        "data/formal/evidence.jsonl",
+        "--sampling-schedule=runs/formal_joint_schedule.json",
+        "--normalize-tasks",
+        "--reply-budget=256",
+        "--rollout-workers=2",
+        "--prefetch-groups=2",
+        "--group-size=8",
+        "--accumulation-steps=4",
+        "--joint-policy",
+        "--kl-coef=0.01",
+        "--kl-target=0.02",
+        "--policy-epochs=2",
+        "--max-policy-lag=1",
+        "--turn-discount=0.95",
+        "--max-repeat=3",
+        "--dynamic-retries=2",
+        "--save-every=10",
+        "--retention-every=10",
+        "--task-controls",
+        "{\"train\": {\"accuracy\": 0.8, \"cost\": 0.85, \"risk\": 0.04, \"kl\": 0.02}, \"science\": {\"accuracy\": 0.7, \"cost\": 0.85, \"risk\": 0.04, \"kl\": 0.02}, \"logic\": {\"accuracy\": 0.75, \"cost\": 0.85, \"risk\": 0.04, \"kl\": 0.02}, \"evidence\": {\"accuracy\": 0.85, \"cost\": 0.85, \"risk\": 0.04, \"kl\": 0.02}}",
+        "--max-retention-drop=0.02",
+        "--max-loss-drift=0.03"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.35
+        },
+        {
+          "split": "validation",
+          "metric": "domain_accuracy_math",
+          "op": "min",
+          "value": 0.375
+        },
+        {
+          "split": "validation",
+          "metric": "domain_accuracy_science",
+          "op": "min",
+          "value": 0.25
+        },
+        {
+          "split": "validation",
+          "metric": "domain_accuracy_logic",
+          "op": "min",
+          "value": 0.375
+        },
+        {
+          "split": "validation",
+          "metric": "domain_accuracy_evidence",
+          "op": "min",
+          "value": 0.5
+        }
+      ]
+    },
+    {
+      "name": "project",
+      "mode": "agent",
+      "steps": 20,
+      "args": [
+        "--train=data/repair/project-train.jsonl",
+        "--validation=data/repair/project-validation.jsonl",
+        "--reply-budget=192",
+        "--episode-budget=1536",
+        "--group-size=4"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.25
+        }
+      ]
+    }
+  ],
+  "mid_training": "runs/mid_training.json",
+  "self_improve": {
+    "device": "cuda",
+    "steps": 10,
+    "lr": 5e-06,
+    "rounds": 3,
+    "patience": 2,
+    "search": {
+      "budget": 1536,
+      "candidates": 6,
+      "refinements": 2,
+      "consensus": 4
+    },
+    "train": "data/repair/train.jsonl",
+    "validation": "data/repair/validation.jsonl",
+    "dev": "data/repair/dev.jsonl",
+    "retry_failed": true
+  },
+  "strict_policy": "eval/strict_policy.json",
+  "continual_config": "runs/continual/formal.json"
+}

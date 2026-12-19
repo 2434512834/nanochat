@@ -13,7 +13,7 @@ from nanochat.model_config import bind_model_config
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
-@pytest.mark.parametrize("cross_rank", [False, True])
+@pytest.mark.parametrize("cross_rank", [False, True, "sharded"])
 def test_parallel_cpt(tmp_path, cross_rank):
     tok = make_tokenizer()
     config = small_config(tok)
@@ -21,6 +21,13 @@ def test_parallel_cpt(tmp_path, cross_rank):
     if cross_rank:
         config.experts = 4
         config.expert_top_k = 2
+    if cross_rank == "sharded":
+        config.n_layer = 2
+        config.first_dense_layers = 1
+        config.expert_hidden_dim = 24
+        config.expert_latent_dim = 16
+        config.router_bias_rate = .01
+        config.shared_expert = True
     model = GPT(config)
     model.init_weights()
     source = tmp_path / "source"
@@ -29,16 +36,39 @@ def test_parallel_cpt(tmp_path, cross_rank):
     train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
     train.write_text('{"text":"abc"}\n{"text":"defgh"}\n', encoding="utf8")
     val.write_text(json.dumps({"text": "ijk"}), encoding="utf8")
-    subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone",
+    command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
                     "--nproc-per-node=2", "-m", "scripts.cpt_train", "--parallel", "data",
                     "--device", "cpu", "--steps", "2", "--train", str(train),
                     "--validation", str(val), "--source-dir", str(source), "--source-step", "0",
-                    "--output-dir", str(output), *(["--cross-rank-experts"] if cross_rank else ["--recompute", "block"]), "--loss-chunk-size", "2",
-                    "--sampler", "length", "--data-guard", "dedup", "--lr-decay", "cosine"],
-                   env={**os.environ, "OMP_NUM_THREADS": "1"}, check=True, timeout=120)
+                    "--output-dir", str(output), *(["--expert-parallel", "--save-every=1"] if cross_rank == "sharded" else
+                    ["--cross-rank-experts"] if cross_rank else ["--recompute", "block"]), "--loss-chunk-size", "2",
+                    "--sampler", "length", "--data-guard", "dedup", "--lr-decay", "cosine"]
+    if cross_rank == "sharded":
+        (tmp_path/"past").write_text('{"text":"old"}')
+        (tmp_path/"held").write_text('{"text":"holdout"}')
+        cfg = tmp_path/"continual.json"
+        cfg.write_text(json.dumps(dict(kd_weight=.4,domains=dict(past=dict(train="past",validation="held")))))
+        command.extend(["--continual-config",str(cfg)])
+    def run(cmd):
+        subprocess.run(cmd, env={**os.environ, "OMP_NUM_THREADS": "1"}, check=True, timeout=200)
+    run(command)
     cpu = torch.device("cpu")
     _, _, meta = build_model(output, 2, cpu, "eval")
     assert meta["optimizer_ranks"] == [0, 1]
     states = [load_optimizer_checkpoint(output, 2, cpu, rank=r) for r in range(2)]
     assert states[0]["stage_rng"]["sampler"] != states[1]["stage_rng"]["sampler"]
-    torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)
+    if cross_rank == "sharded":
+        assert meta["continual"]["updates"] == 2
+        trained, _, _ = build_model(output, 2, cpu, "eval")
+        full = len(list(trained.parameters()))
+        per_expert = len(list(trained.transformer.h[1].mlp.experts[0].parameters()))
+        assert all(len(state["param_groups"][0]["params"]) == full - 2*per_expert for state in states)
+        assert torch.isfinite(trained(torch.tensor([[1,2,3]]))).all()
+        import shutil
+        completed = output.rename(tmp_path / "completed")
+        shutil.copytree(completed, output, ignore=shutil.ignore_patterns("*000002*"))
+        run(command + ["--resume-step=1"])
+        restored, _, _ = build_model(output, 2, cpu, "eval")
+        torch.testing.assert_close(restored.state_dict(), trained.state_dict(), rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)

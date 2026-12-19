@@ -279,11 +279,23 @@ class _RowGroupTextCache:
         }
 
 
+def _rank_group_positions(start, stop, rank, world_size):
+    """Assign global positions in either sequential or shuffled order without copying indices."""
+    return range(start + (rank - start) % world_size, stop, world_size)
+
+
+def _read_group(pq_idx, rg_idx, pf, row_group_cache, token_cache_reader):
+    if token_cache_reader is not None:
+        return token_cache_reader.read_row_group(pq_idx, rg_idx)
+    if row_group_cache is not None:
+        return row_group_cache.get(pq_idx, rg_idx, pf)
+    return pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+
+
 def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_batch_size,
-                               shuffle_seed, row_group_cache=None, bad_sample_policy="error",
+                               shuffle_seed, rank, world_size, row_group_cache=None, bad_sample_policy="error",
                                token_cache_reader=None):
     """Yield shuffled training documents with physical refs and a logical next-read cursor."""
-    _, rank, _, world_size = get_dist_info()
     if len(groups) < world_size:
         raise ValueError(
             f"The train split has {len(groups)} nonempty Parquet row groups for {world_size} ranks. "
@@ -311,7 +323,7 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
         while True:
             group_order = list(range(len(groups)))
             random.Random(_shuffle_seed(shuffle_seed, epoch, "groups")).shuffle(group_order)
-            for group_pos in range(start_group_pos, len(groups), world_size):
+            for group_pos in _rank_group_positions(start_group_pos, len(groups), rank, world_size):
                 pq_idx, rg_idx, row_count = groups[group_order[group_pos]]
                 row_pos = start_row_pos if group_pos == start_group_pos else 0
                 if row_pos >= row_count:
@@ -319,14 +331,8 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
                 row_order = list(range(row_count))
                 random.Random(_shuffle_seed(shuffle_seed, epoch, "rows", pq_idx, rg_idx)).shuffle(row_order)
                 try:
-                    if token_cache_reader is not None:
-                        texts = token_cache_reader.read_row_group(pq_idx, rg_idx)
-                    else:
-                        pf = file_cache.get(pq_idx)
-                        texts = (
-                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None else
-                            pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
-                        )
+                    pf = file_cache.get(pq_idx) if token_cache_reader is None else None
+                    texts = _read_group(pq_idx, rg_idx, pf, row_group_cache, token_cache_reader)
                 except Exception as error:
                     if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
                             or bad_sample_policy == "error"):
@@ -384,11 +390,66 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
         file_cache.close()
 
 
+def _mixed_windows(source, start, seed, batch_size, capacity, active_groups, byte_limit):
+    """Replay a bounded rank-local window from its first raw cursor on resume."""
+    start = start.copy()
+    offset = start.pop("window_offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Invalid shuffle window offset.")
+    pending = None
+    while True:
+        items = []
+        payload = 0
+        groups_seen = set()
+        end = start
+        while len(items) < capacity and payload < byte_limit:
+            docs, info = pending if pending is not None else next(source)
+            pending = None
+            if "rejection" in info:
+                if items:
+                    pending = (docs, info)
+                    break
+                if offset:
+                    raise ValueError("Cannot reconstruct interrupted shuffle window.")
+                yield docs, info
+                start = end = info["cursor"]
+                continue
+            # Conservative payload estimate for Unicode and Python integer token lists.
+            size = sum(64 + (4 * len(x) if isinstance(x, str) else
+                             40 * len(x) if isinstance(x, (list, tuple)) else 0) for x in docs)
+            if items and (len(items) + len(docs) > capacity or payload + size > byte_limit):
+                pending = (docs, info)
+                break
+            groups_seen.add((info["pq_idx"], info["rg_idx"]))
+            items.extend(zip(docs, info["refs"]))
+            payload += size
+            end = info["cursor"]
+            if end["epoch"] != start["epoch"] or (len(groups_seen) >= active_groups and end["row_pos"] == 0):
+                break
+        if offset >= len(items):
+            raise ValueError("Shuffle window offset exceeds reconstructed window.")
+        rng = random.Random(_shuffle_seed(seed, start["epoch"], "window",
+                                          start["group_pos"], start["row_pos"]))
+        rng.shuffle(items)
+        for i in range(offset, len(items), batch_size):
+            chunk = items[i:i + batch_size]
+            refs = [ref for _, ref in chunk]
+            epoch, pq_idx, rg_idx, _ = refs[0]
+            consumed = i + len(chunk)
+            cursor = end if consumed == len(items) else dict(start, window_offset=consumed)
+            yield [doc for doc, _ in chunk], {
+                "epoch": epoch, "pq_idx": pq_idx, "rg_idx": rg_idx,
+                "refs": refs, "cursor": cursor,
+            }
+        start, offset = end, 0
+
+
 def _document_batches(
     split, resume_state_dict, tokenizer_batch_size, data_dir=None, *,
     parquet_paths=None, include_row_offset=False, shuffle_seed=None, row_groups=None,
     row_group_cache=None, bad_sample_policy="error", token_cache_reader=None,
-    allow_empty_rank=False, finite=False,
+    allow_empty_rank=False, finite=False, shuffle_buffer_size=0, shuffle_active_groups=4,
+    shuffle_buffer_bytes=256 * 1024**2,
 ):
     """
     Iterate over document batches (list of text strings) from Parquet files.
@@ -404,10 +465,20 @@ def _document_batches(
     if split == "train" and shuffle_seed is not None:
         if row_groups is None:
             row_groups = _training_row_groups(parquet_paths)
-        yield from _shuffled_document_batches(
-            parquet_paths, row_groups, resume_state_dict, tokenizer_batch_size,
-            shuffle_seed, row_group_cache, bad_sample_policy, token_cache_reader,
+        start = resume_state_dict if resume_state_dict is not None else dict(epoch=1, group_pos=ddp_rank, row_pos=0)
+        raw_size = min(tokenizer_batch_size, shuffle_buffer_size or tokenizer_batch_size)
+        source = _shuffled_document_batches(
+            parquet_paths, row_groups, start, raw_size,
+            shuffle_seed, ddp_rank, ddp_world_size, row_group_cache, bad_sample_policy, token_cache_reader,
         )
+        if not shuffle_buffer_size:
+            yield from source
+            return
+        try:
+            yield from _mixed_windows(source, start, shuffle_seed, tokenizer_batch_size,
+                                      shuffle_buffer_size, shuffle_active_groups, shuffle_buffer_bytes)
+        finally:
+            source.close()
         return
 
     epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
@@ -432,8 +503,8 @@ def _document_batches(
                             resume_group = (last_group // ddp_world_size + 1) * ddp_world_size
                 # Continue round-robin rank assignment across shard boundaries.
                 start = max(shard_offset, resume_group)
-                rank_offset = (ddp_rank - start) % ddp_world_size
-                for rg_idx in range(start + rank_offset - shard_offset, pf.num_row_groups, ddp_world_size):
+                for group_pos in _rank_group_positions(start, groups_seen, ddp_rank, ddp_world_size):
+                    rg_idx = group_pos - shard_offset
                     row_offset = 0
                     if resume_state_dict is not None and (pq_idx, rg_idx) == (
                         resume_state_dict["pq_idx"], resume_state_dict["rg_idx"]
@@ -442,12 +513,7 @@ def _document_batches(
                         if row_offset == pf.metadata.row_group(rg_idx).num_rows:
                             continue
                     try:
-                        batch = (
-                            token_cache_reader.read_row_group(pq_idx, rg_idx)
-                            if token_cache_reader is not None else
-                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None else
-                            pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
-                        )
+                        batch = _read_group(pq_idx, rg_idx, pf, row_group_cache, token_cache_reader)
                     except Exception as error:
                         if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
                                 or bad_sample_policy == "error"):
@@ -684,6 +750,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
     buffer_size=1000, data_dir=None, *, shuffle_seed=DEFAULT_DATA_SHUFFLE_SEED,
+    shuffle_buffer_size=0, shuffle_active_groups=4, shuffle_buffer_bytes=256 * 1024**2,
     independent_documents=False, row_group_cache_bytes=0, bad_sample_policy="error",
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
     token_cache_bindings=None, reject_cross_split_duplicates=False,
@@ -751,6 +818,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     get_vocab_size = getattr(tokenizer, "get_vocab_size", None)
     vocab_size = get_vocab_size() if callable(get_vocab_size) else None
     shuffle_enabled = split == "train" and not finite
+    if (type(shuffle_buffer_size) is not int or shuffle_buffer_size < 0
+            or type(shuffle_active_groups) is not int or shuffle_active_groups < 1
+            or type(shuffle_buffer_bytes) is not int or shuffle_buffer_bytes < 1):
+        raise ValueError("Invalid shuffle window settings.")
     if shuffle_enabled and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
         raise ValueError("shuffle_seed must be an integer for the train split.")
     row_groups = _training_row_groups(parquet_paths) if shuffle_enabled else None
@@ -834,6 +905,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         # Preserve fingerprints for runs created without a cache setting.
         if fim:
             config["fim_rate"] = fim_rate
+        if shuffle_enabled and shuffle_buffer_size:
+            config.update(shuffle_algorithm=f"window_v1:{shuffle_buffer_size}:{shuffle_active_groups}:{shuffle_buffer_bytes}",
+                          shuffle_buffer_size=shuffle_buffer_size, shuffle_active_groups=shuffle_active_groups,
+                          shuffle_buffer_bytes=shuffle_buffer_bytes)
         if row_group_cache_bytes or (exact_resume and "row_group_cache_bytes" in resume_state_dict["config"]):
             config["row_group_cache_bytes"] = row_group_cache_bytes
         if dataset_manifests:
@@ -912,6 +987,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     batches = _document_batches(
         split, cursor, tokenizer_batch_size, parquet_paths=parquet_paths, include_row_offset=True,
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
+        shuffle_buffer_size=shuffle_buffer_size, shuffle_active_groups=shuffle_active_groups,
+        shuffle_buffer_bytes=shuffle_buffer_bytes,
         bad_sample_policy=bad_sample_policy,
         row_group_cache=row_group_cache,
         token_cache_reader=token_cache_reader,
@@ -1142,6 +1219,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "continuation_chunks": 0, "document_body_tokens": 0,
         }
         packed_refs = [] if track_packed_refs and _track_state else None
+        previous_group = None
+        adjacent_pairs = same_group_pairs = 0
         batch_read_refs = [] if track_packed_refs and _track_state else None
         real_token_buffer.zero_()
         for row_idx in range(B):
@@ -1194,6 +1273,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         doc_refs.pop(best_idx)
                 batch_metrics["documents_packed"] += 1
                 batch_metrics["documents_started"] += offset == 1
+                if ref is not None and offset == 1:
+                    group = (ref[1], ref[2])
+                    if previous_group is not None:
+                        adjacent_pairs += 1
+                        same_group_pairs += group == previous_group
+                    previous_group = group
                 batch_metrics["continuation_chunks"] += offset > 1
                 if lossless:
                     if offset != 1 or next_offset < original_length:
@@ -1260,6 +1345,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 )
 
         batch_metrics.update({
+            "packed_adjacent_pairs": adjacent_pairs,
+            "packed_same_group_pairs": same_group_pairs,
             "input_tokens": B * T,
             "supervised_tokens": int((cpu_targets != -1).sum().item()),
             "boundary_targets_masked": boundary_count,

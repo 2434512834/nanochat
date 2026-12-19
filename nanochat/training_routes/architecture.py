@@ -1,10 +1,27 @@
 import math
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
+DEFAULTS = dict(first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
+                router_bias_rate=0., residual_mode="standard", residual_streams=3,
+                dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
+                ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
 
 
 def architecture_options(parser):
+    parser.add_argument("--first-dense-layers", type=int, default=0)
+    parser.add_argument("--expert-hidden-dim", type=int)
+    parser.add_argument("--expert-latent-dim", type=int)
+    parser.add_argument("--router-bias-rate", type=float, default=0.,
+                        help="Per-update selection bias step (0 disables auxiliary-free balancing)")
+    parser.add_argument("--residual-mode", choices=("standard", "attention", "attention-gated", "learned", "streams"),
+                        default="standard")
+    parser.add_argument("--residual-streams", type=int, default=3)
+    parser.add_argument("--dsa-score-gap", type=float, help="Keep top-k keys within this score gap of the winner")
+    parser.add_argument("--index-refresh-threshold", type=float,
+                        help="Refresh cached DSA indices below this per-token cosine similarity")
+    parser.add_argument("--csa-learned-pool", action="store_true", help="Learn 4-token CSA2 pooling weights")
+    parser.add_argument("--qsa-adaptive", action="store_true", help="Adapt multiscale mixing to local score spread")
+    parser.add_argument("--qsa-multiscale", action="store_true", help="Blend 4- and 16-token QSA scores")
     parser.add_argument("--ngram-buckets", type=int, default=0, help="Hashed bigram table size (0 disables)")
     parser.add_argument("--gated-residual", action="store_true")
     parser.add_argument("--residual-span", type=int, default=0, help="Extra residual every N layers (0 disables)")
@@ -39,6 +56,19 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 
 def validate_extensions(c):
+    if c.index_refresh_threshold is not None and (
+            c.attention_variant != "gated-dsa+indexcache" or
+            type(c.index_refresh_threshold) not in (int, float) or not -1 <= c.index_refresh_threshold <= 1):
+        raise ValueError("index_refresh_threshold requires gated DSA and a cosine in [-1, 1]")
+    if type(c.csa_learned_pool) is not bool or (c.csa_learned_pool and c.attention_variant != "csa2"):
+        raise ValueError("csa_learned_pool requires CSA2")
+    if c.dsa_score_gap is not None and (c.dsa_top_k is None or type(c.dsa_score_gap) not in (float, int)
+                                        or not 0 <= c.dsa_score_gap < math.inf):
+        raise ValueError("dsa_score_gap requires DSA and a finite nonnegative gap")
+    if type(c.qsa_adaptive) is not bool or (c.qsa_adaptive and not c.qsa_multiscale):
+        raise ValueError("qsa_adaptive requires qsa_multiscale")
+    if type(c.qsa_multiscale) is not bool or (c.qsa_multiscale and c.qsa_budget is None):
+        raise ValueError("qsa_multiscale requires GDN+QSA")
     if type(c.ngram_buckets) is not int or c.ngram_buckets < 0 or c.ngram_buckets == 1:
         raise ValueError("ngram_buckets must be zero or >= 2")
     if type(c.gated_residual) is not bool or (c.gated_residual and not c.residual_span):
@@ -47,7 +77,27 @@ def validate_extensions(c):
         raise ValueError("residual_span must be zero or between 2 and n_layer")
     if type(c.experts) is not int or type(c.expert_top_k) is not int or type(c.shared_expert) is not bool:
         raise ValueError("Invalid expert types")
+    if type(c.first_dense_layers) is not int or not 0 <= c.first_dense_layers < c.n_layer:
+        raise ValueError("first_dense_layers must leave at least one routed layer")
+    if c.expert_hidden_dim is not None and (type(c.expert_hidden_dim) is not int or c.expert_hidden_dim < 1):
+        raise ValueError("expert_hidden_dim must be positive")
+    if c.expert_latent_dim is not None and (type(c.expert_latent_dim) is not int or
+                                            not 0 < c.expert_latent_dim < c.n_embd):
+        raise ValueError("expert_latent_dim must be positive and smaller than model width")
+    if type(c.router_bias_rate) not in (int, float) or not 0 <= c.router_bias_rate <= 1:
+        raise ValueError("router_bias_rate must be in [0, 1]")
+    if c.residual_mode not in ("standard", "learned", "attention", "attention-gated", "streams"):
+        raise ValueError("Unknown residual_mode")
+    if (type(c.residual_streams) is not int or c.residual_streams < 2 or
+            (c.residual_mode != "streams" and c.residual_streams != 3)):
+        raise ValueError("residual_streams requires streams mode and at least two streams")
+    if c.residual_mode != "standard" and c.residual_span:
+        raise ValueError("Select residual_mode or residual_span, not both")
+    if c.residual_mode in ("attention", "attention-gated") and c.n_layer < 2:
+        raise ValueError("Attention residuals require two or more layers")
     if c.experts == 0:
+        if c.first_dense_layers or c.expert_hidden_dim or c.expert_latent_dim or c.router_bias_rate:
+            raise ValueError("Expert extensions require MoE")
         if c.shared_expert or c.expert_top_k != 1:
             raise ValueError("Expert options require --experts")
     elif not 1 <= c.expert_top_k < c.experts:

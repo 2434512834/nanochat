@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "profile": "formal",
+  "source": {
+    "dir": "checkpoints/cold",
+    "step": 100
+  },
+  "stages": [
+    {
+      "mode": "joint",
+      "steps": 100,
+      "args": [
+        "--train=data/general/train.jsonl",
+        "--validation=data/general/val.jsonl",
+        "--task",
+        "agent",
+        "data/agent/train.jsonl",
+        "--sampling-schedule=runs/joint_schedule.example.json",
+        "--rollout-workers=2",
+        "--prefetch-groups=2",
+        "--group-size=8",
+        "--accumulation-steps=4",
+        "--joint-policy",
+        "--kl-coef=0.01",
+        "--kl-target=0.02",
+        "--policy-epochs=2",
+        "--max-policy-lag=1",
+        "--turn-discount=0.95",
+        "--max-repeat=3",
+        "--dynamic-retries=2",
+        "--save-every=10",
+        "--retention-every=10",
+        "--task-controls",
+        "{\"train\": {\"accuracy\": 0.85, \"cost\": 0.75, \"risk\": 0.03, \"kl\": 0.015}, \"agent\": {\"accuracy\": 0.65, \"cost\": 2.0, \"risk\": 0.05, \"kl\": 0.03}}"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.1
+        }
+      ],
+      "name": "joint_control",
+      "output_dir": "out/joint/model"
+    }
+  ]
+}

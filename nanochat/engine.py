@@ -31,15 +31,17 @@ class KVCache:
     after the final layer.
     """
 
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype):
+    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *, latent=False):
         self.batch_size = batch_size
         self.max_seq_len = seq_len
         self.n_layers = num_layers
         self.n_heads = num_heads
         self.head_dim = head_dim
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
-        self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+        self.latent = latent
+        key_shape, value_shape = self._shapes()
+        self.k_cache = torch.zeros(key_shape, device=device, dtype=dtype)
+        self.v_cache = torch.zeros(value_shape, device=device, dtype=dtype)
         # FlashAttention uses int32 sequence lengths.
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
         # Previous token's normalized embedding for smear (set by model forward pass)
@@ -60,12 +62,17 @@ class KVCache:
         """Get current position (assumes all batch elements at same position)."""
         return self.validate_layout()
 
+    def _shapes(self):
+        base = (self.n_layers, self.batch_size, self.max_seq_len)
+        if self.latent:
+            return (*base, 1, self.n_heads * self.head_dim // 4), (*base, 1, 2 * max(1, self.head_dim // 4))
+        return (base + (self.n_heads, self.head_dim),) * 2
+
     def validate_layout(self):
         """Validate the cache tensors and return their shared valid length."""
         if self.batch_size < 1 or self.n_layers < 1 or self.max_seq_len < 0:
             raise ValueError("Invalid KV cache dimensions")
-        shape = (self.n_layers, self.batch_size, self.max_seq_len, self.n_heads, self.head_dim)
-        if self.k_cache.shape != shape or self.v_cache.shape != shape:
+        if (self.k_cache.shape, self.v_cache.shape) != self._shapes():
             raise ValueError("KV cache tensor shapes do not match their recorded dimensions")
         if self.k_cache.device != self.v_cache.device or self.k_cache.dtype != self.v_cache.dtype:
             raise ValueError("K and V cache device/dtype must match")
@@ -117,7 +124,7 @@ class KVCache:
         if self.validate_layout() != 0 or self.prev_embedding is not None:
             raise ValueError("Cannot prefill a non-empty KV cache")
         other_pos = other.validate_layout()
-        if (self.n_layers != other.n_layers or self.n_heads != other.n_heads
+        if (self.latent != other.latent or self.n_layers != other.n_layers or self.n_heads != other.n_heads
                 or self.head_dim != other.head_dim or self.max_seq_len < other_pos):
             raise ValueError("Incompatible KV cache dimensions for prefill")
         if other.batch_size not in (1, self.batch_size):
@@ -333,6 +340,8 @@ class Engine:
         # decode; multiple candidates only copy the prompt if they continue.
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
+        if getattr(m, "use_mla", False):
+            kv_model_kwargs["latent"] = True
         kv_cache_prefill = KVCache(
             batch_size=1,
             seq_len=len(tokens) + max_tokens - 1 if num_samples == 1 else len(tokens),

@@ -11,6 +11,18 @@ class GateRejected(ValueError):
     """A valid candidate missed a configured threshold."""
 
 
+def improves(current, baseline):
+    """Require a strict aggregate gain without sacrificing any domain."""
+    if current["count"] != baseline["count"] or not baseline["domains"] or (
+            current["domains"].keys() != baseline["domains"].keys()):
+        raise ValueError("Incomparable development sets")
+    for row in (current, baseline):
+        if not all(0 <= v <= 1 for v in (row["accuracy"], *row["domains"].values())):
+            raise ValueError("Invalid development score")
+    return current["accuracy"] > baseline["accuracy"] and all(
+        current["domains"][k] >= v for k, v in baseline["domains"].items())
+
+
 def enforce_gates(name, training, gates):
     for gate in gates:
         split, metric, op, limit = (gate[key] for key in ("split", "metric", "op", "value"))

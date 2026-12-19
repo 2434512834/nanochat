@@ -30,5 +30,6 @@ def auxiliary_loss(model, states, labels, depth, bos):
         hidden = F.rms_norm(states[:, :-1] + teacher, (states.size(-1),))
         states = F.rms_norm(hidden + model.transformer.h[-1].mlp(hidden), (states.size(-1),))
         size = model.loss_chunk_size or targets.numel()
-        total = total + projected_loss(model._project_logits, states, targets, size, "sum")
+        total = total + projected_loss(model._project_logits, states, targets, size, "sum",
+                                       loss_fn=model._training_loss)
     return total / depth

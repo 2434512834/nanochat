@@ -12,6 +12,9 @@ Notable features:
 - FlashAttention and SDPA backends
 """
 
+import os
+from importlib.util import find_spec
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -27,9 +30,10 @@ from nanochat.dsa import DeepSeekSparseAttention
 from nanochat.gdn import GatedDeltaNet
 from nanochat.qsa import QwenSparseAttention
 from nanochat.model_stats import ModelStats
-from nanochat.residual import cross_layer
+from nanochat.residual import DepthMixer, cross_layer
 from nanochat.ngram_embedding import BigramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
+from nanochat.attention.fa2_train import packed_offsets
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
 from nanochat.model_config import (
@@ -84,19 +88,23 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = attention_class(config, layer_idx)(config, layer_idx)
-        self.mlp = build_ffn(config, MLP)
+        self.mlp = build_ffn(config, MLP, layer_idx)
+        self.mixer = DepthMixer(config, layer_idx) if config.residual_mode != "standard" else None
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
         kwargs = {} if shared is None else {"shared": shared}
         x = x + self.attn(norm(x), cos_sin, window_size, kv_cache,
                           attention_backend, document_mask, _validated_pos=_validated_pos, **kwargs)
-        extra = (True,) if report_router else ()
+        routed = report_router and isinstance(self.mlp, SparseExperts)
+        extra = (True,) if routed else ()
         if self.recompute_mlp and self.training and torch.is_grad_enabled() and kv_cache is None:
             result = recompute(self.mlp, norm(x), *extra)
         else:
             result = self.mlp(norm(x), *extra)
-        if report_router:
+        if report_router and not routed:
+            return x + result, 0., 0.
+        if routed:
             output, balance, z_loss = result
             return x + output, balance, z_loss
         return x + result
@@ -118,6 +126,8 @@ class GPT(ModelStats, nn.Module):
             config.compute_dtype = compute_dtype_name(COMPUTE_DTYPE)
         self.compute_dtype = compute_dtype_from_name(config.compute_dtype)
         self.config = config
+        self.fused_softcap_ce = (os.getenv("NANOCHAT_FUSED_CE", "1") != "0"
+                                 and find_spec("triton") is not None)
         self._attention_backend = None
         # Compute per-layer window sizes for sliding window attention
         # window_size is (left, right) tuple: (-1, 0) for full context, (N, 0) for sliding window
@@ -166,7 +176,7 @@ class GPT(ModelStats, nn.Module):
     def configure_attention_backend(self, device, requested=None, *, preflight_batch_size=None, report=None):
         """Bind the runtime backend after model initialization and before compilation."""
         head_dim = self.config.n_embd // self.config.n_head
-        if self.config.dsa_top_k is not None or self.config.qsa_budget is not None or self.config.attention_variant:
+        if any(getattr(self.config, name, None) for name in ("dsa_top_k", "qsa_budget", "attention_variant")):
             if requested not in (None, "auto", "sdpa"):
                 raise ValueError("This attention variant requires --attention-backend auto or sdpa")
             requested = "sdpa"
@@ -215,6 +225,8 @@ class GPT(ModelStats, nn.Module):
                     bound = (3 / projection.in_features) ** 0.5
                     torch.nn.init.uniform_(projection.weight, -bound, bound)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
+            if block.mixer is not None:
+                block.mixer.reset_parameters()
             if isinstance(block.mlp, SparseExperts):
                 block.mlp.init_router(s)
             for mlp in block.mlp.modules():
@@ -400,7 +412,7 @@ class GPT(ModelStats, nn.Module):
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
-                router_balance=0.0, router_z_loss=0.0):
+                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None):
         B, T = idx.size()
         if logits_mode not in ('all', 'last', 'none', 'hidden'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
@@ -419,6 +431,8 @@ class GPT(ModelStats, nn.Module):
                 raise TypeError("logits_mode='none' requires a KVCache")
         if reset_document_positions and document_ids is None:
             raise ValueError("reset_document_positions requires document_ids.")
+        if self.config.router_bias_rate and router_balance:
+            raise ValueError("Adaptive routing requires zero auxiliary balance loss")
         report_router = bool(router_balance or router_z_loss)
         if report_router and (not self.config.experts or targets is None or loss_reduction != "sum"
                               or sparse_lm_head_capacity is not None):
@@ -457,6 +471,8 @@ class GPT(ModelStats, nn.Module):
                               if self.config.qsa_budget is not None or isinstance(block.attn, GatedDeltaNet)):
                     raise ValueError("Missing hybrid attention cache state")
             head_dim = self.config.n_embd // self.config.n_head
+            if kv_cache.latent and not self.config.use_mla:
+                raise ValueError("Latent cache requires MLA")
             if (kv_cache.n_layers != self.config.n_layer or kv_cache.batch_size != B
                     or kv_cache.n_heads != self.config.n_kv_head or kv_cache.head_dim != head_dim
                     or kv_cache.k_cache.device != idx.device or kv_cache.k_cache.dtype != self.compute_dtype):
@@ -480,7 +496,11 @@ class GPT(ModelStats, nn.Module):
             positions = torch.arange(T, device=idx.device)
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
-            document_masks = packed_document_attention_masks(positions, starts, self.window_sizes)
+            if attention_backend.name == "fa2":
+                offsets = packed_offsets(starts) if _packed_offsets is None else _packed_offsets
+                document_masks = dict.fromkeys(self.window_sizes, offsets)
+            else:
+                document_masks = packed_document_attention_masks(positions, starts, self.window_sizes)
         if reset_document_positions:
             # Each packed document starts its RoPE positions at zero. Together
             # with the attention and Smear boundaries, this makes a document's
@@ -525,12 +545,15 @@ class GPT(ModelStats, nn.Module):
         x0 = x  # save initial normalized embedding for x0 residual
         x_backout = None
         penalties = 0
+        history = []
         span = self.config.residual_span
         shared = {} if self.config.attention_variant in SHARED else None
         for i, block in enumerate(self.transformer.h):
             if span and i % span == 0:
                 start_residual = x
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            if block.mixer is not None:
+                x = residual_input = block.mixer.combine(x, history)
             window_size = self.window_sizes[i]
             if (shared is None and self.training and torch.is_grad_enabled() and kv_cache is None
                     and (self.recompute_mode == "block" or (self.recompute_mode == "alternate" and i % 2 == 0))):
@@ -543,6 +566,8 @@ class GPT(ModelStats, nn.Module):
             if report_router:
                 x, balance, z_loss = x
                 penalties = penalties + router_balance * balance + router_z_loss * z_loss
+            if block.mixer is not None:
+                x = block.mixer.update(residual_input, x, history)
             if span and (i + 1) % span == 0:
                 x = cross_layer(x, start_residual, self.config.gated_residual)
             if i == self.backout_layer:
@@ -573,9 +598,10 @@ class GPT(ModelStats, nn.Module):
 
         if mtp_depth or report_router:
             size = self.loss_chunk_size or targets.numel()
-            primary = projected_loss(self._project_logits, x, targets, size, "sum")
+            primary = projected_loss(self._project_logits, x, targets, size, "sum",
+                                     loss_fn=self._training_loss)
             if report_router:
-                primary = primary + penalties * targets.ne(-1).sum() / self.config.n_layer
+                primary = primary + penalties * targets.ne(-1).sum() / (self.config.n_layer - self.config.first_dense_layers)
             if mtp_depth:
                 primary = primary + mtp_weight * auxiliary_loss(self, x, targets, mtp_depth, mtp_bos)
             return primary
@@ -588,8 +614,17 @@ class GPT(ModelStats, nn.Module):
                 return sparse_loss
 
         if self.loss_chunk_size:
-            return projected_loss(self._project_logits, x, targets, self.loss_chunk_size, loss_reduction)
+            return projected_loss(self._project_logits, x, targets, self.loss_chunk_size, loss_reduction,
+                                  loss_fn=self._training_loss)
+        return self._training_loss(x, targets, loss_reduction)
 
+    def _training_loss(self, x, targets, loss_reduction):
+        if (self.fused_softcap_ce and self.training and x.is_cuda
+                and torch.version.cuda and targets.dtype == torch.long and targets.device == x.device
+                and loss_reduction in ("mean", "sum", "none")
+                and 0 < targets.numel() * self.config.vocab_size < 2**31):
+            from nanochat.training_routes.softcap_ce import softcap_ce
+            return softcap_ce(self.lm_head(x)[..., :self.config.vocab_size], targets, loss_reduction)
         return _supervised_cross_entropy(self._project_logits(x), targets, loss_reduction)
 
     @torch.inference_mode()

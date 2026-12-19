@@ -20,11 +20,16 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
     if not isinstance(signature, dict):
         return None, "signature must be a dict"
     missing = set(_FIELDS) - set(signature)
-    extra = set(signature) - set(_FIELDS)
+    fields = _FIELDS
+    execution = ("fa2_mode", "fa2_chunk_size", "full_sequence_backend")
+    if set(execution).intersection(signature):
+        fields += execution
+        missing.update(set(execution) - set(signature))
+    extra = set(signature) - set(fields)
     if missing or extra:
         return None, (f"signature fields differ from the required policy fields "
                       f"(missing={sorted(map(str, missing))}, extra={sorted(map(str, extra))})")
-    normalized = {field: signature[field] for field in _FIELDS}
+    normalized = {field: signature[field] for field in fields}
     for field in ("compute_dtype", "attention_backend"):
         value = normalized[field]
         if not isinstance(value, str) or not value:
@@ -75,7 +80,9 @@ def validate_runtime_signature(signature: dict, *, world_size: int, label: str) 
     if failures:
         raise RuntimeSignatureError(f"{name} runtime signature invalid: {'; '.join(failures)}")
     differences = []
-    for field in _FIELDS:
+    if any(set(item["signature"]) != set(checked) for item in gathered):
+        raise RuntimeSignatureError(f"{name} runtime signature fields differ across ranks")
+    for field in checked:
         values = [item["signature"][field] for item in gathered]
         if any(value != values[0] for value in values[1:]):
             differences.append(f"{field}: " + ", ".join(

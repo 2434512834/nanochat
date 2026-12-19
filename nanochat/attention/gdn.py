@@ -14,6 +14,7 @@ class GatedDeltaNet(nn.Module):
     parallel_stride = 256
     serial_stride = 64
     checkpoint_scan = True
+    full_sequence_backend = None
 
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -51,10 +52,23 @@ class GatedDeltaNet(nn.Module):
             else:
                 same = document_mask[:, 0].diagonal(offset=-1, dim1=1, dim2=2)
             keep = F.pad(same, (1, 0), value=True)
-        parallel = x.is_cuda and t >= 8 and self.parallel_stride is not None
+        if self.full_sequence_backend == "fla" and kv_cache is None and x.is_cuda and t >= 8:
+            from .fla_train import fla_delta
+            if getattr(self, "fast_full", True):
+                y = fla_delta(raw, log_decay, beta, self.taps, keep, output_gate=self.gate(x))
+                return self.c_proj(y.reshape(b, t, c))
+            y = fla_delta(raw, log_decay, beta, self.taps, keep)
+            y = F.rms_norm(y, (d,), eps=1e-6)
+            return self.c_proj(y.to(x.dtype).reshape(b, t, c) * F.silu(self.gate(x)))
+        # Keep the one-token recurrence for decode. On CPU the block solve
+        # amortizes its launch cost on long chunks with modest thread counts.
+        parallel = self.parallel_stride is not None and (
+            (x.is_cuda and t >= 8) or (x.device.type == "cpu" and t >= 64 and torch.get_num_threads() <= 8))
         decay = log_decay if parallel else log_decay.exp()
         scan = chunk_delta if parallel else self._scan
         stride = self.parallel_stride if parallel else self.serial_stride
+        if self.full_sequence_backend and kv_cache is None:
+            stride = t
         chunks = []
         for start in range(0, t, stride):
             sl = slice(start, start + stride)
@@ -80,8 +94,8 @@ class GatedDeltaNet(nn.Module):
         outputs = []
         for i in range(t):
             if keep is not None:
-                history = history * keep[:, i, None, None]
-                state = state * keep[:, i, None, None, None]
+                history = history.masked_fill(~keep[:, i, None, None], 0.)
+                state = state.masked_fill(~keep[:, i, None, None, None], 0.)
             frames = torch.cat((history, raw[:, i:i+1]), dim=1)
             history = frames[:, 1:]
             filtered = F.silu((frames * taps.T).sum(1))
@@ -92,8 +106,8 @@ class GatedDeltaNet(nn.Module):
             for j in range(self.updates):
                 k = F.normalize(features[:, 1 + 2 * j], dim=-1)
                 v = features[:, 2 + 2 * j]
-                error = v - (k.unsqueeze(-1) * state).sum(-2)
+                error = v - (k.unsqueeze(-2) @ state).squeeze(-2)
                 delta = beta[:, i, j, :, None] * error
                 state = state + k.unsqueeze(-1) * delta.unsqueeze(-2)
-            outputs.append((q.unsqueeze(-1) * state).sum(-2))
+            outputs.append((q.unsqueeze(-2) @ state).squeeze(-2))
         return torch.stack(outputs, 1), state, history

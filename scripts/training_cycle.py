@@ -15,8 +15,8 @@ from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
 
-ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "distill", "rlvr", "joint", "agent", "dpo")
-NATIVE = {"agent": "rlvr", "context": "cpt", "joint": "rlvr", "cpt": "cpt", "distill": "distill",
+ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "cold_start", "distill", "rlvr", "joint", "agent", "dpo")
+NATIVE = {"cold_start": "distill", "agent": "rlvr", "context": "cpt", "joint": "rlvr", "cpt": "cpt", "distill": "distill",
           "dpo": "dpo", "rlvr": "rlvr"}
 
 
@@ -27,6 +27,14 @@ def publish(path, obj):
 
 
 def validate(spec):
+    if "strict_policy" in spec:
+        from eval.strict import validate_policy
+        policy = spec["strict_policy"]
+        validate_policy(json.loads(Path(policy).read_bytes()) if isinstance(policy, str) else policy)
+        if "test" in spec.get("self_improve", {}) or "capabilities" in spec or "capabilities_file" in spec:
+            raise ValueError("Strict runs separate training probes, development and final reporting")
+        if any(g["min_accuracy"] <= 0 or g["max_drop"] > .02 for g in spec["evaluations"]):
+            raise ValueError("Strict training requires positive accuracy and max_drop <= 0.02")
     if "context_checks" in spec:
         from eval.context_curriculum import validate_checks
         validate_checks(spec["context_checks"])
@@ -34,8 +42,10 @@ def validate(spec):
     modes = [s["mode"] for s in stages]
     if modes[:2] != ["tokenizer", "base"] or modes != sorted(modes, key=ORDER.index):
         raise ValueError("Expected tokenizer, base, then ordered curriculum stages")
-    if any(modes.count(m) > 1 for m in ORDER if m not in ("context", "cpt")):
-        raise ValueError("Only context and cpt stages may repeat")
+    if any(modes.count(m) > 1 for m in ORDER if m not in ("context", "cpt", "distill")):
+        raise ValueError("Only context, distill and cpt stages may repeat")
+    if "cold_start" in modes and "sft" not in modes:
+        raise ValueError("Cold start requires an SFT parent")
     for i, s in enumerate(stages):
         args = s.get("args", [])
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
@@ -46,6 +56,8 @@ def validate(spec):
             raise ValueError("The cycle manages checkpoint selection and steps")
         if i and (type(s.get("steps")) is not int or s["steps"] < 1):
             raise ValueError("Expected positive stage steps")
+        if s["mode"] == "cold_start" and not s.get("gates"):
+            raise ValueError("Cold start requires a validation gate")
         if s["mode"] == "indexer":
             if args or not all(s.get(k) for k in ("train", "validation")):
                 raise ValueError("Indexer uses train and validation fields without extra args")
@@ -111,10 +123,20 @@ def base_directory(root):
 
 
 def run_cycle(spec, run_native, evaluate, gate_rejected):
-    stages = validate(spec)
     root = Path(spec["run_dir"]).resolve()
+    if isinstance(spec.get("strict_policy"), str):
+        spec = dict(spec, strict_policy=json.loads(Path(spec["strict_policy"]).read_bytes()))
+    if "mid_training" in spec:
+        # Bind the complete schedule into the immutable version-2 plan.
+        recipe = spec["mid_training"]
+        if isinstance(recipe, str):
+            recipe = json.loads(Path(recipe).read_bytes())
+        spec = dict(spec, mid_training=recipe)
+    validate(spec)
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root / ".cycle.lock"), timeout=0), base_directory(root):
+        if (root/"selection.json").exists() or (root/"final.json").exists():
+            raise ValueError("Selection frozen. This run cannot resume training")
         plan = root / "plan.json"
         if not plan.exists():
             if any(p.name != ".cycle.lock" for p in root.iterdir()):
@@ -122,13 +144,51 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             publish(plan, spec)
         if json.loads(plan.read_bytes()) != spec:
             raise ValueError("Plan changed. Use a fresh run_dir")
+        if "strict_policy" in spec and (root/"training_candidates.json").exists():
+            return json.loads((root/"best.json").read_bytes())
+        if "strict_policy" not in spec and "self_improve" in spec and (root / "improvement.json").exists():
+            # Never reopen the sealed test set on a completed cycle restart.
+            best = json.loads((root / "best.json").read_bytes())
+            latest = json.loads((root / "promoted.json").read_bytes())
+            for entry in (best, latest):
+                meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
+                if meta["checkpoint_id"] != entry["checkpoint_id"]:
+                    raise ValueError("Completed cycle checkpoint changed")
+            return best
+        expanded = list(spec["stages"])
+        if "mid_training" in spec:
+            from scripts.mid_train import compile_plan
+            recipe = spec["mid_training"]
+            if any(s["mode"] in ("context", "cpt") for s in expanded):
+                raise ValueError("Do not combine mid_training with explicit CPT stages")
+            mid = compile_plan(recipe, root)["stages"]
+            insertion = 3 if len(expanded) > 2 and expanded[2]["mode"] == "indexer" else 2
+            expanded[insertion:insertion] = mid
+        stages = validate(dict(spec, stages=expanded))
         gates = spec["evaluations"]
         cases = [c for g in gates for c in load_suite(g["suite"], expected_sha256=g["sha256"])[0]]
         matrix = spec.get("capabilities")
         if "capabilities" in spec:
             cases.extend(capabilities.validate(matrix))
+        if "self_improve" in spec:
+            from nanochat.reasoning.tasks import read_tasks
+            repair = spec["self_improve"]
+            if "train" in repair:
+                from nanochat.reasoning.tasks import isolated
+                isolated(*(read_tasks(repair[k], k) for k in ("train", "validation", "dev", "test")
+                           if k in repair))
+            for split in ("validation", "dev", "test"):
+                if split in repair:
+                    for row in read_tasks(repair[split], split):
+                        cases.append(dict(messages=[dict(role="user", content=row["prompt"])],
+                                          family_id=row.get("group_id", row.get("family_id")), sample_id=row.get("sample_id"),
+                                          parent_id=row.get("parent_id")))
         anchor = None
         stages = [dict(s) for s in stages]
+        for stage in stages:
+            if stage["mode"] != "tokenizer" and "continual_config" in spec and not any(
+                    a.split("=",1)[0] == "--continual-config" for a in stage.get("args",[])):
+                stage["args"] = [*stage.get("args",[]),"--continual-config",spec["continual_config"]]
         native = [dict(s, name=str(i), mode=NATIVE[s["mode"]]) for i, s in enumerate(stages)
                   if s["mode"] in NATIVE]
         for i, stage in enumerate(stages):
@@ -142,7 +202,19 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             if stage["mode"] == "indexer":
                 native.append(dict(name=str(i), mode="cpt", args=[
                     "--train", stage["train"], "--validation", stage["validation"]]))
-        audit_stage_splits(native, cases)
+        policies = set()
+        for stage in stages:
+            args = stage.get("args",[])
+            for pos,arg in enumerate(args):
+                if arg.split("=",1)[0] == "--continual-config":
+                    policies.add(arg.split("=",1)[1] if "=" in arg else args[pos+1])
+        if policies:
+            audit_stage_splits(native,cases,continual_paths=policies)
+        else:
+            audit_stage_splits(native, cases)
+        if "strict_policy" in spec:
+            from eval.strict import training_hashes
+            probes = training_hashes(native, cases, spec.get("self_improve"), policies)
         if not (root / "tokenizer").exists():
             execute("tok_train", stages[0].get("args", []))
         from nanochat.tokenizer import get_tokenizer
@@ -150,9 +222,71 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         sample = "中文 test 123\n"
         if tok.decode(tok.encode(sample)) != sample:
             raise ValueError("Tokenizer roundtrip failed")
+        for stage in stages:
+            if stage["mode"] == "cold_start":
+                from nanochat.reasoning.tasks import check_cold
+                check_cold(stage, tok)
         previous = None
         accepted = []
         baseline = {}
+
+        def promote(i, stage, output, step, family, expected_id=None):
+            nonlocal previous, anchor
+            mode = stage["mode"]
+            checked = _verify_candidate_checkpoint(output, step, purpose="model")
+            uid = checked["checkpoint_id"]
+            if "continual_config" in spec and not checked.get("continual"):
+                raise ValueError(f"{mode} checkpoint missing continual validation")
+            if expected_id and uid != expected_id:
+                raise ValueError("Candidate changed during promotion")
+            scores = []
+            for j, gate in enumerate(gates):
+                with TemporaryDirectory(dir=root) as temp:
+                    report = evaluate(gate, output, step, uid, Path(temp))
+                    result = json.loads(report.read_bytes())
+                    publish(root / f"eval-{i}-{j}.json", result)
+                    scores.append(result["scoring"]["normalized"]["overall"]["accuracy"])
+            record = dict(mode=mode, family=family, dir=str(output), step=step,
+                          checkpoint_id=uid, scores=scores, mean=sum(scores)/len(scores))
+            if "continual" in checked:
+                record["domain_best"] = checked["continual"]["best"]
+                record["domain_metrics"] = checked["continual"]["history"][-1]["end"]
+            if "name" in stage:
+                record["name"] = stage["name"]
+            passed = assess(gates, scores, previous)
+            record["best_scores"] = ([max(a, b) for a, b in zip(previous["best_scores"], scores)]
+                                     if previous else scores)
+            if matrix:
+                result_path = root / f"capabilities-{i}.json"
+                candidate = capabilities.evaluate(matrix, output, step, uid, result_path, anchor)
+                record["capability_report"] = str(result_path)
+                record["capability_failures"] = candidate["failures"]
+                passed = passed and candidate["passed"]
+            if "context_checks" in spec and mode in ("base", "indexer", "cpt", "context"):
+                from eval.context_curriculum import evaluate_checkpoint
+                report = evaluate_checkpoint(output, step, uid, spec["context_checks"], baseline)
+                publish(root / f"context-{i}.json", report)
+                record["context_failures"] = report["failures"]
+                passed = passed and not report["failures"]
+                if passed:
+                    # Compare to the best score so far per task, preventing cumulative drift.
+                    for key, level in report["levels"].items():
+                        old = baseline.get(key, {}).get("scores", {})
+                        baseline[key] = dict(level, scores={k:max(v, old.get(k, 0))
+                                                           for k, v in level["scores"].items()})
+            publish(root / f"decision-{i}.json", dict(candidate=record, passed=passed, parent=previous))
+            if not passed:
+                if stage.get("optional"):
+                    return False
+                raise ValueError(f"{mode} failed evaluation. Previous promotion retained")
+            if matrix:
+                anchor = candidate
+            previous = record
+            accepted.append(record)
+            publish(root / "best.json", max(accepted, key=lambda x: x["mean"]))
+            publish(root / "promoted.json", previous)
+            return True
+
         for i, stage in enumerate(stages[1:], 1):
             mode = stage["mode"]
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
@@ -165,9 +299,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                             "--output-dir", str(output), "--expected-steps", str(step),
                             "--data", stage["train"], "--validation", stage["validation"],
                             "--min-mass", str(stage["min_mass"]), "--device", stage.get("device", "cpu")]
+                    for key in ("convert_top_k", "lm_weight"):
+                        if key in stage:
+                            args.extend(["--" + key.replace("_", "-"), str(stage[key])])
                     if "initial_k" in stage:
                         args.extend(["--initial-k", str(stage["initial_k"])])
-                    execute("indexer_train", args)
+                    if "sparse_weight" in stage:
+                        args.extend(["--sparse-weight", str(stage["sparse_weight"])])
+                    execute("indexer_train", args + stage.get("args", []))
                 info = _verify_candidate_checkpoint(output, step, purpose="model")
                 if (info.get("indexer_parent") != previous["checkpoint_id"] or
                         info.get("indexer_train_sha256") != sha256_file(stage["train"]) or
@@ -208,48 +347,30 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                     raise
             else:
                 train_direct(stage, output, previous)
-            uid = _verify_candidate_checkpoint(output, step, purpose="model")["checkpoint_id"]
-            scores = []
-            for j, gate in enumerate(gates):
-                with TemporaryDirectory(dir=root) as temp:
-                    report = evaluate(gate, output, step, uid, Path(temp))
-                    result = json.loads(report.read_bytes())
-                    publish(root / f"eval-{i}-{j}.json", result)
-                    scores.append(result["scoring"]["normalized"]["overall"]["accuracy"])
-            record = dict(mode=mode, family=family, dir=str(output), step=step,
-                          checkpoint_id=uid, scores=scores, mean=sum(scores)/len(scores))
-            passed = assess(gates, scores, previous)
-            record["best_scores"] = ([max(a, b) for a, b in zip(previous["best_scores"], scores)]
-                                     if previous else scores)
-            if matrix:
-                result_path = root / f"capabilities-{i}.json"
-                candidate = capabilities.evaluate(matrix, output, step, uid, result_path, anchor)
-                record["capability_report"] = str(result_path)
-                record["capability_failures"] = candidate["failures"]
-                passed = passed and candidate["passed"]
-            if "context_checks" in spec and mode in ("base", "indexer", "cpt", "context"):
-                from eval.context_curriculum import evaluate_checkpoint
-                report = evaluate_checkpoint(output, step, uid, spec["context_checks"], baseline)
-                publish(root / f"context-{i}.json", report)
-                record["context_failures"] = report["failures"]
-                passed = passed and not report["failures"]
-                if passed:
-                    # Compare to the best score so far per task, preventing cumulative drift.
-                    for key, level in report["levels"].items():
-                        old = baseline.get(key, {}).get("scores", {})
-                        baseline[key] = dict(level, scores={k:max(v, old.get(k, 0))
-                                                           for k, v in level["scores"].items()})
-            publish(root / f"decision-{i}.json", dict(candidate=record, passed=passed, parent=previous))
-            if not passed:
-                if stage.get("optional"):
-                    continue
-                raise ValueError(f"{mode} failed evaluation. Previous promotion retained")
-            if matrix:
-                anchor = candidate
-            previous = record
-            accepted.append(record)
-            publish(root / "promoted.json", previous)
+            promote(i, stage, output, step, family)
+
+        if "self_improve" in spec:
+            from scripts.self_improve import run
+            from uuid import uuid4
+            attempt = "repair-" + uuid4().hex
+            config = dict(spec["self_improve"], run_dir=str(root / attempt),
+                          source=dict(dir=previous["dir"], step=previous["step"]))
+            if "continual_config" in spec:
+                config["continual_config"] = spec["continual_config"]
+
+            def check(candidate, index):
+                return promote(f"{attempt}-{index}", dict(mode="self_improve", optional=True),
+                               Path(candidate["dir"]), candidate["step"], "distill",
+                               candidate["checkpoint_id"])
+
+            def audit(repair):
+                audit_stage_splits([*native, repair], cases, continual_paths=policies)
+
+            publish(root / "improvement.json", run(config, promotion_check=check, audit_stage=audit))
         best = max(accepted, key=lambda x: x["mean"])
         publish(root / "best.json", best)
+        if "strict_policy" in spec:
+            publish(root/"training_candidates.json", dict(policy=spec["strict_policy"],
+                    candidates=accepted, training_probes=sorted(probes)))
         print(json.dumps(best))
         return best

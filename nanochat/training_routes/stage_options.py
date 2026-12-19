@@ -6,6 +6,7 @@ from .recompute import memory_options
 
 
 def parse_routes(parser, mode):
+    parser.add_argument("--continual-config", type=Path)
     if mode == "cpt":
         parser.add_argument("--cross-rank-experts", action="store_true")
         parser.add_argument("--extend-context-to", type=int)
@@ -15,6 +16,9 @@ def parse_routes(parser, mode):
         parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native"), default="auto")
         parser.add_argument("--fim-rate", type=float, default=0.0)
         parser.add_argument("--reject-overlap-tokens", type=int, default=0)
+    if mode in ("distill", "cpt", "dpo"):
+        parser.add_argument("--expert-parallel", action="store_true",
+                            help="Shard routed experts and optimizer states across torchrun ranks")
     if mode in ("distill", "cpt"):
         parser.add_argument("--extra-teacher", nargs=3, action="append", default=[],
                             metavar=("DIR", "STEP", "WEIGHT"))
@@ -27,6 +31,9 @@ def parse_routes(parser, mode):
         parser.add_argument("--online-reward", type=Path)
         parser.add_argument("--preference", choices=("dpo", "ipo", "simpo"), default="dpo")
         parser.add_argument("--simpo-margin", type=float, default=0.5)
+    parser.add_argument("--retention-every", type=int, default=0)
+    parser.add_argument("--max-retention-drop", type=float, default=.05)
+    parser.add_argument("--max-loss-drift", type=float, default=.1)
     memory_options(parser)
     parser.add_argument("--example-storage", choices=("memory", "disk"), default="memory")
     parser.add_argument("--ffn-sharding", choices=("tp","ep"), help="Split FFNs across visible CUDA devices")
@@ -39,6 +46,9 @@ def parse_routes(parser, mode):
     parser.add_argument("--hard-candidates", type=int, default=4)
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
     args = parser.parse_args()
+    if (args.retention_every < 0 or not 0 <= args.max_retention_drop <= 1
+            or not 0 <= args.max_loss_drift < math.inf):
+        parser.error("Invalid retention limits")
     if not 0 < args.initial_fraction <= 1 or args.hard_candidates < 1:
         parser.error("Invalid sampler parameters")
     if mode == "cpt":
@@ -74,8 +84,15 @@ def stage_settings(args):
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.
     settings.pop("extra_teacher", None)
+    if not settings.get("continual_config"):
+        settings.pop("continual_config", None)
+    if not settings.get("retention_every"):
+        for key in ("retention_every", "max_retention_drop", "max_loss_drift"):
+            settings.pop(key, None)
     if settings.get("student_candidates") == 1:
         settings.pop("student_candidates")
+    if not settings.get("expert_parallel"):
+        settings.pop("expert_parallel", None)
     if not settings.get("cross_rank_experts"):
         settings.pop("cross_rank_experts", None)
     if not settings.get("adaptive_tasks"):

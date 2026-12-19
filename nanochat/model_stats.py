@@ -45,9 +45,10 @@ class ModelStats:
         # the model FLOPs must not change with the chosen matmul precision.
         matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
         if self.config.experts:
-            inactive = self.config.experts - self.config.expert_top_k
-            matmul_params -= inactive * sum(
-                p.numel() for block in self.transformer.h for p in block.mlp.experts[0].parameters())
+            matmul_params -= sum(
+                (len(block.mlp.experts) - self.config.expert_top_k) * p.numel()
+                for block in self.transformer.h if hasattr(block.mlp, "experts")
+                for p in block.mlp.experts[0].parameters())
         return matmul_params
 
     def estimate_decode_flops(self, context_len):
@@ -82,18 +83,15 @@ class ModelStats:
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = self.compute_dtype.itemsize # the KV cache is kept in the compute dtype
+        if self.config.use_mla:
+            return self.config.n_layer * (self.config.n_embd // 4 + 2 * max(1, head_dim // 4)) * kv_dtype_bytes
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):
         """Bytes of KV cache *read* by one decode step at a given context length, per row.
         A left window reads up to `window + 1` keys, including the current one."""
-        head_dim = self.config.n_embd // self.config.n_head
-        kv_dtype_bytes = self.compute_dtype.itemsize
-        total = 0
-        for window, _ in self.window_sizes:
-            total += (2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
-                      * _window_key_count(window, context_len))
-        return total
+        per_layer = self.kv_bytes_per_token() // self.config.n_layer
+        return per_layer * sum(_window_key_count(window, context_len) for window, _ in self.window_sizes)
 
     def num_scaling_params(self):
         """

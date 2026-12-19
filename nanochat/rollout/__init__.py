@@ -7,6 +7,7 @@ from collections import deque
 import torch
 
 from nanochat.rewards import score, suspicious, validate
+from nanochat.agent.session import Session, transition, validate_interactive
 
 
 def specification(row, default, gold):
@@ -28,27 +29,8 @@ def specification(row, default, gold):
             isinstance(s.get(k), str) and s[k].strip() for k in ("action", "observation")) for s in steps):
         raise ValueError("agent_steps must contain action and observation strings")
     if env.get("interactive"):
-        if verifier != "agent" or steps or env["initial"] == env["goal"]:
-            raise ValueError("Interactive agent requires a distinct goal and no scripted steps")
-        if type(env.get("max_steps", 64)) is not int or not 1 <= env.get("max_steps", 64) <= 256:
-            raise ValueError("Invalid interactive step budget")
-        observations = env.get("observations", {})
-        if (not isinstance(observations, dict) or
-                not all(isinstance(s, str) and s.strip() for s in observations.values()) or
-                not isinstance(env["goal"], str) or not env["goal"].strip()):
-            raise ValueError("Expected a string goal and nonempty text observations")
-        for state, actions in env["transitions"].items():
-            if not isinstance(actions, dict) or not all(isinstance(a, str) and a.strip() and
-                    isinstance(dest, str) and dest.strip() for a, dest in actions.items()):
-                raise ValueError("Expected string actions and destination states")
+        validate_interactive(verifier, steps, env)
     return verifier, steps, history, env, difficulty
-
-
-def transition(env, state, action):
-    dest = env["transitions"].get(state, {}).get(action.strip())
-    new_state = state if dest is None else dest
-    observation = env.get("observations", {}).get(new_state, new_state)
-    return new_state, observation if dest is not None else "Invalid action. " + observation
 
 
 def verify(verifier, gold, text, history=(), env=None):
@@ -78,7 +60,7 @@ def stream_groups(examples, sample, rng, prefetch):
             yield pending.popleft().result()
 
 
-def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks):
+def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks, *, audit=False):
     key = prompt(example)
     verifier, steps, history_messages, env, _ = tasks[key] if tasks is not None else (args.verifier, [], [], {}, 0)
     answer = tok.decode(list(example[0][1][len(key)-1:-1]))
@@ -87,43 +69,62 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks)
 
     @torch.no_grad()
     def episode(seed):
+        lengths = []
+        actions = set()
+
+        def finish(seq, raw, issue="", bonus=0.):
+            if audit:
+                return seq, raw, tuple(lengths), issue, bonus
+            if not bonus:
+                return seq, raw
+            return seq, raw + bonus if raw == 1 else min(.999, raw + bonus)
+
         prefix = list(key)
         labels = [-100] * (len(prefix)-1)
         interactive = verifier == "agent" and env.get("interactive")
         turns = env.get("max_steps", 64) if interactive else len(steps)+1
-        state = env.get("initial")
+        session = Session(env) if interactive else None
+        remaining = getattr(args, "episode_budget", 0) or limit
         for turn in range(turns):
+            if remaining <= 0:
+                return finish(seq, 0., "budget")
             reply = []
-            for token in model.generate(prefix, min(args.reply_budget, limit-len(prefix)),
+            for token in model.generate(prefix, min(remaining, args.reply_budget, limit-len(prefix)),
                                         temperature=0. if evaluate else 1., seed=(seed+turn) % 2**31):
                 reply.append(token)
                 if token in special:
                     break
             if not reply:
                 raise ValueError("Empty rollout")
+            remaining -= len(reply)
+            lengths.append(len(reply))
             labels.extend(reply)
             seq = (prefix + reply[:-1], labels)
             text = tok.decode(reply[:-1]).strip() if reply[-1] == stop else ""
-            valid = bool(text) and "\ufffd" not in text and not suspicious(text, getattr(args, "max_repeat", 0))
+            repeat = getattr(args, "max_repeat", 0) or (3 if audit or getattr(args, "joint_policy", False) else 0)
+            issue = "invalid" if not text or "\ufffd" in text else "suspicious" if suspicious(text, repeat) else ""
+            valid = not issue
             if interactive:
                 if not valid:
-                    return seq, 0.
-                state, observation = transition(env, state, text)
-                if state == env["goal"] or turn == turns-1:
-                    return seq, float(state == env["goal"])
+                    return finish(seq, 0., issue)
+                if session.workspace is None:
+                    if (audit or getattr(args, "joint_policy", False)) and (session.state, text) in actions:
+                        return finish(seq, 0., "loop")
+                    actions.add((session.state, text))
+                observation = session.step(text)
+                if session.done:
+                    return finish(seq, float(session.passed))
             elif turn == len(steps):
                 reward = score(verifier, history_messages, text, answer, env) if valid else 0.
-                if scorer and valid:
-                    bonus = .25 * scorer(prefix, text)
-                    reward = reward + bonus if reward == 1 else min(.999, reward + bonus)
-                return seq, reward
+                bonus = .25 * scorer(prefix, text) if scorer and valid else 0.
+                return finish(seq, reward, issue, bonus)
             elif not valid or text != steps[turn]["action"].strip():
-                return seq, 0.
+                return finish(seq, 0., issue)
             history = prefix + reply
             prefix = tok.render_next_turn(observation if interactive else steps[turn]["observation"],
                                           history_tokens=history)
             if interactive and len(prefix) >= limit:
-                return seq, 0.
+                return finish(seq, 0., "context")
             if len(prefix) >= limit:
                 raise ValueError("Agent trajectory exceeds context budget")
             labels.extend([-100] * (len(prefix) - len(history)))

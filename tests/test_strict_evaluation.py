@@ -1,0 +1,126 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from eval import strict
+from scripts import training_cycle as cycle
+
+
+def policy():
+    return strict.read(Path("eval/strict_policy.json"))
+
+
+def test_strict_configuration():
+    spec = strict.read(Path("runs/strict_cycle.json"))
+    cycle.validate(spec)
+    assert len(strict.validate_policy(policy())) == 22
+    spec["evaluations"][0]["min_accuracy"] = 0
+    with pytest.raises(ValueError, match="positive"):
+        cycle.validate(spec)
+    spec["evaluations"][0]["min_accuracy"] = .5
+    spec["self_improve"]["test"] = "forbidden"
+    with pytest.raises(ValueError, match="separate"):
+        cycle.validate(spec)
+    cfg = policy()
+    cfg["metrics"]["aime"]["floor"] = 0
+    with pytest.raises(ValueError):
+        strict.validate_policy(cfg)
+
+
+def report(uid, split="dev", score=.9):
+    rows = {}
+    for name, cfg in policy()["metrics"].items():
+        total = cfg["min_samples"]
+        rows[name] = dict(total=total, score=1. if name in strict.LOWER else score,
+                          protocol=cfg["protocol"], dataset_sha256=strict.digest([name,split]),
+                          sample_hashes=[strict.digest([split,name,i]) for i in range(total)])
+    return dict(checkpoint_id=uid, split=split, results=rows)
+
+
+def test_freeze_and_holdout(tmp_path, monkeypatch):
+    monkeypatch.setattr(strict, "verify", lambda entry: None)
+    inventory = tmp_path/"inputs.json"
+    inventory.write_text("a"*64+"\n")
+    strict.publish(tmp_path/"training_candidates.json",
+                   dict(candidates=[dict(checkpoint_id=u) for u in ("A","B","C")],
+                        training_probes=["b"*64], policy=policy()))
+    for uid, score in zip("ABC", [.88,.91,.99]):
+        data = report(uid,score=score)
+        if uid == "C":
+            data["results"]["aime"]["score"] = .87
+        strict.publish(tmp_path/(uid+".json"),data)
+    lock = strict.select(tmp_path,tmp_path,inventory)
+    assert lock["selected"]["checkpoint_id"] == "B"
+    with pytest.raises(ValueError, match="already frozen"):
+        strict.select(tmp_path,tmp_path,inventory)
+    with pytest.raises(ValueError, match="cannot resume"):
+        cycle.run_cycle(dict(run_dir=str(tmp_path),stages=[dict(mode="tokenizer"),dict(mode="base",steps=1)],
+                             evaluations=[dict(min_accuracy=.5,max_drop=.02)]), None,None,ValueError)
+    snapshot = (tmp_path/"selection.json").read_bytes()
+    path = tmp_path/"sealed.json"
+    held = dict(report("B","final",0), selection_id=lock["selection_id"])
+    for invalid in (dict(held,checkpoint_id="A"), dict(held,split="dev"), dict(held,selection_id="old")):
+        strict.publish(path,invalid)
+        with pytest.raises(ValueError):
+            strict.final(tmp_path,path)
+    shared = dict(report("B","dev"),split="final", selection_id=lock["selection_id"])
+    strict.publish(path,shared)
+    with pytest.raises(ValueError, match="overlap"):
+        strict.final(tmp_path,path)
+    strict.publish(path,held)
+    inventory.write_text("c"*64+"\n")
+    with pytest.raises(ValueError, match="inventory changed"):
+        strict.final(tmp_path,path)
+    inventory.write_text("a"*64+"\n")
+    result = strict.final(tmp_path,path)
+    assert result["results"]["aime"]["score"] == 0 and "passed" not in result
+    assert (tmp_path/"selection.json").read_bytes() == snapshot
+    with pytest.raises(ValueError, match="already recorded"):
+        strict.final(tmp_path,path)
+
+
+def test_invalid_reports():
+    data = report("test")
+    cfg = policy()["metrics"]
+    check = lambda: strict.inspect_report(data,cfg,"test","dev",{"a"*64})
+    row = data["results"]["math"]
+    row["sample_hashes"][0] = "a"*64
+    with pytest.raises(ValueError, match="overlap"):
+        check()
+    row["sample_hashes"][0] = row["sample_hashes"][1]
+    with pytest.raises(ValueError, match="Duplicate"):
+        check()
+    row["sample_hashes"].pop(0)
+    row["total"] -= 1
+    with pytest.raises(ValueError, match="Insufficient"):
+        check()
+    del data["results"]["math"]
+    with pytest.raises(ValueError, match="incomplete"):
+        check()
+
+
+
+def test_strict_training_pool(tmp_path, monkeypatch):
+    from test_checkpoint_manager import make_tokenizer
+    import nanochat.tokenizer
+    monkeypatch.setattr(nanochat.tokenizer, "get_tokenizer", make_tokenizer)
+    monkeypatch.setattr(cycle,"execute",lambda *args:None)
+    monkeypatch.setattr(cycle,"train_direct",lambda *args:None)
+    monkeypatch.setattr(cycle,"_verify_candidate_checkpoint",lambda *a,**kw:dict(checkpoint_id="base"))
+    def evaluate(*args):
+        path = args[-1]/"report.json"
+        strict.publish(path,dict(scoring=dict(normalized=dict(overall=dict(accuracy=.8)))))
+        return path
+    spec = strict.read(Path("runs/strict_cycle.json"))
+    root = tmp_path/"run"
+    spec = {k:spec[k] for k in ("evaluations","strict_policy","version")}
+    spec.update(run_dir=str(root),stages=[dict(mode="tokenizer"),dict(mode="base",steps=1)])
+    cycle.run_cycle(spec,None,evaluate,ValueError)
+    pool = strict.read(root/"training_candidates.json")
+    assert pool["training_probes"] and pool["candidates"][0]["checkpoint_id"] == "base"
+    assert not (root/"selection.json").exists()
+    path = tmp_path/"data.jsonl"
+    path.write_text('{"text":"hello  world"}')
+    from nanochat.training_routes.admission import prompt_key
+    assert list(strict.inventory_keys([path])) == [prompt_key("hello world").hex()]

@@ -20,9 +20,11 @@ def generate(model, tok, prompt, limit, *, temperature=0, seed=42):
     stop = tok.encode_special("<|assistant_end|>")
     special = {tok.encode_special(name) for name in tok.get_special_tokens()}
     tokens = []
-    budget = min(limit, model.config.sequence_len - len(prefix))
+    policy = getattr(model, "context_policy", None)
+    context = policy.runtime_max_len if policy else model.config.sequence_len
+    budget = min(limit, context - len(prefix))
     if budget < 2:
-        raise ValueError("Prompt leaves no room for teacher answer")
+        raise InvalidAnswer("Prompt leaves no room for teacher answer")
     for token in model.generate(prefix, budget, temperature=temperature, seed=seed):
         if token == stop:
             answer = tok.decode(tokens)
@@ -60,7 +62,7 @@ def main(*, rejection_only=False):
             gold = field(row, "answer")
             verifier, steps, history, env, _ = specification(row, "mixed", gold)
             if steps or env.get("interactive"):
-                from nanochat.rollout.trajectories import verified_episode
+                from nanochat.agent.trajectories import verified_episode
                 for attempt in range(args.reject_samples):
                     seed = args.seed + index * args.reject_samples + attempt
                     def respond(messages, turn, seed=seed):

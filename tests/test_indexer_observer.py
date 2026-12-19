@@ -1,4 +1,6 @@
 import sys
+import json
+import pytest
 from dataclasses import replace
 import torch
 from nanochat.gpt import GPT
@@ -8,9 +10,10 @@ from test_checkpoint_manager import make_tokenizer, small_config
 from scripts.indexer_train import run
 
 
-def test_indexer_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replay",[False,True,"joint"])
+def test_indexer_only(tmp_path, monkeypatch, replay):
     tok = make_tokenizer()
-    cfg = replace(small_config(tok), dsa_top_k=2, compute_dtype="float32")
+    cfg = replace(small_config(tok), dsa_top_k=None if replay == "joint" else 2, compute_dtype="float32")
     model = GPT(cfg)
     model.init_weights()
     src, dst = tmp_path/"original", tmp_path/"trained"
@@ -21,9 +24,23 @@ def test_indexer_only(tmp_path, monkeypatch):
                                      "--data", str(data), "--output-dir", str(dst), "--initial-k", "5"])
     val = tmp_path/"val.jsonl"
     val.write_text('{"text":"ijklmnop"}\n')
-    sys.argv.extend(["--validation", str(val), "--min-mass", "0.01"])
+    sys.argv.extend(["--validation", str(val), "--min-mass", "0.01", "--sparse-weight", "2"])
+    if replay:
+        (tmp_path/"past").write_text('{"text":"12345678"}')
+        (tmp_path/"held").write_text('{"text":"87654321"}')
+        cfg_path = tmp_path/"continual.json"
+        cfg_path.write_text(json.dumps(dict(domains=dict(number=dict(train="past",validation="held")))))
+        sys.argv.extend(["--continual-config",str(cfg_path)])
+    if replay == "joint":
+        sys.argv.extend(["--convert-top-k","2","--lm-weight","0.5"])
     run()
-    trained, _, _ = build_model(dst, 2, torch.device("cpu"), "eval")
+    trained, _, meta = build_model(dst, 2, torch.device("cpu"), "eval")
+    if replay:
+        assert meta["continual"]["updates"] == 2
+    if replay == "joint":
+        assert trained.config.dsa_top_k == 2 and meta["indexer_lm_weight"] == .5
+        assert not torch.equal(model.lm_head.weight, trained.lm_head.weight)
+        return
     changes = [n for n, v in trained.named_parameters() if not torch.equal(v, model.state_dict()[n])]
     assert changes and all(".index_" in key for key in changes)
 

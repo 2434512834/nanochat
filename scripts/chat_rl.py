@@ -137,6 +137,7 @@ from nanochat.training_routes.advantages import group_advantages
 parser.add_argument("--advantage", choices=("center", "grpo", "rloo"), default="center")
 from scripts.optimization_profile import add_stage_budget, stage_budget
 add_stage_budget(parser)
+parser.add_argument("--continual-config")
 args = parser.parse_args()
 if args.resume_from_step < 0 and args.init_source != "sft" and (not args.model_tag or args.model_step is None):
     parser.error("post-training initialization requires --model-tag and --model-step")
@@ -481,6 +482,10 @@ if resuming:
     optimizer.load_state_dict(optimizer_state)
 
 # Learning rate scheduler: simple rampdown to zero over num_steps
+from nanochat.training_routes.continual import create as create_continual
+continual = create_continual(args.continual_config, model, tokenizer, "chat_rl", meta, meta if resuming else None)
+
+
 def get_lr_multiplier(it):
     lrm = 1.0 - it / num_steps
     return lrm
@@ -615,6 +620,7 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
     else:
         rank_states[0] = local_state
     checkpoint_metadata = {
+        **(continual.metadata() if continual else {}),
         "model_config": asdict(model.config),
         "chat_protocol": chat_protocol_record(),
         "precision_policy": precision.as_dict(),
@@ -928,7 +934,11 @@ while attempt_step <= num_steps:
                 probe_error = f"{type(error).__name__}: {error}"
             raise_if_rank_failed("policy_probe_before", probe_error,
                                  attempt_step=attempt_step)
-        optimizer.step()
+        if continual:
+            continual.mix()
+            continual.step(optimizer)
+        else:
+            optimizer.step()
         step_stats = optimizer.last_step_stats
         if not isinstance(step_stats, dict):
             raise RuntimeError("RL optimizer did not report global update diagnostics")

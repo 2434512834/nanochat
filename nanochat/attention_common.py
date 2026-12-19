@@ -4,6 +4,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from nanochat.flash_attention import flash_attn
+from nanochat.attention.fa2_train import packed_fa2, segmented_fa2
 
 
 class Linear(nn.Linear):
@@ -26,12 +27,21 @@ def apply_rotary_emb(x, cos, sin):
 
 
 class AttentionBase(nn.Module):
+    fa2_mode = "full"
+    fa2_chunk_size = 256
+
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None):
         B, T, _ = x.shape
         q, k, v = self.project(x, cos_sin)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
-        if kv_cache is None:
+        if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
+            y = packed_fa2(q, k, v, document_mask, window_size)
+        elif kv_cache is None and self.training and self.fa2_mode != "full":
+            if document_mask is not None or attention_backend.name != "fa2":
+                raise ValueError("Segmented FA2 needs continuous FA2 input")
+            y = segmented_fa2(q, k, v, self.fa2_mode, self.fa2_chunk_size)
+        elif kv_cache is None:
             # Training: causal attention with optional sliding window
             y = flash_attn.flash_attn_func(
                 q, k, v, causal=True, window_size=window_size, backend=attention_backend,

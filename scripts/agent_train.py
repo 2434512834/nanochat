@@ -1,14 +1,7 @@
-"""Train on verified action/observation episodes using the RLVR optimizer."""
+"""Compatibility entry point for nanochat.agent.train."""
+from nanochat.agent.train import main
 
-import sys
-
-
-def main():
-    from scripts.stage_train import main as train
-
-    sys.argv[1:1] = ["--require-agent-steps", "--verifier=mixed"]
-    train("rlvr")
-
+__all__ = ['main']
 
 if __name__ == "__main__":
     main()

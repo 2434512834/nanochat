@@ -25,7 +25,7 @@ CATALOG = {
     "tools": ("bfcl",),
     "dialogue": ("zh_multiturn",),
     "factuality": ("fact_qa", "unanswerable"),
-    "agent": ("agent",),
+    "agent": ("agent", "terminal_bench"),
 }
 LOWER = CATALOG["language"]
 
@@ -205,7 +205,12 @@ def decide(matrix, readings, previous=None):
             max_regression=cfg["max_regression"],
             limit=cfg["ceiling"] if lower else cfg["floor"],
         )
-    return dict(results=results, failures=failures, passed=not failures)
+    # Equal-weight reporting only. No aggregate can override a failed gate.
+    normalized = {name: 1 / (1 + row["score"]) if name in LOWER else row["score"]
+                  for name, row in results.items()}
+    return dict(results=results, failures=failures, passed=not failures,
+                composite=sum(normalized.values()) / len(normalized),
+                weakest=min(normalized, key=normalized.get))
 
 
 def evaluate(matrix, directory, step, uid, output, previous=None):

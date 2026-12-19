@@ -1,6 +1,8 @@
 """Sparse attention with a learned top-k index shared across query heads."""
 from functools import partial
 
+from .selection import stable_indices
+
 import torch
 import torch.nn.functional as F
 
@@ -13,7 +15,9 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
+        self.score_gap = config.dsa_score_gap
         self.top_k = config.dsa_top_k or config.sparse_budget
+        self.refresh_threshold = config.index_refresh_threshold
         self.reuse = config.attention_variant == "gated-dsa+indexcache" and layer_idx % 2 == 1
         if self.reuse:
             return
@@ -29,12 +33,49 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         scores = (dots.relu() * weights.unsqueeze(-1)).sum(2).float()
         return scores.masked_fill(~visible, -torch.inf)
 
+    def prune(self, scores):
+        if self.score_gap is None:
+            return scores
+        cutoff = scores.amax(-1, keepdim=True) - self.score_gap
+        return scores.masked_fill(scores < cutoff, -torch.inf)
+
     def _select(self, iq, ik, weights, visible):
+        ids, scores = self._candidates(iq, ik, weights, visible)
+        return ids, self.prune(scores)
+
+    def _candidates(self, iq, ik, weights, visible):
+        if (getattr(self, "fast_full", True) and getattr(self, "full_sequence_backend", None)
+                and iq.is_cuda and iq.dtype == ik.dtype == weights.dtype == torch.bfloat16
+                and iq.shape[2:] == (4, 32) and iq.size(1) == ik.size(1)
+                and self.top_k in (32, 64, 128) and self.top_k <= iq.size(1) <= 4096
+                and not torch.are_deterministic_algorithms_enabled()):
+            from .sparse_cuda import SelectDSA
+            return SelectDSA.apply(iq.contiguous(), ik.contiguous(), weights.contiguous(), visible, self.top_k)
         scores = self._scores(iq, ik, weights, visible)
         # Stable ties ensure future padding cannot change earlier selections.
-        ids = scores.argsort(dim=-1, descending=True, stable=True)[..., :self.top_k]
+        ids = stable_indices(scores, self.top_k)
         selected = scores.gather(-1, ids)
         return ids, selected
+
+    def _refresh(self, x, k, visible, prior, indexer, cached):
+        # Only re-score rows whose representations have drifted. The adjacent
+        # layer shares the original selector parameters, never its projected KV.
+        drift = F.cosine_similarity(x.float(), prior.float(), dim=-1) < self.refresh_threshold
+        batch, token = drift.nonzero(as_tuple=True)
+        if batch.numel() == 0:
+            return cached
+        rows = x[batch, token]
+        iq = indexer.index_q(rows).view(-1, indexer.index_heads, indexer.index_dim)
+        ik = indexer.index_k(k.mean(2))
+        weights = indexer.index_weight(rows)
+        valid = visible.expand(x.size(0), -1, -1)[batch, token]
+        # Group by source batch to avoid copying a full key matrix per query.
+        ids, scores = (part.clone() for part in cached)
+        for b in range(x.size(0)):
+            take = batch == b
+            new = indexer._select(iq[take][None], ik[b:b+1], weights[take][None], valid[take][None])
+            ids[b, token[take]], scores[b, token[take]] = new[0][0], new[1][0]
+        return ids, scores
 
     def _attend(self, q, k, v, iq, ik, weights, visible):
         return self._gather(q, k, v, *self._select(iq, ik, weights, visible))
@@ -71,34 +112,68 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             weights = self.index_weight(x)
             if shared is not None:
                 shared.clear()
+                if self.refresh_threshold is not None:
+                    shared["source"] = (x.detach(), self)
         cols = torch.arange(k.size(1), device=x.device)
         outputs = []
         # Bound gathered K/V temporaries and recompute them during backward.
         chunk = max(1, min(64, 4194304 // (b * width * min(self.top_k, k.size(1)))))
+        full = kv_cache is None and getattr(self, "full_sequence_backend", None)
+        if full:
+            chunk = t
         attend = self._attend
         if self.training and torch.is_grad_enabled() and kv_cache is None:
             attend = partial(recompute, self._attend)
         for start in range(0, t, chunk):
             stop = min(start + chunk, t)
-            rows = cols[offset + start:offset + stop, None]
-            visible = cols <= rows
+            end = offset + stop
+            rows = cols[offset + start:end, None]
+            visible = cols[:end] <= rows
             if window_size[0] >= 0:
-                visible = visible & (cols >= rows - window_size[0])
+                visible = visible & (cols[:end] >= rows - window_size[0])
             if isinstance(document_mask, tuple):
                 _, segments, _ = document_mask
-                visible = visible & (segments[:, start:stop, None] == segments[:, None, :])
+                visible = visible & (segments[:, start:stop, None] == segments[:, None, :end])
             elif document_mask is not None:
-                visible = visible & document_mask[:, 0, start:stop]
+                visible = visible & document_mask[:, 0, start:stop, :end]
             if not self.reuse and getattr(self, "observer", None) is not None:
-                self.observer(self, x[:, start:stop], q[:, start:stop], k, visible)
-            if shared is None:
-                out = attend(q[:, start:stop], k, v, iq[:, start:stop], ik, weights[:, start:stop], visible)
+                self.observer(self, x[:, start:stop], q[:, start:stop], k[:, :end], visible)
+            if full and (shared is None or self.refresh_threshold is None):
+                if self.reuse:
+                    ids, scores = shared[start]
+                else:
+                    ids, scores = self._select(iq, ik, weights, visible)
+                    if shared is not None:
+                        shared[start] = (ids, scores)
+                valid = scores.isfinite()
+                proxy = scores.masked_fill(~valid, 0)
+                bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf)
+                if (k.size(2) == 1 and getattr(self, "fast_full", True) and q.is_cuda
+                        and q.dtype == torch.bfloat16 and q.size(2) <= 16 and q.size(3) == 64
+                        and 16 <= ids.size(-1) <= 128 and not torch.are_deterministic_algorithms_enabled()):
+                    from .sparse_cuda import IndexedMQA
+                    outputs.append(IndexedMQA.apply(q.contiguous(), k.contiguous(), v.contiguous(),
+                                                    ids.contiguous(), bias.to(q.dtype).contiguous()))
+                    continue
+                mask = q.new_full((b, t, t), -torch.inf).scatter(-1, ids, bias.to(q.dtype))
+                if k.size(2) == 1 and getattr(self, "fast_full", True):
+                    # Matching head counts permits fused SDPA without copying shared KV.
+                    k, v = k.expand_as(q), v.expand_as(q)
+                out = F.scaled_dot_product_attention(
+                    q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                    attn_mask=mask[:, None]).transpose(1, 2)
+            elif shared is None:
+                out = attend(q[:, start:stop], k[:, :end], v[:, :end], iq[:, start:stop], ik[:, :end], weights[:, start:stop], visible)
             else:
                 if not self.reuse:
-                    shared[start] = self._select(iq[:, start:stop], ik, weights[:, start:stop], visible)
+                    shared[start] = self._select(iq[:, start:stop], ik[:, :end], weights[:, start:stop], visible)
+                elif self.refresh_threshold is not None:
+                    prior, indexer = shared["source"]
+                    shared[start] = self._refresh(x[:, start:stop], k[:, :end], visible,
+                                                  prior[:, start:stop], indexer, shared[start])
                 out = self._gather(q[:, start:stop], k, v, *shared[start])
             outputs.append(out)
         y = torch.cat(outputs, dim=1).reshape(b, t, width)
         if hasattr(self, "output_gate"):
-            y = y * self.output_gate(x).sigmoid()
+            y = y * self.output_gate(x).float().sigmoid().to(y.dtype)
         return self.c_proj(y)

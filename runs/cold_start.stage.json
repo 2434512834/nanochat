@@ -1,0 +1,20 @@
+{
+  "mode": "cold_start",
+  "steps": 100,
+  "args": [
+    "--train",
+    "data/cold/train.jsonl",
+    "--validation",
+    "data/cold/validation.jsonl",
+    "--lr",
+    "0.000005"
+  ],
+  "gates": [
+    {
+      "split": "validation",
+      "metric": "loss",
+      "op": "max_increase",
+      "value": 0
+    }
+  ]
+}

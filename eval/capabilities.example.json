@@ -156,7 +156,7 @@
       "min_samples": 4,
       "floor": 0,
       "max_regression": 0.05,
-      "sha256": "b315e71513982f5eea596f395f61c55ce0a6190d5d9e1ad30599ffb3e66fac4c"
+      "sha256": "eef39daed02408a7537d05315747ffa11491bde9f643416f01fd4d34fe8d0a54"
     }
   }
 }

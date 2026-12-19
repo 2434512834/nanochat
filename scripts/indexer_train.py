@@ -20,16 +20,38 @@ def run(evaluate=False):
     p.add_argument("--device", default="cpu")
     if not evaluate:
         p.add_argument("--output-dir", type=Path, required=True)
+        p.add_argument("--continual-config",type=Path)
         p.add_argument("--lr", type=float, default=1e-4)
+        p.add_argument("--convert-top-k", type=int)
+        p.add_argument("--lm-weight", type=float, default=0.)
         p.add_argument("--initial-k", type=int)
+        p.add_argument("--sparse-weight", type=float, default=1.,
+                       help="KL multiplier for queries with more visible keys than the current budget")
         p.add_argument("--validation", type=Path)
         p.add_argument("--min-mass", type=float, default=0.)
         p.add_argument("--expected-steps", type=int)
     a = p.parse_args()
     model, tok, meta = build_model(a.source_dir, a.source_step, torch.device(a.device),
                                    "eval" if evaluate else "train")
+    if not evaluate and a.convert_top_k is not None:
+        from dataclasses import replace
+        cfg = model.config
+        if cfg.use_mla or cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget or not 2 <= a.convert_top_k < cfg.sequence_len:
+            p.error("Conversion requires dense attention and a budget below context length")
+        model.config = replace(cfg, dsa_top_k=a.convert_top_k)
+        bind_model_config(model.config)
+        for i, block in enumerate(model.transformer.h):
+            sparse = DeepSeekSparseAttention(model.config, i).to(a.device)
+            missing, extra = sparse.load_state_dict(block.attn.state_dict(), strict=False)
+            if extra or not missing or any(not k.startswith("index_") for k in missing):
+                raise ValueError("Incompatible dense attention weights")
+            block.attn = sparse
+        model.configure_attention_backend(torch.device(a.device))
     model.eval().requires_grad_(False)
-    observer = IndexTeacher(not evaluate)
+    weight = getattr(a, "sparse_weight", 1.)
+    if not 0 < weight < float("inf"):
+        p.error("--sparse-weight must be finite and positive")
+    observer = IndexTeacher(not evaluate, weight)
     layers = [m for m in model.modules() if isinstance(m, DeepSeekSparseAttention)]
     params = []
     for layer in layers:
@@ -50,7 +72,19 @@ def run(evaluate=False):
                                      args=["--train", str(a.data), "--validation", str(a.validation)])])
         if a.initial_k is not None and a.initial_k < final:
             p.error("initial-k must be >= checkpoint budget")
-        opt = torch.optim.AdamW([v.requires_grad_() for v in params], lr=a.lr)
+        if not 0 <= a.lm_weight < float("inf") or not 0 < a.lr < float("inf"):
+            p.error("Invalid LM weight or learning rate")
+        trainable = list(model.parameters()) if a.lm_weight else params
+        opt = torch.optim.AdamW([v.requires_grad_() for v in trainable], lr=a.lr)
+        continual = None
+        if a.continual_config:
+            from nanochat.training_routes.continual import create
+            for layer in layers:
+                layer.observer = None
+            continual = create(a.continual_config,model,tok,"indexer",meta)
+            for layer in layers:
+                if not layer.reuse:
+                    layer.observer = observer
     with a.data.open() as f:
         count = sum(1 for line in f if line.strip())
         f.seek(0)
@@ -71,14 +105,52 @@ def run(evaluate=False):
             metrics = observer.summary()
             if not evaluate:
                 for v in params:
-                    v.grad.div_(metrics["queries"])
-                torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
-                opt.step()
+                    v.grad.div_(metrics["queries"] + (weight-1.) * metrics["sparse_queries"])
+                if continual and not a.lm_weight:
+                    name, (replay_ids, _) = continual.sample()
+                    primary = [v.grad for v in params]
+                    opt.zero_grad(set_to_none=True)
+                    with torch.no_grad():
+                        model(torch.tensor([replay_ids],device=a.device),logits_mode="hidden")
+                    report = observer.summary()
+                    divisor = report["queries"] + (weight-1.) * report["sparse_queries"]
+                    for v,grad in zip(params,primary):
+                        v.grad.mul_(continual.ratio/divisor).add_(grad,alpha=1-continual.ratio)
+                    continual.last = dict(domain=name,ratio=continual.ratio,loss=report["kl"])
+                if a.lm_weight:
+                    for layer in layers:
+                        layer.observer = None
+                    tokens = torch.tensor([ids], device=a.device)
+                    loss = model(tokens[:, :-1], targets=tokens[:, 1:])
+                    (loss * a.lm_weight).backward()
+                    metrics["lm_loss"] = loss.detach().item()
+                    if continual:
+                        continual.mix()
+                    for layer in layers:
+                        if not layer.reuse:
+                            layer.observer = observer
+                torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
+                if continual:
+                    # Domain checks must use the deployed sparse budget and no observer gradients.
+                    for layer in layers:
+                        layer.observer = None
+                        layer.top_k = final
+                    opt.param_groups[0]["lr"] = a.lr
+                    continual.step(opt)
+                    for layer in layers:
+                        if not layer.reuse:
+                            layer.observer = observer
+                else:
+                    opt.step()
             print(json.dumps(dict(step=step, budget=layers[0].top_k, **metrics), allow_nan=False))
     if not evaluate:
         fields = {k: meta[k] for k in ("precision_policy", "chat_protocol") if k in meta}
         fields.update(bind_model_config(model.config), step=count, indexer_parent=meta["checkpoint_id"])
+        if continual:
+            fields.update(continual.metadata())
         from nanochat.fixed_eval import sha256_file
+        fields["indexer_lm_weight"] = a.lm_weight
+        fields["indexer_sparse_weight"] = weight
         fields["indexer_train_sha256"] = sha256_file(a.data)
         if a.validation:
             observer.train = False
@@ -92,7 +164,7 @@ def run(evaluate=False):
             fields["indexer_validation_sha256"] = sha256_file(a.validation)
             fields["indexer_quality"] = quality
             print(json.dumps(quality, allow_nan=False))
-            if quality["attention_mass"] < a.min_mass:
+            if quality["sparse_mass"] is None or quality["sparse_mass"] < a.min_mass:
                 raise ValueError("Indexer validation coverage below min-mass")
         save_checkpoint(a.output_dir, count, checkpoint_weights(model), None, fields, tokenizer=tok)
 

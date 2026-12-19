@@ -1,0 +1,140 @@
+"""Interactive sessions shared by online RLVR, offline KD and reference replay."""
+import csv
+import json
+
+from .sandbox import check_runtime, passes
+from .tools import TOOLS, Workspace, check_files, path
+
+
+def transition(env, state, action):
+    dest = env["transitions"].get(state, {}).get(action.strip())
+    new_state = state if dest is None else dest
+    observation = env.get("observations", {}).get(new_state, new_state)
+    return new_state, observation if dest is not None else "Invalid action. " + observation
+
+
+def validate_interactive(verifier, steps, env):
+    if verifier != "agent" or steps:
+        raise ValueError("Interactive agents cannot mix scripted steps with free actions")
+    if type(env.get("max_steps", 64)) is not int or not 1 <= env.get("max_steps", 64) <= 256:
+        raise ValueError("Invalid interactive step budget")
+    if "tools" in env:
+        tools, goal = env["tools"], env["goal"]
+        if not isinstance(tools, list) or not tools or set(tools) - TOOLS or "transitions" in env:
+            raise ValueError("Invalid tool set")
+        if (not isinstance(goal,dict) or goal.keys() - {"answer","files","absent","tests","required","evidence","project"}
+                or not ("answer" in goal or goal.get("files") or goal.get("project") or goal.get("tests") or goal.get("absent"))):
+            raise ValueError("Specify an independently checkable goal")
+        if set(goal.get("required", [])) - set(tools):
+            raise ValueError("Required tools must be enabled")
+        check_files(goal.get("files", {}))
+        for name in [*goal.get("absent", []), *goal.get("tests", {})]:
+            path(name)
+        if {"python","test","sql","project_test"}.intersection(tools) or goal.get("tests") or goal.get("project"):
+            check_runtime()
+        return
+    if env["initial"] == env["goal"]:
+        raise ValueError("Interactive agent requires a distinct goal")
+    observations = env.get("observations", {})
+    if (not isinstance(observations, dict) or
+            not all(isinstance(s, str) and s.strip() for s in observations.values()) or
+            not isinstance(env["goal"], str) or not env["goal"].strip()):
+        raise ValueError("Expected a string goal and nonempty text observations")
+    for actions in env["transitions"].values():
+        if not isinstance(actions, dict) or not all(isinstance(a, str) and a.strip() and
+                isinstance(dest, str) and dest.strip() for a, dest in actions.items()):
+            raise ValueError("Expected string actions and destination states")
+
+
+class Session:
+    def __init__(self, env):
+        self.env = env
+        self.workspace = Workspace(env) if "tools" in env else None
+        self.state = env.get("initial")
+        self.used = set()
+        self.project_green = False
+        self.evidence = set()
+        self.remaining = env.get("max_steps",64)
+        self.done = self.passed = False
+
+    def verify(self, action):
+        from nanochat.rewards import same
+        goal, space = self.env["goal"], self.workspace
+        if "answer" in goal and ("answer" not in action or not same(action["answer"],goal["answer"])):
+            return False
+        if not self.used.issuperset(goal.get("required", [])):
+            return False
+        if any(space.files.get(k) != v for k,v in goal.get("files", {}).items()):
+            return False
+        if any(k in space.files for k in goal.get("absent", [])):
+            return False
+        if goal.get("evidence"):
+            cited = {(doc,line) for doc,line in action.get("evidence", [])}
+            if cited != {tuple(x) for x in goal["evidence"]} or not cited <= self.evidence:
+                return False
+        if "project_test" in goal.get("required", []) and not self.project_green:
+            return False
+        if "project" in goal and not space.project(goal["project"]):
+            return False
+        return all(k in space.files and passes(space.files[k],suite)
+                   for k,suite in goal.get("tests", {}).items())
+
+    def step(self, text):
+        from nanochat.rewards import structured
+        if self.done:
+            raise ValueError("Episode already finished")
+        self.remaining -= 1
+        self.done = self.remaining == 0
+        if self.workspace is None:
+            self.state, observation = transition(self.env, self.state, text)
+            self.passed = self.state == self.env["goal"]
+            self.done |= self.passed
+            return observation
+        try:
+            if len(text) > 16384:
+                raise ValueError("Action too long")
+            action = structured(text)
+            tool = action["tool"]
+            if tool == "finish":
+                self.done = True
+                self.passed = self.verify(action)
+                return "finished"
+            if tool not in self.env["tools"]:
+                raise ValueError("Tool unavailable")
+            result = self.workspace.handle(tool,action)
+            if tool in {"edit","write","move","delete"}:
+                self.project_green = False
+            elif tool == "project_test":
+                self.project_green = result["passed"]
+            observation = json.dumps({"ok":True,"result":result},ensure_ascii=False,allow_nan=False)
+            if len(observation) > 4096:
+                return '{"ok":false,"error":"Result too large, narrow the request"}'
+            if tool == "search":
+                self.evidence.update((r["id"], r["line"]) for r in result)
+            elif tool == "document":
+                self.evidence.update((action["id"], result["start"] + i) for i in range(len(result["data"])))
+            self.used.add(tool)
+            return observation
+        except (TypeError, ValueError, AttributeError, ArithmeticError,
+                RecursionError, LookupError, csv.Error) as error:
+            message = str(error)[:180] if isinstance(error,(ValueError,KeyError)) else "Invalid arguments"
+            return json.dumps({"ok":False,"error":message},ensure_ascii=False)
+
+
+def verify_actions(actions, env):
+    if not isinstance(actions, list) or not 0 < len(actions) <= env.get("max_steps",64):
+        return False
+    if "tools" in env:
+        if env.get("interactive") is not True:
+            return False
+        validate_interactive("agent", [], env)
+        episode = Session(env)
+        for action in actions:
+            if episode.done or not isinstance(action,dict):
+                return False
+            episode.step(json.dumps(action, ensure_ascii=False, allow_nan=False))
+        return episode.passed
+    state = env["initial"]
+    for action in actions:
+        state = env["transitions"][state][action]
+    return state == env["goal"]

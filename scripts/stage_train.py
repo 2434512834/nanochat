@@ -183,8 +183,15 @@ def train_stage(mode, parser, args, group, resources):
     rng = random.Random(args.seed + group.rank)
     device = group.device
     precision = resolve_precision_policy(device, args.compute_dtype)
+    ep = getattr(args, "expert_parallel", False)
+    if ep and args.sampler == "hard":
+        parser.error("Expert parallelism requires the same number of forwards per rank")
+    if ep and (args.ffn_sharding or getattr(args, "cross_rank_experts", False)
+               or args.parallel != "data" or group.size < 2):
+        parser.error("--expert-parallel requires torchrun --parallel data without other sharding")
+    ep_args = {"expert_group": group} if ep else {}
     model, tokenizer, source = build_model(
-        args.source_dir, args.source_step, device, "train",
+        args.source_dir, args.source_step, device, "train", **ep_args,
         attention_backend=args.attention_backend, precision_policy=precision, allow_precision_change=True,
     )
     extend = mode == "cpt" and args.extend_context_to is not None
@@ -198,7 +205,7 @@ def train_stage(mode, parser, args, group, resources):
         # Release source weights before allocating the resumed policy.
         del model
         model, resumed_tokenizer, resume_meta = build_model(
-            args.output_dir, args.resume_step, device, "train", attention_backend=args.attention_backend, precision_policy=precision,
+            args.output_dir, args.resume_step, device, "train", **ep_args, attention_backend=args.attention_backend, precision_policy=precision,
         )
         if tokenizer_sha256(resumed_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Resume checkpoint tokenizer differs from source")
@@ -240,7 +247,8 @@ def train_stage(mode, parser, args, group, resources):
                if mode == "cpt" and args.reject_overlap_tokens else None)
 
     student_fraction = getattr(args, "on_policy_fraction", 0.)
-    guard = SplitGuard(mode) if args.data_guard != "off" or reward_path or student_fraction or mode == "rlvr" else None
+    guard = (SplitGuard(mode,include_documents=bool(args.continual_config))
+             if args.continual_config or args.data_guard != "off" or reward_path or student_fraction or mode == "rlvr" else None)
 
     online = mode == "dpo" and reward_path
     scorer = None
@@ -248,9 +256,10 @@ def train_stage(mode, parser, args, group, resources):
         from scripts.rlvr_train import rollout, backward_group, learned_score
         from nanochat.rollout import specification, prompt, stream_groups
         from nanochat.training_routes.policy import choose_difficulty, policy_update
-        advanced = (args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
+        advanced = (args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
                     or args.normalize_tasks or args.length_mode != "sequence")
         tasks = {}
+        domains = {}
         difficulty_cache = {}
         rollout = partial(rollout, tasks=tasks)
     if online or student_fraction:
@@ -289,9 +298,13 @@ def train_stage(mode, parser, args, group, resources):
         gold = rlvr_messages(row)[-1]["content"]
         task = specification(row, args.verifier, gold)
         if args.require_agent_steps and not task[1] and not task[3].get("interactive"):
-            raise ValueError("Agent training requires agent_steps on every training and validation row")
+            raise ValueError("Agent training requires agent_steps or an interactive environment")
         example = next(encode_row(row, mode, tokenizer, limit))
         key = prompt(example)
+        if args.joint_policy:
+            domain = row.get("domain", task[0])
+            if not isinstance(domain, str) or not domain.strip() or domains.setdefault(key, domain) != domain:
+                raise ValueError("Expected one nonempty domain per prompt")
         if tasks.setdefault(key, task) != task:
             raise ValueError("Conflicting task definitions for the same prompt")
         return [example]
@@ -315,6 +328,9 @@ def train_stage(mode, parser, args, group, resources):
         replay_val, replay_identity = load_split(args.replay_validation, partial(encode_validation, split="replay_validation"))
     if overlap and not overlap.held_out:
         parser.error("Overlap width exceeds all validation documents")
+    from nanochat.training_routes.continual import create
+    continual = create(args.continual_config, model, tokenizer, mode, source, resume_meta,
+                       guard.held_out if guard else None)
     train, train_identity = load_split(args.train, encode)
     inputs = {"train": train_identity, "validation": val_identity}
     datasets = {"train": train}
@@ -358,7 +374,8 @@ def train_stage(mode, parser, args, group, resources):
     from eval.stage_metrics import evaluate_stage
     evaluate = partial(evaluate_stage, model=model, mode=mode, validation_objective=validation_objective,
                        example_weight=example_weight, tokenizer=tokenizer, limit=limit, args=args,
-                       rollout=rollout if mode == "rlvr" else None, tasks=tasks if mode == "rlvr" else None)
+                       rollout=rollout if mode == "rlvr" else None, tasks=tasks if mode == "rlvr" else None,
+                       domains=domains if mode == "rlvr" and args.joint_policy else None)
 
     def checkpoint_identity(meta):
         directory = Path(meta["checkpoint_dir"])
@@ -373,6 +390,8 @@ def train_stage(mode, parser, args, group, resources):
         return identity
 
     settings = stage_settings(args)
+    if continual:
+        settings["continual_contract"] = continual.contract
     if reward_path:
         settings["reward_sha256"] = head_hash
     if extra_records:
@@ -416,8 +435,17 @@ def train_stage(mode, parser, args, group, resources):
                 or args.recompute != "off" or args.sampler == "hard"):
             raise ValueError("Cross-rank CPT requires evenly distributed experts, no recomputation or hard sampling")
         for block in model.transformer.h:
-            block.mlp.cross_rank = True
+            if hasattr(block.mlp, "experts"):
+                block.mlp.cross_rank = True
     optimizer = make_optimizer(model, args)
+    for block in model.transformer.h:
+        if hasattr(block.mlp, 'monitor'):
+            block.mlp.monitor = True
+    joint = None
+    if mode == "rlvr" and args.joint_policy:
+        from nanochat.training_routes.joint import JointControl
+        joint = JointControl(datasets, args)
+    retention = {}
     adaptive = getattr(args, "adaptive_tasks", False)
     success = {name: 0.5 for name in datasets}
     completed = args.resume_step or 0
@@ -428,6 +456,10 @@ def train_stage(mode, parser, args, group, resources):
             raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
         state = load_optimizer_checkpoint(args.output_dir, completed, torch.device("cpu"), rank=group.rank)
         rng_state = state.pop("stage_rng")
+        if joint:
+            joint.state = state.pop("joint_control")
+        if args.retention_every:
+            retention = state.pop("retention")
         if adaptive:
             success = state.pop("adaptive_success")
         if beta:
@@ -442,6 +474,8 @@ def train_stage(mode, parser, args, group, resources):
         before = resume_meta["stage_training"]["before"]
     else:
         before = validation_metrics()
+        if args.retention_every:
+            retention = {split:dict(values) for split,values in before.items()}
         print(json.dumps({"before": before}), flush=True)
 
     if exposure is not None:
@@ -451,14 +485,19 @@ def train_stage(mode, parser, args, group, resources):
     def sample(update):
         if schedule:
             active_tasks, weights = schedule[max(start for start in schedule if start <= update)]
+            if joint:
+                weights = [w*joint.weight(name) for name,w in zip(active_tasks,weights)]
             if adaptive:
                 weights = [w * (1.5 - success[name]) for name, w in zip(active_tasks, weights)]
             split = rng.choices(active_tasks, weights=weights, k=1)[0]
         else:
             split = "replay" if replay is not None and rng.random() < args.replay_fraction else "train"
         dataset = datasets[split]
-        if mode == "cpt" or adaptive:
+        if mode == "cpt" or adaptive or joint:
             sampled_splits.append(split)
+        if joint:
+            cap = args.difficulty_start + (1-args.difficulty_start)*(update-1)/max(1,args.steps-1)
+            return joint.draw(split, dataset, tasks, rng, cap)
         if mode == "rlvr" and args.difficulty_start < 1:
             return choose_difficulty(dataset, rng, tasks, update, args, difficulty_cache)
         example = draw(dataset, rng, args, update, objective)
@@ -480,6 +519,7 @@ def train_stage(mode, parser, args, group, resources):
     def publish(update, metrics):
         metadata = {
             **bind_model_config(model.config),
+            **(continual.metadata() if continual else {}),
             "precision_policy": precision.as_dict(),
             "step": update,
             "stage_training": {**binding, "before": before, "after": metrics},
@@ -491,6 +531,12 @@ def train_stage(mode, parser, args, group, resources):
             if provenance:
                 metadata["stage_training"]["rl_provenance"] = provenance
         state = optimizer.state_dict()
+        if joint:
+            state["joint_control"] = joint.state
+            metadata["stage_training"]["joint_control"] = joint.state
+        if args.retention_every:
+            state["retention"] = retention
+            metadata["stage_training"]["retention_best"] = retention
         if adaptive:
             state["adaptive_success"] = success.copy()
         if beta:
@@ -536,8 +582,12 @@ def train_stage(mode, parser, args, group, resources):
                 examples = [sample(update) for _ in range(args.accumulation_steps)]
                 observed = []
                 if mode == "rlvr" and advanced:
-                    beta, metrics = policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks,
-                                                  group, device, reference, beta, optimizer, observed if adaptive else None)
+                    from nanochat.rollout.service import snapshot
+                    with snapshot(model, tokenizer, args, update) as sampler:
+                        beta, metrics = policy_update(
+                            model, tokenizer, examples, rng, limit, args, scorer, tasks,
+                            group, device, reference, beta, optimizer, observed if adaptive else None,
+                            joint=joint, splits=sampled_splits, sampler=sampler, continual=continual)
                     print(json.dumps(dict(update=update, **metrics)), flush=True)
                 elif mode == "rlvr":
                     active = hits = 0
@@ -575,20 +625,59 @@ def train_stage(mode, parser, args, group, resources):
                         if count:
                             mean = group.sum_float(sum(scores, 0.0)) / count
                             success[name] = 0.9 * success[name] + 0.1 * mean
+                if continual:
+                    continual.mix(divisor=group.size)
                 if cross_rank:
                     # Non-owner replicas contribute zero before the usual gradient sum.
                     for block in model.transformer.h:
+                        if not hasattr(block.mlp, "experts"):
+                            continue
                         for param in block.mlp.experts.parameters():
                             if param.grad is None:
                                 param.grad = torch.zeros_like(param)
                 group.sync_gradients(model)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-                optimizer.step()
+                if ep:
+                    from nanochat.training_routes.parallel import clip_expert_gradients
+                    clip_expert_gradients(model, 1.)
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                candidate = {}
+                if continual:
+                    def additional_gate():
+                        # Check against a copy. Rejected attempts must never tighten the baseline.
+                        from nanochat.training_routes.joint import check_retention
+                        candidate["after"] = validation_metrics()
+                        candidate["best"] = {key:dict(value) for key,value in retention.items()}
+                        return check_retention(candidate["best"], candidate["after"], args)
+                    due = args.retention_every and (
+                        update % args.retention_every == 0 or update == args.steps
+                        or (args.save_every and update % args.save_every == 0))
+                    continual.step(optimizer, extra=additional_gate if due else None)
+                    if due:
+                        retention = candidate["best"]
+                else:
+                    optimizer.step()
+                if model.config.experts and not continual:
+                    from nanochat.training_routes.experts import finish_routing
+                    routing = finish_routing(model, report=update == 1 or update % 100 == 0)
+                    if routing and group.rank == 0:
+                        print(json.dumps(dict(update=update, routing=routing)))
                 if exposure is not None:
                     exposure.record(examples, fim=fim is not None, splits=sampled_splits)
                 stopping = group.total(signals.requested)
-                if update == args.steps:
+                after = candidate.get("after")
+                if after:
+                    print(json.dumps(dict(retention=after,update=update,failures=[])),flush=True)
+                if not after and args.retention_every and (update % args.retention_every == 0 or update == args.steps
+                                             or stopping or (args.save_every and update % args.save_every == 0)):
+                    from nanochat.training_routes.joint import check_retention
                     after = validation_metrics()
+                    failures = check_retention(retention, after, args)
+                    print(json.dumps(dict(retention=after, update=update, failures=failures)), flush=True)
+                    if group.total(len(failures)):
+                        raise ValueError("Retention check failed, preserving previous checkpoint")
+                if update == args.steps:
+                    after = after or validation_metrics()
                     publish(update, after)
                     print(json.dumps({"after": after}), flush=True)
                 elif stopping or (args.save_every and update % args.save_every == 0):

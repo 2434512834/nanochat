@@ -447,6 +447,9 @@ user_config = vars(args).copy()  # include inherited, effective training values 
 
 orig_model = model
 configure_memory(model, args)
+for block in model.transformer.h:
+    if hasattr(block.mlp, 'monitor'):
+        block.mlp.monitor = True
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
@@ -1317,6 +1320,8 @@ first_validation_reported = False
 first_update_reported = False
 first_update_memory = None
 training_window = TrainingStepWindow(args.timing_warmup_steps)
+from nanochat.training_routes.continual import create as create_continual
+continual = create_continual(args.continual_config, orig_model, tokenizer, "sft", meta, meta if resuming else None)
 launch_step = step
 launch_input_tokens = processed_input_tokens
 train_profiler = (TrainingStepProfiler(
@@ -1518,6 +1523,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         orig_model.state_dict(),
         optimizer.state_dict(),
         {
+            **(continual.metadata() if continual else {}),
             "step": step,
             "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
             "sft_budget": budget_snapshot,
@@ -2061,6 +2067,8 @@ while True:
             raise RuntimeError("SFT accumulation failed before update: " + "; ".join(
                 f"rank {rank}: {error}" for rank, error in enumerate(compute_errors) if error
             ))
+        if continual:
+            continual.mix(scaler=scaler)
         if scaler is not None:
             scaler.unscale_(optimizer)
             overflow = False
@@ -2069,6 +2077,9 @@ while True:
                     dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
                 overflow |= bool(found_inf.item())
             if overflow:
+                if orig_model.config.experts:
+                    from nanochat.training_routes.experts import finish_routing
+                    finish_routing(orig_model, discard=True)
                 scaler.update()  # all ranks lower the same scale
                 if attempt == args.max_fp16_retries:
                     model.zero_grad(set_to_none=True)
@@ -2076,12 +2087,23 @@ while True:
                 continue
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
             with profile_region("nanochat.train.optimizer_and_communication"):
-                scaler.step(optimizer)
+                if continual:
+                    continual.step(optimizer, scaler)
+                else:
+                    scaler.step(optimizer)
                 scaler.update()
         else:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
             with profile_region("nanochat.train.optimizer_and_communication"):
-                optimizer.step()
+                if continual:
+                    continual.step(optimizer)
+                else:
+                    optimizer.step()
+        if orig_model.config.experts and not continual:
+            from nanochat.training_routes.experts import finish_routing
+            routing = finish_routing(orig_model, report=step % 100 == 0)
+            if routing:
+                print0(f"Router usage at step {step}: {routing}")
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)

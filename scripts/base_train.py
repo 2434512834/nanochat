@@ -29,7 +29,7 @@ import torch
 import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
-from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.gpt import GPT, Linear
 from nanochat.model_config import bind_model_config
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
@@ -77,7 +77,8 @@ from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
 from nanochat.training_routes.decay import decay_fraction
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
-from nanochat.attention import BUDGETED, VARIANTS
+from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
+from nanochat.attention.fa2_train import GraphedTrainStep, graph_blocker, training_backend, validate_mode
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.attention_report import configure_training_attention
 from scripts.base_eval import evaluate_core
@@ -174,7 +175,8 @@ if device_type not in ("cuda", "cpu", "mps"):
     parser.error("--device-type must be cuda, cpu, or mps")
 if args.fp8 and device_type != "cuda":
     parser.error("--fp8 requires a CUDA device; the flag cannot be ignored")
-requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
+explicit_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
+requested_backend = explicit_backend or "auto"
 if requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
@@ -291,13 +293,13 @@ if resuming:
         )
     tokenizer_verified = meta_data["tokenizer_verified"]
     # Historical checkpoints used periodic validation by default.
-    saved_user_options = {"eval_final_only": False, "lr_decay": "linear", "recompute": "off",
+    saved_user_options = {"lr_phases": None, "eval_final_only": False, "lr_decay": "linear", "recompute": "off",
                           "mtp_depth": 0, "mtp_weight": 0.1, "fim_rate": 0.,
                           "router_balance": 0.0, "router_z_loss": 0.0,
                           "loss_chunk_size": 0, **meta_data.get("user_config", {})}
     frozen_options = (
         "router_balance", "router_z_loss", "fim_rate",
-        "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
+        "lr_phases", "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
         "device_batch_size", "target_flops", "target_param_data_ratio",
         "embedding_lr", "unembedding_lr", "weight_decay", "matrix_lr", "scalar_lr",
@@ -395,6 +397,21 @@ if resuming:
     args.data_shuffle_seed = saved_seed
 else:
     args.data_shuffle_seed = DEFAULT_DATA_SHUFFLE_SEED if args.data_shuffle_seed is None else args.data_shuffle_seed
+
+for name, default, minimum in (("shuffle_buffer_size", 4096, 0), ("shuffle_active_groups", 4, 1),
+                               ("shuffle_buffer_bytes", 256 * 1024**2, 1)):
+    value = getattr(args, name)
+    if resuming:
+        legacy = 0 if name == "shuffle_buffer_size" else default
+        saved = {state["config"].get(name, legacy) for state in saved_shuffle_states}
+        if len(saved) != 1 or (value is not None and value not in saved):
+            parser.error(f"Inconsistent checkpoint or command line setting for {name}")
+        value = saved.pop()
+    if value is None:
+        value = default
+    if type(value) is not int or value < minimum:
+        parser.error(f"{name} must be at least {minimum}")
+    setattr(args, name, value)
 
 if resuming:
     saved_user_config = meta_data.get("user_config", {})
@@ -501,37 +518,11 @@ print0(f"Vocab size: {vocab_size:,}")
 # Initialize the Model
 
 def build_model_meta(depth, attention, *, aspect_ratio=None):
-    """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
-    # Model dim is nudged up to nearest multiple of head_dim for clean division
-    # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
+    from scripts.model_scale import build_model_meta as build
     try:
-        model_dim, num_heads, num_kv_heads = head_layout(
-            depth, args.aspect_ratio if aspect_ratio is None else aspect_ratio,
-            args.head_dim, GQA_KV_HEADS.get(attention),
-        )
+        return build(args, depth, attention, vocab_size, precision.dtype_name, aspect_ratio=aspect_ratio)
     except ValueError as error:
         parser.error(str(error))
-    ffn_hidden_dim = (args.ffn_hidden_dim if args.ffn_hidden_dim is not None else
-                      math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align)
-    if ffn_hidden_dim % args.ffn_align:
-        parser.error("--ffn-hidden-dim must be a multiple of --ffn-align")
-    config = GPTConfig(
-        sequence_len=args.max_seq_len, vocab_size=vocab_size,
-        **{key: getattr(args, key) for key in DEFAULTS},
-        n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
-        use_mla=attention == "mla",
-        dsa_top_k=args.dsa_top_k if attention == "dsa" else None,
-        qsa_budget=args.qsa_budget if attention == "gdn+qsa" else None,
-        attention_variant=attention if attention in VARIANTS else None,
-        sparse_budget=args.sparse_budget if attention in BUDGETED else 128,
-        window_pattern=args.window_pattern,
-        ffn_hidden_dim=ffn_hidden_dim, ffn_activation=args.ffn_activation, long_window=args.long_window,
-        short_window=args.short_window, embedding_precision=args.embedding_precision,
-        compute_dtype=precision.dtype_name,
-    )
-    with torch.device("meta"):
-        model_meta = GPT(config)
-    return model_meta
 
 
 def get_scaling_params(m):
@@ -706,6 +697,37 @@ if resuming:
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
 
+prior_policy = meta_data.get("training_policy", {}) if resuming else {}
+requested_backend = training_backend(model.config, device, precision.dtype,
+                                     explicit_backend or prior_policy.get("attention_backend"))
+for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend"):
+    if option in prior_policy:
+        if cli_supplied(option) and prior_policy[option] != getattr(args, option):
+            parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint training policy")
+        setattr(args, option, prior_policy[option])
+if cli_supplied("fa2_chunk_size") and args.fa2_mode == "full":
+    parser.error("--fa2-chunk-size requires --fa2-mode chunked or merged-graph")
+if args.full_sequence_backend:
+    if args.attention not in (*VARIANTS, "gdn+qsa", "dsa"):
+        parser.error("--full-sequence-backend requires recurrent or sparse attention")
+    if args.full_sequence_backend == "fla":
+        if args.attention not in (*RECURRENT, "gdn+qsa") or device.type != "cuda" or precision.dtype != torch.bfloat16:
+            parser.error("FLA requires a recurrent model with CUDA BF16")
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+            from fla.ops.gated_delta_product import chunk_gated_delta_product
+            from fla.ops.kda import chunk_kda
+        except ImportError as error:
+            parser.error(f"Install fla-core==0.6.2 for --full-sequence-backend fla ({error})")
+try:
+    validate_mode(model.config, requested_backend, args.fa2_mode, args.fa2_chunk_size,
+                  args.independent_documents, args.fp8)
+except (ValueError, ImportError) as error:
+    parser.error(str(error))
+for block in model.transformer.h:
+    block.attn.fa2_mode = args.fa2_mode
+    block.attn.full_sequence_backend = args.full_sequence_backend
+    block.attn.fa2_chunk_size = args.fa2_chunk_size
 attention_report = configure_training_attention(
     model, device, requested_backend, args.device_batch_size, args.independent_documents,
     Path(checkpoint_dir), ddp_rank,
@@ -721,7 +743,9 @@ if resuming:
     if saved_training_policy.get("attention_backend") not in (None, backend):
         raise ValueError("Checkpoint attention backend differs from this training launch")
 print0(f"Attention backend: {backend}")
-if args.independent_documents:
+if backend == "fa2":
+    print0(f"FA2 training mode: {args.fa2_mode}, backend: {attention_report['training_backend']}")
+elif args.independent_documents:
     print0("Independent packed documents enabled: segmented attention uses SDPA; measure throughput for this policy.")
 if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pattern.upper():
     print0("SDPA uses an explicit mask for sliding-window attention, which may reduce training throughput.")
@@ -779,6 +803,8 @@ validate_runtime_signature({
     "strict_fp32": precision.strict_fp32,
     "tf32_enabled": precision.tf32_enabled,
     "attention_backend": backend,
+    "fa2_mode": args.fa2_mode, "fa2_chunk_size": args.fa2_chunk_size,
+    "full_sequence_backend": args.full_sequence_backend,
     "fp8_recipe": args.fp8_recipe if args.fp8 else None,
 }, world_size=ddp_world_size, label="Base runtime")
 if device_type == "cuda":
@@ -844,13 +870,34 @@ def disable_fp8(model):
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 configure_memory(model, args)
+for block in model.transformer.h:
+    if hasattr(block.mlp, 'monitor'):
+        block.mlp.monitor = True
 mtp_options = (dict(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
                     mtp_bos=tokenizer.get_bos_token_id()) if args.mtp_depth else {})
+if args.router_bias_rate and args.router_balance:
+    parser.error("--router-bias-rate requires zero --router-balance")
 if args.router_balance or args.router_z_loss:
     if not args.experts or any(not math.isfinite(w) or w < 0 for w in (args.router_balance, args.router_z_loss)):
         parser.error("Router penalties require experts and finite nonnegative weights")
     mtp_options.update(router_balance=args.router_balance, router_z_loss=args.router_z_loss)
-model = torch.compile(model, dynamic=False)
+graph_reason = graph_blocker(model, args, device, distributed)
+if graph_reason and args.fa2_mode == "merged-graph":
+    parser.error(f"Cannot capture merged graph: {graph_reason}")
+print0(f"CUDA Graph: {graph_reason or 'automatic forward/backward after 3 warmups'}")
+print0(f"Fused CE enabled for compatible CUDA targets: {model.fused_softcap_ce and device.type == 'cuda'}")
+if model.config.experts:
+    from nanochat.training_routes.experts import SparseExperts
+    expert_layers = [m for m in model.modules() if isinstance(m, SparseExperts)]
+    probe = torch.empty((1, model.config.n_embd), device=device, dtype=model.compute_dtype)
+    grouped_layers = [m for m in expert_layers if m._can_group(probe) and not m.sharded]
+    fused_layers = [m for m in grouped_layers if m.fused and m.k <= 2 and m.shared is None
+                    and m.experts[0].c_fc.in_features <= 8192]
+    print0(f"MoE eligible layers: grouped={len(grouped_layers)}/{len(expert_layers)}, "
+           f"fused={len(fused_layers)}/{len(expert_layers)}")
+    del probe, grouped_layers, fused_layers, expert_layers
+if graph_reason:
+    model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -909,6 +956,7 @@ if resuming:
                 raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
             scaler.load_state_dict(saved_scaler)
 optimizer.set_gradient_policy(args.max_grad_norm)
+graph_step = GraphedTrainStep(model, mtp_options, scaler) if not graph_reason else None
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
 optimizer_lr_policy = (
     meta_data.get("optimizer_lr_policy", {"version": 1, "smear_lr": 0.2}) if resuming
@@ -938,6 +986,8 @@ with measure_phase("data_init"):
             tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
             resume_state_dict=resume_state, data_dir=args.dataset_path,
             shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
+            shuffle_buffer_size=args.shuffle_buffer_size, shuffle_active_groups=args.shuffle_active_groups,
+            shuffle_buffer_bytes=args.shuffle_buffer_bytes,
             buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate,
             row_group_cache_bytes=args.row_group_cache_bytes,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
@@ -1050,6 +1100,9 @@ print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
 def get_lr_multiplier(it):
+    if args.lr_phases:
+        from scripts.training_cli import phase_multiplier
+        return phase_multiplier(args.lr_phases, it, num_iterations)
     warmup_iters = args.warmup_steps
     warmdown_iters = round(args.warmdown_ratio * num_iterations)
     if it < warmup_iters:
@@ -1116,11 +1169,14 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 DATA_METRIC_NAMES = (
+    "packed_adjacent_pairs", "packed_same_group_pairs",
     "documents_read", "documents_accepted", "documents_packed", "documents_cropped",
     "cropped_tokens", "input_tokens", "supervised_tokens", "boundary_targets_masked",
     "input_bos_tokens", "target_bos_tokens", "padding_tokens", "rejected_rows_during_batch",
 )
 
+from nanochat.training_routes.continual import create as create_continual
+continual = create_continual(args.continual_config, orig_model, tokenizer, "base", resume=meta_data if resuming else None)
 first_step = step
 resume_quality_work = bool(
     resuming
@@ -1475,6 +1531,7 @@ while True:
             orig_model.state_dict(), # model parameters
             optimizer.state_dict(), # optimizer state
             { # metadata saved as json
+                **(continual.metadata() if continual else {}),
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
                 "validation_data_fingerprint": checkpoint_validation_fingerprint,
@@ -1524,6 +1581,9 @@ while True:
                     "precision": precision.as_dict(),
                     "fp8_preflight": fp8_preflight_report,
                     "attention_backend": backend,
+                    "fa2_mode": args.fa2_mode,
+                    "fa2_chunk_size": args.fa2_chunk_size,
+                    "full_sequence_backend": args.full_sequence_backend,
                     "attention_preflight": attention_report,
                     "max_grad_norm": args.max_grad_norm,
                     "independent_documents": args.independent_documents,
@@ -1621,7 +1681,13 @@ while True:
     if train_profiler is not None and not profile_started and step - first_step >= args.timing_warmup_steps:
         train_profiler.start()
         profile_started = True
-    synchronize()
+    # On ordinary single-GPU steps the previous loss read already drained the
+    # training stream. Isolate startup, evaluation, saving and profiling work.
+    isolate_step = distributed or train_profiler is not None
+    if (isolate_step or first_step_of_run or eval_now or save_now
+            or (args.core_metric_every > 0 and step % args.core_metric_every == 0)
+            or (args.sample_every > 0 and step % args.sample_every == 0)):
+        synchronize()
     compile_before_step = compile_timer.seconds
     t0 = time.perf_counter()
     if max_window_retries:
@@ -1689,20 +1755,29 @@ while True:
             try:
                 with (torch.profiler.record_function("nanochat.train.forward")
                       if args.train_profile_dir else nullcontext()):
-                    if document_ids is None:
+                    if graph_step is not None:
+                        loss_sum = graph_step(x, y, nominal_local_targets, document_ids,
+                                              args.reset_document_positions)
+                        if graph_step.replays == 1 and not graph_step.fallbacks:
+                            print0("CUDA Graph: first forward/backward replay completed")
+                        if graph_step.fallbacks == 1 and not getattr(graph_step, "reported_fallback", False):
+                            print0("CUDA Graph: using eager execution for a batch outside capture capacity")
+                            graph_step.reported_fallback = True
+                    elif document_ids is None:
                         loss_sum = model(x, y, loss_reduction="sum", **mtp_options)
                     else:
                         loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
                                          reset_document_positions=args.reset_document_positions, **mtp_options)
                 window_nats += loss_sum.detach().to(torch.float64)
                 window_targets += (y != -1).sum()
-                loss = loss_sum / nominal_local_targets
-                with (torch.profiler.record_function("nanochat.train.backward")
-                      if args.train_profile_dir else nullcontext()):
-                    if scaler is not None:
-                        scaler.scale(loss).backward()
-                    else:
-                        loss.backward()
+                if graph_step is None:
+                    loss = loss_sum / nominal_local_targets
+                    with (torch.profiler.record_function("nanochat.train.backward")
+                          if args.train_profile_dir else nullcontext()):
+                        if scaler is not None:
+                            scaler.scale(loss).backward()
+                        else:
+                            loss.backward()
             except Exception as error:
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
@@ -1719,25 +1794,29 @@ while True:
                 "read_refs_by_microbatch": window_read_refs_by_micro,
                 "packed_refs_by_microbatch": window_packed_refs_by_micro,
             })
-        if distributed:
-            dist.all_reduce(window_nats, op=dist.ReduceOp.SUM)
-            dist.all_reduce(window_targets, op=dist.ReduceOp.SUM)
-        valid_targets = int(window_targets.item())
-        if valid_targets == 0:
-            model.zero_grad(set_to_none=True)
-            raise ValueError("Base training accumulation window has zero valid targets across all ranks.")
         metrics = [window_data_metrics.get(name, 0) for name in DATA_METRIC_NAMES]
         cache_fields = ("hits", "misses", "evictions", "oversized", "bytes")
         if args.row_group_cache_bytes:
             cache_stats = dataloader_state_dict["row_group_cache_stats"]
             metrics.extend(cache_stats[key] for key in cache_fields)
-        metric_values = torch.tensor(
-            metrics,
-            dtype=torch.int64, device=device,
-        )
         if distributed:
+            dist.all_reduce(window_nats, op=dist.ReduceOp.SUM)
+            # Keep integer counters exact and reduce them in one collective.
+            metric_values = torch.tensor([0, *metrics], dtype=torch.int64, device=device)
+            metric_values[0].copy_(window_targets)
             dist.all_reduce(metric_values, op=dist.ReduceOp.SUM)
-        if int(metric_values[DATA_METRIC_NAMES.index("supervised_tokens")].item()) != valid_targets:
+            valid_targets, *reduced_metrics = metric_values.tolist()
+        else:
+            valid_targets = int(window_targets.item())
+            reduced_metrics = metrics
+        loss_nats_sum = window_nats.item()
+        if not math.isfinite(loss_nats_sum):
+            model.zero_grad(set_to_none=True)
+            raise FloatingPointError(f"Nonfinite global loss before optimizer update at step {step}")
+        if valid_targets == 0:
+            model.zero_grad(set_to_none=True)
+            raise ValueError("Base training accumulation window has zero valid targets across all ranks.")
+        if reduced_metrics[DATA_METRIC_NAMES.index("supervised_tokens")] != valid_targets:
             raise ValueError("Dataloader supervised-token metrics disagree with final Base targets.")
         if args.track_packed_refs:
             local_maps = (window_source_tokens, window_domain_tokens)
@@ -1751,6 +1830,8 @@ while True:
             for param in orig_model.parameters():
                 if param.grad is not None:
                     param.grad.mul_(valid_scale)
+        if continual:
+            continual.mix(scaler=scaler)
         if scaler is not None:
             scaler.unscale_(optimizer)
         if scaler is not None:
@@ -1762,6 +1843,9 @@ while True:
                     dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
                 overflow |= bool(found_inf.item())
             if overflow:
+                if orig_model.config.experts:
+                    from nanochat.training_routes.experts import finish_routing
+                    finish_routing(orig_model, discard=True)
                 total_overflows += 1
                 scaler.update()
                 if attempt == max_window_retries:
@@ -1771,13 +1855,24 @@ while True:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
             with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
                   if args.train_profile_dir else nullcontext()):
-                scaler.step(optimizer)
+                if continual:
+                    continual.step(optimizer, scaler)
+                else:
+                    scaler.step(optimizer)
             scaler.update()
         else:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
             with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
                   if args.train_profile_dir else nullcontext()):
-                optimizer.step()
+                if continual:
+                    continual.step(optimizer)
+                else:
+                    optimizer.step()
+        if orig_model.config.experts and not continual:
+            from nanochat.training_routes.experts import finish_routing
+            routing = finish_routing(orig_model, report=step % 100 == 0)
+            if routing:
+                print0(f"Router usage at step {step}: {routing}")
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
@@ -1825,7 +1920,6 @@ while True:
                 raise RuntimeError(f"Exposure audit write failed: {audit_step_errors}")
         elif audit_step_error:
             raise RuntimeError(f"Exposure audit write failed: {audit_step_error}")
-    reduced_metrics = metric_values.tolist()
     for name, value in zip(DATA_METRIC_NAMES, reduced_metrics[:len(DATA_METRIC_NAMES)]):
         cumulative_data_metrics[name] = cumulative_data_metrics.get(name, 0) + value
     if args.track_packed_refs:
@@ -1834,8 +1928,10 @@ while True:
                 source_supervised_tokens[source] = source_supervised_tokens.get(source, 0) + value
             for domain, value in domain_map.items():
                 domain_supervised_tokens[domain] = domain_supervised_tokens.get(domain, 0) + value
-    train_loss_f = (window_nats / window_targets).item()
-    synchronize()
+    # This blocking scalar copy is queued after the optimizer on the current stream.
+    train_loss_f = loss_nats_sum / valid_targets
+    if isolate_step:
+        synchronize()
     dt = time.perf_counter() - t0
     step_compile_seconds = compile_timer.seconds - compile_before_step
     if training_window.record_step(dt, compiled=step_compile_seconds > 0,
@@ -1895,6 +1991,10 @@ while True:
             "data/supervised_tokens": cumulative_data_metrics.get("supervised_tokens", 0),
             "data/cropped_tokens": cumulative_data_metrics.get("cropped_tokens", 0),
             "data/documents_packed": cumulative_data_metrics.get("documents_packed", 0),
+            "data/packed_same_group_fraction": (
+                cumulative_data_metrics.get("packed_same_group_pairs", 0)
+                / max(1, cumulative_data_metrics.get("packed_adjacent_pairs", 0))
+            ),
             "data/rejected_rows": cumulative_data_metrics.get("rejected_rows_during_batch", 0),
             "train/mfu": mfu,
             "train/read_epoch": read_epoch,
@@ -1923,7 +2023,7 @@ while True:
     step += 1
     log_run_event(
         "update", step=step, valid_targets=valid_targets,
-        loss_nats_sum=window_nats.item(), loss_target_count=valid_targets,
+        loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
         lr_multiplier=lrm, learning_rates=learning_rates,
         fp16_overflows=total_overflows,
         gradient_stats=optimizer.last_step_stats if step % 100 == 0 else None,
@@ -2040,6 +2140,8 @@ if master_process and os.getenv("NANOCHAT_TRIAL_RESULT"):
     with Path(os.environ["NANOCHAT_TRIAL_RESULT"]).open("x", encoding="utf8") as stream:
         json.dump(dict(tag=output_dirname, params=num_params, scaling_params=num_scaling_params,
                        tokens=step * total_batch_size, steps=step, bpb=val_bpb,
+                       estimated_flops=step * total_batch_size * num_flops_per_token,
+                       active_matmul_params=orig_model.num_matmul_params(),
                        seconds=total_training_time, checkpoint_dir=checkpoint_dir,
                        checkpoint_saved=bool(save_now)), stream, allow_nan=False)
 

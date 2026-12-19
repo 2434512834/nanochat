@@ -36,6 +36,11 @@ def problem(kind, rng):
         parts = ["", "", ""]
         parts[POSITIONS.index(kind)] = f"记录 {key} 的数值为 {a}。"
         return parts, f"记录 {key} 的数值是多少？", a
+    if kind == "research":
+        return ([f"项目 {key} 采用实验批次 A{a}，其余批次无效。",
+                 f"批次 A{a} 的原始读数为 {b}，按规程 B{a} 校正。",
+                 f"规程 B{a} 已修订，读数需减去 {c}，废弃旧版加法。"],
+                f"项目 {key} 校正后的读数是多少？", b-c)
     if kind == "dialogue":
         return (
             [

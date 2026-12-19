@@ -7,7 +7,7 @@ from collections import Counter
 from functools import lru_cache
 
 from .math_expr import equivalent
-from .sandbox import passes
+from nanochat.agent.sandbox import passes
 
 
 def structured(text):
@@ -51,6 +51,50 @@ class LogicVerifier(RewardVerifier):
         ops = {"lt":operator.lt, "le":operator.le, "eq":same, "ne":lambda a,b: not same(a,b)}
         return bool(environment["constraints"]) and all(ops[op](values[a], values[b])
             for a, op, b in environment["constraints"])
+
+
+class CalculationVerifier(RewardVerifier):
+    """Recompute the complete dependency chain from trusted inputs."""
+    def verify(self, prompt, response, reference, environment):
+        from fractions import Fraction
+        data = structured(response)
+        steps = environment["operations"]
+        values = [Fraction(str(n)) for n in environment["inputs"]]
+        if not 1 <= len(steps) <= 64 or not values or not isinstance(data, dict):
+            return False
+        if data.keys() != {"steps", "unit"} or data["unit"] != environment["unit"]:
+            return False
+        answers = data["steps"]
+        if not isinstance(answers, list) or len(answers) != len(steps):
+            return False
+        ops = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
+        for (a, op, b), result in zip(steps, answers):
+            if any(type(i) is not int or not 0 <= i < len(values) for i in (a,b)):
+                return False
+            expected = ops[op](values[a], values[b])
+            if max(expected.numerator.bit_length(), expected.denominator.bit_length()) > 512:
+                return False
+            if type(result) not in (str, int) or str(result) != str(expected):
+                return False
+            values.append(expected)
+        return True
+
+
+class EvidenceVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        data = structured(response)
+        if not isinstance(data, dict) or data.keys() != {"answer", "citations"}:
+            return False
+        if not same(data["answer"], environment["answer"]):
+            return False
+        expected = environment["citations"]
+        if not expected:
+            return data["answer"] is None and data["citations"] == []
+        citations = data["citations"]
+        if not isinstance(citations, list) or len(citations) != len(expected):
+            return False
+        return (all(isinstance(c, str) and c in environment["sources"] for c in citations)
+                and len(set(citations)) == len(expected) and set(citations) == set(expected))
 
 
 class InstructionVerifier(RewardVerifier):
@@ -114,13 +158,8 @@ class FactVerifier(RewardVerifier):
 
 class AgentVerifier(RewardVerifier):
     def verify(self, prompt, response, reference, environment):
-        state = environment["initial"]
-        actions = structured(response)
-        if not isinstance(actions, list) or not 0 < len(actions) <= environment.get("max_steps", 64):
-            return False
-        for action in actions:
-            state = environment["transitions"][state][action]
-        return state == environment["goal"]
+        from nanochat.agent.session import verify_actions
+        return verify_actions(structured(response), environment)
 
 
 class ProcessVerifier(RewardVerifier):
@@ -146,7 +185,16 @@ class PreferenceVerifier(RewardVerifier):
         return votes[response] > len(environment["votes"])/2
 
 
-VERIFIERS = dict(math=MathVerifier(), code=CodeVerifier(), logic=LogicVerifier(),
+class StrictDecimalVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        from decimal import Decimal
+        import re
+        pair = (response.strip(), reference.strip())
+        return all(len(s) <= 256 and re.fullmatch(r"[+-]?[0-9]+(?:[.][0-9]+)?", s)
+                   for s in pair) and Decimal(pair[0]) == Decimal(pair[1])
+
+
+VERIFIERS = dict(calculation=CalculationVerifier(), evidence=EvidenceVerifier(), numeric_strict=StrictDecimalVerifier(), math=MathVerifier(), code=CodeVerifier(), logic=LogicVerifier(),
                  instruction=InstructionVerifier(), json=JsonVerifier(), tool=ToolVerifier(),
                  conversation=ConversationVerifier(), fact=FactVerifier(), agent=AgentVerifier(),
                  process=ProcessVerifier(), preference=PreferenceVerifier())

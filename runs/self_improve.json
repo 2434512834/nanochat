@@ -1,0 +1,20 @@
+{
+  "source": {
+    "dir": "checkpoints/cold",
+    "step": 100
+  },
+  "run_dir": "out/repair",
+  "device": "cpu",
+  "steps": 10,
+  "lr": 5e-06,
+  "rounds": 3,
+  "patience": 2,
+  "search": {
+    "budget": 768,
+    "candidates": 4,
+    "refinements": 1
+  },
+  "train": "data/repair/train.jsonl",
+  "validation": "data/repair/validation.jsonl",
+  "dev": "data/repair/dev.jsonl"
+}

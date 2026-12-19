@@ -3,9 +3,11 @@ from torch.nn import functional as F
 from .recompute import recompute
 
 
-def projected_loss(project, states, targets, size, reduction):
+def projected_loss(project, states, targets, size, reduction, *, loss_fn=None):
     """Recompute projections so backward doesn't retain all chunks of logits."""
     def evaluate(x, y):
+        if loss_fn is not None:
+            return loss_fn(x, y, "none" if reduction == "none" else "sum")
         return F.cross_entropy(project(x), y, ignore_index=-1,
                                reduction="none" if reduction == "none" else "sum")
 

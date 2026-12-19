@@ -1,0 +1,139 @@
+{
+  "source": {
+    "dir": "checkpoints/base",
+    "step": 10000
+  },
+  "run_dir": "out/mid",
+  "replay": "data/mid/base.jsonl",
+  "replay_validation": "data/mid/base_val.jsonl",
+  "max_replay_increase": 0.02,
+  "stages": [
+    {
+      "name": "knowledge",
+      "train": "data/mid/knowledge.jsonl",
+      "validation": "data/mid/knowledge_val.jsonl",
+      "lr": 2e-05,
+      "steps": 100,
+      "context": 1024,
+      "objective": "ce",
+      "tasks": {},
+      "weights": {
+        "train": 7,
+        "replay": 2
+      }
+    },
+    {
+      "name": "math",
+      "train": "data/mid/math.jsonl",
+      "validation": "data/mid/math_val.jsonl",
+      "lr": 1.5e-05,
+      "steps": 100,
+      "context": 2048,
+      "objective": "ce",
+      "tasks": {
+        "knowledge": "data/mid/knowledge.jsonl"
+      },
+      "weights": {
+        "train": 7,
+        "replay": 2,
+        "knowledge": 1
+      }
+    },
+    {
+      "name": "code",
+      "train": "data/mid/code.jsonl",
+      "validation": "data/mid/code_val.jsonl",
+      "lr": 1.5e-05,
+      "steps": 100,
+      "context": 2048,
+      "objective": "fim",
+      "tasks": {
+        "math": "data/mid/math.jsonl"
+      },
+      "weights": {
+        "train": 7,
+        "replay": 2,
+        "math": 1
+      }
+    },
+    {
+      "name": "logic",
+      "train": "data/mid/logic.jsonl",
+      "validation": "data/mid/logic_val.jsonl",
+      "lr": 1.2e-05,
+      "steps": 100,
+      "context": 2048,
+      "objective": "ce",
+      "tasks": {
+        "code": "data/mid/code.jsonl"
+      },
+      "weights": {
+        "train": 7,
+        "replay": 2,
+        "code": 1
+      }
+    },
+    {
+      "name": "instructions",
+      "train": "data/mid/instructions.jsonl",
+      "validation": "data/mid/instructions_val.jsonl",
+      "lr": 1e-05,
+      "steps": 100,
+      "context": 2048,
+      "objective": "ce",
+      "tasks": {
+        "logic": "data/mid/logic.jsonl"
+      },
+      "weights": {
+        "train": 7,
+        "replay": 2,
+        "logic": 1
+      }
+    },
+    {
+      "name": "long",
+      "train": "data/mid/long.jsonl",
+      "validation": "data/mid/long_val.jsonl",
+      "lr": 8e-06,
+      "steps": 100,
+      "context": 4096,
+      "objective": "ce",
+      "tasks": {
+        "instructions": "data/mid/instructions.jsonl"
+      },
+      "weights": {
+        "train": 7,
+        "replay": 2,
+        "instructions": 1
+      },
+      "extend": true
+    },
+    {
+      "name": "fusion",
+      "train": "data/mid/fusion.jsonl",
+      "validation": "data/mid/fusion_val.jsonl",
+      "lr": 5e-06,
+      "steps": 100,
+      "context": 4096,
+      "objective": "ce",
+      "tasks": {
+        "knowledge": "data/mid/knowledge.jsonl",
+        "math": "data/mid/math.jsonl",
+        "code": "data/mid/code.jsonl",
+        "logic": "data/mid/logic.jsonl",
+        "instructions": "data/mid/instructions.jsonl",
+        "long": "data/mid/long.jsonl"
+      },
+      "weights": {
+        "train": 2,
+        "replay": 2,
+        "knowledge": 1,
+        "math": 1,
+        "code": 1,
+        "logic": 1,
+        "instructions": 1,
+        "long": 1
+      }
+    }
+  ]
+}

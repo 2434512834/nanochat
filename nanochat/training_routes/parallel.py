@@ -48,7 +48,9 @@ class StageGroup:
 
     def sync_gradients(self, model):
         if self.size > 1:
-            for p in model.parameters():
+            for name, p in model.named_parameters():
+                if getattr(model, "expert_parallel", False) and ".mlp.experts." in name:
+                    continue
                 if p.requires_grad:
                     if p.grad is None:
                         raise RuntimeError("Missing stage gradient")
@@ -110,6 +112,8 @@ def shard_ffns(model, mode, devices):
     for block in model.transformer.h:
         mlp = block.mlp
         if mode == "ep":
+            if not isinstance(mlp, SparseExperts) and model.config.experts:
+                continue
             if not isinstance(mlp, SparseExperts) or len(mlp.experts) < len(devices):
                 raise ValueError("EP needs at least one routed expert per device")
             for index, expert in enumerate(mlp.experts):
@@ -120,9 +124,82 @@ def shard_ffns(model, mode, devices):
             block.mlp = TensorShards(mlp, devices)
 
 
+def partition_experts(model, state, group):
+    """Trim the meta model and CPU checkpoint before materializing local device weights."""
+    from .experts import SparseExperts
+
+    n = model.config.experts
+    if group.size < 2 or not n or n % group.size:
+        raise ValueError("Expert parallelism needs an equal nonempty expert partition per rank")
+    if not 0 <= group.rank < group.size or getattr(model, "expert_parallel", False):
+        raise ValueError("Invalid rank or already partitioned model")
+    # Validate the complete ownership map before mutating the model or its state.
+    for name, module in model.named_modules():
+        if isinstance(module, SparseExperts):
+            prefix = name + ".experts."
+            expected = {prefix + k for k in module.experts.state_dict()}
+            actual = {k for k in state if k.startswith(prefix)}
+            if expected != actual:
+                raise ValueError(f"Incomplete expert checkpoint for {name}")
+    width = n // group.size
+    start = group.rank * width
+    model.expert_parallel = True
+    for name, module in list(model.named_modules()):
+        if not isinstance(module, SparseExperts):
+            continue
+        module.experts = module.experts[start:start+width]
+        module.sharded = True
+        prefix = name + ".experts."
+        owned = {}
+        for key in list(state):
+            if key.startswith(prefix):
+                index, suffix = key[len(prefix):].split(".", 1)
+                local = int(index) - start
+                tensor = state.pop(key)
+                if 0 <= local < width:
+                    owned[f"{prefix}{local}.{suffix}"] = tensor
+        state.update(owned)
+
+
+@torch.no_grad()
+def clip_expert_gradients(model, max_norm):
+    # Shared gradients were already summed. Only private squared norms
+    # participate in the second collective.
+    private, shared = [], []
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            target = private if ".mlp.experts." in name else shared
+            target.append(p.grad.float().norm().square())
+    total = torch.stack(private).sum()
+    dist.all_reduce(total)
+    norm = (total + torch.stack(shared).sum()).sqrt()
+    if not norm.isfinite():
+        raise ValueError("Nonfinite distributed gradient norm")
+    scale = (max_norm / (norm + 1e-6)).clamp_max(1.)
+    for p in model.parameters():
+        if p.grad is not None:
+            p.grad.mul_(scale)
+    return norm
+
+
 def checkpoint_weights(model):
     """Publish canonical unsharded weights so inference needs no training topology."""
     state = model.state_dict()
+    if getattr(model, "expert_parallel", False):
+        # Gather one tensor at a time, retaining a portable CPU copy only on rank zero.
+        rank, world = dist.get_rank(), dist.get_world_size()
+        width = model.config.experts // world
+        for key in list(state):
+            if ".mlp.experts." not in key:
+                continue
+            stem, tail = key.split(".experts.")
+            index, suffix = tail.split(".", 1)
+            local = state.pop(key).contiguous()
+            parts = [torch.empty_like(local) for _ in range(world)] if rank == 0 else None
+            dist.gather(local, gather_list=parts, dst=0)
+            if parts is not None:
+                for owner, tensor in enumerate(parts):
+                    state[f"{stem}.experts.{owner*width+int(index)}.{suffix}"] = tensor.cpu()
     for name, module in model.named_modules():
         if not isinstance(module, TensorShards):
             continue

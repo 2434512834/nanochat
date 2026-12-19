@@ -37,6 +37,9 @@ def read_manifest(path):
     directories = {Path(source["dir"]).resolve()}
     names = set()
     for stage in stages:
+        if "continual_config" in manifest and not any(
+                a.split("=",1)[0] == "--continual-config" for a in stage.get("args",[]) if isinstance(a,str)):
+            stage["args"] = [*stage.get("args",[]),"--continual-config",manifest["continual_config"]]
         if stage["mode"] in ("agent", "joint"):
             flags = ["--verifier=mixed"]
             if stage["mode"] == "agent":
@@ -78,6 +81,13 @@ def read_manifest(path):
             else:
                 stage["args"] = [*args, "--data-guard=reject"]
         for gate in gates:
+            metric = gate["metric"]
+            domain = isinstance(metric,str) and metric.startswith("domain_accuracy_")
+            if domain and (stage["mode"] != "rlvr" or "--joint-policy" not in args
+                           or not metric.removeprefix("domain_accuracy_").strip()
+                           or gate["split"] != "validation" or gate["op"] != "min"
+                           or not 0 < gate["value"] <= 1):
+                raise ValueError(f"{name} requires a positive joint validation domain floor")
             if profile == "formal" and (
                     (gate["metric"] == "loss" and gate["op"] == "min")
                     or (gate["metric"] == "verified_accuracy" and
@@ -90,7 +100,7 @@ def read_manifest(path):
                     arg.split("=", 1)[0] == "--replay-validation" for arg in args):
                 raise ValueError(f"{name} replay gate requires --replay-validation")
             if (gate["split"] not in ("validation", "replay_validation")
-                    or gate["metric"] not in ("loss", "preference_accuracy", "verified_accuracy")
+                    or (not domain and metric not in ("loss", "preference_accuracy", "verified_accuracy"))
                     or gate["op"] not in ("min", "max", "max_increase")
                     or type(gate["value"]) not in (int, float) or not math.isfinite(gate["value"])):
                 raise ValueError(f"{name} has an invalid evaluation gate")
@@ -107,6 +117,18 @@ def read_manifest(path):
 
 def verify_teachers(record):
     references = list(record["settings"].get("extra_teachers", []))
+    continual = record["settings"].get("continual_contract")
+    if continual:
+        config = Path(record["settings"]["continual_config"])
+        if json.loads(config.read_bytes()) != continual["config"]:
+            raise ValueError("Continual plan changed")
+        for domain in continual["files"].values():
+            for item in domain.values():
+                if sha256_file(item["path"]) != item["sha256"]:
+                    raise ValueError("Continual dataset changed")
+        if "teacher" in continual:
+            teacher = continual["teacher"]
+            references.append(dict(teacher,checkpoint_dir=teacher["dir"]))
     if record.get("reference") is not None:
         references.append(record["reference"])
     for identity in references:
@@ -122,7 +144,7 @@ def verify_teachers(record):
             raise ValueError(f"Teacher/reference checkpoint changed at {directory}, step {step}")
 
 
-def run_pipeline(path):
+def run_pipeline(path, *, on_promotion=None):
     spec = json.loads(path.read_bytes())
     if "capabilities_file" in spec:
         if "capabilities" in spec:
@@ -212,6 +234,8 @@ def run_pipeline(path):
                           "gate_status": "passed" if stage.get("gates") or matrix else "not_evaluated",
                           "metrics": training["after"]}), flush=True)
         source_dir, source_step, source_meta = output, step, metadata
+        if on_promotion is not None:
+            on_promotion(dict(name=name, dir=str(output), step=step, checkpoint_id=metadata["checkpoint_id"]))
 
 
 def main():

@@ -2,6 +2,8 @@
 
 所有命令在 WSL 的项目根目录运行。评测实现、样例和配置都在本目录。旧的 scripts、tasks 和 nanochat 同名模块保留兼容入口。固定题评分见 fixed_scoring.py，上下文探针见 context_probes.py，晋级规则见 promotion.py 和 capabilities.py。
 
+正式运行请参见[严格三阶段评测](STRICT.md)。下方示例用于验证流程，零分门槛不适用于正式选模。
+
 ## 使用
 
 ```bash

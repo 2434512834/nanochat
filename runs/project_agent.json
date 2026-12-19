@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "profile": "formal",
+  "source": {
+    "dir": "checkpoints/cold",
+    "step": 100
+  },
+  "stages": [
+    {
+      "name": "project",
+      "mode": "agent",
+      "steps": 20,
+      "output_dir": "out/project-agent",
+      "args": [
+        "--train=data/repair/project-train.jsonl",
+        "--validation=data/repair/project-validation.jsonl",
+        "--reply-budget=192",
+        "--episode-budget=1536",
+        "--group-size=4"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.25
+        }
+      ]
+    }
+  ]
+}

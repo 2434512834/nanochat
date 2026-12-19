@@ -97,6 +97,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     if kind == "cpt":
         parser.add_argument("--replay")
         parser.add_argument("--replay-ratio", type=float, default=0.)
+    parser.add_argument("--continual-config")
     a = parser.parse_args(argv)
     if (a.source_step < 0 or a.steps < 1 or a.save_every < 0 or not 0 < a.lr < math.inf or
             not 0 < a.beta < math.inf or not 0 <= a.max_bpb_increase < math.inf or
@@ -143,6 +144,8 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     general = [(encode(r, "cpt", tok, model.config.sequence_len)[0], len(r["text"].encode()))
                for r in load(a.general, "cpt")]
     config = {k: v for k, v in vars(a).items() if k != "resume"}
+    if not a.continual_config:
+        config.pop("continual_config", None)
     config.update(protocol_version=2, precision=meta["effective_precision_policy"],
                   attention_backend=model.attention_backend)
     provenance = dict(stage=kind, source_checkpoint_id=meta["checkpoint_id"], config=config, config_sha256=digest(config),
@@ -172,6 +175,8 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, foreach=False)
     if a.resume:
         optimizer.load_state_dict(load_optimizer_checkpoint(work, a.resume, device))
+    from nanochat.training_routes.continual import create
+    continual = create(a.continual_config, model, tok, kind, meta, saved if a.resume else None)
     metadata = dict(model_config=asdict(model.config), provenance=provenance, baseline=baseline,
                     precision_policy=meta["effective_precision_policy"])
     for step in range((a.resume or 0) + 1, a.steps + 1):
@@ -184,8 +189,14 @@ def run(kind, argv=None, *, check_budget=lambda: None):
         if not torch.isfinite(loss):
             raise FloatingPointError("Nonfinite training loss")
         loss.backward()
+        if continual:
+            continual.mix()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-        optimizer.step()
+        if continual:
+            continual.step(optimizer)
+            metadata.update(continual.metadata())
+        else:
+            optimizer.step()
         metadata["train_loss"] = loss.item()
         print(step, loss.item())
         if a.save_every and step % a.save_every == 0 and step < a.steps:

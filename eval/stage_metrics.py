@@ -8,13 +8,14 @@ import torch.nn.functional as F
 
 @torch.no_grad()
 def evaluate_stage(
-    examples, *, model, mode, validation_objective, example_weight, tokenizer, limit, args, rollout, tasks
+    examples, *, model, mode, validation_objective, example_weight, tokenizer, limit, args, rollout, tasks, domains=None
 ):
     from nanochat.training_routes.episodes import prompt
 
     model.eval()
     total_loss, correct, count = 0.0, 0.0, 0
     by_verifier = {}
+    by_domain = {}
     for example in examples:
         if mode == "rlvr":
             hit = rollout(model, tokenizer, example, None, limit, args, evaluate=True)
@@ -22,6 +23,10 @@ def evaluate_stage(
             totals = by_verifier.setdefault(tasks[prompt(example)][0], [0, 0])
             totals[0] += hit
             totals[1] += 1
+            if domains is not None:
+                bucket = by_domain.setdefault(domains[prompt(example)], [0,0])
+                bucket[0] += hit
+                bucket[1] += 1
         loss, margin = validation_objective(example)
         weight = example_weight(example)
         total_loss += loss.double() * weight
@@ -31,6 +36,8 @@ def evaluate_stage(
     metrics = {"loss": float(total_loss) / count}
     if mode == "rlvr":
         metrics["verified_accuracy"] = correct / len(examples)
+        for name,(hits,size) in by_domain.items():
+            metrics[f"domain_accuracy_{name}"] = hits/size
         if args.verifier == "mixed":
             for name, (hits, size) in by_verifier.items():
                 metrics[f"verified_accuracy_{name}"] = hits / size

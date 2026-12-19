@@ -1,9 +1,12 @@
 """Chunked dense local teacher for DSA index-only training and diagnostics."""
 import torch
 
+from .selection import stable_indices
+
 
 class IndexTeacher:
-    def __init__(self, train=False):
+    def __init__(self, train=False, sparse_weight=1.):
+        self.sparse_weight = sparse_weight
         self.train = train
         self.rows = []
 
@@ -23,19 +26,24 @@ class IndexTeacher:
             scores = layer._scores(iq, layer.index_k(k.detach().mean(2)), layer.index_weight(x), visible)
             logp = scores.log_softmax(-1).masked_fill(~visible, 0.)
             kl = (target * (target.clamp_min(1e-30).log() - logp)).sum(-1)
+            sparse = (visible.sum(-1) > layer.top_k).expand_as(kl)
             if self.train:
-                kl.sum().backward()
+                weights = 1. + (self.sparse_weight - 1.) * sparse.float()
+                (weights * kl).sum().backward()
         with torch.no_grad():
-            ids = scores.argsort(dim=-1, descending=True, stable=True)[..., :layer.top_k]
-            gold = target.argsort(dim=-1, descending=True, stable=True)[..., :layer.top_k]
-            selected = torch.zeros_like(target, dtype=torch.bool).scatter_(-1, ids, True) & visible
-            recall = selected.gather(-1, gold).sum(-1) / selected.sum(-1).clamp_min(1)
-            mass = target.gather(-1, ids).sum(-1)
-            self.rows.append(torch.stack((kl.sum(), mass.sum(), recall.sum(), kl.new_tensor(kl.numel()))))
+            ids = stable_indices(scores, layer.top_k)
+            gold = stable_indices(target.masked_fill(~visible, -torch.inf), layer.top_k)
+            keep = layer.prune(scores.gather(-1, ids)).isfinite()
+            selected = torch.zeros_like(target, dtype=torch.bool).scatter_(-1, ids, keep)
+            recall = selected.gather(-1, gold).sum(-1) / visible.sum(-1).clamp(1, layer.top_k)
+            mass = (target.gather(-1, ids) * keep).sum(-1)
+            self.rows.append(torch.stack((kl.sum(), mass.sum(), recall.sum(), kl.new_tensor(kl.numel()),
+                                          (mass*sparse).sum(), (recall*sparse).sum(), sparse.sum())))
 
     def summary(self):
         if not self.rows:
             raise ValueError("No DSA indexer evaluated")
-        kl, mass, recall, n = torch.stack(self.rows).sum(0).tolist()
+        kl, mass, recall, n, sm, sr, sn = torch.stack(self.rows).sum(0).tolist()
         self.rows.clear()
-        return dict(kl=kl/n, attention_mass=mass/n, recall=recall/n, queries=int(n))
+        return dict(kl=kl/n, attention_mass=mass/n, recall=recall/n, queries=int(n),
+                    sparse_queries=int(sn), sparse_mass=sm/sn if sn else None, sparse_recall=sr/sn if sn else None)

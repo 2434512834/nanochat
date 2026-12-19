@@ -1,0 +1,109 @@
+{
+  "version": 2,
+  "run_dir": "outputs/strict-cycle",
+  "evaluations": [
+    {
+      "suite": "eval/zh_capability_dev_v1.jsonl",
+      "sha256": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+      "device": "cuda",
+      "min_accuracy": 0.6,
+      "max_drop": 0.02
+    },
+    {
+      "suite": "eval/zh_multiturn_dev_v2.jsonl",
+      "sha256": "d504439b0d7f771ed3909faf219994537fb130d940536a24998389173c5ba955",
+      "min_accuracy": 0.5,
+      "max_drop": 0.02,
+      "device": "cuda",
+      "max_new_tokens": 128
+    }
+  ],
+  "stages": [
+    {
+      "mode": "tokenizer",
+      "args": [
+        "--dataset-path=data/base",
+        "--vocab-size=32768"
+      ]
+    },
+    {
+      "mode": "base",
+      "steps": 2000,
+      "args": [
+        "--dataset-path=data/base",
+        "--max-seq-len=2048",
+        "--model-type=dense",
+        "--independent-documents",
+        "--fim-rate=0.1",
+        "--core-metric-every=-1",
+        "--lr-phases=[[0,0.05],[0.05,1],[0.7,1],[1,0.1]]"
+      ]
+    },
+    {
+      "mode": "sft",
+      "steps": 500,
+      "args": [
+        "--sft-dataset-path=data/dialogue",
+        "--mmlu-epochs=0",
+        "--gsm8k-epochs=0",
+        "--chatcore-every=-1"
+      ]
+    },
+    {
+      "mode": "cold_start",
+      "steps": 100,
+      "args": [
+        "--train",
+        "data/cold/train.jsonl",
+        "--validation",
+        "data/cold/validation.jsonl",
+        "--lr",
+        "0.000005"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "mode": "rlvr",
+      "steps": 100,
+      "args": [
+        "--train=data/math/train.jsonl",
+        "--validation=data/math/val.jsonl",
+        "--verifier=numeric_last",
+        "--group-size=8"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.35
+        }
+      ]
+    }
+  ],
+  "mid_training": "runs/mid_training.json",
+  "self_improve": {
+    "device": "cpu",
+    "steps": 10,
+    "lr": 5e-06,
+    "rounds": 3,
+    "patience": 2,
+    "search": {
+      "budget": 768,
+      "candidates": 4,
+      "refinements": 1
+    },
+    "train": "data/repair/train.jsonl",
+    "validation": "data/repair/validation.jsonl",
+    "dev": "data/repair/dev.jsonl",
+    "retry_failed": true
+  },
+  "strict_policy": "eval/strict_policy.json"
+}

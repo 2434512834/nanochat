@@ -775,7 +775,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, 
 
 def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
                 allow_unverified_tokenizer=False, precision_policy=None,
-                allow_precision_change=False):
+                allow_precision_change=False, expert_group=None):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -785,7 +785,8 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     """
     assert phase in ["train", "eval"], f"Invalid phase: {phase}"
     model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
-        checkpoint_dir, step, device, allow_unverified_tokenizer=allow_unverified_tokenizer and phase == "eval",
+        checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
+        allow_unverified_tokenizer=allow_unverified_tokenizer and phase == "eval",
     )
     model_config = model_config_from_checkpoint(meta_data)
     saved_dtype = model_config.compute_dtype
@@ -821,6 +822,10 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     _patch_missing_keys(model_data, model_config, device)
     with torch.device("meta"):
         model = GPT(model_config)
+    if expert_group is not None:
+        from nanochat.training_routes.parallel import partition_experts
+        partition_experts(model, model_data, expert_group)
+        model_data = {k: v.to(device) for k, v in model_data.items()}
     model.load_state_dict(model_data, strict=True, assign=True)
     model.init_rotary_embeddings()
     if phase == "train" and attention_backend is None:

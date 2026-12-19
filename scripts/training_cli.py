@@ -13,6 +13,34 @@ from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.recompute import memory_options
 
+def lr_phases(raw):
+    import json
+    import math
+    points = json.loads(raw)
+    if not isinstance(points, list) or len(points) < 2:
+        raise ValueError("Expected two or more [progress, multiplier] pairs")
+    last = -1
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2 or not all(
+                type(x) in (float, int) and math.isfinite(x) for x in point):
+            raise ValueError("Invalid phase")
+        progress, scale = point
+        if not last < progress <= 1 or scale < 0:
+            raise ValueError("Invalid progress or multiplier")
+        last = progress
+    if points[0][0] != 0 or last != 1:
+        raise ValueError("Schedule must cover [0,1]")
+    return points
+
+
+def phase_multiplier(points, step, steps):
+    fraction = min(1., step / max(1, steps-1))
+    for (left, a), (right, b) in zip(points, points[1:]):
+        if fraction <= right:
+            return a + (b-a) * ((fraction-left)/(right-left))
+    raise ValueError("Invalid schedule")
+
+
 GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
 DEFAULT_TRAIN_ATTENTION = "gqa-2"
 
@@ -23,6 +51,7 @@ def cli_supplied(name):
 
 
 def _add_common_options(parser):
+    parser.add_argument("--continual-config", help="Shared domain replay and regression policy JSON")
     add_attention_backend_argument(parser, training=True)
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
     parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
@@ -39,6 +68,13 @@ def _add_common_options(parser):
 def base_parser():
     parser = argparse.ArgumentParser(description="Pretrain base model")
     _add_common_options(parser)
+    parser.add_argument("--fa2-mode", choices=("full", "chunked", "merged-graph"), default="full",
+                        help="Default full FA2. For continuous sequences (--no-independent-documents), "
+                             "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
+    parser.add_argument("--fa2-chunk-size", type=int, default=256, help="Queries per FA2 segment (default 256)")
+    parser.add_argument("--full-sequence-backend", choices=("torch", "fla"),
+                        help="Opt into whole-sequence recurrent training and full sparse masks. "
+                             "fla requires fla-core and CUDA BF16. Omit to keep the standard execution policy.")
     add_dataset_path_argument(parser)
     # Runtime
     parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
@@ -51,6 +87,9 @@ def base_parser():
     parser.add_argument("--budget-expected-step-seconds", type=float, default=0.0, help="conservative wall-time bound for a full optimizer step before calibration")
     parser.add_argument("--model-seed", type=int, default=None, help="seed used for new model weight initialization (default: 42; restored from checkpoint on resume)")
     parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
+    parser.add_argument("--shuffle-buffer-size", type=int, help="Maximum documents per shuffle window (4096, 0 disables)")
+    parser.add_argument("--shuffle-active-groups", type=int, help="Maximum row groups per window (4)")
+    parser.add_argument("--shuffle-buffer-bytes", type=int, help="Estimated payload budget per window (256 MiB, minimum one raw batch)")
     parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
     parser.add_argument("--row-group-cache-mib", type=int, default=None,
                         help="experimental decoded Parquet text cache per rank in MiB (default: off, inherited on resume)")
@@ -106,6 +145,7 @@ def base_parser():
     parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
     parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
     parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")
+    parser.add_argument("--lr-phases", type=lr_phases, help="Override LR curve with JSON [progress, multiplier] points")
     parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
     parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
