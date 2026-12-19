@@ -124,3 +124,23 @@ def test_strict_training_pool(tmp_path, monkeypatch):
     path.write_text('{"text":"hello  world"}')
     from nanochat.training_routes.admission import prompt_key
     assert list(strict.inventory_keys([path])) == [prompt_key("hello world").hex()]
+
+
+def test_collect_dev(tmp_path, monkeypatch):
+    from eval.collect_dev import collect
+    monkeypatch.setattr(strict, "verify", lambda entry: None)
+    strict.publish(tmp_path/"training_candidates.json",dict(
+        policy=policy(),training_probes=["a"*64],candidates=[dict(checkpoint_id="A")]))
+    (tmp_path/"training.sha256").write_text("b"*64+"\n")
+    source = tmp_path/"parts"
+    dest = tmp_path/"reports"
+    (source/"A").mkdir(parents=True)
+    assert len(collect(tmp_path,source,dest)["A"]) == 22
+    full = report("A")
+    for name,row in full["results"].items():
+        strict.publish(source/"A"/(name+".json"),dict(full,results={name:row}))
+    assert collect(tmp_path,source,dest) == {}
+    assert strict.read(dest/"A.json")==full
+    strict.publish(tmp_path/"selection.json",{})
+    with pytest.raises(ValueError,match="frozen"):
+        collect(tmp_path,source,dest)

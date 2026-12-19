@@ -85,6 +85,9 @@ def prompts(rows):
 
 
 def run(spec, *, promotion_check=None, audit_stage=None):
+    workers = spec.get("expert_processes", 1)
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Expected a positive expert process count")
     policy = Policy(**spec.get("search", {}))
     device = spec.get("device", "cpu")
     rounds, patience = spec["rounds"], spec.get("patience", 1)
@@ -168,6 +171,9 @@ def run(spec, *, promotion_check=None, audit_stage=None):
                            "--seed", str(42+index)],
                      gates=[dict(split="validation", metric="loss", op="max_increase",
                                  value=spec.get("max_loss_increase", 0))])
+        if workers > 1:
+            stage["processes"] = workers
+            stage["args"].extend(["--parallel=data", "--expert-parallel"])
         manifest = folder/"pipeline.json"
         if "continual_config" in spec:
             stage["args"].extend(["--continual-config",spec["continual_config"]])

@@ -92,12 +92,14 @@ def test_skipped_and_best(tmp_path, monkeypatch):
                            native, evaluate, GateRejected) == best
 
 
-@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("joint", [False, True, "sharded"])
 def test_parallel_rlvr(tmp_path, joint):
     tok = make_tokenizer()
     config = small_config(tok)
     config.compute_dtype = "float32"
     config.sequence_len = 128
+    if joint == "sharded":
+        config.experts, config.expert_top_k = 4, 2
     model = GPT(config)
     model.init_weights()
     src, out = tmp_path / "source", tmp_path / "out"
@@ -122,6 +124,7 @@ main("rlvr")
                     str(worker), "--parallel", "data", "--rollout-workers=2", "--device=cpu", "--steps=1",
                     "--train", str(tmp_path / "train"), "--validation", str(tmp_path / "validation"),
                     "--source-dir", str(src), "--source-step=0", "--output-dir", str(out),
+                    *(["--expert-parallel","--policy-epochs=2"] if joint == "sharded" else []),
                     *(["--joint-policy", "--kl-coef=.01", "--kl-target=.01"] if joint else []),
                     "--verifier=mixed", "--group-size=8", "--accumulation-steps=3", "--prefetch-groups=2"],
                    env={**os.environ, "OMP_NUM_THREADS":"1", "PYTHONPATH":os.pathsep.join(
@@ -131,4 +134,10 @@ main("rlvr")
         assert states[0]["joint_control"] == states[1]["joint_control"]
         assert states[0]["joint_control"]["train"]["count"] == 48
     assert states[0]["state"]
-    torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)
+    if joint == "sharded":
+        from nanochat.checkpoint_manager import build_model
+        merged, _, _ = build_model(out, 1, torch.device("cpu"), "eval")
+        assert len(merged.transformer.h[0].mlp.experts) == 4
+        assert len(states[0]["state"]) < len(list(merged.parameters()))
+    else:
+        torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)

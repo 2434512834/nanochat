@@ -49,8 +49,11 @@ def bounded(x, lo, hi):
 def prediction(model, pair):
     ids, labels = pair
     device = model.get_device()
-    x = torch.tensor([ids], device=device)
-    y = torch.tensor(labels, device=device)
+    if torch.is_tensor(ids):
+        x, y = ids, labels.squeeze(0)
+    else:
+        x = torch.tensor([ids], device=device)
+        y = torch.tensor(labels, device=device)
     active = y != -100
     return model(x)[0][active].float(), y[active]
 
@@ -165,6 +168,8 @@ class Continual:
             dist.all_gather_object(contracts,self.contract)
             if any(x != self.contract for x in contracts):
                 raise ValueError("Continual inputs differ across ranks")
+        from nanochat.stage_prefetch import Transfer
+        self.transfer = Transfer(self.model.get_device())
         self.current = self.evaluate()
         failures, _ = self.compare(self.current)
         if failures:
@@ -235,7 +240,9 @@ class Continual:
         return name,pair
 
     def mix(self, *, scaler=None, divisor=1):
-        name,pair = self.sample()
+        from nanochat.stage_prefetch import pair_tensors
+        name, pair = self.sample()
+        pair = self.transfer.stage(pair_tensors([pair])[0])
         for p in self.model.parameters():
             if p.grad is not None:
                 p.grad.mul_(1-self.ratio)

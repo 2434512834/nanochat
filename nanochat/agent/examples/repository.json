@@ -1,0 +1,65 @@
+{
+  "include": [
+    "Makefile",
+    "public.py",
+    "prices.py",
+    "units.py"
+  ],
+  "prompt": "修复 prices.py 的 total 和 units.py 的 cents，将整数元的列表求和并转成分。空列表返回零。每步输出 JSON，工具为 list、read(path)、edit(path,old,new)、repo_test、finish。",
+  "environment": {
+    "tools": [
+      "list",
+      "read",
+      "edit",
+      "repo_test"
+    ],
+    "editable": [
+      "prices.py",
+      "units.py"
+    ],
+    "build": {
+      "argv": [
+        "make",
+        "test"
+      ]
+    },
+    "goal": {
+      "required": [
+        "edit",
+        "repo_test"
+      ],
+      "build": {
+        "argv": [
+          "python3",
+          "-B",
+          "-c",
+          "from prices import total; print(total([]),total([-7,3]),total([1,2,1]))"
+        ],
+        "expected": "0 -400 400"
+      }
+    }
+  },
+  "actions": [
+    {
+      "tool": "repo_test"
+    },
+    {
+      "tool": "edit",
+      "path": "prices.py",
+      "old": "max",
+      "new": "sum"
+    },
+    {
+      "tool": "edit",
+      "path": "units.py",
+      "old": "10",
+      "new": "100"
+    },
+    {
+      "tool": "repo_test"
+    },
+    {
+      "tool": "finish"
+    }
+  ]
+}

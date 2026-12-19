@@ -51,6 +51,8 @@ def cli_supplied(name):
 
 
 def _add_common_options(parser):
+    from nanochat.gpu_profiles.cli import add_gpu_model
+    add_gpu_model(parser)
     parser.add_argument("--continual-config", help="Shared domain replay and regression policy JSON")
     add_attention_backend_argument(parser, training=True)
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -66,8 +68,11 @@ def _add_common_options(parser):
 
 
 def base_parser():
+    from nanochat.gpu_profiles.cli import add_optimizations
     parser = argparse.ArgumentParser(description="Pretrain base model")
+    parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
+    add_optimizations(parser)
     parser.add_argument("--fa2-mode", choices=("full", "chunked", "merged-graph"), default="full",
                         help="Default full FA2. For continuous sequences (--no-independent-documents), "
                              "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
@@ -93,8 +98,8 @@ def base_parser():
     parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
     parser.add_argument("--row-group-cache-mib", type=int, default=None,
                         help="experimental decoded Parquet text cache per rank in MiB (default: off, inherited on resume)")
-    parser.add_argument("--token-cache-dir", action="append",
-                        help="Verified offline Token IDs, one directory per Base dataset in order")
+    parser.add_argument("--prefetch", action=argparse.BooleanOptionalAction, default=None,
+                        help="Use the CPU ring buffer (default on Linux CUDA)")
     parser.add_argument("--bad-sample-policy", choices=("error", "skip"), default=None,
                         help="how to handle invalid Parquet text/tokenizer rows (default: error; checkpoint value on resume)")
     parser.add_argument("--max-document-chars", type=int, default=None, help="optional character limit before tokenization")
@@ -179,6 +184,7 @@ def base_parser():
 
 def sft_parser():
     parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
+    parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
     parser.add_argument("--train-profile-dir", help="optional SFT trace directory, one subdirectory per rank")
     parser.add_argument("--train-profile-steps", type=int, default=3, help="successful active updates after profiler warmup")

@@ -69,9 +69,11 @@ def validate(spec):
             raise ValueError("Joint training requires extra --task datasets")
         if "generate" in s and ("--train" in options or s["mode"] != "distill"):
             raise ValueError("generate supplies --train for distill only")
-        if "processes" in s and (s["mode"] not in NATIVE or type(s["processes"]) is not int
+        if "processes" in s and (s["mode"] not in {*NATIVE, "indexer", "base", "sft"} or type(s["processes"]) is not int
                                  or s["processes"] < 1):
-            raise ValueError("processes is for native post-base stages only")
+            raise ValueError("processes requires Base, SFT, indexer or a native post-training stage")
+        if s["mode"] in {"base","sft"} and "--expert-parallel" in options and s.get("processes",1) < 2:
+            raise ValueError("Native expert parallelism requires at least two processes")
         if s.get("optional") and s["mode"] not in ("distill", "dpo", "joint", "rlvr", "agent"):
             raise ValueError("Only post-training stages may be skipped on regression")
         if "reward" in s:
@@ -106,7 +108,13 @@ def train_direct(stage, output, previous):
     if mode == "sft":
         args.extend(["--init-source", previous["family"], "--model-step", str(previous["step"]),
                      "--load-optimizer", "0"])
-    execute("base_train" if mode == "base" else "chat_sft", args)
+    module = "base_train" if mode == "base" else "chat_sft"
+    workers = stage.get("processes", 1)
+    if workers > 1:
+        subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone",
+                        f"--nproc-per-node={workers}", "-m", "scripts."+module, *args], check=True)
+    else:
+        execute(module, args)
 
 
 @contextmanager
@@ -306,7 +314,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                         args.extend(["--initial-k", str(stage["initial_k"])])
                     if "sparse_weight" in stage:
                         args.extend(["--sparse-weight", str(stage["sparse_weight"])])
-                    execute("indexer_train", args + stage.get("args", []))
+                    args.extend(stage.get("args", []))
+                    workers = stage.get("processes", 1)
+                    if workers > 1:
+                        subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone",
+                                        f"--nproc-per-node={workers}", "-m", "scripts.indexer_train",
+                                        "--expert-parallel", *args], check=True)
+                    else:
+                        execute("indexer_train", args)
                 info = _verify_candidate_checkpoint(output, step, purpose="model")
                 if (info.get("indexer_parent") != previous["checkpoint_id"] or
                         info.get("indexer_train_sha256") != sha256_file(stage["train"]) or

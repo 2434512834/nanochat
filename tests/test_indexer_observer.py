@@ -10,10 +10,12 @@ from test_checkpoint_manager import make_tokenizer, small_config
 from scripts.indexer_train import run
 
 
-@pytest.mark.parametrize("replay",[False,True,"joint"])
+@pytest.mark.parametrize("replay",[False,True,"joint","sharded"])
 def test_indexer_only(tmp_path, monkeypatch, replay):
     tok = make_tokenizer()
     cfg = replace(small_config(tok), dsa_top_k=None if replay == "joint" else 2, compute_dtype="float32")
+    if replay == "sharded":
+        cfg = replace(cfg, experts=4, expert_top_k=2)
     model = GPT(cfg)
     model.init_weights()
     src, dst = tmp_path/"original", tmp_path/"trained"
@@ -33,11 +35,18 @@ def test_indexer_only(tmp_path, monkeypatch, replay):
         sys.argv.extend(["--continual-config",str(cfg_path)])
     if replay == "joint":
         sys.argv.extend(["--convert-top-k","2","--lm-weight","0.5"])
-    run()
+    if replay == "sharded":
+        import subprocess
+        sys.argv.extend(["--expert-parallel", "--lm-weight", "0.5"])
+        subprocess.run([sys.executable,"-m","torch.distributed.run","--standalone",
+                        "--nproc-per-node=2","-m","scripts.indexer_train",*sys.argv[1:]],
+                       check=True, timeout=150)
+    else:
+        run()
     trained, _, meta = build_model(dst, 2, torch.device("cpu"), "eval")
     if replay:
         assert meta["continual"]["updates"] == 2
-    if replay == "joint":
+    if replay in ("joint", "sharded"):
         assert trained.config.dsa_top_k == 2 and meta["indexer_lm_weight"] == .5
         assert not torch.equal(model.lm_head.weight, trained.lm_head.weight)
         return

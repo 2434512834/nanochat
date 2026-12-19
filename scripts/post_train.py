@@ -10,6 +10,7 @@ import random
 import torch
 import torch.nn.functional as F
 
+from nanochat.stage_prefetch import batches, pair_tensors
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
 from nanochat.stage_objectives import dpo_margin_loss
@@ -53,7 +54,7 @@ def encode(row, kind, tok, limit):
 
 
 def nll(model, example):
-    x, y = (torch.tensor([v], device=model.get_device()) for v in example)
+    x, y = (v if torch.is_tensor(v) else torch.tensor([v], device=model.get_device()) for v in example)
     return model(x, y, loss_reduction="sum")
 
 
@@ -81,6 +82,8 @@ class ValidationRejected(ValueError):
 def run(kind, argv=None, *, check_budget=lambda: None):
     parser = argparse.ArgumentParser(description=kind)
     add_attention_backend_argument(parser)
+    from nanochat.gpu_profiles import cli, detect
+    cli.add_gpu_model(parser)
     for key in ("source", "output", "train", "valid", "general"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--source-step", type=int, required=True)
@@ -111,6 +114,9 @@ def run(kind, argv=None, *, check_budget=lambda: None):
             if output.parent.name in ("base_checkpoints", "chatsft_checkpoints")
             else output.parent / "stage_work" / output.name)
     device = torch.device(a.device)
+    profile = detect.select(a, device, parser)
+    if profile and profile.attention == "sdpa" and a.attention_backend in (None, "auto"):
+        a.attention_backend = "sdpa"
     torch.manual_seed(a.seed)
     model, tok, meta = build_model(a.source, a.source_step, device, "train", attention_backend=a.attention_backend,
                                   precision_policy=resolve_precision_policy(device, "float32") if device.type == "cpu" else None,
@@ -179,13 +185,20 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     continual = create(a.continual_config, model, tok, kind, meta, saved if a.resume else None)
     metadata = dict(model_config=asdict(model.config), provenance=provenance, baseline=baseline,
                     precision_policy=meta["effective_precision_policy"])
-    for step in range((a.resume or 0) + 1, a.steps + 1):
+    def train_batches():
+        for index in range((a.resume or 0) + 1, a.steps + 1):
+            rng = random.Random(a.seed + index)
+            pool = replay if rng.random() < a.replay_ratio else train
+            examples, ref = rng.choice(pool)
+            length = sum(t != -1 for t in examples[0][1])
+            yield (index, ref, length), pair_tensors(examples)
+
+    for (step, ref, length), tensors in batches(train_batches(), device):
         check_budget()
-        rng = random.Random(a.seed + step)
-        pool = replay if rng.random() < a.replay_ratio else train
         optimizer.param_groups[0]["lr"] = a.lr * (1 + math.cos(math.pi * (step-1)/a.steps)) / 2
         optimizer.zero_grad(set_to_none=True)
-        loss = objective(model, rng.choice(pool), a.beta)
+        loss = (objective(model, (tensors, ref), a.beta) if ref is not None
+                else nll(model, tensors[0]) / length)
         if not torch.isfinite(loss):
             raise FloatingPointError("Nonfinite training loss")
         loss.backward()

@@ -94,14 +94,15 @@ class Block(nn.Module):
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
         kwargs = {} if shared is None else {"shared": shared}
-        x = x + self.attn(norm(x), cos_sin, window_size, kv_cache,
+        normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
+        x = x + self.attn(normalize(x), cos_sin, window_size, kv_cache,
                           attention_backend, document_mask, _validated_pos=_validated_pos, **kwargs)
         routed = report_router and isinstance(self.mlp, SparseExperts)
         extra = (True,) if routed else ()
         if self.recompute_mlp and self.training and torch.is_grad_enabled() and kv_cache is None:
-            result = recompute(self.mlp, norm(x), *extra)
+            result = recompute(self.mlp, normalize(x), *extra)
         else:
-            result = self.mlp(norm(x), *extra)
+            result = self.mlp(normalize(x), *extra)
         if report_router and not routed:
             return x + result, 0., 0.
         if routed:
@@ -357,6 +358,21 @@ class GPT(ModelStats, nn.Module):
                 use_bf16=self.compute_dtype == torch.bfloat16,
             ))
 
+        if getattr(self, "expert_parallel", False):
+            private = {p for name, p in self.named_parameters() if ".mlp.experts." in name}
+            groups = []
+            for group in param_groups:
+                shared = [p for p in group["params"] if p not in private]
+                owned = [p for p in group["params"] if p in private]
+                if not owned:
+                    groups.append(group)
+                    continue
+                if group["kind"] != "muon":
+                    raise ValueError("Expected matrix-only routed experts")
+                if shared:
+                    groups.append(dict(group, params=shared))
+                groups.append(dict(group, params=owned, expert_local=True))
+            param_groups = groups
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
@@ -522,7 +538,8 @@ class GPT(ModelStats, nn.Module):
                 raise ValueError("Missing or stale bigram cache state")
             x = x + self.ngram(idx, starts if document_ids is not None else None, previous)
         x = x.to(self.compute_dtype) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
-        x = norm(x)
+        normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
+        x = normalize(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
         if kv_cache is None:
@@ -575,7 +592,7 @@ class GPT(ModelStats, nn.Module):
         if logits_mode != 'none':
             if x_backout is not None:
                 x = x - self.backout_lambda.to(x.dtype) * x_backout
-            x = norm(x)
+            x = normalize(x)
             if logits_mode == 'last':
                 x = x[:, -1:, :]
 
@@ -607,6 +624,8 @@ class GPT(ModelStats, nn.Module):
             return primary
 
         if sparse_lm_head_capacity is not None:
+            if self.training and getattr(self, "require_fused_ce", False):
+                raise RuntimeError("--fused-ce=on cannot use sparse LM head loss")
             sparse_loss = self._sparse_supervised_loss(
                 x, targets, loss_reduction, sparse_lm_head_capacity, sparse_lm_head_targets_verified,
             )
@@ -625,6 +644,9 @@ class GPT(ModelStats, nn.Module):
                 and 0 < targets.numel() * self.config.vocab_size < 2**31):
             from nanochat.training_routes.softcap_ce import softcap_ce
             return softcap_ce(self.lm_head(x)[..., :self.config.vocab_size], targets, loss_reduction)
+        if self.training and getattr(self, "require_fused_ce", False):
+            raise RuntimeError("--fused-ce=on cannot fall back to ordinary CE; check CUDA, "
+                               "int64 labels, reduction and projection size")
         return _supervised_cross_entropy(self._project_logits(x), targets, loss_reduction)
 
     @torch.inference_mode()

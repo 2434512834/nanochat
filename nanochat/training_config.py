@@ -18,7 +18,7 @@ def base_batch_lr_scale(total_batch_size: int) -> float:
     return (total_batch_size / BASE_REFERENCE_BATCH_SIZE) ** 0.5
 
 
-def validate_distributed_launch(environ, device_type: str) -> int:
+def validate_distributed_launch(environ, device_type: str, *, cpu_distributed=False) -> int:
     """Reject partial or unusable torchrun settings before compute initialization."""
     names = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
     present = tuple(name in environ for name in names)
@@ -32,7 +32,7 @@ def validate_distributed_launch(environ, device_type: str) -> int:
         raise ValueError("torchrun rank and world size values must be integers") from error
     if world_size <= 0 or rank < 0 or rank >= world_size or local_rank < 0:
         raise ValueError("torchrun requires WORLD_SIZE > 0 and valid nonnegative ranks")
-    if world_size > 1 and device_type != "cuda":
+    if world_size > 1 and device_type != "cuda" and not (cpu_distributed and device_type == "cpu"):
         raise ValueError("multi-rank training currently requires CUDA")
     return world_size
 

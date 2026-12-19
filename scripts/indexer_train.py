@@ -30,9 +30,24 @@ def run(evaluate=False):
         p.add_argument("--validation", type=Path)
         p.add_argument("--min-mass", type=float, default=0.)
         p.add_argument("--expected-steps", type=int)
+    p.add_argument("--expert-parallel", action="store_true")
     a = p.parse_args()
+    from nanochat.training_routes.parallel import StageGroup
+    a.parallel = "data" if a.expert_parallel else "single"
+    group = StageGroup(a)
+    try:
+        if a.expert_parallel and group.size < 2:
+            p.error("Use torchrun with at least two processes")
+        a.device = group.device
+        return _execute(a, p, group, evaluate)
+    finally:
+        group.close()
+
+
+def _execute(a, p, group, evaluate):
+    options = {"expert_group": group} if a.expert_parallel else {}
     model, tok, meta = build_model(a.source_dir, a.source_step, torch.device(a.device),
-                                   "eval" if evaluate else "train")
+                                   "eval" if evaluate else "train", **options)
     if not evaluate and a.convert_top_k is not None:
         from dataclasses import replace
         cfg = model.config
@@ -45,6 +60,9 @@ def run(evaluate=False):
             missing, extra = sparse.load_state_dict(block.attn.state_dict(), strict=False)
             if extra or not missing or any(not k.startswith("index_") for k in missing):
                 raise ValueError("Incompatible dense attention weights")
+            if a.expert_parallel:
+                for param in sparse.parameters():
+                    torch.distributed.broadcast(param.detach(), src=0)
             block.attn = sparse
         model.configure_attention_backend(torch.device(a.device))
     model.eval().requires_grad_(False)
@@ -92,16 +110,22 @@ def run(evaluate=False):
             p.error("Expected one training document per planned step")
         if not count:
             p.error("Empty dataset")
-        for step, line in enumerate(filter(str.strip, f), 1):
-            ids = tok.encode(json.loads(line)["text"])[:model.config.sequence_len]
-            if len(ids) < 2:
-                raise ValueError("Need at least two tokens")
+        from nanochat.stage_prefetch import batches
+
+        def documents():
+            for index, line in enumerate(filter(str.strip, f), 1):
+                ids = tok.encode(json.loads(line)["text"])[:model.config.sequence_len]
+                if len(ids) < 2:
+                    raise ValueError("Need at least two tokens")
+                yield index, torch.tensor([ids], dtype=torch.long)
+
+        for step, tokens in batches(documents(), a.device):
             if not evaluate:
                 opt.zero_grad(set_to_none=True)
                 for layer in layers:
                     layer.top_k = final + ((a.initial_k or final)-final)*(count-step)//max(count-1, 1)
             with torch.no_grad():
-                model(torch.tensor([ids], device=a.device), logits_mode="hidden")
+                model(tokens, logits_mode="hidden")
             metrics = observer.summary()
             if not evaluate:
                 for v in params:
@@ -111,7 +135,7 @@ def run(evaluate=False):
                     primary = [v.grad for v in params]
                     opt.zero_grad(set_to_none=True)
                     with torch.no_grad():
-                        model(torch.tensor([replay_ids],device=a.device),logits_mode="hidden")
+                        model(continual.transfer.stage(torch.tensor([replay_ids])), logits_mode="hidden")
                     report = observer.summary()
                     divisor = report["queries"] + (weight-1.) * report["sparse_queries"]
                     for v,grad in zip(params,primary):
@@ -120,7 +144,6 @@ def run(evaluate=False):
                 if a.lm_weight:
                     for layer in layers:
                         layer.observer = None
-                    tokens = torch.tensor([ids], device=a.device)
                     loss = model(tokens[:, :-1], targets=tokens[:, 1:])
                     (loss * a.lm_weight).backward()
                     metrics["lm_loss"] = loss.detach().item()
@@ -129,7 +152,19 @@ def run(evaluate=False):
                     for layer in layers:
                         if not layer.reuse:
                             layer.observer = observer
-                torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
+                if a.expert_parallel:
+                    # Preserve one document per update. Expert gradients have
+                    # already crossed ranks during the reverse token exchange.
+                    for name, param in model.named_parameters():
+                        if param.grad is not None:
+                            if ".mlp.experts." not in name:
+                                torch.distributed.all_reduce(param.grad)
+                            param.grad.div_(group.size)
+                if a.expert_parallel and a.lm_weight:
+                    from nanochat.training_routes.parallel import clip_expert_gradients
+                    clip_expert_gradients(model, 1.)
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
                 if continual:
                     # Domain checks must use the deployed sparse budget and no observer gradients.
                     for layer in layers:
@@ -166,7 +201,9 @@ def run(evaluate=False):
             print(json.dumps(quality, allow_nan=False))
             if quality["sparse_mass"] is None or quality["sparse_mass"] < a.min_mass:
                 raise ValueError("Indexer validation coverage below min-mass")
-        save_checkpoint(a.output_dir, count, checkpoint_weights(model), None, fields, tokenizer=tok)
+        weights = checkpoint_weights(model)
+        if group.rank == 0:
+            save_checkpoint(a.output_dir, count, weights, None, fields, tokenizer=tok)
 
 
 if __name__ == "__main__":

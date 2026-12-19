@@ -16,7 +16,7 @@ def parse_routes(parser, mode):
         parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native"), default="auto")
         parser.add_argument("--fim-rate", type=float, default=0.0)
         parser.add_argument("--reject-overlap-tokens", type=int, default=0)
-    if mode in ("distill", "cpt", "dpo"):
+    if mode in ("distill", "cpt", "dpo", "rlvr"):
         parser.add_argument("--expert-parallel", action="store_true",
                             help="Shard routed experts and optimizer states across torchrun ranks")
     if mode in ("distill", "cpt"):
@@ -79,7 +79,8 @@ def parse_routes(parser, mode):
 def stage_settings(args):
     settings = {
         key: str(value.resolve()) if isinstance(value, Path) else value
-        for key, value in vars(args).items() if key not in ("save_every", "resume_step", "gpu_budget_hours")
+        for key, value in vars(args).items()
+        if key not in ("save_every", "save_every_seconds", "resume_step", "gpu_budget_hours")
         and not key.startswith("budget_")
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.

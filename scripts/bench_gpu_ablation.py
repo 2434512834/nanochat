@@ -4,13 +4,11 @@ import csv
 import gc
 import statistics
 import time
-from contextlib import ExitStack, nullcontext
-from unittest.mock import patch
 
 import torch
 
 from nanochat.attention.fa2_train import GraphedTrainStep
-from nanochat.attention_common import CausalSelfAttention
+from nanochat.gpu_profiles import attention, detect, memory, projection, rmsnorm, runtime
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.experts import finish_routing
 
@@ -39,34 +37,7 @@ for key in TILES:
     CASES["large_" + key] = CASES["large"]
 
 
-def tile_trial(name):
-    """Scope experimental launch shapes and compilation to the benchmark case."""
-    key = name.removeprefix("large_")
-    if key in ("norm", "qk", "both"):
-        import nanochat.gpt as gpt
-        stack = ExitStack()
-        if key in ("norm", "both"):
-            norm = torch.compile(gpt.norm, fullgraph=True, dynamic=False)
-            stack.enter_context(patch.object(gpt, "norm", norm))
-        if key in ("qk", "both"):
-            project = torch.compile(CausalSelfAttention.project, fullgraph=True, dynamic=False)
-            stack.enter_context(patch.object(CausalSelfAttention, "project", project))
-        return stack
-    tile = TILES.get(key)
-    if tile is None:
-        return nullcontext()
-    from nanochat.training_routes import grouped_linear as gl
-    bm, bn = tile
-
-    def apply(x, weights, ends, transpose):
-        n = weights[0].shape[int(transpose)]
-        assert n % bn == 0
-        y = x.new_empty((len(x), n))
-        grid = ((gl.triton.cdiv(len(x), bm) + len(weights) - 1) * (n // bn),)
-        gl._linear[grid](x, weights, y, ends, len(weights), n, x.size(1), transpose,
-                         bm, bn, 32, num_warps=8 if bm * bn == 16384 else 4, num_stages=2)
-        return y
-    return patch.object(gl, "_apply", apply)
+CASES["profile"] = CASES["default"]
 
 
 def run(name, steps, rounds, capture_stream):
@@ -83,6 +54,14 @@ def run(name, steps, rounds, capture_stream):
         model.init_weights()
         data = torch.randint(8192, (steps * (rounds + 1), 8, 1025))
         docs = (torch.arange(1024)[None, :] >= torch.arange(8)[:, None] * 64 + 256).long()
+    if name == "profile":
+        from scripts.training_cli import base_parser
+        parser = base_parser()
+        args = parser.parse_args([])
+        device = torch.device("cuda")
+        profile = detect.select(args, device, parser)
+        backend = attention.choose(profile, None, cfg, model.compute_dtype, True, "full") or backend
+        bs = args.device_batch_size = memory.select_microbatch(profile, 8192, 1024, 1, 8)
     model.configure_attention_backend("cuda", backend)
     model.fused_softcap_ce = ce
     model.loss_chunk_size = chunk
@@ -90,6 +69,16 @@ def run(name, steps, rounds, capture_stream):
     for block in model.transformer.h:
         layer = block.mlp
         layer.grouped, layer.fused, layer.monitor = grouped, fused, True
+        layer.gemm_tile = TILES.get(name.removeprefix("large_"))
+    if name == "profile":
+        report = runtime.configure(model, args, device, False, profile)
+        print(report, flush=True)
+        graph = report["graph"]
+    else:
+        if name.removeprefix("large_") in ("norm", "both"):
+            rmsnorm.install(model)
+        if name.removeprefix("large_") in ("qk", "both"):
+            projection.install(model)
     opt = model.setup_optimizer()
     for group in opt.param_groups:
         group["lr"] *= .02
@@ -133,7 +122,7 @@ def run(name, steps, rounds, capture_stream):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=[*CASES, "default"])
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=["default", "profile", "default"])
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--output", default="gpu_ablation.csv")
@@ -142,8 +131,7 @@ if __name__ == "__main__":
     with open(args.output, "x", newline="") as f:
         writer = None
         for name in args.cases:
-            with tile_trial(name):
-                row = run(name, args.steps, args.rounds, capture_stream)
+            row = run(name, args.steps, args.rounds, capture_stream)
             if writer is None:
                 writer = csv.DictWriter(f, fieldnames=row)
                 writer.writeheader()

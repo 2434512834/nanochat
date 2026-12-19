@@ -1,0 +1,85 @@
+"""Ordered prefetch, bounded read-ahead, consumer replay and CUDA lifetime."""
+from threading import Event, get_ident
+
+import pytest
+import torch
+
+from nanochat.stage_prefetch import batches, pair_tensors
+from scripts.chat_sft_core import ConversationPacker, training_batches
+
+
+def test_bounded_stop_and_error(monkeypatch):
+    monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "2")
+    seen = []
+    full, closed = Event(), Event()
+    owner = get_ident()
+
+    def source():
+        try:
+            for i in range(20):
+                assert get_ident() != owner
+                seen.append(i)
+                if i == 2:
+                    full.set()
+                yield i, None
+        finally:
+            closed.set()
+
+    stream = batches(source(), "cpu")
+    assert next(stream) == (0, None)
+    assert full.wait(3) and seen == [0, 1, 2]
+    stream.close()
+    assert closed.is_set()
+
+    def broken():
+        yield 0, None
+        raise ValueError("malformed example")
+
+    stream = batches(broken(), "cpu")
+    assert next(stream) == (0, None)
+    with pytest.raises(ValueError, match="malformed example"):
+        next(stream)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_sft_replay_and_accounting(monkeypatch, repeat, device):
+    data = [([i + 3] * 5, [0, 1, 1, 1, 1]) if i % 4 else None for i in range(21)]
+
+    def make():
+        return ConversationPacker(data, lambda item: item, 1, 8, 2, buffer_size=3, repeat=repeat)
+
+    monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "4")
+    reference, consumer = make(), make()
+    stream = training_batches(consumer, device, isolate=True, track_regions=True)
+    for step in range(25):
+        if step == 3:
+            state = consumer.state_dict()
+            stream.close()
+            consumer = make()
+            consumer.load_state_dict(state)
+            stream = training_batches(consumer, device, isolate=True, track_regions=True)
+        expected, batch = next(reference, None), next(stream, None)
+        assert reference.state_dict() == consumer.state_dict()
+        if expected is None:
+            assert batch is None
+            break
+        x, y, exposures, docs, regions = batch
+        rows = torch.tensor(expected.rows)
+        target = rows[:, 1:].masked_fill(~torch.tensor(expected.masks, dtype=torch.bool)[:, 1:], -1)
+        assert torch.equal(x.cpu(), rows[:, :-1].int())
+        assert torch.equal(y.cpu(), target)
+        assert torch.equal(docs.cpu(), torch.tensor(expected.document_ids)[:, :-1].int())
+        assert torch.equal(regions.cpu(), torch.tensor(expected.region_ids)[:, 1:])
+        assert exposures == tuple(zip(expected.epoch_ids, expected.item_ids, expected.item_target_counts))
+    stream.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_order_across_slot_reuse(monkeypatch):
+    monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "2")
+    source = ((i, pair_tensors([([i] * 16, [-100, i])])) for i in range(100))
+    with torch.cuda.stream(torch.cuda.Stream()):
+        values = [x.sum() + y.sum() for _, ((x, y),) in batches(source, "cuda")]
+        assert torch.stack(values).cpu().tolist() == [17 * i - 100 for i in range(100)]

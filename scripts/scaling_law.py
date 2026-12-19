@@ -125,11 +125,13 @@ def frontier(rows, tolerance):
 
 
 def analysis(rows, spec, ablation):
-    result = summarize(rows, ablation)
     if "target_flops" not in spec:
-        return result
-    tolerance = spec.get("flops_tolerance", .02)
-    result["frontier"] = frontier(rows, tolerance)
+        return summarize(rows, ablation)
+    ranking = frontier(rows, spec.get("flops_tolerance", .02))
+    excluded = {k for group in ranking.values() for k in group["excluded"]}
+    rows = {key:row for key,row in rows.items() if key not in excluded}
+    result = summarize(rows, ablation) if rows else {"fit":None, "reason":"No eligible trials"}
+    result.update(frontier=ranking, fit_trials=sorted(rows))
     if "forecast_flops" in spec:
         from scripts.training_plan import scaling
         if spec["base"].get("experts") or spec["base"].get("model-type") == "moe":
@@ -147,10 +149,18 @@ def main(ablation=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=1, help="Local torchrun processes per trial")
+    parser.add_argument("--chunk-steps", type=int, help="Pause after this many updates of an unfinished trial")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--resume-grid", action="store_true",
+                      help="Verify completed trials and resume interrupted checkpoints")
     mode.add_argument("--estimate", action="store_true", help="Preview parameter counts and rounded compute budgets")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("Expected at least one training process")
+    if args.chunk_steps is not None and (args.chunk_steps < 1 or not (args.execute or args.resume_grid)):
+        parser.error("--chunk-steps requires a positive update count and execution mode")
     config = json.loads(args.spec.read_bytes())
     from scripts.training_cli import base_parser
 
@@ -168,24 +178,112 @@ def main(ablation=False):
         if args.estimate:
             from scripts.model_scale import estimate
             estimates[name] = estimate(parsed, config.get("vocab_size", 32768))
-        jobs[name] = [sys.executable, "-m", "scripts.base_train", *flags]
-    if not args.execute:
+        if (args.workers > 1 and parsed.device_batch_size and
+                parsed.total_batch_size % (args.workers * parsed.device_batch_size * parsed.max_seq_len)):
+            parser.error(f"{name} requires an integral distributed accumulation schedule")
+        prefix = [sys.executable]
+        if args.workers > 1:
+            prefix.extend(["-m","torch.distributed.run","--standalone",f"--nproc-per-node={args.workers}"])
+        jobs[name] = [*prefix, "-m", "scripts.base_train", *flags]
+    if not (args.execute or args.resume_grid):
         print(json.dumps(estimates if args.estimate else jobs, indent=2))
         return
     root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=False)
-    (root / "plan.json").write_text(json.dumps(jobs, indent=2))
+    from filelock import FileLock
+    root.mkdir(parents=True, exist_ok=args.resume_grid)
+    with FileLock(str(root/".grid.lock"), timeout=0):
+        execute_grid(root, jobs, config, ablation, args.resume_grid, args.chunk_steps)
+
+
+def write_record(path, data):
+    temporary = path.with_suffix(".partial")
+    temporary.write_text(json.dumps(data, indent=2, allow_nan=False))
+    temporary.replace(path)
+
+
+def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None):
+    from nanochat.common import get_base_dir
+    from nanochat.checkpoint_manager import find_last_step, _verify_candidate_checkpoint
+    plan_path = root/"plan.json"
+    binding = root/"grid.json"
+    identity = dict(config=config, ablation=ablation, base_dir=str(Path(get_base_dir()).resolve()))
+    if resume:
+        if json.loads(binding.read_bytes()) != identity:
+            raise ValueError("Grid configuration or checkpoint root changed")
+        previous = json.loads(plan_path.read_bytes())
+        if set(previous) != set(jobs):
+            raise ValueError("Grid trial names changed")
+        for name, command in jobs.items():
+            saved = previous[name]
+            if (saved[:-1] != command[:-1] or not re.fullmatch(
+                    r"--model-tag=trial-[0-9a-f]{12}-"+re.escape(name), saved[-1])):
+                raise ValueError("Grid command changed")
+            command[-1] = saved[-1]
+    else:
+        plan_path.write_text(json.dumps(jobs, indent=2))
+        binding.write_text(json.dumps(identity, indent=2))
     rows = {}
+    protocol = None
     for name, command in jobs.items():
         result = root / (name + ".result.json")
-        subprocess.run(command, check=True, env={**os.environ, "NANOCHAT_TRIAL_RESULT": str(result)})
-        rows[name] = json.loads(result.read_bytes())
+        tag = command[-1].split("=",1)[1]
+        directory = Path(identity["base_dir"])/"base_checkpoints"/tag
+        if not (resume and result.exists()):
+            if resume and any(directory.glob("meta_*.json")):
+                step = find_last_step(directory, purpose="resume")
+                command = [*command, f"--resume-from-step={step}"]
+            pending = root/(name+"."+uuid.uuid4().hex+".pending")
+            env = {**os.environ, "NANOCHAT_TRIAL_RESULT": str(pending)}
+            if "vocab_size" in config:
+                env["NANOCHAT_TRIAL_VOCAB"] = str(config["vocab_size"])
+            env["NANOCHAT_GRID_CHUNK"] = str(chunk_steps or 0)
+            write_record(root/"progress.json", dict(state="running", trial=name, completed=list(rows)))
+            try:
+                subprocess.run(command, check=True, env=env)
+            except subprocess.CalledProcessError as error:
+                write_record(root/"progress.json", dict(state="failed", trial=name,
+                             completed=list(rows), returncode=error.returncode))
+                raise
+            if chunk_steps and not pending.exists():
+                saved = find_last_step(directory, purpose="resume")
+                state = dict(state="paused", trial=name, step=saved, completed=list(rows))
+                write_record(root/"progress.json", state)
+                print(json.dumps(state))
+                return
+        else:
+            pending = result
+        row = json.loads(pending.read_bytes())
+        if row["tag"] != tag or Path(row["checkpoint_dir"]).resolve() != directory:
+            raise ValueError("Unexpected trial checkpoint path")
+        if row["checkpoint_saved"]:
+            meta = _verify_candidate_checkpoint(directory, row["steps"], purpose="model")
+            current = (meta["tokenizer"]["sha256"], meta["validation_data_fingerprint"],
+                       meta["validation_protocol"])
+            if protocol is not None and current != protocol:
+                raise ValueError("Tokenizer or validation data changed between trials")
+            protocol = current
+            schedule = meta["training_schedule"]
+            if (not meta["optimization_run"]["eligible_for_full_schedule_ranking"]
+                    or not meta["optimization_run"]["final_evaluation_complete"]
+                    or schedule["num_iterations"] != row["steps"]
+                    or row["tokens"] != row["steps"] * schedule["total_batch_size"]
+                    or row["bpb"] != meta["val_bpb"]
+                    or row.get("checkpoint_id", meta["checkpoint_id"]) != meta["checkpoint_id"]):
+                raise ValueError("Trial metrics do not match the completed checkpoint")
+            row["checkpoint_id"] = meta["checkpoint_id"]
+            if meta["step"] != row["steps"]:
+                raise ValueError("Trial step does not match checkpoint")
+        else:
+            raise ValueError("Cannot reuse an unsaved trial")
+        if pending != result:
+            write_record(result, row)
+            pending.unlink()
+        rows[name] = row
         if "target_flops" in config:
             target = int(name.split("-f")[1])
             rows[name].update(target_flops=target, relative_error=rows[name]["estimated_flops"]/target-1)
-    (root / "summary.json").write_text(
-        json.dumps(dict(trials=rows, **analysis(rows, config, ablation)), indent=2, allow_nan=False)
-    )
+    write_record(root/"summary.json", dict(trials=rows, **analysis(rows, config, ablation)))
+    write_record(root/"progress.json", dict(state="complete", completed=list(rows)))
 
 
 if __name__ == "__main__":

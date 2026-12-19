@@ -6,12 +6,14 @@ from .preference import preference_loss
 
 
 def make_objective(mode, model, reference, args, device):
-    def objective(example):
+    def objective(example, prepared=None):
         if mode == "dpo":
             scores, baseline = [], []
-            for ids, targets in example:
-                x = torch.tensor([ids], device=device)
-                y = torch.tensor([targets], device=device)
+            for i, (ids, targets) in enumerate(example):
+                if prepared is None:
+                    x, y = torch.tensor([ids], device=device), torch.tensor([targets], device=device)
+                else:
+                    x, y = prepared[i]
                 if reference is not None:
                     with torch.no_grad():
                         baseline.append(completion_logps(reference(x), y).squeeze(0))
@@ -24,8 +26,10 @@ def make_objective(mode, model, reference, args, device):
                                    args.beta, lengths, args.simpo_margin)
 
         ids, targets = example[0]
-        x = torch.tensor([ids], device=device)
-        y = torch.tensor([targets], device=device)
+        if prepared is None:
+            x, y = torch.tensor([ids], device=device), torch.tensor([targets], device=device)
+        else:
+            x, y = prepared[0]
         if reference is not None:
             with torch.no_grad():
                 teacher_logits = reference(x)

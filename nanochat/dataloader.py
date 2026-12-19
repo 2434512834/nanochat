@@ -54,7 +54,6 @@ _TRAIN_DATA_IDENTITY_FIELDS = (
     "max_document_chars",
     "max_document_tokens",
     "track_packed_refs",
-    "token_cache_fingerprint",
     "reject_cross_split_duplicates",
 )
 logger = logging.getLogger(__name__)
@@ -284,17 +283,14 @@ def _rank_group_positions(start, stop, rank, world_size):
     return range(start + (rank - start) % world_size, stop, world_size)
 
 
-def _read_group(pq_idx, rg_idx, pf, row_group_cache, token_cache_reader):
-    if token_cache_reader is not None:
-        return token_cache_reader.read_row_group(pq_idx, rg_idx)
+def _read_group(pq_idx, rg_idx, pf, row_group_cache):
     if row_group_cache is not None:
         return row_group_cache.get(pq_idx, rg_idx, pf)
     return pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
 
 
 def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_batch_size,
-                               shuffle_seed, rank, world_size, row_group_cache=None, bad_sample_policy="error",
-                               token_cache_reader=None):
+                               shuffle_seed, rank, world_size, row_group_cache=None, bad_sample_policy="error"):
     """Yield shuffled training documents with physical refs and a logical next-read cursor."""
     if len(groups) < world_size:
         raise ValueError(
@@ -331,10 +327,10 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
                 row_order = list(range(row_count))
                 random.Random(_shuffle_seed(shuffle_seed, epoch, "rows", pq_idx, rg_idx)).shuffle(row_order)
                 try:
-                    pf = file_cache.get(pq_idx) if token_cache_reader is None else None
-                    texts = _read_group(pq_idx, rg_idx, pf, row_group_cache, token_cache_reader)
+                    pf = file_cache.get(pq_idx)
+                    texts = _read_group(pq_idx, rg_idx, pf, row_group_cache)
                 except Exception as error:
-                    if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
+                    if (isinstance(error, DatasetChangedError)
                             or bad_sample_policy == "error"):
                         raise ValueError(
                             f"Cannot read Parquet row group {parquet_paths[pq_idx]}#{rg_idx} "
@@ -447,7 +443,7 @@ def _mixed_windows(source, start, seed, batch_size, capacity, active_groups, byt
 def _document_batches(
     split, resume_state_dict, tokenizer_batch_size, data_dir=None, *,
     parquet_paths=None, include_row_offset=False, shuffle_seed=None, row_groups=None,
-    row_group_cache=None, bad_sample_policy="error", token_cache_reader=None,
+    row_group_cache=None, bad_sample_policy="error",
     allow_empty_rank=False, finite=False, shuffle_buffer_size=0, shuffle_active_groups=4,
     shuffle_buffer_bytes=256 * 1024**2,
 ):
@@ -469,7 +465,7 @@ def _document_batches(
         raw_size = min(tokenizer_batch_size, shuffle_buffer_size or tokenizer_batch_size)
         source = _shuffled_document_batches(
             parquet_paths, row_groups, start, raw_size,
-            shuffle_seed, ddp_rank, ddp_world_size, row_group_cache, bad_sample_policy, token_cache_reader,
+            shuffle_seed, ddp_rank, ddp_world_size, row_group_cache, bad_sample_policy,
         )
         if not shuffle_buffer_size:
             yield from source
@@ -513,9 +509,9 @@ def _document_batches(
                         if row_offset == pf.metadata.row_group(rg_idx).num_rows:
                             continue
                     try:
-                        batch = _read_group(pq_idx, rg_idx, pf, row_group_cache, token_cache_reader)
+                        batch = _read_group(pq_idx, rg_idx, pf, row_group_cache)
                     except Exception as error:
-                        if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
+                        if (isinstance(error, DatasetChangedError)
                                 or bad_sample_policy == "error"):
                             raise ValueError(
                                 f"Cannot read Parquet row group {filepath}#{rg_idx} "
@@ -633,7 +629,7 @@ def _verify_combined_split_isolation(shards):
             connection.close()
 
 
-def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
+def _verified_dataset_manifests(parquet_paths, data_dir, *,
                                 reject_cross_split_duplicates=False):
     """Verify manifest-backed corpus bytes once at stateful loader startup.
 
@@ -697,10 +693,7 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *, verify_bytes=True,
             shard_identity = _shard_stat(candidate)
             if shard_identity[2] != metadata["size_bytes"]:
                 raise ValueError(f"Dataset manifest shard size mismatch: {candidate}")
-            # TokenCacheReader has already called verify_token_cache(), which
-            # checks every source shard byte. Avoid hashing the corpus twice.
-            actual_sha256 = (verified_parquet_sha256(candidate)
-                             if verify_bytes else metadata["sha256"])
+            actual_sha256 = verified_parquet_sha256(candidate)
             if _shard_stat(candidate) != shard_identity:
                 raise DatasetChangedError(f"Dataset shard changed during manifest verification: {candidate}")
             if actual_sha256 != metadata["sha256"]:
@@ -753,7 +746,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     shuffle_buffer_size=0, shuffle_active_groups=4, shuffle_buffer_bytes=256 * 1024**2,
     independent_documents=False, row_group_cache_bytes=0, bad_sample_policy="error",
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
-    token_cache_bindings=None, reject_cross_split_duplicates=False,
+    reject_cross_split_duplicates=False,
     allow_empty_eval_rank=False,
     fim_rate=0.0,
     finite=None,
@@ -808,10 +801,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             raise ValueError(f"{name} must be a positive integer or None.")
     if type(row_group_cache_bytes) is not int or row_group_cache_bytes < 0:
         raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
-    if token_cache_bindings and row_group_cache_bytes:
-        raise ValueError("Row Group text caching cannot be combined with the offline Token cache.")
-    if token_cache_bindings and max_document_chars is not None:
-        raise ValueError("max_document_chars requires online text; rebuild/filter the Token cache first.")
     row_capacity = T + 1
     parquet_paths = get_parquet_paths(split, data_dir)
     bos_token = tokenizer.get_bos_token_id()
@@ -825,20 +814,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     if shuffle_enabled and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
         raise ValueError("shuffle_seed must be an integer for the train split.")
     row_groups = _training_row_groups(parquet_paths) if shuffle_enabled else None
-    token_cache_reader = None
-    canonical_cache_bindings = None
-    if token_cache_bindings is not None:
-        if not token_cache_bindings:
-            raise ValueError("token_cache_bindings must be nonempty when enabled.")
-        canonical_cache_bindings = [
-            [str(Path(dataset).expanduser().resolve()), str(Path(cache).expanduser().resolve())]
-            for dataset, cache in token_cache_bindings
-        ]
-        from nanochat.token_cache_reader import TokenCacheReader
-        token_cache_reader = TokenCacheReader(
-            canonical_cache_bindings, tokenizer, split, parquet_paths,
-        )
-        _resources.callback(token_cache_reader.close)
     exact_resume = resume_state_dict is not None and "version" in resume_state_dict
     if resume_state_dict is not None and not exact_resume:
         raise ValueError("Unsupported dataloader state without a version.")
@@ -854,13 +829,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     _, rank, _, world_size = get_dist_info()
     if (finite or reject_cross_split_duplicates) and not (_track_state or exact_resume):
         _, verified_hashes = _verified_dataset_manifests(
-            parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
+            parquet_paths, data_dir,
             reject_cross_split_duplicates=reject_cross_split_duplicates,
         )
     if _track_state or exact_resume:
         dataset_signature = _dataset_signature(parquet_paths)
         dataset_manifests, verified_hashes = _verified_dataset_manifests(
-            parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
+            parquet_paths, data_dir,
             reject_cross_split_duplicates=reject_cross_split_duplicates,
         )
         if dataset_manifests:
@@ -896,10 +871,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "max_document_chars": max_document_chars,
             "max_document_tokens": max_document_tokens,
             "track_packed_refs": track_packed_refs,
-            "token_cache_bindings": canonical_cache_bindings,
-            "token_cache_fingerprint": (
-                token_cache_reader.fingerprint if token_cache_reader is not None else None
-            ),
             "reject_cross_split_duplicates": reject_cross_split_duplicates,
         }
         # Preserve fingerprints for runs created without a cache setting.
@@ -929,6 +900,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         if resume_state_dict["version"] != _STATE_VERSION:
             raise ValueError(f"Unsupported dataloader state version {resume_state_dict['version']}.")
         saved_config = resume_state_dict["config"]
+        # Retain historical metadata for run/audit identity only. Replay uses
+        # the verified original Parquet shards and checkpoint tokenizer.
+        legacy = ("token_cache_fingerprint", "token_cache_bindings")
+        if any(saved_config.get(k) for k in legacy) and not (
+            all(saved_config.get(k) for k in legacy) and config.get("dataset_manifests")
+            and saved_config.get("dataset_manifests") == config["dataset_manifests"]
+        ):
+            raise ValueError("Cannot replay legacy offline Token IDs without bound source manifests.")
+        config.update({k: saved_config[k] for k in legacy if k in saved_config})
         for key, value in config.items():
             # Older v2 checkpoints predate this opt-in mode and mean False.
             legacy_defaults = {
@@ -936,7 +916,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "independent_documents": False,
                 "bad_sample_policy": "error", "max_document_chars": None,
                 "max_document_tokens": None, "track_packed_refs": False,
-                "token_cache_bindings": None, "token_cache_fingerprint": None,
                 "reject_cross_split_duplicates": False,
                 "legacy_full_shard_sha256": False,
                 "packing_algorithm": _LEGACY_PACKING_ALGORITHM,
@@ -944,9 +923,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             }
             saved_value = saved_config.get(key, legacy_defaults.get(key))
             if saved_value != value:
-                context = " 离线 Token 缓存（offline Token IDs）与检查点不一致。" if key == "token_cache_fingerprint" else ""
                 raise ValueError(
-                    f"Dataloader resume mismatch for {key}: checkpoint has {saved_value!r}, current value is {value!r}.{context}"
+                    f"Dataloader resume mismatch for {key}: checkpoint has {saved_value!r}, current value is {value!r}."
                 )
         cursor = resume_state_dict["cursor"]
         pq_idx = resume_state_dict.get("pq_idx", pq_idx)
@@ -966,15 +944,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 raise ValueError("Invalid dataloader read epoch progress in the checkpoint.")
         if "bad_sample_stats" in resume_state_dict:
             bad_sample_stats = json.loads(json.dumps(resume_state_dict["bad_sample_stats"]))
-        if token_cache_reader is not None:
-            doc_buffer = [token_cache_reader.get_document_by_ref(ref) for ref in doc_refs]
-        else:
-            texts = _restore_buffer_texts(parquet_paths, doc_refs)
-            for i in range(0, len(texts), tokenizer_batch_size):
-                doc_buffer.extend(tokenizer.encode(
-                    texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
-                ))
-            del texts
+        texts = _restore_buffer_texts(parquet_paths, doc_refs)
+        for i in range(0, len(texts), tokenizer_batch_size):
+            doc_buffer.extend(tokenizer.encode(
+                texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
+            ))
+        del texts
         if fim:
             doc_buffer = [prepare_document(doc, ref) for doc, ref in zip(doc_buffer, doc_refs)]
         if lossless:
@@ -991,7 +966,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         shuffle_buffer_bytes=shuffle_buffer_bytes,
         bad_sample_policy=bad_sample_policy,
         row_group_cache=row_group_cache,
-        token_cache_reader=token_cache_reader,
         allow_empty_rank=(world_size > 1 and (finite or split != "train")
                           and (not _track_state or allow_empty_eval_rank)),
         finite=finite,
@@ -1124,38 +1098,33 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             batch_metrics["documents_read"] += len(refs)
             if batch_read_refs is not None:
                 batch_read_refs.extend([list(ref) for ref in refs])
-            if token_cache_reader is not None:
-                valid_refs = refs
-                token_lists = [tokens if validate_tokens(tokens, ref) else None
-                               for tokens, ref in zip(doc_batch, refs)]
-            else:
-                valid_texts, valid_refs = [], []
-                for text_value, ref in zip(doc_batch, refs):
-                    if not isinstance(text_value, str):
-                        reject_sample(ref, "invalid_text_type", type(text_value).__name__)
-                    elif not text_value.strip():
-                        reject_sample(ref, "empty_text", "empty or whitespace-only document")
-                    elif max_document_chars is not None and len(text_value) > max_document_chars:
-                        reject_sample(ref, "overlong_characters", f"{len(text_value)} > {max_document_chars}")
-                    else:
-                        valid_texts.append(text_value)
-                        valid_refs.append(ref)
-                token_lists = []
-                if valid_texts:
-                    try:
-                        token_lists = tokenizer.encode(
-                            valid_texts, prepend=bos_token, num_threads=tokenizer_threads,
-                        )
-                        if len(token_lists) != len(valid_refs):
-                            raise ValueError("Tokenizer returned a different number of documents")
-                    except Exception:
-                        # A batch failure has no row identity; retry one row at
-                        # a time only on this rare path to isolate the source.
-                        token_lists = [encode_one(text_value, ref)
-                                       for text_value, ref in zip(valid_texts, valid_refs)]
-                    else:
-                        token_lists = [tokens if validate_tokens(tokens, ref) else None
-                                       for tokens, ref in zip(token_lists, valid_refs)]
+            valid_texts, valid_refs = [], []
+            for text_value, ref in zip(doc_batch, refs):
+                if not isinstance(text_value, str):
+                    reject_sample(ref, "invalid_text_type", type(text_value).__name__)
+                elif not text_value.strip():
+                    reject_sample(ref, "empty_text", "empty or whitespace-only document")
+                elif max_document_chars is not None and len(text_value) > max_document_chars:
+                    reject_sample(ref, "overlong_characters", f"{len(text_value)} > {max_document_chars}")
+                else:
+                    valid_texts.append(text_value)
+                    valid_refs.append(ref)
+            token_lists = []
+            if valid_texts:
+                try:
+                    token_lists = tokenizer.encode(
+                        valid_texts, prepend=bos_token, num_threads=tokenizer_threads,
+                    )
+                    if len(token_lists) != len(valid_refs):
+                        raise ValueError("Tokenizer returned a different number of documents")
+                except Exception:
+                    # A batch failure has no row identity; retry one row at
+                    # a time only on this rare path to isolate the source.
+                    token_lists = [encode_one(text_value, ref)
+                                   for text_value, ref in zip(valid_texts, valid_refs)]
+                else:
+                    token_lists = [tokens if validate_tokens(tokens, ref) else None
+                                   for tokens, ref in zip(token_lists, valid_refs)]
             for tokens, ref in zip(token_lists, valid_refs):
                 if tokens is not None:
                     doc_buffer.append(prepare_document(tokens, ref))
@@ -1185,13 +1154,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     targets = gpu_buffer[B * T:].view(B, T)
     document_ids = torch.empty((B, T), dtype=torch.int32, device=device) if independent_documents else None
     provenance_cache = None
-    if track_packed_refs and _track_state and token_cache_reader is None:
+    if track_packed_refs and _track_state:
         provenance_cache = _RowGroupProvenanceCache(parquet_paths)
         _resources.callback(provenance_cache.close)
 
     def provenance_by_ref(ref):
-        if token_cache_reader is not None:
-            return token_cache_reader.get_provenance_by_ref(ref)
         _, source_pq, source_rg, source_row = ref
         return provenance_cache.get(source_pq, source_rg, source_row)
 

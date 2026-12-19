@@ -27,9 +27,13 @@ def test_grid():
     report = analysis(rows,spec,False)
     assert report["dense_bpb_forecast"]["params"] > 0
     assert report["frontier"][str(10**19)]["excluded"] == [next(iter(rows))]
+    assert len(report["fit_trials"]) == 11
+    original = report["dense_bpb_forecast"]
+    rows[next(iter(rows))]["bpb"] = 100
+    assert analysis(rows,spec,False)["dense_bpb_forecast"] == original
 
 
-@pytest.mark.parametrize("attention,ep", [("csa2",2),("dsa",0)])
+@pytest.mark.parametrize("attention,ep", [("csa2",2),("dsa",0),("dsa",2)])
 def test_architecture(attention,ep):
     spec, stats = compile_recipe(16, attention, ep)
     assert stats["tokens"] == 20480 * 262144
@@ -38,6 +42,12 @@ def test_architecture(attention,ep):
     assert args.ngram_buckets == 0
     if ep:
         assert stats["cpt_experts_per_rank"] == 32
+        for entry in spec["stages"]:
+            if entry["mode"] in ("base","sft"):
+                assert entry["processes"] == ep and "--expert-parallel" in entry["args"]
+        for stage in spec["stages"]:
+            if stage["mode"] in {"cold_start", "joint", "agent"}:
+                assert stage["processes"] == ep and "--expert-parallel" in stage["args"]
         assert "--expert-parallel" in spec["mid_training"]["runtime_args"]
     args.embedding_precision = "A"
     ref = build_model_meta(args,12,"mha",32768,"float32",aspect_ratio=64)

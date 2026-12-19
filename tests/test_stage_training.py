@@ -3,6 +3,7 @@
 import json
 import os
 import runpy
+import subprocess
 import sys
 
 import pytest
@@ -101,10 +102,16 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     uninterrupted = tmp_path / "uninterrupted"
     resumed = tmp_path / "resumed"
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(uninterrupted)])
+    monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "0")
     stage_train.main("cpt")
+    monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "3")
 
     class PendingStop:
-        requested = True
+        polls = iter([False, True])
+
+        @property
+        def requested(self):
+            return next(self.polls)
 
         def install(self):
             pass
@@ -118,8 +125,20 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
             from scripts.optimization_profile import BudgetGuard
             decisions = iter([True, True, False])
             stop_patch.setattr(BudgetGuard, "can_start_step", lambda *_: next(decisions))
-            stop_patch.setattr(sys, "argv", sys.argv + ["--gpu-budget-hours", "1"])
+            stop_patch.setattr(stage_train, "checkpoint_timer_due_on_primary",
+                               lambda elapsed, interval, **kwargs: interval == 5)
+            stop_patch.setattr(sys, "argv", sys.argv + [
+                "--gpu-budget-hours", "1", "--save-every-seconds", "5",
+            ])
         else:
+            class StopBeforeUpdate(PendingStop):
+                requested = True
+
+            stop_patch.setattr(stage_train, "StopSignals", StopBeforeUpdate)
+            with pytest.raises(SystemExit) as early:
+                stage_train.main("cpt")
+            assert early.value.code == 130
+            assert not list(resumed.glob("meta_*.json"))
             stop_patch.setattr(stage_train, "StopSignals", PendingStop)
         with pytest.raises(SystemExit) as interrupted:
             stage_train.main("cpt")
@@ -136,6 +155,63 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     expected, _, _ = build_model(uninterrupted, 3, torch.device("cpu"), "eval")
     actual, _, _ = build_model(resumed, 3, torch.device("cpu"), "eval")
     assert all(torch.equal(actual.state_dict()[key], value) for key, value in expected.state_dict().items())
+
+
+@pytest.mark.parametrize("fault", ["signal", "nonfinite"])
+def test_stage_rank_local_fault_is_shared(tmp_path, fault):
+    tokenizer = make_tokenizer()
+    model = GPT(small_config(tokenizer))
+    model.init_weights()
+    source, output = tmp_path / "source", tmp_path / "output"
+    save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(model.config), tokenizer=tokenizer)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    train.write_text('{"text":"abc"}\n{"text":"def"}\n', encoding="utf-8")
+    val.write_text('{"text":"ijk"}\n', encoding="utf-8")
+    worker = tmp_path / "worker.py"
+    worker.write_text("""
+import os
+import signal
+import torch
+from scripts import stage_train
+
+make_objective = stage_train.make_objective
+
+def inject(mode, model, *args):
+    objective = make_objective(mode, model, *args)
+
+    def call(*args):
+        loss, stats = objective(*args)
+        if torch.is_grad_enabled() and os.environ["RANK"] == "1":
+            if os.environ["STAGE_TEST_FAULT"] == "signal":
+                os.kill(os.getpid(), signal.SIGTERM)
+            else:
+                loss = loss * float("nan")
+        return loss, stats
+
+    return call
+
+stage_train.make_objective = inject
+stage_train.main("cpt")
+""", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+         str(worker), "--source-dir", str(source), "--source-step", "0", "--output-dir", str(output),
+         "--train", str(train), "--validation", str(val), "--steps", "2", "--device", "cpu",
+         "--parallel", "data"],
+        env={**os.environ, "STAGE_TEST_FAULT": fault, "PYTHONPATH": os.pathsep.join(
+            filter(None, [os.getcwd(), os.environ.get("PYTHONPATH")])
+        )},
+        capture_output=True, text=True, timeout=120,
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode != 0, log
+    if fault == "signal":
+        from nanochat.checkpoint_manager import find_last_step
+        assert log.count('{"interrupted_at": 1}') == 2, log
+        assert find_last_step(output, purpose="resume") == 1
+    else:
+        assert log.count("ValueError: Nonfinite training loss on update 1") == 2, log
+        assert not list(output.glob("meta_*.json"))
 
 
 def test_pipeline_halts_on_failed_gate_and_reuses_accepted_checkpoint(tmp_path, monkeypatch):

@@ -19,13 +19,12 @@ summary = {
     "groups": json.loads((r / "groups.json").read_text()),
     "snapshot": json.loads((r / "snapshot.json").read_text()),
     "h2d_us": json.loads((r / "h2d_us.json").read_text()),
-    "cache_build_s": float((r / "build_seconds.txt").read_text()),
     "sources": {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (
         "scripts/base_train.py", "nanochat/optim.py", "nanochat/gpt.py", "nanochat/dataloader.py")},
     "runs": {},
 }
-for name in ("fixedraw", "fixedids", "fixedthree", "fixedahead", "fixedasync", "fixedtext", "sustained",
-             "repeatids", "repeatraw"):
+for name in ("fixedraw", "fixedthree", "fixedahead", "fixedasync", "fixedtext", "sustained",
+             "repeatraw"):
     log = (r / f"{name}.log").read_text()
     data = json.loads((r / f"{name}.json").read_text())
     fetch = data.pop("fetch")[51:]

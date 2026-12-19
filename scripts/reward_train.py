@@ -15,10 +15,10 @@ from scripts.post_train import read_rows
 
 @torch.no_grad()
 def feature(model, ids, start):
-    if len(ids) > model.config.sequence_len:
+    x = ids if torch.is_tensor(ids) else torch.tensor([ids], device=next(model.parameters()).device)
+    if x.size(1) > model.config.sequence_len:
         raise ValueError("Reward context too long")
-    x = torch.tensor([ids], device=next(model.parameters()).device)
-    if not 0 < start < len(ids) - 1:
+    if not 0 < start < x.size(1) - 1:
         raise ValueError("Empty reward response")
     return model(x, logits_mode="hidden")[0, start:-1].float().mean(0)
 
@@ -41,29 +41,38 @@ def examples(row, kind):
             yield ["\n".join(prefix)], label
 
 
-def features(model, tok, rows, kind):
-    xs, ys = [], []
+def _feature_inputs(tok, rows, kind, length):
     for row in rows:
         if kind == "quality":
             tokens = tok.encode(required_text(row["text"], "text"))
-            length = model.config.sequence_len
             if not tokens or len(tokens) > length or type(row["label"]) not in (int, bool) or row["label"] not in (0, 1):
                 raise ValueError("Need a nonempty in-context document and binary quality label")
-            with torch.no_grad():
-                x = torch.tensor([tokens], device=next(model.parameters()).device)
-                xs.append(model(x, logits_mode="hidden")[0].float().mean(0).cpu())
-            ys.append(row["label"])
+            yield (row["label"], None), [torch.tensor([tokens], dtype=torch.long)]
             continue
         user = {"role": "user", "content": required_text(row["prompt"], "prompt")}
         for replies, label in examples(row, kind):
             if type(label) not in (bool, int) or label not in (0, 1):
                 raise ValueError("Expected binary reward")
-            vectors = []
+            starts, inputs = [], []
             for reply in replies:
                 ids, mask = tok.render_conversation({"messages": [user, {"role": "assistant", "content": reply}]})
-                vectors.append(feature(model, ids, mask.index(1)).cpu())
+                starts.append(mask.index(1))
+                inputs.append(torch.tensor([ids], dtype=torch.long))
+            yield (label, starts), inputs
+
+
+@torch.no_grad()
+def features(model, tok, rows, kind):
+    from nanochat.stage_prefetch import batches
+    xs, ys = [], []
+    source = _feature_inputs(tok, rows, kind, model.config.sequence_len)
+    for (label, starts), inputs in batches(source, next(model.parameters()).device):
+        if starts is None:
+            xs.append(model(inputs[0], logits_mode="hidden")[0].float().mean(0).cpu())
+        else:
+            vectors = [feature(model, x, start).cpu() for x, start in zip(inputs, starts, strict=True)]
             xs.append(vectors[0] - vectors[1] if kind == "pair" else vectors[0])
-            ys.append(label)
+        ys.append(label)
     return torch.stack(xs), torch.tensor(ys, dtype=torch.float32)
 
 

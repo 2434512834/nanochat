@@ -29,8 +29,10 @@ import torch
 import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
-from nanochat.gpt import GPT, Linear
+from nanochat.gpt import GPT
+from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
 from nanochat.model_config import bind_model_config
+from nanochat import prefetch
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
     assert_distributed_train_loader_consistent,
@@ -78,7 +80,9 @@ from nanochat.training_routes.mtp import resolve_depth
 from nanochat.training_routes.decay import decay_fraction
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
 from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
-from nanochat.attention.fa2_train import GraphedTrainStep, graph_blocker, training_backend, validate_mode
+from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, validate_mode
+from nanochat.gpu_profiles import attention as gpu_attention, detect, memory, runtime
+from nanochat.gpu_profiles.precision import check_fp8
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.attention_report import configure_training_attention
 from scripts.base_eval import evaluate_core
@@ -182,7 +186,7 @@ if requested_backend not in ATTENTION_BACKENDS:
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 try:
-    launch_world_size = validate_distributed_launch(os.environ, device_type)
+    launch_world_size = validate_distributed_launch(os.environ, device_type, cpu_distributed=args.expert_parallel)
 except ValueError as error:
     parser.error(str(error))
 def check_offline_resources():
@@ -218,7 +222,14 @@ def check_offline_resources():
 
 if args.resume_from_step < 0:
     check_offline_resources()
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=args.expert_parallel)
+gpu_profile = detect.select(args, device, parser)
+if args.expert_parallel:
+    # Rank-varying routes cannot use the static single-device graph or grouped kernels.
+    for switch in ("cuda_graph", "compile_projection", "compile_rmsnorm", "grouped_gemm", "moe_fusion", "tune_gemm"):
+        if getattr(args, switch) == "on":
+            parser.error(f"--{switch.replace('_', '-')}=on is incompatible with --expert-parallel")
+        setattr(args, switch, "off")
 try:
     precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
     apply_precision_policy(precision)
@@ -417,18 +428,7 @@ if resuming:
     saved_user_config = meta_data.get("user_config", {})
     if args.dataset_path is None:
         args.dataset_path = saved_user_config.get("dataset_path")
-    saved_caches = saved_user_config.get("token_cache_dir")
-    if args.token_cache_dir is not None and args.token_cache_dir != saved_caches:
-        parser.error("--token-cache-dir conflicts with the checkpoint data policy.")
-    args.token_cache_dir = saved_caches
     check_offline_resources()
-
-token_cache_bindings = None
-if args.token_cache_dir:
-    directories = args.dataset_path or [os.environ.get("NANOCHAT_DATASET_DIR")]
-    if not all(directories) or len(directories) != len(args.token_cache_dir):
-        parser.error("Provide one --token-cache-dir for each dataset directory.")
-    token_cache_bindings = list(zip(directories, args.token_cache_dir))
 
 if resuming:
     saved_buffer_sizes = {state["config"].get("buffer_size") for state in saved_shuffle_states}
@@ -452,8 +452,6 @@ if resuming:
     if args.row_group_cache_mib is not None and args.row_group_cache_bytes != sizes[0]:
         parser.error("--row-group-cache-mib conflicts with the checkpoint dataloader state")
     args.row_group_cache_bytes = sizes[0]
-if token_cache_bindings and args.row_group_cache_bytes:
-    parser.error("--row-group-cache-mib cannot be combined with --token-cache-dir")
 if args.packing_buffer_size <= 0:
     parser.error("--packing-buffer-size must be positive")
 for option, default in (("bad_sample_policy", "error"),
@@ -512,6 +510,8 @@ if args.exposure_audit_dir:
 
 token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
 vocab_size = tokenizer.get_vocab_size()
+if os.environ.get("NANOCHAT_TRIAL_VOCAB") and vocab_size != int(os.environ["NANOCHAT_TRIAL_VOCAB"]):
+    parser.error("Tokenizer vocabulary differs from the scaling grid")
 print0(f"Vocab size: {vocab_size:,}")
 
 # -----------------------------------------------------------------------------
@@ -550,6 +550,9 @@ def resolve_training_batch(m):
         predicted_batch_size = b_ref * batch_size_ratio ** 0.383
         batch_size = 2 ** round(math.log2(predicted_batch_size))
         print0(f"Auto-computed optimal batch size: {batch_size:,} tokens")
+    if not resuming and not distributed and not cli_supplied("device_batch_size"):
+        args.device_batch_size = memory.select_microbatch(
+            gpu_profile, batch_size, args.max_seq_len, ddp_world_size, args.device_batch_size)
     try:
         local_tokens, world_tokens, grad_steps = accumulation_plan(
             batch_size, args.device_batch_size, args.max_seq_len, ddp_world_size,
@@ -698,8 +701,10 @@ if resuming:
     num_flops_per_token = model.estimate_flops()
 
 prior_policy = meta_data.get("training_policy", {}) if resuming else {}
-requested_backend = training_backend(model.config, device, precision.dtype,
-                                     explicit_backend or prior_policy.get("attention_backend"))
+check_fp8(gpu_profile, args.fp8, parser)
+preference = gpu_attention.choose(gpu_profile, explicit_backend or prior_policy.get("attention_backend"),
+                                  model.config, precision.dtype, args.independent_documents, args.fa2_mode)
+requested_backend = training_backend(model.config, device, precision.dtype, preference)
 for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend"):
     if option in prior_policy:
         if cli_supplied(option) and prior_policy[option] != getattr(args, option):
@@ -767,36 +772,7 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 
 # -----------------------------------------------------------------------------
-# FP8 training initialization and management (this has to be done before torch.compile)
-
-# Convert Linear layers to Float8Linear if --fp8 is set
-fp8_preflight_report = None
-if args.fp8:
-    if device_type == "cuda":
-        # our custom fp8 is simpler than torchao, written for exact API compatibility
-        from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
-        # from torchao.float8 import Float8LinearConfig, convert_to_float8_training
-        import torch.nn as nn
-
-        # Filter: dims must be divisible by 16 (FP8 hardware requirement) large enough
-        def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
-            if not isinstance(mod, nn.Linear):
-                return False
-            if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
-                return False
-            if min(mod.in_features, mod.out_features) < 128:
-                return False
-            return True
-
-        fp8_config = Float8LinearConfig.from_recipe_name(args.fp8_recipe)
-        num_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
-        convert_to_float8_training(model, config=fp8_config, module_filter_fn=fp8_module_filter)
-        num_fp8 = sum(1 for m in model.modules() if 'Float8' in type(m).__name__)
-        num_skipped = num_linear - num_fp8
-        print0(f"✓ FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped} (too small)")
-        from nanochat.fp8 import preflight_float8_training
-        fp8_preflight_report = preflight_float8_training(model, device, model.compute_dtype)
-        print0(f"FP8 preflight checked {len(fp8_preflight_report['checked_shapes'])} unique shapes")
+fp8_preflight_report = enable_fp8(model, device, args.fp8_recipe, print0) if args.fp8 else None
 
 validate_runtime_signature({
     "compute_dtype": str(precision.dtype),
@@ -819,55 +795,16 @@ if device_type == "cuda":
            f"{gpu_peak_flops:.2e}" if gpu_peak_flops is not None
            else f"GPU: {gpu_device_name} | matching nominal compute peak: N/A")
 
-# Context manager to temporarily disable FP8 so that model evaluation remains in BF16
-@contextmanager
-def disable_fp8(model):
-    """Temporarily swap Float8Linear modules with nn.Linear for BF16 evaluation.
-
-    CastConfig is a frozen dataclass, so we can't mutate scaling_type. Instead,
-    we swap out Float8Linear modules entirely and restore them after.
-    """
-    # Find all Float8Linear modules and their locations
-    fp8_locations = []  # list of (parent_module, attr_name, fp8_module)
-    for name, module in model.named_modules():
-        if 'Float8' in type(module).__name__:
-            if '.' in name:
-                parent_name, attr_name = name.rsplit('.', 1)
-                parent = model.get_submodule(parent_name)
-            else:
-                parent = model
-                attr_name = name
-            fp8_locations.append((parent, attr_name, module))
-
-    if not fp8_locations:
-        yield  # No FP8 modules, nothing to do
-        return
-
-    # Swap Float8Linear -> Linear (our custom class that casts weights to match input dtype)
-    # Use device="meta" to avoid VRAM spike - the weight tensor will be swapped in afterwards
-    for parent, attr_name, fp8_module in fp8_locations:
-        linear = Linear(
-            fp8_module.in_features,
-            fp8_module.out_features,
-            bias=fp8_module.bias is not None,
-            device="meta",  # Use meta device to avoid unnecessary VRAM allocation
-            dtype=fp8_module.weight.dtype,
-        )
-        linear.weight = fp8_module.weight  # share, don't copy
-        if fp8_module.bias is not None:
-            linear.bias = fp8_module.bias
-        setattr(parent, attr_name, linear)
-
-    try:
-        yield
-    finally:
-        # Restore Float8Linear modules
-        for parent, attr_name, fp8_module in fp8_locations:
-            setattr(parent, attr_name, fp8_module)
 
 # -----------------------------------------------------------------------------
 # Compile the model
 
+from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
+if args.expert_parallel:
+    from types import SimpleNamespace
+    if args.sample_every > 0 or args.core_metric_every > 0:
+        parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
+    partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 configure_memory(model, args)
 for block in model.transformer.h:
@@ -881,22 +818,20 @@ if args.router_balance or args.router_z_loss:
     if not args.experts or any(not math.isfinite(w) or w < 0 for w in (args.router_balance, args.router_z_loss)):
         parser.error("Router penalties require experts and finite nonnegative weights")
     mtp_options.update(router_balance=args.router_balance, router_z_loss=args.router_z_loss)
-graph_reason = graph_blocker(model, args, device, distributed)
-if graph_reason and args.fa2_mode == "merged-graph":
-    parser.error(f"Cannot capture merged graph: {graph_reason}")
-print0(f"CUDA Graph: {graph_reason or 'automatic forward/backward after 3 warmups'}")
-print0(f"Fused CE enabled for compatible CUDA targets: {model.fused_softcap_ce and device.type == 'cuda'}")
-if model.config.experts:
-    from nanochat.training_routes.experts import SparseExperts
-    expert_layers = [m for m in model.modules() if isinstance(m, SparseExperts)]
-    probe = torch.empty((1, model.config.n_embd), device=device, dtype=model.compute_dtype)
-    grouped_layers = [m for m in expert_layers if m._can_group(probe) and not m.sharded]
-    fused_layers = [m for m in grouped_layers if m.fused and m.k <= 2 and m.shared is None
-                    and m.experts[0].c_fc.in_features <= 8192]
-    print0(f"MoE eligible layers: grouped={len(grouped_layers)}/{len(expert_layers)}, "
-           f"fused={len(fused_layers)}/{len(expert_layers)}")
-    del probe, grouped_layers, fused_layers, expert_layers
-if graph_reason:
+try:
+    gpu_report = runtime.configure(model, args, device, distributed, gpu_profile)
+except ValueError as error:
+    parser.error(str(error))
+user_config["gpu_optimization"] = gpu_report
+print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
+graph_reason = gpu_report["graph_blocker"]
+print0(f"CUDA Graph: {graph_reason or 'required forward/backward replay after 3 warmups'}")
+remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
+if gpu_report["graph"] and 0 < remaining_microsteps <= 3:
+    parser.error("--cuda-graph=on needs at least 4 microsteps (3 warmups and 1 replay)")
+if args.expert_parallel and not graph_reason:
+    parser.error("Expert parallelism requires --cuda-graph=off")
+if graph_reason and not args.expert_parallel:
     model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
@@ -981,8 +916,25 @@ if resuming:
         raise ValueError("Cannot restore the training data order with a different total_batch_size.")
     dataloader_resume_state_dict = saved_shuffle_states[ddp_rank]
 with measure_phase("data_init"):
-    def make_train_loader(resume_state):
-        return tokenizing_distributed_data_loader_with_state_bos_bestfit(
+    use_prefetch = args.prefetch if args.prefetch is not None else (
+        device_type == "cuda" and prefetch.SUPPORTED
+    )
+    if use_prefetch:
+        if not prefetch.SUPPORTED:
+            parser.error("--prefetch requires Linux Python with memfd_create and eventfd support")
+        local_ranks = int(os.environ.get("LOCAL_WORLD_SIZE", ddp_world_size))
+        total_ram, available_ram = prefetch.memory_limits()
+        capacity = prefetch.ring_capacity(total_ram, local_ranks)
+        print0(f"CPU prefetch: RAM limit {total_ram / 2**30:.2f} GiB, "
+               f"available {available_ram / 2**30:.2f} GiB, ring {capacity / 2**30:.2f} GiB/rank")
+
+    def make_train_loader(resume_state, start_step):
+        factory = tokenizing_distributed_data_loader_with_state_bos_bestfit
+        if use_prefetch:
+            # Include the unconsumed batch used to anchor the final checkpoint.
+            remaining = (num_iterations - start_step) * grad_accum_steps + 1
+            factory = partial(prefetch.prefetch, batches=remaining, capacity=capacity)
+        return factory(
             tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
             resume_state_dict=resume_state, data_dir=args.dataset_path,
             shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
@@ -992,11 +944,10 @@ with measure_phase("data_init"):
             row_group_cache_bytes=args.row_group_cache_bytes,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
-            token_cache_bindings=token_cache_bindings,
             reject_cross_split_duplicates=args.reject_cross_split_duplicates,
         )
 
-    train_loader = make_train_loader(dataloader_resume_state_dict)
+    train_loader = make_train_loader(dataloader_resume_state_dict, max(0, args.resume_from_step))
     def next_train_batch():
         with (torch.profiler.record_function("nanochat.data.next_batch")
               if args.train_profile_dir else nullcontext()):
@@ -1023,7 +974,6 @@ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     buffer_size=args.packing_buffer_size,
     bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
     max_document_tokens=args.max_document_tokens,
-    token_cache_bindings=token_cache_bindings,
     reject_cross_split_duplicates=args.reject_cross_split_duplicates,
 )
 
@@ -1352,7 +1302,8 @@ if resuming:
     else:
         print0("Checkpoint has no global PyTorch RNG snapshot; continuation is not an exact RNG replay.")
 
-# Go!
+# Grid workers can yield after a fixed number of complete optimizer updates.
+grid_chunk = int(os.getenv("NANOCHAT_GRID_CHUNK", "0")) if os.getenv("NANOCHAT_TRIAL_RESULT") else 0
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     signal_stopped, budget_stopped = stop_flags(
@@ -1360,8 +1311,9 @@ while True:
         and not budget_guard.can_start_step(0.0 if last_step else max_observed_step_seconds),
         device=device, distributed=distributed,
     )
+    grid_pause = bool(grid_chunk and not last_step and step - first_step >= grid_chunk)
     save_now = step != last_checkpoint_saved_step and not (signal_stopped and step == first_step) and (
-        last_step or budget_stopped or signal_stopped
+        last_step or grid_pause or budget_stopped or signal_stopped
         or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
         or (step > 0 and args.save_every_seconds > 0 and checkpoint_timer_due_on_primary(
             time.monotonic() - last_checkpoint_saved_at, args.save_every_seconds,
@@ -1528,7 +1480,7 @@ while True:
         save_checkpoint(
             checkpoint_dir,
             step,
-            orig_model.state_dict(), # model parameters
+            checkpoint_weights(orig_model), # model parameters
             optimizer.state_dict(), # optimizer state
             { # metadata saved as json
                 **(continual.metadata() if continual else {}),
@@ -1662,7 +1614,8 @@ while True:
             persist_budget_ledger(run_status)
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
-    if last_step or budget_stopped or signal_stopped:
+    if last_step or grid_pause or budget_stopped or signal_stopped:
+        train_loader.close()
         break
 
     # Evaluation and periodic checkpointing can consume the reserve. Recheck
@@ -1715,7 +1668,7 @@ while True:
             reload_error = None
             try:
                 train_loader.close()
-                train_loader = make_train_loader(window_start_state)
+                train_loader = make_train_loader(window_start_state, step)
                 x, y, dataloader_state_dict, document_ids = next_train_batch()
             except Exception as error:
                 reload_error = f"{type(error).__name__}: {error}"
@@ -1758,11 +1711,8 @@ while True:
                     if graph_step is not None:
                         loss_sum = graph_step(x, y, nominal_local_targets, document_ids,
                                               args.reset_document_positions)
-                        if graph_step.replays == 1 and not graph_step.fallbacks:
+                        if graph_step.replays == 1:
                             print0("CUDA Graph: first forward/backward replay completed")
-                        if graph_step.fallbacks == 1 and not getattr(graph_step, "reported_fallback", False):
-                            print0("CUDA Graph: using eager execution for a batch outside capture capacity")
-                            graph_step.reported_fallback = True
                     elif document_ids is None:
                         loss_sum = model(x, y, loss_reduction="sum", **mtp_options)
                     else:
@@ -2134,7 +2084,7 @@ log_run_event("finished", step=step, status=run_status,
               validation_bpb=val_bpb if final_evaluation_complete else None,
               core_score=results.get("core_metric"))
 
-if master_process and os.getenv("NANOCHAT_TRIAL_RESULT"):
+if master_process and os.getenv("NANOCHAT_TRIAL_RESULT") and not grid_pause:
     if step != num_iterations or not final_evaluation_complete or val_bpb is None or not math.isfinite(val_bpb):
         raise RuntimeError("Experiment requires a complete schedule and final validation BPB")
     with Path(os.environ["NANOCHAT_TRIAL_RESULT"]).open("x", encoding="utf8") as stream:
@@ -2143,7 +2093,7 @@ if master_process and os.getenv("NANOCHAT_TRIAL_RESULT"):
                        estimated_flops=step * total_batch_size * num_flops_per_token,
                        active_matmul_params=orig_model.num_matmul_params(),
                        seconds=total_training_time, checkpoint_dir=checkpoint_dir,
-                       checkpoint_saved=bool(save_now)), stream, allow_nan=False)
+                       checkpoint_saved=bool(save_now or (resuming and step == first_step))), stream, allow_nan=False)
 
 # cleanup
 wandb_run.finish() # wandb run finish

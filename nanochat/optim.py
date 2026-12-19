@@ -420,7 +420,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         local_norm_sq += grad_norm.square()
             else:
                 chunk_size = info["chunk_size"]
-                start = rank * chunk_size
+                start = 0 if group.get("expert_local") else rank * chunk_size
                 num_owned = min(chunk_size, max(0, len(group["params"]) - start))
                 grad = info["grad_chunk"][:num_owned]
                 update_grads.append(grad)
@@ -496,7 +496,10 @@ class MuonAdamW(torch.optim.Optimizer):
                 if not current_params:
                     raise ValueError("Empty Muon checkpoint group")
                 rows, cols = current_params[0].shape
-                chunk = (len(current_params) + world_size - 1) // world_size
+                if current_group.get("expert_local", False) != saved_group.get("expert_local", False):
+                    raise ValueError("Expert ownership changed across optimizer restore")
+                owners = 1 if current_group.get("expert_local") else world_size
+                chunk = (len(current_params) + owners - 1) // owners
                 buffers = wrapped_state.get(saved_ids[0], {})
                 # Older checkpoints can omit the second moment. Check every
                 # supplied buffer before the standard loader mutates state.
@@ -554,14 +557,14 @@ class MuonAdamW(torch.optim.Optimizer):
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
             elif p.numel() < 1024:
                 # Small params: all_reduce (no scatter/gather needed)
-                future = self._waitable(dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True))
+                future = self._waitable(dist.all_reduce(grad, op=dist.ReduceOp.SUM if dist.get_backend() == "gloo" else dist.ReduceOp.AVG, async_op=True))
                 param_infos[p] = dict(future=future, grad_slice=grad, is_small=True)
             else:
                 # Large params: reduce_scatter
                 assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
                 rank_size = grad.shape[0] // world_size
                 grad_slice = torch.empty_like(grad[:rank_size])
-                future = self._waitable(dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True))
+                future = self._waitable(dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.SUM if dist.get_backend() == "gloo" else dist.ReduceOp.AVG, async_op=True))
                 param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False)
         return dict(param_infos=param_infos)
 
@@ -586,7 +589,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
         # Reduce_scatter to get this rank's chunk
         grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        future = self._waitable(dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True))
+        future = self._waitable(dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.SUM if dist.get_backend() == "gloo" else dist.ReduceOp.AVG, async_op=True))
 
         return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
 
@@ -716,13 +719,28 @@ class MuonAdamW(torch.optim.Optimizer):
             if group['kind'] == 'adamw':
                 reduce_infos.append(self._reduce_adamw(group, world_size))
             elif group['kind'] == 'muon':
-                reduce_infos.append(self._reduce_muon(group, world_size))
+                if group.get("expert_local"):
+                    # Reverse All-to-All summed contributions from all data ranks.
+                    info = self._reduce_muon(group, 1)
+                    info["grad_chunk"].div_(world_size)
+                    reduce_infos.append(info)
+                else:
+                    reduce_infos.append(self._reduce_muon(group, world_size))
             else:
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
 
         # Phase 2: finish every reduction and check the actual update inputs.
         # No model parameter or optimizer state has changed at this point.
         self._wait_for_reductions(self.param_groups, reduce_infos)
+        if world_size > 1 and dist.get_backend() == "gloo":
+            for group, info in zip(self.param_groups, reduce_infos):
+                if group.get("expert_local"):
+                    continue
+                if group["kind"] == "muon":
+                    info["grad_chunk"].div_(world_size)
+                else:
+                    for item in info["param_infos"].values():
+                        item["grad_slice"].div_(world_size)
         stats = self._check_and_clip_reduced_gradients(reduce_infos, rank, world_size)
 
         # Phase 3: compute updates and launch gathers.
@@ -731,7 +749,7 @@ class MuonAdamW(torch.optim.Optimizer):
             if group['kind'] == 'adamw':
                 self._compute_adamw(group, info, gather_list, rank, world_size)
             elif group['kind'] == 'muon':
-                self._compute_muon(group, info, gather_list, rank)
+                self._compute_muon(group, info, gather_list, 0 if group.get("expert_local") else rank)
             else:
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
 

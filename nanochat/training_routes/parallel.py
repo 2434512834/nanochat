@@ -182,6 +182,33 @@ def clip_expert_gradients(model, max_norm):
     return norm
 
 
+@torch.no_grad()
+def rollout_model(model):
+    """Read-only policy for independent decoding. Never create optimizer slots for remote experts."""
+    if not getattr(model, "expert_parallel", False):
+        return model
+    from nanochat.gpt import GPT
+    with torch.device("meta"):
+        policy = GPT(model.config)
+    state = model.state_dict()
+    world = dist.get_world_size()
+    width = model.config.experts // world
+    for key in list(state):
+        if ".mlp.experts." not in key:
+            continue
+        stem, tail = key.split(".experts.")
+        index, suffix = tail.split(".", 1)
+        local = state.pop(key).contiguous()
+        pieces = [torch.empty_like(local) for _ in range(world)]
+        dist.all_gather(pieces, local)
+        for owner,tensor in enumerate(pieces):
+            state[f"{stem}.experts.{owner*width+int(index)}.{suffix}"] = tensor
+    policy.load_state_dict(state, assign=True)
+    policy.init_rotary_embeddings()
+    policy.configure_attention_backend(model.get_device(), model.attention_backend)
+    return policy.requires_grad_(False).eval()
+
+
 def checkpoint_weights(model):
     """Publish canonical unsharded weights so inference needs no training topology."""
     state = model.state_dict()

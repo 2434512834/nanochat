@@ -121,6 +121,9 @@ def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
         tokenizer, config["batch_size"], config["sequence_length"],
         split="train", device=torch.device("cpu"), resume_state_dict=saved,
         data_dir=dataset_dir, shuffle_seed=config["shuffle_seed"],
+        shuffle_buffer_size=config.get("shuffle_buffer_size", 0),
+        shuffle_active_groups=config.get("shuffle_active_groups", 4),
+        shuffle_buffer_bytes=config.get("shuffle_buffer_bytes", 256 * 1024**2),
         buffer_size=config["buffer_size"],
         row_group_cache_bytes=config.get("row_group_cache_bytes", 0),
         tokenizer_batch_size=config["tokenizer_batch_size"],
@@ -169,6 +172,9 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
 
     if cache_mib:
         args.append(f"--row-group-cache-mib={cache_mib}")
+    from nanochat.prefetch import SUPPORTED
+    if SUPPORTED and cache_mib:
+        args.append("--prefetch")
     interrupted = _run_training(args, base_dir=base_dir, send_signal=True)
     assert interrupted.returncode == 0, interrupted.stdout + interrupted.stderr
     checkpoint_dir = base_dir / "base_checkpoints" / "signal-test"
@@ -227,7 +233,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     # optimizer policy. Stopping after K=1 must replay that exact trajectory.
     reference_base = tmp_path / "reference"
     _make_tokenizer(reference_base / "tokenizer")
-    reference = _run_training(args, base_dir=reference_base, send_signal=False)
+    reference = _run_training([*args, "--no-prefetch"], base_dir=reference_base, send_signal=False)
     assert reference.returncode == 0, reference.stdout + reference.stderr
     reference_dir = reference_base / "base_checkpoints" / "signal-test"
     reference_weights, reference_optimizer, reference_meta, reference_tokenizer = load_checkpoint_with_tokenizer(

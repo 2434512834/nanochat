@@ -1,0 +1,38 @@
+{
+  "base": {
+    "dataset-path": "data/base",
+    "attention": "mha",
+    "head-dim": 32,
+    "aspect-ratio": 32,
+    "ffn-activation": "swiglu",
+    "ffn-expansion": 2.667,
+    "ffn-align": 32,
+    "max-seq-len": 128,
+    "total-batch-size": 1024,
+    "device-batch-size": 8,
+    "eval-every": 500,
+    "eval-tokens": 4096,
+    "core-metric-every": -1,
+    "sample-every": -1,
+    "ngram-buckets": 0,
+    "device-type": "cuda",
+    "attention-backend": "sdpa",
+    "packing-buffer-size": 32,
+    "warmup-steps": 1,
+    "save-every": -1
+  },
+  "depths": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "vocab_size": 1024,
+  "target_flops": [
+    48400000000,
+    96800000000,
+    193600000000
+  ],
+  "forecast_flops": 300000000000,
+  "flops_tolerance": 0.08
+}

@@ -169,7 +169,7 @@ device_type = autodetect_device_type() if args.device_type == "" else args.devic
 if device_type not in ("cuda", "cpu", "mps"):
     parser.error("--device-type must be cuda, cpu, or mps")
 try:
-    validate_distributed_launch(os.environ, device_type)
+    validate_distributed_launch(os.environ, device_type, cpu_distributed=args.expert_parallel)
 except ValueError as error:
     parser.error(str(error))
 requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
@@ -177,12 +177,16 @@ if requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=args.expert_parallel)
+from nanochat.gpu_profiles import detect, attention as gpu_attention
+gpu_profile = detect.select(args, device, parser)
 try:
     precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
     apply_precision_policy(precision)
 except (ValueError, RuntimeError) as error:
     parser.error(str(error))
+if requested_backend == "auto" and gpu_profile:
+    requested_backend = gpu_attention.stage_backend(gpu_profile, None, precision.dtype)
 if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
     parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
 if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
@@ -445,12 +449,19 @@ if args.sft_test_tokens and test_eval_steps == 0:
     parser.error(f"--sft-test-tokens must cover at least one batch ({world_tokens_per_fwdbwd} tokens)")
 user_config = vars(args).copy()  # include inherited, effective training values in checkpoint metadata
 
+from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
+if args.expert_parallel:
+    from types import SimpleNamespace
+    if args.chatcore_every > 0:
+        parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
+    partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
 orig_model = model
 configure_memory(model, args)
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
-model = torch.compile(model, dynamic=False)
+if not args.expert_parallel:
+    model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
@@ -1080,19 +1091,14 @@ print0("[SFT] Optimizer groups (initial LR, weight decay): " + ", ".join(
     for index, group in enumerate(optimizer.param_groups)
 ))
 mark_startup_phase("optimizer_restore")
-def profiled_train_batches():
-    while True:
-        with profile_region("nanochat.data.packing"):
-            packed = next(train_packer, None)
-        if packed is None:
-            return
-        with profile_region("nanochat.data.h2d"):
-            batch = packed_to_tensors(packed)
-        yield batch
 
+from scripts.chat_sft_core import training_batches
 
-train_loader = (profiled_train_batches() if args.train_profile_dir else
-                (packed_to_tensors(batch) for batch in train_packer))
+train_loader = training_batches(
+    train_packer, device, isolate=args.isolate_conversations, track_regions=track_regions,
+    region=lambda name: profile_region(name),
+)
+atexit.register(train_loader.close)
 if args.num_iterations > 0:
     # In repeating mode a rank with no usable conversation would otherwise
     # fail alone during a later collective. Validate every rank first.
@@ -1520,7 +1526,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
     save_checkpoint(
         checkpoint_dir,
         step,
-        orig_model.state_dict(),
+        checkpoint_weights(orig_model),
         optimizer.state_dict(),
         {
             **(continual.metadata() if continual else {}),
@@ -2254,6 +2260,8 @@ while True:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very long runs
 
+train_loader.close()
+atexit.unregister(train_loader.close)
 if train_profiler is not None:
     train_profiler.close()
 report_steady_stats()

@@ -73,6 +73,8 @@ from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding, re
 parser = argparse.ArgumentParser(description="Reinforcement learning on GSM8K",
                                  allow_abbrev="--require-explicit-source" not in sys.argv[1:])
 add_attention_backend_argument(parser, training=True)
+from nanochat.gpu_profiles import cli, detect, attention as gpu_attention
+cli.add_gpu_model(parser)
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
@@ -213,12 +215,14 @@ if offline_enabled():
     if missing:
         parser.error("Offline resources are missing:\n" + "\n".join(missing))
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+gpu_profile = detect.select(args, device, parser)
 guard = stage_budget(args, ddp_world_size)
 try:
     precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
     apply_precision_policy(precision)
 except (ValueError, RuntimeError) as error:
     parser.error(str(error))
+requested_backend = gpu_attention.stage_backend(gpu_profile, requested_backend, precision.dtype)
 if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
     parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
 if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
@@ -391,20 +395,21 @@ else:
 @torch.no_grad()
 def get_batch(start_cursor):
     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
-    cursor = start_cursor
-    while True:
-        example_idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor)
-        cursor += 1
+    from nanochat.stage_prefetch import Transfer, batches
+    transfer = Transfer(device)
 
-        # First get the full conversation of both user and assistant messages
-        conversation = train_task[example_idx]
+    def prompts():
+        for cursor in range(start_cursor, num_steps * examples_per_rank):
+            idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor)
+            item = train_task[idx]
+            prompt = render_completion_prompt(
+                tokenizer, item, rollout_policy, model=model,
+                max_new_tokens=args.max_new_tokens, label=f"RL train example {idx}",
+            )
+            yield (cursor + 1, idx, item, prompt), None
 
-        # Tokenize the conversation, deleting the last Assistant message and priming the Assistant for a completion instead
-        # (i.e. keep the <|assistant_start|>, but delete everything after it)
-        tokens = render_completion_prompt(
-            tokenizer, conversation, rollout_policy,
-            model=model, max_new_tokens=args.max_new_tokens, label=f"RL train example {example_idx}",
-        )
+    # Never generate future trajectories against a stale policy.
+    for (cursor, example_idx, conversation, tokens), _ in batches(prompts(), device):
         prefix_length = len(tokens)
 
         # Generate num_samples samples using batched generation, use loop to avoid OOMs
@@ -434,7 +439,7 @@ def get_batch(start_cursor):
         try:
             if len(rollout_metadata) != args.num_samples:
                 raise ValueError("wrong number of trajectories")
-            _, inputs, targets = tensorize_rollouts(tokens, rollout_metadata, assistant_end, device)
+            _, inputs, targets = tensorize_rollouts(tokens, rollout_metadata, assistant_end, device, transfer=transfer)
         except Exception as error:
             raise RuntimeError(f"trajectory/{classify_failure(error)} example={example_idx}: {error}") from error
         try:
@@ -449,7 +454,7 @@ def get_batch(start_cursor):
                 group = dict(attempt=attempt_step, rank=ddp_rank, example=example_idx, cursor=cursor - 1,
                              budget=args.max_new_tokens, prompt_tokens=tokens, rows=rollout_metadata)
                 stream.write(json.dumps(group, ensure_ascii=False, allow_nan=False) + "\n")
-        rewards = torch.tensor(rewards, dtype=torch.float, device=device)
+        rewards = transfer.stage(torch.tensor(rewards, dtype=torch.float))
         # Use one group per prompt.
         advantages = group_advantages(rewards, args.advantage)
         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
@@ -994,6 +999,7 @@ if run_recorder is not None:
     run_recorder.close()
 wandb_run.finish() # wandb run finish
 stop_signals.restore()
+batch_iterator.close()
 compute_cleanup()
 if budget_stopped:
     raise SystemExit(130)

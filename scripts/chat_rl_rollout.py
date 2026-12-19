@@ -3,7 +3,7 @@
 import torch
 
 
-def tensorize_rollouts(prompt_tokens, metadata, pad_token, device):
+def tensorize_rollouts(prompt_tokens, metadata, pad_token, device, *, transfer=None):
     """Include sampled terminal tokens and exclude prompt/tool/padding targets.
 
     The Engine's user-visible sequence omits EOS/BOS, but the policy sampled
@@ -33,8 +33,11 @@ def tensorize_rollouts(prompt_tokens, metadata, pad_token, device):
     max_length = max(map(len, sequences))
     padded = [seq + [pad_token] * (max_length - len(seq)) for seq in sequences]
     masks = [mask + [0] * (max_length - len(mask)) for mask in sample_masks]
-    ids = torch.tensor(padded, dtype=torch.long, device=device)
-    mask_ids = torch.tensor(masks, dtype=torch.bool, device=device)
+    destination = "cpu" if transfer is not None else device
+    ids = torch.tensor(padded, dtype=torch.long, device=destination)
+    mask_ids = torch.tensor(masks, dtype=torch.bool, device=destination)
+    if transfer is not None:
+        ids, mask_ids = transfer.stage((ids, mask_ids))
     inputs = ids[:, :-1]
     targets = ids[:, 1:].clone()
     targets[~mask_ids[:, 1:]] = -1

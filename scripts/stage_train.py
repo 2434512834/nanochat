@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import random
+import time
 
 import torch
 from nanochat.flash_attention import add_attention_backend_argument
@@ -26,7 +27,7 @@ from nanochat.training_routes.teachers import load_mixture
 from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint, tokenizer_sha256
 from nanochat.common import apply_precision_policy, resolve_precision_policy
-from nanochat.cooperative_stop import StopSignals
+from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_flags
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes.stage_options import parse_routes, stage_settings
 from nanochat.training_routes.objectives import make_objective
@@ -91,6 +92,8 @@ def main(mode):
     parser.add_argument("--validation", type=Path, required=True)
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--save-every", type=int, default=0, help="publish at this update interval")
+    parser.add_argument("--save-every-seconds", type=float, default=0.0,
+                        help="publish at an update boundary after this many wall seconds (0 disables)")
     parser.add_argument("--resume-step", type=int, help="resume a committed update in output-dir")
     parser.add_argument("--accumulation-steps", type=int, default=1)
     parser.add_argument("--pipeline-id", help=argparse.SUPPRESS)
@@ -124,6 +127,8 @@ def main(mode):
     from scripts.optimization_profile import add_stage_budget
     add_stage_budget(parser)
     add_attention_backend_argument(parser, training=True)
+    from nanochat.gpu_profiles import cli
+    cli.add_gpu_model(parser)
     args = parse_routes(parser, mode)
     if mode == "distill" and (not 1 <= args.student_candidates <= 16 or
             (args.student_candidates > 1 and not args.on_policy_fraction)):
@@ -142,6 +147,8 @@ def main(mode):
         parser.error("steps and lr must be positive and source-step must be nonnegative")
     if args.save_every < 0 or args.accumulation_steps < 1:
         parser.error("save-every must be nonnegative and accumulation-steps must be positive")
+    if not math.isfinite(args.save_every_seconds) or args.save_every_seconds < 0:
+        parser.error("save-every-seconds must be finite and nonnegative")
     if args.resume_step is not None and not 1 <= args.resume_step < args.steps:
         parser.error("resume-step must be a committed update before the final step")
     if mode in ("distill", "cpt") and (
@@ -183,7 +190,12 @@ def train_stage(mode, parser, args, group, resources):
     rng = random.Random(args.seed + group.rank)
     device = group.device
     precision = resolve_precision_policy(device, args.compute_dtype)
+    from nanochat.gpu_profiles import detect, attention as gpu_attention
+    gpu_profile = detect.select(args, device, parser)
+    args.attention_backend = gpu_attention.stage_backend(gpu_profile, args.attention_backend, precision.dtype)
     ep = getattr(args, "expert_parallel", False)
+    if ep and (getattr(args,"on_policy_fraction",0) or (mode == "dpo" and getattr(args,"online_reward",None))):
+        parser.error("Expert parallel preference/distillation stages require offline examples")
     if ep and args.sampler == "hard":
         parser.error("Expert parallelism requires the same number of forwards per rank")
     if ep and (args.ffn_sharding or getattr(args, "cross_rank_experts", False)
@@ -256,7 +268,7 @@ def train_stage(mode, parser, args, group, resources):
         from scripts.rlvr_train import rollout, backward_group, learned_score
         from nanochat.rollout import specification, prompt, stream_groups
         from nanochat.training_routes.policy import choose_difficulty, policy_update
-        advanced = (args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
+        advanced = (ep or args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
                     or args.normalize_tasks or args.length_mode != "sequence")
         tasks = {}
         domains = {}
@@ -482,7 +494,7 @@ def train_stage(mode, parser, args, group, resources):
         exposure.register(datasets)
     sampled_splits = []
 
-    def sample(update):
+    def sample(update, rng=rng, sampled_splits=sampled_splits):
         if schedule:
             active_tasks, weights = schedule[max(start for start in schedule if start <= update)]
             if joint:
@@ -515,6 +527,22 @@ def train_stage(mode, parser, args, group, resources):
             with torch.no_grad():
                 return max(candidates, key=lambda ex: objective(ex)[0].item())
         return fim.transform(example, rng) if fim else example
+
+    from nanochat.stage_prefetch import batches, pair_tensors
+
+    def offline_batches():
+        # Only the consumer advances the RNG published in a checkpoint.
+        producer_rng = random.Random(0)
+        producer_rng.setstate(rng.getstate())
+        for index in range(completed + 1, args.steps + 1):
+            splits = []
+            items = [sample(index, producer_rng, splits) for _ in range(args.accumulation_steps)]
+            yield (items, splits, producer_rng.getstate()), tuple(map(pair_tensors, items))
+
+    future_batches = None
+    if mode != "rlvr" and not (online or student_fraction or adaptive or joint or args.sampler == "hard"):
+        future_batches = batches(offline_batches(), device)
+        resources.callback(future_batches.close)
 
     def publish(update, metrics):
         metadata = {
@@ -565,13 +593,20 @@ def train_stage(mode, parser, args, group, resources):
         signals.install()
         try:
             model.train()
+            last_saved_step = completed
+            last_saved_at = time.monotonic()
             warmup = max(1, math.ceil(args.steps * 0.05))
             for update in range(completed + 1, args.steps + 1):
                 step = update - 1
-                if budget_guard and group.total(not budget_guard.can_start_step(args.budget_expected_step_seconds)):
-                    if step > completed and not (args.save_every and step % args.save_every == 0):
+                stopping, budget_stopped = stop_flags(
+                    signals.requested,
+                    budget_guard is not None and not budget_guard.can_start_step(args.budget_expected_step_seconds),
+                    device=device, distributed=group.size > 1,
+                )
+                if stopping or budget_stopped:
+                    if step > last_saved_step:
                         publish(step, None)
-                    print(json.dumps({"budget_stopped_at": step}), flush=True)
+                    print(json.dumps({"interrupted_at" if stopping else "budget_stopped_at": step}), flush=True)
                     raise SystemExit(130)
                 factor = min(update / warmup, 1 - 0.9 * max(update - warmup, 0) / max(args.steps - warmup, 1))
                 if update > warmup and args.lr_decay != "linear":
@@ -579,15 +614,23 @@ def train_stage(mode, parser, args, group, resources):
                 optimizer.param_groups[0]["lr"] = args.lr * factor
                 optimizer.zero_grad(set_to_none=True)
                 sampled_splits.clear()
-                examples = [sample(update) for _ in range(args.accumulation_steps)]
+                if future_batches is None:
+                    examples = [sample(update) for _ in range(args.accumulation_steps)]
+                else:
+                    (examples, splits, sampler_state), prepared = next(future_batches)
+                    sampled_splits.extend(splits)
+                    rng.setstate(sampler_state)
                 observed = []
                 if mode == "rlvr" and advanced:
                     from nanochat.rollout.service import snapshot
-                    with snapshot(model, tokenizer, args, update) as sampler:
+                    from nanochat.training_routes.parallel import rollout_model
+                    policy = rollout_model(model)
+                    with snapshot(policy, tokenizer, args, update) as sampler:
                         beta, metrics = policy_update(
                             model, tokenizer, examples, rng, limit, args, scorer, tasks,
                             group, device, reference, beta, optimizer, observed if adaptive else None,
-                            joint=joint, splits=sampled_splits, sampler=sampler, continual=continual)
+                            joint=joint, splits=sampled_splits, sampler=sampler if sampler is not None else (policy if ep else None), continual=continual)
+                    del policy
                     print(json.dumps(dict(update=update, **metrics)), flush=True)
                 elif mode == "rlvr":
                     active = hits = 0
@@ -613,9 +656,15 @@ def train_stage(mode, parser, args, group, resources):
                 else:
                     weights = [example_weight(example) for example in examples]
                     total_weight = group.total(sum(weights))
-                    for example, weight in zip(examples, weights):
-                        loss, _ = objective(example)
-                        if not torch.isfinite(loss):
+                    # Hard/online examples must be selected with the current model.
+                    if future_batches is None:
+                        staged = batches(((i, pair_tensors(ex)) for i, ex in enumerate(examples)), device)
+                    else:
+                        staged = enumerate(prepared)
+                    for i, tensors in staged:
+                        weight = weights[i]
+                        loss, _ = objective(examples[i], tensors)
+                        if group.total(not torch.isfinite(loss)):
                             raise ValueError(f"Nonfinite training loss on update {update}")
                         (loss * (weight / total_weight)).backward()
                 if adaptive:
@@ -665,11 +714,17 @@ def train_stage(mode, parser, args, group, resources):
                 if exposure is not None:
                     exposure.record(examples, fim=fim is not None, splits=sampled_splits)
                 stopping = group.total(signals.requested)
+                periodic_save = bool(args.save_every and update % args.save_every == 0)
+                if not (stopping or periodic_save or update == args.steps):
+                    periodic_save = checkpoint_timer_due_on_primary(
+                        time.monotonic() - last_saved_at, args.save_every_seconds,
+                        device=device, distributed=group.size > 1,
+                    )
                 after = candidate.get("after")
                 if after:
                     print(json.dumps(dict(retention=after,update=update,failures=[])),flush=True)
                 if not after and args.retention_every and (update % args.retention_every == 0 or update == args.steps
-                                             or stopping or (args.save_every and update % args.save_every == 0)):
+                                             or stopping or periodic_save):
                     from nanochat.training_routes.joint import check_retention
                     after = validation_metrics()
                     failures = check_retention(retention, after, args)
@@ -680,8 +735,10 @@ def train_stage(mode, parser, args, group, resources):
                     after = after or validation_metrics()
                     publish(update, after)
                     print(json.dumps({"after": after}), flush=True)
-                elif stopping or (args.save_every and update % args.save_every == 0):
+                elif stopping or periodic_save:
                     publish(update, None)
+                    last_saved_step = update
+                    last_saved_at = time.monotonic()
                 if stopping and update < args.steps:
                     print(json.dumps({"interrupted_at": update}), flush=True)
                     raise SystemExit(130)

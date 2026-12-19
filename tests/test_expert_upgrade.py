@@ -72,7 +72,7 @@ def test_selection_bias():
         m(x, targets=x, loss_reduction="sum", router_balance=.1)
 
 
-def worker(rank, path):
+def worker(rank, path, native=False):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method="file://" + path, rank=rank, world_size=2)
     try:
@@ -88,6 +88,20 @@ def worker(rank, path):
         partition_experts(shard, state, group)
         shard.load_state_dict(state)
         xs = [torch.randint(64,(1,n)) for n in (5,9)]
+        if native:
+            opt = shard.setup_optimizer()
+            opt.set_gradient_policy(.1)
+            assert any(g.get("expert_local") for g in opt.param_groups)
+            x = xs[rank]
+            (shard(x, targets=x, loss_reduction="sum") / 7).backward()
+            opt.step()
+            restored = shard.setup_optimizer()
+            restored.load_state_dict(opt.state_dict())
+            merged = checkpoint_weights(shard)
+            if rank == 0:
+                dense.load_state_dict(merged)
+                torch.save(merged, path+".weights")
+            return
         for m in (dense,shard):
             opt = torch.optim.AdamW(m.parameters(), lr=.001)
             for x in (xs if m is dense else [xs[rank]]):
@@ -104,6 +118,25 @@ def worker(rank, path):
             torch.testing.assert_close(merged, dense.state_dict(), atol=2e-6, rtol=2e-4)
     finally:
         dist.destroy_process_group()
+
+
+def test_native_muon_equivalence(tmp_path):
+    path = str(tmp_path/"native")
+    mp.start_processes(worker, args=(path, True), nprocs=2, start_method="spawn")
+    cfg = config(residual_mode="learned", expert_top_k=1)
+    dense = make(cfg)
+    make(cfg)
+    with torch.no_grad():
+        for layer in dense.transformer.h[1:]:
+            layer.mlp.router.weight.zero_()
+    opt = dense.setup_optimizer()
+    opt.set_gradient_policy(.1)
+    for n in (5,9):
+        x = torch.randint(64,(1,n))
+        (dense(x, targets=x, loss_reduction="sum") / 14).backward()
+    opt.step()
+    torch.testing.assert_close(torch.load(path+".weights", weights_only=True), dense.state_dict(),
+                               atol=2e-5, rtol=2e-4)
 
 
 def test_partition_equivalence(tmp_path):

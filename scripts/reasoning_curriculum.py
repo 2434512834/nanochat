@@ -75,6 +75,31 @@ def project(index):
                 answer=encode(actions), verifier="agent", environment=env, difficulty=.9)
 
 
+def repository_project(index):
+    """Run the public integration test, then verify outputs in a fresh sandbox."""
+    row = project(index)
+    env = row["environment"]
+    files = env["files"]
+    cases = env.pop("public_tests")["project"]["tests"]
+    hidden = env["goal"].pop("project")["tests"]
+    files["Makefile"] = "test:\n\tpython3 public.py\n"
+    files["pipeline.py"] = ("from src.adjust import adjust\nfrom src.scale import scale\n"
+                            "def run(x): return scale(adjust(x))\n")
+    files["public.py"] = "from pipeline import run\n" + "".join(
+        f"assert run({case['input']}) == {case['expected']}\n" for case in cases)
+    env["editable"] = ["src/adjust.py", "src/scale.py"]
+    env["build"] = dict(argv=["make","test"])
+    env["goal"]["build"] = dict(
+        argv=["python3","-B","-c", "from pipeline import run; print(*map(run, "
+              + repr([x["input"] for x in hidden]) + "))"],
+        expected=" ".join(str(x["expected"]) for x in hidden))
+    for values in (env["tools"], env["goal"]["required"]):
+        values[values.index("project_test")] = "repo_test"
+    for key in ("prompt", "answer"):
+        row[key] = row[key].replace("project_test", "repo_test")
+    return row
+
+
 def generate(root, count):
     if not 2 <= count <= 10**7:
         raise ValueError("Use between 2 and 10 million groups per split")
@@ -88,7 +113,7 @@ def generate(root, count):
         if i < 2:
             with (root/f"project-{split}.jsonl").open("x", encoding="utf8") as out:
                 for index in indices:
-                    print(encode(project(index)), file=out)
+                    print(encode(repository_project(index) if index % 2 == 0 else project(index)), file=out)
 
 
 if __name__ == "__main__":

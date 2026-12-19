@@ -52,8 +52,6 @@ def _gloo_config_worker(rank, init_file, data_dir, result_dir, case):
                 state["config"]["dataset_signature"] = "another_dataset"
             if rank == 1 and case == "different_manifest":
                 state["config"]["manifest_signature"] = "another_manifest"
-            if rank == 1 and case == "different_token_cache":
-                state["config"]["token_cache_fingerprint"] = "another_cache"
             if rank == 1 and case == "different_target_policy":
                 state["config"]["independent_documents"] = True
             if (case == "missing_one" and rank == 1) or case == "missing_both":
@@ -130,7 +128,6 @@ def _run_gloo_case(tmp_path, case):
     ("different_algorithm", "shuffle_algorithm"),
     ("different_dataset", "dataset_signature"),
     ("different_manifest", "manifest_signature"),
-    ("different_token_cache", "token_cache_fingerprint"),
     ("different_text_cache", "row_group_cache_bytes"),
     ("different_target_policy", "independent_documents"),
     ("local_loader_error", "synthetic bad row"),

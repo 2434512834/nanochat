@@ -17,7 +17,6 @@ from data.parquet.quality import (
     sample_quality_review, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
-from data.parquet.token_cache import build_token_cache, verify_token_cache, benchmark_token_cache
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "parquet" / "datasets.example.yaml"
@@ -193,23 +192,6 @@ def main(argv=None):
     review_parser.add_argument("--include-accepted-text", action="store_true", help="Include accepted text; rejected rows retain hashes and source position")
     labels_parser = commands.add_parser("quality-review-labels", help="Summarize human quality review labels")
     labels_parser.add_argument("--review-file", required=True, type=Path, help="JSONL with should_keep=true/false/null")
-    cache_build = commands.add_parser("token-cache-build", help="Build versioned offline Token ID shards")
-    cache_build.add_argument("--dataset-dir", required=True, type=Path)
-    cache_build.add_argument("--output-dir", required=True, type=Path)
-    cache_build.add_argument("--tokenizer-dir", required=True, type=Path)
-    cache_build.add_argument("--batch-size", type=_positive_int, default=256)
-    cache_build.add_argument("--tokenizer-threads", type=_positive_int, default=8)
-    cache_verify = commands.add_parser("token-cache-verify", help="Verify cache bytes and source/tokenizer versions")
-    cache_verify.add_argument("--cache-dir", required=True, type=Path)
-    cache_verify.add_argument("--dataset-dir", required=True, type=Path)
-    cache_verify.add_argument("--tokenizer-dir", required=True, type=Path)
-    cache_bench = commands.add_parser("token-cache-benchmark", help="Compare CPU source encoding and cache read")
-    cache_bench.add_argument("--cache-dir", required=True, type=Path)
-    cache_bench.add_argument("--dataset-dir", required=True, type=Path)
-    cache_bench.add_argument("--tokenizer-dir", required=True, type=Path)
-    cache_bench.add_argument("--repeats", type=_positive_int, default=3)
-    for cache_command in (cache_build, cache_verify, cache_bench):
-        cache_command.add_argument("--tokenizer-sha256", help="Independently trusted tokenizer snapshot SHA-256")
     args = parser.parse_args(argv)
 
     try:
@@ -259,25 +241,6 @@ def main(argv=None):
             return 0
         if args.command == "quality-review-labels":
             report = summarize_quality_review_labels(args.review_file)
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-            return 0
-        if args.command in ("token-cache-build", "token-cache-verify", "token-cache-benchmark"):
-            from nanochat.tokenizer import RustBPETokenizer
-            tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
-            if args.command == "token-cache-build":
-                manifest = build_token_cache(
-                    args.dataset_dir, args.output_dir, tokenizer,
-                    batch_size=args.batch_size, tokenizer_threads=args.tokenizer_threads,
-                )
-                report = {
-                    "cache_fingerprint": manifest["cache_fingerprint"],
-                    "splits": {name: {"documents": value["documents"], "tokens": value["tokens"]}
-                               for name, value in manifest["splits"].items()},
-                }
-            elif args.command == "token-cache-verify":
-                report = verify_token_cache(args.cache_dir, args.dataset_dir, tokenizer)
-            else:
-                report = benchmark_token_cache(args.cache_dir, args.dataset_dir, tokenizer, repeats=args.repeats)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         config = _input_config(args.config, args.dataset_path)

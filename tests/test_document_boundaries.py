@@ -242,11 +242,6 @@ def test_text_cache_default_and_conflicts(tiny_shard):
     for invalid in (-1, True, 1.5):
         with pytest.raises(ValueError, match="row_group_cache_bytes"):
             next(packed_loader(tiny_shard, independent_documents=False, cache_bytes=invalid))
-    with pytest.raises(ValueError, match="offline Token cache"):
-        next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
-            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
-            row_group_cache_bytes=1024, token_cache_bindings=[(tiny_shard, tiny_shard)],
-        ))
 
 
 def test_sequential_cache_retains_batches_and_evicts(tiny_shard):

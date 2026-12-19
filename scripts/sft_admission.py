@@ -137,6 +137,16 @@ class PreparedExamples:
                 or type(cropped) is not int or cropped < 0):
             raise ValueError("Invalid SFT admission tokens or supervision")
 
+    def worker_reader(self):
+        """Open a thread-local read-only handle on the previously verified file."""
+        from copy import copy
+        _reject_sidecars(self.path)
+        if _file_identity(self.path) != self.identity:
+            raise ValueError("SFT admission cache changed before prefetch")
+        reader = copy(self)
+        reader.connection = sqlite3.connect(self.path.as_uri() + "?mode=ro&immutable=1", uri=True)
+        return reader
+
     def get(self, index):
         _reject_sidecars(self.path)
         if _file_identity(self.path) != self.identity:

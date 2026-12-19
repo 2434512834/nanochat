@@ -58,37 +58,42 @@ def _dw(X, DY, DW, Ends, E: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     tl.store(out + n[:, None] * K + k[None, :], acc)
 
 
-def _apply(x, weights, ends, transpose):
+def _apply(x, weights, ends, transpose, tile=None):
     n = weights[0].shape[int(transpose)]
     y = x.new_empty((len(x), n))
-    grid = ((triton.cdiv(len(x), 64) + len(weights) - 1) * (n // 64),)
-    _linear[grid](x, weights, y, ends, len(weights), n, x.size(1), transpose, 64, 64, 32)
+    bm, bn = tile or (64, 64)
+    if n % bn:
+        raise ValueError("Incompatible grouped linear output tile")
+    grid = ((triton.cdiv(len(x), bm) + len(weights) - 1) * (n // bn),)
+    options = {} if (bm, bn) == (64, 64) else dict(num_warps=8 if bm * bn == 16384 else 4, num_stages=2)
+    _linear[grid](x, weights, y, ends, len(weights), n, x.size(1), transpose, bm, bn, 32, **options)
     return y
 
 
 class GroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, ends, *weights):
+    def forward(ctx, x, ends, tile, *weights):
+        ctx.tile = tile
         ctx.save_for_backward(x, ends, *weights)
-        return _apply(x, weights, ends, False)
+        return _apply(x, weights, ends, False, tile)
 
     @staticmethod
     def backward(ctx, dy):
         x, ends, *weights = ctx.saved_tensors
         dy = dy.contiguous()
-        dx = _apply(dy, tuple(weights), ends, True)
+        dx = _apply(dy, tuple(weights), ends, True, ctx.tile)
         dw = tuple(torch.empty_like(w) for w in weights)
         n, k = weights[0].shape
         _dw[(n // 64 * (k // 64), len(weights))](x, dy, dw, ends, len(weights), n, k, 64, 32)
-        return dx, None, *dw
+        return dx, None, None, *dw
 
 
-def grouped_dispatch(experts, tokens, counts, fused=False):
+def grouped_dispatch(experts, tokens, counts, fused=False, tile=None):
     ends = counts.cumsum(0)
 
     def project(x, name):
         weights = [getattr(expert, name).weight.to(x.dtype) for expert in experts]
-        return GroupedLinear.apply(x, ends, *weights)
+        return GroupedLinear.apply(x, ends, tile, *weights)
 
     with torch.cuda.device(tokens.device):
         value = project(tokens, "c_fc")

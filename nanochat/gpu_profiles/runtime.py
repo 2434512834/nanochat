@@ -1,0 +1,19 @@
+"""Assemble the selected training policy without adding model parameters."""
+import torch
+
+from . import execution, loss, moe, policy
+
+
+def configure(model, args, device, distributed, profile):
+    args, switches = policy.resolve(args, profile, model.config.experts)
+    report = dict(profile=profile.name if profile else "generic", switches=switches,
+                  family=profile.family if profile else None,
+                  purpose=profile.purpose if profile else None,
+                  device=torch.cuda.get_device_name(device) if device.type == "cuda" else device.type,
+                  attention=model.attention_backend, dtype=str(model.compute_dtype),
+                  microbatch=args.device_batch_size, fp8=args.fp8,
+                  recompute=args.recompute, loss_chunk_size=model.loss_chunk_size)
+    report["fused_ce"] = loss.configure(model, args, device)
+    report.update(moe.configure(model, args, profile, device, distributed))
+    report.update(execution.configure(model, args, device, distributed))
+    return report

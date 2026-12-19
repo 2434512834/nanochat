@@ -13,6 +13,7 @@ ORDER = ("knowledge", "math", "code", "logic", "instructions", "long", "fusion")
 def compile_plan(spec, root):
     if [s["name"] for s in spec["stages"]] != list(ORDER):
         raise ValueError(f"Expected stages in order {ORDER}")
+    root.mkdir(parents=True, exist_ok=True)
     stages = []
     for stage in spec["stages"]:
         name = stage["name"]

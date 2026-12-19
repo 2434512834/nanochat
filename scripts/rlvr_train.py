@@ -37,11 +37,11 @@ def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=Fals
 
 def backward_group(model, group, device, scale):
     # One update per sampled group, no stale-policy reuse. Free each graph immediately.
-    for (ids, labels), advantage in group:
-        if not advantage:
-            continue
-        logits = model(torch.tensor([ids], device=device))
-        loss = -completion_logps(logits, torch.tensor([labels], device=device)).sum() * advantage
+    from nanochat.stage_prefetch import batches, pair_tensors
+    source = ((adv, pair_tensors([seq])[0]) for seq, adv in group if adv)
+    for advantage, (inputs, targets) in batches(source, device):
+        logits = model(inputs)
+        loss = -completion_logps(logits, targets).sum() * advantage
         if not torch.isfinite(loss):
             raise ValueError("Nonfinite policy loss")
         (loss * (scale / len(group))).backward()

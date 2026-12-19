@@ -33,6 +33,7 @@ class SparseExperts(nn.Module):
         self.experts = nn.ModuleList(make_ffn(routed) for _ in range(config.experts))
         self.shared = make_ffn(config) if config.shared_expert else None
         self.k = config.expert_top_k
+        self.gemm_tile = None
         self.fused = os.getenv("NANOCHAT_MOE_FUSED", "1") != "0"
         self.grouped = (os.getenv("NANOCHAT_MOE_GROUPED", "1") != "0"
                         and find_spec("triton") is not None and 1 < config.experts <= 16
@@ -92,13 +93,19 @@ class SparseExperts(nn.Module):
         sorted_tokens = self.down(flat).index_select(0, rows)
         fused = False
         if self.sharded or (getattr(self, "cross_rank", False) and torch.is_grad_enabled()):
+            if self.training and getattr(self, "require_grouped", False):
+                raise RuntimeError("--grouped-gemm=on cannot use cross-rank dispatch")
             output = dispatch_ranks(self.experts, sorted_tokens, counts)
         elif self._can_group(sorted_tokens):
             from .grouped_linear import grouped_dispatch
             fused = (self.fused and self.k <= 2 and sorted_tokens.size(1) <= 8192
                      and result is None and weights.is_contiguous())
-            output = grouped_dispatch(self.experts, sorted_tokens, counts, fused)
+            if getattr(self, "require_fusion", False) and not fused:
+                raise RuntimeError("--moe-fusion=on cannot use unfused expert combination")
+            output = grouped_dispatch(self.experts, sorted_tokens, counts, fused, self.gemm_tile)
         else:
+            if self.training and getattr(self, "require_grouped", False):
+                raise RuntimeError("--grouped-gemm=on cannot fall back to local dispatch")
             output = local_dispatch(self.experts, sorted_tokens, counts.tolist())
         if fused:
             from .moe_fusion import Combine
@@ -146,12 +153,21 @@ def dispatch_ranks(experts, tokens, counts):
     buf = tokens.new_empty(sum(recv), tokens.size(1))
     remote = all_to_all_single(buf, tokens, recv, send)
     # Source-major segments -> expert-major batches -> source-major segments.
-    ids = torch.arange(width, device=tokens.device).repeat(world).repeat_interleave(incoming, output_size=sum(recv))
-    perm = ids.argsort(stable=True)
     local = experts if len(experts) == width else experts[rank*width:(rank+1)*width]
-    output = local_dispatch(local, remote[perm], sizes)
-    inverse = torch.empty_like(perm).scatter_(0, perm, torch.arange(perm.numel(), device=perm.device))
-    return all_to_all_single(torch.empty_like(tokens), output[inverse].contiguous(), send, recv)
+    if width == 1 or world == 1:
+        output = local_dispatch(local, remote, sizes)
+    else:
+        # Each source already sorted its routes. Translate whole segment offsets
+        # using prefix sums instead of sorting one expert id per received token.
+        packed = by_source.T.contiguous().view(-1)
+        ends = packed.cumsum(0).view(width, world).T.reshape(-1)
+        offsets = ends - incoming.cumsum(0)
+        positions = torch.arange(sum(recv), device=tokens.device)
+        inverse = positions + offsets.repeat_interleave(incoming, output_size=sum(recv))
+        perm = torch.empty_like(inverse).scatter_(0, inverse, positions)
+        grouped = local_dispatch(local, remote.index_select(0, perm), sizes)
+        output = grouped.index_select(0, inverse)
+    return all_to_all_single(torch.empty_like(tokens), output.contiguous(), send, recv)
 
 
 @torch.no_grad()

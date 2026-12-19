@@ -16,9 +16,12 @@ def evaluate_stage(
     total_loss, correct, count = 0.0, 0.0, 0
     by_verifier = {}
     by_domain = {}
+    if mode == "rlvr":
+        from nanochat.training_routes.parallel import rollout_model
+        policy = rollout_model(model)
     for example in examples:
         if mode == "rlvr":
-            hit = rollout(model, tokenizer, example, None, limit, args, evaluate=True)
+            hit = rollout(policy, tokenizer, example, None, limit, args, evaluate=True)
             correct += hit
             totals = by_verifier.setdefault(tasks[prompt(example)][0], [0, 0])
             totals[0] += hit

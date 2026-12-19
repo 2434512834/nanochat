@@ -4,18 +4,27 @@
 
 Conversion defaults to `duplicate_policy: audit`. Use `duplicate_policy: error_cross_split` to stop publication when normalized text occurs in multiple splits of a dataset. Repeats within one split remain in the output.
 
-Base training defaults to no decoded text cache. The experimental `--row-group-cache-mib 64` option budgets approximately 64 MiB of decoded text per rank. It cannot be combined with `--token-cache-dir`. Resume inherits the saved budget and starts with an empty cache. Cache counters are local to the loader lifetime and summed across ranks for logging.
+Base training defaults to no decoded text cache. The experimental `--row-group-cache-mib 64` option budgets approximately 64 MiB of decoded text per rank. Resume inherits the saved budget and starts with an empty cache. Cache counters are local to the loader lifetime and summed across ranks for logging.
 
-## Optional Base token cache
+## Base training prefetch
 
-Base uses online encoding by default. To reuse precomputed IDs, build and verify a cache with the tokenizer snapshot that will be used for training.
+Linux CUDA training enables CPU prefetch automatically when eventfd is available.
+Use `--no-prefetch` for synchronous loading or `--prefetch` for an explicit request.
+Validation keeps its finite loader. Each local rank has one CPU worker. It tokenizes
+and packs original Parquet documents into an anonymous shared-memory byte ring.
+The combined ring capacity is 80% of the lower of visible RAM and the cgroup limit.
+Pages are populated on demand, so training starts after the first batch. The producer
+checks available memory every 32 batches. Below 20% free it drains outstanding
+records before reclaiming pages and limits production to one outstanding batch.
+Leave room for the training process, other jobs, and per-worker allocations outside
+the ring. CUDA uses a dedicated copy stream and pinned staging tensors.
 
-```bash
-.venv/bin/python -m data.cli token-cache-build --dataset-dir "$DATASET" --tokenizer-dir "$TOKENIZER" --output-dir "$CACHE"
-.venv/bin/python -m data.cli token-cache-verify --dataset-dir "$DATASET" --tokenizer-dir "$TOKENIZER" --cache-dir "$CACHE"
-```
-
-Pass `--dataset-path "$DATASET" --token-cache-dir "$CACHE"` to Base training. Repeat both options in matching order for multiple datasets. Keep the original dataset and cache available at their recorded paths for resume. Changed source bytes, tokenizer bindings or cache contents fail verification. Character limits require online text. SFT continues to render structured messages and supervision masks separately.
+Checkpoints store the consumer's next unconsumed batch replay state, including
+document references and partial offsets. Prefetched records are disposable.
+Resume uses the original unchanged dataset and checkpoint tokenizer to regenerate
+the same batches. A hard kill can only resume from the last published checkpoint.
+Historical offline-cache bindings are retained solely as identity metadata on
+resume when the original source manifests match. No offline cache files are read.
 
 Tokenizer sampling policy v2 uses the smaller of the document cap and remaining source/global budgets before choosing a random window. Retraining can produce a different vocabulary. Use the original bound snapshot when resuming existing runs.
 

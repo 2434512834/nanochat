@@ -27,23 +27,12 @@ config={"datasets":[dict(name="lccc",path="source",row_group_size=1024,split_fil
 convert_datasets(config,r,r/"converted")
 PY
 python -m scripts.tok_train --dataset-path "$NANOCHAT_BASE_DIR/converted/lccc" --max-chars=3000000 --vocab-size=8192 > "$NANOCHAT_BASE_DIR/tok.log" 2>&1 || { tail -6 "$NANOCHAT_BASE_DIR/tok.log"; exit 1; }
-python - <<'PY'
-import time,pathlib,os
-from nanochat.tokenizer import get_tokenizer
-from data.parquet.token_cache import build_token_cache
-r=pathlib.Path(os.environ["NANOCHAT_BASE_DIR"])
-t=time.time()
-build_token_cache(r/"converted/lccc",r/"cache",get_tokenizer())
-elapsed=time.time()-t
-print("cache",elapsed)
-(r/"build_seconds.txt").write_text(str(elapsed))
-PY
 r=$NANOCHAT_BASE_DIR
 function trial {
  export BENCH_STATS="$r/$1.json" TRANSFER=$2 MUON_STEPS=$3
  name=$1; n=$4; shift 4
  echo "$name"
- python -m scripts.bench_lccc_pipeline --device-type=cuda --attention-backend=sdpa --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=$n --timing-warmup-steps=50 --eval-every=1500 --eval-tokens=131072 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$name" --dataset-path="${dataset:-$r/converted/lccc}" "$@" >"$r/$name.log" 2>&1 || { grep -E "Error|Exception" "$r/$name.log" | cut -c1-200; exit 1; }
+ python -m scripts.bench_lccc_pipeline --no-prefetch --device-type=cuda --attention-backend=sdpa --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=$n --timing-warmup-steps=50 --eval-every=1500 --eval-tokens=131072 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$name" --dataset-path="${dataset:-$r/converted/lccc}" "$@" >"$r/$name.log" 2>&1 || { grep -E "Error|Exception" "$r/$name.log" | cut -c1-200; exit 1; }
  grep -E 'Run steady|Validation bpb' "$r/$name.log" | tail -2
 }
 mkdir "$r/full" "$r/code"
@@ -51,15 +40,13 @@ cp -r "$SOURCE"/{train,val} "$r/full/"
 cp -r scripts nanochat data tasks eval pyproject.toml "$r/code/"
 cd "$r/code"
 trial fixedraw default 5 1500
-trial fixedids default 5 1500 --token-cache-dir="$r/cache"
-trial fixedthree default 3 1500 --token-cache-dir="$r/cache"
+trial fixedthree default 3 1500
 trial fixedahead prefetch 5 1500
 trial fixedasync async 5 1500
 trial fixedtext default 5 1500 --row-group-cache-mib=128
 dataset="$r/full"
 trial sustained default 5 6000
 unset dataset
-trial repeatids default 5 1500 --token-cache-dir="$r/cache"
 trial repeatraw default 5 1500
 python - <<'PY'
 import os,time,random,statistics,json

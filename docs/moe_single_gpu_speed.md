@@ -54,19 +54,19 @@ token 的激活 FFN 宽度均为 2048。其余配置改变了计算量，需另�
 | ce | 在 fused 或 dense 上融合 softcap、交叉熵及梯度缩放 |
 | graph | 在 ce 上用 CUDA Graph 回放整个固定形状训练步，包括更新参数和输入拷贝 |
 
-训练时在构建模型前设置环境变量。测速脚本会覆盖这些开关以便逐项比较。
+以上为历史实验。当前 BASE 使用[型号文件及严格开关](gpu_profiles.md)，测速脚本单独设置各实验的开关。
 
-- NANOCHAT_MOE_GROUPED=0 关闭分组计算。默认启用，要求同卡、2 至 16 个专家、
+- `--grouped-gemm off` 关闭分组计算。启用时要求同卡、2 至 16 个专家、
   64 对齐、标准线性层、FP16 或 BF16，且 CUDA 计算能力至少 8.0。
-- NANOCHAT_MOE_FUSED=0 关闭额外融合。默认对没有共享专家的 Top-1/2 启用，
+- `--moe-fusion off` 关闭额外融合。启用时要求没有共享专家且使用 Top-1/2，
   专家输入宽度不超过 8192。输出按原始 token 顺序聚合，保留所有路由。
-- NANOCHAT_FUSED_CE=0 关闭默认融合损失。要求 CUDA、Triton 和同设备 int64 标签。
+- `--fused-ce off` 关闭融合损失。启用时要求 CUDA、Triton 和同设备 int64 标签。
   支持词表填充、-1 忽略标签、分块、路由辅助训练及 MTP。词表超过 16384 时分块扫描词表。
-  单次投影有效 logits 元素数须小于 2^31。稀疏监督专用路径保留原有实现。
-- NANOCHAT_CUDA_GRAPH=0 可在 scripts.base_train 的 full 和 chunked 模式下关闭自动图捕获。
+  单次投影有效 logits 元素数须小于 2^31。稀疏监督专用路径需要关闭融合损失。
+- `--cuda-graph off --compile-projection off --compile-rmsnorm off` 关闭图捕获和局部编译。
   单卡 FA2/SDPA MHA、GQA 默认预热三个微批次，随后捕获前向和反向。
-  FP8、分布式、持续学习和无法分组的 MoE 保留 torch.compile 路径。
-  变长 FA2 的边界计算留在图外，超过捕获容量的批次单独按常规方式执行。
+  FP8、分布式、持续学习和无法分组的 MoE 需显式关闭图捕获和局部编译。
+  变长 FA2 的边界计算留在图外，严格开启时超过捕获容量的批次会报错。
   优化器、学习率调度和路由统计汇总在图外。显式 merged-graph 模式必须允许图捕获。
   基准脚本中的 graph 还捕获了固定参数的 AdamW 更新，不能直接推算正式训练吞吐。
 

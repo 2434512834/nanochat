@@ -1,0 +1,68 @@
+{
+  "experiment": "WSL workflow validation only",
+  "repository": {
+    "files": 2306,
+    "headers": 2304,
+    "toolchain": [
+      "CMake",
+      "Ninja",
+      "C++",
+      "CTest"
+    ],
+    "passed": true
+  },
+  "scaling": {
+    "interrupted_at": 11,
+    "completed_steps": 38,
+    "checkpoint_id": "9d2832e4f6c445c4ad1997efbe32f1f6",
+    "resumed_bpb": 3.696190758806153,
+    "continuous_bpb": 3.696190758806153,
+    "identical_state_entries": 21,
+    "formal_trials_completed": 0
+  },
+  "development_probes": {
+    "validation_loss": {
+      "checkpoint_id": "56f12b4221044afb93e622d2660405f5",
+      "score": 5.483800864045334,
+      "total": 512,
+      "scope": "probe only"
+    },
+    "bpb": {
+      "checkpoint_id": "56f12b4221044afb93e622d2660405f5",
+      "score": 3.1173198249476908,
+      "total": 512,
+      "scope": "probe only"
+    },
+    "ceval": {
+      "checkpoint_id": "56f12b4221044afb93e622d2660405f5",
+      "score": 0.0,
+      "total": 1344,
+      "scope": "probe only"
+    },
+    "cmmlu": null,
+    "mmlu_pro": null,
+    "gsm8k": {
+      "checkpoint_id": "56f12b4221044afb93e622d2660405f5",
+      "score": 0.0,
+      "total": 200,
+      "scope": "probe only"
+    },
+    "math": null,
+    "aime": null,
+    "gpqa_diamond": null,
+    "bbh": null,
+    "humaneval": null,
+    "mbpp": null,
+    "livecodebench": null,
+    "swe_bench_verified": null,
+    "ifeval": null,
+    "longbench": null,
+    "ruler": null,
+    "bfcl": null,
+    "terminal_bench": null,
+    "fact_qa": null,
+    "unanswerable": null,
+    "zh_multiturn": null
+  },
+  "formal_matrix_completed": false
+}

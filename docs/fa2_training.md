@@ -4,8 +4,8 @@
 
 | --fa2-mode | 前向 | 反向 | 运行方式 |
 |---|---|---|---|
-| full（默认） | 整段 FA2，独立文档使用变长 FA2 | 整段 | 兼容单卡默认 CUDA Graph，否则 torch.compile |
-| chunked | 每段查询可访问完整历史 KV | 分段累积 | 兼容单卡默认 CUDA Graph，否则 torch.compile |
+| full（默认） | 整段 FA2，独立文档使用变长 FA2 | 整段 | 按[显卡配置](gpu_profiles.md)严格执行 |
+| chunked | 每段查询可访问完整历史 KV | 分段累积 | 按显卡配置严格执行 |
 | merged-graph | 分段后合并输出和 softmax 统计量 | 一次整段 FA2 | CUDA Graphs |
 
 新建 CUDA BF16/FP16 的 MHA、GQA、MLA 训练默认使用 FA2。显式指定的 `--attention-backend` 或环境变量 `NANOCHAT_TRAIN_ATTENTION_BACKEND` 优先。CPU、FP32 和使用专用稀疏或递归注意力的模型默认选择 SDPA 后端。已有训练从检查点继承模式和分段大小。

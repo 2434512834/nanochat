@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from . import database, sandbox
 
 TOOLS = {"list", "read", "write", "edit", "move", "delete", "python", "test",
-         "stats", "document", "search", "sql", "project_test"}
+         "stats", "document", "search", "sql", "project_test", "repo_test"}
 
 
 def path(value):
@@ -19,10 +19,10 @@ def path(value):
     return value
 
 
-def check_files(files):
-    if (not isinstance(files, dict) or len(files) > 128 or
-            any(not isinstance(v, str) or len(v) > 65536 for v in files.values())
-            or sum(map(len, files.values())) > 262144):
+def check_files(files, *, repository=False):
+    if (not isinstance(files, dict) or len(files) > (2048 if repository else 128) or
+            any(not isinstance(v, str) or len(v) > (524288 if repository else 65536) for v in files.values())
+            or sum(map(len, files.values())) > (8388608 if repository else 262144)):
         raise ValueError("File quota exceeded")
     for name in files:
         path(name)
@@ -38,7 +38,9 @@ def page(a, items):
 class Workspace:
     def __init__(self, env):
         self.files = dict(env.get("files", {}))
-        check_files(self.files)
+        self.build = env.get("build")
+        self.editable = set(env.get("editable", []))
+        check_files(self.files, repository=self.build is not None)
         self.documents = {k:v.splitlines() for k,v in env.get("documents", {}).items()}
         self.tables = env.get("tables", {})
         self.public = env.get("public_tests", {})
@@ -58,18 +60,42 @@ class Workspace:
         return dict(passed=True, count=len(tests)) if feedback else True
 
     def handle(self, tool, a):
+        if tool == "repo_test":
+            from .repository import build
+            return build(self.files, self.build)
         if tool == "project_test":
             return self.project(self.public["project"], feedback=True)
         if tool == "list":
+            if self.build and self.build.get("bundle"):
+                from .repository import bundle_mount
+                from pathlib import Path
+                fixed = Path(bundle_mount(self.build,self.files)[1])/"project"
+                prefix = a.get("prefix","")
+                names = set(self.files)
+                names.update(p.relative_to(fixed).as_posix() for p in fixed.rglob("*") if p.is_file())
+                return page(a,sorted(name for name in names if name.startswith(prefix)))
             return sorted(self.files)
         if tool in {"read", "write", "edit", "move", "delete", "python", "test"}:
             name = path(a["path"])
             if tool == "read":
+                if name not in self.files and self.build and self.build.get("bundle"):
+                    from .repository import bundle_mount
+                    from pathlib import Path
+                    source = Path(bundle_mount(self.build,self.files)[1])/"project"/name
+                    if not source.is_file() or source.stat().st_size > 2097152:
+                        raise ValueError("Missing or oversized repository source")
+                    try:
+                        return page(a,source.read_text(encoding="utf8").splitlines())
+                    except UnicodeDecodeError:
+                        raise ValueError("Expected a UTF-8 source file") from None
                 return page(a, self.files[name].splitlines())
             if tool == "python":
                 return sandbox.run_function(self.files[name], a["function"], a.get("args", []))
             if tool == "test":
                 return sandbox.run_tests(self.files[name], self.public[name], feedback=True)
+            if self.build is not None and (name not in self.editable or
+                    (tool == "move" and path(a["to"]) not in self.editable)):
+                raise ValueError("Read-only repository file")
             updated = self.files.copy()
             if tool == "write":
                 updated[name] = a["text"]
@@ -85,7 +111,7 @@ class Workspace:
                 updated[dest] = updated.pop(name)
             else:
                 del updated[name]
-            check_files(updated)
+            check_files(updated, repository=self.build is not None)
             self.files = updated
             return dict(changed=name)
         if tool == "stats":

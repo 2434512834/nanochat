@@ -22,15 +22,26 @@ def validate_interactive(verifier, steps, env):
         tools, goal = env["tools"], env["goal"]
         if not isinstance(tools, list) or not tools or set(tools) - TOOLS or "transitions" in env:
             raise ValueError("Invalid tool set")
-        if (not isinstance(goal,dict) or goal.keys() - {"answer","files","absent","tests","required","evidence","project"}
-                or not ("answer" in goal or goal.get("files") or goal.get("project") or goal.get("tests") or goal.get("absent"))):
+        if (not isinstance(goal,dict) or goal.keys() - {"answer","files","absent","tests","required","evidence","project","build"}
+                or not ("answer" in goal or goal.get("files") or goal.get("project") or goal.get("tests") or goal.get("absent") or goal.get("build"))):
             raise ValueError("Specify an independently checkable goal")
         if set(goal.get("required", [])) - set(tools):
             raise ValueError("Required tools must be enabled")
+        if "repo_test" in tools or "build" in goal or "build" in env:
+            from .repository import command
+            if ("repo_test" not in tools or not env.get("editable")
+                    or not set(env["editable"]) <= env["files"].keys()
+                    or not isinstance(goal.get("build", {}).get("expected"), str)
+                    or not goal["build"]["expected"].strip()):
+                raise ValueError("Missing editable files or hidden repository checks")
+            if env["build"].get("bundle") != goal["build"].get("bundle"):
+                raise ValueError("Public and hidden builds must share the same dependencies")
+            command(env["build"])
+            command(goal["build"])
         check_files(goal.get("files", {}))
         for name in [*goal.get("absent", []), *goal.get("tests", {})]:
             path(name)
-        if {"python","test","sql","project_test"}.intersection(tools) or goal.get("tests") or goal.get("project"):
+        if {"python","test","sql","project_test","repo_test"}.intersection(tools) or goal.get("tests") or goal.get("project"):
             check_runtime()
         return
     if env["initial"] == env["goal"]:
@@ -53,6 +64,7 @@ class Session:
         self.state = env.get("initial")
         self.used = set()
         self.project_green = False
+        self.build_green = False
         self.evidence = set()
         self.remaining = env.get("max_steps",64)
         self.done = self.passed = False
@@ -74,6 +86,10 @@ class Session:
                 return False
         if "project_test" in goal.get("required", []) and not self.project_green:
             return False
+        if "build" in goal:
+            from .repository import build
+            if not self.build_green or not build(space.files, goal["build"])["passed"]:
+                return False
         if "project" in goal and not space.project(goal["project"]):
             return False
         return all(k in space.files and passes(space.files[k],suite)
@@ -104,6 +120,9 @@ class Session:
             result = self.workspace.handle(tool,action)
             if tool in {"edit","write","move","delete"}:
                 self.project_green = False
+                self.build_green = False
+            elif tool == "repo_test":
+                self.build_green = result["passed"]
             elif tool == "project_test":
                 self.project_green = result["passed"]
             observation = json.dumps({"ok":True,"result":result},ensure_ascii=False,allow_nan=False)

@@ -6,6 +6,7 @@ identical. In epoch mode each index belongs to exactly one rank and is fetched
 once; the packing buffer never reads into the next epoch.
 """
 
+from contextlib import nullcontext
 from collections import Counter
 from copy import copy
 from dataclasses import dataclass
@@ -370,6 +371,59 @@ class PackedBatch:
     item_target_counts: tuple[int, ...]
     document_ids: list[list[int]]
     region_ids: list[list[int]]
+
+
+def training_batches(packer, device, *, isolate, track_regions, region=nullcontext):
+    """Pack speculatively, committing only the state of a consumed batch."""
+    from nanochat.stage_prefetch import batches
+
+    def prepare():
+        producer = copy(packer)
+        producer.buffer = list(packer.buffer)
+        store = producer.prepared_examples
+        if store is not None:
+            producer.prepared_examples = store.worker_reader()
+        try:
+            while True:
+                # Counters may grow with corpus size. Send only this batch's changes.
+                producer.read_counts = Counter()
+                producer.packed_counts = Counter()
+                producer.rejected = Counter()
+                producer.rejection_records = []
+                packed = next(producer, None)
+                snapshot = copy(producer)
+                snapshot.buffer = list(producer.buffer)
+                if packed is None:
+                    # The tail may contain only rejected conversations.
+                    yield (snapshot, None), None
+                    return
+                ids = torch.tensor(packed.rows, dtype=torch.long)
+                targets = ids[:, 1:].contiguous().clone()
+                targets.masked_fill_(~torch.tensor(packed.masks, dtype=torch.bool)[:, 1:], -1)
+                docs = torch.tensor(packed.document_ids, dtype=torch.int32)[:, :-1].contiguous() if isolate else None
+                regions = torch.tensor(packed.region_ids, dtype=torch.long)[:, 1:].contiguous() if track_regions else None
+                exposures = tuple(zip(packed.epoch_ids, packed.item_ids, packed.item_target_counts))
+                yield (snapshot, exposures), (ids[:, :-1].int().contiguous(), targets, docs, regions)
+        finally:
+            if store is not None:
+                producer.prepared_examples.close()
+
+    stream = batches(prepare(), device, region=region)
+    try:
+        for (snapshot, exposures), tensors in stream:
+            for key, value in vars(snapshot).items():
+                if key in ("read_counts", "packed_counts", "rejected"):
+                    getattr(packer, key).update(value)
+                elif key == "rejection_records":
+                    packer.rejection_records.extend(value)
+                elif key != "prepared_examples":
+                    setattr(packer, key, value)
+            if tensors is None:
+                return
+            inputs, targets, docs, regions = tensors
+            yield inputs, targets, exposures, docs, regions
+    finally:
+        stream.close()
 
 
 class ConversationPacker:

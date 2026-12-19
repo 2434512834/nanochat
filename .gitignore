@@ -11,3 +11,11 @@ eval_bundle/
 # Local setup
 CLAUDE.md
 wandb/
+
+# Local training data and pilot checkpoints
+/data/base/
+/data/dialogue/
+/data/mid/
+/outputs/scale-pilot/
+/data/mid_reviewed/
+/data/mid_specialist/

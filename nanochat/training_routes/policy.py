@@ -69,9 +69,12 @@ def choose_difficulty(dataset, rng, tasks, update, args, cache):
 
 def token_logps(model, example, device):
     ids, labels = example
-    targets = torch.tensor(labels, device=device)
+    if torch.is_tensor(ids):
+        inputs, targets = ids, labels.squeeze(0)
+    else:
+        inputs, targets = torch.tensor([ids], device=device), torch.tensor(labels, device=device)
     mask = targets != -100
-    logits = model(torch.tensor([ids], device=device))[0][mask].float()
+    logits = model(inputs)[0][mask].float()
     return -F.cross_entropy(logits, targets[mask], reduction="none")
 
 
@@ -151,6 +154,15 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     else:
         norms = scales([g[:3] for g in groups], group, device) if args.normalize_tasks else {}
     records = []
+    ep = getattr(model, "expert_parallel", False)
+    padding = 0
+    if ep:
+        # Every rank must participate in the same number of expert exchanges
+        # even if all its sampled groups received constant rewards.
+        local = len(groups) * args.group_size
+        peak = torch.tensor(local, device=device)
+        dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+        padding = int(peak.item()) - local
     hits = 0
     for task, seqs, rewards, lengths, verified in groups:
         hits += verified
@@ -165,6 +177,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 old = token_logps(model, seq, device) if args.policy_epochs > 1 else None
                 ref = token_logps(reference, seq, device) if beta else None
             records.append((seq,adv,old,ref,task))
+    if padding and args.policy_epochs > 1:
+        with torch.no_grad():
+            for _ in range(padding):
+                token_logps(model, ([0], [0]), device)
     tokens = group.total(sum(sum(t != -100 for t in seq[1]) for seq,*_ in records))
     mode = "token" if args.advantage == "dapo" else args.length_mode
     denominator = tokens if mode == "token" else active*args.group_size
@@ -173,7 +189,12 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         kl_sum = torch.zeros((), device=device, dtype=torch.float64)
         if joint and beta:
             by_task = {n:[torch.zeros_like(kl_sum),0] for n in joint.names}
-        for seq, adv, old, ref, task in records:
+        from nanochat.stage_prefetch import batches, pair_tensors
+        # Only stage the current policy's sampled trajectories. Old and reference
+        # log probabilities already live on the device and stay outside the queue.
+        source = ((index, pair_tensors([record[0]])[0]) for index, record in enumerate(records))
+        for index, seq in batches(source, device):
+            _, adv, old, ref, task = records[index]
             logps = token_logps(model, seq, device)
             objective = clipped(logps, old if old is not None else logps.detach(), adv,
                                 args.clip_low, args.clip_high)
@@ -189,6 +210,12 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if not torch.isfinite(loss):
                 raise ValueError("Nonfinite policy loss")
             (loss / denominator).backward()
+        if padding:
+            # Do not count placeholder routes in adaptive bias updates.
+            from .continual import evaluating
+            with evaluating(model):
+                for _ in range(padding):
+                    (token_logps(model, ([0], [0]), device).sum() * 0.).backward()
         if group.size > 1:
             dist.all_reduce(kl_sum)
             for p in model.parameters():
@@ -204,7 +231,11 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if continual:
                 continual.mix(divisor=group.size)
             group.sync_gradients(model)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            if ep:
+                from .parallel import clip_expert_gradients
+                clip_expert_gradients(model, 1.)
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             if continual:
                 continual.step(optimizer)
             else:
@@ -212,4 +243,4 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     return beta, dict(active_groups=active, sampled_groups=group.total(attempts),
                       active_verified_fraction=group.total(hits)/(active*args.group_size),
                       kl=observed, policy_tokens=tokens,
-                      **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if sampler else "local"} if joint else {"kl_coef":beta}))
+                      **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if getattr(args,"rollout_queue","") else "local"} if joint else {"kl_coef":beta}))
