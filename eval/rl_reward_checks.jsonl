@@ -1,0 +1,23 @@
+{"id":"plain","reference":"#### 1200","response":"#### 1200","expected":1}
+{"id":"grouped","reference":"#### 1200","response":"Solution\n#### 1,200.00","expected":1}
+{"id":"spaces","reference":"#### 1200","response":"  ####\t1200.0 \n","expected":1}
+{"id":"wrong","reference":"#### 1200","response":"#### 1201","expected":0}
+{"id":"empty","reference":"#### 1200","response":"","expected":0}
+{"id":"unmarked","reference":"#### 1200","response":"1200","expected":0}
+{"id":"duplicate","reference":"#### 1200","response":"#### 1200\n#### 1200","expected":0}
+{"id":"inline-conflict","reference":"#### 10","response":"Earlier #### 11\n#### 10","expected":0}
+{"id":"contradiction","reference":"#### 1200","response":"#### 1200\n#### 3","expected":0}
+{"id":"last-correct","reference":"#### 1200","response":"#### 2\n#### 1200","expected":0}
+{"id":"trailing","reference":"#### 1200","response":"#### 1200\nActually 0","expected":0}
+{"id":"suffix","reference":"#### 1200","response":"#### 1200 dollars","expected":0}
+{"id":"exponent","reference":"#### 1200","response":"#### 1.2e3","expected":0}
+{"id":"comma","reference":"#### 1200","response":"#### 12,00","expected":0}
+{"id":"nan","reference":"#### 1200","response":"#### NaN","expected":0}
+{"id":"inf","reference":"#### 1200","response":"#### Infinity","expected":0}
+{"id":"fraction","reference":"#### 1200","response":"#### 1200/1","expected":0}
+{"id":"quoted","reference":"#### 1200","response":"\"#### 1200\"","expected":0}
+{"id":"unicode","reference":"#### 1200","response":"#### １２００","expected":0}
+{"id":"fence","reference":"#### 1200","response":"```\n#### 1200\n```","expected":0}
+{"id":"negative","reference":"#### -0.25","response":"#### -0.250","expected":1}
+{"id":"bad-reference","reference":"no final number","response":"#### 0","expected":"invalid_reference"}
+{"id":"broken-reference","reference":"#### 1\n#### 0","response":"","expected":"invalid_reference"}

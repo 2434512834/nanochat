@@ -11,7 +11,9 @@ import sys
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import _verify_candidate_checkpoint, find_last_step
-from nanochat.fixed_eval import sha256_file, load_suite
+from eval.promotion import GateRejected, enforce_gates, evaluate_dev
+from eval import capabilities
+from eval.fixed_scoring import sha256_file, load_suite
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
 
 
@@ -35,6 +37,17 @@ def read_manifest(path):
     directories = {Path(source["dir"]).resolve()}
     names = set()
     for stage in stages:
+        if stage["mode"] in ("agent", "joint"):
+            flags = ["--verifier=mixed"]
+            if stage["mode"] == "agent":
+                flags.append("--require-agent-steps")
+            elif "--task" not in stage.get("args", []):
+                raise ValueError("Joint training requires extra --task datasets")
+            stage["args"] = flags + stage.get("args", [])
+            stage["mode"] = "rlvr"
+        workers = stage.get("processes", 1)
+        if type(workers) is not int or workers < 1:
+            raise ValueError("processes must be a positive integer")
         if stage["mode"] not in ENTRY_POINTS or type(stage["steps"]) is not int or stage["steps"] < 1:
             raise ValueError("Expected a supported stage mode and positive step count")
         output = Path(stage["output_dir"]).resolve()
@@ -92,22 +105,6 @@ def read_manifest(path):
     return source, stages
 
 
-def enforce_gates(name, training, gates):
-    for gate in gates:
-        split, metric, op, limit = (gate[key] for key in ("split", "metric", "op", "value"))
-        value = (training.get("after") or {}).get(split, {}).get(metric)
-        if type(value) not in (float, int) or not math.isfinite(value):
-            raise ValueError(f"{name} did not report {split}.{metric}")
-        if op == "max_increase":
-            baseline = training.get("before", {}).get(split, {}).get(metric)
-            if type(baseline) not in (float, int) or not math.isfinite(baseline):
-                raise ValueError(f"{name} did not report a baseline for {split}.{metric}")
-            value -= baseline
-        passed = value >= limit if op == "min" else value <= limit
-        if not passed:
-            raise ValueError(f"{name} failed gate {split}.{metric} ({op} {limit}, observed {value:.6g})")
-
-
 def verify_teachers(record):
     references = list(record["settings"].get("extra_teachers", []))
     if record.get("reference") is not None:
@@ -125,37 +122,34 @@ def verify_teachers(record):
             raise ValueError(f"Teacher/reference checkpoint changed at {directory}, step {step}")
 
 
-def evaluate_dev(gate, directory, step, checkpoint_id, reports, baseline=None):
-    report = reports / (hashlib.sha256(checkpoint_id.encode()).hexdigest() + ".json")
-    command = [sys.executable, "-m", "scripts.fixed_eval", "--checkpoint-dir", str(directory),
-               "--step", str(step), "--suite", gate["suite"], "--suite-sha256", gate["sha256"],
-               "--temperature", "0", "--max-new-tokens", str(gate.get("max_new_tokens", 64)),
-               "--device-type", gate.get("device", "cpu"), "--output", str(report)]
-    if baseline:
-        command.extend(["--compare-with", str(baseline), "--max-accuracy-drop", str(gate["max_drop"])])
-    subprocess.run(command, check=True)
-    result = json.loads(report.read_bytes())
-    if result["model"]["checkpoint_id"] != checkpoint_id:
-        raise ValueError("Model changed during evaluation")
-    if baseline and (result["scoring"]["normalized"]["overall"]["accuracy"] < gate["min_accuracy"]
-                     or not result["paired_comparison"]["observed_threshold_passed"]):
-        raise ValueError(f"Development regression or accuracy below threshold: {report}")
-    return report
-
-
 def run_pipeline(path):
+    spec = json.loads(path.read_bytes())
+    if "capabilities_file" in spec:
+        if "capabilities" in spec:
+            raise ValueError("Choose capabilities or capabilities_file")
+        spec["capabilities"] = json.loads(Path(spec["capabilities_file"]).read_bytes())["capabilities"]
+    if spec.get("version") == 2:
+        from scripts.training_cycle import run_cycle
+        return run_cycle(spec, run_pipeline, evaluate_dev, GateRejected)
     source, stages = read_manifest(path)
     gate = stages[0].get("_dev_gate")
     cases = load_suite(gate["suite"], expected_sha256=gate["sha256"])[0] if gate else []
+    matrix = spec.get("capabilities")
+    if "capabilities" in spec:
+        cases.extend(capabilities.validate(matrix))
     checked = audit_stage_splits(stages, cases) if stages[0].get("_formal") else {}
     source_dir, source_step = Path(source["dir"]).resolve(), source["step"]
     source_meta = _verify_candidate_checkpoint(source_dir, source_step, purpose="model")
     if not source_meta.get("checkpoint_id"):
         raise ValueError("Pipeline requires a versioned source checkpoint with a checkpoint ID")
-    if gate:
+    if gate or matrix:
         from tempfile import mkdtemp
         reports = Path(mkdtemp(prefix="dev-eval-", dir=path.parent))
         print(json.dumps({"development_reports": str(reports)}), flush=True)
+    if matrix:
+        anchor = capabilities.evaluate(matrix, source_dir, source_step, source_meta["checkpoint_id"],
+                                       reports / "source.json")
+    if gate:
         baseline = evaluate_dev(gate, source_dir, source_step, source_meta["checkpoint_id"], reports)
     for stage in stages:
         name, output, step = stage["name"], Path(stage["output_dir"]).resolve(), stage["steps"]
@@ -163,6 +157,9 @@ def run_pipeline(path):
             "mode": stage["mode"], "args": stage.get("args", []), "steps": step,
             "output": str(output), "source_id": source_meta["checkpoint_id"],
         }
+        workers = stage.get("processes", 1)
+        if workers > 1:
+            identity["processes"] = workers
         if checked:
             identity["formal_split_protocol"] = 1
             identity["gates"] = stage["gates"]
@@ -195,6 +192,9 @@ def run_pipeline(path):
                 resume = find_last_step(output, purpose="resume")
                 verify_binding(_verify_candidate_checkpoint(output, resume, purpose="resume"))
                 command.extend(("--resume-step", str(resume)))
+            if workers > 1:
+                command[1:1] = ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={workers}"]
+                command.extend(["--parallel", "data"])
             subprocess.run(command + stage.get("args", []), check=True)
 
         metadata = _verify_candidate_checkpoint(output, step, purpose="model")
@@ -202,8 +202,14 @@ def run_pipeline(path):
         enforce_gates(name, training, stage.get("gates", []))
         if gate:
             evaluate_dev(gate, output, step, metadata["checkpoint_id"], reports, baseline)
+        if matrix:
+            result_path = reports / f"candidate-{pipeline_id}.json"
+            candidate = capabilities.evaluate(matrix, output, step, metadata["checkpoint_id"], result_path, anchor)
+            if not candidate["passed"]:
+                raise GateRejected(f"{name} regressed on {candidate['failures']}: {result_path}")
+            anchor = candidate
         print(json.dumps({"stage": name, "step": step, "checkpoint_id": metadata["checkpoint_id"],
-                          "gate_status": "passed" if stage.get("gates") else "not_evaluated",
+                          "gate_status": "passed" if stage.get("gates") or matrix else "not_evaluated",
                           "metrics": training["after"]}), flush=True)
         source_dir, source_step, source_meta = output, step, metadata
 

@@ -11,6 +11,11 @@ def test_source_snapshot_is_recoverable_and_excludes_data_and_secrets(tmp_path):
     (root / "nanochat").mkdir(parents=True)
     (root / "data").mkdir()
     (root / "runs").mkdir()
+    arithmetic = root / "experiments" / "arithmetic"
+    arithmetic.mkdir(parents=True)
+    (arithmetic / "profiles.json").write_text("{}")
+    (arithmetic / "demo.py").write_text("steps = 10")
+    (arithmetic / "results.json").write_text("private")
     (root / "nanochat" / "model.py").write_text("answer = 42\n", encoding="utf-8")
     (root / "data" / "train.parquet").write_bytes(b"private training bytes")
     (root / "data" / "secret.py").write_text("PASSWORD='private'\n", encoding="utf-8")
@@ -29,7 +34,8 @@ def test_source_snapshot_is_recoverable_and_excludes_data_and_secrets(tmp_path):
                   (recorder.directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         with tarfile.open(recorder.directory / "source.tar.gz") as snapshot:
             names = snapshot.getnames()
-            assert names == ["nanochat/model.py", "pyproject.toml"]
+            assert names == ["experiments/arithmetic/demo.py", "experiments/arithmetic/profiles.json",
+                             "nanochat/model.py", "pyproject.toml"]
             assert snapshot.extractfile("nanochat/model.py").read() == b"answer = 42\n"
 
     assert manifest["source_fingerprint"] == original["sha256"]

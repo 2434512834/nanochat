@@ -1,0 +1,233 @@
+"""CLI options shared by the training entry points."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from nanochat.attention import VENDORS
+from nanochat.dataset import add_dataset_path_argument
+from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.model_config import FFN_ACTIVATIONS
+from nanochat.training_generation import add_training_generation
+from nanochat.training_routes.architecture import architecture_options
+from nanochat.training_routes.recompute import memory_options
+
+GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
+DEFAULT_TRAIN_ATTENTION = "gqa-2"
+
+
+def cli_supplied(name):
+    option = "--" + name.replace("_", "-")
+    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+
+
+def _add_common_options(parser):
+    add_attention_backend_argument(parser, training=True)
+    parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
+    parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+    parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
+    parser.add_argument("--max-grad-norm", type=float, default=None,
+                        help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
+    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"),
+                        default=os.getenv("NANOCHAT_TRAIN_DTYPE"),
+                        help="Training precision (default: NANOCHAT_TRAIN_DTYPE or auto)")
+    parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 when using float32")
+    memory_options(parser)
+
+
+def base_parser():
+    parser = argparse.ArgumentParser(description="Pretrain base model")
+    _add_common_options(parser)
+    add_dataset_path_argument(parser)
+    # Runtime
+    parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
+    parser.add_argument("--profile-compile", action="store_true", help="log PyTorch compilation and CUDA graph capture time by phase")
+    parser.add_argument("--train-profile-dir", type=str, default=None, help="write a live training-step profiler trace here, per rank")
+    parser.add_argument("--train-profile-steps", type=int, default=3, help="successful optimizer steps in the profiler trace after its warmup")
+    parser.add_argument("--gpu-budget-hours", type=float, default=None, help="optional total campaign GPU-hour cap, including prior runs and this launch")
+    parser.add_argument("--budget-spent-gpu-hours", type=float, default=None, help="GPU hours charged to prior campaign runs; on resume defaults to checkpoint ledger")
+    parser.add_argument("--budget-reserve-seconds", type=float, default=300.0, help="wall seconds reserved for final evaluation and checkpoint")
+    parser.add_argument("--budget-expected-step-seconds", type=float, default=0.0, help="conservative wall-time bound for a full optimizer step before calibration")
+    parser.add_argument("--model-seed", type=int, default=None, help="seed used for new model weight initialization (default: 42; restored from checkpoint on resume)")
+    parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
+    parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
+    parser.add_argument("--row-group-cache-mib", type=int, default=None,
+                        help="experimental decoded Parquet text cache per rank in MiB (default: off, inherited on resume)")
+    parser.add_argument("--token-cache-dir", action="append",
+                        help="Verified offline Token IDs, one directory per Base dataset in order")
+    parser.add_argument("--bad-sample-policy", choices=("error", "skip"), default=None,
+                        help="how to handle invalid Parquet text/tokenizer rows (default: error; checkpoint value on resume)")
+    parser.add_argument("--max-document-chars", type=int, default=None, help="optional character limit before tokenization")
+    parser.add_argument("--max-document-tokens", type=int, default=None, help="optional encoded document length limit")
+    parser.add_argument("--track-packed-refs", action=argparse.BooleanOptionalAction, default=None,
+                        help="record physical document references and per-source supervised tokens in checkpoints")
+    parser.add_argument("--exposure-audit-dir", type=str, default=None,
+                        help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
+    parser.add_argument("--reject-cross-split-duplicates", action=argparse.BooleanOptionalAction, default=None,
+                        help="fail when a verified dataset manifest reports exact normalized duplicates across splits")
+    parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
+                        help="isolate packed documents in attention and Smear, and mask cross-document BOS targets (default: on for new runs; checkpoint policy on resume)")
+    parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
+                        help="experimental: restart RoPE positions at each packed document (requires independent documents)")
+    # FP8 training
+    parser.add_argument("--fp8", action="store_true", help="enable FP8 training on a supported CUDA GPU")
+    parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise"], help="FP8 scaling recipe (only tensorwise is implemented)")
+    # Model architecture
+    parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
+    parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
+    parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
+    parser.add_argument("--attention", choices=("mha", "mla", *VENDORS, *GQA_KV_HEADS),
+                        help=f"Default {DEFAULT_TRAIN_ATTENTION}, inherit on resume. Experimental references: "
+                        + ", ".join(f"{key} ({name})" for key, name in VENDORS.items()))
+    parser.add_argument("--sparse-budget", type=int, help="Selected tokens or CSA2 compressed entries (default 128)")
+    parser.add_argument("--qsa-budget", type=int, help="GDN+QSA completed-block token budget (multiple of 4, default 128)")
+    parser.add_argument("--dsa-top-k", type=int, help="Keys per query for DSA (default 128, minimum 2)")
+    parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
+    parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
+    parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
+    parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
+    parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
+    parser.add_argument("--ffn-activation", choices=FFN_ACTIVATIONS, default=None,
+                        help="FFN activation for fresh training (default: relu2); resumes use the saved architecture")
+    parser.add_argument("--ffn-hidden-dim", type=int, default=None, help="exact FFN hidden width; mutually exclusive with --ffn-expansion")
+    parser.add_argument("--ffn-align", type=int, default=None, help="round FFN hidden width up to this multiple (default: 128)")
+    parser.add_argument("--embedding-precision", choices=("A", "C"), default=None,
+                        help="Embedding weights and AdamW moments under BF16 training: A (default) uses BF16, C uses FP32")
+    # Training horizon (only one used, in order of precedence)
+    parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
+    parser.add_argument("--target-flops", type=float, default=-1.0, help="estimated FLOPs cap, rounded down to complete updates (-1 = disable)")
+    parser.add_argument("--target-param-data-ratio", type=float, default=12, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
+    # Optimization
+    parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
+    parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
+    parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
+    parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
+    parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
+    parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+    parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")
+    parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
+    parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
+    parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
+    parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+    # Evaluation
+    parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
+    parser.add_argument("--eval-final-only", action="store_true",
+                        help="evaluate val bpb only at the final step when validation is enabled")
+    parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
+    parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
+    parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
+    parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
+    add_training_generation(parser, "sample", 16, None)
+    parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+    parser.add_argument("--save-every-seconds", type=float, default=0.0,
+                        help="also save after this many wall seconds since the last published checkpoint (0=off)")
+    # Output
+    parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
+
+    architecture_options(parser)
+    parser.add_argument("--router-balance", type=float, default=0.0)
+    parser.add_argument("--router-z-loss", type=float, default=0.0)
+    parser.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable multi-token prediction (one extra horizon by default, off for new runs)")
+    parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
+    parser.add_argument("--mtp-weight", type=float, default=0.1)
+    parser.add_argument("--fim-rate", type=float, default=0., help="Reorder eligible documents for code infilling")
+    parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
+    return parser
+
+
+def sft_parser():
+    parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
+    _add_common_options(parser)
+    parser.add_argument("--train-profile-dir", help="optional SFT trace directory, one subdirectory per rank")
+    parser.add_argument("--train-profile-steps", type=int, default=3, help="successful active updates after profiler warmup")
+    parser.add_argument("--profile-compile", action="store_true", help="record per-update compilation time")
+    parser.add_argument("--timing-warmup-steps", type=int, default=11,
+                        help="successful updates excluded from steady timing after launch or resume")
+    # Model loading
+    parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
+    parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
+    parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
+    parser.add_argument("--init-source", choices=("base", "cpt", "distill", "dpo"), default="base",
+                        help="checkpoint family for a fresh SFT run")
+    parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
+    parser.add_argument("--save-every-seconds", type=float, default=0.0,
+                        help="also save after this many wall seconds since the last published checkpoint (0=off)")
+    parser.add_argument("--gpu-budget-hours", type=float, default=None,
+                        help="total Base and SFT campaign device-hours (inherits a Base checkpoint cap)")
+    parser.add_argument("--budget-spent-gpu-hours", type=float, default=None,
+                        help="prior campaign device-hours, required only for an external ledger override")
+    parser.add_argument("--budget-reserve-seconds", type=float, default=300.0,
+                        help="wall seconds reserved for a final resumable checkpoint")
+    parser.add_argument("--budget-expected-step-seconds", type=float, default=60.0,
+                        help="conservative initial wall-time bound for one SFT update")
+    parser.add_argument("--load-optimizer", type=int, choices=(0, 1), default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
+    # Training horizon
+    parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
+    parser.add_argument("--max-empty-windows-per-update", type=int, default=64,
+                        help="maximum consecutive globally empty candidate windows")
+    parser.add_argument("--isolate-conversations", type=int, choices=(0, 1), default=0,
+                        help="isolate packed conversations in attention and smear (1=yes)")
+    parser.add_argument("--reset-conversation-positions", type=int, choices=(0, 1), default=0,
+                        help="reset packed conversation RoPE positions (requires --isolate-conversations=1)")
+    # Batch sizes (default: inherit from pretrained checkpoint)
+    parser.add_argument("--max-seq-len", type=int, default=None, help="max context length (default: inherit from pretrain)")
+    parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
+    parser.add_argument("--total-batch-size", type=int, default=None, help="total batch size in tokens (default: inherit from pretrain)")
+    # Optimization (default: inherit from pretrained checkpoint)
+    parser.add_argument("--embedding-lr", type=float, default=None,
+                        help="embedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
+    parser.add_argument("--unembedding-lr", type=float, default=None,
+                        help="unembedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
+    parser.add_argument("--matrix-lr", type=float, default=None,
+                        help="matrix LR bypassing Base batch scaling (default: inherit Base group LR)")
+    parser.add_argument("--adamw-weight-decay", type=float, default=None,
+                        help="AdamW weight decay for fresh SFT (default: 0)")
+    parser.add_argument("--sparse-lm-head-capacity", type=int, default=None,
+                        help="maximum supervised positions per sparse projection (default: 0, disabled)")
+    parser.add_argument("--loss-mode", choices=("uniform", "token_weighted"),
+                        help="SFT objective (fresh default: uniform; exact resume inherits the checkpoint)")
+    parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
+    parser.add_argument("--region-loss-weight", action="append", default=[], metavar="REGION=WEIGHT",
+                        help="override one supervised region in token_weighted mode; may be repeated")
+    parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
+    parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
+    parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
+    parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
+    # Evaluation
+    parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
+    parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")
+    parser.add_argument("--early-stop-patience", type=int, default=0,
+                        help="stop after this many valid non-improving validations (0=disabled)")
+    parser.add_argument("--early-stop-min-delta", type=float, default=0.0,
+                        help="minimum validation BPB improvement")
+    parser.add_argument("--min-val-examples", type=int, default=None,
+                        help="minimum distinct validation examples eligible for early stopping")
+    parser.add_argument("--min-val-targets", type=int, default=None,
+                        help="minimum supervised validation targets eligible for early stopping")
+    parser.add_argument("--min-val-task-examples", type=int, default=None,
+                        help="minimum distinct examples of each validation task")
+    parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
+    parser.add_argument("--chatcore-every", type=int, default=-1,
+                        help="optional public-test ChatCORE diagnostic every N steps (-1 = disable)")
+    parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")
+    parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
+    add_training_generation(parser, "chatcore", 512, 50)
+    # Data mixture
+    parser.add_argument("--sft-dataset-path", help="Use local LCCC Parquet train/ and val/ shards with a turns column")
+    parser.add_argument("--verifiable-task-dir", help="Use a generated, split-isolated JSONL task corpus")
+    parser.add_argument("--reasoning-corpus", type=lambda path: str(Path(path).resolve()),
+                        help="Use a compiled reasoning train/dev bundle; SFT never reads sealed test data")
+    parser.add_argument("--sft-sampling-recipe", help="Frozen next-run task sampling recipe JSON")
+    parser.add_argument("--reject-cross-split-duplicates", action="store_true",
+                        help="require a local converted manifest and reject normalized exact duplicates across splits")
+    parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
+    parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
+    parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for reproducible fixed-step SFT epoch permutations")
+    parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first"), default=None,
+                        help="packing policy (new fixed-step runs default to epoch_first)")
+    parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
+    parser.add_argument("--verify-rl-holdout", action="store_true",
+                        help="Check local SFT prompts against the GSM8K RL development partition")
+    return parser

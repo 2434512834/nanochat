@@ -316,6 +316,8 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def _validate_step_inputs(self, world_size: int) -> None:
         """Reject invalid step inputs on all ranks before reductions or state changes."""
+        # Parameter metadata can change without add_param_group or a change
+        # in world size. Check it during the existing gradient traversal.
         local_error = None
         for index, group in enumerate(self.param_groups):
             kind = group.get("kind")
@@ -352,11 +354,14 @@ class MuonAdamW(torch.optim.Optimizer):
                         grad.device != p.device or grad.dtype != p.dtype):
                     local_error = local_error or "Optimizer gradient layout, shape, device or dtype does not match its parameter"
                 if kind == "adamw" and world_size > 1 and p.numel() >= 1024 and p.shape[0] % world_size:
-                    local_error = local_error or "AdamW sharded parameter first dimension must divide world_size"
+                    local_error = local_error or "AdamW sharded parameter first dimension must be divisible by world_size"
                 if kind == "muon" and (p.shape != first.shape or p.dtype != first.dtype or p.device != first.device):
                     local_error = local_error or "Muon group parameters must share shape, dtype and device"
         if world_size > 1:
-            device = self.param_groups[0]["params"][0].device
+            # An empty first group must still participate in the error vote.
+            device = next((p.device for group in self.param_groups for p in group["params"]), None)
+            if device is None:
+                device = torch.device("cuda" if dist.get_backend() == "nccl" else "cpu")
             bad = torch.tensor(int(local_error is not None), device=device, dtype=torch.int32)
             dist.all_reduce(bad, op=dist.ReduceOp.MAX)
             if bad.item():
@@ -480,7 +485,20 @@ class MuonAdamW(torch.optim.Optimizer):
             current_params, saved_ids = current_group["params"], saved_group["params"]
             if len(current_params) != len(saved_ids):
                 raise ValueError("Optimizer parameter group size does not match checkpoint")
-            if current_group["kind"] != "adamw":
+            if current_group["kind"] == "muon":
+                if not current_params:
+                    raise ValueError("Empty Muon checkpoint group")
+                rows, cols = current_params[0].shape
+                chunk = (len(current_params) + world_size - 1) // world_size
+                buffers = wrapped_state.get(saved_ids[0], {})
+                # Older checkpoints can omit the second moment. Check every
+                # supplied buffer before the standard loader mutates state.
+                for key, expected in (
+                    ("momentum_buffer", (chunk, rows, cols)),
+                    ("second_momentum_buffer", (chunk, rows, 1) if rows >= cols else (chunk, 1, cols)),
+                ):
+                    if key in buffers and (not isinstance(buffers[key], Tensor) or buffers[key].shape != expected):
+                        raise ValueError(f"Muon checkpoint has invalid {key} shape, expected {expected}")
                 continue
             for param, saved_id in zip(current_params, saved_ids):
                 saved_param_state = state_dict["state"].get(saved_id)

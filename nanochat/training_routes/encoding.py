@@ -1,0 +1,59 @@
+"""Common CPT, distillation and preference examples."""
+
+from .admission import distill_messages, rlvr_messages
+
+
+def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, stride_overlap=0):
+    if mode == "cpt":
+        content = row["text"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("text must be a nonempty string")
+        bos = tokenizer.get_bos_token_id()
+        tokens = tokenizer.encode(content)
+        if overlap is not None:
+            overlap.check(tokens, validation)
+        if not tokens:
+            raise ValueError("text produced no tokens")
+        if not 0 <= stride_overlap < limit:
+            raise ValueError("Expected overlap smaller than the context window")
+        start = 0
+        while start < len(tokens):
+            chunk = tokens[start:start + limit]
+            previous = bos if start == 0 else tokens[start - 1]
+            labels = chunk if not start else [-100] * stride_overlap + chunk[stride_overlap:]
+            yield (([previous] + chunk[:-1], labels),)
+            if start + limit >= len(tokens):
+                break
+            start += limit - stride_overlap
+        return
+
+    if mode == "dpo":
+        prompt = row["prompt"]
+        if isinstance(prompt, str):
+            prompt = [{"role": "user", "content": prompt}]
+        if not isinstance(prompt, list) or not prompt or not isinstance(prompt[-1], dict) or prompt[-1].get("role") != "user":
+            raise ValueError("prompt must be user text or messages ending with a user turn")
+        chosen, rejected = row["chosen"], row["rejected"]
+        if any(not isinstance(reply, str) or not reply.strip() for reply in (chosen, rejected)) or chosen == rejected:
+            raise ValueError("chosen and rejected must be distinct nonempty strings")
+        conversations = [{"messages": prompt + [{"role": "assistant", "content": reply}]}
+                         for reply in (chosen, rejected)]
+    else:
+        conversations = [{"messages": rlvr_messages(row) if mode == "rlvr" else distill_messages(row)}]
+
+    example = []
+    for conversation in conversations:
+        ids, mask = tokenizer.render_conversation(conversation)
+        if len(ids) - 1 > limit:
+            raise ValueError(f"conversation exceeds {limit} input tokens")
+        if mode in ("dpo", "rlvr"):
+            # Score the final reply only, even when the prompt includes assistant history.
+            begin = len(tokenizer.render_for_completion(conversation))
+            mask = [0] * begin + mask[begin:]
+        targets = [token if active else -100 for token, active in zip(ids[1:], mask[1:])]
+        if not any(token != -100 for token in targets):
+            raise ValueError("conversation has no supervised tokens")
+        example.append((ids[:-1], targets))
+    if mode == "dpo" and example[0] == example[1]:
+        raise ValueError("chosen and rejected tokenize identically")
+    yield tuple(example)

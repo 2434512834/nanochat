@@ -156,7 +156,12 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
         not isinstance(clip_threshold, bool) and math.isfinite(float(clip_threshold))
         and float(clip_threshold) > 0
     ), "gradient clipping policy is invalid")
-    _require(recommendation["base_cli_args"] == _expected_base_args(report, trial, world_size),
+    expected_args = _expected_base_args(report, trial, world_size)
+    # Older reports omitted the negative flag when isolation defaulted to off.
+    if ("--no-independent-documents" in expected_args and
+            recommendation["base_cli_args"] == [arg for arg in expected_args if arg != "--no-independent-documents"]):
+        recommendation = {**recommendation, "base_cli_args": expected_args}
+    _require(recommendation["base_cli_args"] == expected_args,
              "Base argv differs from the admitted trial configuration")
 
     attempts = trial["attempts"]

@@ -65,6 +65,11 @@ class SplitGuard:
 
     def check(self, row, validation):
         keys = set()
+        if self.mode == "cpt" and "order_id" in row:
+            order = row["order_id"]
+            if type(order) not in (str, int) or not str(order).strip():
+                raise ValueError("Invalid order_id")
+            keys.add(("order", str(order).strip()))
         if self.mode == "cpt" and self.include_documents:
             keys.add(("prompt", prompt_key(row["text"])))
         if self.mode != "cpt":

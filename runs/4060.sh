@@ -3,18 +3,11 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-if [[ ${1:-} == sum ]]; then
-    shift
-    exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m scripts.window_sum "$@"
-fi
-if [[ ${1:-} == addition2 ]]; then
-    shift
-    exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m scripts.addition2_4060 "$@"
-fi
-if [[ ${1:-} == addition ]]; then
-    shift
-    exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m scripts.addition_4060 "$@"
-fi
+case ${1:-} in
+    sum|addition2|addition)
+        exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m experiments.arithmetic "$@"
+        ;;
+esac
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 stage() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
@@ -68,7 +61,7 @@ inference_prompt=${CHAT_PROMPT:-你好，今天过得怎么样？}
 mkdir -p -- "$run_dir"
 NANOCHAT_BASE_DIR=$(realpath -e -- "$run_dir")
 export NANOCHAT_BASE_DIR
-export NANOCHAT_DTYPE=bfloat16 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
+export NANOCHAT_TRAIN_DTYPE=bfloat16 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
 export UV_LINK_MODE=${UV_LINK_MODE:-copy}
 exec 9>"$NANOCHAT_BASE_DIR/.run.lock"
 flock -n 9 || fail "A 4060 run is already using $NANOCHAT_BASE_DIR."
@@ -467,6 +460,7 @@ if [[ ${PUBLIC_EVAL:-0} == 1 ]]; then
 fi
 
 stage "Run inference from final SFT"
-"$python" -m scripts.chat_cli "${gpu_args[@]}" --source=sft --step="$sft_step" --prompt="$inference_prompt"
+"$python" -m scripts.chat_cli --device-type=cuda --model-tag="$model_tag" \
+    --source=sft --step="$sft_step" --prompt="$inference_prompt"
 stage "4060 workflow complete. Logs and checkpoints: $NANOCHAT_BASE_DIR"
 

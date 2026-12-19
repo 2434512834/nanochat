@@ -1,0 +1,225 @@
+"""Length-specific retrieval and compositional probes for curriculum promotion."""
+
+import hashlib
+import random
+import re
+
+LEVELS = {
+    2048: "language",
+    4096: "dialogue",
+    8192: "narrative",
+    16384: "paragraphs",
+    32768: "documents",
+    65536: "code",
+    131072: "planning",
+    1048576: "research",
+}
+POSITIONS = ("head", "middle", "tail")
+
+
+def validate_checks(config):
+    for key in ("min_retrieval", "min_understanding", "max_drop"):
+        value = config[key]
+        if type(value) not in (int, float) or not 0 <= value <= 1 or (key != "max_drop" and not value):
+            raise ValueError(f"Invalid context threshold {key}")
+    for key in ("repeats", "budget"):
+        if type(config[key]) is not int or config[key] < 1:
+            raise ValueError(f"Invalid {key}")
+    if "min_full_fraction" in config and not 0 < config["min_full_fraction"] <= 1:
+        raise ValueError("min_full_fraction must be in (0,1]")
+
+
+def problem(kind, rng):
+    key = f"K{rng.randrange(100000, 999999)}"
+    a, b, c = rng.sample(range(101, 999), 3)
+    if kind in POSITIONS:
+        parts = ["", "", ""]
+        parts[POSITIONS.index(kind)] = f"记录 {key} 的数值为 {a}。"
+        return parts, f"记录 {key} 的数值是多少？", a
+    if kind == "dialogue":
+        return (
+            [
+                f"用户：请为 {key} 预留 {a} 件。助手：好的。",
+                f"用户：把 {key} 的预留改成 {b} 件。助手：已修改。",
+                f"用户：再给 {key} 追加 {c} 件，其他订单不变。",
+            ],
+            f"{key} 最终预留多少件？",
+            b + c,
+        )
+    if kind == "code":
+        return (
+            [
+                f"def f_{key}(x): return x + {a}",
+                f"def g_{key}(x): return f_{key}(x) - {b}",
+                f"result_{key} = g_{key}({c})",
+            ],
+            f"result_{key} 的值是多少？",
+            a - b + c,
+        )
+    if kind in ("narrative", "language"):
+        return (
+            [
+                f"{key} 的包裹交给了快递员甲{a}。",
+                f"甲{a} 只把包裹送往站点乙{b}。",
+                f"乙{b} 在第 {c} 号街区。",
+            ],
+            f"{key} 的包裹送往几号街区？",
+            c,
+        )
+    if kind == "paragraphs":
+        return (
+            [f"项目 {key} 预算 {a} 元。", f"项目 {key} 后来追加预算 {b} 元。", f"项目 {key} 支出 {c} 元。"],
+            f"{key} 的预算余额是多少元？",
+            a + b - c,
+        )
+    if kind == "documents":
+        return (
+            [
+                f"合同 {key} 的采购单号为 {a}。",
+                f"采购单 {a} 的数量是 {b} 件。",
+                f"发票注明采购单 {a} 的单价是 {c} 元。",
+            ],
+            f"合同 {key} 的采购总价是多少元？",
+            b * c,
+        )
+    return (
+        [
+            f"任务 {key} 的第一步耗时 {a} 秒。",
+            f"{key} 第二步在第一步完成后启动，耗时 {b} 秒。",
+            f"{key} 第三步与第一步同时开始，耗时 {c} 秒。",
+        ],
+        f"{key} 全部完成最少需要多少秒？",
+        max(a + b, c),
+    )
+
+
+def probe(tok, length, budget, kind, seed):
+    """Reserve output tokens and pad with full distractor records, never crop evidence."""
+    rng = random.Random(seed)
+    parts, question, answer = problem(kind, rng)
+    header = [tok.get_bos_token_id()] + tok.encode("阅读全部材料，最后只回答一个整数。\n")
+    tail = tok.encode("\n问题：" + question + "\n答案：")
+    blocks = [tok.encode(p + "\n") for p in parts]
+    room = length - budget - len(header) - len(tail) - sum(map(len, blocks))
+    if room < 32 or budget < len(tok.encode(str(answer))) + 1:
+        raise ValueError("Insufficient context or generation budget for this probe")
+    space = tok.encode(" ")
+    if len(space) != 1:
+        raise ValueError("Probe padding requires a single-token space")
+
+    protected = set(re.findall(r"\d+", "".join(parts)))
+
+    def padding(n):
+        result = []
+        while len(result) < n:
+            other, _, _ = problem(kind, rng)
+            distractor = rng.choice([p for p in other if p])
+            if protected.intersection(re.findall(r"\d+", distractor)):
+                continue
+            line = tok.encode(distractor + "\n")
+            if len(result) + len(line) > n:
+                break
+            result.extend(line)
+        return result + space * (n - len(result))
+
+    ids = list(header)
+    spans = []
+    for i, block in enumerate(blocks):
+        if parts[i]:
+            spans.append([len(ids), len(ids) + len(block)])
+        ids.extend(block)
+        if i < 2:
+            ids.extend(padding(room // 2 if i == 0 else room - room // 2))
+    ids.extend(tail)
+    return ids, str(answer), spans
+
+
+def measure(engine, tok, length, config):
+    rows, scores = [], {}
+    budget = config["budget"]
+    task = LEVELS.get(length, "paragraphs")
+    for kind in (*POSITIONS, task):
+        hits = 0
+        for index in range(config["repeats"]):
+            seed = f"{config.get('seed', 42)}:{length}:{kind}:{index}"
+            ids, expected, spans = probe(tok, length, budget, kind, seed)
+            if len(ids) + budget != length:
+                raise ValueError("Probe length mismatch")
+            output, _, meta = engine.generate_batch(
+                ids,
+                num_samples=1,
+                temperature=0.0,
+                max_tokens=budget,
+                prefill_chunk_size=min(2048, len(ids)),
+                enable_tools=False,
+                return_metadata=True,
+            )
+            if output[0][: len(ids)] != ids:
+                raise ValueError("Context truncated or modified")
+            answer = tok.decode(output[0][len(ids) :]).strip()
+            reason = meta[0]["finish_reason"]
+            ok = reason == "eos" and answer == expected
+            hits += ok
+            rows.append(
+                {
+                    "kind": kind,
+                    "seed": seed,
+                    "input_tokens": len(ids),
+                    "evidence_spans": spans,
+                    "input_hash": hashlib.sha256(str(ids).encode()).hexdigest(),
+                    "expected": expected,
+                    "answer": answer,
+                    "finish_reason": reason,
+                    "correct": ok,
+                }
+            )
+        scores[kind] = hits / config["repeats"]
+    return {
+        "supported": True,
+        "task": task,
+        "length": length,
+        "budget": budget,
+        "scores": scores,
+        "rows": rows,
+    }
+
+
+def judge(results, baseline, config):
+    failures = []
+    if not results or not baseline.keys() <= results.keys():
+        raise ValueError("Missing context levels")
+    for length, report in results.items():
+        old = baseline.get(length)
+        if not report["supported"]:
+            failures.append(f"{length}:unsupported")
+        if old and [r["input_hash"] for r in old["rows"]] != [r["input_hash"] for r in report["rows"]]:
+            raise ValueError("Short-context probes differ from the baseline")
+        for kind in (*POSITIONS, report["task"]):
+            score = report["scores"][kind]
+            threshold = config["min_retrieval" if kind in POSITIONS else "min_understanding"]
+            if score < threshold or (old and score + config["max_drop"] < old["scores"][kind]):
+                failures.append(f"{length}:{kind}")
+    return failures
+
+
+def evaluate_checkpoint(directory, step, checkpoint_id, config, baseline):
+    import torch
+
+    from nanochat.checkpoint_manager import build_model
+    from nanochat.engine import Engine
+
+    model, tok, meta = build_model(directory, step, torch.device(config.get("device", "cpu")), "eval")
+    if meta["checkpoint_id"] != checkpoint_id:
+        raise ValueError("Context candidate changed")
+    engine = Engine(model, tok)
+    lengths = sorted({int(k) for k in baseline} | {model.config.sequence_len})
+    with torch.inference_mode():
+        results = {str(n): measure(engine, tok, n, config) for n in lengths}
+    failures = judge(results, baseline, config)
+    exposure = meta.get("stage_training", {}).get("exposure")
+    if (
+        exposure
+        and exposure["full_length_sequences"] < config.get("min_full_fraction", 0) * exposure["sequences"]
+    ):
+        failures.append("insufficient_full_length_training")
+    return {"checkpoint_id": checkpoint_id, "levels": results, "failures": failures, "exposure": exposure}

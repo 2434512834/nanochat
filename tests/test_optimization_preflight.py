@@ -1,9 +1,7 @@
 """Isolation, fallback, and least-free-rank admission for GPU probes."""
 
 import json
-import inspect
 import subprocess
-from types import SimpleNamespace
 
 import torch
 
@@ -13,9 +11,6 @@ from scripts.optimization_experiments import (
 )
 from scripts.optimization_experiments import main as experiments_main
 from scripts.optimization_preflight_worker import classify_error
-from scripts.optimization_preflight_worker import _bind_attention_in_disposable_worker
-from nanochat.flash_attention import ATTENTION_PREFLIGHT_TIMEOUT_SECONDS, AttentionBackend
-import nanochat.flash_attention as attention_module
 
 
 def success(rank, *, total=16000, peak=1000, free=13000):
@@ -190,49 +185,14 @@ def test_cuda_faults_are_reported_without_reusing_the_worker():
     assert classify_error(RuntimeError("an illegal memory access was encountered")) == "cuda_runtime"
 
 
-def test_inner_attention_timeout_leaves_margin_for_nccl_collective():
-    assert ATTENTION_PREFLIGHT_TIMEOUT_SECONDS == 480
-    assert ATTENTION_PREFLIGHT_TIMEOUT_SECONDS < 600
-    assert (inspect.signature(attention_module._run_isolated_attention_probe)
-            .parameters["timeout_seconds"].default == ATTENTION_PREFLIGHT_TIMEOUT_SECONDS)
-
-
-def test_disposable_gpu_worker_probes_directly_without_nested_process(monkeypatch):
-    calls = []
-    report = {"selected": "sdpa", "windows": [[8, 0]]}
-    model = SimpleNamespace(
-        config=SimpleNamespace(n_embd=128, n_head=2, n_kv_head=2, sequence_len=8),
-        cos=SimpleNamespace(dtype=torch.bfloat16), window_sizes=[(8, 0)],
-        _attention_backend=None, attention_preflight=None,
-        configure_attention_backend=lambda *_args: (_ for _ in ()).throw(
-            AssertionError("nested GPT.configure spawned a worker")),
-    )
-
-    def direct_resolver(device, dtype, head_dim, n_head, n_kv_head, windows,
-                        requested, sequence_len):
-        calls.append((device, dtype, head_dim, n_head, n_kv_head,
-                      windows, requested, sequence_len))
-        return AttentionBackend("sdpa"), report
-
-    monkeypatch.setattr("scripts.optimization_preflight_worker.resolve_preflighted_attention_backend",
-                        direct_resolver)
-    monkeypatch.setattr(attention_module, "_run_isolated_attention_probe",
-                        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                            AssertionError("disposable worker spawned an inner process")))
-    assert _bind_attention_in_disposable_worker(model, torch.device("cuda:0"), "sdpa") == "sdpa"
-    assert model._attention_backend.name == "sdpa"
-    assert model.attention_preflight is report
-    assert calls == [(torch.device("cuda:0"), torch.bfloat16, 64, 2, 2,
-                      [(8, 0)], "sdpa", 8)]
-
-
 def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkeypatch):
-    def fake_probe(_config, *, batch_size, **_kwargs):
+    def fake_probe(_config, *, batch_size, grad_accum_steps, **_kwargs):
+        assert batch_size * grad_accum_steps == 8
         backend = {8: "fa3", 4: "sdpa", 2: "fa2"}[batch_size]
         return {"status": "ok", "batch_size": batch_size,
                 "selected_backend": backend,
                 "effective_training_backend": backend,
-                "configuration": {"grad_accum_steps": 1, "compile_model": True},
+                "configuration": {"grad_accum_steps": grad_accum_steps, "compile_model": True},
                 "memory_margin": {"admitted": batch_size != 8}}
 
     monkeypatch.setattr("scripts.optimization_experiments.gpu_preflight", fake_probe)
@@ -248,7 +208,8 @@ def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkey
         "--depth", "1", "--aspect-ratio", "128", "--head-dim", "64",
         "--vocab-size", "128", "--sequence-len", "8", "--attention", "mha",
         "--window-pattern", "L", "--gpu-preflight", "--device-batch-size", "2",
-        "--batch-candidate", "4", "--batch-candidate", "8", "--output", str(output),
+        "--grad-accum-steps", "4", "--batch-candidate", "4", "--batch-candidate", "8",
+        "--batch-candidate", "3", "--output", str(output),
     ]) == 0
     report = json.loads(output.read_text(encoding="utf-8"))[0]["gpu_preflight"]
     assert report["recommended_device_batch_size"] == 4
@@ -261,7 +222,9 @@ def test_recommendation_binds_batch_and_backend_from_same_trial(tmp_path, monkey
     assert recommendation["effective_training_backend"] == report["trials"][1]["effective_training_backend"]
     assert "--device-batch-size=4" in recommendation["base_cli_args"]
     assert "--attention-backend=sdpa" in recommendation["base_cli_args"]
-    assert "--total-batch-size=32" in recommendation["base_cli_args"]
+    assert report["fixed_total_batch_size"] == 64
+    assert report["trials"][2]["status"] == "incompatible_batch"
+    assert "--total-batch-size=64" in recommendation["base_cli_args"]
     assert "--data-shuffle-seed=42" in recommendation["base_cli_args"]
     assert recommended_preflight_trial([report["trials"][0]]) is None
     uncompiled = {**report["trials"][1],

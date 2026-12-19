@@ -10,8 +10,12 @@ def completion_logps(logits, targets):
 
 
 def dpo_loss(policy_logps, reference_logps, beta):
-    rewards = beta * (policy_logps - reference_logps)
-    margin = rewards[0] - rewards[1]
+    return dpo_margin_loss(policy_logps[0] - policy_logps[1],
+                           reference_logps[0] - reference_logps[1], beta)
+
+
+def dpo_margin_loss(policy_gap, reference_gap, beta):
+    margin = beta * (policy_gap - reference_gap)
     return -F.logsigmoid(margin), margin.detach()
 
 

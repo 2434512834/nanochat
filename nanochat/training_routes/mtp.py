@@ -4,6 +4,15 @@ import torch.nn.functional as F
 from .chunked_loss import projected_loss
 
 
+def resolve_depth(enabled, depth, *, explicit=False, resume=False):
+    """Legacy positive depths enable MTP. Never silently change a resumed objective."""
+    if enabled is True and not explicit and not resume:
+        return 1
+    if depth < 0 or (enabled is not None and enabled != (depth > 0)):
+        raise ValueError("--mtp/--no-mtp conflicts with --mtp-depth or saved MTP objective")
+    return depth
+
+
 def future_labels(labels, depth, bos):
     # A shifted prediction must not use any ignored label or enter a new document.
     valid = labels.ne(-1) & labels.ne(bos)

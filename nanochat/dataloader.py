@@ -12,8 +12,8 @@ import logging
 import numbers
 import os
 import random
-import sqlite3
 import sys
+import sqlite3
 import tempfile
 import time
 from collections import OrderedDict, defaultdict
@@ -23,7 +23,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import pyarrow as pa
 import pyarrow.parquet as pq
 from data.parquet.quality import (
     listed_shards, normalized_hash, remaining_cross_split_count, sha256_file as _sha256_file,
@@ -48,6 +47,7 @@ _TRAIN_DATA_IDENTITY_FIELDS = (
     "batch_size",
     "sequence_length",
     "buffer_size",
+    "row_group_cache_bytes",
     "bos_token",
     "independent_documents",
     "bad_sample_policy",
@@ -106,6 +106,7 @@ def assert_distributed_train_loader_consistent(state):
     config = state.get("config") if isinstance(state, dict) else None
     config = config if isinstance(config, dict) else {}
     local = {field: config[field] for field in _TRAIN_DATA_IDENTITY_FIELDS if field in config}
+    local.setdefault("row_group_cache_bytes", 0)
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, local)
 
@@ -168,64 +169,8 @@ class DatasetChangedError(ValueError):
     """A shard changed after its identity was established for this loader."""
 
 
-class _SpilledProvenance:
-    """Bounded-batch random access when compact Arrow metadata exceeds RAM."""
-
-    batch_size = 256
-
-    def __init__(self, schema):
-        self.stream = tempfile.TemporaryFile(prefix="nanochat-provenance-")
-        try:
-            self.writer = pa.ipc.new_file(self.stream, schema)
-        except BaseException:
-            self.stream.close()
-            raise
-        self.pending = None
-        self.reader = None
-
-    def append(self, batch):
-        table = pa.Table.from_batches([batch])
-        self.pending = table if self.pending is None else pa.concat_tables([self.pending, table])
-        while self.pending.num_rows >= self.batch_size:
-            fixed = self.pending.slice(0, self.batch_size).combine_chunks().to_batches()[0]
-            self.writer.write_batch(fixed)
-            self.pending = self.pending.slice(self.batch_size)
-        if not self.pending.num_rows:
-            self.pending = None
-
-    def finish(self):
-        if self.pending is not None:
-            self.writer.write_batch(self.pending.combine_chunks().to_batches()[0])
-            self.pending = None
-        self.writer.close()
-        self.writer = None
-        self.stream.seek(0)
-        self.reader = pa.ipc.open_file(self.stream)
-
-    def row(self, index):
-        batch = self.reader.get_batch(index // self.batch_size)
-        offset = index % self.batch_size
-        return {name: batch.column(i)[offset].as_py() for i, name in enumerate(batch.schema.names)}
-
-    def close(self):
-        try:
-            if self.writer is not None:
-                self.writer.close()
-        finally:
-            self.writer = None
-            self.reader = None
-            self.stream.close()
-
-
 class _RowGroupProvenanceCache:
-    """Compact Arrow LRU, with streaming disk spill for oversized groups.
-
-    The RAM cache has a byte bound. A miss retains at most another max_bytes of
-    pending Arrow blocks and one decoded 256-row batch before spilling.
-    Temporary IPC handles are bounded by max_groups and are closed on eviction
-    or loader close. Only the requested row becomes Python objects, avoiding a
-    row-group-sized list of Python dictionaries.
-    """
+    """Keep only audit columns, with a bound on retained Arrow buffers."""
 
     def __init__(self, paths, max_bytes=16 * 1024 * 1024, max_groups=8):
         if type(max_bytes) is not int or max_bytes < 0 or type(max_groups) is not int or max_groups < 1:
@@ -241,72 +186,33 @@ class _RowGroupProvenanceCache:
         if _shard_stat(self.paths[index]) != self.identities[index]:
             raise DatasetChangedError(f"Parquet shard changed during provenance reading: {self.paths[index]}")
 
-    def _read(self, index, group):
-        spill = None
-        try:
-            with pq.ParquetFile(self.paths[index]) as parquet:
-                columns = [name for name in ("sample_id", "source_id", "domain")
-                           if name in parquet.schema_arrow.names]
-                if not columns:
-                    return None, 0
-                batches = []
-                size = 0
-                for batch in parquet.iter_batches(
-                        batch_size=_SpilledProvenance.batch_size, row_groups=[group], columns=columns):
-                    batch_bytes = batch.get_total_buffer_size()
-                    if spill is None and size + batch_bytes <= self.max_bytes:
-                        batches.append(batch)
-                        size += batch_bytes
-                    else:
-                        if spill is None:
-                            spill = _SpilledProvenance(batch.schema)
-                            for previous in batches:
-                                spill.append(previous)
-                            batches.clear()
-                        spill.append(batch)
-                if spill is not None:
-                    spill.finish()
-                    return spill, 0
-                return pa.Table.from_batches(batches), size
-        except BaseException:
-            if spill is not None:
-                spill.close()
-            raise
-
-    def _evict(self):
-        _, (entry, size) = self.entries.popitem(last=False)
-        self.current_bytes -= size
-        if isinstance(entry, _SpilledProvenance):
-            entry.close()
-
     def get(self, index, group, row):
         self._check_file(index)
         key = index, group
-        cached = self.entries.pop(key, None)
-        if cached is None:
-            entry, size = self._read(index, group)
-            try:
-                self._check_file(index)
-            except BaseException:
-                if isinstance(entry, _SpilledProvenance):
-                    entry.close()
-                raise
-            while self.entries and (self.current_bytes + size > self.max_bytes
-                                    or len(self.entries) >= self.max_groups):
-                self._evict()
-            self.current_bytes += size
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            entry, _ = self.entries[key]
         else:
-            entry, size = cached
-        self.entries[key] = entry, size
+            with pq.ParquetFile(self.paths[index]) as parquet:
+                columns = [c for c in ("sample_id", "source_id", "domain")
+                           if c in parquet.schema_arrow.names]
+                entry = parquet.read_row_group(group, columns=columns) if columns else None
+            self._check_file(index)
+            size = entry.get_total_buffer_size() if entry is not None else 0
+            if size <= self.max_bytes:
+                while self.entries and (len(self.entries) >= self.max_groups
+                                        or self.current_bytes + size > self.max_bytes):
+                    _, (_, removed) = self.entries.popitem(last=False)
+                    self.current_bytes -= removed
+                self.entries[key] = entry, size
+                self.current_bytes += size
         if entry is None:
             return {}
-        if isinstance(entry, _SpilledProvenance):
-            return entry.row(row)
         return {name: entry.column(i)[row].as_py() for i, name in enumerate(entry.schema.names)}
 
     def close(self):
-        while self.entries:
-            self._evict()
+        self.entries.clear()
+        self.current_bytes = 0
 
 
 def _managed_loader(function):
@@ -321,13 +227,9 @@ def _managed_loader(function):
 class _RowGroupTextCache:
     """Optional decoded-text LRU with an approximate Python-memory byte bound."""
 
-    def __init__(self, parquet_paths, fingerprints, max_bytes):
+    def __init__(self, parquet_paths, max_bytes):
         self.paths = parquet_paths
-        self.fingerprints = fingerprints
-        self.stats_at_open = []
-        for path in parquet_paths:
-            stat = os.stat(path)
-            self.stats_at_open.append((stat.st_size, stat.st_mtime_ns))
+        self.stats_at_open = [_shard_stat(path) for path in parquet_paths]
         self.max_bytes = max_bytes
         self.entries = OrderedDict()
         self.current_bytes = 0
@@ -336,11 +238,17 @@ class _RowGroupTextCache:
         self.evictions = 0
         self.oversized = 0
 
+    def _check(self, index):
+        try:
+            if _shard_stat(self.paths[index]) == self.stats_at_open[index]:
+                return
+        except OSError as error:
+            raise DatasetChangedError(f"Cannot stat cached shard: {self.paths[index]}") from error
+        raise DatasetChangedError(f"Parquet shard changed during cached reading: {self.paths[index]}")
+
     def get(self, pq_idx, rg_idx, parquet_file):
-        stat = os.stat(self.paths[pq_idx])
-        if (stat.st_size, stat.st_mtime_ns) != self.stats_at_open[pq_idx]:
-            raise DatasetChangedError(f"Parquet shard changed during cached reading: {self.paths[pq_idx]}")
-        key = (self.fingerprints[pq_idx], rg_idx)
+        self._check(pq_idx)
+        key = (pq_idx, rg_idx)
         entry = self.entries.pop(key, None)
         if entry is not None:
             self.entries[key] = entry
@@ -349,6 +257,7 @@ class _RowGroupTextCache:
 
         self.misses += 1
         texts = parquet_file.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+        self._check(pq_idx)
         size_bytes = sys.getsizeof(texts) + sum(sys.getsizeof(text) for text in texts)
         if size_bytes > self.max_bytes:
             self.oversized += 1
@@ -415,8 +324,8 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
                     else:
                         pf = file_cache.get(pq_idx)
                         texts = (
-                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None
-                            else pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None else
+                            pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
                         )
                 except Exception as error:
                     if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
@@ -536,8 +445,8 @@ def _document_batches(
                         batch = (
                             token_cache_reader.read_row_group(pq_idx, rg_idx)
                             if token_cache_reader is not None else
-                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None
-                            else pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                            row_group_cache.get(pq_idx, rg_idx, pf) if row_group_cache is not None else
+                            pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
                         )
                     except Exception as error:
                         if (token_cache_reader is not None or isinstance(error, DatasetChangedError)
@@ -775,15 +684,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
     buffer_size=1000, data_dir=None, *, shuffle_seed=DEFAULT_DATA_SHUFFLE_SEED,
-    independent_documents=False,
-    row_group_cache_bytes=0, bad_sample_policy="error",
+    independent_documents=False, row_group_cache_bytes=0, bad_sample_policy="error",
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
     token_cache_bindings=None, reject_cross_split_duplicates=False,
-    legacy_full_shard_sha256=None,
     allow_empty_eval_rank=False,
+    fim_rate=0.0,
     finite=None,
     _track_state=True,
-    profile_phases=False,
     _resources=None,
 ):
     """
@@ -803,12 +710,22 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     before requesting the next one, and clone tensors that must be retained.
     Callers using another CUDA stream must synchronize it before advancing.
     """
+    fim = None
+    if fim_rate:
+        if split != "train" or not 0 < fim_rate <= 1 or not _track_state:
+            raise ValueError("FIM requires tracked training data and a rate in (0, 1]")
+        from nanochat.training_routes.fim import FillMiddle
+        fim = FillMiddle(tokenizer, T, fim_rate)
+
+    def prepare_document(tokens, ref):
+        if fim is None:
+            return tokens
+        return fim.pretrain(tokens, random.Random(_shuffle_seed(shuffle_seed, "fim", ref)))
+
     if type(B) is not int or B < 1 or type(T) is not int or T < 1:
         raise ValueError("Batch size and sequence length must be positive integers.")
     if tokenizer_batch_size <= 0 or buffer_size <= 0:
         raise ValueError("tokenizer_batch_size and buffer_size must be positive.")
-    if type(row_group_cache_bytes) is not int or row_group_cache_bytes < 0:
-        raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
     if type(allow_empty_eval_rank) is not bool:
         raise ValueError("allow_empty_eval_rank must be a boolean.")
     if finite is None:
@@ -818,12 +735,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         raise ValueError("finite must be a boolean.")
     if bad_sample_policy not in ("error", "skip"):
         raise ValueError("bad_sample_policy must be 'error' or 'skip'.")
-    if legacy_full_shard_sha256 is not None and type(legacy_full_shard_sha256) is not bool:
-        raise ValueError("legacy_full_shard_sha256 must be True, False, or None.")
     for name, limit in (("max_document_chars", max_document_chars),
                         ("max_document_tokens", max_document_tokens)):
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError(f"{name} must be a positive integer or None.")
+    if type(row_group_cache_bytes) is not int or row_group_cache_bytes < 0:
+        raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
     if token_cache_bindings and row_group_cache_bytes:
         raise ValueError("Row Group text caching cannot be combined with the offline Token cache.")
     if token_cache_bindings and max_document_chars is not None:
@@ -864,8 +781,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         packing_algorithm = _PACKING_ALGORITHM
     lossless = packing_algorithm == _PACKING_ALGORITHM
     _, rank, _, world_size = get_dist_info()
-    verified_hashes = {}
-    legacy_verified_hashes = {}
     if (finite or reject_cross_split_duplicates) and not (_track_state or exact_resume):
         _, verified_hashes = _verified_dataset_manifests(
             parquet_paths, data_dir, verify_bytes=token_cache_reader is None,
@@ -885,32 +800,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             Path(path).resolve() for path in parquet_paths
             if Path(path).resolve() not in verified_hashes
         ]
-        effective_legacy_hash = None
         if legacy_paths:
-            if legacy_full_shard_sha256 is None:
-                saved_mode = (
-                    resume_state_dict.get("config", {}).get("legacy_full_shard_sha256")
-                    if exact_resume else None
-                )
-                effective_legacy_hash = saved_mode if saved_mode is not None else not exact_resume
-                if exact_resume and saved_mode is None:
-                    logger.warning(
-                        "Resuming an older dataloader checkpoint using metadata-only identity "
-                        "for legacy Parquet shards; same-size, same-mtime content changes cannot be detected."
-                    )
-            else:
-                effective_legacy_hash = legacy_full_shard_sha256
-            if effective_legacy_hash:
-                shard_hashes = [(str(path), _sha256_file(path)) for path in legacy_paths]
-                legacy_verified_hashes = {Path(path): digest for path, digest in shard_hashes}
-                dataset_signature = hashlib.sha256(json.dumps(
-                    [dataset_signature, shard_hashes], sort_keys=True,
-                ).encode()).hexdigest()
-            elif not exact_resume:
-                logger.warning(
-                    "Legacy Parquet shard identity is metadata-only; content-preserving size/mtime "
-                    "changes will not be detected on resume."
-                )
+            shard_hashes = [(str(path), _sha256_file(path)) for path in legacy_paths]
+            dataset_signature = hashlib.sha256(json.dumps(
+                [dataset_signature, shard_hashes], sort_keys=True,
+            ).encode()).hexdigest()
         config = {
             "rank": rank,
             "world_size": world_size,
@@ -927,7 +821,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "packing_algorithm": packing_algorithm,
             "finite": finite,
             "independent_documents": independent_documents,
-            "row_group_cache_bytes": row_group_cache_bytes,
             "bad_sample_policy": bad_sample_policy,
             "max_document_chars": max_document_chars,
             "max_document_tokens": max_document_tokens,
@@ -938,25 +831,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             ),
             "reject_cross_split_duplicates": reject_cross_split_duplicates,
         }
+        # Preserve fingerprints for runs created without a cache setting.
+        if fim:
+            config["fim_rate"] = fim_rate
+        if row_group_cache_bytes or (exact_resume and "row_group_cache_bytes" in resume_state_dict["config"]):
+            config["row_group_cache_bytes"] = row_group_cache_bytes
         if dataset_manifests:
             config["dataset_manifests"] = dataset_manifests
         if legacy_paths:
-            config["legacy_full_shard_sha256"] = effective_legacy_hash
+            config["legacy_full_shard_sha256"] = True
 
-    row_group_cache = None
-    if row_group_cache_bytes:
-        # A cache key is the actual shard byte hash plus row group index. A
-        # metadata-only signature would be too weak for decoded data reuse.
-        fingerprints = [
-            verified_hashes.get(Path(path).resolve())
-            or legacy_verified_hashes.get(Path(path).resolve())
-            or _sha256_file(path)
-            for path in parquet_paths
-        ]
-        row_group_cache = _RowGroupTextCache(
-            parquet_paths, fingerprints, row_group_cache_bytes,
-        )
-
+    row_group_cache = _RowGroupTextCache(parquet_paths, row_group_cache_bytes) if row_group_cache_bytes else None
     cursor = {"epoch": 1, "group_pos": rank, "row_pos": 0} if shuffle_enabled else None
     doc_refs = []
     doc_buffer = []
@@ -972,7 +857,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         for key, value in config.items():
             # Older v2 checkpoints predate this opt-in mode and mean False.
             legacy_defaults = {
-                "independent_documents": False, "row_group_cache_bytes": 0,
+                "row_group_cache_bytes": 0,
+                "independent_documents": False,
                 "bad_sample_policy": "error", "max_document_chars": None,
                 "max_document_tokens": None, "track_packed_refs": False,
                 "token_cache_bindings": None, "token_cache_fingerprint": None,
@@ -983,8 +869,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             }
             saved_value = saved_config.get(key, legacy_defaults.get(key))
             if saved_value != value:
+                context = " 离线 Token 缓存（offline Token IDs）与检查点不一致。" if key == "token_cache_fingerprint" else ""
                 raise ValueError(
-                    f"Dataloader resume mismatch for {key}: checkpoint has {saved_value!r}, current value is {value!r}."
+                    f"Dataloader resume mismatch for {key}: checkpoint has {saved_value!r}, current value is {value!r}.{context}"
                 )
         cursor = resume_state_dict["cursor"]
         pq_idx = resume_state_dict.get("pq_idx", pq_idx)
@@ -1013,6 +900,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
                 ))
             del texts
+        if fim:
+            doc_buffer = [prepare_document(doc, ref) for doc, ref in zip(doc_buffer, doc_refs)]
         if lossless:
             doc_offsets = resume_state_dict.get("buffer_offsets")
             if (not isinstance(doc_offsets, list) or len(doc_offsets) != len(doc_buffer)
@@ -1023,7 +912,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     batches = _document_batches(
         split, cursor, tokenizer_batch_size, parquet_paths=parquet_paths, include_row_offset=True,
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
-        row_group_cache=row_group_cache, bad_sample_policy=bad_sample_policy,
+        bad_sample_policy=bad_sample_policy,
+        row_group_cache=row_group_cache,
         token_cache_reader=token_cache_reader,
         allow_empty_rank=(world_size > 1 and (finite or split != "train")
                           and (not _track_state or allow_empty_eval_rank)),
@@ -1090,20 +980,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                          else not exact_resume or cursor_at_start)
     pending_batch = None
     source_exhausted = False
-    profile_timing = None
 
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, epoch_check_armed, empty_rank, pending_batch
         nonlocal source_exhausted
         if pending_batch is None:
-            read_started = time.perf_counter() if profile_phases else None
             item = next(batches, None)
             if item is None:
                 source_exhausted = True
                 return
             doc_batch, position = item
-            if profile_phases:
-                profile_timing["read_wait_s"] += time.perf_counter() - read_started
         else:
             doc_batch, position = pending_batch
             pending_batch = None
@@ -1180,12 +1066,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 token_lists = []
                 if valid_texts:
                     try:
-                        encode_started = time.perf_counter() if profile_phases else None
                         token_lists = tokenizer.encode(
                             valid_texts, prepend=bos_token, num_threads=tokenizer_threads,
                         )
-                        if profile_phases:
-                            profile_timing["tokenize_s"] += time.perf_counter() - encode_started
                         if len(token_lists) != len(valid_refs):
                             raise ValueError("Tokenizer returned a different number of documents")
                     except Exception:
@@ -1198,7 +1081,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                                        for tokens, ref in zip(token_lists, valid_refs)]
             for tokens, ref in zip(token_lists, valid_refs):
                 if tokens is not None:
-                    doc_buffer.append(tokens)
+                    doc_buffer.append(prepare_document(tokens, ref))
                     if lossless:
                         doc_offsets.append(1)
                     if _track_state:
@@ -1236,11 +1119,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         return provenance_cache.get(source_pq, source_rg, source_row)
 
     while True:
-        if profile_phases:
-            profile_timing = {"read_wait_s": 0.0, "tokenize_s": 0.0,
-                              "pack_s": 0.0, "best_fit_scan_s": 0.0,
-                              "buffer_pop_s": 0.0, "document_tensor_s": 0.0,
-                              "cpu_build_s": 0.0, "h2d_s": 0.0}
         # Snapshot the cursor and ordered buffer before packing the unconsumed batch.
         state_dict = {}
         if _track_state:
@@ -1265,7 +1143,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         }
         packed_refs = [] if track_packed_refs and _track_state else None
         batch_read_refs = [] if track_packed_refs and _track_state else None
-        pack_started = time.perf_counter() if profile_phases else None
         real_token_buffer.zero_()
         for row_idx in range(B):
             pos = 0
@@ -1286,7 +1163,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if empty_rank or not doc_buffer:
                     continue
 
-                scan_started = time.perf_counter() if profile_phases else None
                 best_idx = 0 if lossless and pos == 0 else -1
                 if best_idx < 0:
                     best_len = 0
@@ -1297,15 +1173,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                             best_len = doc_len
                     if best_idx < 0 and not lossless:
                         best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
-                if profile_phases:
-                    profile_timing["best_fit_scan_s"] += time.perf_counter() - scan_started
                 if best_idx < 0:
                     # No complete document fits. Keep the buffer for the next row.
                     row_buffer[row_idx, pos:] = bos_token
                     if document_buffer is not None:
                         document_buffer[row_idx, pos:] = -1
                     break
-                pop_started = time.perf_counter() if profile_phases else None
                 doc = doc_buffer[best_idx]
                 ref = doc_refs[best_idx] if _track_state else None
                 original_length = len(doc)
@@ -1319,8 +1192,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         doc_offsets.pop(best_idx)
                     if _track_state:
                         doc_refs.pop(best_idx)
-                if profile_phases:
-                    profile_timing["buffer_pop_s"] += time.perf_counter() - pop_started
                 batch_metrics["documents_packed"] += 1
                 batch_metrics["documents_started"] += offset == 1
                 batch_metrics["continuation_chunks"] += offset > 1
@@ -1351,14 +1222,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     }
                     packed_entry.update(provenance_by_ref(ref))
                     packed_refs.append(packed_entry)
-                if profile_phases:
-                    tensor_started = time.perf_counter()
-                    packed_tensor = torch.tensor(doc, dtype=torch.long)
-                    profile_timing["document_tensor_s"] += time.perf_counter() - tensor_started
-                    row_buffer[row_idx, pos:end] = packed_tensor
-                    del packed_tensor
-                else:
-                    row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
+                row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
                 real_token_buffer[row_idx, pos:end] = True
                 if independent_documents:
                     document_buffer[row_idx, pos:end] = document_index
@@ -1367,12 +1231,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
         if source_exhausted and not batch_metrics["documents_packed"] and not empty_rank:
             return
-        if profile_phases:
-            profile_timing["pack_s"] = max(
-                0.0, time.perf_counter() - pack_started
-                - profile_timing["read_wait_s"] - profile_timing["tokenize_s"],
-            )
-        cpu_build_started = time.perf_counter() if profile_phases else None
         if empty_rank:
             batch_metrics["dummy_no_valid_data"] = True
 
@@ -1415,32 +1273,22 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         })
 
         state_dict.update(pq_idx=pq_idx, rg_idx=rg_idx, epoch=epoch)
+        if row_group_cache is not None:
+            state_dict["row_group_cache_stats"] = row_group_cache.stats()
         state_dict["batch_metrics"] = batch_metrics
         state_dict["bad_sample_stats_after"] = json.loads(json.dumps(bad_sample_stats))
         if packed_refs is not None:
             state_dict["packed_refs"] = packed_refs
             state_dict["read_refs"] = batch_read_refs
-        if row_group_cache is not None:
-            state_dict["row_group_cache_stats"] = row_group_cache.stats()
-
-        if profile_phases:
-            profile_timing["cpu_build_s"] = time.perf_counter() - cpu_build_started
 
         # Complete each copy before yielding: the pinned CPU staging buffers
         # are rewritten as soon as the generator advances to the next batch.
         # Async prefetch would require separate slots and completion events.
-        h2d_started = time.perf_counter() if profile_phases else None
         gpu_buffer.copy_(cpu_buffer, non_blocking=False)
         if independent_documents:
             document_ids.copy_(document_buffer[:, :-1], non_blocking=False)
-            if profile_phases:
-                profile_timing["h2d_s"] = time.perf_counter() - h2d_started
-                state_dict["profile_timing"] = profile_timing
             yield inputs, targets, state_dict, document_ids
         else:
-            if profile_phases:
-                profile_timing["h2d_s"] = time.perf_counter() - h2d_started
-                state_dict["profile_timing"] = profile_timing
             yield inputs, targets, state_dict
         if empty_rank and split == "train":
             # Retry the next read epoch after this synchronized zero-target

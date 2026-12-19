@@ -15,6 +15,17 @@ class FillMiddle:
         if self.room < 3:
             raise ValueError("FIM needs room for delimiters and three nonempty spans")
 
+    def pretrain(self, document, rng):
+        """Reorder complete documents only. NTP trains all spans, including delimiters."""
+        if len(document) - 1 > self.room:
+            return document
+        source = ((document[:-1], document[1:]),)
+        reordered = self.transform(source, rng)
+        if reordered is source:
+            return document
+        (ids, targets), = reordered
+        return ids + [targets[-1]]
+
     def transform(self, example, rng):
         (_, tokens), = example
         if len(tokens) < 3 or rng.random() >= self.rate:

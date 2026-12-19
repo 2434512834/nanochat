@@ -1,5 +1,4 @@
 import json
-from functools import lru_cache
 from dataclasses import asdict
 
 import pytest
@@ -8,21 +7,6 @@ from test_checkpoint_manager import make_tokenizer, small_config
 from nanochat.checkpoint_manager import build_model, load_model_from_dir, save_checkpoint
 from nanochat.gpt import GPT
 from scripts.post_train import encode, run
-
-
-@pytest.fixture(scope="module", autouse=True)
-def reuse_attention_probe():
-    # Reuse the real isolated probe only for identical tiny-model configurations.
-    from nanochat import gpt
-    original = gpt.resolve_isolated_attention_backend
-    cached = lru_cache(maxsize=8)(original)
-
-    def probe(device, dtype, head_dim, heads, kv_heads, windows, requested, **kwargs):
-        return cached(device, dtype, head_dim, heads, kv_heads, tuple(windows), requested, **kwargs)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(gpt, "resolve_isolated_attention_backend", probe)
-        yield
 
 
 @pytest.mark.parametrize("kind", ["cpt", "kd", "dpo"])

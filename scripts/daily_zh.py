@@ -95,12 +95,7 @@ def export(directory, samples=None):
         dump(directory / name, items)
 
 
-def evaluate(split, predictions):
-    rows = load()[split]
-    if not isinstance(predictions, dict) or set(predictions) != {r["text"] for r in rows}:
-        raise ValueError("expected exactly one prediction per evaluation text")
-    scores = [reward(r, predictions[r["text"]]) for r in rows]
-    return dict(n=len(rows), exact=scores.count(1) / len(rows), mean_reward=sum(scores) / len(rows))
+from eval.chinese import evaluate_daily_zh as evaluate
 
 
 if __name__ == "__main__":

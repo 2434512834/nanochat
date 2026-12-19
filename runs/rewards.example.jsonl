@@ -1,0 +1,13 @@
+{"verifier":"exact","answer":"蓝色","environment":{},"difficulty":0,"prompt":"原样输出蓝色"}
+{"verifier":"numeric_last","answer":"9","environment":{},"difficulty":0.08,"prompt":"五加四等于多少？"}
+{"verifier":"math","answer":"1.5 m","environment":{"atol":0.001},"difficulty":0.17,"prompt":"150 cm 是多少米？"}
+{"verifier":"logic","answer":"{\"a\":1,\"b\":2}","environment":{"domains":{"a":[1,2],"b":[1,2]},"constraints":[["a","lt","b"]]},"difficulty":0.25,"prompt":"用 JSON 给 a,b 赋 1 或 2，要求 a 小于 b。"}
+{"verifier":"code","answer":"def inc(x): return x+1","environment":{"function":"inc","tests":[{"args":[3],"expected":4},{"args":[-5],"expected":-4}]},"difficulty":0.33,"prompt":"只写 Python 函数 inc(x)，返回整数 x 加一。"}
+{"verifier":"instruction","answer":"早安，朋友。","environment":{"rules":[["prefix","早安"],["suffix","。"],["max_chars",10]]},"difficulty":0.42,"prompt":"用早安开头，句末用句号，限十字。"}
+{"verifier":"json","answer":"{\"n\":2}","environment":{"schema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false}},"difficulty":0.5,"prompt":"输出仅包含整数 n 的 JSON 对象。"}
+{"verifier":"tool","answer":"{\"name\":\"add\",\"args\":[3,5]}","environment":{"call":{"name":"add","args":[3,5]},"result":8},"difficulty":0.58,"prompt":"输出 JSON 调用 add，参数 3 和 5。"}
+{"verifier":"conversation","answer":"绿色","environment":{"remember":[[0,"绿色"]],"contradictions":["红色"]},"difficulty":0.67,"messages":[{"role":"user","content":"我喜欢绿色。"},{"role":"assistant","content":"记住了。"},{"role":"user","content":"我之前说的颜色是什么？"},{"role":"assistant","content":"绿色"}]}
+{"verifier":"fact","answer":"{\"answer\":\"杭州\",\"source\":\"A\",\"quote\":\"杭州是浙江省省会\"}","environment":{"answer":"杭州","sources":{"A":"杭州是浙江省省会"}},"difficulty":0.75,"prompt":"来源 A 说“杭州是浙江省省会”。以 answer、source 和 quote 三个字段回答省会。"}
+{"verifier":"agent","answer":"[\"unlock\",\"enter\"]","environment":{"initial":"locked","goal":"inside","transitions":{"locked":{"unlock":"open"},"open":{"enter":"inside"}},"max_steps":3},"difficulty":0.83,"prompt":"从门外到室内，先 unlock 再 enter，以 JSON 动作列表回答。"}
+{"verifier":"process","answer":"3\n9","environment":{"steps":[["3"],["9"]]},"difficulty":0.92,"prompt":"分两行输出 1+2 的结果，再给出它的平方。"}
+{"verifier":"preference","answer":"请给我一杯水。","environment":{"votes":["请给我一杯水。","请给我一杯水。","给我水。"]},"difficulty":1,"prompt":"将“给我水”改成礼貌请求。"}

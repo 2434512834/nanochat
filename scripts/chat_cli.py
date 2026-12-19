@@ -7,7 +7,8 @@ import json
 import sys
 
 from nanochat.assistant_response import AssistantResponseParser
-from nanochat.checkpoint_manager import load_model
+from nanochat.chat_protocol import append_assistant_turn, request_budget
+from nanochat.inference import add_inference_weight_arguments, load_inference_model as load_model
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import Engine
@@ -47,7 +48,9 @@ def verified_arithmetic_response(engine, tokenizer, prompt, retry_prompt, settin
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
+    add_inference_weight_arguments(parser)
     add_generation_arguments(parser, short_flags=True)
+    parser.add_argument("--prefill-chunk-size", type=int, help="Prompt tokens per forward (default: whole prompt)")
     parser.add_argument("-i", "--source", default="sft", help="Source of the model: sft|rl")
     parser.add_argument("-g", "--model-tag", help="Model tag to load")
     parser.add_argument("-s", "--step", type=int, help="Step to load")
@@ -67,6 +70,8 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
+        parser.error("--prefill-chunk-size must be positive")
     one_shot = args.prompt is not None
     if one_shot and not args.prompt.strip():
         parser.error("--prompt must contain nonempty text")
@@ -89,13 +94,18 @@ def main(argv=None):
         device_type = args.device_type or autodetect_device_type()
         _, _, _, _, device = compute_init(device_type)
         model, tokenizer, meta = load_model(
-            args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
+            args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag, step=args.step,
+            inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
+            context_validation_report=args.context_validation_report,
             attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
         )
-        engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
+        policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)
+        engine = Engine(model, tokenizer, policy)
     # Interactive history needs a synthetic end marker for a length-limited reply.
-    generation_budget = generation.max_new_tokens + (0 if one_shot else 1)
+    generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()
+    if args.prefill_chunk_size is not None:
+        generation_kwargs["prefill_chunk_size"] = args.prefill_chunk_size
     print("Generation settings " + json.dumps(generation.as_dict(), sort_keys=True), file=sys.stderr)
     if not one_shot:
         print("\nNanoChat Interactive Mode")
@@ -151,7 +161,7 @@ def main(argv=None):
                             condition_prompt(retry_text, "direct"),
                             history_tokens=conversation_tokens, system_text=args.system,
                         )
-                        engine.context_policy.check_request(len(tokens), remaining + (0 if one_shot else 1),
+                        engine.context_policy.check_request(len(tokens), request_budget(remaining, multi_turn=not one_shot),
                                                             model=model)
                     except ValueError:
                         return None
@@ -170,8 +180,7 @@ def main(argv=None):
                 if one_shot:
                     return 0 if response is not None else 3
                 if response is not None:
-                    assistant_end = tokenizer.encode_special("<|assistant_end|>")
-                    conversation_tokens = [*candidate_tokens, *response.history_token_ids, assistant_end]
+                    conversation_tokens = append_assistant_turn(tokenizer, candidate_tokens, response.history_token_ids)
                 continue
             response_parser = AssistantResponseParser(
                 tokenizer, enable_tools=generation.enable_tools, stream=not args.json,
@@ -215,8 +224,7 @@ def main(argv=None):
             return 3 if args.answer_mode != "chat" and not response.content else 0
         # Replay the original model and tool tokens. The synthetic ending belongs
         # to history separately from the actual EOS/BOS stored on the response.
-        history_assistant_end = tokenizer.encode_special("<|assistant_end|>")
-        conversation_tokens = [*candidate_tokens, *response.history_token_ids, history_assistant_end]
+        conversation_tokens = append_assistant_turn(tokenizer, candidate_tokens, response.history_token_ids)
     return 0
 
 

@@ -37,8 +37,8 @@ def make_cache(model, *, seq_len=16, batch_size=1, num_layers=None, num_heads=No
         seq_len=seq_len,
         head_dim=config.n_embd // config.n_head if head_dim is None else head_dim,
         num_layers=config.n_layer if num_layers is None else num_layers,
-        device="cpu",
-        dtype=torch.float32,
+        device=model.cos.device,
+        dtype=model.cos.dtype,
     )
 
 
@@ -222,25 +222,79 @@ def test_reset_reused_batched_cache_matches_a_fresh_full_forward(model):
 def test_chunked_cache_state_matches_each_full_prefix_across_short_window(model):
     model.window_sizes = [(2, 0), (2, 0), (8, 0)]
     ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    check_cached_paths(model, ids, (3, 6, 8), tol=1e-5)
+
+
+def check_cached_paths(model, ids, boundaries, tol):
+    def fresh_cache():
+        return make_cache(model, batch_size=ids.size(0), seq_len=model.config.sequence_len)
+
     full_logits = model(ids)
-    chunk_cache = make_cache(model)
+    chunk_cache = fresh_cache()
+    token_cache = fresh_cache()
     start = 0
-    for length in (3, 3, 2):
-        end = start + length
-        logits = model(ids[:, start:end], kv_cache=chunk_cache)
-        prefix_cache = make_cache(model)
-        prefix_logits = model(ids[:, :end], kv_cache=prefix_cache)
-        assert chunk_cache.get_pos() == prefix_cache.get_pos() == end
-        torch.testing.assert_close(chunk_cache.k_cache[:, :, :end],
-                                   prefix_cache.k_cache[:, :, :end], atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(chunk_cache.v_cache[:, :, :end],
-                                   prefix_cache.v_cache[:, :, :end], atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(chunk_cache.prev_embedding, prefix_cache.prev_embedding,
-                                   atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(logits[:, -1:], prefix_logits[:, -1:], atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(logits[:, -1:], full_logits[:, end - 1:end],
-                                   atol=1e-5, rtol=1e-5)
+    for end in boundaries:
+        prefix_cache = fresh_cache()
+        prefix = model(ids[:, :end], kv_cache=prefix_cache, logits_mode="last")
+        chunk = model(ids[:, start:end], kv_cache=chunk_cache, logits_mode="last")
+        for i in range(start, end):
+            token = model(ids[:, i:i + 1], kv_cache=token_cache, logits_mode="last")
+        assert prefix_cache.get_pos() == end
+        assert prefix_cache.prev_embedding is not None
+        expected = full_logits[:, end - 1:end]
+        torch.testing.assert_close(prefix, expected, atol=tol, rtol=tol)
+        for path, cache, logits in (("chunk", chunk_cache, chunk), ("token", token_cache, token)):
+            context = f"{path} at prefix length {end}"
+            assert cache.get_pos() == end, context
+            torch.testing.assert_close(logits, expected, atol=tol, rtol=tol,
+                                       msg=lambda error: f"{context} logits: {error}")
+            # Only the written prefix is defined. Compare all layers and both batch rows.
+            for name in ("k_cache", "v_cache"):
+                torch.testing.assert_close(
+                    getattr(cache, name)[:, :, :end], getattr(prefix_cache, name)[:, :, :end],
+                    atol=tol, rtol=tol, msg=lambda error: f"{context} {name}: {error}",
+                )
+            torch.testing.assert_close(cache.prev_embedding, prefix_cache.prev_embedding,
+                                       atol=0, rtol=0, msg=lambda error: f"{context} smear: {error}")
         start = end
+    assert start == ids.size(1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("backend", ["sdpa", "fa2", "fa2-torch", "fa3"])
+@torch.inference_mode()
+def test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear(backend, monkeypatch):
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    torch.manual_seed(123)
+    config = GPTConfig(
+        sequence_len=64, vocab_size=128, n_layer=3, n_head=4, n_kv_head=2,
+        n_embd=256, window_pattern="L",
+        compute_dtype="bfloat16" if backend == "fa3" else "float16",
+    )
+    model = GPT(config).cuda().eval()
+    model.init_weights()
+    try:
+        selected = model.configure_attention_backend("cuda", backend)
+    except RuntimeError as error:
+        if backend == "sdpa":
+            raise
+        pytest.skip(str(error))
+    assert selected == backend
+    model.smear_lambda.fill_(0.8)
+    for block in model.transformer.h:
+        torch.nn.init.normal_(block.attn.c_proj.weight, std=0.03)
+    ids = torch.randint(config.vocab_size, (2, 41), device="cuda")
+    model.window_sizes = [(7, 0), (7, 0), (64, 0)]
+    if backend == "fa2-torch":
+        # The first eight keys fit. A multi-token continuation needs a local mask.
+        cache = make_cache(model, batch_size=2, seq_len=64)
+        model(ids[:, :8], kv_cache=cache)
+        before = cache_state(cache)
+        with pytest.raises(RuntimeError, match="requires full attention"):
+            model(ids[:, 8:11], kv_cache=cache)
+        assert_cache_unchanged(cache, before)
+        model.window_sizes = [(64, 0)] * config.n_layer
+    check_cached_paths(model, ids, (6, 8, 11, 23, 40, 41), tol=0.05 if backend == "fa3" else 0.01)
 
 
 @torch.inference_mode()
@@ -325,3 +379,42 @@ def test_prefill_flops_account_for_last_position_projection(model):
     assert model.estimate_prefill_flops(1, logits_mode="last") == model.estimate_prefill_flops(1)
     with pytest.raises(ValueError, match="logits_mode"):
         model.estimate_prefill_flops(tokens, logits_mode="none")
+
+
+@pytest.mark.parametrize("option", ["router_balance", "router_z_loss", "mtp_depth"])
+@torch.inference_mode()
+def test_training_options_rejected_before_cached_prefill(model, option):
+    cache = make_cache(model)
+    model(torch.tensor([[1, 2, 3, 4]]), kv_cache=cache)
+    before = cache_state(cache)
+    with pytest.raises(ValueError, match="Router losses|MTP requires"):
+        model(torch.tensor([[5, 6]]), kv_cache=cache, logits_mode="none", **{option: 1})
+    assert_cache_unchanged(cache, before)
+
+
+@pytest.mark.parametrize("failure", ["block", "projection"])
+@torch.inference_mode()
+def test_failed_chunk_can_be_retried(model, monkeypatch, failure):
+    ids = torch.arange(8).view(1, -1)
+    cache = make_cache(model)
+    model(ids[:, :4], kv_cache=cache, logits_mode="none")
+    k, v, positions, prev = cache_state(cache)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    with monkeypatch.context() as patch:
+        if failure == "block":
+            patch.setattr(model.transformer.h[1], "forward", fail)
+        else:
+            patch.setattr(model, "_project_logits", fail)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            model(ids[:, 4:6], kv_cache=cache, logits_mode="last")
+
+    torch.testing.assert_close(cache.cache_seqlens, positions)
+    torch.testing.assert_close(cache.prev_embedding, prev)
+    torch.testing.assert_close(cache.k_cache[:, :, :4], k[:, :, :4])
+    torch.testing.assert_close(cache.v_cache[:, :, :4], v[:, :, :4])
+    retry = model(ids[:, 4:6], kv_cache=cache, logits_mode="last")
+    torch.testing.assert_close(retry, model(ids[:, :6], logits_mode="last"))
+    torch.testing.assert_close(model(ids[:, 6:], kv_cache=cache), model(ids)[:, 6:])

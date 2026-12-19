@@ -62,6 +62,28 @@ def token_cache_fixture(tmp_path):
     return dataset, cache, tokenizer
 
 
+def test_base_cache_replays_online_batches_and_resume(token_cache_fixture):
+    import torch
+    from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit as loader
+
+    dataset, cache, tokenizer = token_cache_fixture
+    options = dict(tokenizer=tokenizer, B=1, T=8, split="train", device="cpu",
+                   data_dir=[str(dataset)], buffer_size=3, tokenizer_batch_size=2, track_packed_refs=True)
+    bindings = [(dataset, cache)]
+    online = loader(**options)
+    cached = loader(**options, token_cache_bindings=bindings)
+    for _ in range(5):
+        x, y, state = next(cached)
+        ox, oy, _ = next(online)
+        assert torch.equal(x, ox) and torch.equal(y, oy)
+    assert state["config"]["token_cache_fingerprint"]
+    resumed = loader(**options, token_cache_bindings=bindings, resume_state_dict=state)
+    rx, ry, _ = next(resumed)
+    assert torch.equal(rx, x) and torch.equal(ry, y)
+    with pytest.raises(ValueError, match="token_cache"):
+        next(loader(**options, resume_state_dict=state))
+
+
 def test_cached_documents_match_online_encoding_by_physical_row_group(token_cache_fixture):
     dataset, cache, tokenizer = token_cache_fixture
     paths = get_parquet_paths("train", dataset)

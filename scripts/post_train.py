@@ -10,6 +10,9 @@ import random
 import torch
 import torch.nn.functional as F
 
+from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.training_routes.encoding import encode_row
+from nanochat.stage_objectives import dpo_margin_loss
 from nanochat.common import resolve_precision_policy
 from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
 
@@ -35,33 +38,18 @@ def field(row, name):
 
 
 def encode(row, kind, tok, limit):
-    if kind == "cpt":
-        text = field(row, "text")
-        ids = tok.encode(text, prepend=tok.get_bos_token_id())
-        if len(ids) > limit + 1:
-            raise ValueError("Split long documents before training")
-        return [(ids[:-1], ids[1:])]
-
-    prompt = field(row, "prompt")
-    if kind == "kd":
-        field(row, "teacher")
-        answers = [field(row, "response")]
-    else:
-        answers = [field(row, key) for key in ("chosen", "rejected")]
-        if answers[0].strip() == answers[1].strip():
-            raise ValueError("Identical preference responses")
-    examples = []
-    for answer in answers:
-        ids, mask = tok.render_conversation({"messages": [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": answer},
-        ]})
-        if len(ids) > limit + 1 or not any(mask[1:]):
-            raise ValueError("Invalid or overlong response")
-        examples.append((ids[:-1], [i if m else -1 for i, m in zip(ids[1:], mask[1:])]))
-    if len(examples) == 2 and examples[0] == examples[1]:
-        raise ValueError("Identical tokenized responses")
-    return examples
+    # RSI rejects long documents instead of splitting a single replay item.
+    if kind != "cpt":
+        field(row, "prompt")
+    if kind == "dpo" and field(row, "chosen").strip() == field(row, "rejected").strip():
+        raise ValueError("Identical preference responses")
+    mode = "distill" if kind == "kd" else kind
+    chunks = encode_row(row, mode, tok, limit)
+    examples = next(chunks)
+    if next(chunks, None) is not None:
+        raise ValueError("Split long documents before training")
+    # GPT's native supervised loss uses -1, stage objectives use -100.
+    return [(x, [-1 if t == -100 else t for t in y]) for x, y in examples]
 
 
 def nll(model, example):
@@ -76,37 +64,11 @@ def margin(model, pair):
 def objective(model, sample, beta):
     examples, reference = sample
     if reference is not None:
-        return -F.logsigmoid(beta * (margin(model, examples) - reference))
+        return dpo_margin_loss(margin(model, examples), reference, beta)[0]
     return nll(model, examples[0]) / sum(t != -1 for t in examples[0][1])
 
 
-@torch.no_grad()
-def evaluate(model, valid, general, beta, *, domain_bytes=None):
-    was_training = model.training
-    model.eval()
-    try:
-        total = math.fsum(nll(model, x).item() for x, _ in general)
-        result = {"general_bpb": total / (math.log(2) * sum(size for _, size in general))}
-        if valid[0][1] is not None:
-            gaps = torch.stack([margin(model, pair) for pair, _ in valid])
-            reference = gaps.new_tensor([ref for _, ref in valid])
-            rewards = beta * (gaps - reference)
-            result.update(
-                chosen_win_rate=(gaps > 0).float().mean().item(),
-                reward_accuracy=(rewards > 0).float().mean().item(),
-                reward_margin=rewards.mean().item(),
-                loss=-F.logsigmoid(rewards).mean().item(),
-            )
-        else:
-            # Aggregate over supervised targets, including assistant_end for KD.
-            total = math.fsum(nll(model, examples[0]).item() for examples, _ in valid)
-            count = sum(t != -1 for examples, _ in valid for t in examples[0][1])
-            result["loss"] = total / count
-            if domain_bytes is not None:
-                result["domain_bpb"] = total / (math.log(2) * domain_bytes)
-        return result
-    finally:
-        model.train(was_training)
+from eval.stage_metrics import evaluate_post as evaluate
 
 
 class ValidationRejected(ValueError):
@@ -118,6 +80,7 @@ class ValidationRejected(ValueError):
 
 def run(kind, argv=None, *, check_budget=lambda: None):
     parser = argparse.ArgumentParser(description=kind)
+    add_attention_backend_argument(parser)
     for key in ("source", "output", "train", "valid", "general"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--source-step", type=int, required=True)
@@ -148,7 +111,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
             else output.parent / "stage_work" / output.name)
     device = torch.device(a.device)
     torch.manual_seed(a.seed)
-    model, tok, meta = build_model(a.source, a.source_step, device, "train",
+    model, tok, meta = build_model(a.source, a.source_step, device, "train", attention_backend=a.attention_backend,
                                   precision_policy=resolve_precision_policy(device, "float32") if device.type == "cpu" else None,
                                   allow_precision_change=device.type == "cpu")
     hashes = {}
@@ -193,7 +156,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
 
     if a.resume:
         del model
-        model, tok, saved = build_model(work, a.resume, device, "train")
+        model, tok, saved = build_model(work, a.resume, device, "train", attention_backend=a.attention_backend)
         if saved["provenance"] != provenance or model.attention_backend != config["attention_backend"]:
             raise ValueError("Resume provenance mismatch")
         baseline = saved["baseline"]

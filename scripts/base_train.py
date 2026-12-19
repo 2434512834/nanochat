@@ -18,9 +18,8 @@ import copy
 import hashlib
 import json
 import time
+process_started = time.monotonic()
 import math
-import argparse
-import sys
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -30,7 +29,7 @@ import torch
 import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
-from nanochat.gpt import FFN_ACTIVATIONS, GPT, GPTConfig, Linear
+from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.model_config import bind_model_config
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
@@ -39,7 +38,7 @@ from nanochat.dataloader import (
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
-from nanochat.dataset import BASE_VALIDATION_PROTOCOL, add_dataset_path_argument, fingerprint_base_validation
+from nanochat.dataset import BASE_VALIDATION_PROTOCOL, fingerprint_base_validation
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, print_banner,
                              get_base_dir, autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
@@ -48,146 +47,48 @@ from nanochat.checkpoint_manager import (
     finalize_base_checkpoint,
     load_checkpoint_with_tokenizer,
     load_optimizer_checkpoint,
+    optimizer_restore_guard,
     model_config_from_checkpoint,
     publish_checkpoint_labels,
     save_checkpoint,
     tokenizer_sha256,
 )
 from nanochat.loss_eval import evaluate_bpb
-from nanochat.training_stats import CompileTimer, TrainingStepWindow
+from nanochat.training_stats import CompileTimer, TrainingStepWindow, training_snapshot
 from nanochat.training_config import (
-    BASE_REFERENCE_BATCH_SIZE, accumulation_plan, base_batch_lr_scale, head_layout,
+    BASE_REFERENCE_BATCH_SIZE, accumulation_plan, base_batch_lr_scale, flops_budget_steps, head_layout,
     validate_distributed_launch,
 )
 from nanochat.cooperative_stop import (
-    StopSignals, checkpoint_timer_due_on_primary, stop_requested_across_ranks,
+    StopSignals, checkpoint_timer_due_on_primary, stop_flags,
 )
 from nanochat.run_identity import RunRecorder, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.offline import offline_enabled, preflight_offline
-from scripts.optimization_profile import (BudgetGuard, TrainingPhaseProfiler,
-                                          TrainingStepProfiler, write_phase_summary)
+from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 from nanochat.exposure_audit import ExposureAudit, rank_database_path
 from nanochat.engine import Engine
-from nanochat.context_policy import resolve_context_policy
+from nanochat.training_generation import preview_kwargs, training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
-from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
+from nanochat.training_routes.recompute import configure_memory
+from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
+from nanochat.training_routes.mtp import resolve_depth
+from nanochat.training_routes.decay import decay_fraction
+from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
+from nanochat.attention import BUDGETED, VARIANTS
+from nanochat.flash_attention import ATTENTION_BACKENDS
+from nanochat.attention_report import configure_training_attention
 from scripts.base_eval import evaluate_core
 print_banner()
 
 # -----------------------------------------------------------------------------
 # CLI arguments
-GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
-DEFAULT_TRAIN_ATTENTION = "gqa-2"
-parser = argparse.ArgumentParser(description="Pretrain base model")
-add_dataset_path_argument(parser)
-add_attention_backend_argument(parser)
-# Logging
-parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
-# Runtime
-parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
-parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
-parser.add_argument("--profile-compile", action="store_true", help="log PyTorch compilation and CUDA graph capture time by phase")
-parser.add_argument("--train-profile-dir", type=str, default=None, help="write a live training-step profiler trace here, per rank")
-parser.add_argument("--train-profile-steps", type=int, default=3, help="successful optimizer steps in the profiler trace after its warmup")
-parser.add_argument("--gpu-budget-hours", type=float, default=None, help="optional total campaign GPU-hour cap, including prior runs and this launch")
-parser.add_argument("--budget-spent-gpu-hours", type=float, default=None, help="GPU hours charged to prior campaign runs; on resume defaults to checkpoint ledger")
-parser.add_argument("--budget-reserve-seconds", type=float, default=300.0, help="wall seconds reserved for final evaluation and checkpoint")
-parser.add_argument("--budget-expected-step-seconds", type=float, default=0.0, help="conservative wall-time bound for a full optimizer step before calibration")
-parser.add_argument("--model-seed", type=int, default=None, help="seed used for new model weight initialization (default: 42; restored from checkpoint on resume)")
-parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
-parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
-parser.add_argument("--row-group-cache-mib", type=int, default=None, help="decoded Parquet row-group LRU capacity in MiB (default: 0; checkpoint value on resume)")
-parser.add_argument("--token-cache-dir", action="append", default=None,
-                    help="verified offline Token cache directory; repeat once per --dataset-path")
-parser.add_argument("--bad-sample-policy", choices=("error", "skip"), default=None,
-                    help="how to handle invalid Parquet text/tokenizer rows (default: error; checkpoint value on resume)")
-parser.add_argument("--max-document-chars", type=int, default=None, help="optional character limit before tokenization")
-parser.add_argument("--max-document-tokens", type=int, default=None, help="optional encoded document length limit")
-parser.add_argument("--track-packed-refs", action=argparse.BooleanOptionalAction, default=None,
-                    help="record physical document references and per-source supervised tokens in checkpoints")
-parser.add_argument("--exposure-audit-dir", type=str, default=None,
-                    help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
-parser.add_argument("--reject-cross-split-duplicates", action=argparse.BooleanOptionalAction, default=None,
-                    help="fail when a verified dataset manifest reports exact normalized duplicates across splits")
-parser.add_argument("--legacy-full-shard-sha256", action=argparse.BooleanOptionalAction, default=None,
-                    help="bind unmanifested Parquet shards by full bytes (default: on for new runs, checkpoint policy on resume)")
-parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
-                    help="isolate packed documents in attention and Smear, and mask cross-document BOS targets (default: off; checkpoint policy on resume)")
-parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
-                    help="experimental: restart RoPE positions at each packed document (requires independent documents)")
-# FP8 training
-parser.add_argument("--fp8", action="store_true", help="enable FP8 training on a supported CUDA GPU")
-parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise"], help="FP8 scaling recipe (only tensorwise is implemented)")
-# Model architecture
-parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
-parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
-parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
-parser.add_argument("--attention", choices=("mha", *GQA_KV_HEADS), help=f"attention type (default: {DEFAULT_TRAIN_ATTENTION} for new runs, checkpoint architecture on resume)")
-parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
-parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
-parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
-parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
-parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
-parser.add_argument("--ffn-activation", choices=FFN_ACTIVATIONS, default=None,
-                    help="FFN activation for fresh training (default: relu2); resumes use the saved architecture")
-parser.add_argument("--ffn-hidden-dim", type=int, default=None, help="exact FFN hidden width; mutually exclusive with --ffn-expansion")
-parser.add_argument("--ffn-align", type=int, default=None, help="round FFN hidden width up to this multiple (default: 128)")
-parser.add_argument("--embedding-precision", choices=("A", "B", "C"), default=None,
-                    help="A: low precision embedding weights/moments; B: low precision weights with FP32 moments; C: FP32 weights/moments")
-# Training horizon (only one used, in order of precedence)
-parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
-parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
-parser.add_argument("--target-param-data-ratio", type=float, default=12, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
-# Optimization
-parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
-parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
-parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
-parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
-parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
-parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
-parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")
-parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
-parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
-parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
-parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
-parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
-parser.add_argument("--max-grad-norm", type=float, default=None,
-                    help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
-# Evaluation
-parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
-parser.add_argument("--eval-final-only", action="store_true",
-                    help="evaluate val bpb only at the final step when validation is enabled")
-parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
-parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
-parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
-parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
-parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
-parser.add_argument("--save-every-seconds", type=float, default=0.0,
-                    help="also save after this many wall seconds since the last published checkpoint (0=off)")
-parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None,
-                    help="compute dtype after binding the actual device (default: NANOCHAT_DTYPE or auto)")
-parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 when using float32")
-# Output
-parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
-from nanochat.training_routes.recompute import memory_options, configure_memory
-from nanochat.training_routes.decay import decay_fraction
-
-memory_options(parser)
-from nanochat.training_routes.architecture import architecture_options, DEFAULTS
-architecture_options(parser)
-parser.add_argument("--router-balance", type=float, default=0.0)
-parser.add_argument("--router-z-loss", type=float, default=0.0)
-parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
-parser.add_argument("--mtp-weight", type=float, default=0.1)
-parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
+parser = base_parser()
 args = parser.parse_args()
-def cli_supplied(name):
-    option = "--" + name.replace("_", "-")
-    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
-
+if args.resume_from_step == -1:
+    resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"))
 if args.timing_warmup_steps < 0:
     parser.error("--timing-warmup-steps must be nonnegative")
 if args.max_fp16_retries < 0:
@@ -273,7 +174,7 @@ if device_type not in ("cuda", "cpu", "mps"):
     parser.error("--device-type must be cuda, cpu, or mps")
 if args.fp8 and device_type != "cuda":
     parser.error("--fp8 requires a CUDA device; the flag cannot be ignored")
-requested_backend = args.attention_backend or os.environ.get(BACKEND_ENV, "auto")
+requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
 if requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
@@ -317,7 +218,7 @@ if args.resume_from_step < 0:
     check_offline_resources()
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 try:
-    precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
+    precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
     apply_precision_policy(precision)
 except (ValueError, RuntimeError) as error:
     parser.error(str(error))
@@ -337,6 +238,8 @@ gpu_peaks = None
 gpu_peak_flops = None
 
 resuming = args.resume_from_step != -1
+if not resuming and args.num_iterations > 0 and args.target_flops > 0:
+    parser.error("Choose either --num-iterations or --target-flops for a fresh run")
 timing_mode = "resume" if resuming else "fresh"
 distributed = is_ddp_initialized() and ddp_world_size > 1
 phase_seconds = {}
@@ -366,6 +269,7 @@ def report_timings(step, phases):
     print0(f"Timing ({timing_mode}, step {step}): {details}")
     metrics = {f"timing/{timing_mode}/{name}_s": seconds for name, seconds in timings.items()}
     wandb_run.log({"step": step, **metrics})
+    log_run_event("timing", step=step, phases_s=timings)
 
 
 # PyTorch invokes these callbacks for the outermost compiler or graph capture event.
@@ -388,11 +292,11 @@ if resuming:
     tokenizer_verified = meta_data["tokenizer_verified"]
     # Historical checkpoints used periodic validation by default.
     saved_user_options = {"eval_final_only": False, "lr_decay": "linear", "recompute": "off",
-                          "mtp_depth": 0, "mtp_weight": 0.1,
+                          "mtp_depth": 0, "mtp_weight": 0.1, "fim_rate": 0.,
                           "router_balance": 0.0, "router_z_loss": 0.0,
                           "loss_chunk_size": 0, **meta_data.get("user_config", {})}
     frozen_options = (
-        "router_balance", "router_z_loss",
+        "router_balance", "router_z_loss", "fim_rate",
         "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
         "device_batch_size", "target_flops", "target_param_data_ratio",
@@ -400,6 +304,8 @@ if resuming:
         "warmup_steps", "warmdown_ratio", "final_lr_frac", "fp8", "fp8_recipe",
         "eval_tokens", "eval_every", "eval_final_only", "core_metric_every", "core_metric_max_per_task",
         "sample_every", "save_every", "save_every_seconds", "max_fp16_retries", "max_grad_norm",
+        "sample_context_len", "sample_max_new_tokens", "sample_temperature", "sample_top_k",
+        "sample_seed", "sample_tools",
         "compute_dtype", "strict_fp32",
     )
     if meta_data.get("optimization_run", {}).get("budget") is not None:
@@ -418,7 +324,7 @@ if resuming:
     if not cli_supplied("strict_fp32") and "strict_fp32" not in saved_user_options:
         args.strict_fp32 = bool(meta_data.get("precision_policy", {}).get("strict_fp32", False))
     try:
-        precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
+        precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
         apply_precision_policy(precision)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
@@ -494,18 +400,18 @@ if resuming:
     saved_user_config = meta_data.get("user_config", {})
     if args.dataset_path is None:
         args.dataset_path = saved_user_config.get("dataset_path")
-    saved_token_caches = saved_user_config.get("token_cache_dir")
-    if args.token_cache_dir is not None and args.token_cache_dir != saved_token_caches:
+    saved_caches = saved_user_config.get("token_cache_dir")
+    if args.token_cache_dir is not None and args.token_cache_dir != saved_caches:
         parser.error("--token-cache-dir conflicts with the checkpoint data policy.")
-    args.token_cache_dir = saved_token_caches
+    args.token_cache_dir = saved_caches
     check_offline_resources()
+
+token_cache_bindings = None
 if args.token_cache_dir:
-    data_directories = args.dataset_path or [os.environ.get("NANOCHAT_DATASET_DIR")]
-    if not all(data_directories) or len(data_directories) != len(args.token_cache_dir):
+    directories = args.dataset_path or [os.environ.get("NANOCHAT_DATASET_DIR")]
+    if not all(directories) or len(directories) != len(args.token_cache_dir):
         parser.error("Provide one --token-cache-dir for each dataset directory.")
-    token_cache_bindings = list(zip(data_directories, args.token_cache_dir))
-else:
-    token_cache_bindings = None
+    token_cache_bindings = list(zip(directories, args.token_cache_dir))
 
 if resuming:
     saved_buffer_sizes = {state["config"].get("buffer_size") for state in saved_shuffle_states}
@@ -517,20 +423,22 @@ if resuming:
     args.packing_buffer_size = saved_buffer_size
 else:
     args.packing_buffer_size = 1000 if args.packing_buffer_size is None else args.packing_buffer_size
+args.row_group_cache_bytes = 0
+if args.row_group_cache_mib is not None:
+    if args.row_group_cache_mib < 0:
+        parser.error("--row-group-cache-mib must be nonnegative")
+    args.row_group_cache_bytes = args.row_group_cache_mib * 1024**2
+if resuming:
+    sizes = [state["config"].get("row_group_cache_bytes", 0) for state in saved_shuffle_states]
+    if any(type(size) is not int or size < 0 or size != sizes[0] for size in sizes):
+        parser.error("Invalid or inconsistent checkpoint Row Group cache capacities")
+    if args.row_group_cache_mib is not None and args.row_group_cache_bytes != sizes[0]:
+        parser.error("--row-group-cache-mib conflicts with the checkpoint dataloader state")
+    args.row_group_cache_bytes = sizes[0]
+if token_cache_bindings and args.row_group_cache_bytes:
+    parser.error("--row-group-cache-mib cannot be combined with --token-cache-dir")
 if args.packing_buffer_size <= 0:
     parser.error("--packing-buffer-size must be positive")
-if resuming:
-    saved_cache_sizes = {state["config"].get("row_group_cache_bytes", 0) for state in saved_shuffle_states}
-    if len(saved_cache_sizes) != 1:
-        raise ValueError("Checkpoint ranks disagree on the row-group cache capacity.")
-    saved_cache_bytes = saved_cache_sizes.pop()
-    if args.row_group_cache_mib is not None and args.row_group_cache_mib * 1024**2 != saved_cache_bytes:
-        parser.error("--row-group-cache-mib conflicts with the checkpoint dataloader state.")
-    args.row_group_cache_bytes = saved_cache_bytes
-else:
-    args.row_group_cache_bytes = 0 if args.row_group_cache_mib is None else args.row_group_cache_mib * 1024**2
-if args.row_group_cache_bytes < 0:
-    parser.error("--row-group-cache-mib must be nonnegative")
 for option, default in (("bad_sample_policy", "error"),
                         ("max_document_chars", None), ("max_document_tokens", None),
                         ("track_packed_refs", False), ("reject_cross_split_duplicates", False)):
@@ -549,8 +457,6 @@ for option in ("max_document_chars", "max_document_tokens"):
     value = getattr(args, option)
     if value is not None and value <= 0:
         parser.error(f"--{option.replace('_', '-')} must be positive")
-if token_cache_bindings and (args.row_group_cache_bytes or args.max_document_chars is not None):
-    parser.error("Offline Token cache cannot be combined with Row Group decode cache or a character limit.")
 
 # The packed-document objective is part of the training policy, not a property of
 # the model architecture. Never silently switch it when continuing a run.
@@ -564,7 +470,8 @@ if resuming:
         parser.error("--independent-documents conflicts with the checkpoint training policy.")
     args.independent_documents = saved_independent
 else:
-    args.independent_documents = False if args.independent_documents is None else args.independent_documents
+    if args.independent_documents is None:
+        args.independent_documents = True
 if resuming:
     saved_reset = bool(meta_data.get("training_policy", {}).get(
         "reset_document_positions", meta_data.get("user_config", {}).get("reset_document_positions", False)
@@ -612,6 +519,11 @@ def build_model_meta(depth, attention, *, aspect_ratio=None):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         **{key: getattr(args, key) for key in DEFAULTS},
         n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
+        use_mla=attention == "mla",
+        dsa_top_k=args.dsa_top_k if attention == "dsa" else None,
+        qsa_budget=args.qsa_budget if attention == "gdn+qsa" else None,
+        attention_variant=attention if attention in VARIANTS else None,
+        sparse_budget=args.sparse_budget if attention in BUDGETED else 128,
         window_pattern=args.window_pattern,
         ffn_hidden_dim=ffn_hidden_dim, ffn_activation=args.ffn_activation, long_window=args.long_window,
         short_window=args.short_window, embedding_precision=args.embedding_precision,
@@ -664,8 +576,8 @@ def resolve_training_horizon(m, batch_size, target_tokens):
         iterations = args.num_iterations
         label = "Using user-provided number of iterations"
     elif args.target_flops > 0:
-        iterations = round(args.target_flops / (m.estimate_flops() * batch_size))
-        label = "Calculated number of iterations from target FLOPs"
+        iterations = flops_budget_steps(args.target_flops, m.estimate_flops(), batch_size)
+        label = "Complete updates within estimated FLOPs budget (rounded down)"
     else:
         iterations = target_tokens // batch_size
         label = "Calculated number of iterations from target data:param ratio"
@@ -678,6 +590,7 @@ def resolve_training_horizon(m, batch_size, target_tokens):
 
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
+    resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"), checkpoint=model_config)
     for key in DEFAULTS:
         if cli_supplied(key) and getattr(args, key) != getattr(model_config, key):
             parser.error(f"{key} conflicts with the checkpoint architecture")
@@ -697,6 +610,9 @@ if resuming:
     args.ffn_hidden_dim = model_config.ffn_hidden_dim if saved_user_config.get("ffn_hidden_dim") is not None else None
     for option, saved_value in (
         ("model_seed", saved_user_config.get("model_seed", 42)),
+        ("dsa_top_k", model_config.dsa_top_k),
+        ("qsa_budget", model_config.qsa_budget),
+        ("sparse_budget", model_config.sparse_budget if model_config.attention_variant in BUDGETED else None),
         ("embedding_precision", model_config.embedding_precision),
         ("ffn_activation", model_config.ffn_activation),
         ("long_window", model_config.long_window),
@@ -710,6 +626,12 @@ if resuming:
         setattr(args, option, saved_value)
     if args.attention is not None:
         requested_kv_heads = GQA_KV_HEADS.get(args.attention, model_config.n_head)
+        if (args.attention if args.attention in VARIANTS else None) != model_config.attention_variant:
+            parser.error("--attention conflicts with checkpoint attention variant")
+        if ((args.attention == "dsa") != (model_config.dsa_top_k is not None)
+                or (args.attention == "gdn+qsa") != (model_config.qsa_budget is not None)
+                or (args.attention == "mla") != model_config.use_mla):
+            parser.error("--attention conflicts with checkpoint attention type")
         if requested_kv_heads != model_config.n_kv_head:
             parser.error(
                 f"--attention={args.attention} conflicts with the checkpoint's {model_config.n_kv_head} KV heads. "
@@ -722,7 +644,13 @@ if resuming:
     args.max_seq_len = model_config.sequence_len
     args.window_pattern = model_config.window_pattern
     if args.attention is None:
-        args.attention = saved_user_config.get("attention")
+        args.attention = "mla" if model_config.use_mla else saved_user_config.get("attention")
+        if model_config.dsa_top_k is not None:
+            args.attention = "dsa"
+        if model_config.qsa_budget is not None:
+            args.attention = "gdn+qsa"
+        if model_config.attention_variant:
+            args.attention = model_config.attention_variant
     with measure_phase("model_init"), torch.device("meta"):
         model = GPT(model_config)
     with measure_phase("checkpoint_load"):
@@ -732,6 +660,25 @@ if resuming:
         model.init_rotary_embeddings()
 else:
     args.attention = args.attention or DEFAULT_TRAIN_ATTENTION
+    if args.attention in BUDGETED:
+        if args.sparse_budget is None:
+            args.sparse_budget = 128
+        if args.sparse_budget < 2:
+            parser.error("--sparse-budget must be at least 2")
+    elif args.sparse_budget is not None:
+        parser.error("--sparse-budget requires " + ", ".join(BUDGETED))
+    if args.attention == "gdn+qsa":
+        if args.qsa_budget is None:
+            args.qsa_budget = 128
+    elif args.qsa_budget is not None:
+        parser.error("--qsa-budget requires --attention gdn+qsa")
+    if args.attention == "dsa":
+        if args.dsa_top_k is None:
+            args.dsa_top_k = 128
+        if args.dsa_top_k < 2:
+            parser.error("--dsa-top-k must be at least 2")
+    elif args.dsa_top_k is not None:
+        parser.error("--dsa-top-k requires --attention dsa")
     args.ffn_activation = args.ffn_activation or "relu2"
     args.model_seed = 42 if args.model_seed is None else args.model_seed
     args.embedding_precision = args.embedding_precision or "A"
@@ -759,8 +706,14 @@ if resuming:
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
 
-backend = model.configure_attention_backend(device, args.attention_backend)
-model.context_policy = resolve_context_policy(model.config)
+attention_report = configure_training_attention(
+    model, device, requested_backend, args.device_batch_size, args.independent_documents,
+    Path(checkpoint_dir), ddp_rank,
+)
+backend = attention_report["selected"]
+print0(f"Attention 预检报告：{json.dumps(attention_report, ensure_ascii=False)}")
+sample_policy = training_context(model.config, args.sample_context_len)
+sample_settings = training_generation(args, "sample")
 if resuming:
     saved_training_policy = meta_data.get("training_policy", {})
     if saved_training_policy.get("compute_dtype") not in (None, str(precision.dtype)):
@@ -778,6 +731,13 @@ model_config_kwargs = model_config_binding["model_config"]
 if args.experts and args.fp8:
     parser.error("Sparse expert dispatch does not support FP8 padding yet")
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
+try:
+    args.mtp_depth = resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth"), resume=resuming)
+except ValueError as error:
+    parser.error(str(error))
+args.mtp = bool(args.mtp_depth)
+if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
+    parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
@@ -841,8 +801,6 @@ def disable_fp8(model):
     CastConfig is a frozen dataclass, so we can't mutate scaling_type. Instead,
     we swap out Float8Linear modules entirely and restore them after.
     """
-    import torch.nn as nn
-
     # Find all Float8Linear modules and their locations
     fp8_locations = []  # list of (parent_module, attr_name, fp8_module)
     for name, module in model.named_modules():
@@ -886,8 +844,6 @@ def disable_fp8(model):
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 configure_memory(model, args)
-if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
-    parser.error("MTP depth must be below context length and weight finite and nonnegative")
 mtp_options = (dict(mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
                     mtp_bos=tokenizer.get_bos_token_id()) if args.mtp_depth else {})
 if args.router_balance or args.router_z_loss:
@@ -939,11 +895,19 @@ optimizer = model.setup_optimizer(
     weight_decay=weight_decay_scaled,
 )
 
+scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 if resuming:
-    with measure_phase("optimizer_restore"):
+    with measure_phase("optimizer_restore"), optimizer_restore_guard("Base"):
         optimizer_data = load_optimizer_checkpoint(meta_data["checkpoint_dir"], meta_data["step"], device, ddp_rank)
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
+        if not all("initial_lr" in group for group in optimizer.param_groups):
+            raise ValueError("Base resume optimizer is missing its initial learning rates")
+        if scaler is not None:
+            saved_scaler = meta_data.get("amp_scaler")
+            if saved_scaler is None:
+                raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
+            scaler.load_state_dict(saved_scaler)
 optimizer.set_gradient_policy(args.max_grad_norm)
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
 optimizer_lr_policy = (
@@ -957,15 +921,9 @@ print0("[BASE] Initial LR by optimizer group: " + ", ".join(
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
-scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 max_window_retries = args.max_fp16_retries if scaler is not None else 0
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
-    if resuming:
-        saved_scaler = meta_data.get("amp_scaler")
-        if saved_scaler is None:
-            raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
-        scaler.load_state_dict(saved_scaler)
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
@@ -974,30 +932,25 @@ if resuming:
     if meta_data["total_batch_size"] != total_batch_size:
         raise ValueError("Cannot restore the training data order with a different total_batch_size.")
     dataloader_resume_state_dict = saved_shuffle_states[ddp_rank]
-phase_profiler = None
 with measure_phase("data_init"):
     def make_train_loader(resume_state):
         return tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
             resume_state_dict=resume_state, data_dir=args.dataset_path,
             shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
-            buffer_size=args.packing_buffer_size, row_group_cache_bytes=args.row_group_cache_bytes,
+            buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate,
+            row_group_cache_bytes=args.row_group_cache_bytes,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
             token_cache_bindings=token_cache_bindings,
             reject_cross_split_duplicates=args.reject_cross_split_duplicates,
-            legacy_full_shard_sha256=args.legacy_full_shard_sha256,
-            profile_phases=bool(args.train_profile_dir),
         )
 
     train_loader = make_train_loader(dataloader_resume_state_dict)
     def next_train_batch():
-        span = phase_profiler.start("data_pack_h2d", step + 1) if phase_profiler else None
         with (torch.profiler.record_function("nanochat.data.next_batch")
               if args.train_profile_dir else nullcontext()):
             batch = next(train_loader)
-        if span is not None:
-            phase_profiler.finish(span)
         if args.independent_documents:
             x, y, state, document_ids = batch
         else:
@@ -1022,7 +975,6 @@ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     max_document_tokens=args.max_document_tokens,
     token_cache_bindings=token_cache_bindings,
     reject_cross_split_duplicates=args.reject_cross_split_duplicates,
-    legacy_full_shard_sha256=args.legacy_full_shard_sha256,
 )
 
 validation_status = [None]
@@ -1170,8 +1122,8 @@ DATA_METRIC_NAMES = (
 )
 
 first_step = step
-resume_terminal_work = bool(
-    resuming and step == num_iterations
+resume_quality_work = bool(
+    resuming
     and meta_data.get("optimization_run", {}).get("status") in ("signal_stopped", "budget_stopped")
     and not meta_data.get("optimization_run", {}).get("terminal_work_complete", False)
 )
@@ -1230,6 +1182,7 @@ if master_process:
                 "total_batch_size": total_batch_size, "max_seq_len": args.max_seq_len,
                 "compute_dtype": str(precision.dtype), "fp8": bool(args.fp8),
                 "fp8_recipe": args.fp8_recipe, "attention_backend": backend,
+                "attention_preflight": attention_report,
                 "num_iterations": num_iterations, "train_context_len": model.config.sequence_len,
                 "model_tag": output_dirname,
             },
@@ -1296,7 +1249,8 @@ def _persist_budget_ledger_master(status, *, reserve_save=False):
     staged_path.write_text(json.dumps({
         **snapshot,
         "status": status,
-        "eligible_for_full_schedule_ranking": status == "complete",
+        "final_evaluation_complete": final_evaluation_complete,
+        "eligible_for_full_schedule_ranking": status == "complete" and final_evaluation_complete,
     }, indent=2) + "\n", encoding="utf-8")
     os.replace(staged_path, ledger_path)
 
@@ -1319,15 +1273,11 @@ train_profiler = (
                          active_steps=args.train_profile_steps, use_cuda=device_type == "cuda")
     if args.train_profile_dir else None
 )
-phase_profiler = (
-    TrainingPhaseProfiler(Path(args.train_profile_dir) / f"rank{ddp_rank}",
-                          rank=ddp_rank, attempt_id=run_identity["attempt_id"],
-                          device=device, max_train_step=first_step + args.train_profile_steps)
-    if args.train_profile_dir else None
-)
 profile_started = False
 profile_closed = False
-report_timings(step, phase_seconds)
+report_timings(step, {**phase_seconds, "startup_wall": time.monotonic() - process_started,
+                      "model_and_checkpoint": phase_seconds.get("checkpoint_load", 0.0)
+                      + phase_seconds.get("model_init", 0.0)})
 
 # Restore per-rank PyTorch RNG after model, optimizer, and data initialization.
 # The data loader has its own saved shuffle state; this covers model operations
@@ -1349,16 +1299,11 @@ if resuming:
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
-    signal_stopped = stop_requested_across_ranks(
-        stop_signals.requested, device=device, distributed=distributed,
+    signal_stopped, budget_stopped = stop_flags(
+        stop_signals.requested, master_process and budget_guard is not None
+        and not budget_guard.can_start_step(0.0 if last_step else max_observed_step_seconds),
+        device=device, distributed=distributed,
     )
-    budget_stopped = False
-    if budget_guard is not None:
-        expected_seconds = 0.0 if last_step else max_observed_step_seconds
-        stop_choice = [not budget_guard.can_start_step(expected_seconds) if master_process else None]
-        if distributed:
-            dist.broadcast_object_list(stop_choice, src=0)
-        budget_stopped = bool(stop_choice[0])
     save_now = step != last_checkpoint_saved_step and not (signal_stopped and step == first_step) and (
         last_step or budget_stopped or signal_stopped
         or (step > 0 and args.save_every > 0 and step % args.save_every == 0)
@@ -1374,30 +1319,33 @@ while True:
     # quality work is skipped because the hard campaign cap takes priority.
     # The checkpoint was written after all evaluations at this step. Repeating
     # them on resume could consume RNG and break continuation.
-    already_evaluated = resuming and step == first_step and not resume_terminal_work
+    replay_quality = resume_quality_work and step == first_step
+    already_evaluated = resuming and step == first_step and not replay_quality
     eval_now = (args.eval_every > 0 and not (budget_stopped or signal_stopped or already_evaluated)
                 and (last_step or (not args.eval_final_only and step % args.eval_every == 0)))
     val_improved = False
     flops_so_far = num_flops_per_token * total_batch_size * step
 
     # Reduce timings at reporting and checkpoint boundaries, outside the training step.
-    if step == first_timing_report or step % 100 == 0 or eval_now or save_now:
+    if step == first_timing_report or step % 100 == 0 or eval_now or save_now or last_step or signal_stopped or budget_stopped:
         window_steps, window_seconds = training_window.summarize(max_across_ranks)
         if window_steps:
             total_training_time += window_seconds
             steady_steps += window_steps
             steady_seconds += window_seconds
             throughput = window_steps * total_batch_size / window_seconds
+            stats = training_snapshot(training_window, device, max_across_ranks, time.monotonic() - process_started)
+            log_run_event("steady_training", step=step, metrics=stats, warmup_steps=args.timing_warmup_steps)
             print0(f"Step {step:05d} | Steady-state throughput: {throughput:,.0f} tok/s | steps: {window_steps}")
             wandb_run.log({
                 "step": step,
                 "train/steady_tok_per_sec": throughput,
                 "train/steady_window_steps": window_steps,
+                **stats,
             })
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if eval_now:
-        validation_span = phase_profiler.start("eval_validation", step) if phase_profiler else None
         if args.train_profile_dir:
             synchronize()
             validation_started = time.perf_counter()
@@ -1419,8 +1367,6 @@ while True:
             finally:
                 val_loader.close()
                 model.train()
-        if validation_span is not None:
-            phase_profiler.finish(validation_span)
         if args.train_profile_dir:
             synchronize()
             report_timings(step, {"validation": time.perf_counter() - validation_started})
@@ -1449,7 +1395,6 @@ while True:
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
     if args.core_metric_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.core_metric_every == 0)):
-        core_span = phase_profiler.start("eval_core", step) if phase_profiler else None
         model.eval()
         with disable_fp8(orig_model):
             results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -1461,13 +1406,10 @@ while True:
             "centered_results": results["centered_results"],
         })
         model.train()
-        if core_span is not None:
-            phase_profiler.finish(core_span)
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
     if args.sample_every > 0 and master_process and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.sample_every == 0)):
-        sample_span = phase_profiler.start("eval_sample", step) if phase_profiler else None
         model.eval()
         prompts = [
             "The capital of France is",
@@ -1478,38 +1420,42 @@ while True:
             "My favorite color is",
             "If 5*x + 3 = 13, then x is",
         ]
-        engine = Engine(orig_model, tokenizer) # use orig_model to avoid recompilation
+        engine = Engine(orig_model, tokenizer, sample_policy)
         for prompt in prompts:
             tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
+            options = preview_kwargs(sample_settings, sample_policy, len(tokens))
+            if options is None:
+                print0("Skipping preview: prompt fills the sample context")
+                continue
             with disable_fp8(orig_model):
-                sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
+                sample, _ = engine.generate_batch(tokens, **options)
             print0(tokenizer.decode(sample[0]))
         model.train()
-        if sample_span is not None:
-            phase_profiler.finish(sample_span)
 
     # An eligible new best must be retained at the exact evaluated weights.
     if val_improved and step != last_checkpoint_saved_step:
         save_now = True
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
+    best_validation_metric = {
+        "name": "val_bpb", "value": val_bpb, "direction": "min",
+        "protocol": {
+            "validation_protocol": validation_protocol,
+            "validation_data_fingerprint": validation_data_fingerprint,
+            "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
+            "reset_document_positions": args.reset_document_positions,
+            "tokenizer_sha256": tokenizer_sha256(tokenizer),
+        },
+    } if val_improved or (last_step and already_evaluated and final_evaluation_complete and not legacy_validation) else None
     if save_now:
-        save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
-        best_validation_metric = {
-            "name": "val_bpb", "value": val_bpb, "direction": "min",
-            "protocol": {
-                "validation_protocol": validation_protocol,
-                "validation_data_fingerprint": validation_data_fingerprint,
-                "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
-                "reset_document_positions": args.reset_document_positions,
-                "tokenizer_sha256": tokenizer_sha256(tokenizer),
-            },
-        } if val_improved else None
+        # Cache counters describe this process only and are not replay state.
+        replay_state = dataloader_state_dict.copy()
+        replay_state.pop("row_group_cache_stats", None)
         # x and y are already prefetched. Each rank saves the state that replays its current batch.
         if ddp_world_size > 1:
             dataloader_states = [None] * ddp_world_size if master_process else None
-            dist.gather_object(dataloader_state_dict, dataloader_states, dst=0)
+            dist.gather_object(replay_state, dataloader_states, dst=0)
         else:
-            dataloader_states = [dataloader_state_dict]
+            dataloader_states = [replay_state]
         local_rng_state = {
             "cpu": torch.get_rng_state().tolist(),
             "cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
@@ -1560,8 +1506,8 @@ while True:
                 },
                 "optimization_run": {
                     "status": run_status,
-                    "eligible_for_full_schedule_ranking": bool(last_step and eval_now and val_bpb is not None),
-                    "final_evaluation_complete": bool(last_step and eval_now and val_bpb is not None),
+                    "eligible_for_full_schedule_ranking": run_status == "complete" and final_evaluation_complete,
+                    "final_evaluation_complete": final_evaluation_complete,
                     "terminal_work_complete": bool(last_step and not budget_stopped and not signal_stopped),
                     "budget": (
                         budget_snapshot(run_status, reserve_save=True)
@@ -1578,6 +1524,7 @@ while True:
                     "precision": precision.as_dict(),
                     "fp8_preflight": fp8_preflight_report,
                     "attention_backend": backend,
+                    "attention_preflight": attention_report,
                     "max_grad_norm": args.max_grad_norm,
                     "independent_documents": args.independent_documents,
                     "reset_document_positions": args.reset_document_positions,
@@ -1609,8 +1556,6 @@ while True:
             replace_best_protocol=legacy_validation,
             final=bool(last_step and not budget_stopped and not signal_stopped),
         )
-        if save_span is not None:
-            phase_profiler.finish(save_span)
         if args.train_profile_dir:
             synchronize()
             report_timings(step, {"checkpoint_save": time.perf_counter() - checkpoint_save_started})
@@ -1620,11 +1565,10 @@ while True:
                       status=run_status)
         persist_budget_ledger(run_status)
 
-    # A terminal update may have been saved before its quality work ran. Finish
-    # only its metadata; the published model/optimizer files and ID stay intact.
-    if last_step and resuming and not save_now and not budget_stopped and not signal_stopped:
-        finalization_span = phase_profiler.start("checkpoint_finalize", step) if phase_profiler else None
-        if resume_terminal_work:
+    # A stop can precede scheduled quality work at any boundary. Commit the
+    # resulting metric and RNG state before advancing or publishing labels.
+    if resuming and step == first_step and (last_step or replay_quality) and not budget_stopped and not signal_stopped:
+        if replay_quality:
             local_rng_state = {
                 "cpu": torch.get_rng_state().tolist(),
                 "cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
@@ -1645,26 +1589,16 @@ while True:
                 loop_updates={"min_val_bpb": min_val_bpb, "torch_rng_states": final_rng_states},
                 final_evaluation_complete=final_evaluation_complete,
                 budget=budget_snapshot(run_status) if budget_guard is not None else None,
-                finalized_by=run_identity,
+                finalized_by=run_identity, terminal=last_step,
+                best_validation_metric=best_validation_metric,
             )
         publish_checkpoint_labels(
-            checkpoint_dir, step,
-            best_metric={
-                "name": "val_bpb", "value": val_bpb, "direction": "min",
-                "protocol": {
-                    "validation_protocol": validation_protocol,
-                    "validation_data_fingerprint": validation_data_fingerprint,
-                    "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
-                    "reset_document_positions": args.reset_document_positions,
-                    "tokenizer_sha256": tokenizer_sha256(tokenizer),
-                },
-            } if val_improved or (final_evaluation_complete and not legacy_validation) else None,
-            replace_best_protocol=legacy_validation, final=True,
+            checkpoint_dir, step, best_metric=best_validation_metric,
+            replace_best_protocol=legacy_validation, final=last_step,
         )
-        if finalization_span is not None:
-            phase_profiler.finish(finalization_span)
-        if resume_terminal_work:
-            log_run_event("checkpoint_finalized", step=step, checkpoint_dir=checkpoint_dir)
+        if replay_quality:
+            log_run_event("checkpoint_finalized" if last_step else "checkpoint_quality_completed",
+                          step=step, checkpoint_dir=checkpoint_dir)
             persist_budget_ledger(run_status)
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
@@ -1673,18 +1607,11 @@ while True:
 
     # Evaluation and periodic checkpointing can consume the reserve. Recheck
     # after those operations before starting any new accumulation window.
-    if budget_guard is not None:
-        stop_choice = [not budget_guard.can_start_step(max_observed_step_seconds) if master_process else None]
-        if distributed:
-            dist.broadcast_object_list(stop_choice, src=0)
-        if stop_choice[0]:
-            continue
-
-    # A signal received during evaluation or saving is observed before the
-    # next accumulation window. Every rank enters the same collective.
-    if stop_requested_across_ranks(
-        stop_signals.requested, device=device, distributed=distributed,
-    ):
+    if any(stop_flags(
+        stop_signals.requested, master_process and budget_guard is not None
+        and not budget_guard.can_start_step(max_observed_step_seconds),
+        device=device, distributed=distributed,
+    )):
         continue
 
     # -------------------------------------------------------------------------
@@ -1736,15 +1663,12 @@ while True:
         window_nats = torch.zeros((), dtype=torch.float64, device=device)
         window_targets = torch.zeros((), dtype=torch.int64, device=device)
         window_data_metrics = {}
-        window_loader_timing = {}
         window_source_tokens = {}
         window_domain_tokens = {}
         window_packed_refs_by_micro = []
         window_read_refs_by_micro = []
         window_loader_error = None
         for micro_step in range(grad_accum_steps):
-            for name, value in dataloader_state_dict.get("profile_timing", {}).items():
-                window_loader_timing[name] = window_loader_timing.get(name, 0.0) + value
             for name, value in dataloader_state_dict.get("batch_metrics", {}).items():
                 if isinstance(value, int):
                     window_data_metrics[name] = window_data_metrics.get(name, 0) + value
@@ -1763,7 +1687,6 @@ while True:
                         window_domain_tokens.get(domain, 0) + packed_ref["supervised_tokens"]
                     )
             try:
-                forward_span = phase_profiler.start("train_forward", step + 1) if phase_profiler else None
                 with (torch.profiler.record_function("nanochat.train.forward")
                       if args.train_profile_dir else nullcontext()):
                     if document_ids is None:
@@ -1771,20 +1694,15 @@ while True:
                     else:
                         loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
                                          reset_document_positions=args.reset_document_positions, **mtp_options)
-                if forward_span is not None:
-                    phase_profiler.finish(forward_span)
                 window_nats += loss_sum.detach().to(torch.float64)
                 window_targets += (y != -1).sum()
                 loss = loss_sum / nominal_local_targets
-                backward_span = phase_profiler.start("train_backward", step + 1) if phase_profiler else None
                 with (torch.profiler.record_function("nanochat.train.backward")
                       if args.train_profile_dir else nullcontext()):
                     if scaler is not None:
                         scaler.scale(loss).backward()
                     else:
                         loss.backward()
-                if backward_span is not None:
-                    phase_profiler.finish(backward_span)
             except Exception as error:
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
@@ -1808,8 +1726,13 @@ while True:
         if valid_targets == 0:
             model.zero_grad(set_to_none=True)
             raise ValueError("Base training accumulation window has zero valid targets across all ranks.")
+        metrics = [window_data_metrics.get(name, 0) for name in DATA_METRIC_NAMES]
+        cache_fields = ("hits", "misses", "evictions", "oversized", "bytes")
+        if args.row_group_cache_bytes:
+            cache_stats = dataloader_state_dict["row_group_cache_stats"]
+            metrics.extend(cache_stats[key] for key in cache_fields)
         metric_values = torch.tensor(
-            [window_data_metrics.get(name, 0) for name in DATA_METRIC_NAMES],
+            metrics,
             dtype=torch.int64, device=device,
         )
         if distributed:
@@ -1846,21 +1769,15 @@ while True:
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
-            optimizer_span = phase_profiler.start("optimizer_and_communication", step + 1) if phase_profiler else None
             with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
                   if args.train_profile_dir else nullcontext()):
                 scaler.step(optimizer)
-            if optimizer_span is not None:
-                phase_profiler.finish(optimizer_span)
             scaler.update()
         else:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
-            optimizer_span = phase_profiler.start("optimizer_and_communication", step + 1) if phase_profiler else None
             with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
                   if args.train_profile_dir else nullcontext()):
                 optimizer.step()
-            if optimizer_span is not None:
-                phase_profiler.finish(optimizer_span)
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
@@ -1908,7 +1825,8 @@ while True:
                 raise RuntimeError(f"Exposure audit write failed: {audit_step_errors}")
         elif audit_step_error:
             raise RuntimeError(f"Exposure audit write failed: {audit_step_error}")
-    for name, value in zip(DATA_METRIC_NAMES, metric_values.tolist()):
+    reduced_metrics = metric_values.tolist()
+    for name, value in zip(DATA_METRIC_NAMES, reduced_metrics[:len(DATA_METRIC_NAMES)]):
         cumulative_data_metrics[name] = cumulative_data_metrics.get(name, 0) + value
     if args.track_packed_refs:
         for source_map, domain_map in source_maps:
@@ -1920,16 +1838,16 @@ while True:
     synchronize()
     dt = time.perf_counter() - t0
     step_compile_seconds = compile_timer.seconds - compile_before_step
-    if step_compile_seconds == 0 and step - first_step >= args.timing_warmup_steps:
+    if training_window.record_step(dt, compiled=step_compile_seconds > 0,
+                                   input_tokens=total_batch_size, supervised_tokens=valid_targets):
         max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
-    training_window.record_step(dt, compiled=step_compile_seconds > 0)
     if train_profiler is not None and profile_started and not profile_closed:
-        train_profiler.step()
+        train_profiler.step(seconds=dt, valid_targets=valid_targets)
         if train_profiler.completed_steps >= args.train_profile_steps + 1:
             train_profiler.close()
             profile_closed = True
     if first_step_of_run:
-        timings = {"first_train_step": dt}
+        timings = {"first_train_step": dt, "first_update": dt, "first_update_compile": step_compile_seconds}
         if args.profile_compile:
             timings["first_train_step_compile"] = step_compile_seconds
         report_timings(step, timings)
@@ -1955,7 +1873,6 @@ while True:
         eta_str = ""
     read_epoch = dataloader_state_dict["epoch"] # last refilled document, not every document in the packed batch
     read_position = f"{read_epoch} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
-    cache_stats = dataloader_state_dict.get("row_group_cache_stats", {})
     learning_rates = [group["lr"] for group in optimizer.param_groups]
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | input tok/sec: {tok_per_sec:,} | valid tok/sec: {supervised_tok_per_sec:,} | mfu: {mfu_text} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step == first_step or (step + 1) % 100 == 0 or step + 1 == num_iterations:
@@ -1970,6 +1887,7 @@ while True:
             "train/lrm": lrm,
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
+            "train/input_tok_per_sec": total_batch_size / dt,
             "train/valid_targets": valid_targets,
             "train/valid_tok_per_sec": supervised_tok_per_sec,
             "train/fp16_overflows": total_overflows,
@@ -1993,24 +1911,12 @@ while True:
             }
         if fp8_scale_stats is not None:
             log_data["train/fp8_weight_scale_samples"] = fp8_scale_stats
-        if cache_stats:
-            cache_values = torch.tensor(
-                [cache_stats.get(name, 0) for name in ("hits", "misses", "evictions", "bytes")],
-                dtype=torch.int64, device=device,
-            )
-            if distributed:
-                dist.all_reduce(cache_values, op=dist.ReduceOp.SUM)
-            cache_hits, cache_misses, cache_evictions, cache_bytes = cache_values.tolist()
-            cache_lookups = cache_hits + cache_misses
-            log_data.update({
-                "data/row_group_cache_hits": cache_hits,
-                "data/row_group_cache_misses": cache_misses,
-                "data/row_group_cache_evictions": cache_evictions,
-                "data/row_group_cache_hit_rate": cache_hits / cache_lookups if cache_lookups else 0.0,
-                "data/row_group_cache_bytes": cache_bytes,
-            })
         if args.track_packed_refs:
             log_data["data/domain_supervised_tokens"] = dict(domain_supervised_tokens)
+        if args.row_group_cache_bytes:
+            stats = dict(zip(cache_fields, reduced_metrics[len(DATA_METRIC_NAMES):], strict=True))
+            log_data.update({f"data/row_group_cache_{key}": value for key, value in stats.items()})
+            log_data["data/row_group_cache_hit_rate"] = stats["hits"] / max(1, stats["hits"] + stats["misses"])
         wandb_run.log(log_data)
 
     # state update
@@ -2024,7 +1930,8 @@ while True:
         parameter_update_probe=update_probe_stats,
         fp8_weight_scale_samples=fp8_scale_stats,
         step_seconds=dt, nominal_tokens=total_batch_size,
-        loader_timing_s=window_loader_timing if args.train_profile_dir else None,
+        compiled=step_compile_seconds > 0,
+        profiled=bool(args.train_profile_dir),
     )
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
@@ -2042,27 +1949,8 @@ if train_profiler is not None and not profile_closed:
     train_profiler.close()
     if not profile_started:
         print0("Training-step profile was not collected: the run ended before the warmup boundary.")
-if phase_profiler is not None:
-    if distributed:
-        dist.barrier()
-    profile_error = [None]
-    if master_process:
-        try:
-            summary_path = write_phase_summary(
-                args.train_profile_dir,
-                [Path(args.train_profile_dir) / f"rank{rank}" /
-                 f"phases-{run_identity['attempt_id']}.jsonl"
-                 for rank in range(ddp_world_size)],
-                attempt_id=run_identity["attempt_id"],
-            )
-            print0(f"Base phase profile: {summary_path}")
-        except Exception as error:
-            profile_error[0] = f"{type(error).__name__}: {error}"
-    if distributed:
-        dist.broadcast_object_list(profile_error, src=0)
-    if profile_error[0]:
-        raise RuntimeError(f"Base phase profile summary failed: {profile_error[0]}")
 summary = {"step": step, "total_training_time": total_training_time}
+summary.update(training_snapshot(training_window, device, max_across_ranks, time.monotonic() - process_started))
 summary["optimization_run/status"] = run_status
 summary["optimization_run/eligible_for_full_schedule_ranking"] = run_status == "complete" and final_evaluation_complete
 summary["optimization_run/final_evaluation_complete"] = final_evaluation_complete
@@ -2139,12 +2027,21 @@ log_run_event("finished", step=step, status=run_status,
               final_evaluation_complete=final_evaluation_complete,
               checkpoint_saved_this_launch=bool(save_now),
               attempt_updates=step - first_step,
-              attempt_wall_seconds=time.monotonic() - launch_started,
+              attempt_wall_seconds=time.monotonic() - process_started,
               nominal_tokens=(step - first_step) * total_batch_size,
               parameter_counts=param_counts, scaling_parameters=num_scaling_params,
               total_batch_size=total_batch_size, model_width=orig_model.config.n_embd,
               validation_bpb=val_bpb if final_evaluation_complete else None,
               core_score=results.get("core_metric"))
+
+if master_process and os.getenv("NANOCHAT_TRIAL_RESULT"):
+    if step != num_iterations or not final_evaluation_complete or val_bpb is None or not math.isfinite(val_bpb):
+        raise RuntimeError("Experiment requires a complete schedule and final validation BPB")
+    with Path(os.environ["NANOCHAT_TRIAL_RESULT"]).open("x", encoding="utf8") as stream:
+        json.dump(dict(tag=output_dirname, params=num_params, scaling_params=num_scaling_params,
+                       tokens=step * total_batch_size, steps=step, bpb=val_bpb,
+                       seconds=total_training_time, checkpoint_dir=checkpoint_dir,
+                       checkpoint_saved=bool(save_now)), stream, allow_nan=False)
 
 # cleanup
 wandb_run.finish() # wandb run finish

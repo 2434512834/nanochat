@@ -82,6 +82,15 @@ def report(tmp_path, monkeypatch):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def test_legacy_report_keeps_unsegmented_attention(report):
+    gpu = report[0]["gpu_preflight"]
+    args = gpu["recommendation"]["base_cli_args"]
+    args.remove("--no-independent-documents")
+    gpu["recommended_base_cli_args"] = args
+    command = build_base_command(report, 0, [], compute_dtype=str(COMPUTE_DTYPE), devices=_devices())
+    assert "--no-independent-documents" in command
+
+
 def test_launch_pins_backend_batch_and_torchrun(report):
     command = build_base_command(
         report, 0, ["--dataset-path", "/data/train", "--eval-every=20"],
@@ -92,6 +101,7 @@ def test_launch_pins_backend_batch_and_torchrun(report):
         "--nproc_per_node=2", "--max_restarts=0", "-m", "scripts.base_train",
     ]
     assert "--device-batch-size=4" in command
+    assert "--no-independent-documents" in command
     assert "--attention-backend=sdpa" in command
     assert "--max-grad-norm=1.25" in command
     assert "--total-batch-size=64" in command

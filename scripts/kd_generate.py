@@ -35,22 +35,62 @@ def generate(model, tok, prompt, limit, *, temperature=0, seed=42):
     raise InvalidAnswer("Invalid, empty or unfinished teacher answer")
 
 
-def main():
+def main(*, rejection_only=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--source-step", type=int, required=True)
     parser.add_argument("--prompts", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--reject-samples", type=int, default=0,
+                        help="Try up to N stochastic teacher completions, keep the first verified one")
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    if rejection_only and args.reject_samples < 1:
+        parser.error("Rejection sampling requires --reject-samples >= 1")
+    if args.reject_samples < 0:
+        parser.error("--reject-samples must be nonnegative")
     model, tok, meta = build_model(args.source, args.source_step, torch.device(args.device), "eval")
     lines = []
-    for row in read_rows(args.prompts, {}):
+    for index, row in enumerate(read_rows(args.prompts, {})):
         prompt = field(row, "prompt")
-        answer = generate(model, tok, prompt, args.max_tokens)
+        if args.reject_samples:
+            from nanochat.rollout import specification, verify
+            gold = field(row, "answer")
+            verifier, steps, history, env, _ = specification(row, "mixed", gold)
+            if steps or env.get("interactive"):
+                from nanochat.rollout.trajectories import verified_episode
+                for attempt in range(args.reject_samples):
+                    seed = args.seed + index * args.reject_samples + attempt
+                    def respond(messages, turn, seed=seed):
+                        return generate(model, tok, messages, args.max_tokens, temperature=1.,
+                                        seed=(seed + turn * 1000003) % 2**31)
+                    try:
+                        trajectory = verified_episode(prompt, steps, respond, verifier, gold, env)
+                    except InvalidAnswer:
+                        continue
+                    if trajectory is not None:
+                        lines.append(json.dumps(dict(messages=trajectory, teacher=meta["checkpoint_id"],
+                                                     seed=seed, verifier=verifier), ensure_ascii=False))
+                        break
+                continue
+            for attempt in range(args.reject_samples):
+                try:
+                    answer = generate(model, tok, prompt, args.max_tokens, temperature=1.,
+                                      seed=args.seed + index * args.reject_samples + attempt)
+                except InvalidAnswer:
+                    continue
+                if verify(verifier, gold, answer, history, env):
+                    break
+            else:
+                continue
+        else:
+            answer = generate(model, tok, prompt, args.max_tokens)
         lines.append(json.dumps(dict(prompt=prompt, response=answer, teacher=meta["checkpoint_id"]),
                                 ensure_ascii=False))
+    if not lines:
+        raise ValueError("No teacher responses passed verification")
     with Path(args.output).open("x", encoding="utf-8") as stream:
         stream.write("\n".join(lines) + "\n")
 

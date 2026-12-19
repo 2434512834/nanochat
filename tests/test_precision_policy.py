@@ -1,14 +1,13 @@
-"""Device-bound precision and eval weight residency contracts."""
+"""Device-bound precision and backend selection."""
 
 from copy import deepcopy
 
 import pytest
 import torch
 
-import nanochat.flash_attention as attention_module
 from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.fp8 import Float8Linear, preflight_float8_training
-from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.gpt import GPT, GPTConfig
 
 
 def tiny_model(dtype="float32"):
@@ -80,65 +79,12 @@ def test_muon_bf16_momentum_can_warm_start_fp32_without_changing_precision_polic
     torch.testing.assert_close(target.state[target_group["params"][0]]["momentum_buffer"], momentum)
 
 
-def test_eval_linear_residency_preserves_logits_and_sensitive_parameters():
-    model = tiny_model("bfloat16")
-    inputs = torch.tensor([[1, 2, 3, 4]])
-    model.eval()
-    with torch.inference_mode():
-        before = model(inputs)
-    scalars_before = model.resid_lambdas.detach().clone()
-    report = model.prepare_inference_weights()
-    assert report["parameter_bytes_after"] < report["parameter_bytes_before"]
-    assert all(module.weight.dtype == torch.bfloat16 for module in model.modules() if isinstance(module, Linear))
-    assert model.resid_lambdas.dtype == torch.float32
-    torch.testing.assert_close(model.resid_lambdas, scalars_before, rtol=0, atol=0)
-    with torch.inference_mode():
-        after = model(inputs)
-    assert after.dtype == torch.float32
-    torch.testing.assert_close(after, before, rtol=0, atol=0)
-    assert model.prepare_inference_weights()["converted_layers"] == []
-
-
-def test_eval_weight_conversion_rejects_training_model():
-    model = tiny_model("bfloat16")
-    with pytest.raises(RuntimeError, match="eval mode"):
-        model.prepare_inference_weights()
-
-
 def test_fp8_preflight_reports_cpu_rejection_and_input_policy():
     layer = Float8Linear.from_float(torch.nn.Linear(16, 16, bias=False))
     with pytest.raises(RuntimeError, match="requires CUDA"):
         preflight_float8_training(layer, "cpu", torch.bfloat16)
     with pytest.raises(TypeError, match="requires bfloat16 or float16"):
         layer(torch.randn(16, 16))
-
-
-def test_attention_auto_stops_after_kernel_probe_failure(monkeypatch):
-    probed = []
-    def resolve(device, dtype, head_dim, requested):
-        if requested == "fa3":
-            raise ImportError("missing FA3")
-        if requested == "fa2":
-            return attention_module.AttentionBackend("fa2")
-        return attention_module.SDPA
-
-    def probe(backend, *args):
-        probed.append(backend.name)
-        if backend.name == "fa2":
-            raise RuntimeError("GQA backward failed")
-        return [(8, 0)]
-
-    monkeypatch.setattr(attention_module, "resolve_attention_backend", resolve)
-    monkeypatch.setattr(attention_module, "preflight_attention_backend", probe)
-    with pytest.raises(RuntimeError, match="fa2 failed probe"):
-        attention_module.resolve_preflighted_attention_backend(
-            "cuda:0", torch.bfloat16, 32, 2, 1, [(8, 0)], requested="auto",
-        )
-    assert probed == ["fa2"]  # SDPA requires a fresh worker after a real probe failure.
-    with pytest.raises(RuntimeError, match="failed probe"):
-        attention_module.resolve_preflighted_attention_backend(
-            "cuda:0", torch.bfloat16, 32, 2, 1, [(8, 0)], requested="fa2",
-        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -153,10 +99,9 @@ def test_fp8_preflight_exercises_real_cuda_kernel():
         assert report["diagnostics"][""]["forward"]["nonfinite_count"] == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_sdpa_preflight_exercises_actual_cuda_gqa_and_cache():
-    backend, report = attention_module.resolve_preflighted_attention_backend(
-        "cuda:0", torch.bfloat16, 32, 2, 1, [(2, 0), (-1, 0)], requested="sdpa",
-    )
-    assert backend.name == "sdpa"
-    assert report["windows"] == [(2, 0), (-1, 0)]
+def test_backend_selection_without_probe(monkeypatch):
+    model = tiny_model()
+    monkeypatch.setenv("NANOCHAT_ATTENTION_BACKEND", "fa2")
+    assert model.configure_attention_backend("cpu", "sdpa") == "sdpa"
+    with pytest.raises(RuntimeError, match="CUDA"):
+        model.configure_attention_backend("cpu", "fa2")

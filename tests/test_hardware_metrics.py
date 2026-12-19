@@ -18,6 +18,23 @@ def test_known_bf16_roof_has_provenance_and_unknown_or_fp32_is_unavailable():
     assert unknown["peak_bandwidth_bytes_per_sec"] is None
 
 
+@pytest.mark.parametrize("device,compute,bw", [
+    ("L4", 121e12, 300e9),
+    ("L40", 181.05e12, 864e9),
+    ("L40S", 362e12, 864e9),
+    ("RTX A4000", None, None),
+    ("A100-SXM4-40GB", 312e12, 1555e9),
+    ("A100 PCIe 40 GB", 312e12, 1555e9),
+    ("A100-SXM4-80GB", 312e12, 2039e9),
+    ("A100-PCIE-80GB", 312e12, 1935e9),
+    ("A100", 312e12, None),
+])
+def test_gpu_variants(device, compute, bw):
+    peaks = nominal_peaks("NVIDIA " + device, torch.bfloat16)
+    assert peaks["peak_flops_per_sec"] == compute
+    assert peaks["peak_bandwidth_bytes_per_sec"] == bw
+
+
 def test_missing_peak_produces_unavailable_utilization():
     assert modeled_utilization_percent(10, 2, None) is None
     assert modeled_utilization_percent(10, 2, 20) == 25

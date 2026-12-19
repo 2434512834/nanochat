@@ -24,6 +24,13 @@ def test_head_layout_rejects_incompatible_gqa_before_model_creation():
         head_layout(5, 65, 128, 2)
 
 
+def test_flops_budget_never_rounds_up():
+    from nanochat.training_config import flops_budget_steps
+    assert flops_budget_steps(1080.0, 10, 10) == 10
+    assert flops_budget_steps(1000.0, 10, 10) == 10
+    assert flops_budget_steps(99.9, 10, 10) == 0
+
+
 def test_accumulation_plan_counts_global_tokens():
     assert accumulation_plan(8192, 2, 256, 8) == (512, 4096, 2)
 

@@ -301,6 +301,7 @@ def test_generation_scores_only_assistant_text_with_tool_provenance(status):
     assert result["tool_success_count"] == int(success)
     assert result["tool_failure_count"] == result["tool_budget_exceeded_count"] == int(not success)
     assert result["terminal_token_id"] == 99
+    assert result["history_token_ids"] == ([10, 49, 11, 12, 57, 13] if success else [10, 49, 11])
     assert result["token_provenance"][-1]["terminal"] is True
     case = _case("number", metric="numeric_last", answer="9" if success else "1")
     report = summarize_results([case], {"number": result["completion"]},
@@ -408,6 +409,21 @@ def test_split_audit_binds_manifest_and_requires_pass(tmp_path):
     manifest.write_text("{ }", encoding="utf-8")
     with pytest.raises(ValueError, match="not bound"):
         validate_split_audit(dataset, report_path)
+
+
+def test_behavior_and_retained_capability_are_audited_independently():
+    cases = [{**_case("a"), "capability_group": "retained", "expected_behavior": "answer",
+              "refusal_prefixes": ["抱歉"]}, {**_case("b"), "capability_group": "new"}]
+    before = summarize_results(cases, {"a": "答案", "b": "错"})
+    after = summarize_results(cases, {"a": "抱歉，无法回答", "b": "答案"})
+    assert after["behavior"]["by_expected"]["answer"]["refusal_prefix_matches_rate"] == 1
+    assert after["behavior"]["unlabeled"] == 1
+    for report in (before, after):
+        report["protocol"] = {"protocol_sha256": "a" * 64}
+    compared = compare_reports(before, after, max_accuracy_drop=0.1, bootstrap_repeats=10)
+    assert compared["accuracy_delta"] == 0
+    assert compared["by_capability"]["retained"]["accuracy_delta"] == -1
+    assert not compared["observed_threshold_passed"]
 
 
 def test_pairwise_comparison_aligns_ids_and_clusters_families():

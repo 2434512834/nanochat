@@ -4,10 +4,13 @@ import pytest
 import torch
 
 from nanochat.assistant_response import ToolEvent
-from scripts.chat_eval import run_categorical_eval, run_generative_eval
+from scripts.chat_eval import _tool_summary, run_categorical_eval, run_generative_eval
 
 
 class _Tokenizer:
+    def encode_special(self, symbol):
+        return {"<|python_start|>": 256, "<|python_end|>": 257}[symbol]
+
     def render_for_completion(self, conversation, *, max_tokens=2048):
         assert max_tokens is None
         return [1, 2]
@@ -109,7 +112,7 @@ def test_generative_item_report_keeps_real_stop_and_tool_mode(monkeypatch):
     assert len(items[0]["input_sha256"]) == 64
 
 
-def test_generative_tool_report_preserves_legacy_scorer_completion(monkeypatch):
+def test_generative_tool_report_scores_only_assistant_text(monkeypatch):
     monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
     names = ("<|python_start|>", "<|python_end|>", "<|output_start|>", "<|output_end|>")
     control = dict(zip(names, range(256, 260), strict=True))
@@ -133,13 +136,17 @@ def test_generative_tool_report_preserves_legacy_scorer_completion(monkeypatch):
     tokenizer = Tokenizer()
     raw_completion = tokenizer.decode(generated)
     accuracy, items = run_generative_eval(
-        _Task(raw_completion), tokenizer, _Model(), Engine(), 1, 9, 0.0, 50, report_items=True,
+        _Task("A"), tokenizer, _Model(), Engine(), 1, 9, 0.0, 50, report_items=True,
     )
     assert accuracy == 1.0
-    assert items[0]["completions"] == [raw_completion]
+    assert items[0]["completions"] == ["A"]
+    assert items[0]["raw_completions"] == [raw_completion]
+    assert run_generative_eval(_Task("A"), tokenizer, _Model(), Engine(), 1, 9, 0.0, 50) == 1.0
     assert items[0]["responses"][0]["content"] == "A"
     assert items[0]["responses"][0]["tool_calls"][0]["expression"] == "1+1"
     assert items[0]["responses"][0]["tool_results"][0]["status"] == "success"
+    assert _tool_summary(items) == {"calls": 1, "successes": 1, "failures": 0}
+    assert run_generative_eval(_Task(raw_completion), tokenizer, _Model(), Engine(), 1, 9, 0.0, 50) == 0.0
 
 
 def test_categorical_item_report_and_nonfinite_gate(monkeypatch):
@@ -167,7 +174,9 @@ def test_generative_preflight_reuses_bounded_local_examples(monkeypatch, cache_b
         context_policy = _Policy()
 
         def generate_batch(self, prompt, **kwargs):
-            return [prompt + [65]], [[0, 0, 1]]
+            return [prompt + [65]], [[0, 0, 1]], [{
+                "finish_reason": "length", "generated_token_ids": [65], "generated_sample_masks": [1],
+            }]
 
     accuracy = run_generative_eval(task, tokenizer, _Model(), Engine(), 1, 1, 0.0, 50)
     assert accuracy == 1.0

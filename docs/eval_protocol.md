@@ -57,3 +57,46 @@ sha256sum eval/zh_capability_dev_v1.jsonl
 Base 原生文本 BPB 用有效目标位置 NLL 总和除以 `ln(2) × 原始 UTF-8 有效字节总数`。分语言/领域/原文长度桶按目标所属文档聚合分子和分母，桶内不平均逐篇 BPB；每个互斥维度都须回和整体。SFT 会话文本 BPB、全部监督目标 CE、最终答案区域 CE 和自由生成正确率是不同量：答案 CE 只用与 shift 后 target 对齐的 `answer_mask`；若 mask 缺失或答案目标为零，指标为不可用而非零分。普通文本与可验证题还需分别列分子、分母、样本数和任务覆盖。
 
 RULER 式检索探针可用 `scripts.context_eval` 在多个距离/长度测试“有效”上下文，而模型允许的最大 Token 长度只表示技术边界。此类合成探针结果应按位置、长度和干扰数单独列出，不等同于开放任务质量。最终测试集只用于阶段验收，不能用于 checkpoint、提示模板或评分器选择。
+
+## 中文多轮开发集
+
+### 四组独立对照
+
+第二版开发集 `eval/zh_multiturn_dev_v2.jsonl` 包含 18 段对话共 78 轮，另有 6 道独立算术题。姓名记忆、改名、身份、指代、持续约束和话题切换各有 3 个变体。每个变体改变关键信息，避免只靠固定答案通过。算术题只要求给出数值，不强制调用工具。
+
+在 WSL 的项目环境运行下列命令，将路径和步数换成实际检查点。此入口使用单进程，顺序加载同一检查点四次，并核对检查点、分词器和题集标识。
+
+```bash
+python -m scripts.eval_zh_modes --checkpoint-dir /path/to/checkpoint \
+  --step 1000 --output-dir outputs/zh-modes-1000
+```
+
+四份 JSON 分别对应 `gold-off`、`gold-calculator`、`self-off` 和 `self-calculator`。对照时固定其中一个变量。不要合并四组准确率。已存在的报告不会被覆盖。
+
+四组完成后，`comparison.json` 按题目 ID 对齐结果，分别记录两组都正确、都错误的数量，以及由错变对和由对变错的题目 ID。每次工具对照覆盖 84 项，每次历史对照只统计 60 个后续轮次，排除首轮和独立算术题。启用计算器只表示允许调用。结合 `sample_answers_by_tool` 判断实际使用情况。真实回接下的分数变化可能来自前几轮的不同回答。
+
+多轮评测在输入长度和生成预算之外，按交互式 CLI 规则为助手结束标记额外预留 1 个 Token。单题无额外预留。`reserved_request_tokens` 记录完整的预留长度，实际生成上限保持不变。
+
+- `sample_answers_by_tool` 按未调用、全部成功、至少一次失败分别统计答案正确率。分母为候选回答数，空组准确率为 null。
+- `episodes.followups_by_domain` 排除每段首轮，便于单独观察后续问答。
+- `episodes.after_incorrect_turn` 只统计紧接错误之后的轮次。在标准历史组中，下一轮仍看到标准回答，因此该指标只能在真实回接组中反映答错后的恢复情况。
+
+### 第一版题集
+
+`eval/zh_multiturn_dev_v1.jsonl` 包含 5 段对话、19 轮，覆盖改名后隔轮追问、身份区分、指代、跨轮约束和话题切换。它用于开发回归，样本量不足以代表模型的整体中文能力。原有 15 题开发集保持不变。
+
+在已激活项目环境的 WSL 中，可用同一个 SFT 检查点分别运行两种历史模式。将 `--step` 和 `--model-tag` 固定到待比较的检查点，或核对两份报告中的 `checkpoint_id`。
+
+```bash
+suite=eval/zh_multiturn_dev_v1.jsonl
+digest=$(sha256sum "$suite" | cut -d' ' -f1)
+for mode in self gold; do
+  python -m scripts.fixed_eval --source sft --suite "$suite" \
+    --suite-sha256 "$digest" --tools off --history "$mode" \
+    --max-new-tokens 64 --output "outputs/zh-multiturn-$mode.json" || break
+done
+```
+
+`self` 复用上一轮实际 Token，保留工具调用和结果，去掉真实终止符后补一个助手结束标记，与 CLI 一致。`prompt_messages` 是便于阅读的正文视图，精确历史见各轮 `generation.history_token_ids`。`gold` 只使用此前各轮的标准回答。两种模式的协议指纹不同。
+
+`episodes.accuracy` 按整段全部答对计分，`episodes.by_turn` 按从 0 开始的轮次统计，分母仅包含达到该轮的对话。`by_context_band` 按输入长度加预留生成预算分组。工具执行成功与答案正确分别计数。`chat_eval` 协议第 2 版与固定评测均按助手正文打分，原始生成保留在 `raw_completions` 或 `generation.raw_completion`。旧版工具成绩应按新协议重跑后再比较。

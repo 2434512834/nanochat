@@ -107,7 +107,7 @@ def test_stage_report_counts_retries_and_read_only_rejections_atomically(tmp_pat
             "read_refs_by_microbatch": [[good["ref"], zero["ref"]]],
             "packed_refs_by_microbatch": [[good, zero]],
         }])
-        assert audit.stage_report() == [
+        assert audit.grouped_report("physical_ref") == [
             {"physical_ref": "0:0:1", "sample_id": "good", "source_id": "source", "domain": "zh",
              "reads": 3, "packed": 3, "backprop_attempts": 3,
              "successful_update_exposures": 2, "effective_updates": 2,
@@ -123,7 +123,7 @@ def test_stage_report_counts_retries_and_read_only_rejections_atomically(tmp_pat
         ]
 
     with ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=1) as audit:
-        report = audit.stage_report()
+        report = audit.grouped_report("physical_ref")
         assert report[0]["reads"] == 2
         assert report[0]["backprop_attempts"] == 2
         assert report[0]["successful_update_exposures"] == 1
@@ -135,7 +135,7 @@ def test_stage_report_distinguishes_repeated_exposures_from_distinct_updates(tmp
     with ExposureAudit(rank_database_path(tmp_path, 0), rank=0, run_fingerprint="run") as audit:
         audit.record_step(0, [[document, document]])
         audit.record_step(1, [[document]])
-        row = audit.stage_report()[0]
+        row = audit.grouped_report("physical_ref")[0]
         assert row["successful_update_exposures"] == 3
         assert row["effective_updates"] == 2
         assert row["successful_supervised_tokens"] == 9

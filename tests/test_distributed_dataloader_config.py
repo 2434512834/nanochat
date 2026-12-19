@@ -37,6 +37,7 @@ def _gloo_config_worker(rank, init_file, data_dir, result_dir, case):
             loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 SyntheticTokenizer(), 2, 6, "train", tokenizer_batch_size=2,
                 device="cpu", buffer_size=4, data_dir=data_dir, shuffle_seed=seed,
+                row_group_cache_bytes=1024 if case == "different_text_cache" and rank == 1 else 0,
             )
             try:
                 state = next(loader)[2]
@@ -130,6 +131,7 @@ def _run_gloo_case(tmp_path, case):
     ("different_dataset", "dataset_signature"),
     ("different_manifest", "manifest_signature"),
     ("different_token_cache", "token_cache_fingerprint"),
+    ("different_text_cache", "row_group_cache_bytes"),
     ("different_target_policy", "independent_documents"),
     ("local_loader_error", "synthetic bad row"),
     ("missing_one", "shuffle_seed"),

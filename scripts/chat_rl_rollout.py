@@ -24,6 +24,10 @@ def tensorize_rollouts(prompt_tokens, metadata, pad_token, device):
             raise ValueError(f"RL rollout {index} has a mismatched last token")
         if item["finish_reason"] in ("eos", "bos") and item["terminal_token_id"] != generated[-1]:
             raise ValueError(f"RL rollout {index} has a mismatched terminal token")
+        if item["finish_reason"] == "length" and item["terminal_token_id"] is not None:
+            raise ValueError(f"RL rollout {index} fabricated a terminal token on truncation")
+        if item["finish_reason"] != "length" and not sampled[-1]:
+            raise ValueError(f"RL rollout {index} terminal decision was not sampled")
         sequences.append(prompt_tokens + generated)
         sample_masks.append([0] * len(prompt_tokens) + sampled)
     max_length = max(map(len, sequences))

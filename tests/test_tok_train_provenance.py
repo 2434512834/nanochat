@@ -13,6 +13,19 @@ from scripts.tok_benchmark import benchmark
 from scripts.tok_train import main, sample_stats, sampling_inputs, text_iterator
 
 
+@pytest.mark.parametrize("cap", [3, 6, 10, 20])
+@pytest.mark.parametrize("budget,limit", [({"s": 3}, 100), (None, 3)])
+def test_remaining_quota_selects_contiguous_windows_across_document(tmp_path, cap, budget, limit):
+    path = tmp_path / "sample.parquet"
+    text = "甲乙丙丁戊己庚辛壬癸"
+    pq.write_table(pa.table({"text": [text], "source_id": ["s"]}), path)
+    def sample(seed):
+        return list(text_iterator([path], budget, sample_stats(), seed=seed, doc_cap=cap,
+                                  max_chars=limit, quota_field="source_id"))
+    assert sample(42) == sample(42)
+    assert {tuple(sample(i)) for i in range(100)} == {(text[i:i+3],) for i in range(8)}
+
+
 def test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite(tmp_path):
     data = tmp_path / "data"
     for split in ("train", "val"):

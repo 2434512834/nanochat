@@ -20,20 +20,19 @@ python -m scripts.base_train ... --timing-warmup-steps=11 \
 
 `--profile-compile` 和原有稳态吞吐统计仍可同时使用。合成 GPU preflight 只用于候选准入，不能替代真实训练 trace。
 
-## 2. Embedding 精度 A/B/C
+## 2. Embedding 精度 A（默认）和 C
 
 `GPTConfig.embedding_precision` 随 Checkpoint 保存并跨 Base、SFT、RL 恢复。在 BF16 计算下：
 
-| 组别 | WTE/VE 参数 | WTE/VE AdamW 动量 | Lookup 后激活 |
+| 组别 | WTE 参数 | WTE AdamW 动量 | Lookup 后激活 |
 | --- | --- | --- | --- |
 | A | BF16 | BF16 | BF16 |
-| B | BF16 | FP32 | BF16 |
 | C | FP32 | FP32 | BF16 |
 
-LM head、矩阵 Muon 和标量组没有被这项精度策略改写。B 组的 optimizer state 加载会在 PyTorch 自动按参数 dtype 转换之前保留 FP32 动量，并检查参数组策略、状态形状和 dtype。FP32 计算下 A/B/C 的数值区别会缩小；FP16 的 GradScaler 路径仍保留 FP32 Embedding 参数，因此正式 A/B/C 比较应使用 BF16。
+LM head、矩阵 Muon 和标量组没有被这项精度策略改写。FP32 和 FP16 计算模式下，两组均保留 FP32 Embedding 参数和动量。
 
 ```
-python -m scripts.base_train ... --embedding-precision=B --model-seed=42
+python -m scripts.base_train ... --embedding-precision=A --model-seed=42
 ```
 
 恢复时显式传入冲突的精度、模型种子或结构参数会报错。Base 保存每个 rank 的 CPU/CUDA PyTorch RNG 快照，恢复后在模型、优化器与数据初始化完成时还原；数据洗牌继续使用独立的 `data_shuffle_seed`。这覆盖 PyTorch 全局 RNG，不承诺任意外部库的随机状态。
@@ -76,4 +75,4 @@ Base 的 `--gpu-budget-hours` 是整次 campaign 的 GPU 小时上限；`--budge
 .venv/bin/python -m pytest -q
 ```
 
-本地测试覆盖上下文拒绝、Checkpoint 配置往返、B 组 FP32 动量恢复、FFN/窗口形状、profiler/预算 helper 和候选准入。正式 A800/A100 对照、长上下文质量验证、最终五项组合的吞吐与质量收益，须等实际数据集、目标模型和总 GPU 预算确定后再执行。
+本地测试覆盖上下文拒绝、Checkpoint 配置往返、Embedding 精度校验、FFN/窗口形状、profiler/预算 helper 和候选准入。正式 A800/A100 对照、长上下文质量验证、最终五项组合的吞吐与质量收益，须等实际数据集、目标模型和总 GPU 预算确定后再执行。

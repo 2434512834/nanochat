@@ -22,21 +22,27 @@ from uuid import uuid4
 import torch
 
 
-SOURCE_DIRS = ("nanochat", "scripts", "tasks", "data/parquet", "data/data_auditor/data_reader")
+SOURCE_DIRS = ("eval", "nanochat", "scripts", "experiments/arithmetic", "tasks", "data/parquet", "data/data_auditor/data_reader")
 SOURCE_SUFFIXES = {".py"}
 SOURCE_ROOT_FILES = ("pyproject.toml",)
 SOURCE_ADDITIONAL_FILES = (
+    "experiments/arithmetic/profiles.json",
     "data/cli.py", "data/dataset_reader.py", "data/verifiable_tasks.py", "runs/4060.sh", "runs/4060.yaml",
     "data/reasoning_corpus.py", "runs/reasoning_smoke.yaml", "runs/reasoning_pilot.yaml",
 )
 ENVIRONMENT_KEYS = (
-    "CUDA_VISIBLE_DEVICES", "NANOCHAT_DTYPE", "NANOCHAT_RUN_ID", "NANOCHAT_ATTENTION_BACKEND",
+    "CUDA_VISIBLE_DEVICES", "NANOCHAT_TRAIN_DTYPE", "NANOCHAT_RUN_ID", "NANOCHAT_TRAIN_ATTENTION_BACKEND",
     "NANOCHAT_OFFLINE", "HF_HUB_OFFLINE", "WANDB_MODE",
 )
 ACTUAL_CONFIG_KEYS = (
     "device_type", "world_size", "device_batch_size", "total_batch_size",
     "max_seq_len", "compute_dtype", "fp8", "fp8_recipe", "attention_backend",
+    "attention_preflight",
     "num_iterations", "train_context_len", "model_tag", "gradient_clip_norm",
+    "audit_logp", "audit_logp_update", "audit_trajectories", "policy_probe_every",
+    "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
+    "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
+    "validation_partition",
 )
 
 

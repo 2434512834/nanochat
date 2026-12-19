@@ -1,0 +1,72 @@
+"""Validation metrics shared by training entry points."""
+
+import math
+
+import torch
+import torch.nn.functional as F
+
+
+@torch.no_grad()
+def evaluate_stage(
+    examples, *, model, mode, validation_objective, example_weight, tokenizer, limit, args, rollout, tasks
+):
+    from nanochat.training_routes.episodes import prompt
+
+    model.eval()
+    total_loss, correct, count = 0.0, 0.0, 0
+    by_verifier = {}
+    for example in examples:
+        if mode == "rlvr":
+            hit = rollout(model, tokenizer, example, None, limit, args, evaluate=True)
+            correct += hit
+            totals = by_verifier.setdefault(tasks[prompt(example)][0], [0, 0])
+            totals[0] += hit
+            totals[1] += 1
+        loss, margin = validation_objective(example)
+        weight = example_weight(example)
+        total_loss += loss.double() * weight
+        count += weight
+        if margin is not None:
+            correct += (margin.sign() + 1) * 0.5
+    metrics = {"loss": float(total_loss) / count}
+    if mode == "rlvr":
+        metrics["verified_accuracy"] = correct / len(examples)
+        if args.verifier == "mixed":
+            for name, (hits, size) in by_verifier.items():
+                metrics[f"verified_accuracy_{name}"] = hits / size
+    if mode == "dpo":
+        metrics["preference_accuracy"] = float(correct) / count
+    if not all(math.isfinite(value) for value in metrics.values()):
+        raise ValueError("Nonfinite validation metric")
+    return metrics
+
+
+@torch.no_grad()
+def evaluate_post(model, valid, general, beta, *, domain_bytes=None):
+    from scripts.post_train import margin, nll
+
+    was_training = model.training
+    model.eval()
+    try:
+        total = math.fsum(nll(model, x).item() for x, _ in general)
+        result = {"general_bpb": total / (math.log(2) * sum(size for _, size in general))}
+        if valid[0][1] is not None:
+            gaps = torch.stack([margin(model, pair) for pair, _ in valid])
+            reference = gaps.new_tensor([ref for _, ref in valid])
+            rewards = beta * (gaps - reference)
+            result.update(
+                chosen_win_rate=(gaps > 0).float().mean().item(),
+                reward_accuracy=(rewards > 0).float().mean().item(),
+                reward_margin=rewards.mean().item(),
+                loss=-F.logsigmoid(rewards).mean().item(),
+            )
+        else:
+            # Aggregate over supervised targets, including assistant_end for KD.
+            total = math.fsum(nll(model, examples[0]).item() for examples, _ in valid)
+            count = sum(t != -1 for examples, _ in valid for t in examples[0][1])
+            result["loss"] = total / count
+            if domain_bytes is not None:
+                result["domain_bpb"] = total / (math.log(2) * domain_bytes)
+        return result
+    finally:
+        model.train(was_training)

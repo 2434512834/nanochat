@@ -71,6 +71,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--base-steps", type=int, default=2400)
     parser.add_argument("--sft-steps", type=int, default=3000)
+    parser.add_argument("--early-stop-patience", type=int, default=0, help="SFT validation patience (0 disables early stopping)")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--use-prepared", action="store_true", help="Reuse a prepared tokenizer and multi-turn split")
     parser.add_argument("--start-sft", action="store_true", help="Start from the completed BASE checkpoint")
@@ -109,7 +110,7 @@ def main():
         "--sft-shuffle-seed", 1729, "--isolate-conversations", 1, "--reset-conversation-positions", 1,
         "--eval-every", 200, "--sft-test-tokens", 8 * slots, "--chatcore-every=-1",
         "--mmlu-epochs", 0, "--gsm8k-epochs", 0,
-        "--early-stop-patience", 5, "--early-stop-min-delta", 0.002, "--min-val-examples", 32,
+        "--early-stop-patience", args.early_stop_patience, "--early-stop-min-delta", 0.002, "--min-val-examples", 32,
         "--min-val-task-examples", 32, "--min-val-targets", 2048, "--save-every", 400)
 
     family = root / "chatsft_checkpoints"

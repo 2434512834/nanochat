@@ -3,7 +3,7 @@
 import argparse
 import json
 
-from nanochat.checkpoint_manager import plan_checkpoint_retention
+from nanochat.checkpoint_retention import plan_checkpoint_retention
 
 
 def main(argv=None):

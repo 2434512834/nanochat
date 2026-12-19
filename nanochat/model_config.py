@@ -6,6 +6,7 @@ import re
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+from nanochat.attention import BUDGETED, VARIANTS
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
 
@@ -38,6 +39,14 @@ class GPTConfig:
     shared_expert: bool = False
     rope_mode: str = "native"
     rope_factor: float = 1.0
+    use_mla: bool = False
+    dsa_top_k: int | None = None
+    qsa_budget: int | None = None
+    attention_variant: str | None = None
+    sparse_budget: int = 128
+    residual_span: int = 0
+    ngram_buckets: int = 0
+    gated_residual: bool = False
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))
@@ -82,6 +91,35 @@ def validate_model_config(config):
         raise ValueError("model width must divide into query heads with an even rotary head dimension")
     if config.n_head % config.n_kv_head:
         raise ValueError("query heads must be divisible by KV heads")
+    if type(config.use_mla) is not bool:
+        raise ValueError("use_mla must be a boolean")
+    variant = config.attention_variant
+    if variant is not None:
+        if variant not in VARIANTS or config.use_mla or config.qsa_budget is not None or config.dsa_top_k is not None:
+            raise ValueError("Invalid or conflicting attention variant")
+        minimum = {"gdp": 1, "gated-dsa+indexcache": 2, "csa2": 3}.get(variant, 4)
+        if config.n_layer < minimum or config.window_pattern != "L" or config.n_head != config.n_kv_head:
+            raise ValueError(f"{variant} needs >= {minimum} layers, full windows and equal configured head counts")
+        if variant == "kda+gated-mla" and config.n_embd // config.n_head < 4:
+            raise ValueError("Gated MLA needs head_dim >= 4")
+    if type(config.sparse_budget) is not int or config.sparse_budget < 2:
+        raise ValueError("sparse_budget must be an integer >= 2")
+    if variant not in BUDGETED and config.sparse_budget != 128:
+        raise ValueError("sparse_budget requires a sparse attention variant")
+    if config.qsa_budget is not None:
+        if config.use_mla or config.dsa_top_k is not None or config.n_kv_head != config.n_head:
+            raise ValueError("GDN+QSA requires equal head counts and excludes MLA and DSA")
+        if type(config.qsa_budget) is not int or config.qsa_budget < 4 or config.qsa_budget % 4:
+            raise ValueError("qsa_budget must be a positive multiple of four")
+        if config.n_layer < 4 or config.window_pattern != "L":
+            raise ValueError("GDN+QSA requires at least four layers and window_pattern='L'")
+    if config.use_mla and config.dsa_top_k is not None:
+        raise ValueError("MLA and DSA are mutually exclusive")
+    if config.dsa_top_k is not None and (
+            config.n_kv_head != config.n_head or type(config.dsa_top_k) is not int or config.dsa_top_k < 2):
+        raise ValueError("DSA requires n_kv_head == n_head and an integer dsa_top_k >= 2")
+    if config.use_mla and (config.n_head != config.n_kv_head or config.n_embd // config.n_head < 4):
+        raise ValueError("MLA requires n_kv_head == n_head and head_dim >= 4")
     if (not isinstance(config.window_pattern, str) or not config.window_pattern
             or any(char not in "SL" for char in config.window_pattern.upper())):
         raise ValueError("Invalid window_pattern. Use a nonempty pattern of S and L.")
@@ -90,8 +128,9 @@ def validate_model_config(config):
         raise ValueError("window sizes must satisfy 1 <= short_window <= long_window and long_window >= sequence_len")
     if config.ffn_activation not in FFN_ACTIVATIONS:
         raise ValueError(f"Unsupported FFN activation: {config.ffn_activation!r}")
-    if config.embedding_precision not in ("A", "B", "C"):
-        raise ValueError("embedding_precision must be A, B, or C")
+    if config.embedding_precision not in ("A", "C") and not (
+            config.embedding_precision == "B" and getattr(config, "_legacy_embedding_b", False)):
+        raise ValueError("embedding_precision must be A or C")
     if config.compute_dtype not in (None, "float32", "bfloat16", "float16"):
         raise ValueError(f"Unknown compute dtype {config.compute_dtype!r}")
     if config.backout_mode not in ("legacy", "midpoint"):
@@ -102,6 +141,16 @@ def validate_model_config(config):
 def model_config_document(config):
     validate_model_config(config)
     values = asdict(config)
+    if config.attention_variant is None:
+        del values["attention_variant"]
+    if config.attention_variant not in BUDGETED:
+        del values["sparse_budget"]
+    if config.qsa_budget is None:
+        del values["qsa_budget"]
+    if config.dsa_top_k is None:
+        del values["dsa_top_k"]
+    if not config.use_mla:
+        del values["use_mla"]
     for key, default in DEFAULTS.items():
         if values[key] == default:
             del values[key]
@@ -138,7 +187,8 @@ def parse_model_config(document, *, require_digest=False):
             raise ValueError(f"unsupported model config schema version {version!r}")
         if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
-        missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys()
+        missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
+            "use_mla", "dsa_top_k", "qsa_budget", "attention_variant", "sparse_budget"}
     else:
         missing = _REQUIRED_LEGACY_FIELDS - values.keys()
         if not missing:
@@ -146,6 +196,10 @@ def parse_model_config(document, *, require_digest=False):
     if missing:
         raise ValueError(f"missing GPTConfig fields: {sorted(missing)}")
     config = GPTConfig(**values)
+    # Keep the on-disk identity unchanged. Only restored configurations may
+    # request BF16 embeddings with FP32 AdamW moments (historical policy B).
+    if config.embedding_precision == "B":
+        config._legacy_embedding_b = True
     validate_model_config(config)
     config.window_pattern = config.window_pattern.upper()
     if "model_config_sha256" in document:

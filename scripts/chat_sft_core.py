@@ -169,54 +169,24 @@ def validate_sft_final_eval_report(report, step, checkpoint_id):
         raise ValueError("SFT final evaluation report is incomplete")
 
 
-LEGACY_WARMUP_POLICY = "legacy-epsilon-v1"
-BOUNDED_WARMUP_POLICY = "bounded-epsilon-v2"
-
-
-def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac, *,
-                  warmup_policy=BOUNDED_WARMUP_POLICY):
-    """Nonnegative schedule evaluated at committed progress in [0, 1]."""
-    if warmup_policy not in (LEGACY_WARMUP_POLICY, BOUNDED_WARMUP_POLICY):
-        raise ValueError("Unsupported SFT warmup policy")
-    if not all(math.isfinite(value) for value in (
-            progress, warmup_ratio, warmdown_ratio, final_lr_frac)):
-        raise ValueError("SFT schedule values must be finite")
-    if not 0 <= warmup_ratio <= 1 or not 0 <= warmdown_ratio <= 1:
-        raise ValueError("SFT schedule ratios must be in [0, 1]")
-    if warmup_ratio + warmdown_ratio > 1 or final_lr_frac < 0:
-        raise ValueError("SFT schedule needs nonoverlapping phases and nonnegative final LR")
+def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac):
+    """Linear schedule with ratios validated at SFT setup."""
     progress = min(max(progress, 0.0), 1.0)
     if progress < warmup_ratio:
-        numerator = progress + 1e-8
-        if warmup_policy == BOUNDED_WARMUP_POLICY:
-            # Cap before division: a tiny positive ratio must not overflow or
-            # turn the historical first-step epsilon into a multiplier > 1.
-            numerator = min(numerator, warmup_ratio)
-        multiplier = numerator / warmup_ratio
-        if not math.isfinite(multiplier) or not 0 <= multiplier <= 1:
-            raise ValueError("Legacy SFT warmup exceeds its peak; start a new run "
-                             "with the bounded warmup policy")
-        return multiplier
+        # Keep the historical nonzero first update without exceeding peak LR.
+        return min(progress + 1e-8, warmup_ratio) / warmup_ratio
     if progress <= 1.0 - warmdown_ratio or warmdown_ratio == 0:
         return 1.0
     decay = (progress - (1.0 - warmdown_ratio)) / warmdown_ratio
     return 1.0 + decay * (final_lr_frac - 1.0)
 
 
-def scheduled_learning_rates(param_groups, multiplier):
-    """Validate every CPU scalar LR before the caller mutates any group."""
-    if not math.isfinite(multiplier) or multiplier < 0:
-        raise ValueError("SFT learning-rate multiplier must be nonnegative and finite")
-    values = []
-    for index, group in enumerate(param_groups):
-        peak = group["initial_lr"]
-        if not math.isfinite(peak) or peak < 0:
-            raise ValueError(f"SFT optimizer group {index} has an invalid peak learning rate")
-        value = peak * multiplier
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(f"SFT optimizer group {index} learning rate is not finite and nonnegative")
-        values.append(value)
-    return values
+def peak_learning_rates(param_groups):
+    """Read the fixed peak rates once, after optimizer restoration."""
+    rates = tuple(group["initial_lr"] for group in param_groups)
+    if any(not math.isfinite(rate) or rate < 0 for rate in rates):
+        raise ValueError("SFT peak learning rates must be finite and nonnegative")
+    return rates
 
 
 def effective_token_scale(world_size, global_targets):
@@ -241,6 +211,13 @@ def split_task_holdout(task, *, max_holdout, fraction=0.05):
     train.stop = boundary
     dev.start = boundary
     return train, dev, boundary
+
+
+def update_objective_ema(state, loss, beta):
+    """Count only observed objectives, including after a legacy checkpoint."""
+    count = state.get("updates", 0) + 1
+    value = beta * state.get("value", 0.0) + (1 - beta) * loss
+    return {"updates": count, "value": value}, value / (1 - beta ** count)
 
 
 def initial_early_stop_state():
@@ -288,14 +265,27 @@ def advance_early_stopping(state, step, metrics, *, patience, min_delta,
     updated["ineligible_streak"] = 0
     best = updated["best_bpb"]
     improved = best is None or bpb < best - min_delta
+    # Compare with the best qualified BPB checkpoint, even on a new BPB best.
+    reference = updated.get("best_secondary", {})
+    current = {}
+    regressions = {}
+    for key, direction in (("target_ce", 1), ("answer_target_ce", 1),
+                           ("assistant_end_accuracy", -1), ("weighted_loss", 1)):
+        value = metrics.get(key)
+        if value is None or not math.isfinite(value):
+            continue
+        current[key] = value
+        if key in reference and direction * (value - reference[key]) > 0:
+            regressions[key] = {"baseline": reference[key], "current": value}
     if improved:
+        updated["best_secondary"] = current
         updated["best_bpb"] = bpb
         updated["best_step"] = step
         updated["bad_evaluations"] = 0
     else:
         updated["bad_evaluations"] += 1
         updated["stopped"] = patience > 0 and updated["bad_evaluations"] >= patience
-    return updated, {"accepted": True, "improved": improved,
+    return updated, {"accepted": True, "improved": improved, "regressions": regressions,
                      "reason": "patience_exhausted" if updated["stopped"] else "accepted"}
 
 

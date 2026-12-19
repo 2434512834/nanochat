@@ -52,7 +52,7 @@ fi
     return run
 
 
-@pytest.mark.parametrize("name", ["runcpu", "speedrun", "miniseries", "scaling_laws"])
+@pytest.mark.parametrize("name", ["runcpu", "H100_speedrun", "miniseries", "scaling_laws"])
 def test_failed_base_stops_launcher_and_never_records_completion(launch, name):
     result, calls, storage = launch(name, 42)
     assert result.returncode == 42, result.stdout + result.stderr
@@ -63,7 +63,7 @@ def test_failed_base_stops_launcher_and_never_records_completion(launch, name):
         assert [path.read_text().strip() for path in storage.rglob("failed.exit")] == ["42"]
 
 
-@pytest.mark.parametrize(("name", "tag"), [("runcpu", "d6"), ("speedrun", "d24")])
+@pytest.mark.parametrize(("name", "tag"), [("runcpu", "d6"), ("H100_speedrun", "d24")])
 def test_launcher_binds_stages_to_the_new_run_and_verified_steps(launch, name, tag):
     result, calls, storage = launch(name, 0)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -76,12 +76,12 @@ def test_launcher_binds_stages_to_the_new_run_and_verified_steps(launch, name, t
     assert all(f"--model-tag={tag}" in call for call in training)
     assert "--step=123" in next(call for call in training if "scripts.base_eval" in call)
     assert "--model-step=123" in next(call for call in training if "scripts.chat_sft" in call)
-    if name == "speedrun":
+    if name == "H100_speedrun":
         assert "--step=456" in next(call for call in training if "scripts.chat_eval" in call)
 
 
 @pytest.mark.parametrize(("name", "points", "tokens"), [
-    ("scaling_laws", 24, 52428800), ("miniseries", 8, 41943040), ("speedrun", 1, 41943040),
+    ("scaling_laws", 24, 52428800), ("miniseries", 8, 41943040), ("H100_speedrun", 1, 41943040),
 ])
 def test_compute_presets_keep_final_validation_budget_without_periodic_bpb(launch, name, points, tokens):
     result, calls, _ = launch(name, 0)
@@ -91,7 +91,7 @@ def test_compute_presets_keep_final_validation_budget_without_periodic_bpb(launc
     for _, command, unbuffered in training:
         assert "--eval-final-only" in command.split()
         assert f"--eval-tokens={tokens}" in command.split()
-        if name != "speedrun":
+        if name != "H100_speedrun":
             assert unbuffered == "1"
 
 

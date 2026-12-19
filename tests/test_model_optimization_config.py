@@ -12,9 +12,52 @@ from nanochat.fp8 import Float8Linear, convert_to_float8_training
 from test_checkpoint_manager import make_tokenizer
 
 
+@pytest.mark.parametrize("activation", ["relu2", "swiglu"])
+def test_meta_single_init_overwrites_every_storage(activation):
+    with torch.device("meta"):
+        model = GPT(GPTConfig(sequence_len=32, vocab_size=128, n_layer=2, n_embd=48,
+                              n_head=8, n_kv_head=2, ffn_hidden_dim=192,
+                              ffn_activation=activation, compute_dtype="float32"))
+    assert all(p.is_meta for p in model.parameters())
+    model.to_empty(device="cpu")
+    with torch.no_grad():
+        for tensor in (*model.parameters(), *model.buffers()):
+            if tensor.is_floating_point():
+                tensor.fill_(float("nan"))
+    model.init_weights()
+    for name, value in (*model.named_parameters(), *model.named_buffers()):
+        assert torch.isfinite(value).all(), name
+
+
+def test_legacy_b_roundtrip_preserves_fp32_moments():
+    from nanochat.model_config import parse_model_config, bind_model_config
+    cfg = GPTConfig(sequence_len=8, vocab_size=64, n_layer=2, n_head=1, n_kv_head=1,
+                    n_embd=32, embedding_precision="B", compute_dtype="bfloat16")
+    old = parse_model_config({"model_config": asdict(cfg)})
+    document = bind_model_config(old)
+    restored = parse_model_config(document, require_digest=True)
+    assert bind_model_config(restored) == document
+    model = GPT(restored)
+    model.init_weights()
+    weight = model.transformer.wte.weight
+    assert weight.dtype == torch.bfloat16
+    opt = model.setup_optimizer()
+    assert opt.param_groups[1]["state_dtype"] == "float32"
+    opt.state[weight].update(step=1, exp_avg=torch.ones_like(weight, dtype=torch.float32),
+                             exp_avg_sq=torch.ones_like(weight, dtype=torch.float32))
+    resumed = model.setup_optimizer()
+    resumed.load_state_dict(opt.state_dict())
+    assert resumed.state[weight]["exp_avg"].dtype == torch.float32
+
+
+def test_embedding_precision_defaults_to_a_and_rejects_b():
+    assert GPTConfig().embedding_precision == "A"
+    with pytest.raises(ValueError, match="embedding_precision"):
+        GPT(GPTConfig(embedding_precision="B"))
+
+
 @pytest.mark.parametrize("precision,expected_dtype,expected_state", [
     ("A", torch.bfloat16, "param"),
-    ("B", torch.bfloat16, "float32"),
     ("C", torch.float32, "param"),
 ])
 def test_embedding_precision_controls_wte_and_moments(monkeypatch, precision, expected_dtype, expected_state):

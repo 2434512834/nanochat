@@ -1,11 +1,10 @@
 # 训练阶段审计与单设备实验
 
-## 代码审计
+## 当前入口
 
-- 已有 scripts/base_train.py、chat_sft.py、chat_rl.py 及 nanochat/checkpoint_manager.py。SFT 可用本地语料、可验证任务、推理语料或采样配方。nanochat/chat_protocol.py 有区域掩码。区域掩码本身不能验证数学推导。
-- 附件称 SFT 支持 --init-source，当前 scripts/chat_sft.py 实际以 base 初始化，续训读取 sft。RL 在 scripts/chat_rl.py 读取 GSM8K 并对组内奖励减均值。多任务 RL、独立奖励模型、完整 PPO 和带参考策略约束的 GRPO 仍待实现。
-- 本次新增 scripts/{cpt,kd,dpo}_train.py，共用 scripts/post_train.py。沿用已校验的模型、词表快照、文件清单、优化器分片和元数据最后发布机制。使用独立新标签，CPT 放 base_checkpoints，KD/DPO 放 chatsft_checkpoints。后者供聊天模型初始化或评测，不能当作原生 SFT 中断点恢复。显式指定标签和步数，避免自动选择其他模型。
-- 单进程单设备、每步一个样本或偏好对，AdamW 全参更新、余弦衰减、梯度裁剪。数据和参考分数驻内存，适合小规模实验。长行需预先分段。未实现 logits 蒸馏、分布式训练或全仓统一发布门禁。
+常规训练使用 scripts.cpt_train、scripts.distill_train 和 scripts.chat_dpo。三个入口共享 scripts.stage_train，分别用 --source-dir、--output-dir 和 --validation 指定来源、输出和验证集。详见 [训练路线](training_routes.md)。
+
+下文记录 RSI 单设备训练使用的 scripts.post_train.run 接口。它额外检查通用保留集，并在发布前要求领域指标改善。
 
 ## WSL 使用
 
@@ -20,19 +19,22 @@
 依次为 CPT、KD、DPO 样例。每阶段 train 与 valid 使用同一格式。教师可来自外部，也可用本地聊天模型从仅含 prompt 的文件生成，生成后应人工或用任务验证器验收。空回答、未结束和工具标记会中止本地生成。
 
 ~~~bash
+rsi_stage() {
+  python -c 'from scripts.post_train import run; import sys; run(sys.argv[1], sys.argv[2:])' "$@"
+}
 root="${NANOCHAT_BASE_DIR:?请先指定运行根目录}"
 base="$root/base_checkpoints"
 chat="$root/chatsft_checkpoints"
 common=(--steps 100 --save-every 25 --general general.jsonl --device cuda)
-python -m scripts.cpt_train --source "$base/base-v1" --source-step 5000 \
+rsi_stage cpt --source "$base/base-v1" --source-step 5000 \
   --output "$base/domain-v1" --train domain.jsonl --valid domain-dev.jsonl \
   --replay general-train.jsonl --replay-ratio 0.2 "${common[@]}"
 # 后续 SFT 初始化可指定 --model-tag domain-v1 --model-step 100
 python -m scripts.kd_generate --source "$chat/teacher" --source-step 500 \
   --prompts prompts.jsonl --output teacher.jsonl
-python -m scripts.kd_train --source "$base/domain-v1" --source-step 100 \
+rsi_stage kd --source "$base/domain-v1" --source-step 100 \
   --output "$chat/student-v1" --train teacher.jsonl --valid teacher-dev.jsonl "${common[@]}"
-python -m scripts.dpo_train --source "$chat/student-v1" --source-step 100 \
+rsi_stage dpo --source "$chat/student-v1" --source-step 100 \
   --output "$chat/pref-v1" --train pairs.jsonl --valid pairs-dev.jsonl --beta 0.1 "${common[@]}"
 ~~~
 

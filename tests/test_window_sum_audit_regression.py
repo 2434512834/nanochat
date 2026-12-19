@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from scripts.check_window_sum import audit
+from experiments.arithmetic.check_window_sum import audit
 
 
 def test_short_trace_and_history(tmp_path):

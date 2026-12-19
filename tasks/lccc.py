@@ -1,9 +1,7 @@
 """Local LCCC dialogues read from the structured Parquet turns column."""
 
 from bisect import bisect_right
-from collections import Counter, OrderedDict
-import json
-from pathlib import Path
+from collections import OrderedDict
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -30,7 +28,8 @@ class LCCC(Task):
                     raise ValueError(f"{path} needs a list<string> turns column. Convert LCCC with --preserve-turns.")
                 for group_index in range(parquet.num_row_groups):
                     num_rows += parquet.metadata.row_group(group_index).num_rows
-                    columns = [name for name in ("turns", "sample_id", "source_file", "source_position")
+                    columns = [name for name in ("turns", "sample_id", "source_file", "source_position",
+                                                 "expected_behavior")
                                if name in schema.names]
                     self._groups.append((path, group_index))
                     self._group_columns.append(columns)
@@ -49,7 +48,12 @@ class LCCC(Task):
     def get_example(self, index):
         """Return complete prompt/reply pairs, or None for an unusable row."""
         decision = self.get_example_decision(index)
-        return {"messages": decision["messages"]} if decision["status"] == "accepted" else None
+        if decision["status"] != "accepted":
+            return None
+        result = {"messages": decision["messages"]}
+        if "expected_behavior" in decision:
+            result["expected_behavior"] = decision["expected_behavior"]
+        return result
 
     def get_example_decision(self, index):
         """Return a traceable accept/trim/reject decision for one raw dialogue."""
@@ -79,6 +83,8 @@ class LCCC(Task):
         local_row = index - start
         row = table.slice(local_row, 1).to_pylist()[0]
         decision = classify_lccc_turns(row["turns"])
+        if row.get("expected_behavior") in ("answer", "clarify", "refuse"):
+            decision["expected_behavior"] = row["expected_behavior"]
         decision.update(
             sample_id=row.get("sample_id") or f"{path}:{group_index}:{local_row}",
             source_file=row.get("source_file") or str(path),
@@ -86,26 +92,6 @@ class LCCC(Task):
                              else {"row_group": group_index, "row": local_row}),
         )
         return decision
-
-    def audit_examples(self, output_file=None):
-        """Count every raw dialogue and optionally save per-sample decisions."""
-        counts = Counter()
-        stream = Path(output_file).open("w", encoding="utf-8") if output_file is not None else None
-        try:
-            for index in range(self.num_examples()):
-                decision = self.get_example_decision(index)
-                counts["rows"] += 1
-                counts[decision["status"]] += 1
-                counts[decision["reason_code"]] += 1
-                counts["original_turns"] += decision["original_turns"]
-                counts["retained_turns"] += decision["retained_turns"]
-                if stream is not None:
-                    record = {key: value for key, value in decision.items() if key != "messages"}
-                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-        finally:
-            if stream is not None:
-                stream.close()
-        return dict(counts)
 
 
 def classify_lccc_turns(turns):

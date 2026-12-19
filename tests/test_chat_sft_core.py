@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.chat_sft_core import (
-    BOUNDED_WARMUP_POLICY, LEGACY_WARMUP_POLICY, scheduled_learning_rates,
+    peak_learning_rates,
     ConversationPacker, capture_training_rng, effective_token_scale, inherited_base_lr_scale, lr_multiplier,
     record_sft_event, restore_training_rng, validate_resume_metadata, resolve_sft_value,
     split_task_holdout, supervision_labels, validation_capacity,
@@ -455,36 +455,18 @@ def test_committed_schedule_clamps_and_effective_token_scaling():
         effective_token_scale(2, 0)
 
 
-@pytest.mark.parametrize("ratio", [0.1, 1e-8, 1e-10, 1e-320, 5e-324])
-def test_warmup_caps_numerator_before_division(ratio):
-    for progress in (0., ratio * 0.5, ratio * (1. - 1e-9), ratio):
-        assert 0 <= lr_multiplier(progress, ratio, 0., 0.) <= 1
-
-
-def test_warmup_stays_monotonic_at_peak_and_keeps_safe_legacy_values():
-    ratio = .1
-    assert lr_multiplier(ratio - 1e-9, ratio, .5, 0.) <= lr_multiplier(ratio, ratio, .5, 0.)
-    for progress in (0., .01, .05):
-        old = (progress + 1e-8) / ratio
-        assert lr_multiplier(progress, ratio, .5, 0., warmup_policy=LEGACY_WARMUP_POLICY) == old
-        assert lr_multiplier(progress, ratio, .5, 0., warmup_policy=BOUNDED_WARMUP_POLICY) == old
-    for progress in (0., .5, .75, 1.):
-        assert lr_multiplier(progress, 0., .5, 0., warmup_policy=LEGACY_WARMUP_POLICY) == lr_multiplier(progress, 0., .5, 0.)
+def test_warmup_keeps_first_update_and_never_exceeds_peak():
+    assert lr_multiplier(0., .1, .5, 0.) == 1e-8 / .1
+    assert lr_multiplier(.05, .1, .5, 0.) == (.05 + 1e-8) / .1
+    assert lr_multiplier(.1 - 1e-9, .1, .5, 0.) == 1.
+    assert lr_multiplier(0., 1e-10, .5, 0.) == 1.
     assert lr_multiplier(1., 0., .5, 2.) == 2.
 
 
-@pytest.mark.parametrize("ratio", [1e-10, 1e-320])
-def test_unsafe_legacy_warmup_is_refused(ratio):
-    with pytest.raises(ValueError, match="Legacy SFT warmup exceeds"):
-        lr_multiplier(0., ratio, .5, 0., warmup_policy=LEGACY_WARMUP_POLICY)
-
-
-def test_invalid_scaled_learning_rate_cannot_partially_modify_groups():
-    groups = [{"initial_lr": .2, "lr": .1}, {"initial_lr": 1e308, "lr": .1}]
-    with pytest.raises(ValueError, match="group 1 learning rate"):
-        scheduled_learning_rates(groups, 2.)
-    assert [group["lr"] for group in groups] == [.1, .1]
-    assert scheduled_learning_rates(groups, 0.) == [0., 0.]
+def test_peak_learning_rates_validate_restored_groups():
+    assert peak_learning_rates([{"initial_lr": .2}, {"initial_lr": 0.}]) == (.2, 0.)
+    with pytest.raises(ValueError, match="peak learning rates"):
+        peak_learning_rates([{"initial_lr": .2}, {"initial_lr": float("nan")}])
 
 
 def _gloo_short_window_worker(rank, init_file, result_dir):

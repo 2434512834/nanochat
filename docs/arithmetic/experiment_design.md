@@ -8,7 +8,7 @@
 
 ```bash
 python -m pytest -q -p no:cacheprovider -m 'not slow'
-python -m scripts.arithmetic_run \
+python -m experiments.arithmetic.arithmetic_run \
   --config runs/reasoning_smoke.yaml \
   --input-dir /path/to/raw \
   --pretrain-data /path/to/chinese_parquet \

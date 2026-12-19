@@ -277,9 +277,11 @@ class ExposureAudit:
                          "supervised_tokens", "cropped_tokens"), (step_count, *values)))
 
     def grouped_report(self, field: str) -> list[dict]:
-        """Aggregate by sample_id, source_id, or domain without loading rows."""
+        """Aggregate by physical_ref, sample_id, source_id, or domain."""
+        if field == "physical_ref":
+            return self._physical_rows()
         if field not in {"sample_id", "source_id", "domain"}:
-            raise ValueError("field must be sample_id, source_id, or domain")
+            raise ValueError("field must be physical_ref, sample_id, source_id, or domain")
         query = f"""
             SELECT {field}, COUNT(*), COUNT(DISTINCT step),
                    SUM(input_tokens), SUM(supervised_tokens), SUM(cropped_tokens)
@@ -291,7 +293,7 @@ class ExposureAudit:
             for row in self._connection.execute(query)
         ]
 
-    def stage_report(self) -> list[dict]:
+    def _physical_rows(self) -> list[dict]:
         """Count read, packed, backprop, and committed exposure by physical row.
 
         The physical key excludes the read epoch so repeated reads of the same

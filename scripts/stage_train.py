@@ -11,13 +11,15 @@ from pathlib import Path
 import random
 
 import torch
+from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.parallel import StageGroup
 from nanochat.training_routes.stage_optimizer import make_optimizer
 from nanochat.training_routes.context_extension import extension_config, apply_extension, check_extension_data
 from nanochat.training_routes.fim import FillMiddle, MARKERS
 from nanochat.training_routes.overlap import ValidationOverlap
 from nanochat.training_routes.exposure import Exposure
-from nanochat.training_routes.admission import SplitGuard, distill_messages, rlvr_messages, questions
+from nanochat.training_routes.admission import SplitGuard, rlvr_messages, questions
 from nanochat.training_routes.disk_examples import DiskExamples
 from nanochat.training_routes.teachers import load_mixture
 
@@ -57,55 +59,6 @@ def load_examples(path, encode, *, storage=None):
     if teachers:
         identity["teacher_counts"] = teachers
     return examples, identity
-
-
-def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False):
-    if mode == "cpt":
-        content = row["text"]
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("text must be a nonempty string")
-        bos = tokenizer.get_bos_token_id()
-        tokens = tokenizer.encode(content)
-        if overlap is not None:
-            overlap.check(tokens, validation)
-        if not tokens:
-            raise ValueError("text produced no tokens")
-        for start in range(0, len(tokens), limit):
-            chunk = tokens[start:start + limit]
-            previous = bos if start == 0 else tokens[start - 1]
-            yield (([previous] + chunk[:-1], chunk),)
-        return
-
-    if mode == "dpo":
-        prompt = row["prompt"]
-        if isinstance(prompt, str):
-            prompt = [{"role": "user", "content": prompt}]
-        if not isinstance(prompt, list) or not prompt or not isinstance(prompt[-1], dict) or prompt[-1].get("role") != "user":
-            raise ValueError("prompt must be user text or messages ending with a user turn")
-        chosen, rejected = row["chosen"], row["rejected"]
-        if any(not isinstance(reply, str) or not reply.strip() for reply in (chosen, rejected)) or chosen == rejected:
-            raise ValueError("chosen and rejected must be distinct nonempty strings")
-        conversations = [{"messages": prompt + [{"role": "assistant", "content": reply}]}
-                         for reply in (chosen, rejected)]
-    else:
-        conversations = [{"messages": rlvr_messages(row) if mode == "rlvr" else distill_messages(row)}]
-
-    example = []
-    for conversation in conversations:
-        ids, mask = tokenizer.render_conversation(conversation)
-        if len(ids) - 1 > limit:
-            raise ValueError(f"conversation exceeds {limit} input tokens")
-        if mode in ("dpo", "rlvr"):
-            # Score the final reply only, even when the prompt includes assistant history.
-            begin = len(tokenizer.render_for_completion(conversation))
-            mask = [0] * begin + mask[begin:]
-        targets = [token if active else -100 for token, active in zip(ids[1:], mask[1:])]
-        if not any(token != -100 for token in targets):
-            raise ValueError("conversation has no supervised tokens")
-        example.append((ids[:-1], targets))
-    if mode == "dpo" and example[0] == example[1]:
-        raise ValueError("chosen and rejected tokenize identically")
-    yield tuple(example)
 
 
 def sampling_schedule(path, names, steps):
@@ -159,17 +112,30 @@ def main(mode):
     if mode == "dpo":
         parser.add_argument("--beta", type=float, default=0.1)
     if mode == "rlvr":
+        parser.add_argument("--adaptive-tasks", action="store_true")
+        parser.add_argument("--require-agent-steps", action="store_true")
         parser.add_argument("--group-size", type=int, default=4)
         parser.add_argument("--reply-budget", type=int, default=128)
-        parser.add_argument("--verifier", choices=("exact", "numeric_last"), default="exact")
-        parser.add_argument("--advantage", choices=("center", "grpo", "rloo"), default="grpo")
+        from nanochat.training_routes.policy import add_options, check_options
+        add_options(parser)
+        parser.add_argument("--rollout-workers", type=int, default=1)
+        parser.add_argument("--prefetch-groups", type=int, default=0)
         parser.add_argument("--online-reward", type=Path)
     from scripts.optimization_profile import add_stage_budget
     add_stage_budget(parser)
+    add_attention_backend_argument(parser, training=True)
     args = parse_routes(parser, mode)
-    if mode == "rlvr" and (args.group_size < 2 or args.reply_budget < 2 or
-                           args.parallel != "single" or args.sampler == "hard"):
-        parser.error("RLVR needs a single device, group and budget >= 2, uniform or length sampling")
+    if mode == "distill" and (not 1 <= args.student_candidates <= 16 or
+            (args.student_candidates > 1 and not args.on_policy_fraction)):
+        parser.error("Use 1..16 student candidates, multiple candidates require on-policy distillation")
+    if mode == "rlvr" and args.adaptive_tasks and not args.sampling_schedule:
+        parser.error("Adaptive tasks require a sampling schedule")
+    if mode == "rlvr":
+        check_options(parser, args)
+    args.attention_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
+    if mode == "rlvr" and (args.group_size < 2 or args.reply_budget < 2 or args.rollout_workers < 1 or
+                           args.prefetch_groups < 0 or args.sampler == "hard"):
+        parser.error("RLVR needs positive workers, nonnegative prefetch, group and budget >= 2, uniform or length sampling")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 and args.parallel == "single":
         parser.error("This entry point requires a single process unless --parallel data is used")
     if args.steps < 1 or args.source_step < 0 or not math.isfinite(args.lr) or args.lr <= 0:
@@ -219,7 +185,7 @@ def train_stage(mode, parser, args, group, resources):
     precision = resolve_precision_policy(device, args.compute_dtype)
     model, tokenizer, source = build_model(
         args.source_dir, args.source_step, device, "train",
-        precision_policy=precision, allow_precision_change=True,
+        attention_backend=args.attention_backend, precision_policy=precision, allow_precision_change=True,
     )
     extend = mode == "cpt" and args.extend_context_to is not None
     original_length = model.config.sequence_len
@@ -232,7 +198,7 @@ def train_stage(mode, parser, args, group, resources):
         # Release source weights before allocating the resumed policy.
         del model
         model, resumed_tokenizer, resume_meta = build_model(
-            args.output_dir, args.resume_step, device, "train", precision_policy=precision,
+            args.output_dir, args.resume_step, device, "train", attention_backend=args.attention_backend, precision_policy=precision,
         )
         if tokenizer_sha256(resumed_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Resume checkpoint tokenizer differs from source")
@@ -245,11 +211,12 @@ def train_stage(mode, parser, args, group, resources):
     if mode in ("distill", "cpt") and args.kd_loss == "topk" and not 1 <= args.teacher_top_k <= model.config.vocab_size:
         parser.error("teacher-top-k outside vocabulary")
     reward_path = getattr(args, "online_reward", None)
-    if (mode == "dpo" and args.preference != "simpo") or reward_path or getattr(args, "teacher_dir", None):
+    beta = getattr(args, "kl_coef", 0.)
+    if (mode == "dpo" and args.preference != "simpo") or reward_path or getattr(args, "teacher_dir", None) or beta:
         directory, step = ((args.source_dir, args.source_step) if mode in ("dpo", "rlvr")
                            else (args.teacher_dir, args.teacher_step))
         reference, reference_tokenizer, reference_meta = build_model(
-            directory, step, device, "eval", precision_policy=precision,
+            directory, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision,
         )
         if tokenizer_sha256(reference_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Teacher/reference and policy tokenizer fingerprints differ")
@@ -279,6 +246,13 @@ def train_stage(mode, parser, args, group, resources):
     scorer = None
     if mode == "rlvr":
         from scripts.rlvr_train import rollout, backward_group, learned_score
+        from nanochat.rollout import specification, prompt, stream_groups
+        from nanochat.training_routes.policy import choose_difficulty, policy_update
+        advanced = (args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
+                    or args.normalize_tasks or args.length_mode != "sequence")
+        tasks = {}
+        difficulty_cache = {}
+        rollout = partial(rollout, tasks=tasks)
     if online or student_fraction:
         from scripts.online_pair import sample_reply
     if reward_path:
@@ -290,11 +264,18 @@ def train_stage(mode, parser, args, group, resources):
             scorer = partial(learned_score, tokenizer, reference, head=head, weight=ranking_weight)
         reward_prompts = set(head["prompts"])
 
-    def encode(row):
-        if mode == "rlvr":
-            check_gold(row)
+    if mode == "cpt":
+        from nanochat.training_routes.context_extension import CorpusWindows
+        windows = CorpusWindows(args, limit)
+        guard = guard or SplitGuard("cpt")
+
+    def encode(row, split="train"):
         if guard:
             guard.check(row, False)
+        if mode == "cpt":
+            return windows.encode(row, split, tokenizer, overlap, False)
+        if mode == "rlvr":
+            return encode_verified(row)
         if online:
             if not isinstance(row["prompt"], str) or not row["prompt"].strip():
                 raise ValueError("Expected a plain-text online prompt")
@@ -304,41 +285,44 @@ def train_stage(mode, parser, args, group, resources):
             return [((prefix, []),)]
         return encode_row(row, mode, tokenizer, limit, overlap=overlap)
 
-    def check_gold(row):
-        from decimal import Decimal, InvalidOperation
+    def encode_verified(row):
         gold = rlvr_messages(row)[-1]["content"]
-        if args.verifier == "numeric_last":
-            try:
-                if not Decimal(gold).is_finite():
-                    raise ValueError("Expected finite numeric gold")
-            except InvalidOperation as exc:
-                raise ValueError("Invalid numeric gold") from exc
+        task = specification(row, args.verifier, gold)
+        if args.require_agent_steps and not task[1] and not task[3].get("interactive"):
+            raise ValueError("Agent training requires agent_steps on every training and validation row")
+        example = next(encode_row(row, mode, tokenizer, limit))
+        key = prompt(example)
+        if tasks.setdefault(key, task) != task:
+            raise ValueError("Conflicting task definitions for the same prompt")
+        return [example]
 
-    def encode_validation(row):
-        if mode == "rlvr":
-            check_gold(row)
+    def encode_validation(row, split="validation"):
         if reward_path:
             prompts = rlvr_messages(row) if mode == "rlvr" else row["prompt"]
             if any(key.hex() in reward_prompts for key in questions(prompts)):
                 raise ValueError("Online validation requires prompts unseen by the reward model")
         if guard:
             guard.check(row, True)
+        if mode == "cpt":
+            return windows.encode(row, split, tokenizer, overlap, True)
+        if mode == "rlvr":
+            return encode_verified(row)
         return encode_row(row, mode, tokenizer, limit, overlap=overlap, validation=True)
 
     val, val_identity = load_split(args.validation, encode_validation)
     replay, replay_val = None, None
     if mode == "cpt" and args.replay_validation:
-        replay_val, replay_identity = load_split(args.replay_validation, encode_validation)
+        replay_val, replay_identity = load_split(args.replay_validation, partial(encode_validation, split="replay_validation"))
     if overlap and not overlap.held_out:
         parser.error("Overlap width exceeds all validation documents")
     train, train_identity = load_split(args.train, encode)
     inputs = {"train": train_identity, "validation": val_identity}
     datasets = {"train": train}
     for name, path in args.task:
-        datasets[name], inputs[name] = load_split(Path(path), encode)
+        datasets[name], inputs[name] = load_split(Path(path), partial(encode, split=name))
     if mode == "cpt":
         if args.replay:
-            replay, inputs["replay"] = load_split(args.replay, encode)
+            replay, inputs["replay"] = load_split(args.replay, partial(encode, split="replay"))
             datasets["replay"] = replay
         if args.replay_validation:
             inputs["replay_validation"] = replay_identity
@@ -362,28 +346,6 @@ def train_stage(mode, parser, args, group, resources):
     validation_objective = (make_objective(mode, model, None, args, device)
                             if mode == "cpt" and reference is not None else objective)
 
-    @torch.no_grad()
-    def evaluate(examples):
-        model.eval()
-        total_loss, correct, count = 0.0, 0.0, 0
-        for example in examples:
-            if mode == "rlvr":
-                correct += rollout(model, tokenizer, example, None, limit, args, evaluate=True)
-            loss, margin = validation_objective(example)
-            weight = example_weight(example)
-            total_loss += loss.double() * weight
-            count += weight
-            if margin is not None:
-                correct += (margin.sign() + 1) * 0.5
-        metrics = {"loss": float(total_loss) / count}
-        if mode == "rlvr":
-            metrics["verified_accuracy"] = correct / len(examples)
-        if mode == "dpo":
-            metrics["preference_accuracy"] = float(correct) / count
-        if not all(math.isfinite(value) for value in metrics.values()):
-            raise ValueError("Nonfinite validation metric")
-        return metrics
-
     def validation_metrics():
         metrics = {"validation": evaluate(val)}
         if replay_val is not None:
@@ -392,6 +354,11 @@ def train_stage(mode, parser, args, group, resources):
 
     def example_weight(example):
         return 1 if mode == "dpo" else sum(token != -100 for token in example[0][1])
+
+    from eval.stage_metrics import evaluate_stage
+    evaluate = partial(evaluate_stage, model=model, mode=mode, validation_objective=validation_objective,
+                       example_weight=example_weight, tokenizer=tokenizer, limit=limit, args=args,
+                       rollout=rollout if mode == "rlvr" else None, tasks=tasks if mode == "rlvr" else None)
 
     def checkpoint_identity(meta):
         directory = Path(meta["checkpoint_dir"])
@@ -436,7 +403,23 @@ def train_stage(mode, parser, args, group, resources):
     if group.size > 1:
         contract["world_size"] = group.size
         group.check_contract({**contract, "budget_enabled": budget_guard is not None})
+    from nanochat.training_routes.parallel import shard_ffns, checkpoint_weights
+    if args.ffn_sharding:
+        if group.size != 1 or device.type != "cuda" or torch.cuda.device_count() < 2:
+            raise ValueError("FFN sharding requires one process and at least two visible CUDA devices")
+        devices = [torch.device("cuda", i) for i in range(torch.cuda.device_count())]
+        contract["ffn_devices"] = [torch.cuda.get_device_name(d) for d in devices]
+        shard_ffns(model, args.ffn_sharding, devices)
+    cross_rank = getattr(args, "cross_rank_experts", False)
+    if cross_rank:
+        if (group.size < 2 or not model.config.experts or model.config.experts % group.size
+                or args.recompute != "off" or args.sampler == "hard"):
+            raise ValueError("Cross-rank CPT requires evenly distributed experts, no recomputation or hard sampling")
+        for block in model.transformer.h:
+            block.mlp.cross_rank = True
     optimizer = make_optimizer(model, args)
+    adaptive = getattr(args, "adaptive_tasks", False)
+    success = {name: 0.5 for name in datasets}
     completed = args.resume_step or 0
     exposure = Exposure(limit) if mode == "cpt" else None
     if resume_meta is not None:
@@ -445,6 +428,10 @@ def train_stage(mode, parser, args, group, resources):
             raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
         state = load_optimizer_checkpoint(args.output_dir, completed, torch.device("cpu"), rank=group.rank)
         rng_state = state.pop("stage_rng")
+        if adaptive:
+            success = state.pop("adaptive_success")
+        if beta:
+            beta = state.pop("rlvr_kl_coef")
         if exposure is not None:
             exposure = Exposure(limit, state.pop("cpt_exposure", None))
         optimizer.load_state_dict(state)
@@ -457,12 +444,23 @@ def train_stage(mode, parser, args, group, resources):
         before = validation_metrics()
         print(json.dumps({"before": before}), flush=True)
 
+    if exposure is not None:
+        exposure.register(datasets)
+    sampled_splits = []
+
     def sample(update):
         if schedule:
             active_tasks, weights = schedule[max(start for start in schedule if start <= update)]
-            dataset = datasets[rng.choices(active_tasks, weights=weights, k=1)[0]]
+            if adaptive:
+                weights = [w * (1.5 - success[name]) for name, w in zip(active_tasks, weights)]
+            split = rng.choices(active_tasks, weights=weights, k=1)[0]
         else:
-            dataset = replay if replay is not None and rng.random() < args.replay_fraction else train
+            split = "replay" if replay is not None and rng.random() < args.replay_fraction else "train"
+        dataset = datasets[split]
+        if mode == "cpt" or adaptive:
+            sampled_splits.append(split)
+        if mode == "rlvr" and args.difficulty_start < 1:
+            return choose_difficulty(dataset, rng, tasks, update, args, difficulty_cache)
         example = draw(dataset, rng, args, update, objective)
         if online:
             return sample_reply(model, tokenizer, list(example[0][0]), limit, rng, reference, ranking_weight)
@@ -470,7 +468,13 @@ def train_stage(mode, parser, args, group, resources):
             ids, _ = example[0]
             marker = tokenizer.encode_special("<|assistant_start|>")
             start = max(i for i, token in enumerate(ids) if token == marker)
-            return sample_reply(model, tokenizer, list(ids[:start+1]), limit, rng)
+            candidates = [sample_reply(model, tokenizer, list(ids[:start+1]), limit, rng)
+                          for _ in range(args.student_candidates)]
+            if len(candidates) == 1:
+                return candidates[0]
+            # Hard-example mining: prioritize the largest teacher/student disagreement.
+            with torch.no_grad():
+                return max(candidates, key=lambda ex: objective(ex)[0].item())
         return fim.transform(example, rng) if fim else example
 
     def publish(update, metrics):
@@ -487,17 +491,22 @@ def train_stage(mode, parser, args, group, resources):
             if provenance:
                 metadata["stage_training"]["rl_provenance"] = provenance
         state = optimizer.state_dict()
+        if adaptive:
+            state["adaptive_success"] = success.copy()
+        if beta:
+            state["rlvr_kl_coef"] = beta
         if exposure is not None:
             summary = exposure.summary(group)
             if update == args.steps and extend and not summary["full_length_sequences"]:
                 raise ValueError("No full-length sequence trained during context extension")
             metadata["stage_training"]["exposure"] = summary
+            metadata["stage_training"]["corpus_windows"] = windows.stats
             state["cpt_exposure"] = exposure.counts.copy()
         state["stage_rng"] = {
             "sampler": rng.getstate(), "cpu": torch.get_rng_state(),
             "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
         }
-        save_checkpoint(args.output_dir, update, model.state_dict(), state, metadata,
+        save_checkpoint(args.output_dir, update, checkpoint_weights(model), state, metadata,
                         rank=group.rank, tokenizer=tokenizer)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -523,19 +532,34 @@ def train_stage(mode, parser, args, group, resources):
                     factor = 0.1 + 0.9 * decay_fraction(args.lr_decay, (args.steps - update) / (args.steps - warmup))
                 optimizer.param_groups[0]["lr"] = args.lr * factor
                 optimizer.zero_grad(set_to_none=True)
+                sampled_splits.clear()
                 examples = [sample(update) for _ in range(args.accumulation_steps)]
-                if mode == "rlvr":
+                observed = []
+                if mode == "rlvr" and advanced:
+                    beta, metrics = policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks,
+                                                  group, device, reference, beta, optimizer, observed if adaptive else None)
+                    print(json.dumps(dict(update=update, **metrics)), flush=True)
+                elif mode == "rlvr":
                     active = hits = 0
-                    for example in examples:
-                        batch, correct = rollout(model, tokenizer, example, rng, limit, args, scorer)
+                    collect = partial(rollout, model, tokenizer, limit=limit, args=args, scorer=scorer)
+                    for batch, correct in stream_groups(examples, collect, rng, args.prefetch_groups):
                         hits += correct
+                        if adaptive:
+                            observed.append(correct / args.group_size)
                         if any(adv for _, adv in batch):
                             active += 1
-                            backward_group(model, batch, device, 1 / len(examples))
+                            backward_group(model, batch, device, 1 / (group.size * len(examples)))
+                    active = group.total(active)
+                    hits = group.total(hits)
                     if not active:
                         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
+                    if group.size > 1:
+                        # Ranks with constant rewards must still join every gradient reduction.
+                        for param in model.parameters():
+                            if param.requires_grad and param.grad is None:
+                                param.grad = torch.zeros_like(param)
                     print(json.dumps(dict(update=update, active_groups=active,
-                                          verified_fraction=hits / (len(examples) * args.group_size))))
+                                          verified_fraction=hits / (group.size * len(examples) * args.group_size))))
                 else:
                     weights = [example_weight(example) for example in examples]
                     total_weight = group.total(sum(weights))
@@ -544,11 +568,24 @@ def train_stage(mode, parser, args, group, resources):
                         if not torch.isfinite(loss):
                             raise ValueError(f"Nonfinite training loss on update {update}")
                         (loss * (weight / total_weight)).backward()
+                if adaptive:
+                    for name in sorted(success):
+                        scores = [v for key, v in zip(sampled_splits, observed, strict=True) if key == name]
+                        count = group.total(len(scores))
+                        if count:
+                            mean = group.sum_float(sum(scores, 0.0)) / count
+                            success[name] = 0.9 * success[name] + 0.1 * mean
+                if cross_rank:
+                    # Non-owner replicas contribute zero before the usual gradient sum.
+                    for block in model.transformer.h:
+                        for param in block.mlp.experts.parameters():
+                            if param.grad is None:
+                                param.grad = torch.zeros_like(param)
                 group.sync_gradients(model)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 optimizer.step()
                 if exposure is not None:
-                    exposure.record(examples)
+                    exposure.record(examples, fim=fim is not None, splits=sampled_splits)
                 stopping = group.total(signals.requested)
                 if update == args.steps:
                     after = validation_metrics()

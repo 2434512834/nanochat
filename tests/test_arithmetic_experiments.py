@@ -1,10 +1,12 @@
 from dataclasses import replace
+import json
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-from scripts.arithmetic_run import assert_optimizer_equal, check_exposure, train_smoke
+from experiments.arithmetic.arithmetic_run import assert_optimizer_equal, check_exposure, train_smoke
 from scripts.reasoning_run import read_config
 
 
@@ -28,3 +30,19 @@ def test_resume_comparison_checks_tensor_slots_and_optimizer_metadata():
     assert_optimizer_equal(optimizer, optimizer)
     with pytest.raises(ValueError, match="param_groups/0/lr"):
         assert_optimizer_equal(optimizer | {"param_groups": [{"kind": "adamw", "lr": 0.2, "flag": None}]}, optimizer)
+
+
+def test_profiles_cover_all_experiments_and_forward_overrides(monkeypatch):
+    from experiments.arithmetic import __main__ as launcher
+
+    directory = Path(launcher.__file__).parent
+    profiles = json.loads((directory / "profiles.json").read_text())
+    assert {value[0] for value in profiles.values()} == {
+        path.stem for path in directory.glob("*.py") if not path.name.startswith("_")
+    }
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["arithmetic", "sum", "--steps=2"])
+    monkeypatch.setattr(launcher.runpy, "run_module",
+                        lambda module, **kwargs: calls.append((module, sys.argv[1:])))
+    launcher.main()
+    assert calls == [("experiments.arithmetic.window_sum", [*profiles["sum"][1:], "--steps=2"])]

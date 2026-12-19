@@ -1,6 +1,7 @@
 """Compare the available Flash Attention backends with SDPA and test selection."""
 
 import argparse
+import json
 import os
 from types import SimpleNamespace
 
@@ -8,13 +9,12 @@ import torch
 import pytest
 from torch.nn.attention import SDPBackend, sdpa_kernel
 import nanochat.flash_attention as fa_module
+from nanochat.attention_report import configure_training_attention
 from nanochat.flash_attention import (
-    AttentionBackend,
     BACKEND_ENV,
     add_attention_backend_argument,
     flash_attn,
     resolve_attention_backend,
-    resolve_preflighted_attention_backend,
 )
 from nanochat.engine import KVCache
 
@@ -32,100 +32,51 @@ def require_cuda_backend(name, dtype, head_dim):
         pytest.skip(str(exc))
 
 
-def test_auto_kernel_probe_failure_does_not_retry_in_same_cuda_process(monkeypatch):
-    visited = []
+@pytest.mark.parametrize("left", [-1, 0, 4])
+def test_blocked_document_attention_matches_dense(monkeypatch, left):
+    ids = torch.tensor([[1, 1, 1, 2, 2, 1, 1, 1, 1, 1], [0] * 10])
+    inputs = [torch.randn(2, 10, heads, 8, requires_grad=True) for heads in (4, 2, 2)]
+    kwargs = dict(causal=True, window_size=(left, 0), document_ids=ids)
+    expected = flash_attn.flash_attn_func(*inputs, **kwargs)
+    grad = torch.randn_like(expected)
+    reference = torch.autograd.grad(expected, inputs, grad)
+    monkeypatch.setattr(fa_module, "DOCUMENT_QUERY_BLOCK", 3)
+    saved = []
 
-    def resolve(_device, _dtype, _head_dim, requested):
-        visited.append(requested)
-        return AttentionBackend(requested)
+    def pack(tensor):
+        saved.append(tensor.shape)
+        return tensor
 
-    def probe(backend, *_args):
-        if backend.name == "fa3":
-            raise RuntimeError("CUDA error: device-side assert triggered")
-        return [(8, 0)]
-
-    monkeypatch.setattr(fa_module, "resolve_attention_backend", resolve)
-    monkeypatch.setattr(fa_module, "preflight_attention_backend", probe)
-    with pytest.raises(RuntimeError, match="fa3 failed probe"):
-        resolve_preflighted_attention_backend(
-            "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
-        )
-    assert visited == ["fa3"]
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda x: x):
+        actual = flash_attn.flash_attn_func(*inputs, **kwargs)
+    assert not any(shape[-2:] == (10, 10) for shape in saved)
+    torch.testing.assert_close(actual, expected)
+    for result, target in zip(torch.autograd.grad(actual, inputs, grad), reference):
+        torch.testing.assert_close(result, target)
+    with torch.no_grad():
+        torch.testing.assert_close(flash_attn.flash_attn_func(*inputs, **kwargs), expected)
 
 
-def test_auto_safe_kernel_import_failure_can_try_next_backend(monkeypatch):
-    visited = []
-
-    def resolve(_device, _dtype, _head_dim, requested):
-        visited.append(requested)
-        if requested == "fa3":
-            raise RuntimeError("FA3 module unavailable") from ModuleNotFoundError("kernels")
-        return AttentionBackend(requested)
-
-    monkeypatch.setattr(fa_module, "resolve_attention_backend", resolve)
-    monkeypatch.setattr(fa_module, "preflight_attention_backend", lambda *_args: [(8, 0)])
-    backend, report = resolve_preflighted_attention_backend(
-        "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
+@pytest.mark.parametrize("name", ["fa2", "fa3"])
+def test_training_preflight_cuda(name):
+    backend = require_cuda_backend(name, torch.bfloat16, 64)
+    fa_module.preflight_attention_backend(
+        backend, "cuda", torch.bfloat16, 64, 4, 2, [(8, 0), (-1, 0)],
+        batch_size=2, sequence_len=64,
     )
-    assert backend.name == "fa2"
-    assert visited == ["fa3", "fa2"]
-    assert [attempt["stage"] for attempt in report["attempts"]] == ["load", "passed"]
 
 
-def test_auto_wrapped_cuda_load_failure_does_not_retry(monkeypatch):
-    visited = []
+def test_preflight_stops_on_backward_failure(monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory")
 
-    def resolve(_device, _dtype, _head_dim, requested):
-        visited.append(requested)
-        try:
-            raise RuntimeError("CUDA error: an illegal memory access was encountered")
-        except RuntimeError as cuda_error:
-            try:
-                raise FileNotFoundError("kernel cache unavailable") from cuda_error
-            except FileNotFoundError as cache_error:
-                raise RuntimeError("backend unavailable") from cache_error
-
-    monkeypatch.setattr(fa_module, "resolve_attention_backend", resolve)
-    with pytest.raises(RuntimeError, match="fa3 failed load"):
-        resolve_preflighted_attention_backend(
-            "cuda:0", torch.bfloat16, 64, 2, 2, [(8, 0)], requested="auto",
-        )
-    assert visited == ["fa3"]
-
-
-def test_preflight_cached_chunk_stays_within_model_context(monkeypatch):
-    calls = []
-
-    def fake_forward(q, k, v, **_kwargs):
-        return q + k + v
-
-    def fake_cached(q, k_cache, v_cache, *, k, v, cache_seqlens, **_kwargs):
-        position = int(cache_seqlens[0].item())
-        calls.append((k_cache.size(1), position, q.size(1), k.size(1)))
-        k_cache[:, position:position + k.size(1)].copy_(k)
-        v_cache[:, position:position + v.size(1)].copy_(v)
-        return q
-
-    monkeypatch.setattr(fa_module, "flash_attn_func", fake_forward)
-    monkeypatch.setattr(fa_module, "flash_attn_with_kvcache", fake_cached)
-    fa2_torch = fa_module.AttentionBackend("fa2-torch")
-
-    assert fa_module.preflight_attention_backend(
-        fa2_torch, "cpu", torch.float32, 64, 1, 1, [(512, 0)],
-        sequence_len=512,
-    ) == [(512, 0)]
-    assert calls == [(9, 0, 8, 8), (9, 8, 1, 1)]
-    calls.clear()
-    assert fa_module.preflight_attention_backend(
-        fa2_torch, "cpu", torch.float32, 64, 1, 1, [(8, 0)],
-        sequence_len=8,
-    ) == [(8, 0)]
-    assert calls == [(8, 0, 7, 7), (8, 7, 1, 1)]
-    with pytest.raises(RuntimeError, match="full attention for multi-token"):
+    monkeypatch.setattr(torch.autograd, "grad", fail)
+    rng = torch.get_rng_state()
+    with pytest.raises(RuntimeError, match="反向计算显存不足.*CUDA out of memory"):
         fa_module.preflight_attention_backend(
-            fa2_torch, "cpu", torch.float32, 64, 1, 1, [(128, 0)],
-            sequence_len=512,
+            fa_module.SDPA, "cpu", torch.float32, 8, 4, 2, [(2, 0)], batch_size=2, sequence_len=12,
         )
+    assert torch.equal(torch.get_rng_state(), rng)
 
 
 def test_sdpa_public_attention_respects_noncausal_and_both_window_sides():
@@ -775,24 +726,41 @@ def mock_flash_loaders(monkeypatch):
     return implementations, calls
 
 
-@pytest.mark.parametrize(
-    ("missing", "expected", "expected_calls"),
-    [
-        ((), "fa3", ["fa3"]),
-        (("fa3",), "fa2", ["fa3", "fa2"]),
-        (("fa3", "fa2"), "sdpa", ["fa3", "fa2"]),
-    ],
-)
-def test_auto_selection_order(mock_flash_loaders, missing, expected, expected_calls):
+@pytest.mark.parametrize("dtype, expected", [(torch.bfloat16, "fa3"), (torch.float16, "fa2")])
+def test_auto_selects_once_and_never_retries(mock_flash_loaders, dtype, expected):
     implementations, calls = mock_flash_loaders
-    for name in missing:
-        implementations.pop(name)
+    selected = resolve_attention_backend("cuda:0", dtype, 128)
+    assert selected.implementation is implementations.pop(expected)
+    assert calls == [expected]
+    calls.clear()
+    with pytest.raises(RuntimeError, match=f"{expected}.*找不到兼容"):
+        resolve_attention_backend("cuda:0", dtype, 128)
+    assert calls == [expected]
 
-    selected = resolve_attention_backend("cuda:0", torch.bfloat16, 128)
 
-    assert selected.name == expected
-    assert selected.implementation is implementations.get(expected)
-    assert calls == expected_calls
+def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_loaders, monkeypatch):
+    from nanochat.gpt import GPT
+
+    _, calls = mock_flash_loaders
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "test GPU")
+
+    def missing(device):
+        calls.append("fa3")
+        raise ImportError("missing extension")
+
+    monkeypatch.setattr(fa_module, "_load_flash_attention_3", missing)
+    model = SimpleNamespace(
+        config=SimpleNamespace(n_embd=128, n_head=2, n_kv_head=1, sequence_len=16),
+        cos=torch.zeros(1, dtype=torch.bfloat16), window_sizes=[(8, 0)],
+    )
+    model.configure_attention_backend = GPT.configure_attention_backend.__get__(model)
+    with pytest.raises(RuntimeError, match="加载内核失败.*missing extension"):
+        configure_training_attention(model, torch.device("cuda"), "auto", 2, False, tmp_path, 1)
+    assert calls == ["fa3"]
+    path, = (tmp_path / "attention_preflight").glob("rank1-*.json")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["status"] == "failed" and report["candidate"] == "fa3"
+    assert report["selected"] is None and "missing extension" in report["error"]
 
 
 def test_cli_overrides_environment(monkeypatch, mock_flash_loaders):
@@ -859,3 +827,39 @@ if __name__ == "__main__":
     print()
 
     pytest.main([__file__, "-v", "-s"])
+
+
+@pytest.mark.parametrize("error, reason", [
+    (torch.cuda.OutOfMemoryError("CUDA out of memory"), "显存不足"),
+    (RuntimeError("CUDA error: illegal memory access"), "非法内存访问"),
+    (RuntimeError("CUDA error: device-side assert triggered"), "设备端断言失败"),
+    (AssertionError("CUDA unavailable"), "无法读取 GPU 计算能力"),
+])
+def test_auto_capability_failure_stops_selection(mock_flash_loaders, monkeypatch, error, reason):
+    _, calls = mock_flash_loaders
+
+    def fail(device):
+        raise error
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", fail)
+    with pytest.raises(RuntimeError, match=reason) as exc:
+        resolve_attention_backend("cuda:0", torch.bfloat16, 64, "auto")
+    assert exc.value.__cause__ is error
+    assert "cuda:0" in str(exc.value)
+    assert str(error) in str(exc.value)
+    assert calls == []
+
+
+def test_auto_does_not_retry_after_cuda_fault(mock_flash_loaders, monkeypatch):
+    _, calls = mock_flash_loaders
+
+    def fail(device):
+        try:
+            raise RuntimeError("CUDA error: illegal memory access")
+        except RuntimeError as error:
+            raise FileNotFoundError("kernel unavailable") from error
+
+    monkeypatch.setattr(fa_module, "_load_flash_attention_3", fail)
+    with pytest.raises(RuntimeError, match="fa3"):
+        resolve_attention_backend("cuda:0", torch.bfloat16, 64, "auto")
+    assert calls == []

@@ -20,6 +20,8 @@ def validate_sampling_config(num_samples: int, device_batch_size: int) -> int:
 
 def validate_runtime_config(args, world_size: int) -> None:
     """Reject RL schedules that would fail after loading a model or dataset."""
+    if getattr(args, "compute_dtype", None) == "float16":
+        raise ValueError("RL training does not support FP16 without a synchronized GradScaler")
     for name in ("embedding_lr", "unembedding_lr", "matrix_lr", "weight_decay", "init_lr_frac",
                  "adamw_weight_decay"):
         value = getattr(args, name)

@@ -284,6 +284,16 @@ def render_for_completion(tokenizer, conversation, *, max_tokens=None):
             raise ValueError(f"Completion prompt needs {len(ids)} tokens including the assistant marker; limit is {max_tokens}")
     return ids
 
+def request_budget(max_new_tokens, *, multi_turn):
+    """Reserve space for a synthetic assistant end after a length stop."""
+    return max_new_tokens + int(multi_turn)
+
+
+def append_assistant_turn(tokenizer, prompt, history_token_ids):
+    """Append original nonterminal model and tool tokens, then one turn boundary."""
+    return [*prompt, *history_token_ids, tokenizer.encode_special("<|assistant_end|>")]
+
+
 def render_next_turn(tokenizer, user_text, *, history_tokens=None, system_text=None):
     """Prime a CLI turn with the same renderer used by training/evaluation.
 

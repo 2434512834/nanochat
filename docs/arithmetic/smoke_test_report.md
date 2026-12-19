@@ -30,7 +30,7 @@
 ```bash
 python -B -c '
 from pathlib import Path
-from scripts.arithmetic_run import check_tokenizer
+from experiments.arithmetic.arithmetic_run import check_tokenizer
 from scripts.reasoning_run import read_config
 p = Path("../smoke")
 check_tokenizer(p / "base", p / "corpus-v1", p / "smoke-cohort",

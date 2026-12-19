@@ -193,10 +193,6 @@
 
 定义 `sha256_bytes:29, sha256_file:33, remaining_cross_split_count:41, _character_shingles:62, _shingle_prefix:67, raw_hash:74, normalized_hash:84, source_identity:89, sample_identity:93, validate_quality_rules:97, evaluate_quality:114, verify_manifest:131, near_duplicate_review:174, near_duplicate_full_scan:257, audit_split_contamination:401, sample_quality_review:587, consider:621, summarize_quality_review_labels:691, summarize_quality:727`
 
-### data/parquet/token_cache.py
-
-定义 `_tokenizer_info:32, _cache_fingerprint:41, _as_u32le:53, _build_stage:66, build_token_cache:131, verify_token_cache:167, benchmark_token_cache:245`
-
 ### data/reasoning_corpus.py
 
 定义 `_encode:29, _digest:33, normalize_prompt:37, _step:42, _structured_parts:46, teacher_completion:58, _purchase:68, _addition:108, _digit_workflow:125, _ordinary:174, _lccc_examples:181, _group_payload:204, _finish_row:219, _sample_id:239, _purchase_episode:243, generate_splits:261, _audit_splits:326, _jsonl:349, _file_record:353, write_corpus:363, publish_splits:371, _is_digest:418, load_manifest:422, _check_row:451, _validate_episode_rows:500, load_split:518, main:542`
@@ -219,10 +215,6 @@
 ### data/tests/test_quality_provenance.py
 
 定义 `_write_jsonl:17, test_jaccard_prefix_filter_keeps_every_true_pair:21, test_conversion_provenance_rejections_duplicates_and_integrity:31, test_quality_rules_are_explicit_and_validated:87, test_near_duplicate_review_is_opt_in_bounded_and_does_not_remove_rows:99, test_split_audit_requires_complete_near_review_and_binds_manifest:122, test_split_audit_rejects_shared_source_group_across_explicit_splits:164, test_full_near_scan_covers_cross_split_pairs_and_closes_on_limits:179, test_exact_dedup_drop_prefers_validation_and_traces_rejections:233, test_quality_summary_measures_domain_mix_before_and_after_filtering:272, test_quality_review_is_stratified_and_requires_human_labels:297`
-
-### data/tests/test_token_cache.py
-
-定义 `__init__:13, to_snapshot_bytes:16, get_bos_token_id:19, get_vocab_size:22, get_encoding_versions:25, encode:28, _source_dataset:33, test_token_cache_preserves_document_ids_offsets_and_bytes:48, test_token_cache_rejects_stale_versions_and_mutated_bytes:73, test_token_cache_verify_rejects_missing_source_document:98`
 
 ### data/tests/test_verifiable_tasks.py
 
@@ -492,7 +484,7 @@
 
 ### nanochat/gpt.py
 
-定义 `norm:34, _window_key_count:38, _supervised_cross_entropy:43, forward:57, has_ve:61, apply_rotary_emb:65, __init__:76, forward:92, __init__:145, forward:156, __init__:164, forward:169, __init__:178, attention_backend:235, configure_attention_backend:238, prepare_inference_weights:248, parameter_bytes:262, init_weights:282, init_rotary_embeddings:347, _precompute_rotary_embeddings:352, _compute_window_sizes:369, get_device:395, estimate_flops:398, num_matmul_params:420, estimate_decode_flops:432, estimate_prefill_flops:444, kv_bytes_per_token:460, kv_read_bytes:466, num_scaling_params:477, setup_optimizer:506, _project_logits:557, _sparse_supervised_loss:563, sparse_path:578, dense_path:596, forward:603, generate:748`
+定义 `norm:34, _window_key_count:38, _supervised_cross_entropy:43, forward:57, apply_rotary_emb:65, __init__:76, forward:92, __init__:145, forward:156, __init__:164, forward:169, __init__:178, attention_backend:235, configure_attention_backend:238, prepare_inference_weights:248, parameter_bytes:262, init_weights:282, init_rotary_embeddings:347, _precompute_rotary_embeddings:352, _compute_window_sizes:369, get_device:395, estimate_flops:398, num_matmul_params:420, estimate_decode_flops:432, estimate_prefill_flops:444, kv_bytes_per_token:460, kv_read_bytes:466, num_scaling_params:477, setup_optimizer:506, _project_logits:557, _sparse_supervised_loss:563, sparse_path:578, dense_path:596, forward:603, generate:748`
 
 ### nanochat/hardware_metrics.py
 
@@ -551,10 +543,6 @@
 ### nanochat/supervised_loss.py
 
 定义 `valid_region_ids:10, resolve_region_weights:18, count_target_regions:41, sum_region_losses:46, coefficients_for_window:52, regional_metrics:59`
-
-### nanochat/token_cache_reader.py
-
-定义 `_file_identity:34, _require_same_file:38, _verification_inventory:47, _tokenizer_identity:83, _verify_unchanged_binding:91, __init__:134, _index_shard:206, _token_stream:234, _shard_and_group:247, _read_tokens:257, get_document:274, read_row_group:282, get_document_by_ref:294, get_provenance_by_ref:301, close:318, __enter__:324, __exit__:327`
 
 ### nanochat/tokenizer.py
 
@@ -1186,10 +1174,6 @@
 定义 `test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite:16, _shard:69, test_empty_sample_is_rejected_before_training_or_publication:76, unexpected_training:81, test_reuse_rejects_a_manifest_claiming_an_empty_sample:93, test_training_does_not_publish_an_unloadable_oversized_merge:112, test_ordered_shard_identity_matches_actual_sampler_and_portable_roots:125, digest:147, test_sampler_source_fallback_and_length_delimited_stream:164, test_training_identity_rechecks_python_version_and_sampling_before_reuse:183`
 
 调用 `test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite → subprocess.run:32, test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite → subprocess.run:51, test_tokenizer_training_binds_sources_quotas_and_refuses_overwrite → subprocess.run:64`
-
-### tests/test_token_cache_reader.py
-
-定义 `__init__:17, to_snapshot_bytes:20, get_bos_token_id:23, get_vocab_size:26, get_encoding_versions:29, encode:32, token_cache_fixture:38, test_cached_documents_match_online_encoding_by_physical_row_group:65, test_cache_reader_rejects_mutated_bytes_and_tokenizer:91, test_cache_reader_requires_exact_parquet_path_order:104, test_cache_reader_rejects_files_changed_after_verification:114, test_concurrent_cache_builds_do_not_both_tokenize:133, instrumented:139, build:143, test_repeated_validation_readers_reuse_full_verification:157, verify:163, test_validation_reuse_rechecks_every_split_and_binding_file:179, test_verification_reuse_detects_extra_directory_members:210, test_verification_reuse_rechecks_tokenizer_and_recent_files:224, verify:231, test_binding_change_during_full_verification_is_not_cached:247, mutate_after_verify:253`
 
 ### tests/test_tokenizer.py
 

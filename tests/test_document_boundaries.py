@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from data.parquet.convert_to_parquet import convert_datasets
-from data.parquet.token_cache import build_token_cache
 import nanochat.gpt as gpt_module
 import nanochat.dataloader as dataloader
 from nanochat.dataloader import (
@@ -42,42 +41,15 @@ def tiny_shard(tmp_path):
 
 
 def packed_loader(data_dir, *, independent_documents, state=None, cache_bytes=0,
-                  track_packed_refs=False, legacy_full_shard_sha256=None,
+                  track_packed_refs=False,
                   device="cpu"):
     return tokenizing_distributed_data_loader_with_state_bos_bestfit(
         TinyTokenizer(), 1, 7, "train", device=device, data_dir=data_dir,
         tokenizer_batch_size=2, buffer_size=2, shuffle_seed=19,
         resume_state_dict=state, independent_documents=independent_documents,
-        row_group_cache_bytes=cache_bytes, track_packed_refs=track_packed_refs,
-        legacy_full_shard_sha256=legacy_full_shard_sha256,
+        row_group_cache_bytes=cache_bytes,
+        track_packed_refs=track_packed_refs,
     )
-
-
-def test_optional_loader_phase_timing_preserves_batch_and_resume_state(tiny_shard):
-    plain_x, plain_y, plain_state = next(packed_loader(tiny_shard, independent_documents=False))
-    profiled_x, profiled_y, profiled_state = next(
-        tokenizing_distributed_data_loader_with_state_bos_bestfit(
-            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
-            tokenizer_batch_size=2, buffer_size=2, shuffle_seed=19,
-            independent_documents=False, profile_phases=True,
-        )
-    )
-    assert torch.equal(profiled_x, plain_x)
-    assert torch.equal(profiled_y, plain_y)
-    assert profiled_state["config"] == plain_state["config"]
-    timing = profiled_state["profile_timing"]
-    assert {"read_wait_s", "tokenize_s", "pack_s", "best_fit_scan_s",
-            "buffer_pop_s", "document_tensor_s", "cpu_build_s", "h2d_s"} == set(timing)
-    assert all(value >= 0 for value in timing.values())
-    assert profiled_state["batch_metrics"]["documents_packed"] > 0
-    assert timing["best_fit_scan_s"] > 0
-    assert timing["buffer_pop_s"] > 0
-    assert timing["document_tensor_s"] > 0
-    assert (timing["best_fit_scan_s"] + timing["buffer_pop_s"]
-            + timing["document_tensor_s"] <= timing["pack_s"])
-    replayed = next(packed_loader(tiny_shard, independent_documents=False, state=profiled_state))
-    assert torch.equal(replayed[0], plain_x)
-    assert torch.equal(replayed[1], plain_y)
 
 
 def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
@@ -236,7 +208,7 @@ def test_strict_loader_detects_duplicates_between_dataset_directories(tmp_path):
         ))
 
 
-def test_legacy_full_shard_hash_detects_same_size_same_mtime_change(tmp_path, caplog):
+def test_legacy_full_shard_hash_detects_same_size_same_mtime_change(tmp_path):
     train = tmp_path / "train"
     train.mkdir()
     shard = train / "data.parquet"
@@ -259,11 +231,36 @@ def test_legacy_full_shard_hash_detects_same_size_same_mtime_change(tmp_path, ca
     old_state = copy.deepcopy(state)
     old_state["config"].pop("legacy_full_shard_sha256")
     old_state["config"]["dataset_signature"] = metadata_signature
-    next(packed_loader(tmp_path, independent_documents=False, state=old_state))
-    assert "metadata-only identity" in caplog.text
     with pytest.raises(ValueError, match="dataset_signature"):
-        next(packed_loader(tmp_path, independent_documents=False, state=old_state,
-                           legacy_full_shard_sha256=True))
+        next(packed_loader(tmp_path, independent_documents=False, state=old_state))
+
+
+def test_text_cache_default_and_conflicts(tiny_shard):
+    _, _, state = next(packed_loader(tiny_shard, independent_documents=False))
+    assert "row_group_cache_stats" not in state
+    assert "row_group_cache_bytes" not in state["config"]
+    for invalid in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="row_group_cache_bytes"):
+            next(packed_loader(tiny_shard, independent_documents=False, cache_bytes=invalid))
+    with pytest.raises(ValueError, match="offline Token cache"):
+        next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
+            row_group_cache_bytes=1024, token_cache_bindings=[(tiny_shard, tiny_shard)],
+        ))
+
+
+def test_sequential_cache_retains_batches_and_evicts(tiny_shard):
+    def batches(capacity):
+        return list(tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
+            tokenizer_batch_size=2, buffer_size=2, finite=True, row_group_cache_bytes=capacity,
+        ))
+
+    plain, cached = batches(0), batches(400)
+    assert len(plain) == len(cached) > 0
+    assert cached[-1][2]["row_group_cache_stats"]["evictions"] > 0
+    for left, right in zip(plain, cached):
+        assert torch.equal(left[0], right[0]) and torch.equal(left[1], right[1])
 
 
 def test_row_group_cache_is_bounded_optional_and_preserves_batches(tiny_shard):
@@ -424,18 +421,18 @@ def test_bad_row_group_can_be_isolated_when_policy_skips(tmp_path, monkeypatch):
         pa.table({"text": [str(i) for i in range(1, 9)]}),
         train / "groups.parquet", row_group_size=4,
     )
-    original_get = dataloader._RowGroupTextCache.get
+    original_get = pq.ParquetFile.read_row_group
 
-    def fail_one_group(self, pq_idx, rg_idx, parquet_file):
+    def fail_one_group(self, rg_idx, **kwargs):
         if rg_idx == 0:
             raise OSError("synthetic damaged row group")
-        return original_get(self, pq_idx, rg_idx, parquet_file)
+        return original_get(self, rg_idx, **kwargs)
 
-    monkeypatch.setattr(dataloader._RowGroupTextCache, "get", fail_one_group)
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", fail_one_group)
     loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tmp_path,
         tokenizer_batch_size=2, buffer_size=2, bad_sample_policy="skip",
-        row_group_cache_bytes=1_000_000, track_packed_refs=True,
+        track_packed_refs=True,
     )
     state = None
     for _ in range(10):
@@ -448,7 +445,7 @@ def test_bad_row_group_can_be_isolated_when_policy_skips(tmp_path, monkeypatch):
                for record in state["bad_sample_stats_after"]["recent"])
 
 
-def test_offline_tokens_reuse_online_shuffle_packing_resume_and_provenance(tmp_path):
+def test_online_shuffle_packing_resume_and_provenance(tmp_path):
     class ByteTokenizer:
         def to_snapshot_bytes(self):
             return b"boundary-byte-tokenizer-v1"
@@ -481,44 +478,32 @@ def test_offline_tokens_reuse_online_shuffle_packing_resume_and_provenance(tmp_p
     }
     convert_datasets(config, tmp_path, tmp_path / "converted")
     dataset = tmp_path / "converted" / "sample"
-    cache = tmp_path / "token_cache"
     tokenizer = ByteTokenizer()
-    build_token_cache(dataset, cache, tokenizer, batch_size=1)
 
-    def loader(*, cache_enabled, state=None):
+    def loader(*, state=None):
         return tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tokenizer, 1, 7, "train", device="cpu", data_dir=dataset,
             tokenizer_batch_size=2, buffer_size=2, shuffle_seed=19,
             independent_documents=True, track_packed_refs=True,
-            token_cache_bindings=[(dataset, cache)] if cache_enabled else None,
             resume_state_dict=state,
         )
 
-    online, offline = loader(cache_enabled=False), loader(cache_enabled=True)
+    online = loader()
     saved = None
     for index in range(10):
         ox, oy, online_state, od = next(online)
-        cx, cy, cache_state, cd = next(offline)
-        assert torch.equal(ox, cx) and torch.equal(oy, cy) and torch.equal(od, cd)
-        assert online_state["packed_refs"] == cache_state["packed_refs"]
-        assert online_state["read_refs"] == cache_state["read_refs"]
         assert all({"sample_id", "source_id", "domain"} <= set(item)
-                   for item in cache_state["packed_refs"])
+                   for item in online_state["packed_refs"])
         if index == 4:
-            saved = cache_state
-            saved_x, saved_y, saved_ids = cx.clone(), cy.clone(), cd.clone()
-    assert saved["config"]["token_cache_fingerprint"]
+            saved = online_state
+            saved_x, saved_y, saved_ids = ox.clone(), oy.clone(), od.clone()
     assert "legacy_full_shard_sha256" not in saved["config"]
-    rx, ry, _, rd = next(loader(cache_enabled=True, state=saved))
+    rx, ry, _, rd = next(loader(state=saved))
     assert torch.equal(rx, saved_x) and torch.equal(ry, saved_y)
     assert torch.equal(rd, saved_ids)
-    with pytest.raises(ValueError, match="token_cache_"):
-        next(loader(cache_enabled=False, state=saved))
-    with pytest.raises(ValueError, match="max_document_chars"):
-        next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
-            tokenizer, 1, 7, "train", device="cpu", data_dir=dataset,
-            token_cache_bindings=[(dataset, cache)], max_document_chars=10,
-        ))
+    saved["config"]["token_cache_fingerprint"] = "legacy"
+    with pytest.raises(ValueError, match="offline Token IDs"):
+        next(loader(state=saved))
 
 
 @pytest.mark.parametrize("window", [(-1, 0), (2, 0)])

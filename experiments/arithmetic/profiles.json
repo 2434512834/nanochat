@@ -1,0 +1,13 @@
+{
+  "addition": ["addition_4060"],
+  "addition2": ["addition2_4060", "--steps=4000"],
+  "sum": ["window_sum", "--steps=3500"],
+  "depth": ["addition_depth_experiment", "--base-steps=3500", "--sft-steps=1000"],
+  "small": ["addition_small_sample_experiment", "--base-steps=1000", "--sft-steps=500"],
+  "zh": ["zh_add", "--steps=1200", "--seed=42"],
+  "sweep": ["sum_sweep", "--seed=42", "--steps=600"],
+  "holdout": ["sum_holdout"],
+  "audit-sum": ["check_window_sum"],
+  "audit-zh": ["check_zh_add"],
+  "corpus": ["arithmetic_run"]
+}

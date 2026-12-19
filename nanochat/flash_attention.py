@@ -1,35 +1,22 @@
 """Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
-import logging
 import os
-import json
-import signal
-import subprocess
-import sys
 from nanochat.offline import configure_offline_environment, offline_enabled
 
 configure_offline_environment()
 
 from dataclasses import dataclass
 from functools import cache
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
+from torch.utils.checkpoint import checkpoint
 
 
-logger = logging.getLogger(__name__)
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
 ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
-ATTENTION_PREFLIGHT_TIMEOUT_SECONDS = 480  # below NCCL's usual 600 s collective timeout
-
-
-class _AttentionProbeCleanupError(RuntimeError):
-    """A failed worker cleanup must abort backend fallback."""
 
 
 @dataclass(frozen=True)
@@ -42,10 +29,11 @@ SDPA = AttentionBackend("sdpa")
 TORCH_FA2 = AttentionBackend("fa2-torch")
 
 
-def add_attention_backend_argument(parser):
+def add_attention_backend_argument(parser, *, training=False):
+    env = "NANOCHAT_TRAIN_ATTENTION_BACKEND" if training else BACKEND_ENV
     parser.add_argument(
         "--attention-backend", choices=ATTENTION_BACKENDS,
-        help=f"Attention backend (default: ${BACKEND_ENV}, or auto)",
+        help=f"Attention backend (default: ${env}, or auto)",
     )
 
 
@@ -100,7 +88,18 @@ def _check_backend(backend, capability, dtype, head_dim):
         raise RuntimeError(f"unsupported dtype {dtype} (expected {expected})")
 
 
-def resolve_attention_backend(device, dtype, head_dim, requested=None):
+def _cuda_failure_reason(error, default):
+    detail = str(error).lower()
+    if isinstance(error, torch.cuda.OutOfMemoryError) or "out of memory" in detail:
+        return "显存不足"
+    if "illegal memory" in detail:
+        return "非法内存访问"
+    if "device-side assert" in detail:
+        return "设备端断言失败"
+    return default
+
+
+def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None):
     """Resolve once before compiling or running the model on its target device."""
     if requested is None:
         requested = os.environ.get(BACKEND_ENV, "auto")
@@ -118,347 +117,101 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None):
     try:
         capability = torch.cuda.get_device_capability(device)
     except (AssertionError, RuntimeError) as error:
-        if requested != "auto":
-            raise RuntimeError(f"Attention backend {requested} cannot use {device}: {error}") from error
-        logger.info("CUDA capability check failed for %s. Using SDPA. %s", device, error)
-        return SDPA
+        reason = _cuda_failure_reason(error, "无法读取 GPU 计算能力")
+        raise RuntimeError(
+            f"Attention 后端 {requested} 检测设备 {device} 失败，{reason}。原始错误：{error}"
+        ) from error
 
-    if requested == TORCH_FA2.name:
-        _check_backend(requested, capability, dtype, head_dim)
-        if not torch.backends.cuda.is_flash_attention_available():
-            raise RuntimeError("fa2-torch requires PyTorch built with CUDA FlashAttention.")
-        return TORCH_FA2
-
-    candidates = ("fa3", "fa2") if requested == "auto" else (requested,)
-    for backend in candidates:
-        try:
-            _check_backend(backend, capability, dtype, head_dim)
-            implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
-            if implementation is None:
-                raise RuntimeError("no compatible kernel build was found")
-            required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
-            if not all(callable(getattr(implementation, name, None)) for name in required_functions):
-                raise RuntimeError("the installed kernel is missing the required attention interfaces")
-        except Exception as error:
-            message = f"Attention backend {backend} is unavailable on {device}: {error}"
-            if requested != "auto":
-                raise RuntimeError(message) from error
-            logger.info("%s", message)
-            continue
-        return AttentionBackend(backend, implementation)
-
-    return SDPA
+    # Choose once from static constraints. Never retry a failed kernel.
+    backend = requested
+    if requested == "auto":
+        backend = "fa3" if dtype == torch.bfloat16 and head_dim % 8 == 0 else "fa2"
+    if report is not None:
+        report.update(candidate=backend, capability=list(capability), stage="加载内核")
+    try:
+        _check_backend(backend, capability, dtype, head_dim)
+        if backend == TORCH_FA2.name:
+            if not torch.backends.cuda.is_flash_attention_available():
+                raise RuntimeError("当前 PyTorch 未编译 CUDA FlashAttention 支持")
+            return TORCH_FA2
+        implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
+        if implementation is None:
+            raise RuntimeError("找不到兼容的内核版本")
+        required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
+        if not all(callable(getattr(implementation, name, None)) for name in required_functions):
+            raise RuntimeError("已安装内核缺少必需的 Attention 接口")
+        if report is not None:
+            report["kernel_module"] = getattr(implementation, "__name__", None)
+            report["kernel_version"] = getattr(implementation, "__version__", None)
+            if backend == "fa3":
+                report["kernel_repo"] = ("varunneal/flash-attention-3" if capability[0] == 9
+                                         else "kernels-community/flash-attn3")
+    except Exception as error:
+        reason = _cuda_failure_reason(error, "内核不可用")
+        raise RuntimeError(
+            f"设备 {device} 加载 Attention 后端 {backend} 失败，{reason}。原始错误：{error}"
+        ) from error
+    return AttentionBackend(backend, implementation)
 
 
 def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head,
-                                window_sizes, *, sequence_len=None):
-    """Check model head/window shapes without probing beyond its context length."""
-    device = torch.device(device)
-    if sequence_len is not None and (isinstance(sequence_len, bool)
-                                     or not isinstance(sequence_len, int)
-                                     or sequence_len < 1):
-        raise ValueError("sequence_len must be a positive integer")
-    prefill_len = 8 if sequence_len is None else min(8, max(1, sequence_len - 1))
-    cache_capacity = 9 if sequence_len is None else min(sequence_len, prefill_len + 1)
+                                window_sizes, *, batch_size, sequence_len, report=None):
+    """Probe the selected training kernel without consuming the training RNG."""
     generator = torch.Generator(device=device).manual_seed(1730)
-    checked = []
-    for window_size in dict.fromkeys(window_sizes):
-        # This deterministic check rejects unsupported cached chunk shapes
-        # before a backend has a chance to mutate a real model cache.
-        left = window_size[0]
-        if left >= 0:
-            query_len = 2 if sequence_len is None else min(2, sequence_len)
-            key_len = left + 2 if sequence_len is None else min(left + 2, sequence_len)
-            check_cached_attention_backend(backend, query_len, key_len, window_size)
-        shape_q = (1, prefill_len, n_head, head_dim)
-        shape_kv = (1, prefill_len, n_kv_head, head_dim)
-        with torch.enable_grad():
-            q = torch.randn(shape_q, device=device, dtype=dtype, generator=generator, requires_grad=True)
-            k = torch.randn(shape_kv, device=device, dtype=dtype, generator=generator, requires_grad=True)
-            v = torch.randn(shape_kv, device=device, dtype=dtype, generator=generator, requires_grad=True)
-            output = flash_attn_func(q, k, v, causal=True, window_size=window_size, backend=backend)
-            grads = torch.autograd.grad(output.float().square().mean(), (q, k, v))
-            if not all(torch.isfinite(value).all().item() for value in (output, *grads)):
-                raise RuntimeError(f"nonfinite attention output/gradient for window {window_size}")
-        with torch.no_grad():
-            k_cache = torch.zeros((1, cache_capacity, n_kv_head, head_dim), device=device, dtype=dtype)
-            v_cache = torch.zeros_like(k_cache)
-            lengths = torch.zeros(1, device=device, dtype=torch.int32)
-            cached = flash_attn_with_kvcache(
-                q.detach(), k_cache, v_cache, k=k.detach(), v=v.detach(),
-                cache_seqlens=lengths, causal=True, window_size=window_size,
-                backend=backend,
-            )
-            if not torch.isfinite(cached).all().item():
-                raise RuntimeError(f"nonfinite cached attention output for window {window_size}")
-            if not torch.equal(k_cache[:, :prefill_len], k.detach()):
-                raise RuntimeError(f"cache write failed for window {window_size}")
-            if cache_capacity > prefill_len:
-                lengths.fill_(prefill_len)
-                q1 = q[:, :1].detach()
-                k1 = k[:, :1].detach()
-                v1 = v[:, :1].detach()
-                cached = flash_attn_with_kvcache(
-                    q1, k_cache, v_cache, k=k1, v=v1, cache_seqlens=lengths,
-                    causal=True, window_size=window_size, backend=backend,
-                )
-                if not torch.isfinite(cached).all().item():
-                    raise RuntimeError(f"nonfinite cached decode for window {window_size}")
-        checked.append(window_size)
-    return checked
-
-
-def _run_isolated_attention_probe(spec, *, timeout_seconds=ATTENTION_PREFLIGHT_TIMEOUT_SECONDS):
-    """Probe one explicit backend in a disposable Python process."""
-    with TemporaryDirectory(prefix="nanochat-attention-preflight-") as directory_name:
-        directory = Path(directory_name)
-        spec_path = directory / "spec.json"
-        result_path = directory / "result.json"
-        log_path = directory / "worker.log"
-        spec_path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
-        command = [sys.executable, "-m", "nanochat.attention_preflight_worker",
-                   "--spec", str(spec_path), "--result", str(result_path)]
-        environment = os.environ.copy()
-        for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
-            environment.pop(key, None)
-        timed_out = False
-        with log_path.open("wb") as log:
-            process = None
-            try:
-                process = subprocess.Popen(
-                    command, cwd=Path(__file__).resolve().parents[1], env=environment,
-                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                )
-                process.communicate(timeout=timeout_seconds)
-            except BaseException as error:
-                # The worker owns a separate session, so interrupting this
-                # process does not interrupt it. Kill its group and reap the
-                # direct child before propagating an interrupted call.
-                cleanup_error = None
-                if process is not None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except OSError as failure:
-                        cleanup_error = failure
-                    try:
-                        process.wait(timeout=10)
-                    except BaseException as failure:
-                        cleanup_error = failure
-                if isinstance(error, subprocess.TimeoutExpired):
-                    if cleanup_error is not None:
-                        raise _AttentionProbeCleanupError(
-                            f"Could not clean up attention worker {process.pid}: {cleanup_error}"
-                        ) from cleanup_error
-                    timed_out = True
-                else:
-                    if cleanup_error is not None:
-                        if isinstance(error, (KeyboardInterrupt, SystemExit)):
-                            logger.warning("Attention worker cleanup failed after %s: %s",
-                                           type(error).__name__, cleanup_error)
-                            raise
-                        raise _AttentionProbeCleanupError(
-                            f"Could not clean up attention worker {process.pid}: {cleanup_error}"
-                        ) from cleanup_error
-                    raise
+    for window in dict.fromkeys(window_sizes):
+        stage = "分配输入"
+        if report is not None:
+            report.update(stage=stage, current_window=list(window))
         try:
-            worker = json.loads(result_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            worker = None
-        success = (not timed_out and process.returncode == 0
-                   and isinstance(worker, dict) and worker.get("status") == "ok"
-                   and worker.get("pid") == process.pid
-                   and worker.get("backend") == spec["backend"])
-        return {
-            "status": "ok" if success else "error", "pid": process.pid,
-            "exit_code": process.returncode, "timed_out": timed_out,
-            "stage": worker.get("stage") if isinstance(worker, dict) else "process",
-            "error": (None if success else
-                      worker.get("message") if isinstance(worker, dict) else
-                      log_path.read_bytes()[-4096:].decode("utf-8", errors="replace")),
-            "checked_windows": worker.get("checked_windows") if success else None,
-        }
-
-
-def _gather_attention_reports(local):
-    if not (dist.is_available() and dist.is_initialized()):
-        return [local]
-    gathered = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, local)
-    return gathered
-
-
-def _resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
-                                        window_sizes, effective, sequence_len=None):
-    """Make every Rank choose a backend only after all isolated probes pass."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    signature = {
-        "requested": effective, "dtype": str(dtype), "head_dim": head_dim,
-        "n_head": n_head, "n_kv_head": n_kv_head,
-        "window_sizes": [list(window) for window in window_sizes],
-        "sequence_len": sequence_len,
-    }
-    signatures = _gather_attention_reports(signature)
-    if any(item != signature for item in signatures):
-        raise RuntimeError(f"Attention preflight configuration differs across ranks: {signatures}")
-    candidates = ("fa3", "fa2", "sdpa") if effective == "auto" else (effective,)
-    attempts = []
-    for name in candidates:
-        spec = {**signature, "backend": name, "device": str(device)}
-        try:
-            local = _run_isolated_attention_probe(spec)
-        except _AttentionProbeCleanupError as error:
-            local = {"status": "error", "pid": None, "stage": "cleanup",
-                     "error": str(error), "cleanup_failed": True}
+            with torch.enable_grad():
+                q, k, v = [
+                    torch.randn(batch_size, sequence_len, heads, head_dim, device=device,
+                                dtype=dtype, generator=generator, requires_grad=True)
+                    for heads in (n_head, n_kv_head, n_kv_head)
+                ]
+                stage = "前向计算"
+                out = flash_attn_func(q, k, v, causal=True, window_size=window, backend=backend)
+                if out.shape != q.shape or not torch.isfinite(out).all().item():
+                    raise RuntimeError("输出形状错误或含有 NaN/Inf")
+                stage = "反向计算"
+                grads = torch.autograd.grad(out, (q, k, v), torch.ones_like(out))
+                if not all(torch.isfinite(g).all().item() for g in grads):
+                    raise RuntimeError("梯度含有 NaN/Inf")
+                del grads, out
+            with torch.no_grad():
+                stage = "KV 缓存预填充"
+                size = min(sequence_len - 1, 8)
+                kc = k.new_zeros((1, size + 1, n_kv_head, head_dim))
+                vc = torch.zeros_like(kc)
+                lengths = torch.zeros(1, device=device, dtype=torch.int32)
+                for start, end in ((0, size), (size, size + 1)):
+                    if start:
+                        stage = "KV 缓存单步解码"
+                        lengths.fill_(start)
+                    cached = flash_attn_with_kvcache(
+                        q[:1, start:end], kc, vc, k=k[:1, start:end], v=v[:1, start:end],
+                        cache_seqlens=lengths, window_size=window, backend=backend,
+                    )
+                    if not torch.isfinite(cached).all().item():
+                        raise RuntimeError("缓存输出含有 NaN/Inf")
+                    if not torch.equal(kc[:, :end], k[:1, :end]) or not torch.equal(vc[:, :end], v[:1, :end]):
+                        raise RuntimeError("KV 缓存写入结果不匹配")
+            del q, k, v
+            if report is not None:
+                report["checks"].append(dict(window=list(window), forward=True, backward=True,
+                                             kv_prefill=size, kv_decode=1, cache_batch=1))
+                report.pop("current_window")
         except Exception as error:
-            local = {"status": "error", "pid": None, "stage": "launch",
-                     "error": f"{type(error).__name__}: {error}"}
-        ranks = _gather_attention_reports(local)
-        failures = [f"rank {index} worker {item.get('pid')}: "
-                    f"{item.get('stage')}: {item.get('error')}"
-                    for index, item in enumerate(ranks) if item.get("status") != "ok"]
-        attempts.append({
-            "backend": name, "stage": "passed" if not failures else "isolated_probe",
-            "pid": local.get("pid"), "rank_reports": ranks,
-            "error": "; ".join(failures) if failures else None,
-        })
-        if any(item.get("cleanup_failed") for item in ranks):
+            if report is not None:
+                report["stage"] = stage
+            reason = _cuda_failure_reason(error, "预检失败")
             raise RuntimeError(
-                f"Attention backend {name} worker cleanup failed: {'; '.join(failures)}"
-            )
-        if failures:
-            if effective != "auto":
-                raise RuntimeError(f"Attention backend {name} isolated probe failed: {'; '.join(failures)}")
-            logger.warning("Attention backend %s failed isolated probe: %s", name, "; ".join(failures))
-            continue
-        try:
-            # Only safe loading and capability checks run in the training process.
-            backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
-        except Exception as error:
-            # Even a loader error can have an unknown CUDA side effect. Never
-            # run a distributed collective in this parent after such an error.
-            raise RuntimeError(
-                f"Attention backend {name} changed after isolated probe: {error}"
+                f"Attention 后端 {backend.name} 在 {device} 的{stage}{reason}，"
+                f"批量={batch_size}，序列长度={sequence_len}，Q/KV 头数={n_head}/{n_kv_head}，"
+                f"头维度={head_dim}，类型={dtype}，窗口={window}。原始错误：{error}"
             ) from error
-        return backend, {
-            "selected": backend.name, "device": str(device), "dtype": str(dtype),
-            "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
-            "sequence_len": sequence_len,
-            "windows": local["checked_windows"], "attempts": attempts,
-            "isolated": True, "torch_version": torch.__version__,
-            "cuda_version": torch.version.cuda,
-        }
-    raise RuntimeError(f"No Attention backend passed isolated preflight: {attempts}")
 
 
-def resolve_isolated_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
-                                       window_sizes, requested=None, *, sequence_len=None):
-    """Bind a backend; CUDA kernels are probed only in disposable workers."""
-    effective = os.environ.get(BACKEND_ENV, "auto") if requested is None else requested
-    if effective not in ATTENTION_BACKENDS:
-        raise ValueError(f"Invalid attention backend {effective!r}")
-    device = torch.device(device)
-    if device.type == "cuda":
-        return _resolve_isolated_attention_backend(
-            device, dtype, head_dim, n_head, n_kv_head, window_sizes, effective,
-            sequence_len=sequence_len,
-        )
-    name = "sdpa" if effective == "auto" else effective
-    backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
-    if sequence_len is None:
-        checked = preflight_attention_backend(
-            backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
-        )
-    else:
-        checked = preflight_attention_backend(
-            backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
-            sequence_len=sequence_len,
-        )
-    return backend, {
-        "selected": backend.name, "device": str(device), "dtype": str(dtype),
-        "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
-        "sequence_len": sequence_len,
-        "windows": checked, "attempts": [
-            {"backend": name, "stage": "passed", "error": None}],
-        "isolated": False, "torch_version": torch.__version__,
-        "cuda_version": torch.version.cuda,
-    }
-
-
-def _safe_auto_load_failure(error):
-    """Only known availability failures may be retried in this direct probe API."""
-    chain = []
-    current = error
-    while current is not None and current not in chain:
-        chain.append(current)
-        current = current.__cause__ or current.__context__
-    unsafe = (
-        "device-side assert", "illegal memory", "cuda error", "cuda runtime",
-        "out of memory", "unspecified launch failure", "misaligned address",
-        "cublas_status", "cudnn_status",
-    )
-    if any(isinstance(item, torch.cuda.OutOfMemoryError)
-           or any(fragment in str(item).lower() for fragment in unsafe)
-           for item in chain):
-        return False
-    cause = chain[-1]
-    if isinstance(cause, (ImportError, FileNotFoundError)):
-        return True
-    return any(fragment in str(cause).lower() for fragment in (
-        "unsupported gpu compute capability", "unsupported dtype",
-        "head dimension", "no compatible kernel build was found",
-        "missing the required attention interfaces",
-    ))
-
-
-def resolve_preflighted_attention_backend(device, dtype, head_dim, n_head, n_kv_head,
-                                         window_sizes, requested=None, *, sequence_len=None):
-    """Direct probe API for disposable workers and existing callers.
-
-    Production GPT configuration uses ``resolve_isolated_attention_backend``.
-    """
-    effective = os.environ.get(BACKEND_ENV, "auto") if requested is None else requested
-    if effective not in ATTENTION_BACKENDS:
-        raise ValueError(f"Invalid attention backend {effective!r}")
-    device = torch.device(device)
-    candidates = (("fa3", "fa2", "sdpa") if device.type == "cuda" and effective == "auto"
-                  else ("sdpa",) if effective == "auto" else (effective,))
-    attempts = []
-    for name in candidates:
-        backend = None
-        try:
-            backend = resolve_attention_backend(device, dtype, head_dim, requested=name)
-            if sequence_len is None:
-                checked = preflight_attention_backend(
-                    backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
-                )
-            else:
-                checked = preflight_attention_backend(
-                    backend, device, dtype, head_dim, n_head, n_kv_head, window_sizes,
-                    sequence_len=sequence_len,
-                )
-            attempts.append({"backend": name, "stage": "passed", "error": None})
-            return backend, {
-                "selected": backend.name, "device": str(device), "dtype": str(dtype),
-                "head_dim": head_dim, "n_head": n_head, "n_kv_head": n_kv_head,
-                "sequence_len": sequence_len,
-                "windows": checked, "attempts": attempts,
-                "torch_version": torch.__version__, "cuda_version": torch.version.cuda,
-            }
-        except Exception as error:
-            stage = "probe" if backend is not None else "load"
-            summary = f"{type(error).__name__}: {error}"
-            attempts.append({"backend": name, "stage": stage, "error": summary})
-            if effective != "auto" or stage == "probe" or not _safe_auto_load_failure(error):
-                raise RuntimeError(
-                    f"Attention backend {name} failed {stage} on {device}, dtype={dtype}, "
-                    f"heads={n_head}/{n_kv_head}, head_dim={head_dim}: {summary}"
-                ) from error
-            logger.warning("Attention backend %s is unavailable on %s: %s; trying next backend", name, device, summary)
-    raise RuntimeError(f"No Attention backend passed preflight on {device}: {attempts}")
 
 
 # =============================================================================
@@ -515,15 +268,34 @@ def _document_attention_mask(positions, same_document, left):
     return (visible & same_document).unsqueeze(1)
 
 
+DOCUMENT_QUERY_BLOCK = 512
+
+
 def packed_document_attention_masks(positions, starts, window_sizes):
     """Build one causal mask per distinct window for a full packed forward."""
     # Count transitions so reused document IDs cannot connect distant segments.
     segments = torch.cumsum(starts, dim=1, dtype=torch.int32)
+    if positions.numel() > DOCUMENT_QUERY_BLOCK:
+        return {window: (positions, segments, window[0]) for window in dict.fromkeys(window_sizes)}
     same_document = segments[:, :, None] == segments[:, None, :]
     return {
         window: _document_attention_mask(positions, same_document, window[0])
         for window in dict.fromkeys(window_sizes)
     }
+
+
+def _document_block(q, k, v, positions, segments, start, end, left):
+    first = max(0, start - left) if left >= 0 else 0
+    rows = positions[start:end, None]
+    cols = positions[None, first:end]
+    visible = cols <= rows
+    if left >= 0:
+        visible = visible & (cols >= rows - left)
+    same = segments[:, start:end, None] == segments[:, None, first:end]
+    return F.scaled_dot_product_attention(
+        q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
+        attn_mask=(same & visible).unsqueeze(1), enable_gqa=q.size(1) != k.size(1),
+    )
 
 
 def _segmented_sdpa_attention(q, k, v, mask):
@@ -533,6 +305,19 @@ def _segmented_sdpa_attention(q, k, v, mask):
         raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
 
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    if isinstance(mask, tuple):
+        positions, segments, left = mask
+        blocks = []
+        for start in range(0, sequence_length, DOCUMENT_QUERY_BLOCK):
+            end = min(start + DOCUMENT_QUERY_BLOCK, sequence_length)
+            args = (q, k, v, positions, segments, start, end, left)
+            # Rebuild each mask during backward instead of saving all blocks.
+            if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+                block = checkpoint(_document_block, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                block = _document_block(*args)
+            blocks.append(block)
+        return torch.cat(blocks, dim=2).transpose(1, 2)
     output = F.scaled_dot_product_attention(
         q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1),
     )

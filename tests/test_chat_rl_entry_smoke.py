@@ -41,13 +41,15 @@ class TinyTask(Task):
 class TinyEngine:
     fail_second_attempt = False
 
-    def __init__(self, model, tokenizer):
+    def __init__(self, model, tokenizer, context_policy):
+        self.context_policy = context_policy
         self.model = model
         self.tokenizer = tokenizer
 
     def generate_batch(self, tokens, *, num_samples, max_tokens, temperature,
-                       top_k, enable_tools, seed=None, return_metadata=False):
+                       top_k, enable_tools, seed=None, return_metadata=False, action_logp_observer=None):
         assert enable_tools is False
+        assert max_tokens == (1 if return_metadata else 2)
         # The second attempt's explicit seed is above one million.
         if return_metadata and self.fail_second_attempt and seed >= 1_000_000:
             raise RuntimeError("synthetic stop before second attempt")
@@ -57,6 +59,8 @@ class TinyEngine:
         if not return_metadata:
             return sequences, masks
         sampled = 0 if seed < 1_000_000 else 1
+        if sampled and action_logp_observer:
+            action_logp_observer(tuple(range(num_samples)), torch.full((num_samples,), -5.))
         metadata = [{
             "finish_reason": "length", "generated_count": 1,
             "last_token_id": token, "terminal_token_id": None,
@@ -66,17 +70,19 @@ class TinyEngine:
         return sequences, masks, metadata
 
 
-def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16):
+def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=False):
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(base_dir))
     monkeypatch.setenv("WANDB_MODE", "disabled")
     arguments = [
         "chat_rl", "--device-type=cpu", "--model-tag=tiny", "--num-epochs=1",
         "--examples-per-step=1", "--num-samples=2", "--device-batch-size=2",
-        "--max-new-tokens=1", "--eval-every=10", "--eval-examples=1",
+        "--max-new-tokens=1", "--eval-max-new-tokens=2", "--eval-every=10", "--eval-examples=1",
         "--save-every=60" if signal_limit == 1 else "--save-every=1", "--policy-probe-every=1",
         f"--max-no-signal-windows={signal_limit}", "--eval-samples=1",
         "--policy-probe-examples=1",
     ]
+    if audit:
+        arguments.extend(["--audit-logp", "--audit-trajectories"])
     if resume_step >= 0:
         arguments.append(f"--resume-from-step={resume_step}")
     else:
@@ -215,6 +221,41 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     assert updates[0]["policy_probe_count"] == 1
     assert updates[0]["fixed_policy_kl_before_after"] >= 0
     assert updates[0]["sampled_parameter_update_ratio"] > 0
+    from scripts.rl_audit import verify_resume, review
+    verified = verify_resume(interrupted_dir, 2)
+    assert verified["complete"] and verified["successful_updates"] == 1
+    assert updates[0]["truncation_rate"] == 1.0
+    assert updates[0]["truncated_accuracy"] == 0.5
+    assert updates[0]["completed_accuracy"] is None
+    resumed_events = [e for e in events if e["attempt_id"] == updates[0]["attempt_id"]]
+    assert review(resumed_events)["passed"]
+    audited = tmp_path / "audited"
+    calls_before_audit = len(policy_forward_calls)
+    _run_rl(monkeypatch, audited, audit=True)
+    assert len(policy_forward_calls) == calls_before_audit + 1
+    audited_dir = audited / "chatrl_checkpoints" / "tiny"
+    weights, _, audit_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(audited_dir, 2, "cpu")
+    assert all(torch.equal(weights[k], v) for k, v in reference_weights.items())
+    assert audit_meta["rl_resume"]["rank_states"] == reference_meta["rl_resume"]["rank_states"]
+    from scripts.rl_audit import read_rows
+    from experiments.rl_overlong import shadow_lengths
+    audit_events = read_rows(next(audited_dir.rglob("events.jsonl")))
+    manifest = json.loads(next((audited_dir / "run_records").rglob("manifest.json")).read_text(encoding="utf-8"))
+    assert manifest["effective_config"]["eval_max_new_tokens"] == 2
+    assert manifest["effective_config"]["audit_logp_update"] is False
+    assert review(audit_events, max_logp_gap=100)["passed"]
+    assert not review(audit_events, max_logp_gap=0)["passed"]
+    groups = read_rows(next(audited_dir.rglob("trajectories_rank0.jsonl")))
+    baseline = shadow_lengths(groups)["variants"]
+    assert set(baseline) == {"baseline"}
+    assert baseline["baseline"]["rows"] == 4
+    shaped = shadow_lengths(groups, mode="shaping", penalty=.2)["variants"]
+    assert set(shaped) == {"baseline", "soft_last_10_percent"}
+    assert shaped["soft_last_10_percent"]["rows"] == 4
+    filtered = shadow_lengths(groups, mode="filtering")["variants"]
+    assert set(filtered) == {"baseline", "exclude_length"}
+    assert filtered["exclude_length"]["excluded_groups"] == 2
+    assert baseline["baseline"] == shaped["baseline"] == filtered["baseline"]
 
     threshold = tmp_path / "threshold"
     with monkeypatch.context() as patch:

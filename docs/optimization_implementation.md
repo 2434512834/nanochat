@@ -21,7 +21,7 @@
 
 转换器记录 `sample_id`、来源、领域、原文与规范化 SHA256、完整拒绝原因，
 并输出可验证的分片字节 SHA256 和清洗指纹。精确重复策略可选
-`audit`、`drop`、`error_cross_split`；默认只审计。近重复命令只输出人工复核候选。
+`audit`、`drop`；默认只审计。近重复命令只输出人工复核候选。
 读取大型 JSON 与 XLSX 来源时，WSL 环境还需安装可选包 `ijson` 与
 `openpyxl`（例如 `uv sync --extra gpu --extra data`）；常规 Parquet
 训练路径无需这两个包。
@@ -31,8 +31,6 @@
 .venv/bin/python -m data.cli near-duplicates --dataset-dir /data/converted/corpus --max-docs 1000
 .venv/bin/python -m data.cli quality-review --dataset-dir /data/converted/corpus --output /data/review.jsonl --per-group 20 --include-accepted-text
 .venv/bin/python -m data.cli quality-review-labels --review-file /data/review.jsonl
-.venv/bin/python -m data.cli token-cache-build --dataset-dir /data/converted/corpus --tokenizer-dir /data/tokenizer --output-dir /data/token-cache
-.venv/bin/python -m data.cli token-cache-verify --dataset-dir /data/converted/corpus --tokenizer-dir /data/tokenizer --cache-dir /data/token-cache
 ```
 
 `quality-review` 按领域分别从保留和拒绝的样本中可复现抽样。输出中的
@@ -41,14 +39,10 @@
 转换器没有保留被拒绝样本的原文，复核时可根据来源文件、行号和哈希查找原文；
 `--include-accepted-text` 只对保留样本输出文本。没有标注的领域不会推测误删率。
 
-Base loader 在启用离线 Token 缓存时验证源语料、Tokenizer 和缓存字节，
-仍使用原有行组打乱、Best-Fit 装箱与物理引用恢复。`--token-cache-dir`
-应与重复的 `--dataset-path` 一一对应。离线缓存不能与 Row Group 解码缓存
-或字符长度限制同时启用。解码 LRU 的容量由 `--row-group-cache-mib`
-控制，默认 0。装箱缓冲区可用 `--packing-buffer-size` 调整。
+Base loader 从 Parquet 读取文本并在线编码。装箱缓冲区可用 `--packing-buffer-size` 调整。
 
 无 manifest 的旧 Parquet 语料在新 Base 运行中按完整分片字节 SHA256 绑定；
-旧 checkpoint 的数据身份策略按其保存状态恢复并给出提示。跨 split
+只保存文件元数据签名的旧 checkpoint 无法直接续训。跨 split
 精确重复可用 `--reject-cross-split-duplicates` 作为启动门槛。
 
 可选的 `--bad-sample-policy=skip` 会记录来源、行组、行号与拒绝原因；
@@ -62,7 +56,7 @@ Base 的 `--track-packed-refs` 在 checkpoint 中记录全局累计的输入、�
 `--exposure-audit-dir` 进一步把每个样本的读取、装箱、反传尝试和成功更新曝光
 写入每 Rank 独立的 SQLite。FP16 失败尝试只增加前三类计数；整窗最终成功后
 一次性提交审计记录，恢复时按 checkpoint 步数回退重放。可以用
-`ExposureAudit.stage_report()` 查看物理文档的四阶段计数。早期版本的审计库
+`ExposureAudit.grouped_report("physical_ref")` 查看物理文档的四阶段计数。早期版本的审计库
 不含这些阶段数据；恢复这类运行时应另设新的审计目录，不能把旧库当作完整的
 四阶段记录。训练中途的加载异常会在优化器汇总前同步到所有 Rank 并一致退出。
 SFT checkpoint 分别记录读取、装箱、反传尝试和成功更新曝光，并按任务/来源

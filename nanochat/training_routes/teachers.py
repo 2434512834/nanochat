@@ -36,7 +36,7 @@ def load_mixture(args, primary, tokenizer, device, precision):
         if path == args.output_dir.resolve() or (path, step) in seen:
             raise ValueError("Duplicate teacher or teacher in output directory")
         seen.add((path, step))
-        model, tok, meta = build_model(path, step, device, "eval", precision_policy=precision)
+        model, tok, meta = build_model(path, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision)
         if (tokenizer_sha256(tok) != tokenizer_sha256(tokenizer)
                 or model.config.vocab_size != primary.config.vocab_size):
             raise ValueError("Teacher vocabulary or tokenizer differs")

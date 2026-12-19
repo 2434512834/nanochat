@@ -1,0 +1,206 @@
+{
+  "version": 2,
+  "capabilities_file": "eval/capabilities.example.json",
+  "run_dir": "outputs/curriculum-example",
+  "evaluations": [
+    {
+      "suite": "eval/zh_capability_dev_v1.jsonl",
+      "sha256": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+      "device": "cuda",
+      "min_accuracy": 0,
+      "max_drop": 0.05
+    }
+  ],
+  "stages": [
+    {
+      "mode": "tokenizer",
+      "args": [
+        "--dataset-path=data/base",
+        "--vocab-size=32768"
+      ]
+    },
+    {
+      "mode": "base",
+      "steps": 2000,
+      "args": [
+        "--dataset-path=data/base",
+        "--max-seq-len=2048",
+        "--model-type=dense",
+        "--independent-documents",
+        "--fim-rate=0.1",
+        "--core-metric-every=-1"
+      ]
+    },
+    {
+      "mode": "cpt",
+      "steps": 500,
+      "args": [
+        "--train=data/mid/train.jsonl",
+        "--validation=data/mid/val.jsonl"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--train=data/long4096/train.jsonl",
+        "--validation=data/long4096/val.jsonl",
+        "--extend-context-to=4096"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--train=data/long16384/train.jsonl",
+        "--validation=data/long16384/val.jsonl",
+        "--extend-context-to=16384"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--train=data/long65536/train.jsonl",
+        "--validation=data/long65536/val.jsonl",
+        "--extend-context-to=65536"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--train=data/long131072/train.jsonl",
+        "--validation=data/long131072/val.jsonl",
+        "--extend-context-to=131072"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "sft",
+      "steps": 500,
+      "args": [
+        "--sft-dataset-path=data/dialogue",
+        "--mmlu-epochs=0",
+        "--gsm8k-epochs=0",
+        "--chatcore-every=-1"
+      ]
+    },
+    {
+      "mode": "distill",
+      "steps": 200,
+      "optional": true,
+      "args": [
+        "--train=data/distill/train.jsonl",
+        "--validation=data/distill/val.jsonl"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "rlvr",
+      "steps": 100,
+      "args": [
+        "--train=data/math/train.jsonl",
+        "--validation=data/math/val.jsonl",
+        "--verifier=numeric_last",
+        "--group-size=8"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.1
+        }
+      ]
+    },
+    {
+      "mode": "joint",
+      "steps": 100,
+      "args": [
+        "--train=data/general/train.jsonl",
+        "--validation=data/general/val.jsonl",
+        "--task",
+        "agent",
+        "data/agent/train.jsonl",
+        "--sampling-schedule=runs/joint_schedule.example.json",
+        "--verifier=mixed",
+        "--rollout-workers=2",
+        "--prefetch-groups=2",
+        "--group-size=8",
+        "--accumulation-steps=4"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "verified_accuracy",
+          "op": "min",
+          "value": 0.1
+        }
+      ]
+    },
+    {
+      "mode": "dpo",
+      "steps": 200,
+      "optional": true,
+      "args": [
+        "--train=data/preferences/train.jsonl",
+        "--validation=data/preferences/val.jsonl"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "preference_accuracy",
+          "op": "min",
+          "value": 0.1
+        }
+      ]
+    }
+  ]
+}

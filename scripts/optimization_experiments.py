@@ -26,9 +26,9 @@ from nanochat.common import (COMPUTE_DTYPE, compute_dtype_from_name,
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_config import accumulation_plan
+from scripts.training_cli import GQA_KV_HEADS
 
 
-GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
 MAX_CANDIDATES = 9  # baseline plus at most eight nearby configurations
 
 
@@ -73,8 +73,8 @@ def build_candidate(
         raise ValueError(f"unknown attention mode: {attention}")
     if not window_pattern or any(char not in "SLsl" for char in window_pattern):
         raise ValueError("window_pattern must contain only S and L")
-    if embedding_precision not in ("A", "B", "C"):
-        raise ValueError("embedding_precision must be A, B, or C")
+    if embedding_precision not in ("A", "C"):
+        raise ValueError("embedding_precision must be A or C")
     compute_dtype = compute_dtype or compute_dtype_name(COMPUTE_DTYPE)
     compute_dtype_from_name(compute_dtype)
 
@@ -408,8 +408,7 @@ def base_cli_preflight_args(args, *, depth: int, aspect_ratio: int,
         result.append(f"--long-window={args.long_window}")
     if args.short_window is not None:
         result.append(f"--short-window={args.short_window}")
-    if args.independent_documents:
-        result.append("--independent-documents")
+    result.append("--independent-documents" if args.independent_documents else "--no-independent-documents")
     if args.reset_document_positions:
         result.append("--reset-document-positions")
     if args.fp8:
@@ -440,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--short-window", type=int)
     parser.add_argument("--ffn-ratio", type=Fraction, default=Fraction(4, 1))
     parser.add_argument("--ffn-align", type=int, default=128)
-    parser.add_argument("--embedding-precision", choices=("A", "B", "C"), default="A")
+    parser.add_argument("--embedding-precision", choices=("A", "C"), default="A")
     parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None)
     parser.add_argument("--strict-fp32", action="store_true")
     parser.add_argument("--max-grad-norm", type=float,
@@ -453,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="additional per-device Batch size; each runs in a fresh process group")
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--total-batch-size", type=int,
-                        help="fixed effective token Batch; derive accumulation for each candidate")
+                        help="global tokens per update (default: original device batch × accumulation × sequence length × world size)")
     parser.add_argument("--nproc-per-node", type=int, default=1)
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS, default="auto")
     parser.add_argument("--fp8", action="store_true")
@@ -528,17 +527,18 @@ def main(argv: list[str] | None = None) -> int:
         report["precision_policy"] = precision.as_dict()
         if args.gpu_preflight:
             trials = []
+            fixed_tokens = args.total_batch_size or (
+                args.device_batch_size * args.grad_accum_steps * config.sequence_len * args.nproc_per_node
+            )
             for batch_size in batch_candidates:
-                if args.total_batch_size is None:
-                    grad_accum_steps = args.grad_accum_steps
-                else:
-                    try:
-                        _, _, grad_accum_steps = accumulation_plan(
-                            args.total_batch_size, batch_size, config.sequence_len,
-                            args.nproc_per_node,
-                        )
-                    except ValueError as error:
-                        parser.error(str(error))
+                try:
+                    _, _, grad_accum_steps = accumulation_plan(
+                        fixed_tokens, batch_size, config.sequence_len, args.nproc_per_node,
+                    )
+                except ValueError as error:
+                    trials.append({"batch_size": batch_size, "status": "incompatible_batch",
+                                   "reason": str(error)})
+                    continue
                 trials.append(gpu_preflight(
                     config, batch_size=batch_size, grad_accum_steps=grad_accum_steps,
                     attention_backend=args.attention_backend,
@@ -560,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
                 recommended_batch = trial["batch_size"]
                 recommended_backend = trial["selected_backend"]
                 recommended_accum = trial["configuration"]["grad_accum_steps"]
+                if recommended_batch * config.sequence_len * args.nproc_per_node * recommended_accum != fixed_tokens:
+                    raise ValueError("Probe result changed the fixed global token batch")
                 recommendation = {
                     "trial_index": trial_index,
                     "device_batch_size": recommended_batch,
@@ -577,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                     "scope": "memory_and_backend_preflight",
                 }
             report["gpu_preflight"] = {
+                "fixed_total_batch_size": fixed_tokens,
                 "world_size": args.nproc_per_node,
                 "requested_batch_sizes": batch_candidates,
                 "recommended_device_batch_size": (

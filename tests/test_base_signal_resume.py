@@ -8,6 +8,7 @@ import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import tiktoken
 import torch
 
@@ -29,6 +30,13 @@ import torch
 def no_compile(model=None, **kwargs):
     return (lambda function: function) if model is None else model
 torch.compile = no_compile
+if os.getenv("NANOCHAT_TEST_BPB"):
+    import nanochat.loss_eval as loss_eval
+    original_eval = loss_eval.evaluate_bpb
+    scores = iter(map(float, os.environ["NANOCHAT_TEST_BPB"].split(",")))
+    def scored_eval(*args, **kwargs):
+        return {**original_eval(*args, **kwargs), "bpb": next(scores)}
+    loss_eval.evaluate_bpb = scored_eval
 if os.environ.get('NANOCHAT_TEST_SIGNAL_AFTER_UPDATE') == '1':
     from nanochat.run_identity import RunRecorder
     original_log = RunRecorder.log
@@ -114,15 +122,14 @@ def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
         split="train", device=torch.device("cpu"), resume_state_dict=saved,
         data_dir=dataset_dir, shuffle_seed=config["shuffle_seed"],
         buffer_size=config["buffer_size"],
+        row_group_cache_bytes=config.get("row_group_cache_bytes", 0),
         tokenizer_batch_size=config["tokenizer_batch_size"],
         independent_documents=config["independent_documents"],
-        row_group_cache_bytes=config["row_group_cache_bytes"],
         bad_sample_policy=config["bad_sample_policy"],
         max_document_chars=config["max_document_chars"],
         max_document_tokens=config["max_document_tokens"],
         track_packed_refs=config["track_packed_refs"],
         reject_cross_split_duplicates=config["reject_cross_split_duplicates"],
-        legacy_full_shard_sha256=config.get("legacy_full_shard_sha256"),
     )
     try:
         batch = next(loader)
@@ -132,12 +139,7 @@ def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
 
 
 def _assert_trajectory_state(actual, expected):
-    def stable_loader_states(metadata):
-        # Wall timings are diagnostic observations, not replay state.
-        return [{key: value for key, value in state.items() if key != "profile_timing"}
-                for state in metadata["dataloader"]["states"]]
-
-    _assert_same_state(stable_loader_states(actual), stable_loader_states(expected))
+    _assert_same_state(actual["dataloader"]["states"], expected["dataloader"]["states"])
     _assert_same_state(actual["amp_scaler"], expected["amp_scaler"])
     for key in ("min_val_bpb", "smooth_train_loss", "total_overflows",
                 "cumulative_data_metrics", "source_supervised_tokens",
@@ -145,7 +147,8 @@ def _assert_trajectory_state(actual, expected):
         _assert_same_state(actual["loop_state"][key], expected["loop_state"][key])
 
 
-def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_path):
+@pytest.mark.parametrize("cache_mib", [0, 1])
+def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_path, cache_mib):
     base_dir = tmp_path / "base"
     dataset_dir = tmp_path / "dataset"
     _make_tokenizer(base_dir / "tokenizer")
@@ -164,6 +167,8 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
         "--model-tag=signal-test", f"--dataset-path={dataset_dir}",
     ]
 
+    if cache_mib:
+        args.append(f"--row-group-cache-mib={cache_mib}")
     interrupted = _run_training(args, base_dir=base_dir, send_signal=True)
     assert interrupted.returncode == 0, interrupted.stdout + interrupted.stderr
     checkpoint_dir = base_dir / "base_checkpoints" / "signal-test"
@@ -173,6 +178,9 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     assert first_metadata["optimization_run"]["status"] == "signal_stopped"
     assert first_metadata["training_schedule"]["num_iterations"] == 2
     assert first_metadata["training_policy"]["max_grad_norm"] == 0.1
+    report = first_metadata["training_policy"]["attention_preflight"]
+    assert report["training_backend"] == "sdpa" and report["status"] == "not_applicable"
+    assert json.loads((checkpoint_dir / "attention_preflight" / report["file"]).read_text()) == report
     assert first_metadata["checkpoint_format_version"] == 2
     first_weights, first_optimizer, restored_meta, first_tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, 1, torch.device("cpu"), load_optimizer=True,
@@ -188,12 +196,10 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     assert _events(first_attempt)[-1]["status"] == "signal_stopped"
     assert not _events(first_attempt)[-1]["final_evaluation_complete"]
 
-    resumed = _run_training([*args, "--resume-from-step=1"], base_dir=base_dir, send_signal=False)
+    assert first_metadata["dataloader"]["states"][0]["config"].get("row_group_cache_bytes", 0) == cache_mib * 1024**2
+    resume_args = [arg for arg in args if not arg.startswith("--row-group-cache-mib=")]
+    resumed = _run_training([*resume_args, "--resume-from-step=1"], base_dir=base_dir, send_signal=False)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-    phase_summaries = sorted((base_dir / "profile").glob("phase-summary-*.json"))
-    assert len(phase_summaries) == 2
-    assert {"train_forward", "train_backward", "optimizer_and_communication",
-            "checkpoint_save"}.issubset(json.loads(phase_summaries[-1].read_text())["phases"])
     assert sorted(path.name for path in checkpoint_dir.glob("meta_*.json")) == [
         "meta_000001.json", "meta_000002.json",
     ]
@@ -329,6 +335,48 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
     repaired_labels = json.loads((checkpoint_dir / "labels.json").read_text())
     assert repaired_labels["best"]["step"] == repaired_labels["final"]["step"] == 1
     assert repaired_labels["best"]["value"] == completed_meta["val_bpb"]
-    summaries = [json.loads(path.read_text()) for path in (base_dir / "profile").glob("phase-summary-*.json")]
-    assert len(summaries) == 3
-    assert sum("checkpoint_finalize" in item["phases"] for item in summaries) == 2
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_periodic_resume_best_and_budget(tmp_path, monkeypatch, validate):
+    base = tmp_path / "base"
+    data = tmp_path / "data"
+    _make_tokenizer(base / "tokenizer")
+    _write_shard(data / "train" / "tiny.parquet", offset=0)
+    _write_shard(data / "val" / "tiny.parquet", offset=100)
+    args = [
+        "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
+        "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
+        "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
+        "--embedding-precision=C", "--device-batch-size=1",
+        "--total-batch-size=8", "--num-iterations=2", "--packing-buffer-size=4",
+        "--eval-every=1" if validate else "--eval-every=-1", "--eval-tokens=8",
+        "--core-metric-every=-1", "--sample-every=-1", "--save-every=-1",
+        "--model-tag=periodic", f"--dataset-path={data}",
+        "--gpu-budget-hours=1", "--budget-expected-step-seconds=1",
+    ]
+    monkeypatch.setenv("NANOCHAT_TEST_BPB", "3")
+    stopped = _run_training(args, base_dir=base, send_signal=True)
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    directory = base / "base_checkpoints" / "periodic"
+    path = directory / "meta_000001.json"
+    before = json.loads(path.read_text())
+    monkeypatch.setenv("NANOCHAT_TEST_BPB", "1,2")
+    resumed = _run_training([*args, "--resume-from-step=1"], base_dir=base, send_signal=False)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    ledger = json.loads((directory / "budget_ledger.json").read_text())
+    final = json.loads((directory / "meta_000002.json").read_text())
+    for record in (ledger, final["optimization_run"]):
+        assert record["status"] == "complete"
+        assert record["eligible_for_full_schedule_ranking"] is validate
+        assert record["final_evaluation_complete"] is validate
+    labels = json.loads((directory / "labels.json").read_text())
+    assert labels["final"]["step"] == 2
+    assert ("best" in labels) is validate
+    if validate:
+        after = json.loads(path.read_text())
+        assert after["checkpoint_id"] == before["checkpoint_id"] == labels["best"]["checkpoint_id"]
+        assert after["best_validation_metric"]["value"] == labels["best"]["value"] == 1
+        assert after["optimization_run"]["status"] == "in_progress"
+        assert not after["optimization_run"]["eligible_for_full_schedule_ranking"]
+        assert final["loop_state"]["min_val_bpb"] == 1
+        assert final["val_bpb"] == 2

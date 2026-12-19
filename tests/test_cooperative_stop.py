@@ -7,7 +7,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from nanochat.cooperative_stop import (
-    StopSignals, checkpoint_timer_due_on_primary, stop_requested_across_ranks,
+    StopSignals, checkpoint_timer_due_on_primary, stop_flags, stop_requested_across_ranks,
 )
 
 
@@ -39,6 +39,8 @@ def _timer_rank(rank, rendezvous):
                             timeout=timedelta(seconds=30))
     try:
         elapsed = 7 if rank == 0 else 15
+        assert stop_flags(rank == 1, rank == 0, device="cpu", distributed=True) == (True, True)
+        assert stop_flags(False, rank == 0, device="cpu", distributed=True) == (False, True)
         assert not checkpoint_timer_due_on_primary(elapsed, 10, device="cpu", distributed=True)
         elapsed = 11 if rank == 0 else 2
         assert checkpoint_timer_due_on_primary(elapsed, 10, device="cpu", distributed=True)

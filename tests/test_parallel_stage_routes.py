@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 
+import pytest
 import torch
 
 from nanochat.checkpoint_manager import save_checkpoint, load_optimizer_checkpoint, build_model
@@ -12,10 +13,14 @@ from nanochat.model_config import bind_model_config
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
-def test_parallel_cpt(tmp_path):
+@pytest.mark.parametrize("cross_rank", [False, True])
+def test_parallel_cpt(tmp_path, cross_rank):
     tok = make_tokenizer()
     config = small_config(tok)
     config.compute_dtype = "float32"
+    if cross_rank:
+        config.experts = 4
+        config.expert_top_k = 2
     model = GPT(config)
     model.init_weights()
     source = tmp_path / "source"
@@ -28,7 +33,7 @@ def test_parallel_cpt(tmp_path):
                     "--nproc-per-node=2", "-m", "scripts.cpt_train", "--parallel", "data",
                     "--device", "cpu", "--steps", "2", "--train", str(train),
                     "--validation", str(val), "--source-dir", str(source), "--source-step", "0",
-                    "--output-dir", str(output), "--recompute", "block", "--loss-chunk-size", "2",
+                    "--output-dir", str(output), *(["--cross-rank-experts"] if cross_rank else ["--recompute", "block"]), "--loss-chunk-size", "2",
                     "--sampler", "length", "--data-guard", "dedup", "--lr-decay", "cosine"],
                    env={**os.environ, "OMP_NUM_THREADS": "1"}, check=True, timeout=120)
     cpu = torch.device("cpu")

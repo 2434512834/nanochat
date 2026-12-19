@@ -502,7 +502,7 @@ def test_engine_tool_events_preserve_each_candidates_raw_sample_metadata(monkeyp
             assert logits.size(0) == len(ids)
             return torch.tensor(ids, dtype=torch.long, device=logits.device).unsqueeze(1)
 
-        monkeypatch.setattr(engine_module, "sample_next_token", draw)
+        monkeypatch.setattr(engine_module, "_sample_next_token", draw)
         engine = Engine(CountingModel(), tokenizer)
         prompt = [261, 72]
         return (engine.generate_batch(prompt, 2, max_tokens=8, return_metadata=True)
@@ -618,7 +618,7 @@ def test_early_ended_candidate_freezes_while_other_continues(monkeypatch):
         return torch.tensor(tokens, dtype=torch.long, device=logits.device).unsqueeze(1)
 
     monkeypatch.setattr(engine_module, "RowState", TrackingState)
-    monkeypatch.setattr(engine_module, "sample_next_token", scripted_sample)
+    monkeypatch.setattr(engine_module, "_sample_next_token", scripted_sample)
     model = CountingModel()
     steps = list(Engine(model, ByteTokenizer()).generate_steps(
         [261, 72], num_samples=2, max_tokens=2,
@@ -665,7 +665,7 @@ def test_forced_terminal_in_one_candidate_does_not_end_other(monkeypatch):
         return torch.tensor(tokens, dtype=torch.long, device=logits.device).unsqueeze(1)
 
     monkeypatch.setattr(engine_module, "RowState", ForcedFirstState)
-    monkeypatch.setattr(engine_module, "sample_next_token", scripted_sample)
+    monkeypatch.setattr(engine_module, "_sample_next_token", scripted_sample)
     steps = list(Engine(CountingModel(), ByteTokenizer()).generate_steps(
         [261, 72], num_samples=2, max_tokens=2,
     ))
@@ -704,14 +704,38 @@ def test_single_sample_reuses_one_cache_and_prefill_observer_runs_once(monkeypat
     assert observer_calls == [1]
 
 
-def test_top_k_cutoff_ties_use_lowest_token_ids():
-    logits = torch.tensor([[5.0, 4.0, 4.0, 4.0, -torch.inf],
-                           [1.0, -torch.inf, -torch.inf, -torch.inf, -torch.inf]])
-    ids, values = engine_module.sampling_candidates(logits, top_k=2)
-    assert ids[0].tolist() == [0, 1]
-    assert values[0].tolist() == [5.0, 4.0]
-    assert ids[1, 0].item() == 0
-    assert torch.isneginf(values[1, 1])
+def test_top_k_keeps_all_cutoff_ties(monkeypatch):
+    logits = torch.tensor([[5., 4., 3., 4., 4.], [1., -torch.inf, -torch.inf, -torch.inf, -torch.inf]])
+    captured = []
+    original = torch.multinomial
+
+    def sample(probs, *args, **kwargs):
+        captured.append(probs)
+        return original(probs, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "multinomial", sample)
+    engine_module.sample_next_token(logits, None, top_k=2)
+    engine_module.sample_next_token(torch.ones(1, 5), None, top_k=1)
+    expected = logits.clone()
+    expected[0, 2] = -torch.inf
+    torch.testing.assert_close(captured[0], expected.softmax(-1))
+    torch.testing.assert_close(captured[1], torch.full((1, 5), 0.2))
+
+
+def test_generation_validates_sampling_once(monkeypatch):
+    calls = []
+    validate = engine_module.validate_sampling_config
+
+    def checked(temperature, top_k):
+        calls.append((temperature, top_k))
+        return validate(temperature, top_k)
+
+    monkeypatch.setattr(engine_module, "validate_sampling_config", checked)
+    engine = Engine(CountingModel(), ByteTokenizer())
+    steps = list(engine.generate_steps([261, 72], max_tokens=4, temperature=0.7, top_k=3,
+                                       stop_on_terminal=False, enable_tools=False))
+    assert len(steps) == 4
+    assert calls == [(0.7, 3)]
 
 
 @pytest.mark.parametrize("top_k", [None, 0, 1, 2, 4, 100])
@@ -742,13 +766,13 @@ def test_stochastic_top_k_keeps_seeded_ties_and_masked_candidates(device):
     logits = torch.tensor([[2., 1., 1., -torch.inf, 0.],
                            [-torch.inf, 3., -torch.inf, 3., -1.],
                            [1., -torch.inf, -torch.inf, -torch.inf, -torch.inf]], device=device)
-    # Explicit expected top-2 pool, ordered by ID with a zero-probability pad.
-    candidate_ids = torch.tensor([[0, 1], [1, 3], [0, 0]], device=device)
-    candidate_logits = torch.tensor([[2., 1.], [3., 3.], [1., -torch.inf]], device=device)
+    # Both tokens tied for second place in row zero remain eligible.
+    candidate_logits = logits.clone()
+    candidate_logits[:, 4] = -torch.inf
     probabilities = torch.softmax((candidate_logits - candidate_logits.max(-1, keepdim=True).values) / 0.6, -1)
-    expected = candidate_ids.gather(1, torch.multinomial(
+    expected = torch.multinomial(
         probabilities, 1, generator=torch.Generator(device=device).manual_seed(29),
-    ))
+    )
     result = engine_module.sample_next_token(
         logits, torch.Generator(device=device).manual_seed(29), 0.6, 2,
     )
@@ -784,20 +808,26 @@ def test_nonfinite_or_all_masked_sampling_logits_fail(values, temperature, devic
         engine_module.sample_next_token(logits, torch.Generator(device=device), temperature, 1)
 
 
-def test_tiny_temperature_has_finite_normalized_probabilities():
-    logits = torch.tensor([[2.0, 1.0, -torch.inf]])
-    ids, values = engine_module.sampling_candidates(logits, top_k=0)
-    probs = torch.softmax((values - values.max(dim=-1, keepdim=True).values) / 1e-45, dim=-1)
-    assert torch.isfinite(probs).all()
-    torch.testing.assert_close(probs.sum(dim=-1), torch.ones(1))
-    sampled = engine_module.sample_next_token(logits, torch.Generator().manual_seed(7), 1e-45, 0)
-    assert ids.gather(1, probs.argmax(dim=-1, keepdim=True)).item() == sampled.item() == 0
+@pytest.mark.parametrize("temperature", [1e-40, 1e100])
+def test_temperature_outside_normal_fp32_range_is_rejected(temperature):
+    with pytest.raises(ValueError, match="temperature"):
+        engine_module.validate_sampling_config(temperature, None)
 
 
-@pytest.mark.parametrize("temperature", [5e-324, 1e-46, 1e-40, 1e100, 1e308])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_extreme_finite_logits_preserve_probability(monkeypatch, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    logits = torch.tensor([[3e38, -3e38, -torch.inf]], device=device)
+    monkeypatch.setattr(torch, "multinomial", lambda probs, **kwargs: probs)
+    probs = engine_module.sample_next_token(logits, None, temperature=3e38)
+    torch.testing.assert_close(probs, torch.softmax(logits.double() / 3e38, -1).float())
+
+
+@pytest.mark.parametrize("temperature", [1e-12, 1e12])
 @pytest.mark.parametrize("top_k", [0, 4])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_extreme_temperature_keeps_ties_and_masked_probabilities_valid(monkeypatch, temperature, top_k, device):
+def test_low_and_high_temperature_keeps_ties_and_masked_probabilities_valid(monkeypatch, temperature, top_k, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
     logits = torch.tensor([[2.0, 2.0, 1.0, -torch.inf],
@@ -824,23 +854,7 @@ def test_extreme_temperature_keeps_ties_and_masked_probabilities_valid(monkeypat
     assert sampled[1].item() == 0
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_high_temperature_preserves_mass_across_an_overflowing_fp32_gap(monkeypatch, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
-    temperature = 3e38
-    logits = torch.tensor([[3e38, -3e38, -torch.inf]], device=device)
-    expected = ((logits.double() - logits.double().amax(dim=-1, keepdim=True)) / temperature).softmax(dim=-1)
-
-    def sample(probabilities, *, num_samples, generator):
-        torch.testing.assert_close(probabilities.double(), expected)
-        return probabilities.argmax(dim=-1, keepdim=True)
-
-    monkeypatch.setattr(engine_module.torch, "multinomial", sample)
-    engine_module.sample_next_token(logits, None, temperature, top_k=0)
-
-
-@pytest.mark.parametrize("temperature", [0.6, 1., 1e-20, 1e20])
+@pytest.mark.parametrize("temperature", [0.6, 1.])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_ordinary_temperature_preserves_fp32_probabilities_and_seeded_sample(monkeypatch, temperature, device):
     if device == "cuda" and not torch.cuda.is_available():
@@ -894,3 +908,30 @@ def test_phase_observer_sees_prefill_first_sample_and_cache_copy():
     ))
     assert len(steps) == 2
     assert phases == ["prefill", "first_sample", "cache_replication"]
+
+
+@pytest.mark.parametrize("size,lengths", [(1, [1]*6), (2, [2, 2, 2]), (4, [4, 2]), (8, [6])])
+def test_chunked_prefill_observed_once(size, lengths):
+    model = CountingModel()
+    observed = []
+
+    def observe(forward):
+        logits = forward()
+        observed.append(model.forward_lengths.copy())
+        return logits
+
+    steps = list(Engine(model, ByteTokenizer()).generate_steps(
+        [261, 1, 2, 3, 4, 5], num_samples=2, max_tokens=2, temperature=0,
+        prefill_chunk_size=size, prefill_observer=observe,
+    ))
+    assert observed == [lengths]
+    assert model.forward_lengths == lengths + [1]
+    assert len(steps) == 2
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.5])
+def test_invalid_prefill_chunk_size(size):
+    model = CountingModel()
+    with pytest.raises(ValueError, match="prefill_chunk_size"):
+        list(Engine(model, ByteTokenizer()).generate_steps([261, 1], prefill_chunk_size=size))
+    assert model.forward_lengths == []

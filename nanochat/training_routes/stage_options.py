@@ -7,7 +7,11 @@ from .recompute import memory_options
 
 def parse_routes(parser, mode):
     if mode == "cpt":
+        parser.add_argument("--cross-rank-experts", action="store_true")
         parser.add_argument("--extend-context-to", type=int)
+        parser.add_argument("--corpus-context", nargs=3, action="append", default=[],
+                            metavar=("SPLIT", "TOKENS", "OVERLAP"),
+                            help="Set a token window and masked overlap per train, validation, replay or task split")
         parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native"), default="auto")
         parser.add_argument("--fim-rate", type=float, default=0.0)
         parser.add_argument("--reject-overlap-tokens", type=int, default=0)
@@ -17,6 +21,7 @@ def parse_routes(parser, mode):
         parser.add_argument("--kd-loss", choices=("forward", "reverse", "topk"), default="forward")
         parser.add_argument("--teacher-top-k", type=int, default=32)
     if mode == "distill":
+        parser.add_argument("--student-candidates", type=int, default=1)
         parser.add_argument("--on-policy-fraction", type=float, default=0.)
     if mode == "dpo":
         parser.add_argument("--online-reward", type=Path)
@@ -24,6 +29,7 @@ def parse_routes(parser, mode):
         parser.add_argument("--simpo-margin", type=float, default=0.5)
     memory_options(parser)
     parser.add_argument("--example-storage", choices=("memory", "disk"), default="memory")
+    parser.add_argument("--ffn-sharding", choices=("tp","ep"), help="Split FFNs across visible CUDA devices")
     parser.add_argument("--parallel", choices=("single", "data"), default="single")
     parser.add_argument("--optimizer", choices=("adamw", "cpu-adamw"), default="adamw")
     parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
@@ -68,9 +74,30 @@ def stage_settings(args):
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.
     settings.pop("extra_teacher", None)
+    if settings.get("student_candidates") == 1:
+        settings.pop("student_candidates")
+    if not settings.get("cross_rank_experts"):
+        settings.pop("cross_rank_experts", None)
+    if not settings.get("adaptive_tasks"):
+        settings.pop("adaptive_tasks", None)
+    if not settings.get("corpus_context"):
+        settings.pop("corpus_context", None)
+    if hasattr(args, "kl_coef"):
+        from .policy import DEFAULTS
+        for key, default in DEFAULTS.items():
+            if settings[key] == default:
+                settings.pop(key)
+    if not settings.get("ffn_sharding"):
+        settings.pop("ffn_sharding", None)
+    if not settings.get("require_agent_steps"):
+        settings.pop("require_agent_steps", None)
+    if settings.get("rollout_workers") == 1:
+        settings.pop("rollout_workers")
+    if settings.get("prefetch_groups") == 0:
+        settings.pop("prefetch_groups")
     if settings.get("example_storage") == "memory":
         settings.pop("example_storage")
-    for key, default in {"recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
+    for key, default in {"attention_backend": None, "recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
                          "optimizer": "adamw", "compute_dtype": "float32",
                          "parallel": "single", "data_guard": "off", "sampler": "uniform", "initial_fraction": 0.25,
                          "hard_candidates": 4, "lr_decay": "linear",

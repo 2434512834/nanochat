@@ -604,13 +604,17 @@ class Campaign:
                    attempt_floor + late_base_eval_seconds)
         return base_budget[0], used
 
+    def _idle_checkpoints(self):
+        base, sft = self.reconcile()
+        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
+            raise CampaignError("another GPU attempt is still running")
+        return base, sft
+
     def start_external_evaluation(self, stage, gpu_count=1, *, worker_pid=None):
         """Persist a charged attempt before the GPU process starts; call under lock."""
         if stage not in ("base_eval", "sft_eval") or type(gpu_count) is not int or gpu_count < 1:
             raise CampaignError("external evaluation needs a valid stage and positive GPU count")
-        base, sft = self.reconcile()
-        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
-            raise CampaignError("another GPU attempt is still running")
+        base, sft = self._idle_checkpoints()
         source = base if stage == "base_eval" else sft
         phase = "base" if stage == "base_eval" else "sft"
         if source is None or self.manifest["stages"][phase]["status"] != "completed":
@@ -632,9 +636,7 @@ class Campaign:
         """Persist a whole SFT invocation so failure before its first save is charged."""
         if type(gpu_count) is not int or gpu_count < 1:
             raise CampaignError("SFT training needs a positive GPU count")
-        base, sft = self.reconcile()
-        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
-            raise CampaignError("another GPU attempt is still running")
+        base, sft = self._idle_checkpoints()
         if (base is None or self.manifest["stages"]["base"]["status"] != "completed"
                 or self.manifest["stages"]["base_eval"]["status"] != "completed"
                 or self.manifest["stages"]["sft"]["status"] == "completed"):
@@ -665,9 +667,7 @@ class Campaign:
         if (type(gpu_count) is not int or gpu_count < 1
                 or not math.isfinite(minimum_gpu_seconds) or minimum_gpu_seconds < 0):
             raise CampaignError("Base training needs a positive GPU count and valid minimum budget")
-        base, _ = self.reconcile()
-        if any(item["status"] == "running" for item in self._all_gpu_attempts()):
-            raise CampaignError("another GPU attempt is still running")
+        base, _ = self._idle_checkpoints()
         if self.manifest["stages"]["base"]["status"] == "completed":
             raise CampaignError("Base training is already complete")
         budget = self._base_used_gpu_seconds(base)

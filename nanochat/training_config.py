@@ -4,6 +4,14 @@ DEFAULT_VOCAB_SIZE = 32_768
 BASE_REFERENCE_BATCH_SIZE = 2**19
 
 
+def flops_budget_steps(target_flops, flops_per_token, total_batch_size):
+    """Count complete updates without rounding a partial step up."""
+    if not (0 < target_flops < float("inf")) or flops_per_token <= 0 or total_batch_size <= 0:
+        raise ValueError("FLOPs budget, token cost and batch must be positive and finite")
+    numerator, denominator = target_flops.as_integer_ratio()
+    return numerator // (denominator * flops_per_token * total_batch_size)
+
+
 def base_batch_lr_scale(total_batch_size: int) -> float:
     if type(total_batch_size) is not int or total_batch_size <= 0:
         raise ValueError("Base total batch size must be a positive integer")

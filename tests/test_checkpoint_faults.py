@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from nanochat.checkpoint_retention import plan_checkpoint_retention
 import tiktoken
 import torch
 import torch.distributed as dist
@@ -186,7 +187,7 @@ def test_retention_ignores_invalid_metadata_in_campaign_quarantine(tmp_path):
         fallback_id=fallback["checkpoint_id"], run_id="a" * 32,
     )
     assert (archive / "meta_000002.json").read_text() == "{incomplete JSON"
-    report = checkpoint_manager.plan_checkpoint_retention(directory, run_root=tmp_path)
+    report = plan_checkpoint_retention(directory, run_root=tmp_path)
     assert [row["step"] for row in report["entries"]] == [1]
     assert report["entries"][0]["valid_resume"]
 

@@ -1,0 +1,18 @@
+{
+  "base": {
+    "depth": 8, "aspect-ratio": 64, "head-dim": 64,
+    "num-iterations": 100, "total-batch-size": 32768, "device-batch-size": 2,
+    "max-seq-len": 2048, "eval-every": 100, "attention": "gqa-2",
+    "attention-backend": "sdpa", "model-type": "dense", "ngram-buckets": 0
+  },
+  "variants": {
+    "local": {"window-pattern": "SSSL"},
+    "mla": {"attention": "mla"},
+    "dsa": {"attention": "dsa", "dsa-top-k": 128},
+    "gated_dsa": {"attention": "gated-dsa+indexcache"},
+    "gdn_qsa": {"attention": "gdn+qsa"},
+    "kda_dsa": {"attention": "kda+dsa"},
+    "gdp_mqa": {"attention": "gdp+sparse-mqa"},
+    "csa2": {"attention": "csa2"}
+  }
+}

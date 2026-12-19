@@ -30,7 +30,7 @@ from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
 
 MANIFEST_VERSION = 2
-SAMPLING_POLICY_VERSION = 1
+SAMPLING_POLICY_VERSION = 2
 SAMPLED_TEXT_STREAM_PREFIX = b"nanochat-sampled-text-v1\x00"
 TOKENIZER_OUTPUTS = (TOKENIZER_SNAPSHOT_FILENAME, "token_bytes.pt")
 LENGTH_CUTOFFS = (16, 64, 256, 1024, 4096)
@@ -203,15 +203,16 @@ def text_iterator(paths, budgets, stats, *, seed, doc_cap, max_chars, quota_fiel
                     label = source if quota_field == "source_id" else domain
                     if budgets is not None and (label not in budgets or stats["by_quota"][label] >= budgets[label]):
                         continue
-                    if len(doc) > doc_cap:
-                        offset = rng.randrange(len(doc) - doc_cap + 1)
-                        doc = doc[offset:offset + doc_cap]
                     remaining = max_chars - stats["characters"]
                     if budgets is not None:
                         remaining = min(remaining, budgets[label] - stats["by_quota"][label])
-                    doc = doc[:remaining]
-                    if not doc:
+                    # Choose the offset only after all quotas constrain the final window.
+                    width = min(len(doc), doc_cap, remaining)
+                    if width <= 0:
                         continue
+                    if width < len(doc):
+                        offset = rng.randrange(len(doc) - width + 1)
+                        doc = doc[offset:offset + width]
                     _record_window(stats, doc, row.get("language"), source, domain)
                     if budgets is not None:
                         stats["by_quota"][label] += len(doc)

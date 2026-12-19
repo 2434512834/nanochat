@@ -2,6 +2,24 @@ import pytest
 import json
 
 from scripts.chat_sft_core import advance_early_stopping, initial_early_stop_state
+from scripts.chat_sft_core import update_objective_ema
+
+
+def test_objective_ema_legacy_start_and_resume():
+    state, first = update_objective_ema({}, 3., .9)
+    assert first == pytest.approx(3.)
+    state, second = update_objective_ema(json.loads(json.dumps(state)), 1., .9)
+    assert state["updates"] == 2
+    assert second == pytest.approx((.9 * 3 + 1) / 1.9)
+
+
+def test_secondary_regression_warns_even_on_bpb_improvement():
+    first = dict(metrics(1.), target_ce=2., answer_target_ce=.4, assistant_end_accuracy=.9, weighted_loss=.6)
+    state, _ = advance_early_stopping(initial_early_stop_state(), 0, first, **POLICY)
+    second = dict(metrics(.95), target_ce=1.9, answer_target_ce=.5, assistant_end_accuracy=.8, weighted_loss=.7)
+    state, verdict = advance_early_stopping(json.loads(json.dumps(state)), 1, second, **POLICY)
+    assert set(verdict["regressions"]) == {"answer_target_ce", "assistant_end_accuracy", "weighted_loss"}
+    assert verdict["improved"] and not state["stopped"]
 
 
 POLICY = dict(

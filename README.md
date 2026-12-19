@@ -190,9 +190,19 @@ The important thing to note is that nanochat is written and configured around on
 
 The script [runs/runcpu.sh](runs/runcpu.sh) shows a very simple example of running on CPU or Apple Silicon. It dramatically shrinks the LLM that is being trained to make things fit into a reasonable time interval of a few ten minutes of training. You will not get strong results in this way.
 
+## Arithmetic experiments
+
+Run `python -m experiments.arithmetic --help` in WSL to list profiles. The first item of each [profile](experiments/arithmetic/profiles.json) names its module. The remaining items set defaults. Command-line arguments follow those defaults.
+
+~~~bash
+python -m experiments.arithmetic depth outputs/depth-demo --depth 2 --base-steps 100
+python -m experiments.arithmetic small outputs/sample-demo --counts 20 40
+python -m experiments.arithmetic sum --help
+~~~
+
 ## Attention backend
 
-Use `--attention-backend` in training, evaluation, and inference. An explicit command-line value takes priority over `NANOCHAT_ATTENTION_BACKEND`. The default is `auto`.
+Use `--attention-backend` for the current command. Training reads `NANOCHAT_TRAIN_ATTENTION_BACKEND`. Chat CLI, Engine CLI and infer_bench read `NANOCHAT_INFER_ATTENTION_BACKEND`. An explicit command-line value takes priority. Use the same backend on all distributed training workers.
 
 | Value | Backend selection |
 |-------|-------------------|
@@ -215,7 +225,9 @@ python -m scripts.chat_sft --attention-backend=fa2 --model-tag=d8-fa2
 python -m scripts.chat_cli --attention-backend=fa2 --model-tag=d8-fa2
 ```
 
-To set a backend for a launch script that inherits the environment, use `NANOCHAT_ATTENTION_BACKEND=fa2`. Use `--attention-backend=sdpa` on an individual command to switch it to SDPA.
+The standalone inference commands still accept `NANOCHAT_ATTENTION_BACKEND` and `NANOCHAT_DTYPE` as legacy fallbacks. Migrate training launches to the training variables or set the corresponding CLI flags explicitly.
+
+Attention `auto` selects one backend before loading. On CUDA it selects FA3 for BF16 with a head dimension divisible by eight and FA2 otherwise. Non-CUDA devices use SDPA. A failed load or probe stops the launch. To use SDPA on CUDA, pass `--attention-backend=sdpa`. Independent-document training uses segmented SDPA for packed batches and records the separately selected cache backend. Base training saves per-rank reports under `base_checkpoints/<model-tag>/attention_preflight/` and embeds the rank-zero report in the run manifest and checkpoint training policy.
 
 ## Precision / dtype
 
@@ -224,17 +236,32 @@ nanochat does not use `torch.amp.autocast`. Instead, precision is managed explic
 | Hardware | Default dtype | Why |
 |----------|--------------|-----|
 | CUDA SM 80+ (A100, H100, ...) | `bfloat16` | Native bf16 tensor cores |
-| CUDA SM < 80 (V100, T4, ...) | `float32` | No bf16; fp16 available via `NANOCHAT_DTYPE=float16` (uses GradScaler) |
+| CUDA SM < 80 (V100, T4, ...) | `float32` | Base and SFT support `--compute-dtype=float16` with GradScaler |
 | CPU / MPS | `float32` | Safe default. On recent macOS, MPS also runs `NANOCHAT_DTYPE=bfloat16` fine (~25% less memory, similar speed) |
 
-You can override the default with the `NANOCHAT_DTYPE` environment variable:
+Base, SFT and RL use `--compute-dtype` or `NANOCHAT_TRAIN_DTYPE`. Resume checks still apply. Standalone generation uses `--inference-dtype` or `NANOCHAT_INFER_DTYPE`.
 
 ```bash
-NANOCHAT_DTYPE=float32 python -m scripts.chat_cli -p "hello"   # force fp32
-NANOCHAT_DTYPE=bfloat16 torchrun --nproc_per_node=8 -m scripts.base_train  # force bf16
+NANOCHAT_INFER_DTYPE=float32 python -m scripts.chat_cli -p "hello"
+python -m scripts.chat_cli --no-resident-weights  # cast Linear weights on each forward
+NANOCHAT_TRAIN_DTYPE=bfloat16 torchrun --nproc_per_node=8 -m scripts.base_train
 ```
 
-How it works: model weights are stored in fp32 (for optimizer precision), but our custom `Linear` layer casts them to `COMPUTE_DTYPE` during the forward pass. Embeddings are stored directly in `COMPUTE_DTYPE` to save memory. This gives us the same mixed-precision benefit as autocast but with full explicit control over what runs in which precision.
+Training keeps Linear weights in FP32 and casts during forward. Standalone CUDA generation can keep Linear weights in BF16 or FP16. Embedding storage follows the model's precision policy.
+
+#### Independent generation budgets
+
+| Command | Prompt plus output cap | Output budget | Sampling options |
+| --- | --- | --- | --- |
+| base_train previews | `--sample-context-len` | `--sample-max-new-tokens` (16) | `--sample-{temperature,top-k,seed,tools}` |
+| chat_sft ChatCORE | `--chatcore-context-len` | `--chatcore-max-new-tokens` (512) | `--chatcore-{temperature,top-k,seed,tools}` |
+| chat_rl rollouts | `--rollout-context-len` | `--rollout-max-new-tokens` (256, alias `--max-new-tokens`) | `--temperature`, `--top-k`, `--sampling-base-seed`, `--tools` |
+| chat_rl validation | `--eval-context-len` | `--eval-max-new-tokens` (256) | `--eval-{temperature,top-k,seed,tools}` |
+| chat_cli | `--inference-context-len` | `--max-new-tokens` (256) | CLI flags or generation JSON |
+
+Training generation defaults to the checkpoint model sequence length. These caps never extend model capacity or change training row length. Only Base previews shorten or skip an over-budget completion. ChatCORE and RL reject over-budget examples. For new RL jobs, set the validation budget and tools explicitly if you previously used a custom rollout budget or calculator for both. Old RL checkpoints restore their original validation behavior.
+
+The inference cap can only lower the checkpoint runtime limit. Interactive chat reserves one extra token for the end marker. Inference flags and generation JSON are local to the standalone command.
 
 Note: `float16` training automatically enables a `GradScaler` in `base_train.py` to prevent gradient underflow. SFT supports this too but RL currently does not. Inference in fp16 works fine everywhere.
 
@@ -274,7 +301,7 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── miniseries.sh               # Miniseries training script
 │   ├── runcpu.sh                   # Small example of how to run on CPU/MPS
 │   ├── scaling_laws.sh             # Scaling laws experiments
-│   └── speedrun.sh                 # Train the ~$100 nanochat d20
+│   └── H100_speedrun.sh                 # Train the ~$100 nanochat d20
 ├── scripts
 │   ├── base_eval.py                # Base model: CORE score, bits per byte, samples
 │   ├── base_train.py               # Base model: train
@@ -304,7 +331,7 @@ I've published a number of guides that might contain helpful information, most r
 
 ## Data and training optimization
 
-See [implementation and acceptance guide](docs/optimization_implementation.md) for document-boundary training, data integrity, SFT resume, optional Token cache, effective-token accounting, and WSL test commands.
+See [implementation and acceptance guide](docs/optimization_implementation.md) for document-boundary training, data integrity, SFT resume, effective-token accounting, and WSL test commands.
 
 The current Excel optimization review is recorded in the [81-row audit and per-item plan](docs/optimization_audit_2026-12-13.md) and [implementation status](docs/optimization_implementation_2026-12-13.md). The [4060 campaign guide](docs/campaign.md) describes the local workflow and its acceptance records.
 

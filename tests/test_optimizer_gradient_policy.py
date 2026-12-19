@@ -96,6 +96,35 @@ def _distributed_worker(rank, store_path):
             assert optimizer.state[params[0]]["step"] == 7
             assert len(optimizer.state) == 1
 
+        from nanochat.checkpoint_manager import optimizer_restore_guard
+
+        with pytest.raises(ValueError, match="rank 1: ValueError: bad shard"):
+            with optimizer_restore_guard("SFT"):
+                if rank == 1:
+                    raise ValueError("bad shard")
+        with optimizer_restore_guard("Base"):
+            pass
+
+        # A single rank can invalidate a previously valid layout. All ranks
+        # must fail before launching parameter collectives, even for group 0.
+        for change in ("muon", "adamw", "empty"):
+            optimizer, params = _make_optimizer(rank)
+            optimizer._validate_step_inputs(2)
+            if rank == 1:
+                if change == "empty":
+                    optimizer.param_groups[0]["params"].clear()
+                else:
+                    param = params[-1] if change == "muon" else params[1]
+                    shape = (3, 2) if change == "muon" else (1025, 1)
+                    with torch.no_grad():
+                        param.set_(torch.zeros(shape))
+                    param.grad = torch.ones_like(param)
+            optimizer._reduce_adamw = lambda *args: pytest.fail("unexpected reduction")
+            optimizer._reduce_muon = lambda *args: pytest.fail("unexpected reduction")
+            with pytest.raises(ValueError, match="Muon group|divisible|empty group|peer rank"):
+                optimizer.step()
+            assert not optimizer.state
+
         # A missing gradient on just one rank must be rejected before any
         # parameter reduction is launched, avoiding a collective mismatch.
         optimizer, params = _make_optimizer(rank)
@@ -184,3 +213,46 @@ def test_invalid_clip_threshold_rejected(invalid):
     with pytest.raises(ValueError, match="max_grad_norm"):
         optimizer.set_gradient_policy(invalid)
     assert optimizer.max_grad_norm is None
+
+
+@pytest.mark.parametrize("key", ["momentum_buffer", "second_momentum_buffer"])
+@pytest.mark.parametrize("warm_start", [False, True])
+def test_invalid_muon_checkpoint_rejected_before_restore(key, warm_start):
+    optimizer, _ = _make_optimizer(rank=0)
+    saved = optimizer.state_dict()
+    first_id = saved["param_groups"][-1]["params"][0]
+    saved["state"][first_id] = {key: torch.zeros(1, 2, 2)}
+    with pytest.raises(ValueError, match=key):
+        optimizer.load_state_dict(saved, allow_muon_precision_change=warm_start)
+    assert not optimizer.state
+
+
+@pytest.mark.parametrize("index,shape", [(-1, (3, 2)), (-3, (4,)), (-3, (0, 2))])
+def test_muon_layout_rechecked_before_every_update(index, shape):
+    optimizer, params = _make_optimizer(rank=0)
+    optimizer._validate_step_inputs(1)
+    with torch.no_grad():
+        params[index].set_(torch.zeros(shape))
+    params[index].grad = torch.ones_like(params[index])
+    with pytest.raises(ValueError, match="Muon"):
+        optimizer.step()
+    assert not optimizer.state
+    assert optimizer.last_step_stats is None
+
+
+def test_new_group_rechecks_layout_and_each_step_checks_dynamic_values():
+    optimizer, params = _make_optimizer(rank=0)
+    optimizer._validate_step_inputs(1)
+    optimizer.param_groups[0]["lr"] = float("nan")
+    with pytest.raises(ValueError, match="learning rate"):
+        optimizer._validate_step_inputs(1)
+    optimizer.param_groups[0]["lr"] = 0.01
+    params[0].grad = None
+    with pytest.raises(ValueError, match="missing"):
+        optimizer._validate_step_inputs(1)
+    params[0].grad = torch.zeros_like(params[0])
+    bad = torch.nn.Parameter(torch.zeros(3))
+    bad.grad = torch.ones_like(bad)
+    optimizer.add_param_group(dict(kind="muon", params=[bad], lr=0.01, weight_decay=0.))
+    with pytest.raises(ValueError, match="matrices"):
+        optimizer._validate_step_inputs(1)

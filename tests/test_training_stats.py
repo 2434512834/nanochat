@@ -1,6 +1,30 @@
 from nanochat.training_stats import TrainingStepWindow
 
 
+def test_global_token_rates_drop_warmup_and_remote_compile_and_include_short_tail():
+    window = TrainingStepWindow(1)
+    assert not window.record_step(60, input_tokens=100, supervised_tokens=90)
+    assert not window.record_step(25, compiled=True, input_tokens=100, supervised_tokens=90)
+    assert window.record_step(2, input_tokens=100, supervised_tokens=60)
+    window.record_step(1, input_tokens=100, supervised_tokens=70)
+    assert window.summarize(lambda times: [times[0], 3, float("inf")]) == (1, 3)
+    window.record_step(1, input_tokens=20, supervised_tokens=8)
+    assert window.summarize(list) == (1, 1)
+    stats = window.metrics()
+    assert stats["train/run_steady_step_ms"] == 2000
+    assert stats["train/run_steady_tok_per_sec"] == 30
+    assert stats["train/run_steady_supervised_tok_per_sec"] == 17
+
+
+def test_short_sft_context_caps_long_and_sliding_attention_without_mutation():
+    from types import SimpleNamespace
+    from nanochat.model_stats import ModelStats
+    model = SimpleNamespace(config=SimpleNamespace(n_head=2, n_embd=64, sequence_len=512),
+                            window_sizes=[(-1, 0), (31, 0)], num_matmul_params=lambda: 10)
+    assert ModelStats.estimate_flops(model, sequence_len=128) == 60 + 12 * 64 * (128 + 32)
+    assert ModelStats.estimate_flops(model) == 60 + 12 * 64 * (512 + 32)
+
+
 def unexpected_rank_reduction(_):
     raise AssertionError("An empty timing window should skip rank reduction")
 

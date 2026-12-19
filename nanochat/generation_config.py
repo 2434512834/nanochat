@@ -1,7 +1,6 @@
 """Explicit generation settings shared by CLI and evaluation entry points."""
 
 import json
-import math
 from dataclasses import asdict, dataclass
 from numbers import Integral, Real
 from pathlib import Path
@@ -20,8 +19,9 @@ def validate_sampling_config(temperature, top_k):
         temperature = float(temperature)
     except OverflowError as error:
         raise ValueError("temperature must be finite and non-negative") from error
-    if not math.isfinite(temperature) or temperature < 0:
-        raise ValueError("temperature must be finite and non-negative")
+    # Zero selects greedy decoding. Other values must survive FP32 division.
+    if temperature != 0 and not 2**-126 <= temperature <= (2 - 2**-23) * 2**127:
+        raise ValueError("temperature must be zero or a positive normal FP32 value")
     if top_k is not None:
         if isinstance(top_k, bool) or not isinstance(top_k, Integral):
             raise TypeError("top_k must be a non-negative integer or None")

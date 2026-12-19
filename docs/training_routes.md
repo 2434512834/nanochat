@@ -43,7 +43,7 @@ python -m torch.distributed.run --standalone --nproc-per-node=2 -m scripts.cpt_t
 python -m pytest -q tests/test_training_routes.py tests/test_parallel_stage_routes.py
 ```
 
-Base 的架构参数随模型配置绑定。旧版本默认字段不进入规范化指纹。Base 恢复从检查点继承训练策略。阶段训练恢复时重复提供相同的非默认参数。独立的 scripts.post_train、scripts.dpo_train 和 scripts.kd_train 沿用原流程。
+Base 的架构参数随模型配置绑定。旧版本默认字段不进入规范化指纹。Base 恢复从检查点继承训练策略。阶段训练恢复时重复提供相同的非默认参数。CPT、蒸馏和 DPO 分别使用 scripts.cpt_train、scripts.distill_train 和 scripts.chat_dpo。RSI 内部使用 scripts.post_train.run 保留通用验证集门槛。
 
 ## 实验边界
 

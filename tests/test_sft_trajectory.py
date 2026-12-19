@@ -26,6 +26,15 @@ import sys
 import torch
 
 torch.compile = lambda model=None, **kwargs: (lambda fn: fn) if model is None else model
+if os.environ.get("SFT_TERM_AFTER_STEP_ONE") == "1":
+    import signal
+    from nanochat.run_identity import RunRecorder
+    original_log = RunRecorder.log
+    def signal_after_update(self, event, **fields):
+        original_log(self, event, **fields)
+        if event == "update" and fields["step"] == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+    RunRecorder.log = signal_after_update
 if os.environ.get('SFT_CRASH_AFTER_STEP_ONE') == '1':
     import nanochat.checkpoint_manager as manager
     original_save = manager.save_checkpoint
@@ -39,7 +48,7 @@ runpy.run_module('scripts.chat_sft', run_name='__main__')
 """
 
 
-def _run(args, root, *, crash=False):
+def _run(args, root, *, crash=False, terminate=False):
     environment = os.environ.copy()
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
         environment.pop(key, None)
@@ -48,10 +57,10 @@ def _run(args, root, *, crash=False):
         NANOCHAT_DTYPE="float32", NANOCHAT_OFFLINE="1", HF_HUB_OFFLINE="1",
         OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", WANDB_MODE="disabled",
         SFT_CRASH_AFTER_STEP_ONE="1" if crash else "0",
+        SFT_TERM_AFTER_STEP_ONE="1" if terminate else "0",
     )
     return subprocess.run(
-        [sys.executable, "-c", _RUN_SFT, *args,
-         f"--train-profile-dir={root / 'profile'}"],
+        [sys.executable, "-c", _RUN_SFT, *args],
         cwd=Path(__file__).resolve().parents[1], env=environment,
         capture_output=True, text=True, timeout=180,
     )
@@ -89,7 +98,8 @@ def _assert_identical(actual, reference):
 
 @pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",
                     reason="opt-in process comparison; run with NANOCHAT_RUN_SFT_TRAJECTORY=1")
-def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path):
+@pytest.mark.parametrize("termination", ["crash", "sigterm"])
+def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination):
     ranks = {bytes([value]): value for value in range(256)}
     specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
     tokenizer = RustBPETokenizer(tiktoken.Encoding(
@@ -126,29 +136,50 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         "--device-type=cpu", "--attention-backend=sdpa", "--model-tag=trajectory",
         "--model-step=0", f"--sft-dataset-path={dataset}",
         "--max-seq-len=64", "--device-batch-size=1", "--total-batch-size=64",
-        "--num-iterations=2", "--eval-every=-1", "--eval-tokens=64",
+        "--num-iterations=2", "--eval-every=-1", "--eval-tokens=64", "--timing-warmup-steps=0",
         "--chatcore-every=-1", "--save-every=1", "--load-optimizer=0",
         "--sparse-lm-head-capacity=32",
         "--min-val-examples=1", "--min-val-targets=1",
         "--min-val-task-examples=1", "--sft-shuffle-seed=23",
     ]
-    reference = _run(args, reference_root)
+    profile_args = ([f"--train-profile-dir={tmp_path / 'profile'}", "--train-profile-steps=1",
+                     "--profile-compile"] if termination == "sigterm" else [])
+    reference = _run([*args, *profile_args], reference_root)
     assert reference.returncode == 0, reference.stdout + reference.stderr
-    interrupted = _run(args, resumed_root, crash=True)
-    assert interrupted.returncode == 75, interrupted.stdout + interrupted.stderr
+    if termination == "sigterm":
+        summary_path, = (tmp_path / "profile").glob("*/rank0/summary.json")
+        summary = json.loads(summary_path.read_text())
+        assert summary["measured_updates"] == 1 and summary["trace_saved"]
+        assert summary["step_seconds_p95"] >= summary["step_seconds_p50"] > 0
+        assert summary["global_targets_per_rank_second"] > 0
+        trace = json.loads(summary_path.with_name("trace.json").read_text())
+        names = {event["name"] for event in trace["traceEvents"] if "name" in event}
+        assert {"nanochat.data.packing", "nanochat.data.h2d", "nanochat.data.next_batch",
+                "nanochat.train.forward", "nanochat.train.backward",
+                "nanochat.train.optimizer_and_communication"} <= names
+        args = ["--save-every=0" if arg.startswith("--save-every=") else arg for arg in args]
+        interrupted = _run(args, resumed_root, terminate=True)
+        assert interrupted.returncode == 0, interrupted.stdout + interrupted.stderr
+        stops = [json.loads(line) for path in resumed_root.rglob("events.jsonl")
+                 for line in path.read_text(encoding="utf-8").splitlines()]
+        assert [(row["step"], row["status"]) for row in stops
+                if row["event"] == "finished"] == [(1, "signal_stopped")]
+    else:
+        interrupted = _run(args, resumed_root, crash=True)
+        assert interrupted.returncode == 75, interrupted.stdout + interrupted.stderr
     resume_args = [value for value in args if not value.startswith("--model-step=")]
     continued = _run([*resume_args, "--resume-step=1"], resumed_root)
     assert continued.returncode == 0, continued.stdout + continued.stderr
 
-    profile_paths = list((reference_root / "profile").glob("phase-summary-*.json"))
-    assert len(profile_paths) == 1
-    profiled_phases = json.loads(profile_paths[0].read_text())["phases"]
-    assert {"data_pack_h2d", "train_forward", "train_backward",
-            "optimizer_and_communication", "eval_validation", "checkpoint_save"}.issubset(
-                profiled_phases)
-    assert len(list((resumed_root / "profile").glob("phase-summary-*.json"))) == 1
 
     updates = _updates(reference_root)
+    events = [json.loads(line) for path in reference_root.rglob("events.jsonl")
+              for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [(row["lr_progress"], row["completed_progress"]) for row in events
+            if row["event"] == "update"] == [(0.0, 0.5), (0.5, 1.0)]
+    steady = [row["metrics"] for row in events if row["event"] == "steady_training"][-1]
+    assert steady["train/run_steady_steps"] == 2
+    assert steady["train/run_steady_supervised_tok_per_sec"] > 0
     assert updates == _updates(resumed_root)
     assert all(sparse == 1 and dense == 0 for *_, sparse, dense in updates)
     checkpoint = Path("chatsft_checkpoints") / "trajectory"
@@ -179,6 +210,8 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
                     "processed_input_tokens", "smooth_train_loss", "early_stop_state"):
             assert actual_state[key] == reference_state[key]
 
+    if termination == "sigterm":
+        return
     # Each of these two examples occupies its own row. The regular step-2 save
     # lands before the following fetch discovers that the full epoch is finished.
     epoch_root = tmp_path / "full-epoch"

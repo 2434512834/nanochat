@@ -74,6 +74,75 @@ def fake_cuda(monkeypatch):
     monkeypatch.setattr(infer_bench.torch.cuda, "max_memory_reserved", lambda device: 5678)
 
 
+def test_replication_in_wall_time_and_separate_diagnostic(fake_cuda, monkeypatch):
+    now = 0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(infer_bench.time, "perf_counter", lambda: now)
+
+    class TimedEngine(ScriptedEngine):
+        def generate_steps(self, tokens, **kwargs):
+            self.calls.append(kwargs)
+            advance(3)
+            yield self.steps[0]
+            if "phase_observer" in kwargs:
+                kwargs["phase_observer"]("cache_replication", lambda: advance(7))
+            else:
+                advance(7)
+            for step in self.steps[1:]:
+                advance(2)
+                yield step
+
+    engine = TimedEngine([
+        make_step([65]*2, [True]*2, [1]*2, [i < 3]*2, [None]*2, [i]*2)
+        for i in range(1, 4)
+    ])
+    result = infer_bench.bench_generate(engine, [1], 2, 3, 0.0)
+    assert result["ttft"] == 3
+    assert "phase_observer" not in engine.calls[0]
+    assert "prefill_observer" not in engine.calls[0]
+    assert result["step_times"] == [9, 2]
+    assert result["rows"][0]["tpot_sec"] == 5.5
+    assert result["request_time"] == 14
+    trace = infer_bench.bench_generate(engine, [1], 2, 3, 0.0, diagnostic=True)
+    assert trace["phase_sec"]["cache_replication"] == 7
+    assert trace["decode_step_excluding_replication_sec"] == [2, 2]
+    assert "rows" not in trace
+
+
+def test_tpot_uses_individual_completion_and_excludes_singletons(fake_cuda, monkeypatch):
+    times = iter([0, 3, 3, 5, 5, 13, 13, 13])
+    monkeypatch.setattr(infer_bench.time, "perf_counter", lambda: next(times))
+    engine = ScriptedEngine([
+        make_step([65, 65, 260], [True]*3, [1]*3, [True, True, False], [None, None, "eos"], [1]*3),
+        make_step([66, 260, 0], [True, True, False], [0, 1, 0], [True, False, False],
+                  [None, "eos", None], [2, 2, 1]),
+        make_step([67, 0, 0], [True, False, False], [1, 0, 0], [False]*3,
+                  ["length", None, None], [3, 2, 1]),
+    ])
+    result = infer_bench.bench_generate(engine, [1], 3, 3, 0)
+    rows = result["rows"]
+    assert [r["completion_sec"] for r in rows] == [13, 5, 3]
+    assert [r["tpot_sec"] for r in rows] == [5, 2, None]
+    assert rows[0]["forced_tokens"] == 1
+    assert rows[1]["terminal_tokens"] == 1
+    assert rows[2]["visible_output_tokens"] == 0
+    summary = infer_bench.latency_summary([result])
+    assert summary["decode_step_p50_sec"] == 5
+    assert summary["request_tpot_p50_sec"] == 3.5
+    assert summary["request_tpot_p95_sec"] == pytest.approx(4.85)
+    assert summary["completion_p50_sec"] == 5
+    assert summary["frame_itl_p95_sec"] == pytest.approx(7.7)
+    combined = infer_bench.latency_summary([result, {"step_times": [9], "emission_intervals_sec": [10],
+                                                    "rows": [{"tpot_sec": 9, "completion_sec": 12}]}])
+    assert combined["request_tpot_count"] == 3
+    assert combined["request_tpot_p50_sec"] == 5
+    assert combined["decode_step_p50_sec"] == 8
+
+
 def test_mixed_completion_counts_only_active_rows(fake_cuda):
     engine = ScriptedEngine([
         make_step([260, 65], [True, True], [1, 1], [False, True], ["eos", None], [1, 1]),
@@ -122,6 +191,10 @@ def test_all_rows_end_on_first_frame_has_no_decode_metric(fake_cuda):
 
     assert result["frames"] == 1
     assert result["step_times"] == []
+    summary = infer_bench.latency_summary([result])
+    assert summary["request_tpot_count"] == 0
+    assert summary["request_tpot_p50_sec"] is None
+    assert summary["decode_step_p95_sec"] is None
     assert result["valid_output_tokens"] == 2
     assert result["visible_output_tokens"] == 0
     assert result["finish_reasons"] == ["eos", "eos"]

@@ -84,6 +84,7 @@ def test_context_cli_report_records_actual_lengths_and_run_identity(tmp_path, mo
 
     class Policy:
         train_context_len = 1024
+        validated_context_len = None
         runtime_max_len = 1024
 
         def check_request(self, prompt_len, max_tokens, *, model):
@@ -95,7 +96,8 @@ def test_context_cli_report_records_actual_lengths_and_run_identity(tmp_path, mo
             pass
 
         def generate_batch(self, tokens, **_kwargs):
-            return [[*tokens, ord("X")]], None
+            assert _kwargs["return_metadata"]
+            return [[*tokens, ord("X")]], None, [{"finish_reason": "eos"}]
 
     class Recorder:
         run_id = "a" * 32
@@ -138,3 +140,5 @@ def test_context_cli_report_records_actual_lengths_and_run_identity(tmp_path, mo
                and item["generated_tokens"] == 1 and not item["truncated"]
                and item["actual_input_tokens"] <= 512 for item in report["items"])
     assert report["summary"]["by_target_length"]["512"]["scored"] == 12
+    assert all(row["finish_reason"] == "eos" and row["context_band"] == "training"
+               for row in report["items"])

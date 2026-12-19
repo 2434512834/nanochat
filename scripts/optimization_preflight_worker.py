@@ -16,7 +16,6 @@ from torch import nn
 from nanochat.common import (apply_precision_policy, compute_cleanup, compute_init,
                              resolve_precision_policy)
 from nanochat.context_policy import resolve_context_policy
-from nanochat.flash_attention import resolve_preflighted_attention_backend
 from nanochat.gpt import GPT, GPTConfig
 from scripts.optimization_experiments import optimizer_storage_report
 
@@ -66,20 +65,6 @@ def _memory(device: torch.device) -> dict:
         "peak_allocated_mib": torch.cuda.max_memory_allocated(device) / 2**20,
         "peak_reserved_mib": torch.cuda.max_memory_reserved(device) / 2**20,
     }
-
-
-def _bind_attention_in_disposable_worker(model: GPT, device: torch.device,
-                                         requested_backend: str) -> str:
-    """Probe directly here: the enclosing worker group already owns this CUDA context."""
-    head_dim = model.config.n_embd // model.config.n_head
-    backend, report = resolve_preflighted_attention_backend(
-        device, model.cos.dtype, head_dim, model.config.n_head,
-        model.config.n_kv_head, model.window_sizes, requested=requested_backend,
-        sequence_len=model.config.sequence_len,
-    )
-    model._attention_backend = backend
-    model.attention_preflight = report
-    return backend.name
 
 
 def _all_ranks_finite(values: list[torch.Tensor], device: torch.device) -> bool:
@@ -191,9 +176,7 @@ def probe(spec: dict) -> dict:
         model.to_empty(device=device)
         model.init_weights()
         stage = "attention_resolve"
-        resolved_backend = _bind_attention_in_disposable_worker(
-            model, device, spec["attention_backend"],
-        )
+        resolved_backend = model.configure_attention_backend(device, spec["attention_backend"])
         model.context_policy = resolve_context_policy(model.config)
         stage = "fp8_conversion"
         fp8_linear_count = _convert_fp8(model, spec["fp8_recipe"]) if spec.get("fp8") else 0
@@ -244,7 +227,6 @@ def probe(spec: dict) -> dict:
             "compute_dtype": str(precision.dtype), "precision_policy": precision.as_dict(),
             "requested_backend": spec["attention_backend"],
             "resolved_backend": resolved_backend,
-            "attention_preflight": model.attention_preflight,
             "effective_training_backend": "segmented_sdpa" if spec.get("independent_documents") else resolved_backend,
             "fp8": bool(spec.get("fp8")), "fp8_linear_count": fp8_linear_count,
             "fp8_preflight": fp8_preflight,

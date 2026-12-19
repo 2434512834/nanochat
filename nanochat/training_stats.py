@@ -21,19 +21,56 @@ class TrainingStepWindow:
     def __init__(self, warmup_steps):
         self.warmup_remaining = warmup_steps
         self.samples = []
+        self.tokens = []
+        self.steps = 0
+        self.seconds = 0.0
+        self.input_tokens = self.supervised_tokens = 0
 
-    def record_step(self, seconds, *, compiled=False):
+    def record_step(self, seconds, *, compiled=False, input_tokens=0, supervised_tokens=0):
         if self.warmup_remaining:
             self.warmup_remaining -= 1
+            return False
         else:
             # A compilation on any rank invalidates the step for throughput measurement.
             self.samples.append(math.inf if compiled else seconds)
+            self.tokens.append((input_tokens, supervised_tokens))
+            return not compiled
 
     def summarize(self, max_across_ranks):
         if not self.samples:
             return 0, 0.0
-        step_times = [
-            seconds for seconds in max_across_ranks(self.samples) if math.isfinite(seconds)
-        ]
+        # Counts are already global. Filter them with exactly the same mask as time.
+        accepted = [(dt, inputs, targets) for dt, (inputs, targets) in
+                    zip(max_across_ranks(self.samples), self.tokens, strict=True)
+                    if math.isfinite(dt) and dt > 0]
         self.samples.clear()
-        return len(step_times), sum(step_times)
+        self.tokens.clear()
+        elapsed = sum(row[0] for row in accepted)
+        self.steps += len(accepted)
+        self.seconds += elapsed
+        self.input_tokens += sum(row[1] for row in accepted)
+        self.supervised_tokens += sum(row[2] for row in accepted)
+        return len(accepted), elapsed
+
+    def metrics(self):
+        if not self.steps:
+            return {}
+        return {
+            "train/run_steady_steps": self.steps,
+            "train/run_steady_seconds": self.seconds,
+            "train/run_steady_step_ms": 1000 * self.seconds / self.steps,
+            "train/run_steady_tok_per_sec": self.input_tokens / self.seconds,
+            "train/run_steady_supervised_tok_per_sec": self.supervised_tokens / self.seconds,
+        }
+
+
+def training_snapshot(window, device, max_across_ranks, wall_seconds):
+    """Launch-local throughput and memory. Never reset other consumers' CUDA peaks."""
+    stats = window.metrics()
+    values = {"train/launch_wall_seconds": wall_seconds}
+    if device.type == "cuda":
+        import torch
+        for name in ("memory_allocated", "memory_reserved", "max_memory_allocated", "max_memory_reserved"):
+            values[f"train/{name}_bytes"] = getattr(torch.cuda, name)(device)
+    stats.update(zip(values, max_across_ranks(list(values.values())), strict=True))
+    return stats

@@ -1,0 +1,308 @@
+{
+  "version": 2,
+  "run_dir": "outputs/context-curriculum",
+  "evaluations": [
+    {
+      "suite": "eval/zh_capability_dev_v1.jsonl",
+      "sha256": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+      "device": "cuda",
+      "min_accuracy": 0,
+      "max_drop": 0.05
+    }
+  ],
+  "context_checks": {
+    "device": "cuda",
+    "repeats": 8,
+    "budget": 16,
+    "min_retrieval": 0.75,
+    "min_full_fraction": 0.25,
+    "min_understanding": 0.625,
+    "max_drop": 0.125,
+    "seed": 42
+  },
+  "stages": [
+    {
+      "mode": "tokenizer",
+      "args": [
+        "--dataset-path=data/base",
+        "--vocab-size=32768"
+      ]
+    },
+    {
+      "mode": "base",
+      "steps": 2000,
+      "args": [
+        "--dataset-path=data/base",
+        "--max-seq-len=2048",
+        "--independent-documents",
+        "--core-metric-every=-1",
+        "--eval-every=200",
+        "--eval-tokens=65536"
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--extend-context-to=4096",
+        "--train=data/long4096/train.jsonl",
+        "--validation=data/long4096/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "4096",
+        "256",
+        "--corpus-context",
+        "validation",
+        "4096",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--extend-context-to=8192",
+        "--train=data/long8192/train.jsonl",
+        "--validation=data/long8192/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "8192",
+        "256",
+        "--corpus-context",
+        "validation",
+        "8192",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--extend-context-to=16384",
+        "--train=data/long16384/train.jsonl",
+        "--validation=data/long16384/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "16384",
+        "256",
+        "--corpus-context",
+        "validation",
+        "16384",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--extend-context-to=32768",
+        "--train=data/long32768/train.jsonl",
+        "--validation=data/long32768/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "32768",
+        "256",
+        "--corpus-context",
+        "validation",
+        "32768",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--extend-context-to=65536",
+        "--train=data/long65536/train.jsonl",
+        "--validation=data/long65536/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "65536",
+        "256",
+        "--corpus-context",
+        "validation",
+        "65536",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
+        "--extend-context-to=131072",
+        "--train=data/long131072/train.jsonl",
+        "--validation=data/long131072/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "131072",
+        "256",
+        "--corpus-context",
+        "validation",
+        "131072",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    }
+  ]
+}

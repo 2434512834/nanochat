@@ -29,6 +29,16 @@ class StopSignals:
         self._previous.clear()
 
 
+def stop_flags(signal_requested, budget_exhausted, *, device, distributed):
+    """Agree on both reasons at the same boundary using a single collective."""
+    flags = [bool(signal_requested), bool(budget_exhausted)]
+    if distributed:
+        tensor = torch.tensor(flags, dtype=torch.int32, device=device)
+        dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+        flags = tensor.tolist()
+    return bool(flags[0]), bool(flags[1])
+
+
 def stop_requested_across_ranks(local_requested, *, device, distributed):
     """All ranks call at the same boundary; any local signal stops the group."""
     if not distributed:

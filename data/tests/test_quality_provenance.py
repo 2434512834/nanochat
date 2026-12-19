@@ -264,8 +264,14 @@ def test_exact_dedup_drop_prefers_validation_and_traces_rejections(tmp_path):
     [audit] = convert_datasets({"datasets": [{**entry, "duplicate_policy": "audit"}], "rows_per_shard": 2}, tmp_path, tmp_path / "audit")
     assert audit["quality_report"]["rows_accepted"] == 6
     assert audit["cleaning_fingerprint"] != manifest["cleaning_fingerprint"]
+    with pytest.raises(ValueError, match="duplicate_policy must be audit, drop, or error_cross_split"):
+        convert_datasets({"datasets": [{**entry, "duplicate_policy": "unsupported"}], "rows_per_shard": 2}, tmp_path, tmp_path / "blocked")
     with pytest.raises(ValueError, match="cross dataset splits"):
-        convert_datasets({"datasets": [{**entry, "duplicate_policy": "error_cross_split"}], "rows_per_shard": 2}, tmp_path, tmp_path / "blocked")
+        convert_datasets({"datasets": [{**entry, "duplicate_policy": "error_cross_split"}]}, tmp_path, tmp_path / "blocked")
+    _write_jsonl(source / "val.jsonl", ["val only"])
+    [strict] = convert_datasets({
+        "datasets": [{**entry, "duplicate_policy": "error_cross_split"}]}, tmp_path, tmp_path / "strict")
+    assert strict["quality_report"]["rows_accepted"] == 5
     assert not (tmp_path / "blocked" / "sample").exists()
 
 

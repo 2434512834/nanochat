@@ -150,4 +150,6 @@ def test_content_exposure_merges_same_conversation_not_shared_answer():
     assert summary["logical_samples"] == 3
     assert summary["content_clusters"] == 2
     assert summary["repeat_exposures"] == 2
+    assert summary["repeated_cluster_token_fraction"] == 0.75
+    assert summary["behavior_exposures"] == {"unlabeled": 4}
     assert summary["by_task"]["copy"]["committed_exposures"] == 3

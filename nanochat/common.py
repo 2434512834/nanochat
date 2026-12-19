@@ -358,6 +358,11 @@ class DummyWandb:
 # hardcoded BF16 peak flops for various GPUs
 # inspired by torchtitan: https://github.com/pytorch/torchtitan/blob/main/torchtitan/tools/utils.py
 # and PR: https://github.com/karpathy/nanochat/pull/147
+def _matches_gpu(name, patterns):
+    # Avoid matching L4 inside L40 or A40 inside A4000.
+    return all(re.search(r"\b" + re.escape(p) + r"\b", name) for p in patterns)
+
+
 def get_peak_flops(device_name: str) -> float:
     name = device_name.lower()
 
@@ -386,8 +391,11 @@ def get_peak_flops(device_name: str) -> float:
         (["l40s"], 362e12),
         (["l40-s"], 362e12),
         (["l40 s"], 362e12),
+        (["l40"], 181.05e12),
         (["l4"], 121e12),
         # AMD CDNA accelerators
+        (["mi355x"], 2.5e15),
+        (["mi325x"], 1.3074e15),
         (["mi355"], 2.5e15),
         (["mi325"], 1.3074e15),
         (["mi300x"], 1.3074e15),
@@ -400,7 +408,7 @@ def get_peak_flops(device_name: str) -> float:
         (["3090"], 71e12),
     )
     for patterns, flops in _PEAK_FLOPS_TABLE:
-        if all(p in name for p in patterns):
+        if _matches_gpu(name, patterns):
             return flops
     if "data center gpu max 1550" in name:
         # Ponte Vecchio (PVC) - dynamic based on compute units
@@ -430,8 +438,11 @@ def get_peak_bandwidth(device_name: str) -> float:
         (["h100"], 3.35e12), # SXM
         (["h800", "pcie"], 2.0e12),
         (["h800"], 3.35e12), # SXM
-        # NVIDIA Ampere data center (A100 80GB; the 40GB variant is 1.6e12)
-        (["a100"], 2.0e12),
+        # NVIDIA Ampere data center. Capacity is required for A100.
+        (["a100", "40gb"], 1555e9),
+        (["a100", "80gb", "sxm4"], 2039e9),
+        (["a100", "80gb", "sxm"], 2039e9),
+        (["a100", "80gb", "pcie"], 1935e9),
         (["a800"], 2.0e12),
         (["a40"], 696e9),
         (["a30"], 933e9),
@@ -439,8 +450,11 @@ def get_peak_bandwidth(device_name: str) -> float:
         (["l40s"], 864e9),
         (["l40-s"], 864e9),
         (["l40 s"], 864e9),
+        (["l40"], 864e9),
         (["l4"], 300e9),
         # AMD CDNA accelerators
+        (["mi355x"], 8.0e12),
+        (["mi325x"], 6.0e12),
         (["mi355"], 8.0e12),
         (["mi325"], 6.0e12),
         (["mi300x"], 5.3e12),
@@ -452,8 +466,9 @@ def get_peak_bandwidth(device_name: str) -> float:
         (["4090"], 1.01e12),
         (["3090"], 936e9),
     )
+    name = re.sub(r"\b(40|80)\s+gb\b", r"\1gb", name)
     for patterns, bandwidth in _PEAK_BANDWIDTH_TABLE:
-        if all(p in name for p in patterns):
+        if _matches_gpu(name, patterns):
             return bandwidth
 
     logger.warning(f"Peak bandwidth undefined for: {device_name}; MBU is unavailable (N/A)")

@@ -292,6 +292,8 @@ def summarize_content_exposures(rows: list[Mapping], *, reviewed_clusters: Mappi
     task_exposures = Counter()
     task_tokens = Counter()
     logical = {}
+    behavior_counts = Counter()
+    raw_hashes = set()
     for row in rows:
         sample_id = row["sample_id"]
         content_hash = row.get("content_hash") or normalized_content_hash(row["example"])
@@ -306,11 +308,23 @@ def summarize_content_exposures(rows: list[Mapping], *, reviewed_clusters: Mappi
         logical[sample_id] = cluster
         counts[cluster] += count
         tokens[cluster] += supervised
+        if row.get("raw_hash"):
+            raw_hashes.add(row["raw_hash"])
+        label = row.get("expected_behavior")
+        behavior_counts[label if label in ("answer", "clarify", "refuse") else "unlabeled"] += count
         task = row.get("task", "unlabeled")
         task_exposures[task] += count
         task_tokens[task] += supervised
     ordered = sorted(counts.values())
+    # Include the first occurrence as well. Per-ID totals cannot establish which
+    # tokens came first when a cluster contains differently truncated examples.
+    repeated_cluster_tokens = sum(tokens[k] for k, n in counts.items() if n > 1)
+    total_tokens = sum(tokens.values())
     return {"logical_samples": len(logical), "content_clusters": len(counts),
+            "raw_content_variants": len(raw_hashes) if raw_hashes else None,
+            "behavior_exposures": dict(behavior_counts),
+            "repeated_cluster_supervised_tokens": repeated_cluster_tokens,
+            "repeated_cluster_token_fraction": repeated_cluster_tokens / total_tokens if total_tokens else None,
             "committed_exposures": sum(counts.values()), "supervised_tokens": sum(tokens.values()),
             "repeat_exposures": sum(max(0, count - 1) for count in counts.values()),
             "exposure_p50": ordered[len(ordered) // 2] if ordered else 0,

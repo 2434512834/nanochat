@@ -1,0 +1,162 @@
+{
+  "capabilities": {
+    "bpb": {
+      "type": "language",
+      "corpus": "eval/language_dev.jsonl",
+      "sha256": "15f7293201b00dbf9a4bbb0a5cded8d2b9a65340458a10429779fbb2d1216a80",
+      "window": 512,
+      "min_samples": 4,
+      "ceiling": 20,
+      "max_regression": 0.05
+    },
+    "validation_loss": {
+      "type": "language",
+      "corpus": "eval/language_dev.jsonl",
+      "sha256": "15f7293201b00dbf9a4bbb0a5cded8d2b9a65340458a10429779fbb2d1216a80",
+      "window": 512,
+      "min_samples": 4,
+      "ceiling": 20,
+      "max_regression": 0.05
+    },
+    "chinese": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "chinese",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "knowledge": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "knowledge",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "math": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "math",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "science": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "science",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "logic": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "logic",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "coding": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "coding",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "software": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "software",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "instructions": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "instructions",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "tools": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "tools",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "fact_qa": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "fact_qa",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "unanswerable": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "unanswerable",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "agent": {
+      "type": "fixed",
+      "suite": "eval/capability_dev.jsonl",
+      "sha256": "fa45cda9a2f976f69e1dd47204603609fd9a74604ace91c8cca85d7b0982aff2",
+      "domain": "agent",
+      "max_new_tokens": 96,
+      "min_samples": 2,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "zh_multiturn": {
+      "type": "fixed",
+      "suite": "eval/zh_multiturn_dev_v2.jsonl",
+      "sha256": "d504439b0d7f771ed3909faf219994537fb130d940536a24998389173c5ba955",
+      "episodes": true,
+      "min_samples": 10,
+      "floor": 0,
+      "max_regression": 0.05
+    },
+    "long_context": {
+      "type": "context",
+      "length": 2048,
+      "budget": 16,
+      "repeats": 4,
+      "seed": 42,
+      "min_samples": 4,
+      "floor": 0,
+      "max_regression": 0.05,
+      "sha256": "b315e71513982f5eea596f395f61c55ce0a6190d5d9e1ad30599ffb3e66fac4c"
+    }
+  }
+}

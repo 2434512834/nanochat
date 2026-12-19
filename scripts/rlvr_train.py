@@ -1,7 +1,7 @@
-"""Single-device on-policy group updates on verified text/number tasks."""
+"""On-policy group updates on verified single- and multi-turn tasks."""
 import torch
 
-from nanochat.fixed_eval import score_completion
+from nanochat.rollout import sample_group
 from nanochat.stage_objectives import completion_logps
 from nanochat.training_routes.advantages import group_advantages
 from scripts.reward_train import feature
@@ -24,30 +24,9 @@ def learned_score(tok, reference, prefix, text, head, weight):
 
 
 @torch.no_grad()
-def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=False):
-    ids, labels = example[0]
-    start = next(i for i, t in enumerate(labels) if t != -100) + 1
-    prefix = list(ids[:start])
-    answer = tok.decode(list(labels[start-1:-1]))
-    stop = tok.encode_special("<|assistant_end|>")
-    special = {tok.encode_special(s) for s in tok.get_special_tokens()}
-    seqs, rewards = [], []
-    for _ in range(1 if evaluate else args.group_size):
-        reply = []
-        for t in model.generate(prefix, min(args.reply_budget, limit-start),
-                                temperature=0. if evaluate else 1., seed=0 if evaluate else rng.randrange(2**31)):
-            reply.append(t)
-            if t in special:
-                break
-        if not reply:
-            raise ValueError("Empty rollout")
-        text = tok.decode(reply[:-1]).strip() if reply[-1] == stop else ""
-        valid = bool(text) and "\ufffd" not in text
-        score = float(valid and score_completion(args.verifier, answer, text))
-        if scorer and valid:
-            score += 0.25 * scorer(prefix, text)
-        rewards.append(score)
-        seqs.append((prefix + reply[:-1], [-100] * (start-1) + reply))
+def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=False, tasks=None):
+    samples = sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks)
+    seqs, rewards = zip(*samples)
     if evaluate:
         return int(rewards[0] >= 1)
     adv = group_advantages(torch.tensor(rewards), args.advantage)

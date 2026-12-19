@@ -1,0 +1,188 @@
+"""Deterministic task verifiers. The environment comes from trusted dataset rows."""
+import json
+import operator
+import subprocess
+from abc import ABC, abstractmethod
+from collections import Counter
+from functools import lru_cache
+
+from .math_expr import equivalent
+from .sandbox import passes
+
+
+def structured(text):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Duplicate JSON keys")
+        return dict(pairs)
+    obj = json.loads(text, object_pairs_hook=unique)
+    json.dumps(obj, allow_nan=False)
+    return obj
+
+
+def same(a, b):
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+class RewardVerifier(ABC):
+    @abstractmethod
+    def verify(self, prompt, response, reference, environment):
+        """Return a binary judgement for a complete response."""
+
+
+class MathVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        return equivalent(reference, response, environment)
+
+
+class CodeVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        return passes(response, environment)
+
+
+class LogicVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        values = structured(response)
+        domains = environment["domains"]
+        if not domains or not isinstance(values, dict) or values.keys() != domains.keys():
+            return False
+        if any(not any(same(v, item) for item in domains[k]) for k,v in values.items()):
+            return False
+        ops = {"lt":operator.lt, "le":operator.le, "eq":same, "ne":lambda a,b: not same(a,b)}
+        return bool(environment["constraints"]) and all(ops[op](values[a], values[b])
+            for a, op, b in environment["constraints"])
+
+
+class InstructionVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        checks = {"contains":lambda s:s in response, "exclude":lambda s:s not in response,
+                  "prefix":response.startswith, "suffix":response.endswith,
+                  "max_chars":lambda n:len(response)<=n, "min_chars":lambda n:len(response)>=n,
+                  "lines":lambda n:len(response.splitlines())==n}
+        return bool(environment["rules"]) and all(checks[k](v) for k,v in environment["rules"])
+
+
+@lru_cache(maxsize=128)
+def schema_validator(raw):
+    from jsonschema import Draft202012Validator
+    schema = json.loads(raw)
+    def local_only(obj):
+        if isinstance(obj, list):
+            return all(map(local_only, obj))
+        return not isinstance(obj, dict) or (not (obj.keys() & {"$ref","$dynamicRef","$recursiveRef"})
+                                             and all(map(local_only, obj.values())))
+    if not local_only(schema):
+        raise ValueError("Use a self-contained JSON schema without references")
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
+
+
+class JsonVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        data = structured(response)
+        if "schema" in environment:
+            return schema_validator(json.dumps(environment["schema"])).is_valid(data)
+        return same(data, structured(reference))
+
+
+class ToolVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        call = structured(response)
+        if not same(call, environment["call"]):
+            return False
+        args = call["args"]
+        tools = {"add":operator.add, "subtract":operator.sub, "multiply":operator.mul,
+                 "lookup":lambda k:environment["table"][k]}
+        return same(tools[call["name"]](*args), environment["result"])
+
+
+class ConversationVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        history = [m["content"] for m in prompt if m["role"] == "user"]
+        return bool(environment["remember"]) and all(
+            fact in history[index] and fact in response for index,fact in environment["remember"]
+        ) and not any(s in response for s in environment.get("contradictions", []))
+
+
+class FactVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        data = structured(response)
+        return (isinstance(data, dict) and data.keys() == {"answer","source","quote"}
+                and data["answer"] == environment["answer"] and isinstance(data["quote"], str)
+                and data["answer"] in data["quote"] and data["quote"] in environment["sources"][data["source"]])
+
+
+class AgentVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        state = environment["initial"]
+        actions = structured(response)
+        if not isinstance(actions, list) or not 0 < len(actions) <= environment.get("max_steps", 64):
+            return False
+        for action in actions:
+            state = environment["transitions"][state][action]
+        return state == environment["goal"]
+
+
+class ProcessVerifier(RewardVerifier):
+    def progress(self, response, env):
+        lines = response.splitlines()
+        steps = env["steps"]
+        if not steps or len(lines)>len(steps):
+            return 0.
+        matched = 0
+        for line, expected in zip(lines, steps):
+            if line.strip() not in expected:
+                break
+            matched += 1
+        return matched / len(steps)
+
+    def verify(self, prompt, response, reference, environment):
+        return self.progress(response, environment) == 1.
+
+
+class PreferenceVerifier(RewardVerifier):
+    def verify(self, prompt, response, reference, environment):
+        votes = Counter(environment["votes"])
+        return votes[response] > len(environment["votes"])/2
+
+
+VERIFIERS = dict(math=MathVerifier(), code=CodeVerifier(), logic=LogicVerifier(),
+                 instruction=InstructionVerifier(), json=JsonVerifier(), tool=ToolVerifier(),
+                 conversation=ConversationVerifier(), fact=FactVerifier(), agent=AgentVerifier(),
+                 process=ProcessVerifier(), preference=PreferenceVerifier())
+NAMES = ("exact", "numeric_last", *VERIFIERS)
+
+
+def score(name, prompt, response, reference, environment):
+    if name in ("exact", "numeric_last"):
+        from nanochat.fixed_eval import score_completion
+        return float(score_completion(name, reference, response))
+    verifier = VERIFIERS[name]
+    if not response.strip() or len(response) > 32768:
+        return 0.
+    try:
+        if name == "process":
+            return verifier.progress(response, environment)
+        return float(verifier.verify(prompt, response, reference, environment))
+    except (ArithmeticError, ValueError, TypeError, LookupError, SyntaxError, RecursionError, subprocess.TimeoutExpired):
+        return 0.
+
+
+def validate(name, prompt, reference, env):
+    if name not in NAMES or not isinstance(env, dict):
+        raise ValueError("Expected supported verifier and object environment")
+    if name == "json" and "schema" in env:
+        schema_validator(json.dumps(env["schema"]))
+    if name == "process" and not all(isinstance(step,list) and step for step in env["steps"]):
+        raise ValueError("Each step needs a list of accepted answers")
+    if name not in ("exact", "numeric_last") and score(name, prompt, reference, reference, env) != 1:
+        raise ValueError(f"Reference fails {name} verification")
+
+
+def suspicious(text, max_repeat):
+    if not max_repeat:
+        return False
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    return (any(c in text for c in ("<|assistant_end|>", "<|assistant_start|>"))
+            or max(Counter(lines).values(), default=0) > max_repeat
+            or any(c in text for c in ("\u200b", "\u202e", "\x00")))

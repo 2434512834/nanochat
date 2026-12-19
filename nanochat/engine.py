@@ -18,14 +18,8 @@ from dataclasses import asdict, dataclass
 from nanochat.assistant_response import ToolEvent
 from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
-from nanochat.checkpoint_manager import load_model
 from nanochat.context_policy import resolve_context_policy
 from nanochat.generation_config import validate_sampling_config
-
-_FLOAT32_INFO = torch.finfo(torch.float32)
-# A gap that overflows FP32 centering cannot contribute below this
-# temperature: its scaled magnitude exceeds 128 and exp(-128) is zero in FP32.
-_FLOAT32_CENTERING_TEMPERATURE = _FLOAT32_INFO.max / 128
 
 # -----------------------------------------------------------------------------
 class KVCache:
@@ -50,11 +44,17 @@ class KVCache:
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
         # Previous token's normalized embedding for smear (set by model forward pass)
         self.prev_embedding = None
+        self.prev_token = None
+        self.hybrid = {}
+        self.pending_hybrid = {}
 
     def reset(self):
         """Reset cache to empty state."""
         self.cache_seqlens.zero_()
         self.prev_embedding = None
+        self.prev_token = None
+        self.hybrid.clear()
+        self.pending_hybrid.clear()
 
     def get_pos(self):
         """Get current position (assumes all batch elements at same position)."""
@@ -132,6 +132,12 @@ class KVCache:
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
+        self.hybrid = {
+            layer: tuple(item.expand(self.batch_size, *item.shape[1:]).clone() for item in state)
+            for layer, state in other.hybrid.items()
+        }
+        if other.prev_token is not None:
+            self.prev_token = other.prev_token.expand(self.batch_size, -1).clone()
         # Copy smear state: expand batch=1 prev_embedding to num_samples
         if other.prev_embedding is not None:
             self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()
@@ -141,69 +147,35 @@ class KVCache:
 def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
     temperature, top_k = validate_sampling_config(temperature, top_k)
-    if temperature == 0.0:
-        # Positive top-k never changes the greedy maximum or its lowest-ID
-        # tie break. Validate logits without building and sorting candidates.
-        work, _ = _validated_sampling_logits(logits)
-        return work.argmax(dim=-1, keepdim=True)
-    candidate_ids, candidate_logits = sampling_candidates(logits, top_k)
-    # Keep intermediate values in FP32, including extreme temperatures.
-    if temperature > _FLOAT32_CENTERING_TEMPERATURE:
-        candidate_logits = candidate_logits * (2.0**-120)
-        temperature = min(temperature * (2.0**-120), _FLOAT32_INFO.max)
-    centered = candidate_logits - candidate_logits.amax(-1, keepdim=True)
-    if temperature < _FLOAT32_INFO.tiny:
-        # Keep the reciprocal finite on CUDA without changing ties.
-        centered = centered * (2.0**32)
-        temperature = max(temperature * (2.0**32), _FLOAT32_INFO.tiny)
-    probs = F.softmax(centered / temperature, dim=-1)
-    choice = torch.multinomial(probs, num_samples=1, generator=rng)
-    return candidate_ids.gather(1, choice)
+    return _sample_next_token(logits, rng, temperature, top_k)
 
 
-def _validated_sampling_logits(logits):
-    """Share finite-logit admission between greedy and stochastic sampling."""
+def _sample_next_token(logits, rng, temperature, top_k, *, observer=None, rows=None):
+    """Sample with settings already checked at the generation boundary."""
     if logits.ndim != 2 or not logits.is_floating_point() or not logits.shape[0] or not logits.shape[1]:
         raise ValueError("logits must be a non-empty floating BxV tensor")
     work = logits.float()
-    invalid = torch.isnan(work) | torch.isposinf(work)
+    # A row maximum propagates NaN and +inf, and is -inf only for a fully masked row.
+    peak, greedy = work.max(dim=-1, keepdim=True)
+    invalid = ~torch.isfinite(peak.squeeze(1))
     if invalid.any():
-        rows = torch.nonzero(invalid.any(dim=-1), as_tuple=False).flatten().tolist()
-        raise ValueError(f"logits contain NaN or positive infinity in rows {rows}")
-    finite = torch.isfinite(work)
-    if (~finite.any(dim=-1)).any():
-        rows = torch.nonzero(~finite.any(dim=-1), as_tuple=False).flatten().tolist()
-        raise ValueError(f"all logits are masked in rows {rows}")
-    return work, finite
-
-
-def sampling_candidates(logits, top_k=None):
-    """Return at most K finite candidates, resolving all cutoff ties by token ID.
-
-    Candidate columns are ordered by token ID. If a row has fewer than K finite
-    tokens, trailing columns have -inf logits and zero sampling probability.
-    ``top_k=0`` and ``None`` both mean the full finite vocabulary.
-    """
-    _, top_k = validate_sampling_config(1.0, top_k)
-    work, finite = _validated_sampling_logits(logits)
-    batch, vocab = work.shape
-    token_ids = torch.arange(vocab, device=work.device).expand(batch, -1)
-    if not top_k or top_k >= vocab:
-        return token_ids, work
-
-    k = top_k
-    cutoff = torch.topk(work, k, dim=-1).values[:, -1:]
-    above = (work > cutoff) & finite
-    tied = (work == cutoff) & finite
-    tie_slots = (k - above.sum(dim=-1, keepdim=True)).clamp_min(0)
-    chosen = above | (tied & (tied.cumsum(dim=-1) <= tie_slots))
-    # Unique rank scores put selected IDs in ascending order on both CPU and
-    # CUDA. Zero-score padding only occurs when a row has fewer than K finite
-    # logits and is masked out before softmax.
-    rank = torch.where(chosen, vocab - token_ids, 0)
-    scores, ids = torch.topk(rank, k, dim=-1)
-    values = torch.where(scores > 0, work.gather(1, ids), -torch.inf)
-    return ids, values
+        rows = invalid.nonzero().flatten().tolist()
+        raise ValueError(f"NaN, positive infinity or fully masked logits in rows {rows}")
+    if temperature == 0:
+        return greedy
+    if top_k and top_k < work.size(1):
+        # Keep cutoff ties in vocabulary order so sampled indices are token IDs.
+        cutoff = work.topk(top_k, dim=-1).values[:, -1:]
+        work = work.masked_fill(work < cutoff, -torch.inf)
+    # At extreme temperatures even differences beyond FP32 range can
+    # carry probability. Halve both operands before subtracting.
+    if temperature > 1e35:
+        work, peak, temperature = work * 0.5, peak * 0.5, temperature * 0.5
+    probs = F.softmax((work - peak) / temperature, dim=-1)
+    samples = torch.multinomial(probs, num_samples=1, generator=rng)
+    if observer is not None:
+        observer(tuple(rows), probs.gather(1, samples).squeeze(1).log())
+    return samples
 
 # -----------------------------------------------------------------------------
 
@@ -299,13 +271,14 @@ class Engine:
 
     @torch.inference_mode()
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
-                       top_k=None, seed=42, *, prefill_observer=None,
-                       phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False):
+                       top_k=None, seed=42, *, prefill_chunk_size=None, prefill_observer=None,
+                       phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
+                       action_logp_observer=None):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
         benchmark mode. It must not be used to report user-visible throughput.
-        The optional observer wraps exactly the prompt forward and returns logits.
+        prefill_chunk_size limits tokens per prompt forward. The observer wraps all chunks once.
         """
         if not isinstance(tokens, list) or not tokens or any(isinstance(t, bool) or not isinstance(t, int) for t in tokens):
             raise ValueError("tokens must be a non-empty list of integers")
@@ -314,10 +287,15 @@ class Engine:
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
             raise ValueError("max_tokens must be a non-negative integer or None")
         temperature, top_k = validate_sampling_config(temperature, top_k)
+        if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+            raise ValueError("prefill_chunk_size must be a positive integer or None")
         if prefill_observer is not None and not callable(prefill_observer):
             raise TypeError("prefill_observer must be callable")
         if phase_observer is not None and not callable(phase_observer):
             raise TypeError("phase_observer must be callable")
+        if action_logp_observer is not None and (
+                not callable(action_logp_observer) or temperature != 1.0 or top_k not in (None, 0)):
+            raise ValueError("Action logp audit requires a callable and unmodified full-policy sampling")
         if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
             raise TypeError("stop_on_terminal and enable_tools must be bool")
         if type(pure_llm_mode) is not bool:
@@ -370,7 +348,12 @@ class Engine:
             if prefill_calls:
                 raise RuntimeError("prefill_observer may run the prompt forward only once")
             prefill_calls += 1
-            return self.model.forward(ids, kv_cache=kv_cache_prefill, logits_mode="last")
+            size = prefill_chunk_size or len(tokens)
+            start = 0
+            while start + size < len(tokens):
+                self.model.forward(ids[:, start:start + size], kv_cache=kv_cache_prefill, logits_mode="none")
+                start += size
+            return self.model.forward(ids[:, start:], kv_cache=kv_cache_prefill, logits_mode="last")
 
         def observe_phase(name, run):
             return run() if phase_observer is None else phase_observer(name, run)
@@ -395,7 +378,11 @@ class Engine:
             samples = None
             if sample_rows:
                 sample_logits = logits if len(sample_rows) == num_samples else logits[sample_rows]
-                sample = lambda: sample_next_token(sample_logits, rng, temperature, top_k)
+                def sample():
+                    if action_logp_observer is None:
+                        return _sample_next_token(sample_logits, rng, temperature, top_k)
+                    return _sample_next_token(sample_logits, rng, temperature, top_k,
+                                              observer=action_logp_observer, rows=sample_rows)
                 samples = observe_phase("first_sample", sample) if first_iteration else sample()
                 sampled_tokens = dict(zip(sample_rows, samples[:, 0].tolist()))
 
@@ -506,7 +493,9 @@ if __name__ == "__main__":
     import argparse
     import time
     from itertools import zip_longest
+    from nanochat.inference import add_inference_weight_arguments, load_inference_model
     parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
+    add_inference_weight_arguments(parser)
     parser.add_argument("--allow-unverified-tokenizer", action="store_true",
                         help="Use the original global tokenizer for a legacy checkpoint without a fingerprint")
     args = parser.parse_args()
@@ -514,8 +503,10 @@ if __name__ == "__main__":
     device_type = autodetect_device_type()
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # load the model and tokenizer
-    model, tokenizer, meta = load_model(
-        "base", device, phase="eval", allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+    model, tokenizer, meta = load_inference_model(
+        "base", device, resident_weights=args.resident_weights, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+        inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
+        context_validation_report=args.context_validation_report,
     )
     bos_token_id = tokenizer.get_bos_token_id()
     # common hyperparameters

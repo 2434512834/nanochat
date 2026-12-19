@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from nanochat.checkpoint_retention import plan_checkpoint_retention
 import tiktoken
 import torch
 
@@ -128,7 +129,7 @@ def test_base_best_label_can_recover_after_validation_protocol_migration(tmp_pat
         })
 
 
-def _interrupted_terminal_checkpoint(directory, *, terminal_step=2):
+def _interrupted_terminal_checkpoint(directory, *, terminal_step=2, status="signal_stopped"):
     tokenizer = make_tokenizer()
     rng = [{"cpu": torch.get_rng_state().tolist(), "cuda": None}]
     checkpoint_manager.save_checkpoint(
@@ -137,7 +138,7 @@ def _interrupted_terminal_checkpoint(directory, *, terminal_step=2):
          "training_schedule": {"num_iterations": terminal_step},
          "dataloader": {"states": [{"rank": 0, "cursor": "keep"}]},
          "loop_state": {"min_val_bpb": 2.0, "torch_rng_states": rng, "smooth_train_loss": 3.0},
-         "optimization_run": {"status": "signal_stopped", "final_evaluation_complete": False}},
+         "optimization_run": {"status": status, "final_evaluation_complete": False}},
         tokenizer=tokenizer,
     )
     metadata = json.loads((directory / "meta_000002.json").read_text())
@@ -649,7 +650,7 @@ def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_pat
         json.dumps({"source_checkpoint_id": first["checkpoint_id"]}), encoding="utf-8",
     )
     before = sorted(path.relative_to(run_root) for path in run_root.rglob("*"))
-    plan = checkpoint_manager.plan_checkpoint_retention(
+    plan = plan_checkpoint_retention(
         directory, run_root=run_root, keep_recent=1, future_versions=2,
     )
     after = sorted(path.relative_to(run_root) for path in run_root.rglob("*"))
@@ -701,7 +702,7 @@ def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
         checkpoint_manager.publish_checkpoint_labels(sft_dir, 4)
         _, before = campaign.reconcile()
 
-        plan = checkpoint_manager.plan_checkpoint_retention(sft_dir, run_root=campaign.root, keep_recent=2)
+        plan = plan_checkpoint_retention(sft_dir, run_root=campaign.root, keep_recent=2)
         assert "sft_base_source" in plan["entries"][0]["retained_reasons"]
         assert [row["step"] for row in plan["entries"] if row["eligible_for_manual_cleanup"]] == [2]
         for name in ("meta_000002.json", "model_000002.pt", "optim_000002_rank0.pt"):
@@ -728,3 +729,23 @@ def test_misassigned_rank_data_state_is_not_selected_for_resume(tmp_path):
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
     with pytest.raises(checkpoint_manager.CheckpointError, match="data state does not match optimizer rank set"):
         checkpoint_manager.load_optimizer_checkpoint(tmp_path, 2, "cpu")
+
+def test_budget_resume_can_recover_periodic_best_after_label_failure(tmp_path):
+    original, args = _interrupted_terminal_checkpoint(tmp_path, terminal_step=3, status="budget_stopped")
+    metric = {"name": "val_bpb", "direction": "min", "value": 1.0, "protocol": {"eval_steps": 1}}
+    args.update(terminal=False, final_evaluation_complete=False, best_validation_metric=metric)
+    checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, **args)
+    path = tmp_path / "meta_000002.json"
+    committed = path.read_bytes()
+    restored = json.loads(committed)
+    assert restored["optimization_run"]["status"] == "in_progress"
+    assert not restored["optimization_run"]["terminal_work_complete"]
+    assert not restored["optimization_run"]["eligible_for_full_schedule_ranking"]
+    assert restored["dataloader"] == original["dataloader"]
+    assert restored["loop_state"]["min_val_bpb"] == 1.0
+    checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, **args)
+    assert path.read_bytes() == committed
+    labels = checkpoint_manager.publish_checkpoint_labels(
+        tmp_path, 2, best_metric=restored["best_validation_metric"])
+    assert labels["best"]["checkpoint_id"] == original["checkpoint_id"]
+    assert "final" not in labels

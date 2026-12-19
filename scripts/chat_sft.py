@@ -11,14 +11,12 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 
 import gc
 import atexit
-import argparse
 import json
 import math
 from dataclasses import asdict
 import hashlib
 import os
 import random
-import sys
 from pathlib import Path
 from uuid import uuid4
 from collections import Counter
@@ -32,30 +30,33 @@ import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
-                             resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
+                             resolve_precision_policy, apply_precision_policy)
 from nanochat.tokenizer import get_token_bytes
 from nanochat.chat_protocol import (
     chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
     require_training_chat_binding, validate_chat_fields,
 )
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
+from nanochat.checkpoint_manager import optimizer_restore_guard
 from nanochat.loss_eval import evaluate_sft_metrics
 from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import (
     coefficients_for_window, count_target_regions, regional_metrics, resolve_region_weights, sum_region_losses,
 )
-from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_requested_across_ranks
+from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_flags
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 import torch.distributed as dist
-from nanochat.flash_attention import ATTENTION_BACKENDS, BACKEND_ENV, add_attention_backend_argument
+from nanochat.training_routes.recompute import configure_memory
+from scripts.training_cli import cli_supplied, sft_parser
+from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
 from nanochat.engine import Engine
-from nanochat.context_policy import resolve_context_policy
+from nanochat.training_generation import training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
-from nanochat.training_stats import CompileTimer
+from nanochat.training_stats import CompileTimer, TrainingStepWindow, training_snapshot
 from scripts.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
@@ -68,10 +69,10 @@ from data.verifiable_tasks import load_split as load_verifiable_split
 from nanochat.mix_calibration import (normalized_content_hash, summarize_content_exposures,
                                       weighted_index_map)
 from scripts.chat_sft_core import (
-    BOUNDED_WARMUP_POLICY, LEGACY_WARMUP_POLICY,
     ConversationPacker, OversizedConversationError, advance_early_stopping,
     capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
-    effective_token_scale, lr_multiplier, scheduled_learning_rates,
+    update_objective_ema,
+    effective_token_scale, lr_multiplier, peak_learning_rates,
     record_sft_event, resolve_sft_value, restore_training_rng,
     split_task_holdout, supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
@@ -81,116 +82,18 @@ from scripts.sft_admission import (
     ADMITTED_LR_POLICY, LEGACY_LR_POLICY, STEP_LR_POLICY,
     combine_admission_plans, prepare_examples,
 )
-from scripts.optimization_profile import (BudgetGuard, TrainingPhaseProfiler,
-                                          write_phase_summary)
+from contextlib import nullcontext
+from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 
 # -----------------------------------------------------------------------------
 # CLI arguments
-parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
-add_attention_backend_argument(parser)
-# Logging
-parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
-# Runtime
-parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
-parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None)
-parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 for FP32 execution")
-# Model loading
-parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
-parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
-parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
-parser.add_argument("--init-source", choices=("base", "cpt", "distill", "dpo"), default="base",
-                    help="checkpoint family for a fresh SFT run")
-parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
-parser.add_argument("--save-every-seconds", type=float, default=0.0,
-                    help="also save after this many wall seconds since the last published checkpoint (0=off)")
-parser.add_argument("--train-profile-dir", type=str, default=None,
-                    help="write optional per-rank SFT phase timings and a combined summary here")
-parser.add_argument("--train-profile-steps", type=int, default=3,
-                    help="number of successful SFT updates sampled for train phases")
-parser.add_argument("--gpu-budget-hours", type=float, default=None,
-                    help="total Base and SFT campaign device-hours (inherits a Base checkpoint cap)")
-parser.add_argument("--budget-spent-gpu-hours", type=float, default=None,
-                    help="prior campaign device-hours, required only for an external ledger override")
-parser.add_argument("--budget-reserve-seconds", type=float, default=300.0,
-                    help="wall seconds reserved for a final resumable checkpoint")
-parser.add_argument("--budget-expected-step-seconds", type=float, default=60.0,
-                    help="conservative initial wall-time bound for one SFT update")
-parser.add_argument("--load-optimizer", type=int, choices=(0, 1), default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
-# Training horizon
-parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
-parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
-parser.add_argument("--max-empty-windows-per-update", type=int, default=64,
-                    help="maximum consecutive globally empty candidate windows")
-parser.add_argument("--isolate-conversations", type=int, choices=(0, 1), default=0,
-                    help="isolate packed conversations in attention and smear (1=yes)")
-parser.add_argument("--reset-conversation-positions", type=int, choices=(0, 1), default=0,
-                    help="reset packed conversation RoPE positions (requires --isolate-conversations=1)")
-# Batch sizes (default: inherit from pretrained checkpoint)
-parser.add_argument("--max-seq-len", type=int, default=None, help="max context length (default: inherit from pretrain)")
-parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
-parser.add_argument("--total-batch-size", type=int, default=None, help="total batch size in tokens (default: inherit from pretrain)")
-# Optimization (default: inherit from pretrained checkpoint)
-parser.add_argument("--embedding-lr", type=float, default=None,
-                    help="embedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
-parser.add_argument("--unembedding-lr", type=float, default=None,
-                    help="unembedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
-parser.add_argument("--matrix-lr", type=float, default=None,
-                    help="matrix LR bypassing Base batch scaling (default: inherit Base group LR)")
-parser.add_argument("--adamw-weight-decay", type=float, default=None,
-                    help="AdamW weight decay for fresh SFT (default: 0)")
-parser.add_argument("--sparse-lm-head-capacity", type=int, default=None,
-                    help="maximum supervised positions per sparse projection (default: 0, disabled)")
-parser.add_argument("--loss-mode", choices=("uniform", "token_weighted"),
-                    help="SFT objective (fresh default: uniform; exact resume inherits the checkpoint)")
-parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
-parser.add_argument("--region-loss-weight", action="append", default=[], metavar="REGION=WEIGHT",
-                    help="override one supervised region in token_weighted mode; may be repeated")
-parser.add_argument("--max-grad-norm", type=float, default=None,
-                    help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
-parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
-parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
-parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
-parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
-# Evaluation
-parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
-parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")
-parser.add_argument("--early-stop-patience", type=int, default=0,
-                    help="stop after this many valid non-improving validations (0=disabled)")
-parser.add_argument("--early-stop-min-delta", type=float, default=0.0,
-                    help="minimum validation BPB improvement")
-parser.add_argument("--min-val-examples", type=int, default=None,
-                    help="minimum distinct validation examples eligible for early stopping")
-parser.add_argument("--min-val-targets", type=int, default=None,
-                    help="minimum supervised validation targets eligible for early stopping")
-parser.add_argument("--min-val-task-examples", type=int, default=None,
-                    help="minimum distinct examples of each validation task")
-parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
-parser.add_argument("--chatcore-every", type=int, default=-1,
-                    help="optional public-test ChatCORE diagnostic every N steps (-1 = disable)")
-parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")
-parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
-# Data mixture
-parser.add_argument("--sft-dataset-path", help="Use local LCCC Parquet train/ and val/ shards with a turns column")
-parser.add_argument("--verifiable-task-dir", help="Use a generated, split-isolated JSONL task corpus")
-parser.add_argument("--reasoning-corpus", type=lambda path: str(Path(path).resolve()),
-                    help="Use a compiled reasoning train/dev bundle; SFT never reads sealed test data")
-parser.add_argument("--sft-sampling-recipe", help="Frozen next-run task sampling recipe JSON")
-parser.add_argument("--reject-cross-split-duplicates", action="store_true",
-                    help="require a local converted manifest and reject normalized exact duplicates across splits")
-parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
-parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
-parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for reproducible fixed-step SFT epoch permutations")
-parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first"), default=None,
-                    help="packing policy (new fixed-step runs default to epoch_first)")
-parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
-from nanochat.training_routes.recompute import memory_options, configure_memory
-memory_options(parser)
-parser.add_argument("--verify-rl-holdout", action="store_true",
-                    help="Check local SFT prompts against the GSM8K RL development partition")
+parser = sft_parser()
 args = parser.parse_args()
-def cli_supplied(name):
-    option = "--" + name.replace("_", "-")
-    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+if args.train_profile_steps < 1:
+    parser.error("--train-profile-steps must be positive")
+if args.timing_warmup_steps < 0:
+    parser.error("--timing-warmup-steps must be nonnegative")
+
 
 def validate_data_policy():
     local_sources = (args.sft_dataset_path, args.verifiable_task_dir, args.reasoning_corpus)
@@ -210,8 +113,6 @@ def validate_data_policy():
 validate_data_policy()
 if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
     parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
-if args.train_profile_steps < 1:
-    parser.error("--train-profile-steps must be positive")
 if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0):
     parser.error("--max-grad-norm must be positive and finite")
 if args.max_empty_windows_per_update < 1:
@@ -271,14 +172,14 @@ try:
     validate_distributed_launch(os.environ, device_type)
 except ValueError as error:
     parser.error(str(error))
-requested_backend = args.attention_backend or os.environ.get(BACKEND_ENV, "auto")
+requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
 if requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 try:
-    precision = resolve_precision_policy(device, args.compute_dtype, strict_fp32=args.strict_fp32)
+    precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
     apply_precision_policy(precision)
 except (ValueError, RuntimeError) as error:
     parser.error(str(error))
@@ -339,7 +240,7 @@ explicit_precision = args.compute_dtype is not None or args.strict_fp32
 model, tokenizer, meta = load_model(
     "sft" if resuming else args.init_source, device, phase="train", model_tag=args.model_tag,
     step=args.resume_step if resuming else args.model_step,
-    attention_backend=args.attention_backend,
+    attention_backend=requested_backend,
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
 )
@@ -355,7 +256,6 @@ if resuming and not explicit_precision:
     args.compute_dtype = precision.dtype_name
     args.strict_fp32 = precision.strict_fp32
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
-model.context_policy = resolve_context_policy(model.config)
 validate_runtime_signature({
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
@@ -442,6 +342,9 @@ if resuming:
     saved_sft_config.setdefault("content_cluster_map_sha256", None)
     for name, default in (
         ("early_stop_patience", 0), ("early_stop_min_delta", 0.0),
+        ("chatcore_context_len", None), ("chatcore_max_new_tokens", 512),
+        ("chatcore_temperature", 0.0), ("chatcore_top_k", 50),
+        ("chatcore_seed", 42), ("chatcore_tools", "calculator"),
         ("min_val_examples", 128), ("min_val_targets", 4096),
         ("min_val_task_examples", 8),
         ("adamw_weight_decay", None), ("sparse_lm_head_capacity", 0),
@@ -546,7 +449,7 @@ orig_model = model
 configure_memory(model, args)
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
-num_flops_per_token = model.estimate_flops()
+num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {args.total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
@@ -853,6 +756,8 @@ if args.sft_sampling_recipe:
     sampling_recipe_sha256 = recipe["recipe_sha256"]
     print0(f"Frozen task recipe {sampling_recipe_sha256[:12]}: {len(train_dataset):,} logical exposures")
 
+chatcore_policy = training_context(model.config, args.chatcore_context_len)
+chatcore_settings = training_generation(args, "chatcore")
 resume_config = {
     name: getattr(args, name) for name in (
         "max_seq_len", "device_batch_size", "total_batch_size",
@@ -870,6 +775,8 @@ resume_config = {
         "min_val_targets", "min_val_task_examples",
         "budget_reserve_seconds", "budget_expected_step_seconds",
         "chatcore_every", "chatcore_max_cat", "chatcore_max_sample",
+        "chatcore_context_len", "chatcore_max_new_tokens", "chatcore_temperature",
+        "chatcore_top_k", "chatcore_seed", "chatcore_tools",
     )
 }
 resume_config["world_size"] = ddp_world_size
@@ -888,11 +795,10 @@ if lr_progress_policy not in (STEP_LR_POLICY, LEGACY_LR_POLICY, ADMITTED_LR_POLI
 if (lr_progress_policy == STEP_LR_POLICY) != (args.num_iterations > 0):
     raise ValueError("SFT learning-rate progress policy differs from its training horizon")
 resume_config["lr_progress_policy"] = lr_progress_policy
-lr_warmup_policy = (saved_sft_config.setdefault("lr_warmup_policy", LEGACY_WARMUP_POLICY)
-                    if resuming else BOUNDED_WARMUP_POLICY)
-if lr_warmup_policy not in (LEGACY_WARMUP_POLICY, BOUNDED_WARMUP_POLICY):
-    raise ValueError("Unsupported SFT warmup policy")
-resume_config["lr_warmup_policy"] = lr_warmup_policy
+# Older schedules agree everywhere they produced a valid in-range multiplier.
+if resuming and saved_sft_config.get("lr_warmup_policy", "legacy-epsilon-v1") == "legacy-epsilon-v1":
+    saved_sft_config["lr_warmup_policy"] = "bounded-epsilon-v2"
+resume_config["lr_warmup_policy"] = "bounded-epsilon-v2"
 if validation_partition is not None:
     resume_config["validation_partition"] = validation_partition
 resume_meta = meta.get("sft_resume") if resuming else None
@@ -1134,26 +1040,27 @@ if resuming:
         dist.all_gather_object(packer_errors, packer_error)
     if any(packer_errors):
         raise ValueError("SFT resume packing state is invalid: " + "; ".join(filter(None, packer_errors)))
-    optimizer_data = load_optimizer_checkpoint(
-        meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=True,
-    )
-    optimizer.load_state_dict(optimizer_data)
-    del optimizer_data
-    if not all("initial_lr" in group for group in optimizer.param_groups):
-        raise ValueError("SFT resume optimizer is missing its initial learning rates")
-    if effective_optimizer_groups() != optimizer_group_policy:
-        raise ValueError("SFT optimizer group policy differs from the checkpoint")
+    with optimizer_restore_guard("SFT"):
+        optimizer_data = load_optimizer_checkpoint(
+            meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=True,
+        )
+        optimizer.load_state_dict(optimizer_data)
+        del optimizer_data
+        if not all("initial_lr" in group for group in optimizer.param_groups):
+            raise ValueError("SFT resume optimizer is missing its initial learning rates")
+        if effective_optimizer_groups() != optimizer_group_policy:
+            raise ValueError("SFT optimizer group policy differs from the checkpoint")
+        if scaler is not None:
+            scaler.load_state_dict(resume_meta["scaler_state"])
     print0(f"Restored SFT optimizer from committed step {args.resume_step}")
-    if scaler is not None:
-        scaler.load_state_dict(resume_meta["scaler_state"])
 # Check the common schedule and restored peak LRs once across ranks. Per-step
 # checks below then need no new collective or device-to-host synchronization.
 lr_setup_error = None
 try:
-    lr_multiplier(0.0, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac,
-                  warmup_policy=lr_warmup_policy)
-    lr_setup = (lr_warmup_policy, args.warmup_ratio, args.warmdown_ratio,
-                args.final_lr_frac, tuple(scheduled_learning_rates(optimizer.param_groups, 1.0)))
+    peak_lrs = peak_learning_rates(optimizer.param_groups)
+    if not math.isfinite(max(peak_lrs) * max(1., args.final_lr_frac)):
+        raise ValueError("SFT learning rate overflows at the requested final multiplier")
+    lr_setup = (args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac, peak_lrs)
 except (KeyError, TypeError, ValueError, OverflowError) as error:
     lr_setup = None
     lr_setup_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
@@ -1170,7 +1077,19 @@ print0("[SFT] Optimizer groups (initial LR, weight decay): " + ", ".join(
     for index, group in enumerate(optimizer.param_groups)
 ))
 mark_startup_phase("optimizer_restore")
-train_loader = (packed_to_tensors(batch) for batch in train_packer)
+def profiled_train_batches():
+    while True:
+        with profile_region("nanochat.data.packing"):
+            packed = next(train_packer, None)
+        if packed is None:
+            return
+        with profile_region("nanochat.data.h2d"):
+            batch = packed_to_tensors(packed)
+        yield batch
+
+
+train_loader = (profiled_train_batches() if args.train_profile_dir else
+                (packed_to_tensors(batch) for batch in train_packer))
 if args.num_iterations > 0:
     # In repeating mode a rank with no usable conversation would otherwise
     # fail alone during a later collective. Validate every rank first.
@@ -1219,13 +1138,6 @@ last_step = False
 current_epoch = 1
 progress = 0.0
 
-# Learning rate schedule (linear warmup, constant, linear warmdown)
-# Same shape as base_train but uses progress (0→1) instead of absolute step counts,
-# because SFT doesn't always know num_iterations in advance (dataset-driven stopping).
-def get_lr_multiplier(progress):
-    return lr_multiplier(progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac,
-                         warmup_policy=lr_warmup_policy)
-
 # Momentum scheduler for Muon optimizer
 def get_muon_momentum(it):
     frac = min(it / 300, 1)
@@ -1239,6 +1151,7 @@ last_val_bpb = None
 last_val_metrics = None
 early_stop_state = initial_early_stop_state()
 smooth_train_loss = 0 # EMA of training loss
+objective_ema_state = {}
 ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
 step = 0
@@ -1285,6 +1198,7 @@ if resuming:
     skipped_packer_batches = rank_states[ddp_rank].get("skipped_packer_batches", 0)
     epoch_exhausted = resume_meta["epoch_exhausted"]
     smooth_train_loss = resume_meta["smooth_train_loss"]
+    objective_ema_state = resume_meta.get("objective_ema_state", {})
     total_training_time = resume_meta["total_training_time"]
     min_val_bpb = resume_meta["min_val_bpb"] if resume_meta["min_val_bpb"] is not None else float("inf")
     last_val_bpb = resume_meta["last_val_bpb"]
@@ -1377,11 +1291,16 @@ def record_run_event(event, *, step, **fields):
     record_sft_event(run_recorder, event, step=step, master_process=master_process, ddp=ddp, **fields)
 
 
+def max_across_ranks(values):
+    if not ddp:
+        return values
+    tensor = torch.tensor(values, dtype=torch.float64, device=device)
+    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    return tensor.tolist()
+
+
 def report_sft_timings(step, phases):
-    values = torch.tensor(list(phases.values()), dtype=torch.float64, device=device)
-    if ddp:
-        dist.all_reduce(values, op=dist.ReduceOp.MAX)
-    timings = dict(zip(phases, values.tolist()))
+    timings = dict(zip(phases, max_across_ranks(list(phases.values()))))
     print0(f"Timing ({'resume' if resuming else 'fresh'}, step {step}): "
            + " | ".join(f"{name}: {seconds:.3f}s" for name, seconds in timings.items()))
     wandb_run.log({"step": step, **{
@@ -1392,16 +1311,38 @@ def report_sft_timings(step, phases):
 
 
 mark_startup_phase("data_and_run_ready")
+startup_phases["startup_wall"] = startup_previous - launch_started
 report_sft_timings(step, startup_phases)
-phase_profiler = (
-    TrainingPhaseProfiler(Path(args.train_profile_dir) / f"rank{ddp_rank}",
-                          rank=ddp_rank, attempt_id=run_identity["attempt_id"],
-                          device=device, max_train_step=step + args.train_profile_steps)
-    if args.train_profile_dir else None
-)
 first_validation_reported = False
 first_update_reported = False
 first_update_memory = None
+training_window = TrainingStepWindow(args.timing_warmup_steps)
+launch_step = step
+launch_input_tokens = processed_input_tokens
+train_profiler = (TrainingStepProfiler(
+    Path(args.train_profile_dir) / run_identity["attempt_id"] / f"rank{ddp_rank}",
+    active_steps=args.train_profile_steps, use_cuda=device_type == "cuda",
+) if args.train_profile_dir else None)
+profile_started = False
+
+
+def profile_region(name):
+    if train_profiler is not None and profile_started:
+        return torch.profiler.record_function(name)
+    return nullcontext()
+
+
+def report_steady_stats():
+    training_window.summarize(max_across_ranks)
+    stats = training_snapshot(training_window, device, max_across_ranks, time.monotonic() - launch_started)
+    if training_window.steps:
+        print0(f"SFT steady ({training_window.steps} steps) | {stats['train/run_steady_step_ms']:.2f} ms "
+               f"| input {stats['train/run_steady_tok_per_sec']:,.0f} tok/s "
+               f"| supervised {stats['train/run_steady_supervised_tok_per_sec']:,.0f} tok/s")
+    else:
+        print0("SFT steady-state throughput: insufficient samples")
+    wandb_run.log({"step": step, **stats})
+    record_run_event("steady_training", step=step, metrics=stats, warmup_steps=args.timing_warmup_steps)
 
 
 def supervised_source_labels(logical_index):
@@ -1410,9 +1351,15 @@ def supervised_source_labels(logical_index):
 
 
 content_hash_cache = {}
-def content_hash_for_index(index):
+def content_audit_for_index(index):
     if index not in content_hash_cache:
-        content_hash_cache[index] = normalized_content_hash(train_dataset[index])
+        example = train_dataset[index]
+        raw = json.dumps(example["messages"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        content_hash_cache[index] = {
+            "content_hash": normalized_content_hash(example),
+            "raw_hash": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "expected_behavior": example.get("expected_behavior"),
+        }
     return content_hash_cache[index]
 
 
@@ -1429,14 +1376,14 @@ stop_signals.install()
 
 
 def stop_reason(expected_seconds=0):
-    if stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp):
+    signal_stop, budget_stop = stop_flags(
+        stop_signals.requested, master_process and budget_guard is not None
+        and not budget_guard.can_start_step(expected_seconds), device=device, distributed=ddp,
+    )
+    if signal_stop:
         return "signal_stopped"
-    if budget_guard is not None:
-        stopped = [not budget_guard.can_start_step(expected_seconds) if master_process else None]
-        if ddp:
-            dist.broadcast_object_list(stopped, src=0)
-        if stopped[0]:
-            return "budget_stopped"
+    if budget_stop:
+        return "budget_stopped"
     return None
 
 
@@ -1456,8 +1403,10 @@ def validation_label(metrics):
 
 def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
     """Publish a resumable committed window, independently of final evaluation."""
+    if args.train_profile_dir:
+        synchronize()
+        save_started = time.monotonic()
     budget_stopped = stop_status == "budget_stopped"
-    save_span = phase_profiler.start("checkpoint_save", step) if phase_profiler else None
     local_state = {
         "rank": ddp_rank,
         "packer": train_packer.state_dict(),
@@ -1539,7 +1488,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                     or sum(global_item_targets.values()) != committed_targets):
                 raise RuntimeError("SFT content exposure counts disagree with committed updates")
             content_status[0] = (summarize_content_exposures([
-                {"sample_id": str(index), "content_hash": content_hash_for_index(index),
+                {"sample_id": str(index), **content_audit_for_index(index),
                  "exposures": count, "supervised_tokens": global_item_targets[index],
                  "task": task_for_train_index(index)}
                 for index, count in global_committed.items()
@@ -1615,6 +1564,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "skipped_empty_windows": skipped_empty_windows,
                 "epoch_exhausted": epoch_exhausted,
                 "smooth_train_loss": smooth_train_loss,
+                "objective_ema_state": objective_ema_state,
                 "total_training_time": total_training_time,
                 "min_val_bpb": min_val_bpb if min_val_bpb < float("inf") else None,
                 "last_val_bpb": last_val_bpb,
@@ -1640,8 +1590,6 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         tokenizer_verified=meta["tokenizer_verified"],
     )
     publish_checkpoint_labels(checkpoint_dir, step, best_metric=best_metric)
-    if save_span is not None:
-        phase_profiler.finish(save_span)
     record_run_event(
         "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
         final=False, final_eval_pending=final_eval_pending, committed_examples=committed_examples,
@@ -1649,6 +1597,9 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
     )
     # Saving must not shift the next training window's RNG sequence.
     restore_training_rng(local_state["rng"], device)
+    if args.train_profile_dir:
+        synchronize()
+        report_sft_timings(step, {"checkpoint_save": time.monotonic() - save_started})
     return step, time.monotonic()
 
 
@@ -1703,7 +1654,6 @@ def publish_final_eval_report(validation, chatcore, test):
 
 
 def run_final_test():
-    test_span = phase_profiler.start("eval_test", step) if phase_profiler else None
     model.eval()
     test_loader = build_test_loader()
     test_sft_metrics = evaluate_sft_metrics(
@@ -1712,8 +1662,6 @@ def run_final_test():
         should_stop=lambda: stop_reason() is not None,
     )
     model.train()
-    if test_span is not None:
-        phase_profiler.finish(test_span)
     if test_sft_metrics is None:
         return None
     test_bpb = test_sft_metrics["bpb"]
@@ -1785,9 +1733,8 @@ while True:
     if stop_status is None and not already_validated and (final_eval_due or (
         not finished_training and args.eval_every > 0 and step % args.eval_every == 0
     )):
-        validation_span = phase_profiler.start("eval_validation", step) if phase_profiler else None
         timing_first_validation = not first_validation_reported
-        if timing_first_validation:
+        if timing_first_validation or args.train_profile_dir:
             synchronize()
             validation_started = time.monotonic()
             compile_before_validation = compile_timer.seconds
@@ -1808,6 +1755,10 @@ while True:
                 min_task_examples=args.min_val_task_examples, expected_tasks=val_task_names,
             )
             val_metrics["qualification"] = val_verdict
+            regressions = val_verdict.get("regressions", {})
+            for key, values in regressions.items():
+                print0(f"WARNING: validation {key} regressed vs best BPB checkpoint "
+                       f"({values['baseline']:.6f} -> {values['current']:.6f})")
             early_stop_improved = val_verdict["improved"]
             if early_stop_state["ineligible_streak"] == 2:
                 print0("WARNING: two consecutive ineligible SFT validations. Check task coverage, "
@@ -1832,6 +1783,8 @@ while True:
                 "total_training_flops": flops_so_far,
                 "total_training_time": total_training_time,
                 "val/bpb": val_bpb,
+                "val/regression_count": len(regressions),
+                "val/weighted_loss": val_metrics.get("weighted_loss"),
                 "val/target_ce": val_metrics["target_ce"],
                 "val/assistant_end_accuracy": stop_accuracy,
                 "val/assistant_end_count": val_metrics["assistant_end_count"],
@@ -1839,14 +1792,14 @@ while True:
                 "val/answer_target_count": val_metrics["answer_target_count"],
             })
         model.train()
-        if validation_span is not None:
-            phase_profiler.finish(validation_span)
-        if timing_first_validation:
+        if timing_first_validation or args.train_profile_dir:
             synchronize()
-            report_sft_timings(step, {
-                "first_validation": time.monotonic() - validation_started,
-                "first_validation_compile": compile_timer.seconds - compile_before_validation,
-            })
+            duration = time.monotonic() - validation_started
+            phases = {"validation": duration} if args.train_profile_dir else {}
+            if timing_first_validation:
+                phases.update(first_validation=duration,
+                              first_validation_compile=compile_timer.seconds - compile_before_validation)
+            report_sft_timings(step, phases)
             first_validation_reported = True
 
     stop_status = stop_status or stop_reason()
@@ -1872,9 +1825,8 @@ while True:
     if stop_status is None and args.chatcore_every > 0 and (
         final_eval_due or (not last_step and step > 0 and step % args.chatcore_every == 0)
     ):
-        chatcore_span = phase_profiler.start("eval_chatcore", step) if phase_profiler else None
         model.eval()
-        engine = Engine(orig_model, tokenizer)
+        engine = Engine(orig_model, tokenizer, chatcore_policy)
         all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
         categorical_tasks = {'ARC-Easy', 'ARC-Challenge', 'MMLU'}
         baseline_accuracies = {
@@ -1888,7 +1840,11 @@ while True:
             limit = args.chatcore_max_cat if task_name in categorical_tasks else args.chatcore_max_sample
             max_problems = None if limit < 0 else limit  # -1 means no limit
             acc = run_chat_eval(task_name, orig_model, tokenizer, engine,
-                                batch_size=args.device_batch_size, max_problems=max_problems)
+                                batch_size=args.device_batch_size, max_problems=max_problems,
+                                num_samples=chatcore_settings.num_samples,
+                                max_new_tokens=chatcore_settings.max_new_tokens,
+                                temperature=chatcore_settings.temperature, top_k=chatcore_settings.top_k,
+                                seed=chatcore_settings.seed, enable_tools=chatcore_settings.enable_tools)
             task_results[task_name] = acc
             print0(f"  {task_name}: {100*acc:.2f}%")
         if len(task_results) == len(all_tasks):
@@ -1907,8 +1863,6 @@ while True:
             })
             chatcore_results = {"overall": chatcore, "categorical": chatcore_cat, "tasks": task_results}
         model.train()
-        if chatcore_span is not None:
-            phase_profiler.finish(chatcore_span)
 
     stop_status = stop_status or stop_reason()
     if final_eval_due and stop_status is None:
@@ -1949,10 +1903,12 @@ while True:
     # One update consumes one globally agreed accumulation window. In full-epoch
     # mode an exhausted rank contributes a fully masked batch while other ranks
     # finish their own unique logical examples.
+    if train_profiler is not None and not profile_started and step - launch_step >= args.timing_warmup_steps:
+        train_profiler.start()
+        profile_started = True
     synchronize()
     t0 = time.monotonic()
     compile_before_update = compile_timer.seconds
-    data_span = phase_profiler.start("data_pack_h2d", step + 1) if phase_profiler else None
     empty_attempts = 0
     while True:
         packer_before = (
@@ -1963,7 +1919,8 @@ while True:
         for _ in range(grad_accum_steps):
             loader_error = None
             try:
-                batch = next(train_loader, None)
+                with profile_region("nanochat.data.next_batch"):
+                    batch = next(train_loader, None)
             except Exception as error:
                 batch = None
                 loader_error = f"rank {ddp_rank}: {error}"
@@ -2007,7 +1964,8 @@ while True:
             local_region_counts = torch.stack([count_target_regions(regions) for *_, regions in window]).sum(dim=0)
             counts = torch.cat((counts, local_region_counts))
         if ddp:
-            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            with profile_region("nanochat.train.communication"):
+                dist.all_reduce(counts, op=dist.ReduceOp.SUM)
         mismatches, global_targets, global_examples, global_sparse_batches, *global_region_counts = counts.tolist()
         if mismatches:
             raise RuntimeError("SFT logical-item supervision counts disagree with final targets")
@@ -2033,8 +1991,6 @@ while True:
                 f"at committed step {step}; rank {ddp_rank} epoch={train_packer.epoch} "
                 f"position={train_packer.epoch_position} rejected={dict(train_packer.rejected)}"
             )
-    if data_span is not None:
-        phase_profiler.finish(data_span)
     if not window or not global_targets:
         continue
 
@@ -2042,14 +1998,12 @@ while True:
     # loss sum by world_size / global_targets gives every valid target equal weight.
     # Do not also divide by the configured accumulation length: the last window
     # can be shorter than that length.
-    lrm = get_lr_multiplier(
-        step / args.num_iterations if args.num_iterations > 0
-        else committed_examples / lr_epoch_examples
-    )
+    lr_progress = step / args.num_iterations if args.num_iterations > 0 else committed_examples / lr_epoch_examples
+    lrm = lr_multiplier(lr_progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
     muon_momentum = get_muon_momentum(step)
-    learning_rates = scheduled_learning_rates(optimizer.param_groups, lrm)
-    for group, learning_rate in zip(optimizer.param_groups, learning_rates):
-        group["lr"] = learning_rate
+    learning_rates = [peak * lrm for peak in peak_lrs]
+    for group, rate in zip(optimizer.param_groups, learning_rates, strict=True):
+        group["lr"] = rate
         if group["kind"] == "muon":
             group["momentum"] = muon_momentum
 
@@ -2069,15 +2023,13 @@ while True:
         compute_error = None
         for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
             try:
-                forward_span = phase_profiler.start("train_forward", step + 1) if phase_profiler else None
-                loss_sum = model(
-                    x, y, loss_reduction="none" if track_regions else "sum", document_ids=docs,
-                    reset_document_positions=bool(args.reset_conversation_positions),
-                    sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
-                    sparse_lm_head_targets_verified=use_sparse,
-                )
-                if forward_span is not None:
-                    phase_profiler.finish(forward_span)
+                with profile_region("nanochat.train.forward"):
+                    loss_sum = model(
+                        x, y, loss_reduction="none" if track_regions else "sum", document_ids=docs,
+                        reset_document_positions=bool(args.reset_conversation_positions),
+                        sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
+                        sparse_lm_head_targets_verified=use_sparse,
+                    )
                 if track_regions:
                     per_token = loss_sum.view_as(y)
                     detached = per_token.detach()
@@ -2091,13 +2043,11 @@ while True:
                 else:
                     local_loss_sum += loss_sum.detach()
                     loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
-                backward_span = phase_profiler.start("train_backward", step + 1) if phase_profiler else None
-                if scaler is None:
-                    loss.backward()
-                else:
-                    scaler.scale(loss).backward()
-                if backward_span is not None:
-                    phase_profiler.finish(backward_span)
+                with profile_region("nanochat.train.backward"):
+                    if scaler is None:
+                        loss.backward()
+                    else:
+                        scaler.scale(loss).backward()
                 backward_counts.update(index for _, index, _ in exposures)
             except Exception as error:
                 compute_error = f"{type(error).__name__}: {error}"
@@ -2111,8 +2061,6 @@ while True:
             raise RuntimeError("SFT accumulation failed before update: " + "; ".join(
                 f"rank {rank}: {error}" for rank, error in enumerate(compute_errors) if error
             ))
-        optimizer_span = (phase_profiler.start("optimizer_and_communication", step + 1)
-                          if phase_profiler else None)
         if scaler is not None:
             scaler.unscale_(optimizer)
             overflow = False
@@ -2122,20 +2070,18 @@ while True:
                 overflow |= bool(found_inf.item())
             if overflow:
                 scaler.update()  # all ranks lower the same scale
-                if optimizer_span is not None:
-                    phase_profiler.finish(optimizer_span)
                 if attempt == args.max_fp16_retries:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("FP16 overflow persisted after whole-window SFT retries")
                 continue
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
-            scaler.step(optimizer)
-            scaler.update()
+            with profile_region("nanochat.train.optimizer_and_communication"):
+                scaler.step(optimizer)
+                scaler.update()
         else:
             update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
-            optimizer.step()
-        if optimizer_span is not None:
-            phase_profiler.finish(optimizer_span)
+            with profile_region("nanochat.train.optimizer_and_communication"):
+                optimizer.step()
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
@@ -2168,7 +2114,12 @@ while True:
     synchronize()
     t1 = time.monotonic()
     dt = t1 - t0
-    max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
+    step_compile_seconds = compile_timer.seconds - compile_before_update
+    if train_profiler is not None and profile_started:
+        train_profiler.step(seconds=dt, valid_targets=global_targets)
+        if train_profiler.completed_steps >= args.train_profile_steps + 1:
+            train_profiler.close()
+            train_profiler = None
     step += 1
     committed_examples += global_examples
     committed_targets += global_targets
@@ -2186,12 +2137,28 @@ while True:
     )
     actual_input_tokens = len(window) * world_tokens_per_fwdbwd
     processed_input_tokens += actual_input_tokens
+    flops_so_far = num_flops_per_token * processed_input_tokens
+    if training_window.record_step(dt, compiled=step_compile_seconds > 0,
+                                   input_tokens=actual_input_tokens, supervised_tokens=global_targets):
+        max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
 
+    window_ce = train_loss.item()
+    smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * window_ce
+    ce_ema = smooth_train_loss / (1 - ema_beta**step)
+    objective = region_log["weighted_loss"] if args.loss_mode == "token_weighted" else window_ce
+    if args.loss_mode == "token_weighted":
+        objective_ema_state, objective_ema = update_objective_ema(objective_ema_state, objective, ema_beta)
+    else:
+        objective_ema = ce_ema
+    loss_metrics = dict(window_ce=window_ce, ce_ema=ce_ema, objective=objective, objective_ema=objective_ema)
     record_run_event(
-        "update", step=step, valid_targets=global_targets,
+        "update", step=step, valid_targets=global_targets, **loss_metrics,
+        step_seconds=dt, nominal_tokens=actual_input_tokens, profiled=bool(args.train_profile_dir),
+        compiled=step_compile_seconds > 0,
+        **({"compile_seconds": step_compile_seconds} if args.profile_compile else {}),
         loss_nats_sum=loss_total.item(), loss_target_count=global_targets,
         committed_examples=committed_examples,
-        lr_progress=progress, lr_multiplier=lrm, learning_rates=learning_rates,
+        lr_progress=lr_progress, completed_progress=progress, lr_multiplier=lrm, learning_rates=learning_rates,
         lr_epoch_examples=lr_epoch_examples,
         committed_targets=committed_targets,
         processed_input_tokens=processed_input_tokens,
@@ -2212,13 +2179,11 @@ while True:
     if not first_update_reported:
         report_sft_timings(step, {
             "first_update": dt,
-            "first_update_compile": compile_timer.seconds - compile_before_update,
+            "first_update_compile": step_compile_seconds,
         })
         first_update_reported = True
 
     # logging
-    smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss.item() # EMA the training loss
-    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**step) # debias the EMA
     pct_done = 100 * progress
     tok_per_sec = int(global_targets / dt)
     mfu = modeled_utilization_percent(
@@ -2227,7 +2192,7 @@ while True:
     )
     mfu_text = f"{mfu:.2f}" if mfu is not None else "N/A"
     total_training_time += dt
-    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | supervised tok/sec: {tok_per_sec:,} | mfu: {mfu_text} | rank0 epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
+    print0(f"step {step:05d} ({pct_done:.2f}%) | objective: {objective:.6f} | objective EMA: {objective_ema:.6f} | CE: {window_ce:.6f} | CE EMA: {ce_ema:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | supervised tok/sec: {tok_per_sec:,} | mfu: {mfu_text} | rank0 epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
         gradient_log = ({
             "train/global_grad_norm": optimizer.last_step_stats["global_grad_norm"],
@@ -2242,14 +2207,21 @@ while True:
             "step": step,
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
-            "train/loss": debiased_smooth_loss,
+            "train/loss": objective_ema,
+            **{f"train/{key}": value for key, value in loss_metrics.items()},
             "train/lrm": lrm,
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
+            "train/input_tok_per_sec": actual_input_tokens / dt,
+            "train/valid_tok_per_sec": global_targets / dt,
+            "train/valid_targets": global_targets,
             "train/mfu": mfu,
             "train/epoch": current_epoch,
             **gradient_log,
         })
+
+    if step - launch_step == args.timing_warmup_steps + 1 or (step - launch_step) % 100 == 0:
+        report_steady_stats()
 
     # The garbage collector spends ~500ms scanning for cycles quite frequently.
     # We manually manage it to avoid these pauses during training.
@@ -2260,6 +2232,9 @@ while True:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very long runs
 
+if train_profiler is not None:
+    train_profiler.close()
+report_steady_stats()
 # print a few more stats
 local_audit = torch.tensor([
     train_packer.input_tokens,
@@ -2332,6 +2307,8 @@ report_sft_timings(step, {"compile_total": compile_timer.seconds})
 record_run_event(
     "finished", step=step, status=stop_status or (
         "early_stopped" if early_stop_state["stopped"] else "complete"),
+    nominal_tokens=processed_input_tokens - launch_input_tokens,
+    attempt_wall_seconds=time.monotonic() - launch_started,
     committed_examples=committed_examples,
     committed_targets=committed_targets, processed_input_tokens=processed_input_tokens,
 )
@@ -2346,26 +2323,6 @@ if ddp:
 if close_status[0] is not None:
     raise RuntimeError(f"Cannot close SFT run record: {close_status[0]}")
 
-if phase_profiler is not None:
-    if ddp:
-        dist.barrier()
-    profile_error = [None]
-    if master_process:
-        try:
-            summary_path = write_phase_summary(
-                args.train_profile_dir,
-                [Path(args.train_profile_dir) / f"rank{rank}" /
-                 f"phases-{run_identity['attempt_id']}.jsonl"
-                 for rank in range(ddp_world_size)],
-                attempt_id=run_identity["attempt_id"],
-            )
-            print0(f"SFT phase profile: {summary_path}")
-        except Exception as error:
-            profile_error[0] = f"{type(error).__name__}: {error}"
-    if ddp:
-        dist.broadcast_object_list(profile_error, src=0)
-    if profile_error[0]:
-        raise RuntimeError(f"SFT phase profile summary failed: {profile_error[0]}")
 
 # cleanup
 if admission_store is not None:
