@@ -131,8 +131,14 @@ class Workspace:
             values = [float(r[a["column"]]) for r in rows]
             if not values or not all(map(math.isfinite, values)):
                 raise ValueError("Expected finite numeric column")
-            return dict(count=len(values), sum=math.fsum(values), mean=statistics.fmean(values),
-                        median=statistics.median(values), min=min(values), max=max(values))
+            result = dict(count=len(values), sum=math.fsum(values), mean=statistics.fmean(values),
+                          median=statistics.median(values), min=min(values), max=max(values))
+            if "operation" in a:
+                op = a["operation"]
+                if op not in ("mean", "median", "sum", "max"):
+                    raise ValueError("Unsupported stats operation")
+                return {op: result[op]}
+            return result
         if tool == "document":
             key = a["id"]
             return page(a, self.documents[key])

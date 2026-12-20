@@ -3,13 +3,43 @@
 from .admission import distill_messages, rlvr_messages
 
 
+def hf_completion_prefix(tokenizer, history):
+    """Use the same non-thinking assistant prefix as Qwen inference."""
+    return tokenizer.apply_chat_template(
+        history, tokenize=True, add_generation_prompt=True, enable_thinking=False,
+    )
+
+
+def _hf_reply(tokenizer, messages):
+    prefix = hf_completion_prefix(tokenizer, messages[:-1])
+    reply = tokenizer.encode(messages[-1]["content"], add_special_tokens=False)
+    if not prefix or not reply or tokenizer.eos_token_id is None:
+        raise ValueError("Expected a chat prefix, reply and EOS token")
+    if set(reply).intersection(tokenizer.all_special_ids):
+        raise ValueError("Unexpected control token in assistant reply")
+    # Keep the complete template (including any prior assistant turns) out
+    # of the loss. Train the final response and its terminator only.
+    ids = prefix + reply + [tokenizer.eos_token_id]
+    return ids, [0] * len(prefix) + [1] * (len(reply) + 1)
+
+
 def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, stride_overlap=0):
     if mode == "cpt":
         content = row["text"]
         if not isinstance(content, str) or not content.strip():
             raise ValueError("text must be a nonempty string")
-        bos = tokenizer.get_bos_token_id()
-        tokens = tokenizer.encode(content)
+        if hasattr(tokenizer, "get_bos_token_id"):
+            bos = tokenizer.get_bos_token_id()
+            tokens = tokenizer.encode(content)
+        else:
+            bos = tokenizer.bos_token_id
+            if bos is None:
+                # Qwen3's tokenizer leaves BOS unset. Its model starts at <|endoftext|>.
+                bos = (tokenizer.convert_tokens_to_ids("<|endoftext|>")
+                       if "<|endoftext|>" in tokenizer.all_special_tokens else tokenizer.eos_token_id)
+            if bos is None:
+                raise ValueError("CPT requires a document boundary token")
+            tokens = tokenizer.encode(content, add_special_tokens=False)
         if overlap is not None:
             overlap.check(tokens, validation)
         if not tokens:
@@ -43,10 +73,14 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
 
     example = []
     for conversation in conversations:
-        ids, mask = tokenizer.render_conversation(conversation)
+        native = hasattr(tokenizer, "render_conversation")
+        if native:
+            ids, mask = tokenizer.render_conversation(conversation)
+        else:
+            ids, mask = _hf_reply(tokenizer, conversation["messages"])
         if len(ids) - 1 > limit:
             raise ValueError(f"conversation exceeds {limit} input tokens")
-        if mode in ("dpo", "rlvr"):
+        if native and mode in ("dpo", "rlvr"):
             # Score the final reply only, even when the prompt includes assistant history.
             begin = len(tokenizer.render_for_completion(conversation))
             mask = [0] * begin + mask[begin:]
