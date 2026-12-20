@@ -212,7 +212,9 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                                and q.dtype == torch.bfloat16 and q.shape[2:] == (8, 64)
                                and k.shape == q.shape and t == 2048 and ids.size(-1) == 64
                                and not torch.are_deterministic_algorithms_enabled())
-                mask = q.new_full((b, t, t), -torch.inf).scatter(-1, ids, bias.detach() if sparse_grad else bias)
+                # Write into the fresh buffer to avoid a second full attention mask.
+                mask = q.new_full((b, t, t), -torch.inf)
+                mask.scatter_(-1, ids, bias.detach() if sparse_grad else bias)
                 if k.size(2) == 1 and getattr(self, "fast_full", True):
                     # Matching head counts permits fused SDPA without copying shared KV.
                     k, v = k.expand_as(q), v.expand_as(q)
@@ -236,7 +238,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             if kv_cache is not None and kv_cache.latent:
                 out = torch.einsum("bthl,hdl->bthd", out, wv)
             outputs.append(out)
-        y = torch.cat(outputs, dim=1).reshape(b, t, width)
+        attended = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
+        y = attended.reshape(b, t, width)
         if hasattr(self, "output_gate"):
             y = y * self.output_gate(x).float().sigmoid().to(y.dtype)
         return self.c_proj(y)
