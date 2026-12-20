@@ -11,6 +11,73 @@ from nanochat.qwen_runtime import Workers, resolve_qwen, training_state
 from scripts.qwen_quant_check import batches, conversations, evaluate
 
 
+@pytest.mark.parametrize("tokens", [[9], [3, 3, 3], [8, 3, 9]])
+def test_hf_teacher_rejected_completion(tokens):
+    from scripts.kd_generate import InvalidAnswer, generate
+
+    def rollout(x, **options):
+        assert options["max_new_tokens"] == 3
+        assert x.tolist() == [[1, 2]]
+        return torch.tensor([[1, 2, *tokens]])
+
+    tok = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: [1, 2],
+                          eos_token_id=9, pad_token_id=None, all_special_ids=[8, 9],
+                          decode=lambda ids: "x" * len(ids))
+    model = SimpleNamespace(device=torch.device("cpu"), generate=rollout,
+                            config=SimpleNamespace(max_position_embeddings=5))
+    counter = {"generated": 7}
+    with pytest.raises(InvalidAnswer, match="unfinished"):
+        generate(model, tok, "test", 32, token_counter=counter)
+    assert counter["generated"] == 7 + len(tokens)
+
+
+def test_qwen_teacher_rejection_retry(tmp_path, monkeypatch):
+    from scripts import kd_generate
+
+    source = tmp_path / "models--Qwen--Qwen3-0.6B" / "snapshots" / "revision"
+    prompts = tmp_path / "prompts.jsonl"
+    output = tmp_path / "result.jsonl"
+    prompts.write_text(json.dumps(dict(prompt="1+2", answer="3", verifier="numeric_last")) + "\n")
+    monkeypatch.setattr(kd_generate, "build_model", lambda *args: (None, None, {"architecture": "qwen"}))
+    argv = ["kd_generate", "--source", str(source), "--source-step", "0",
+            "--prompts", str(prompts), "--output", str(output), "--reject-samples"]
+    monkeypatch.setattr("sys.argv", [*argv, "3"])
+    seeds = []
+
+    def sample(*args, seed, **kwargs):
+        seeds.append(seed)
+        return "1" if seed < 45 else "1+2=3"
+
+    monkeypatch.setattr(kd_generate, "generate", sample)
+    with pytest.raises(ValueError, match="No teacher responses"):
+        kd_generate.main()
+    assert not output.exists()
+    assert seeds == [42, 43, 44]
+    seeds.clear()
+    monkeypatch.setattr("sys.argv", [*argv, "4"])
+    kd_generate.main()
+    assert seeds == [42, 43, 44, 45]
+    assert json.loads(output.read_text()) == dict(prompt="1+2", response="1+2=3",
+                                                teacher="qwen:models--Qwen--Qwen3-0.6B/revision@0")
+
+
+def test_hf_cpt_boundary():
+    from nanochat.training_routes.encoding import encode_row
+
+    tok = SimpleNamespace(bos_token_id=0, eos_token_id=9, all_special_tokens=[],
+                          encode=lambda text, add_special_tokens: [1, 2])
+
+    def first():
+        return next(encode_row({"text": "test"}, "cpt", tok, 4))[0][0][0]
+
+    assert first() == 0
+    tok.bos_token_id = None
+    assert first() == 9
+    tok.eos_token_id = None
+    with pytest.raises(ValueError, match="boundary"):
+        first()
+
+
 @pytest.mark.parametrize("raw", ['[]', '[[]]', '[[" "]]', '[["x"] ["y"]]', '[,["x"]]',
                                  '[["x"],]', '[["x"]', '[["x"]]junk', '[["x"],,["y"]]'])
 def test_bad_dialogues(tmp_path, raw):

@@ -19,7 +19,7 @@ def dpo_margin_loss(policy_gap, reference_gap, beta):
     return -F.logsigmoid(margin), margin.detach()
 
 
-def distillation_loss(student_logits, teacher_logits, targets, temperature, weight):
+def distillation_loss(student_logits, teacher_logits, targets, temperature, weight, *, metrics=None):
     active = targets != -100
     student = student_logits[active].float()
     if student.size(0) == 0:
@@ -33,4 +33,6 @@ def distillation_loss(student_logits, teacher_logits, targets, temperature, weig
         log_target=True,
     ) * temperature**2
     hard_loss = F.cross_entropy(student, targets[active])
+    if metrics is not None:
+        metrics.update(kl=soft_loss.detach() / temperature**2, ce=hard_loss.detach())
     return (1 - weight) * hard_loss + weight * soft_loss

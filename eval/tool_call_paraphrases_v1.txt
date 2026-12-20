@@ -1,0 +1,24 @@
+把 v.csv 的 value 一栏加起来，再除以这一栏的记录数。
+请用 v.csv 里的 score 给我一个算术平均数。
+What is the arithmetic average across the x entries in p.csv?
+p.csv 收录了多条 score，摊到每条是多少？
+把 v.csv 表的 value 排个序，报中间那个数。
+p.csv 的 value 从小到大排列时，正中的记录取什么值？
+Sort the value entries from data.csv and tell me the middle one.
+我想知道 data.csv 内 price 这一栏排序后的正中值。
+把 data.csv 里各行的 x 累加，告诉我最后的数。
+m.csv 记录的所有 value 加在一起是多少？
+Add up every n entry recorded in sales.csv.
+这份 v.csv 的 price 一栏总共记了多少？把各行相加。
+翻一下 data.csv，value 一栏里哪一个数最大？
+a.csv 的 y 数据中有没有一个最高的数字？请给出该数字。
+Which value in sales.csv is the largest of all the entries in the value column?
+请报出 p.csv 里 n 一栏的上限，即实际记录中最大的数。
+tally.csv 里的 cost 数据，按每条记录平均下来是多少？
+按大小整理 u.csv 里的 q 后，位于中央的是哪个数？
+Give me a single total by adding the points entries from market.csv.
+在 rank.csv 的记录中，age 最大的一条是多少？
+把 box.csv 的 qty 数值均摊到各行，每行应得多少？
+line.csv 的 height 按从低到高排好，取正中间的读数。
+How much do the w values in z.csv add up to altogether?
+从 report.csv 所有 counted 记录里挑出数值最高的那一个。

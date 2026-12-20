@@ -27,12 +27,18 @@ class CompressedSparseAttention(nn.Module):
         if self.mode != 2:
             self.index_q = Linear(c, d, bias=False)
 
+    def project(self, x, cos_sin):
+        return apply_rotary_emb(self.c_q(x).unflatten(-1, (self.heads, self.dim)), *cos_sin)
+
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, shared=None):
         b, t, c = x.shape
         stride = t if kv_cache is None and getattr(self, "full_sequence_backend", None) else 64
         d = self.dim
-        q = apply_rotary_emb(self.c_q(x).view(b, t, self.heads, d), *cos_sin)
+        if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
+            q = self.compiled_projection(self, x, cos_sin)
+        else:
+            q = self.project(x, cos_sin)
         if (kv_cache is None and document_mask is None and getattr(self, "full_sequence_backend", None)
                 and getattr(self, "fast_full", True) and t >= 8 and not hasattr(self, "pool")):
             return self._whole(x, q, cos_sin, shared)
@@ -157,15 +163,19 @@ class CompressedSparseAttention(nn.Module):
         if self.mode != 2:
             query = self.index_q(x).float()
             scores = query @ shared["index"].float().transpose(1, 2)
+            select = stable_indices
+            if self.training and getattr(self, "local_4060_kernels", False) and 512 <= n <= 1024:
+                from .ada_train import stable_topk
+                select = stable_topk
             if self.mode == 0:
                 eligible = torch.arange(n, device=x.device) < shared["completed"][:, None]
                 scores = scores.masked_fill(~eligible, -torch.inf)
-                order = stable_indices(scores, 2 * self.budget)
+                order = select(scores, 2 * self.budget)
                 candidates = scores.gather(-1, order).isfinite()
                 shared["candidates"] = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, order, candidates)
             else:
                 scores = scores.masked_fill(~shared["candidates"], -torch.inf)
-                order = stable_indices(scores, self.budget)
+                order = select(scores, self.budget)
             ids = order[..., :self.budget]
             selected = scores.gather(-1, ids)
             valid = selected.isfinite()

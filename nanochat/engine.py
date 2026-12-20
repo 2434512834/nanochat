@@ -361,7 +361,7 @@ class Engine:
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
                        top_k=None, seed=42, *, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
-                       action_logp_observer=None, cache_scope=None, prefix_length=None):
+                       action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -427,11 +427,29 @@ class Engine:
         # Prefill a single prompt. A single candidate reuses this cache for
         # decode; multiple candidates only copy the prompt if they continue.
         m = self.model.config
-        kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
+        kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": getattr(m, "attention_head_dim", m.n_embd // m.n_head), "num_layers": m.n_layer}
         if hasattr(self.model, "kv_cache_layers"):
             kv_model_kwargs["kv_layers"] = self.model.kv_cache_layers()
         if getattr(m, "use_mla", False) or getattr(m, "dsa_mla", False):
             kv_model_kwargs["latent"] = True
+        if speculative:
+            if (num_samples != 1 or temperature != 0 or enable_tools or getattr(self.model, "mtp_layer", None) is None
+                    or any(arg is not None for arg in (prefill_chunk_size, prefill_observer, phase_observer,
+                                                       action_logp_observer, cache_scope, prefix_length))):
+                raise ValueError("Speculative decoding requires one greedy tool-free request, an MTP layer, and ordinary prefill")
+            from nanochat.mtp_decode import verified_tokens
+            cache = KVCache(batch_size=1, seq_len=len(tokens)+max_tokens, device=device, dtype=dtype,
+                            **kv_model_kwargs)
+            for count, token in enumerate(verified_tokens(self.model, tokens, cache, max_tokens), 1):
+                reason = None
+                if stop_on_terminal and token in (assistant_end, bos):
+                    reason = "eos" if token == assistant_end else "bos"
+                elif count == max_tokens:
+                    reason = "length"
+                yield GenerationStep([token], [1], [True], [reason is None], [reason], [count])
+                if reason:
+                    break
+            return
         kv_cache_prefill = KVCache(
             batch_size=1,
             seq_len=len(tokens) + max_tokens - 1 if num_samples == 1 else len(tokens),

@@ -77,9 +77,10 @@ def base_parser():
                         help="Default full FA2. For continuous sequences (--no-independent-documents), "
                              "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
     parser.add_argument("--fa2-chunk-size", type=int, default=256, help="Queries per FA2 segment (default 256)")
-    parser.add_argument("--full-sequence-backend", choices=("torch", "fla"),
-                        help="Opt into whole-sequence recurrent training and full sparse masks. "
-                             "fla requires fla-core and CUDA BF16. Omit to keep the standard execution policy.")
+    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla"),
+                        help="Select standard or whole-sequence execution. Fresh continuous BF16 "
+                             "native hybrid runs on one RTX 4060 use torch or FLA automatically. "
+                             "FLA requires fla-core. Resume inherits the checkpoint policy.")
     add_dataset_path_argument(parser)
     # Runtime
     parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")

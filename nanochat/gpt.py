@@ -30,8 +30,8 @@ from nanochat.dsa import DeepSeekSparseAttention
 from nanochat.gdn import GatedDeltaNet
 from nanochat.qsa import QwenSparseAttention
 from nanochat.model_stats import ModelStats
-from nanochat.residual import DepthMixer, cross_layer
-from nanochat.ngram_embedding import BigramEmbedding
+from nanochat.residual import DepthMixer, StreamGate, cross_layer
+from nanochat.ngram_embedding import BigramEmbedding, LayerNgramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
 from nanochat.attention.fa2_train import packed_offsets
 from nanochat.optim import MuonAdamW
@@ -46,7 +46,7 @@ from nanochat.training_routes.recompute import recompute
 from nanochat.training_routes.chunked_loss import projected_loss
 from nanochat.training_routes.experts import SparseExperts, build_ffn
 from nanochat.training_routes.rotary import scale_frequencies
-from nanochat.training_routes.mtp import auxiliary_loss
+from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
 
 
 def norm(x):
@@ -72,14 +72,20 @@ class MLP(nn.Module):
         if config.ffn_activation not in FFN_ACTIVATIONS:
             raise ValueError(f"Unsupported FFN activation: {config.ffn_activation!r}")
         self.c_fc = Linear(config.n_embd, hidden_dim, bias=False)
-        self.c_gate = Linear(config.n_embd, hidden_dim, bias=False) if config.ffn_activation == "swiglu" else None
+        self.activation = config.ffn_activation
+        self.c_gate = Linear(config.n_embd, hidden_dim, bias=False) if config.ffn_activation in ("swiglu", "situ") else None
         self.c_proj = Linear(hidden_dim, config.n_embd, bias=False)
 
     def forward(self, x):
         value = self.c_fc(x)
         if self.c_gate is None:
             return self.c_proj(F.relu(value).square())
-        return self.c_proj(F.silu(self.c_gate(x)) * value)
+        return self.c_proj(self.gated_product(self.c_gate(x), value))
+
+    def gated_product(self, gate, value):
+        if self.activation == "situ":
+            return (4 * (gate / 4).tanh() * gate.sigmoid()) * (25 * (value / 25).tanh())
+        return F.silu(gate) * value
 
 
 class Block(nn.Module):
@@ -88,6 +94,10 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = attention_class(config, layer_idx)(config, layer_idx)
+        self.ple = (LayerNgramEmbedding(config.ngram_buckets, config.n_embd, config.vocab_size, config.ngram_eos_id)
+                    if config.text_profile == "qwen4" and layer_idx == 1 and config.ngram_buckets else None)
+        self.attn_stream = StreamGate(config.n_embd) if config.text_profile == "qwen4" else None
+        self.mlp_stream = StreamGate(config.n_embd) if self.attn_stream is not None else None
         self.mlp = build_ffn(config, MLP, layer_idx)
         self.mixer = DepthMixer(config, layer_idx) if config.residual_mode != "standard" else None
 
@@ -95,14 +105,32 @@ class Block(nn.Module):
                 document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
         kwargs = {} if shared is None else {"shared": shared}
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
-        x = x + self.attn(normalize(x), cos_sin, window_size, kv_cache,
+        if self.attn_stream is not None:
+            read, gain = self.attn_stream(x)
+        else:
+            read = x
+        attention = self.attn(read if self.attn_stream is not None else normalize(read), cos_sin, window_size, kv_cache,
                           attention_backend, document_mask, _validated_pos=_validated_pos, **kwargs)
+        if self.attn_stream is not None:
+            x = x + gain * attention.unsqueeze(-2)
+            read, gain = self.mlp_stream(x)
+        else:
+            x = x + attention
+            read = x
+        if self.mlp_stream is None:
+            read = normalize(read)
         routed = report_router and isinstance(self.mlp, SparseExperts)
         extra = (True,) if routed else ()
         if self.recompute_mlp and self.training and torch.is_grad_enabled() and kv_cache is None:
-            result = recompute(self.mlp, normalize(x), *extra)
+            result = recompute(self.mlp, read, *extra)
         else:
-            result = self.mlp(normalize(x), *extra)
+            result = self.mlp(read, *extra)
+        if self.mlp_stream is not None:
+            if routed:
+                output, balance, z_loss = result
+                result = gain * output.unsqueeze(-2), balance, z_loss
+            else:
+                result = gain * result.unsqueeze(-2)
         if report_router and not routed:
             return x + result, 0., 0.
         if routed:
@@ -142,6 +170,8 @@ class GPT(ModelStats, nn.Module):
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
+        self.stream_readout = StreamGate(config.n_embd, read_only=True) if config.text_profile == "qwen4" else None
+        self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
@@ -150,7 +180,7 @@ class GPT(ModelStats, nn.Module):
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
         # Smear: mix previous token's embedding into current token (cheap bigram-like info)
-        self.ngram = BigramEmbedding(config.ngram_buckets, config.n_embd) if config.ngram_buckets else None
+        self.ngram = BigramEmbedding(config.ngram_buckets, config.n_embd) if config.ngram_buckets and config.text_profile != "qwen4" else None
         self.smear_gate = Linear(24, 1, bias=False)
         self.smear_lambda = nn.Parameter(torch.zeros(1))
         # Backout: subtract cached mid-layer residual before final norm to remove low-level features
@@ -159,13 +189,12 @@ class GPT(ModelStats, nn.Module):
         else:
             self.backout_layer = (config.n_layer - 1) // 2 if config.n_layer > 1 else None
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1), requires_grad=self.backout_layer is not None)
-        head_dim = config.n_embd // config.n_head
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
         # In the future we can dynamically grow the cache, for now it's fine.
         self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute should be enough, TODO make nicer?
-        head_dim = config.n_embd // config.n_head
+        head_dim = config.attention_head_dim
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
@@ -176,7 +205,7 @@ class GPT(ModelStats, nn.Module):
 
     def configure_attention_backend(self, device, requested=None, *, preflight_batch_size=None, report=None):
         """Bind the runtime backend after model initialization and before compilation."""
-        head_dim = self.config.n_embd // self.config.n_head
+        head_dim = self.config.attention_head_dim
         if any(getattr(self.config, name, None) for name in ("dsa_top_k", "qsa_budget", "attention_variant")):
             if requested not in (None, "auto", "sdpa"):
                 raise ValueError("This attention variant requires --attention-backend auto or sdpa")
@@ -220,12 +249,26 @@ class GPT(ModelStats, nn.Module):
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
         for block in self.transformer.h:
             if isinstance(block.attn, GatedDeltaNet):
+                if block.attn.grouped_values:
+                    block.attn.decay_log_scale.uniform_(0.01, 16).log_()
+                    block.attn.decay_bias.fill_(1)
+                    block.attn.output_scale.fill_(1)
                 torch.nn.init.uniform_(block.attn.taps, -0.5, 0.5)
+            if getattr(block.attn, "reference_selection", False):
+                torch.nn.init.ones_(block.attn.attention_q_scale)
+                torch.nn.init.ones_(block.attn.attention_k_scale)
+                torch.nn.init.ones_(block.attn.query_scale)
+                torch.nn.init.ones_(block.attn.key_scale)
             for projection in block.attn.children():
                 if projection is not block.attn.c_proj:
                     bound = (3 / projection.in_features) ** 0.5
                     torch.nn.init.uniform_(projection.weight, -bound, bound)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
+            if block.ple is not None:
+                block.ple.reset_parameters()
+            for stream in (block.attn_stream, block.mlp_stream):
+                if stream is not None:
+                    stream.reset_parameters()
             if block.mixer is not None:
                 block.mixer.reset_parameters()
             if isinstance(block.mlp, SparseExperts):
@@ -236,6 +279,13 @@ class GPT(ModelStats, nn.Module):
                     if mlp.c_gate is not None:
                         torch.nn.init.uniform_(mlp.c_gate.weight, -s * 0.4, s * 0.4)
                     torch.nn.init.zeros_(mlp.c_proj.weight)
+
+        if self.stream_readout is not None:
+            self.stream_readout.reset_parameters()
+        if self.mtp_layer is not None:
+            for module in self.mtp_layer.modules():
+                if isinstance(module, nn.Linear):
+                    module.reset_parameters()
 
         # Per-layer scalars
         # Per-layer resid init: stronger residual at early layers, weaker at deep layers
@@ -263,7 +313,7 @@ class GPT(ModelStats, nn.Module):
 
     def init_rotary_embeddings(self):
         """Rebuild the non-persistent RoPE buffers on the embedding device."""
-        head_dim = self.config.n_embd // self.config.n_head
+        head_dim = self.config.attention_head_dim
         self.cos, self.sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None):
@@ -273,7 +323,12 @@ class GPT(ModelStats, nn.Module):
             device = self.transformer.wte.weight.device
         # stride the channels
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
-        inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        if self.config.text_profile == "qwen4":
+            base = 10_000_000
+            rotary_width = self.config.qsa_rope_dim or max(2, 2 * (head_dim // 8))
+        else:
+            rotary_width = head_dim
+        inv_freq = 1.0 / (base ** (channel_range / rotary_width))
         inv_freq = scale_frequencies(inv_freq, channel_range, head_dim, self.config)
         # stride the time steps
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
@@ -319,8 +374,15 @@ class GPT(ModelStats, nn.Module):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
-        embedding_params = list(self.transformer.wte.parameters())
+        layer_tables = [p for block in self.transformer.h if block.ple is not None
+                        for p in block.ple.lookup.parameters()]
+        table_set = set(layer_tables)
+        matrix_params = [p for p in self.transformer.h.parameters() if p not in table_set]
+        if self.stream_readout is not None:
+            matrix_params.extend(self.stream_readout.parameters())
+        if self.mtp_layer is not None:
+            matrix_params.extend(self.mtp_layer.parameters())
+        embedding_params = list(self.transformer.wte.parameters()) + layer_tables
         if self.ngram is not None:
             embedding_params.append(self.ngram.weight)
         lm_head_params = list(self.lm_head.parameters())
@@ -492,7 +554,7 @@ class GPT(ModelStats, nn.Module):
         assert self.cos.dtype == self.compute_dtype, f"Rotary embeddings must be in {self.compute_dtype}, got {self.cos.dtype}"
         attention_backend = self._attention_backend
         if attention_backend is None:
-            head_dim = self.config.n_embd // self.config.n_head
+            head_dim = self.config.attention_head_dim
             sparse = self.config.dsa_top_k is not None or self.config.qsa_budget is not None
             requested = "sdpa" if sparse or self.config.attention_variant else None
             attention_backend = resolve_attention_backend(idx.device, self.cos.dtype, head_dim, requested)
@@ -506,7 +568,7 @@ class GPT(ModelStats, nn.Module):
                               if self.config.qsa_budget is not None or isinstance(block.attn, GatedDeltaNet)
                               or (self.config.dsa_mla and not block.attn.reuse)):
                     raise ValueError("Missing hybrid attention cache state")
-            head_dim = self.config.n_embd // self.config.n_head
+            head_dim = self.config.attention_head_dim
             if kv_cache.latent and not (self.config.use_mla or self.config.dsa_mla):
                 raise ValueError("Latent cache requires MLA")
             if (kv_cache.n_layers != self.config.n_layer or kv_cache.batch_size != B
@@ -579,6 +641,8 @@ class GPT(ModelStats, nn.Module):
             x = x_smear
 
         # Forward the trunk of the Transformer
+        if self.config.text_profile == "qwen4":
+            x = x.unsqueeze(-2).expand(-1, -1, 4, -1)
         x0 = x  # save initial normalized embedding for x0 residual
         x_backout = None
         penalties = 0
@@ -586,6 +650,11 @@ class GPT(ModelStats, nn.Module):
         span = self.config.residual_span
         shared = {} if self.config.attention_variant in SHARED or self.config.dsa_index_pattern else None
         for i, block in enumerate(self.transformer.h):
+            if block.ple is not None:
+                cached = kv_cache.hybrid[-1] if kv_cache is not None and T0 else None
+                x, ple_state = block.ple(x, idx, starts if document_ids is not None else None, cached)
+                if kv_cache is not None:
+                    kv_cache.pending_hybrid[-1] = ple_state
             if span and i % span == 0:
                 start_residual = x
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
@@ -612,6 +681,8 @@ class GPT(ModelStats, nn.Module):
         if logits_mode != 'none':
             if x_backout is not None:
                 x = x - self.backout_lambda.to(x.dtype) * x_backout
+            if self.config.text_profile == "qwen4":
+                x = self.stream_readout(x)
             x = normalize(x)
             if logits_mode == 'last':
                 x = x[:, -1:, :]
@@ -640,7 +711,7 @@ class GPT(ModelStats, nn.Module):
             if report_router:
                 primary = primary + penalties * targets.ne(-1).sum() / (self.config.n_layer - self.config.first_dense_layers)
             if mtp_depth:
-                primary = primary + mtp_weight * auxiliary_loss(self, x, targets, mtp_depth, mtp_bos)
+                primary = primary + mtp_weight * auxiliary_loss(self, x, targets, mtp_depth, mtp_bos, document_ids)
             return primary
 
         if sparse_lm_head_capacity is not None:

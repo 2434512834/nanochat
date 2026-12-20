@@ -3,7 +3,13 @@ import torch
 import torch.nn.functional as F
 
 
-def chunk_delta(raw, log_decay, beta, state, history, keep, taps):
+def normalize_key(value, additive_eps=False):
+    if additive_eps:
+        return value * torch.rsqrt(value.square().sum(dim=-1, keepdim=True) + 1e-6)
+    return F.normalize(value, dim=-1)
+
+
+def chunk_delta(raw, log_decay, beta, state, history, keep, taps, additive_eps=False):
     b, t, updates, heads = beta.shape
     dim = state.size(-1)
     # Apply the same four convolution taps to all tokens, excluding earlier documents.
@@ -17,8 +23,8 @@ def chunk_delta(raw, log_decay, beta, state, history, keep, taps):
     history = windows[:, -1, :, 1:].transpose(1, 2).contiguous()
     # GDP has multiple writes at each position and reads after the last write.
     features = filtered.float().view(b, t, 1 + 2 * updates, heads, dim)
-    q = F.normalize(features[:, :, 0], dim=-1) * dim ** -0.5
-    k = F.normalize(features[:, :, 1::2], dim=-1)
+    q = normalize_key(features[:, :, 0], additive_eps) * dim ** -0.5
+    k = normalize_key(features[:, :, 1::2], additive_eps)
     v = features[:, :, 2::2]
     width = 16 if updates > 1 or log_decay.size(-1) > 1 else 32
     # Process a short final block without introducing synthetic recurrent updates.

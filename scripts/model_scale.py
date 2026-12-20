@@ -6,16 +6,18 @@ from nanochat.attention import BUDGETED, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.training_config import head_layout, flops_budget_steps
-from nanochat.training_routes.architecture import DEFAULTS
+from nanochat.training_routes.architecture import profile_attention, DEFAULTS
 from scripts.training_cli import GQA_KV_HEADS, DEFAULT_TRAIN_ATTENTION
 
 
 def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
-    extensions = {key: getattr(args, key) for key in DEFAULTS}
+    extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
+    if extensions["text_profile"] == "qwen4" and (getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0)):
+        extensions["mtp_attention"] = True
     if aspect_ratio is not None and attention == "mha":
-        for name in ("dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
+        for name in ("qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
                      "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
             extensions[name] = DEFAULTS[name]
@@ -51,8 +53,8 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
 def preview_model(args, vocab_size, dtype):
     from copy import copy
     args = copy(args)
-    attention = args.attention or DEFAULT_TRAIN_ATTENTION
-    args.ffn_activation = args.ffn_activation or "relu2"
+    attention = args.attention or profile_attention(getattr(args, "text_profile", "native"), DEFAULT_TRAIN_ATTENTION)
+    args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(getattr(args, "text_profile", "native"), "relu2")
     args.embedding_precision = args.embedding_precision or "A"
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
     args.ffn_expansion = 4. if args.ffn_expansion is None else args.ffn_expansion

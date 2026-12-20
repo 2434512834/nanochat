@@ -23,7 +23,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
         torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
         flash_attn_version=_version("flash-attn"), kernels_version=_version("kernels"),
         batch_size=batch_size, sequence_len=config.sequence_len, n_head=config.n_head,
-        n_kv_head=config.n_kv_head, head_dim=config.n_embd // config.n_head,
+        n_kv_head=config.n_kv_head, head_dim=config.attention_head_dim,
         windows=[list(w) for w in model.window_sizes], independent_documents=independent,
         stage="设备检测", checks=[],
     )

@@ -134,7 +134,10 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                 ik = torch.cat((kv_cache.hybrid[self.layer_idx][0], new_index), 1) if offset else new_index
                 kv_cache.pending_hybrid[self.layer_idx] = (ik,)
         else:
-            q, k, v = self.project(x, cos_sin)
+            if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
+                q, k, v = self.compiled_projection(self, x, cos_sin)
+            else:
+                q, k, v = self.project(x, cos_sin)
         if kv_cache is not None and not kv_cache.latent:
             offset = kv_cache.get_pos() if _validated_pos is None else _validated_pos
             kc, vc = kv_cache.get_layer_cache(self.layer_idx)
@@ -204,13 +207,22 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                     outputs.append(IndexedMQA.apply(q.contiguous(), k.contiguous(), v.contiguous(),
                                                     ids.contiguous(), bias.to(q.dtype).contiguous()))
                     continue
-                mask = q.new_full((b, t, t), -torch.inf).scatter(-1, ids, bias.to(q.dtype))
+                bias = bias.to(q.dtype)
+                sparse_grad = (self.training and bias.requires_grad and getattr(self, "local_4060_kernels", False)
+                               and q.dtype == torch.bfloat16 and q.shape[2:] == (8, 64)
+                               and k.shape == q.shape and t == 2048 and ids.size(-1) == 64
+                               and not torch.are_deterministic_algorithms_enabled())
+                mask = q.new_full((b, t, t), -torch.inf).scatter(-1, ids, bias.detach() if sparse_grad else bias)
                 if k.size(2) == 1 and getattr(self, "fast_full", True):
                     # Matching head counts permits fused SDPA without copying shared KV.
                     k, v = k.expand_as(q), v.expand_as(q)
                 out = F.scaled_dot_product_attention(
                     q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                     attn_mask=mask[:, None]).transpose(1, 2)
+                if sparse_grad:
+                    from .ada_train import SelectedBiasGradient
+                    out = SelectedBiasGradient.apply(out, q.contiguous(), k.contiguous(), v.contiguous(),
+                                                     ids.contiguous(), bias.contiguous())
             elif shared is None:
                 out = attend(q[:, start:stop], k[:, :end], v[:, :end], iq[:, start:stop], ik[:, :end], weights[:, start:stop], visible)
             else:

@@ -33,13 +33,40 @@ def score_answers(answers):
                 sum_last_number=last_number, rows=rows)
 
 
+def guarded_kd_rate(row, averages, lr, warmup, *, same_source=False):
+    """Use the same reduced metrics on all ranks before committing an update."""
+    if not all(math.isfinite(row[k]) for k in ("loss", "norm", "kl", "ce")):
+        raise FloatingPointError(f"Non-finite KD metrics at step {row['step']}")
+    for key, floor in (("loss", .01), ("norm", 1.)):
+        if key in averages and row[key] > 10 * max(floor, averages[key]):
+            raise FloatingPointError(f"KD {key} spike at step {row['step']}")
+    if same_source:
+        lr = min(lr, 1e-6)
+    else:
+        lr = min(lr, 1e-6 * max(1., row["kl"] / .01))
+    return lr * min(1., row["step"] / max(1, warmup))
+
+
+def memory_growth(samples, tolerance=8 << 20):
+    """Flag retained allocations and allocator fragmentation separately."""
+    if len(samples) < 2:
+        raise ValueError("Need at least two memory samples")
+    return {key: samples[-1][key] - samples[0][key]
+            for key in ("allocated", "inactive_split", "reserved")
+            if samples[-1][key] - samples[0][key] > tolerance}
+
+
 def training_metrics(path, steps):
     rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
     if len(rows) != steps or not rows:
         raise ValueError(f"Expected {steps} training steps, got {len(rows)}")
+    mean_norm = rows[0]["norm"]
     for i, row in enumerate(rows, 1):
-        if row["step"] != i or not all(math.isfinite(row[k]) for k in ("loss", "norm")):
+        if row["step"] != i or row["norm"] <= 0 or not all(math.isfinite(row[k]) for k in ("loss", "norm")):
             raise ValueError(f"Invalid metrics at step {i}")
+        if i > 10 and row["norm"] > 10 * max(1., mean_norm):
+            raise ValueError(f"Gradient spike at step {i}")
+        mean_norm = .95 * mean_norm + .05 * row["norm"]
     return rows
 
 

@@ -36,7 +36,7 @@ def attention_class(config, layer_idx):
     if variant == "gdp+sparse-mqa":
         return SparseMQA if layer_idx % 4 == 3 else GatedDeltaProduct
     if variant in ("kda+dsa", "kda+gated-mla"):
-        if layer_idx % 4 != 3:
+        if layer_idx % 4 != 3 and not (config.text_profile == "kimi-pro" and layer_idx == config.n_layer - 1):
             return KimiDeltaAttention
         return GatedDSA if variant == "kda+dsa" else GatedMLA
 

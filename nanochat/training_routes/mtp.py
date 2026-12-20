@@ -4,6 +4,34 @@ import torch.nn.functional as F
 from .chunked_loss import projected_loss
 
 
+class PredictionLayer(torch.nn.Module):
+    """Causal auxiliary decoder with a shared vocabulary and dedicated projections."""
+
+    def __init__(self, config, make_ffn):
+        super().__init__()
+        from nanochat.attention_common import Linear
+        width = config.n_embd
+        self.heads = config.n_head
+        self.input = Linear(2 * width, width, bias=False)
+        self.qkv = Linear(width, 3 * width, bias=False)
+        self.output = Linear(width, width, bias=False)
+        self.ffn = make_ffn(config)
+
+    def forward(self, states, teacher, segments, cos, sin):
+        from nanochat.attention_common import apply_rotary_emb
+        shape = (states.size(-1),)
+        x = self.input(torch.cat((F.rms_norm(states, shape), F.rms_norm(teacher, shape)), -1))
+        q, k, v = (part.unflatten(-1, (self.heads, -1)) for part in self.qkv(x).chunk(3, -1))
+        rotary = q.size(-1) // 2
+        q = apply_rotary_emb(q, cos[..., :rotary], sin[..., :rotary])
+        k = apply_rotary_emb(k, cos[..., :rotary], sin[..., :rotary])
+        causal = (segments[:, :, None] == segments[:, None, :]).tril()
+        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
+                                             v.transpose(1, 2), attn_mask=causal[:, None])
+        x = x + self.output(out.transpose(1, 2).reshape_as(x))
+        return F.rms_norm(x + self.ffn(F.rms_norm(x, shape)), shape)
+
+
 def resolve_depth(enabled, depth, *, explicit=False, resume=False):
     """Legacy positive depths enable MTP. Never silently change a resumed objective."""
     if enabled is True and not explicit and not resume:
@@ -22,13 +50,22 @@ def future_labels(labels, depth, bos):
         yield future.masked_fill(~valid, -1)
 
 
-def auxiliary_loss(model, states, labels, depth, bos):
+def auxiliary_loss(model, states, labels, depth, bos, document_ids=None):
     total = 0
     for offset, targets in enumerate(future_labels(labels, depth, bos), start=1):
         previous = labels[:, offset - 1:-1].clamp_min(0)
         teacher = model.transformer.wte(previous).to(states.dtype)
-        hidden = F.rms_norm(states[:, :-1] + teacher, (states.size(-1),))
-        states = F.rms_norm(hidden + model.transformer.h[-1].mlp(hidden), (states.size(-1),))
+        if model.mtp_layer is not None:
+            if document_ids is None:
+                segments = labels.eq(bos).long().cumsum(1)
+            else:
+                segments = document_ids
+                targets = targets.masked_fill(segments[:, :-offset] != segments[:, offset:], -1)
+            n = teacher.size(1)
+            states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n])
+        else:
+            hidden = F.rms_norm(states[:, :-1] + teacher, (states.size(-1),))
+            states = F.rms_norm(hidden + model.transformer.h[-1].mlp(hidden), (states.size(-1),))
         size = model.loss_chunk_size or targets.numel()
         total = total + projected_loss(model._project_logits, states, targets, size, "sum",
                                        loss_fn=model._training_loss)

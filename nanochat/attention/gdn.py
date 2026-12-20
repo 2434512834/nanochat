@@ -5,7 +5,7 @@ import torch.nn.functional as F
 
 from nanochat.attention_common import Linear
 from nanochat.training_routes.recompute import recompute
-from .delta_chunk import chunk_delta
+from .delta_chunk import chunk_delta, normalize_key
 
 
 class GatedDeltaNet(nn.Module):
@@ -21,29 +21,53 @@ class GatedDeltaNet(nn.Module):
         self.layer_idx = layer_idx
         c, h = config.n_embd, config.n_head
         self.heads, self.dim = h, c // h
-        channels = (1 + 2 * self.updates) * c
+        self.grouped_values = config.text_profile == "qwen4"
+        if self.grouped_values:
+            self.heads = 2 * h
+            self.decay_log_scale = nn.Parameter(torch.zeros(1, self.heads))
+            self.decay_bias = nn.Parameter(torch.ones(1, self.heads))
+            self.output_scale = nn.Parameter(torch.ones(1, self.dim))
+        self.value_width = self.heads * self.dim
+        channels = 4 * c if self.grouped_values else (1 + 2 * self.updates) * c
         self.qkv = Linear(c, channels, bias=False)
         # Each row stores the four temporal taps for one Q/K/V channel.
         self.taps = nn.Parameter(torch.empty(channels, 4))
-        self.rates = Linear(c, (c if self.channel_decay else h) + h * self.updates, bias=False)
-        self.gate = Linear(c, c, bias=False)
-        self.c_proj = Linear(c, c, bias=False)
+        self.rates = Linear(c, (c if self.channel_decay else self.heads) + self.heads * self.updates, bias=False)
+        self.gate = Linear(c, self.value_width, bias=False)
+        self.c_proj = Linear(self.value_width, c, bias=False)
 
-    # Avoid unrolling an entire context into a single compiled graph.
+    def _expand_keys(self, tensor):
+        q, k, v = tensor.split((self.value_width // 2, self.value_width // 2, self.value_width), dim=-1)
+        def repeat_heads(x):
+            return x.unflatten(-1, (-1, self.dim)).repeat_interleave(2, dim=-2).flatten(-2)
+        return torch.cat((repeat_heads(q), repeat_heads(k), v), -1)
+
+    def project_inputs(self, x):
+        b, t, c = x.shape
+        h = self.heads
+        raw, rates = self.qkv(x), self.rates(x)
+        taps = self.taps
+        if self.grouped_values:
+            raw = self._expand_keys(raw)
+            taps = self._expand_keys(taps.T).T.contiguous()
+        decay, beta = rates.float().split((c if self.channel_decay else h, h * self.updates), -1)
+        log_decay = -F.softplus(decay).reshape(b, t, h, -1)
+        if self.grouped_values:
+            log_decay = (-self.decay_log_scale.exp() * F.softplus(decay.float() + self.decay_bias)).unsqueeze(-1)
+        beta = beta.sigmoid().reshape(b, t, self.updates, h)
+        return raw, taps, log_decay, beta
+
+    # Compile the projection separately from recurrent execution.
     @torch.compiler.disable
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None):
         b, t, c = x.shape
         h, d = self.heads, self.dim
-        if kv_cache is not None and _validated_pos:
-            state, history = kv_cache.hybrid[self.layer_idx]
+        fused_scan = self.full_sequence_backend == "fla" and kv_cache is None and x.is_cuda and t >= 8
+        if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
+            raw, taps, log_decay, beta = self.compiled_projection(self, x)
         else:
-            state = x.new_zeros(b, h, d, d, dtype=torch.float32)
-            history = x.new_zeros(b, 3, self.taps.size(0))
-        raw = self.qkv(x)
-        decay, beta = self.rates(x).float().split((c if self.channel_decay else h, h * self.updates), -1)
-        log_decay = -F.softplus(decay).reshape(b, t, h, -1)
-        beta = beta.sigmoid().reshape(b, t, self.updates, h)
+            raw, taps, log_decay, beta = self.project_inputs(x)
         keep = None
         if document_mask is not None:
             if isinstance(document_mask, tuple):
@@ -52,14 +76,22 @@ class GatedDeltaNet(nn.Module):
             else:
                 same = document_mask[:, 0].diagonal(offset=-1, dim1=1, dim2=2)
             keep = F.pad(same, (1, 0), value=True)
-        if self.full_sequence_backend == "fla" and kv_cache is None and x.is_cuda and t >= 8:
+        if fused_scan:
             from .fla_train import fla_delta
-            if getattr(self, "fast_full", True):
-                y = fla_delta(raw, log_decay, beta, self.taps, keep, output_gate=self.gate(x))
-                return self.c_proj(y.reshape(b, t, c))
-            y = fla_delta(raw, log_decay, beta, self.taps, keep)
+            if getattr(self, "fast_full", True) and not self.grouped_values:
+                y = fla_delta(raw, log_decay, beta, taps, keep,
+                              output_gate=self.gate(x),
+                              save_product=(self.training and getattr(self, "local_4060_kernels", False)
+                                            and b == 2 and t in (512, 2048) and h == 8 and d == 64))
+                return self.c_proj(y.reshape(b, t, self.value_width))
+            y = fla_delta(raw, log_decay, beta, taps, keep)
             y = F.rms_norm(y, (d,), eps=1e-6)
-            return self.c_proj(y.to(x.dtype).reshape(b, t, c) * F.silu(self.gate(x)))
+            return self._output(y, x)
+        if kv_cache is not None and _validated_pos:
+            state, history = kv_cache.hybrid[self.layer_idx]
+        else:
+            state = x.new_zeros(b, h, d, d, dtype=torch.float32)
+            history = x.new_zeros(b, 3, 3 * self.value_width if self.grouped_values else self.taps.size(0))
         # Keep the one-token recurrence for decode. On CPU the block solve
         # amortizes its launch cost on long chunks with modest thread counts.
         parallel = self.parallel_stride is not None and (
@@ -74,8 +106,9 @@ class GatedDeltaNet(nn.Module):
             sl = slice(start, start + stride)
             args = (raw[:, sl], decay[:, sl], beta[:, sl], state, history,
                     None if keep is None else keep[:, sl])
-            if parallel:
-                args += (self.taps,)
+            args += (taps,)
+            if parallel and self.grouped_values:
+                args += (True,)
             if self.checkpoint_scan and self.training and torch.is_grad_enabled() and kv_cache is None:
                 result = recompute(scan, *args)
             else:
@@ -85,12 +118,20 @@ class GatedDeltaNet(nn.Module):
         if kv_cache is not None:
             kv_cache.pending_hybrid[self.layer_idx] = (state, history)
         y = F.rms_norm(torch.cat(chunks, 1), (d,), eps=1e-6)
-        return self.c_proj(y.to(x.dtype).reshape(b, t, c) * F.silu(self.gate(x)))
+        return self._output(y, x)
 
-    def _scan(self, raw, decay, beta, state, history, keep):
+    def _output(self, normalized, x):
+        if self.grouped_values:
+            normalized = normalized * self.output_scale
+            gate = self.gate(x).sigmoid()
+        else:
+            gate = F.silu(self.gate(x))
+        return self.c_proj(normalized.to(x.dtype).flatten(-2) * gate)
+
+    def _scan(self, raw, decay, beta, state, history, keep, taps=None):
         b, t, _ = raw.shape
         h, d = self.heads, self.dim
-        taps = self.taps.to(raw.dtype)
+        taps = (self.taps if taps is None else taps).to(raw.dtype)
         outputs = []
         for i in range(t):
             if keep is not None:
@@ -101,10 +142,10 @@ class GatedDeltaNet(nn.Module):
             filtered = F.silu((frames * taps.T).sum(1))
             features = filtered.float().view(b, 1 + 2 * self.updates, h, d)
             q = features[:, 0]
-            q = F.normalize(q, dim=-1) * d ** -0.5
+            q = normalize_key(q, self.grouped_values) * d ** -0.5
             state = state * decay[:, i].unsqueeze(-1)
             for j in range(self.updates):
-                k = F.normalize(features[:, 1 + 2 * j], dim=-1)
+                k = normalize_key(features[:, 1 + 2 * j], self.grouped_values)
                 v = features[:, 2 + 2 * j]
                 error = v - (k.unsqueeze(-2) @ state).squeeze(-2)
                 delta = beta[:, i, j, :, None] * error

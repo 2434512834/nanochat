@@ -104,5 +104,5 @@ def grouped_dispatch(experts, tokens, counts, fused=False, tile=None):
             else:
                 hidden = torch.relu(value).square()
         else:
-            hidden = torch.nn.functional.silu(project(tokens, "c_gate")) * value
+            hidden = experts[0].gated_product(project(tokens, "c_gate"), value)
         return project(hidden, "c_proj")

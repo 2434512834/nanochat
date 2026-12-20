@@ -30,13 +30,23 @@ def report(output, stages):
         row.pop("rows")
         quality[path.stem[8:]] = row
     for row in quality.values():
+        row["warnings"] = []
+        reference = quality.get("bf16-none")
+        if reference and (row["data_hash"], row["revision"]) == (reference["data_hash"], reference["revision"]):
+            if row["correct"] < reference["correct"]:
+                row["warnings"].append("答对题数低于 BF16")
+            if row["test_ppl"] > reference["test_ppl"]:
+                row["warnings"].append("PPL 高于 BF16")
         base = quality.get(row["mode"] + "-none")
         if row["policy"] == "none" or not base:
             continue
         if (row["data_hash"], row["revision"]) == (base["data_hash"], base["revision"]):
             row["delta"] = {k: row[k] - base[k] for k in ("correct", "test_ppl", "allocated_bytes")}
+            if row["delta"]["correct"] < 0 or row["delta"]["test_ppl"] > 0:
+                row["warnings"].append("相对未保护配置存在指标退化")
     diagnostics = {}
-    for path in [*sorted(output.glob("cache-*.json")), output / "grpo.json", output / "stress.json",
+    for path in [*sorted(output.glob("cache-*.json")), *sorted(output.glob("layers-*.json")),
+                 *sorted(output.glob("kd-*.json")), output / "grpo.json", output / "stress.json",
                  output / "retrieval.json"]:
         if path.exists():
             diagnostics[path.stem] = json.loads(path.read_text(encoding="utf-8"))
@@ -65,6 +75,8 @@ def report(output, stages):
                          f"{row['test_ppl']:.2f}|{row['allocated_bytes']/2**20:.1f}|")
         lines.append("")
         for tag, row in quality.items():
+            if row["warnings"]:
+                lines.append(f"- {tag} 提醒，" + "，".join(row["warnings"]) + "。")
             if "delta" in row:
                 diff = row["delta"]
                 lines.append(f"- {tag} 对比同精度原配置，答对题数 {diff['correct']:+d}，"
@@ -80,7 +92,16 @@ def report(output, stages):
         samples = stress["samples"]
         delta = samples[-1]["allocated"] - samples[0]["allocated"]
         lines.append(f"\n连续请求 {stress['requests']} 次，首尾已分配显存差 {delta} 字节。")
+        if stress.get("growth"):
+            lines.append(f"显存增长超过 8 MiB 的指标及增长字节数 {stress['growth']}。")
     for tag, data in diagnostics.items():
+        if tag.startswith("layers-"):
+            a, b = data["none"], data["auto"]
+            lines.append(f"\n{tag} 自动保护前后，逐层相对误差中位数 {a['error']:.2%} → {b['error']:.2%}，"
+                         f"隐藏状态梯度余弦中位数 {a['cosine']:.3f} → {b['cosine']:.3f}。")
+        if tag.startswith("kd-") and data:
+            lines.append(f"\n{tag} 完成 {len(data)} 次更新，末步 KL {data[-1]['kl']:.5f}，"
+                         f"学习率 {data[-1]['lr']:.2g}。")
         if tag.startswith("cache-"):
             lines.append(f"\n{tag} 的批量首选 token 变化 {data['batch_changes']}/64，"
                          f"静态与动态生成一致性 {data['same_dynamic']}。")

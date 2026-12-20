@@ -15,18 +15,48 @@ class QwenSparseAttention(CausalSelfAttention):
         self.budget = config.qsa_budget
         self.multiscale = config.qsa_multiscale
         self.adaptive = config.qsa_adaptive
-        self.index_dim = config.qsa_index_dim or self.head_dim
-        self.rotary_dim = config.qsa_rope_dim or self.head_dim
+        self.index_dim = config.qsa_index_dim or (self.head_dim // 2 if config.text_profile == "qwen4" else self.head_dim)
+        self.rotary_dim = config.qsa_rope_dim or (max(2, 2 * (self.head_dim // 8)) if config.text_profile == "qwen4" else self.head_dim)
         self.index_heads = min(4, self.n_head)
         self.index_q = Linear(self.n_embd, self.index_heads * self.index_dim, bias=False)
         self.index_k = Linear(self.n_embd, self.index_dim, bias=False)
-        self.gate = Linear(self.n_embd, self.n_embd, bias=False)
+        self.gate = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
+        self.upstream_ties = config.qsa_tie_policy == "upstream"
+        self.reference_selection = config.text_profile == "qwen4"
+        if self.reference_selection:
+            self.attention_q_scale = torch.nn.Parameter(torch.ones(1, self.head_dim))
+            self.attention_k_scale = torch.nn.Parameter(torch.ones(1, self.head_dim))
+            self.query_scale = torch.nn.Parameter(torch.ones(1, self.index_dim))
+            self.key_scale = torch.nn.Parameter(torch.ones(1, self.index_dim))
+
+    def _rotate(self, x, cos, sin):
+        if not self.reference_selection:
+            return apply_rotary_emb(x, cos, sin)
+        dim = min(self.rotary_dim, x.size(-1))
+        head = apply_rotary_emb(x[..., :dim], cos[..., :dim // 2], -sin[..., :dim // 2])
+        return torch.cat((head, x[..., dim:]), -1)
+
+    def project(self, x, cos_sin):
+        if not self.reference_selection:
+            return super().project(x, cos_sin)
+        q = self.c_q(x).unflatten(-1, (self.n_head, self.head_dim))
+        k = self.c_k(x).unflatten(-1, (self.n_kv_head, self.head_dim))
+        v = self.c_v(x).unflatten(-1, (self.n_kv_head, self.head_dim))
+        q = (F.rms_norm(q.float(), (self.head_dim,), eps=1e-6) * self.attention_q_scale).to(x.dtype)
+        k = (F.rms_norm(k.float(), (self.head_dim,), eps=1e-6) * self.attention_k_scale).to(x.dtype)
+        return self._rotate(q, *cos_sin), self._rotate(k, *cos_sin), v
+
+    def _index_norm(self, x, query=False):
+        if self.reference_selection:
+            weight = self.query_scale if query else self.key_scale
+            return (F.rms_norm(x.float(), (self.index_dim,), eps=1e-6) * weight).to(x.dtype)
+        return F.rms_norm(x, (self.index_dim,))
 
     def _mask(self, iq, ik, cos, sin, document_mask, *, compact=False, chunk_size=64):
         b, s, d = ik.shape
         t = iq.size(1)
         pos = torch.arange(s, device=iq.device)
-        if (not compact and document_mask is None and s == t and s % self.group == 0
+        if (not compact and document_mask is None and s == t and s <= 2 * self.budget and s % self.group == 0
                 and getattr(self, "full_sequence_backend", None) and getattr(self, "fast_full", True)):
             return self._aligned_mask(iq, ik, cos, sin, pos)
         if document_mask is None:
@@ -48,7 +78,7 @@ class QwenSparseAttention(CausalSelfAttention):
             1, groups, pos.expand(b, s), reduce="amin")
         rows = torch.arange(b, device=iq.device)[:, None]
         idx = first.clamp_max(s - 1)
-        keys = apply_rotary_emb(F.rms_norm(pooled, (d,)).unsqueeze(2),
+        keys = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                 cos[rows, idx], sin[rows, idx]).squeeze(2)
         tail = starts[:, -t:] + ((local[:, -t:] + 1) // self.group) * self.group
         if compact:
@@ -62,6 +92,9 @@ class QwenSparseAttention(CausalSelfAttention):
                     parts.append(self._select_compact(*args))
             return parts
         scores, chosen = self._rank(iq, keys, first, starts[:, -t:], tail)
+        if (document_mask is None and s == t and s > 2 * self.budget and s % self.group == 0
+                and getattr(self, "full_sequence_backend", None) and getattr(self, "fast_full", True)):
+            return self._group_mask(iq, scores, chosen, tail, pos)
         selected = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, chosen, True) & scores.isfinite()
         token_groups = groups[:, None].expand(b, t, s)
         unfinished = (pos >= tail.unsqueeze(-1)) & (pos <= pos[-t:, None])
@@ -96,7 +129,7 @@ class QwenSparseAttention(CausalSelfAttention):
         complete = ik.size(1) // self.group * self.group
         if complete:
             pooled = ik[:, :complete].reshape(ik.size(0), -1, self.group, self.index_dim).mean(2)
-            new = apply_rotary_emb(F.rms_norm(pooled, (self.index_dim,)).unsqueeze(2),
+            new = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                    cos[:, :complete:self.group], sin[:, :complete:self.group])
             keys = torch.cat((keys, new.squeeze(2)), 1)
         cache.pending_hybrid[self.layer_idx] = (keys, ik[:, complete:].clone(),
@@ -117,16 +150,19 @@ class QwenSparseAttention(CausalSelfAttention):
         b, t, d = ik.shape
         n = t // self.group
         pooled = ik.view(b, n, self.group, d).float().mean(2).to(ik.dtype)
-        keys = apply_rotary_emb(F.rms_norm(pooled, (d,)).unsqueeze(2),
+        keys = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                 cos[:, ::self.group], sin[:, ::self.group]).squeeze(2)
         first = pos[::self.group].unsqueeze(0)
         tail = ((pos + 1) // self.group * self.group).unsqueeze(0)
         scores, ids = self._rank(iq, keys, first, pos.new_zeros(1, 1), tail)
+        return self._group_mask(iq, scores, ids, tail, pos)
+
+    def _group_mask(self, iq, scores, ids, tail, pos):
         selected = scores.gather(-1, ids)
         valid = selected.isfinite()
         proxy = selected.masked_fill(~valid, 0)
         bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf)
-        mask = iq.new_full((b, t, n), -torch.inf).scatter(-1, ids, bias.to(iq.dtype))
+        mask = iq.new_full(scores.shape, -torch.inf).scatter(-1, ids, bias.to(iq.dtype))
         # Unfinished tokens are always visible and do not carry index gradients.
         mask = mask.repeat_interleave(self.group, -1)
         unfinished = (pos >= tail.unsqueeze(-1)) & (pos <= pos[:, None])
@@ -148,7 +184,10 @@ class QwenSparseAttention(CausalSelfAttention):
                 blend = 0.5 / (1. + spread)
             scores = torch.where(full, scores.lerp(context.mean(-1), blend), scores)
         scores = scores.masked_fill(~complete, -torch.inf)
-        chosen = stable_indices(scores, self.budget // self.group)
+        if self.upstream_ties:
+            chosen = scores.topk(min(scores.size(-1), self.budget // self.group)).indices
+        else:
+            chosen = stable_indices(scores, self.budget // self.group)
         return scores, chosen
 
     def _attend_selected(self, query, keys, values, ids, bias):
@@ -161,10 +200,13 @@ class QwenSparseAttention(CausalSelfAttention):
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None):
         b, t, c = x.shape
-        q, k, v = self.project(x, cos_sin)
+        if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
+            q, k, v = self.compiled_projection(self, x, cos_sin)
+        else:
+            q, k, v = self.project(x, cos_sin)
         iq = self.index_q(x).view(b, t, self.index_heads, self.index_dim)
         cos_sin = tuple(a[..., :self.index_dim // 2] for a in cos_sin)
-        iq = apply_rotary_emb(F.rms_norm(iq, (self.index_dim,)), *cos_sin)
+        iq = self._rotate(self._index_norm(iq, query=True), *cos_sin)
         ik = self.index_k(x)
         cos, sin = (a.expand(b, -1, -1, -1) for a in cos_sin)
         if kv_cache is not None:
@@ -174,7 +216,14 @@ class QwenSparseAttention(CausalSelfAttention):
             kc[:, start:end].copy_(k)
             vc[:, start:end].copy_(v)
             k, v = kc[:, :end], vc[:, :end]
-        if kv_cache is not None or k.size(1) > 2 * self.budget:
+        # Bound full-sequence bias and index scores for continuous training.
+        whole = (self.training and kv_cache is None and document_mask is None and x.is_cuda
+                 and x.dtype == torch.bfloat16 and t % self.group == 0
+                 and b * t * t <= 8 * 1024 * 1024 and not self.reference_selection
+                 and not self.upstream_ties and getattr(self, "local_4060_kernels", False)
+                 and getattr(self, "fast_full", True)
+                 and getattr(self, "full_sequence_backend", None))
+        if kv_cache is not None or (k.size(1) > 2 * self.budget and not whole):
             selected = min(k.size(1), self.budget + self.group - 1)
             chunk = max(1, min(64, 4194304 // (b * self.n_head * self.head_dim * selected)))
             if kv_cache is not None:
@@ -187,8 +236,8 @@ class QwenSparseAttention(CausalSelfAttention):
                     output.append(recompute(self._attend_selected, query, k, v, ids, bias))
                 else:
                     output.append(self._attend_selected(query, k, v, ids, bias))
-            return self.c_proj(torch.cat(output, 1).reshape_as(x) * self.gate(x).sigmoid())
+            return self.c_proj(torch.cat(output, 1).reshape(b, t, -1) * self.gate(x).sigmoid())
         mask = self._mask(iq, ik, cos, sin, document_mask).to(q.dtype)
         y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
                                            v.transpose(1, 2), attn_mask=mask[:, None], enable_gqa=self.n_head != self.n_kv_head)
-        return self.c_proj(y.transpose(1, 2).reshape(b, t, c) * self.gate(x).sigmoid())
+        return self.c_proj(y.transpose(1, 2).reshape(b, t, -1) * self.gate(x).sigmoid())

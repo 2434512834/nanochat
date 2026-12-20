@@ -20,6 +20,16 @@ def perform(session, tool, **kwargs):
     return json.loads(session.step(json.dumps(dict(tool=tool,**kwargs))))
 
 
+def test_stats_optional_operation():
+    env = dict(files={"a.csv": "x\n1\n3\n8\n"}, tools=["stats"], goal={"answer": 3})
+    args = dict(path="a.csv", column="x")
+    full = perform(Session(env), "stats", **args)["result"]
+    assert full == dict(count=3, sum=12, mean=4, median=3, min=1, max=8)
+    for op in ("sum", "mean", "median", "max"):
+        assert perform(Session(env), "stats", operation=op, **args)["result"] == {op: full[op]}
+    assert not perform(Session(env), "stats", operation="other", **args)["ok"]
+
+
 def test_reference_and_hidden_tests():
     for row in (CODE,DOC,TABLE):
         specification(row,"mixed",row["answer"])

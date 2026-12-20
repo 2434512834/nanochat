@@ -14,7 +14,7 @@ from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
 MODEL_CONFIG_SCHEMA_VERSION = 1
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
-FFN_ACTIVATIONS = ("relu2", "swiglu")
+FFN_ACTIVATIONS = ("relu2", "swiglu", "situ")
 ROPE_BASE = 100_000
 
 
@@ -42,6 +42,8 @@ class GPTConfig:
     residual_streams: int = 3
     experts: int = 0
     expert_top_k: int = 1
+    mtp_attention: bool = False
+    text_profile: str = "native"
     shared_expert: bool = False
     rope_mode: str = "native"
     rope_factor: float = 1.0
@@ -55,6 +57,7 @@ class GPTConfig:
     qsa_rope_dim: int | None = None
     qsa_kv_heads: int | None = None
     dsa_score_gap: float | None = None
+    qsa_tie_policy: str = "stable"
     qsa_budget: int | None = None
     attention_variant: str | None = None
     sparse_budget: int = 128
@@ -63,9 +66,16 @@ class GPTConfig:
     qsa_adaptive: bool = False
     csa_learned_pool: bool = False
     residual_span: int = 0
+    ngram_eos_id: int | None = None
     ngram_buckets: int = 0
     gated_residual: bool = False
     attention_dropout: float = 0.0
+
+
+    @property
+    def attention_head_dim(self):
+        width = self.n_embd // self.n_head
+        return 2 * width if self.text_profile == "qwen4" else width
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))

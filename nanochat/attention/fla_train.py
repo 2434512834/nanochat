@@ -2,7 +2,7 @@
 import torch
 
 
-def fla_delta(raw, log_decay, beta, taps, keep=None, *, output_gate=None):
+def fla_delta(raw, log_decay, beta, taps, keep=None, *, output_gate=None, save_product=False):
     from fla.modules.causal_conv1d import causal_conv1d
     from fla.ops.gated_delta_product import chunk_gated_delta_product
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -26,7 +26,15 @@ def fla_delta(raw, log_decay, beta, taps, keep=None, *, output_gate=None):
     beta = beta.reshape(batch, length * updates, heads).contiguous()
     gate = log_decay.reshape(batch, length, heads, -1)
     kwargs = dict(use_qk_l2norm_in_kernel=True, cu_seqlens=offsets)
-    if updates > 1:
+    if save_product and updates == 3 and keep is None:
+        # Apply decay before the first write and read only after the third.
+        padded_q = torch.nn.functional.pad(q.unsqueeze(2), (0, 0, 0, 0, updates - 1, 0))
+        padded_gate = torch.nn.functional.pad(gate.squeeze(-1).unsqueeze(2), (0, 0, 0, updates - 1))
+        all_y, _ = chunk_gated_delta_rule(
+            padded_q.flatten(1, 2), k, v, padded_gate.flatten(1, 2), beta,
+            disable_recompute=True, **kwargs)
+        y = all_y[:, updates-1::updates]
+    elif updates > 1:
         y, _ = chunk_gated_delta_product(q, k, v, gate.squeeze(-1), beta, updates, **kwargs)
     elif gate.size(-1) > 1:
         y, _ = chunk_kda(q, k, v, gate, beta, disable_recompute=output_gate is not None, **kwargs)

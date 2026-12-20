@@ -1,4 +1,5 @@
 """Inference-only Qwen projections and fixed-capacity single-request CUDA decoding."""
+import math
 import torch
 from torch import nn
 
@@ -71,7 +72,36 @@ def keep_bf16_projection(name, depth, policy):
     return index < 2 or index >= depth - 2 or (policy == "attention-edges" and parts[2] == "self_attn")
 
 
-def prepare_inference(model, mode, *, cache=True, keep_bf16="none"):
+def _validate_prompt(ids, device):
+    if (not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.size(0) != 1
+            or ids.size(1) == 0 or ids.device != device or ids.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("Expected one nonempty integer prompt [1, length] on the model device")
+
+
+@torch.no_grad()
+def _projection_inputs(model, ids):
+    _validate_prompt(ids, model.device)
+    if ids.size(1) > min(512, model.config.max_position_embeddings):
+        raise ValueError("Calibration prompt exceeds 512 tokens or model context")
+    inputs, handles = {}, []
+    def capture(name):
+        def hook(module, args):
+            inputs[name] = args[0].detach()
+        return hook
+    try:
+        for name, layer in model.model.named_modules():
+            if isinstance(layer, nn.Linear):
+                handles.append(layer.register_forward_pre_hook(capture(name)))
+        model.model(ids, use_cache=False)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return inputs
+
+
+@torch.no_grad()
+def prepare_inference(model, mode, *, cache=True, keep_bf16="none", calibration_ids=None,
+                      max_error=0.10, report=None):
     """Pack only fresh Qwen models owned by the inference entry point."""
     if model.training or mode not in ("bf16", "int8", "fp8", "fp8-row", "nf4", "fp4"):
         raise ValueError("Expected eval model and a supported Qwen precision")
@@ -90,10 +120,15 @@ def prepare_inference(model, mode, *, cache=True, keep_bf16="none"):
             import bitsandbytes as bnb
         except ImportError as exc:
             raise ValueError("Qwen NF4/FP4 inference requires bitsandbytes") from exc
+    auto = keep_bf16 == "auto"
+    if auto and (not math.isfinite(max_error) or max_error < 0):
+        raise ValueError("Expected a finite nonnegative projection error threshold")
+    inputs = _projection_inputs(model, calibration_ids) if auto else {}
+    replacements = {}
     for name, layer in list(model.model.named_modules()):
         if not isinstance(layer, nn.Linear):
             continue
-        if mode == "bf16" or (keep_bf16 != "none" and
+        if mode == "bf16" or (not auto and keep_bf16 != "none" and
                               keep_bf16_projection(name, len(model.model.layers), keep_bf16)):
             if not isinstance(layer, Float8Linear):
                 continue
@@ -110,7 +145,23 @@ def prepare_inference(model, mode, *, cache=True, keep_bf16="none"):
             replacement = Float8Linear.from_float(layer)
         else:
             replacement = PackedProjection(layer, mode)
-        model.model.set_submodule(name, replacement.eval())
+        replacement.eval()
+        if auto:
+            x = inputs[name]
+            ref = torch.nn.functional.linear(x, layer.weight, layer.bias).float()
+            error = ((replacement(x).float() - ref).norm() / ref.norm().clamp_min(1e-12)).item()
+            if not math.isfinite(error):
+                raise FloatingPointError(f"Non-finite calibration error in {name}")
+            if report is not None:
+                report[name] = dict(error=error, bf16=error > max_error)
+            if error > max_error:
+                replacement = nn.Linear(layer.in_features, layer.out_features, bias=False, device="meta")
+                replacement.weight, replacement.bias = layer.weight, layer.bias
+            replacements[name] = replacement.eval()
+        else:
+            model.model.set_submodule(name, replacement)
+    for name, layer in replacements.items():
+        model.model.set_submodule(name, layer)
     return model
 
 
@@ -118,6 +169,8 @@ class GreedyGraph:
     """One fixed KV allocation per conversation. Reset before every prefill."""
     def __init__(self, model, capacity):
         from transformers import StaticCache
+        if type(capacity) is not int or not 2 <= capacity <= model.config.max_position_embeddings:
+            raise ValueError("Invalid CUDA graph capacity")
         if model.training or model.device.type != "cuda" or getattr(model.config, "sliding_window", None):
             raise ValueError("CUDA graph requires an eval CUDA model with full attention")
         self.model = model
@@ -136,8 +189,9 @@ class GreedyGraph:
 
     @torch.no_grad()
     def generate(self, ids, count, eos):
+        _validate_prompt(ids, self.model.device)
         length = ids.size(1)
-        if ids.size(0) != 1 or length + count > self.capacity or count < 1:
+        if type(count) is not int or length + count > self.capacity or count < 1:
             raise ValueError("Invalid CUDA graph prompt or generation budget")
         if self.graph is not None:
             self.cache.reset()

@@ -40,9 +40,10 @@ def test_full_sequence(variant):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-@pytest.mark.parametrize("updates,channels", [(1, 1), (1, 64), (3, 1)])
+@pytest.mark.parametrize("updates,channels,save_product", [(1, 1, False), (1, 64, False),
+                                                          (3, 1, False), (3, 1, True)])
 @pytest.mark.parametrize("packed", [False, True])
-def test_fla_gradients(updates, channels, packed):
+def test_fla_gradients(updates, channels, packed, save_product):
     pytest.importorskip("fla")
     from nanochat.attention.delta_chunk import chunk_delta
     from nanochat.attention.fla_train import fla_delta
@@ -60,7 +61,7 @@ def test_fla_gradients(updates, channels, packed):
         keep[1, [1, 109]] = False
     ref = chunk_delta(raw, g, beta, torch.zeros(2, 8, 64, 64, device="cuda"),
                       raw.new_zeros(2, 3, c), keep, taps)[0]
-    got = fla_delta(raw, g, beta, taps, keep)
+    got = fla_delta(raw, g, beta, taps, keep, save_product=save_product)
     seed = torch.randn_like(got)
     inputs = (raw, g, beta, taps)
     expected = torch.autograd.grad(ref, inputs, seed)

@@ -31,7 +31,14 @@ class SparseExperts(nn.Module):
         routed = replace(config, n_embd=dim, ffn_hidden_dim=config.expert_hidden_dim or
                          (4 * dim if config.expert_latent_dim else config.ffn_hidden_dim))
         self.experts = nn.ModuleList(make_ffn(routed) for _ in range(config.experts))
-        self.shared = make_ffn(config) if config.shared_expert else None
+        shared_config = config
+        if config.text_profile != "native":
+            shared_width = config.expert_hidden_dim or config.ffn_hidden_dim or 4 * config.n_embd
+            count = 2 if config.text_profile == "kimi-pro" else 1
+            shared_config = replace(config, ffn_hidden_dim=count * shared_width)
+        self.shared = make_ffn(shared_config) if config.shared_expert else None
+        self.shared_gate = (Linear(config.n_embd, 1, bias=False)
+                            if self.shared is not None and config.text_profile == "qwen4" else None)
         self.k = config.expert_top_k
         self.gemm_tile = None
         self.fused = os.getenv("NANOCHAT_MOE_FUSED", "1") != "0"
@@ -41,6 +48,8 @@ class SparseExperts(nn.Module):
 
     def init_router(self, scale):
         nn.init.uniform_(self.router.weight, -scale, scale)
+        if self.shared_gate is not None:
+            nn.init.uniform_(self.shared_gate.weight, -scale, scale)
         if self.bias_rate:
             nn.init.zeros_(self.route_bias)
         for proj in (self.down, self.up):
@@ -82,6 +91,8 @@ class SparseExperts(nn.Module):
         if self.k > 1:
             weights = logits.float().gather(-1, indices).softmax(-1) if self.bias_rate else weights / weights.sum(-1, keepdim=True)
         result = self.shared(flat) if self.shared is not None else None
+        if self.shared_gate is not None:
+            result = result * self.shared_gate(flat).sigmoid()
         # Bucket once, then combine all contributions in one scatter.
         assignments = indices.flatten()
         order = assignments.argsort(stable=True)

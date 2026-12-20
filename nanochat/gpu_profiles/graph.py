@@ -10,9 +10,13 @@ def graph_blocker(model, args, device, distributed):
     if device.type != "cuda" or distributed or args.fp8 or args.continual_config:
         return "requires single GPU without FP8 or continual training"
     cfg = model.config
-    if (cfg.use_mla or cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget
-            or model.attention_backend not in ("sdpa", "fa2", "fa3")):
-        return "requires FA2, FA3 or SDPA MHA/GQA"
+    if model.attention_backend not in ("sdpa", "fa2", "fa3"):
+        return "requires FA2, FA3 or SDPA"
+    if cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget:
+        if getattr(args, "independent_documents", True) or not all(
+            getattr(block.attn, "full_sequence_backend", None) for block in model.transformer.h
+        ):
+            return "hybrid attention requires continuous input and a full-sequence backend"
     for layer in model.modules():
         if isinstance(layer, SparseExperts):
             tokens = getattr(args, "device_batch_size", 1) * cfg.sequence_len * layer.k

@@ -32,6 +32,18 @@ export OMP_NUM_THREADS=2
 - 静态图与相同布局的逐步计算、缓存重置、GRPO 断点回放和损坏检测属于必过条件。静态与动态生成差异、批量首选 token 变化、PPL、题目得分和长跑数值漂移是观测指标，没有硬编码质量阈值。默认 64 次短请求、3 步 GRPO，另在 512、8192、16384、32768 token 检查 3 个插入位置。
 - `--long` 还需 `LCCC-base_train.json`，将连续请求增加至 10000 次、GRPO 增加至 100 步，并顺序运行 BF16、FP8 各 5000 步和 NF4、FP4 各 1000 步。训练使用 `--benchmark`，只保留指标。基线读取各 `run模式/metrics-0.jsonl`，对比完整逐步记录并标记首次差异。请确保基线数据、模型与训练配置相同。
 
+## 通用数据接口和教师生成
+
+使用 Qwen3 分词器时，`encode_row` 在 CPT 文档开头使用 `<|endoftext|>`，重叠部分只提供上下文。DPO 与蒸馏使用关闭思考的聊天模板，只监督最后一条回复及其 EOS。超长样本和含特殊控制符的回复会报错。上述验证覆盖样本编码，完整训练请使用下方的 Qwen 训练入口。
+
+可用本地原始快照生成蒸馏数据。沿用上面的环境变量，将 `SNAPSHOT` 指向实际快照目录。每条记录包含问题、完整回复和教师标识。输出文件必须尚不存在。
+
+```bash
+printf '%s\n' '{"prompt":"中国首都是哪里？只写地名。"}' > "$RUN/prompts.jsonl"
+"$QWEN" -m scripts.kd_generate --source "$SNAPSHOT" --source-step 0 \
+  --prompts "$RUN/prompts.jsonl" --output "$RUN/teacher.jsonl" --device cuda
+```
+
 ## 训练
 
 ```bash
@@ -58,6 +70,18 @@ python -m scripts.qwen_grpo --steps 2 --output outputs/qwen_plus/policy-new
 预算耗尽时程序报错并打印恢复路径。即使设为 `--save-every 0`，也会保存当前进度。如果同一步的定期检查点已存在且之后又跳过若干组，请从 `recovery/step-N` 恢复，以保留最新随机状态。使用新的输出目录，保持每个进程的样本数和进程数不变。
 
 只设置 `HF_HUB_OFFLINE=1` 时，FA3 也会直接加载本地缓存。要让整个项目离线运行，设置 `NANOCHAT_OFFLINE=1`。
+
+### 在线 logits 蒸馏
+
+在已有 Qwen 训练命令中增加 `--kd-teacher`，传入本地可加载、词表与学生相同的完整 HF 模型。教师冻结，按下一个 token 对齐 LCCC 的 128 token 窗口。该入口使用即时执行，不能与 `--cuda-graph` 合用。默认不启用蒸馏。
+
+```bash
+"$QWEN" -m scripts.qwen_train --data "$DATA" --mode fp8 --output "$RUN/kd" \
+  --kd-teacher Qwen/Qwen3-0.6B --steps 100 --train-batches 100 \
+  --kd-warmup 10 --kd-lr 1e-5 --kd-temperature 2 --kd-weight 0.5
+```
+
+日志记录未乘温度平方的 KL、交叉熵 ce、梯度裁剪前范数 norm 和实际学习率 lr。师生模型标识相同或 KL 不超过 0.01 时，预热前的学习率上限为 1e-6。其余情况上限随 KL 线性增加，始终不超过指定学习率。预热步数为 0 可关闭预热。KD 指标非有限，或损失、范数超过滑动均值的 10 倍时，更新前停止。计算阈值时损失均值下限为 0.01，范数均值下限为 1。续训时保持 KD 参数一致，检查点包含滑动均值。
 
 ## 多进程和断点续训
 
@@ -114,6 +138,15 @@ python -m scripts.qwen_quant_check fp8 --data "$DATA" --output outputs/qwen_plus
 - LCCC 默认校验读到的记录。预训练和量化检查支持 --validate-all 扫描完整文件。PPL 按有效预测位置加权。独立执行量化检查会即时构建 BF16 对照，不读取之前的 hidden.pt 或 grad.pt。
 
 ### 混合精度推理
+
+`--qwen-keep-bf16 auto --qwen-max-error 0.10` 使用首轮模板输入的前 512 个 token 校准一次。以相同的输入激活分别计算 BF16 和量化投影，输出相对 L2 误差超过阈值的投影保留 BF16。阈值越低，通常保留的投影越多。JSON 输出中的 protected_projections 列出保留项。校准需要额外显存，局部误差下降不保证整体 PPL 或答题得分改善。
+
+```bash
+"$QWEN" -m scripts.qwen_quant_check nf4 --keep-bf16 auto --max-error 0.10 \
+  --data "$DATA" --output "$RUN/quant"
+```
+
+独立检查用训练集校准、验证集测 PPL。一键回归使用验证集校准、测试集测 PPL，保存 calibration-*.json。汇总报告按相同模型版本和语料指纹比较 BF16 与未保护配置，出现退化会提示。压力测试逐次核对缓存结果，首尾已分配显存增长超过 8 MiB 会失败，保留显存和非活动分割块增长超过该值会提示。长训练回归检查零梯度和前 10 步之后的范数突增。
 
 完整模型的 `fp8-row`、`nf4`、`fp4` 可选 `--qwen-keep-bf16 edges`，保留首尾各两个 Transformer 块的 BF16 权重。`attention-edges` 还保留全部注意力投影。默认 `none`。4 位推理依赖 bitsandbytes，使用常规解码，加载时需能容纳完整模型。上述选项仅影响推理副本，不改变 QLoRA 训练或适配器。
 

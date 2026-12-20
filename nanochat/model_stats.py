@@ -20,7 +20,7 @@ class ModelStats:
         - Chinchilla counts the embedding layer as flops (? weird, it's just a lookup => we ignore)
         - Chinchilla counts exp/sum/divide in attention softmax as flops (a little sus and very tiny => we ignore)
         """
-        h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
+        h, q, t = self.config.n_head, self.config.attention_head_dim, self.config.sequence_len
         if sequence_len is not None:
             if type(sequence_len) is not int or not 1 <= sequence_len <= t:
                 raise ValueError("sequence_len must be within the model context")
@@ -57,7 +57,7 @@ class ModelStats:
         2 FLOPs per matmul param, plus attention over visible keys per layer.
         """
         h = self.config.n_head
-        q = self.config.n_embd // self.config.n_head
+        q = self.config.attention_head_dim
         attn_flops = sum(4 * h * q * _window_key_count(window, context_len)
                          for window, _ in self.window_sizes)
         decode_flops = 2 * self.num_matmul_params() + attn_flops
@@ -68,7 +68,7 @@ class ModelStats:
         if logits_mode not in ('all', 'last'):
             raise ValueError(f"Unknown prefill logits_mode: {logits_mode!r}")
         h = self.config.n_head
-        q = self.config.n_embd // self.config.n_head
+        q = self.config.attention_head_dim
         attn_flops = 0
         for window, _ in self.window_sizes:
             w = _window_key_count(window, num_tokens)
@@ -81,7 +81,7 @@ class ModelStats:
 
     def kv_bytes_per_token(self):
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
-        head_dim = self.config.n_embd // self.config.n_head
+        head_dim = self.config.attention_head_dim
         kv_dtype_bytes = self.compute_dtype.itemsize # the KV cache is kept in the compute dtype
         if self.config.use_mla or self.config.dsa_mla:
             elements = self.config.n_layer * (self.config.n_embd // 4 + 2 * max(1, head_dim // 4))
@@ -115,6 +115,10 @@ class ModelStats:
             wte += self.ngram.weight.numel()
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
+        if self.stream_readout is not None:
+            transformer_matrices += sum(p.numel() for p in self.stream_readout.parameters())
+        if self.mtp_layer is not None:
+            transformer_matrices += sum(p.numel() for p in self.mtp_layer.parameters())
         scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel() + self.smear_lambda.numel() + self.backout_lambda.numel()
         total = wte + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"

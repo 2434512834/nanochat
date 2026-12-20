@@ -138,7 +138,8 @@ def main():
     from transformers import AutoTokenizer
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["bf16", "fp8", "fp8-row", "int8", "nf4", "fp4"])
-    parser.add_argument("--keep-bf16", choices=["none", "edges", "attention-edges"], default="none")
+    parser.add_argument("--keep-bf16", choices=["none", "edges", "attention-edges", "auto"], default="none")
+    parser.add_argument("--max-error", type=float, default=.10)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("outputs/qwen_quant"))
     parser.add_argument("--validate-all", action="store_true")
@@ -164,7 +165,14 @@ def main():
         del base
         gc.collect()
         torch.manual_seed(42)
-    m = load(mode, keep_bf16=args.keep_bf16)
+    calibration = {}
+    if args.keep_bf16 == "auto":
+        from nanochat.qwen_inference import prepare_inference
+        m = prepare_inference(load("bf16"), mode, keep_bf16="auto",
+                              calibration_ids=train[:4].reshape(1, -1),
+                              max_error=args.max_error, report=calibration)
+    else:
+        m = load(mode, keep_bf16=args.keep_bf16)
     tag = mode if args.keep_bf16 == "none" else f"{mode}-{args.keep_bf16}"
     result = dict(mode=mode, keep_bf16=args.keep_bf16, torch=str(torch.__version__), gpu=torch.cuda.get_device_name(),
                   revision=m.config._commit_hash, model=m.config._name_or_path,
@@ -184,6 +192,9 @@ def main():
         result.update(prefill_tps=30*x.numel()/(sync()-start), prefill_MiB=peak())
         result["ppl"] = evaluate(m, val)
         print(result, flush=True)
+        if calibration:
+            result.update(max_error=args.max_error, calibration=calibration,
+                          protected=sum(row["bf16"] for row in calibration.values()))
         save()
         states = m(x, use_cache=False, logits_to_keep=1, output_hidden_states=True).hidden_states[1:]
         if mode != "bf16":

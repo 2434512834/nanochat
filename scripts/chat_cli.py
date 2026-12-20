@@ -63,7 +63,8 @@ def qwen_chat(args, generation, device):
                     mode = "fp8" if torch.cuda.get_device_capability(device) >= (8, 9) else "int8"
             elif args.qwen_precision != "checkpoint":
                 mode = args.qwen_precision
-            prepare_inference(model, mode, cache=args.resident_weights, keep_bf16=args.qwen_keep_bf16)
+            if args.qwen_keep_bf16 != "auto":
+                prepare_inference(model, mode, cache=args.resident_weights, keep_bf16=args.qwen_keep_bf16)
         else:
             if args.qwen_precision not in ("checkpoint","auto"):
                 raise ValueError("Explicit Qwen quantization needs CUDA")
@@ -76,6 +77,7 @@ def qwen_chat(args, generation, device):
     if args.inference_context_len is not None:
         limit = min(limit, args.inference_context_len)
     graph = None
+    calibration = {}
     torch.manual_seed(generation.seed)
     initial = [{"role": "system", "content": args.system}] if args.system else []
     history = initial.copy()
@@ -102,6 +104,9 @@ def qwen_chat(args, generation, device):
         needed = length + generation.max_new_tokens
         if needed > limit:
             raise ValueError(f"Qwen context limit exceeded: {needed} > {limit}")
+        if args.qwen_keep_bf16 == "auto" and not calibration:
+            prepare_inference(model, mode, keep_bf16="auto", calibration_ids=batch.input_ids[:, :512],
+                              max_error=args.qwen_max_error, report=calibration)
         sample = generation.temperature > 0
         if args.qwen_graph:
             if graph is None or graph.capacity < needed:
@@ -115,6 +120,8 @@ def qwen_chat(args, generation, device):
         answer = tok.decode(ids, skip_special_tokens=True)
         history.append({"role":"assistant", "content":answer})
         response = dict(content=answer, step=meta["step"], mode=mode)
+        if calibration:
+            response["protected_projections"] = [k for k, v in calibration.items() if v["bf16"]]
         if args.qwen_keep_bf16 != "none":
             response["keep_bf16"] = args.qwen_keep_bf16
         print(json.dumps(response, ensure_ascii=False) if args.json else answer)
@@ -135,8 +142,10 @@ def main(argv=None):
     parser.add_argument("--qwen", help="Local Qwen checkpoint or training run directory")
     parser.add_argument("--qwen-precision", choices=("checkpoint","auto","bf16","fp8","fp8-row","int8","nf4","fp4"),
                         default="checkpoint")
-    parser.add_argument("--qwen-keep-bf16", choices=("none", "edges", "attention-edges"), default="none",
-                        help="Keep first/last two blocks, optionally all attention projections, in BF16")
+    parser.add_argument("--qwen-keep-bf16", choices=("none", "edges", "attention-edges", "auto"), default="none",
+                        help="Auto calibrates on up to 512 tokens from the first prompt")
+    parser.add_argument("--qwen-max-error", type=float, default=0.10,
+                        help="Maximum relative projection output error for auto calibration")
     parser.add_argument("--qwen-priority", choices=("speed","memory"), default="speed",
                         help="Auto: BF16 for speed, packed FP8 on SM89+ or INT8 for memory")
     parser.add_argument("--qwen-graph", action="store_true", help="Reusable CUDA greedy decoding (-t 0)")
@@ -153,10 +162,13 @@ def main(argv=None):
     parser.add_argument("--max-steps", type=int,
                         help="Reject a stepwise response with more than this many steps after generation")
     parser.add_argument("--enable-tools", type=int, choices=(0, 1), help="Override tool execution")
+    parser.add_argument("--speculative", action="store_true", help="Use verified MTP on a greedy, tool-free native checkpoint")
     parser.add_argument("--json", action="store_true", help="Emit the full structured one-shot response")
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.speculative and (args.qwen or args.prefix_cache_mib or args.prefill_chunk_size):
+        parser.error("--speculative requires the native engine with ordinary prefill")
     if args.qwen_keep_bf16 != "none" and args.qwen_precision not in ("fp8-row", "nf4", "fp4"):
         parser.error("--qwen-keep-bf16 requires --qwen-precision fp8-row, nf4 or fp4")
     if args.qwen_graph and args.qwen_precision in ("nf4", "fp4"):
@@ -219,6 +231,8 @@ def main(argv=None):
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()
+    if args.speculative:
+        generation_kwargs["speculative"] = True
     if args.prefix_cache_mib:
         generation_kwargs["cache_scope"] = "local-cli"
     if args.prefill_chunk_size is not None:

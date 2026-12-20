@@ -12,6 +12,8 @@ from transformers import AutoModelForCausalLM
 from nanochat import fp8
 from nanochat.qwen_runtime import distributed, load_qwen_tokenizer, training_state
 from scripts.qwen_quant_check import batches, evaluate
+from nanochat.stage_objectives import distillation_loss
+from scripts.qwen_eval_cases import guarded_kd_rate
 
 
 class CapturedBackward:
@@ -37,6 +39,11 @@ def main(argv=None):
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--resume", type=Path)
+    p.add_argument("--kd-teacher", help="Local HF teacher with the same vocabulary")
+    p.add_argument("--kd-warmup", type=int, default=10)
+    p.add_argument("--kd-lr", type=float, default=1e-5)
+    p.add_argument("--kd-temperature", type=float, default=2.)
+    p.add_argument("--kd-weight", type=float, default=.5)
     p.add_argument("--validate-all", action="store_true", help="Check the entire LCCC files before training")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--batch-size", type=int, default=1, help="128-token windows per rank")
@@ -50,6 +57,9 @@ def main(argv=None):
     casting.add_argument("--compile-cast", action="store_true")
     casting.add_argument("--triton-cast", action="store_true")
     args = p.parse_args(argv)
+    if args.kd_teacher and (args.cuda_graph or args.kd_warmup < 0 or not 0 <= args.kd_weight <= 1
+                            or not all(math.isfinite(v) and v > 0 for v in (args.kd_lr, args.kd_temperature))):
+        p.error("KD requires eager execution, positive finite LR/temperature, weight in [0,1] and warmup >= 0")
     if (args.compile_cast or args.triton_cast) and args.mode != "fp8":
         p.error("Cast kernels require --mode fp8")
     if args.steps < 1 or args.save_every < 0 or min(args.train_batches, args.batch_size) < 1:
@@ -73,6 +83,21 @@ def train_model(args, workers):
     adapter = args.mode in ("nf4", "fp4")
     source = args.model if adapter else args.resume or args.model
     tok = load_qwen_tokenizer(args.resume or source)
+    teacher = kd_config = None
+    averages = {}
+    if args.kd_teacher:
+        kd_config = dict(teacher=args.kd_teacher, warmup=args.kd_warmup, lr=args.kd_lr,
+                         temperature=args.kd_temperature, weight=args.kd_weight)
+        if load_qwen_tokenizer(args.kd_teacher).get_vocab() != tok.get_vocab():
+            raise ValueError("KD teacher vocabulary mismatch")
+        teacher = AutoModelForCausalLM.from_pretrained(
+            args.kd_teacher, local_files_only=True, dtype=torch.bfloat16
+        ).to(workers.device).eval().requires_grad_(False)
+        kd_config["revision"] = teacher.config._commit_hash
+    if args.resume:
+        if state.get("kd_config") != kd_config:
+            raise ValueError("KD configuration changed since checkpoint")
+        averages = state.get("kd_averages", {})
     train = batches(args.data/"LCCC-base_train.json", tok, args.train_batches, workers.device,
                     validate_all=args.validate_all)
     val = batches(args.data/"LCCC-base_valid.json", tok, 64, workers.device, validate_all=args.validate_all)
@@ -89,6 +114,8 @@ def train_model(args, workers):
             load_in_4bit=True, bnb_4bit_quant_type=args.mode,
             bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True)
     model = AutoModelForCausalLM.from_pretrained(source, **kwargs)
+    if teacher is not None and teacher.config.vocab_size != model.config.vocab_size:
+        raise ValueError("KD output vocabulary size mismatch")
     if adapter:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
         if args.resume:
@@ -148,7 +175,16 @@ def train_model(args, workers):
             if captured is None:
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=adapter):
-                    loss = wrapped(x, labels=x, use_cache=False).loss
+                    if teacher is None:
+                        loss = wrapped(x, labels=x, use_cache=False).loss
+                    else:
+                        stats = {}
+                        with torch.no_grad():
+                            target = teacher(x, use_cache=False).logits[:, :-1]
+                        loss = distillation_loss(wrapped(x, use_cache=False).logits[:, :-1],
+                                                 target, x[:, 1:], args.kd_temperature,
+                                                 args.kd_weight, metrics=stats)
+                        del target
                 loss.backward()
             else:
                 # Replay overwrites the static .grad buffers captured from None.
@@ -157,16 +193,26 @@ def train_model(args, workers):
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             if not math.isfinite(loss.item()):
                 raise FloatingPointError(i)
-            opt.step()
             step = i+1
             row = dict(step=step, loss=loss.item(), norm=norm.item())
+            if teacher is not None:
+                row.update({k: workers.mean(v).item() for k, v in stats.items()})
+                rate = guarded_kd_rate(row, averages, args.kd_lr, args.kd_warmup,
+                                       same_source=args.kd_teacher == args.model)
+                for group in opt.param_groups:
+                    group["lr"] = rate
+                row["lr"] = rate
+                for key in ("loss", "norm"):
+                    averages[key] = .95 * averages.get(key, row[key]) + .05 * row[key]
+            opt.step()
             print(json.dumps(row), file=log, flush=True)
             if workers.rank == 0 and (step % 100 == 0 or step == args.steps):
                 tokens = (step-first-(10 if i>=first+10 else 0))*x.numel()*workers.size
                 print(row, "tokens/s", tokens/(time.perf_counter()-start), flush=True)
             if not args.benchmark and (step == args.steps or (args.save_every and step % args.save_every == 0)):
                 workers.save(args.output, model, tok, opt, step=step, mode=args.mode, model=args.model,
-                             data_hash=args.data_hash, train_batches=args.train_batches, batch_size=args.batch_size)
+                             data_hash=args.data_hash, train_batches=args.train_batches, batch_size=args.batch_size,
+                             **(dict(kd_config=kd_config, kd_averages=averages) if teacher is not None else {}))
     if workers.rank == 0:
         peak = torch.cuda.max_memory_allocated()/2**20 if args.device == "cuda" else None
         print("final_ppl", evaluate(model.eval(), val), "peak_MiB", peak)

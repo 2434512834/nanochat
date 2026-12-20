@@ -31,6 +31,7 @@ import math
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from functools import partial
+from importlib.util import find_spec
 
 import wandb
 import torch
@@ -83,7 +84,7 @@ from nanochat.training_generation import preview_kwargs, training_context, train
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
 from nanochat.training_routes.recompute import configure_memory
-from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
+from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
 from nanochat.training_routes.decay import decay_fraction
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
@@ -175,7 +176,7 @@ if (args.short_window is not None and args.resume_from_step == -1
 if args.resume_from_step == -1:
     try:
         head_layout(args.depth, args.aspect_ratio, args.head_dim,
-                    GQA_KV_HEADS.get(args.attention or DEFAULT_TRAIN_ATTENTION))
+                    GQA_KV_HEADS.get(args.attention or profile_attention(args.text_profile, DEFAULT_TRAIN_ATTENTION)))
     except ValueError as error:
         parser.error(str(error))
 # -----------------------------------------------------------------------------
@@ -681,7 +682,7 @@ if resuming:
     with measure_phase("model_init"):
         model.init_rotary_embeddings()
 else:
-    args.attention = args.attention or DEFAULT_TRAIN_ATTENTION
+    args.attention = args.attention or profile_attention(args.text_profile, DEFAULT_TRAIN_ATTENTION)
     if args.attention in BUDGETED:
         if args.sparse_budget is None:
             args.sparse_budget = 128
@@ -701,7 +702,7 @@ else:
             parser.error("--dsa-top-k must be at least 2")
     elif args.dsa_top_k is not None:
         parser.error("--dsa-top-k requires --attention dsa")
-    args.ffn_activation = args.ffn_activation or "relu2"
+    args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(args.text_profile, "relu2")
     args.model_seed = 42 if args.model_seed is None else args.model_seed
     args.embedding_precision = args.embedding_precision or "A"
     if args.ffn_hidden_dim is None:
@@ -733,6 +734,8 @@ check_fp8(gpu_profile, args.fp8, parser)
 preference = gpu_attention.choose(gpu_profile, explicit_backend or prior_policy.get("attention_backend"),
                                   model.config, precision.dtype, args.independent_documents, args.fa2_mode)
 requested_backend = training_backend(model.config, device, precision.dtype, preference)
+if args.full_sequence_backend == "standard":
+    args.full_sequence_backend = None
 for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend"):
     if option in prior_policy:
         if cli_supplied(option) and prior_policy[option] != getattr(args, option):
@@ -740,6 +743,17 @@ for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend"):
         setattr(args, option, prior_policy[option])
 if cli_supplied("fa2_chunk_size") and args.fa2_mode == "full":
     parser.error("--fa2-chunk-size requires --fa2-mode chunked or merged-graph")
+if (not resuming and not cli_supplied("full_sequence_backend")
+        and args.full_sequence_backend is None and gpu_profile is not None
+        and gpu_profile.name == "4060" and device.type == "cuda" and not distributed
+        and precision.dtype == torch.bfloat16 and not args.independent_documents
+        and model.config.text_profile == "native"):
+    if args.attention in (*RECURRENT, "gdn+qsa"):
+        args.full_sequence_backend = "fla" if find_spec("fla") else "torch"
+        if args.full_sequence_backend == "torch":
+            print0("FLA is unavailable. Using the whole-sequence torch recurrent backend.")
+    elif args.attention in (*VARIANTS, "dsa"):
+        args.full_sequence_backend = "torch"
 if args.full_sequence_backend:
     if args.attention not in (*VARIANTS, "gdn+qsa", "dsa"):
         parser.error("--full-sequence-backend requires recurrent or sparse attention")

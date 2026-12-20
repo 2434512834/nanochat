@@ -1,7 +1,7 @@
 import math
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
+DEFAULTS = dict(qsa_tie_policy="stable", ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
                 attention_dropout=0.0, first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3,
@@ -9,7 +9,14 @@ DEFAULTS = dict(dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_ind
                 ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
 
 
+def profile_attention(profile, fallback):
+    return {"qwen4": "gdn+qsa", "kimi-pro": "kda+dsa"}.get(profile, fallback)
+
+
 def architecture_options(parser):
+    parser.add_argument("--mtp-attention", action="store_true", help="Use a dedicated causal MTP decoder")
+    parser.add_argument("--text-profile", choices=("native", "qwen4", "kimi-pro"), default="native",
+                        help="Select vendor text operators with the configured model dimensions")
     parser.add_argument("--attention-dropout", type=float, default=0.0,
                         help="Training dropout probability on attention weights (default: 0, disabled)")
     parser.add_argument("--first-dense-layers", type=int, default=0)
@@ -24,6 +31,8 @@ def architecture_options(parser):
     parser.add_argument("--dsa-index-heads", type=int)
     parser.add_argument("--dsa-index-dim", type=int)
     parser.add_argument("--dsa-index-pattern", type=str, help="Per-layer F (full) or S (shared) indexer schedule")
+    parser.add_argument("--qsa-tie-policy", choices=("stable", "upstream"), default="stable",
+                        help="Stable preserves cache and packing parity; upstream uses backend topk tie ordering")
     parser.add_argument("--qsa-index-dim", type=int)
     parser.add_argument("--qsa-rope-dim", type=int)
     parser.add_argument("--qsa-kv-heads", type=int)
@@ -33,6 +42,7 @@ def architecture_options(parser):
     parser.add_argument("--csa-learned-pool", action="store_true", help="Learn 4-token CSA2 pooling weights")
     parser.add_argument("--qsa-adaptive", action="store_true", help="Adapt multiscale mixing to local score spread")
     parser.add_argument("--qsa-multiscale", action="store_true", help="Blend 4- and 16-token QSA scores")
+    parser.add_argument("--ngram-eos-id", type=int, help="EOS boundary token for Qwen layer n-grams")
     parser.add_argument("--ngram-buckets", type=int, default=0, help="Hashed bigram table size (0 disables)")
     parser.add_argument("--gated-residual", action="store_true")
     parser.add_argument("--residual-span", type=int, default=0, help="Extra residual every N layers (0 disables)")
@@ -67,13 +77,26 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 
 def validate_extensions(c):
+    if type(c.mtp_attention) is not bool:
+        raise ValueError("mtp_attention must be boolean")
+    if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.text_profile != "qwen4"):
+        raise ValueError("upstream QSA tie ordering requires the qwen4 profile")
+    if c.text_profile not in ("native", "qwen4", "kimi-pro"):
+        raise ValueError("Invalid text_profile")
+    if c.text_profile == "qwen4" and c.qsa_budget is None:
+        raise ValueError("qwen4 requires GDN+QSA")
+    if c.text_profile == "qwen4" and (c.residual_mode != "standard" or c.residual_span):
+        raise ValueError("qwen4 already uses four gated residual streams")
+    if c.text_profile == "kimi-pro" and c.attention_variant != "kda+dsa":
+        raise ValueError("kimi-pro requires KDA+DSA")
+    dsa_budget = c.sparse_budget if c.text_profile == "kimi-pro" else c.dsa_top_k
     for name in ("dsa_index_heads", "dsa_index_dim", "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads"):
         value = getattr(c, name)
-        budget = c.dsa_top_k if name.startswith("dsa") else c.qsa_budget
+        budget = dsa_budget if name.startswith("dsa") else c.qsa_budget
         if value is not None and (budget is None or type(value) is not int or value < 1):
             raise ValueError(f"Invalid {name} for selected attention")
-    dim = c.n_embd // c.n_head
-    if type(c.dsa_mla) is not bool or c.dsa_mla and (c.dsa_top_k is None or dim < 4):
+    dim = c.attention_head_dim
+    if type(c.dsa_mla) is not bool or c.dsa_mla and ((c.dsa_top_k is None and c.text_profile != "kimi-pro") or dim < 4):
         raise ValueError("dsa_mla requires DSA and head dimension >= 4")
     if c.dsa_index_pattern is not None and (c.dsa_top_k is None or not isinstance(c.dsa_index_pattern, str)
             or len(c.dsa_index_pattern) != c.n_layer or set(c.dsa_index_pattern) - set("FS")
@@ -105,6 +128,9 @@ def validate_extensions(c):
         raise ValueError("qsa_adaptive requires qsa_multiscale")
     if type(c.qsa_multiscale) is not bool or (c.qsa_multiscale and c.qsa_budget is None):
         raise ValueError("qsa_multiscale requires GDN+QSA")
+    if c.ngram_eos_id is not None and (c.text_profile != "qwen4" or not c.ngram_buckets or
+            type(c.ngram_eos_id) is not int or not 0 <= c.ngram_eos_id < c.vocab_size):
+        raise ValueError("ngram_eos_id requires a Qwen layer n-gram table and valid token ID")
     if type(c.ngram_buckets) is not int or c.ngram_buckets < 0 or c.ngram_buckets == 1:
         raise ValueError("ngram_buckets must be zero or >= 2")
     if type(c.gated_residual) is not bool or (c.gated_residual and not c.residual_span):

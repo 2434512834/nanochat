@@ -103,8 +103,65 @@ def test_report_only_pairs_matching_data(tmp_path, same):
     result = json.loads((tmp_path / "summary.json").read_text())["quality"]["nf4-edges"]
     if same:
         assert result["delta"] == dict(correct=7, test_ppl=7, allocated_bytes=0)
+        assert result["warnings"]
     else:
         assert "delta" not in result
+        assert not result["warnings"]
+
+
+def test_graph_rejects_invalid_inputs_before_touching_cache():
+    import torch
+    from nanochat.qwen_inference import GreedyGraph
+
+    graph = object.__new__(GreedyGraph)
+    graph.model = SimpleNamespace(device=torch.device("cpu"))
+    graph.capacity = 8
+    x = torch.ones((1, 4), dtype=torch.long)
+    for ids, budget in [(None, 1), (x.float(), 1), (x[:, :0], 1), (x[0], 1), (x, True),
+                        (x.repeat(2, 1), 1), (x, 5), (x, -1), (x.to("meta"), 1)]:
+        with pytest.raises(ValueError):
+            graph.generate(ids, budget, [])
+
+
+def test_kd_monitor_and_warmup():
+    import torch
+    from nanochat.stage_objectives import distillation_loss
+    from scripts.qwen_eval_cases import guarded_kd_rate
+
+    x = torch.randn(1, 3, 8, requires_grad=True)
+    target = x.detach().clone()
+    target[0, 0] += torch.arange(8)
+    y = torch.tensor([[-100, 1, 2]])
+    stats = {}
+    loss = distillation_loss(x, target, y, 2., .5, metrics=stats)
+    assert stats["kl"].abs() < 1e-6
+    torch.testing.assert_close(loss, stats["ce"] * .5)
+    loss.backward()
+    assert not x.grad[0, 0].any() and x.grad[0, 1:].abs().sum() > 0
+    row = dict(step=1, loss=1., norm=2., kl=.2, ce=1.)
+    assert guarded_kd_rate(row, {}, 1e-5, 2) == 5e-6
+    assert guarded_kd_rate(row, {}, 1e-5, 2, same_source=True) == 5e-7
+    assert guarded_kd_rate(dict(row, kl=0.), {}, 1e-5, 0) == 1e-6
+    for key in ("loss", "norm", "kl", "ce"):
+        with pytest.raises(FloatingPointError):
+            guarded_kd_rate(dict(row, **{key: float("nan")}), {}, 1e-5, 0)
+    for key in ("loss", "norm"):
+        with pytest.raises(FloatingPointError, match="spike"):
+            guarded_kd_rate(dict(row, **{key: 100}), row, 1e-5, 0)
+
+
+def test_training_gradient_and_memory_growth(tmp_path):
+    from scripts.qwen_eval_cases import memory_growth
+    sample = dict(allocated=100, inactive_split=5, reserved=1000)
+    assert memory_growth([sample, sample]) == {}
+    assert memory_growth([sample, dict(sample, allocated=120, inactive_split=40)], 10) == {
+        "allocated": 20, "inactive_split": 35}
+    path = tmp_path / "metrics"
+    for bad in (0, 1000):
+        path.write_text("\n".join(json.dumps(dict(step=i, loss=1., norm=1. if i <= 10 else bad))
+                                  for i in range(1, 12)))
+        with pytest.raises(ValueError, match="step 11"):
+            training_metrics(path, 11)
 
 
 def test_long_plan_validates_all_modes_even_after_truncated_metrics(tmp_path, monkeypatch):
