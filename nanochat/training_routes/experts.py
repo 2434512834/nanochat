@@ -117,7 +117,8 @@ class SparseExperts(nn.Module):
         else:
             if self.training and getattr(self, "require_grouped", False):
                 raise RuntimeError("--grouped-gemm=on cannot fall back to local dispatch")
-            output = local_dispatch(self.experts, sorted_tokens, counts.tolist())
+            output = local_dispatch(self.experts, sorted_tokens, counts.tolist(),
+                                    skip_empty=getattr(self, "skip_empty_inference", False))
         if fused:
             from .moe_fusion import Combine
             result = self.up(Combine.apply(output, order, weights)).to(flat.dtype)
@@ -138,11 +139,19 @@ class SparseExperts(nn.Module):
         return result.view_as(x)
 
 
-def local_dispatch(experts, tokens, sizes):
+def local_dispatch(experts, tokens, sizes, *, skip_empty=False):
     outputs = []
+    skip_empty = skip_empty and not torch.is_grad_enabled()
     for expert, batch in zip(experts, tokens.split(sizes), strict=True):
-        device = next(expert.parameters()).device
+        if skip_empty and batch.size(0) == 0:
+            continue
+        storage = next(expert.parameters(), None)
+        if storage is None:
+            storage = next(expert.buffers())
+        device = storage.device
         outputs.append(expert(batch.to(device)).to(tokens.device))
+    if not outputs:
+        return tokens.new_empty((0, experts[0].c_proj.out_features))
     return torch.cat(outputs)
 
 

@@ -56,3 +56,21 @@ OMP_NUM_THREADS=1 ~/.venvs/nanochat-fa2-cu128/bin/python -m pytest -q --disable-
 ```
 
 先做 18 和 10，冻结评测和训练样本身份。并行推进 21 的恢复演练。随后用 23 固定基线，把 01–04、06、13–17 的效果放到同一对照协议下。05 和 07 先完成缩小版验收，再决定是否投入规模试验。每张 issue 关闭时附命令、提交、配置、硬件、数据指纹和逐种子结果；工程通过和能力晋级分别记录。
+
+## 后续新增的可选代码路径
+
+| 项目 | 运行入口 | 代码验收范围 |
+| --- | --- | --- |
+| 02 稀疏索引 | `eval.attention_quality --distance-bounds 128 512` | 报告各距离段的教师 top-k 命中、注意力质量及不可见键计数。 |
+| 05 MoE | `scripts.chat_cli --moe-skip-empty` | 本地推理只调用收到 token 的专家。 |
+| 06 MTP | `scripts.chat_cli --speculative --mtp-draft-cache --tools off -t 0` | 草稿注意力复用 KV。仅用 `--speculative` 运行原有全前缀草稿。 |
+| 08 图文与视频帧 | `scripts.vision_chat train` 和 `generate` | 从文本 checkpoint 加视觉编码器。图文 JSONL 使用 `image`、`prompt`、`response`。有序帧列表使用 `frames`，由 `--max-video-frames` 控制。生成用 `--image` 或按时间顺序重复传入 `--frame`。图像文件读取依赖 `vision` extra。 |
+| 09 Scaling Law | 实验 JSON 中的 `holdout_depth`、`holdout_max_relative_error` | 留出一个完整深度，独立记录各预算的预测误差。留出验收失败时不输出外推。 |
+| 10 数据曝光 | `scripts.cpt_train --audit-domain-supervision` | 按语料分别统计输入 token 与实际监督 token。 |
+| 12 数学过程 | RLVR 样本使用 `verifier: algebra_process` | 用可信逐步表达式验证等价变形，错误中间步骤终止计分。 |
+| 15 联合 RL | `scripts.rlvr_train --joint-policy --joint-rollout-audit` | 记录采样策略版本、验证器和各任务的有效组、通过数、回答 token。 |
+| 18 评测重合 | `scripts.fixed_eval --near-overlap-jsonl FILE --near-overlap-threshold .8 --near-overlap-action error` | 按规范化字符子串重合率检查本地训练记录，记录来源摘要、行号和分数。 |
+| 19 MX 格式 | `scripts.base_train --mx-qat` 或 `scripts.cpt_train --mx-qat`，推理用 `scripts.chat_cli --packed-mx` | FFN 权重以 MXFP4 模拟训练，激活使用 MXFP8 E4M3。已有 checkpoint 可通过 CPT 启用。打包权重用于参考推理。 |
+| 20 连续批处理 | `scripts.chat_serve --continuous-batch-size 8 --batch-wait-ms 2` | 本地 `POST /generate` 返回 NDJSON，支持排队、接续、断连取消及首 token 延迟。等缓存位置的请求共享模型调用。 |
+| 22 残差监控 | Qwen 文本配置下的 `--qwen-gated-streams --residual-gate-probe-every 100 --residual-gate-probe-tokens 128` | 在指定提交步以训练输入抽样，按层报告四条残差流的读写门均值和饱和率。 |
+| 23 实验晋级 | `scripts.experiment_compare --promotion-seeds 11 22 33 --direction lower --min-gain .01 --max-candidate-seconds 600` | 配对数据、评测和预算一致性通过后，再检查收益区间和设备时间。 |

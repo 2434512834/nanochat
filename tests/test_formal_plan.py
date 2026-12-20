@@ -40,6 +40,7 @@ def test_architecture(attention,ep):
     assert (any(s["mode"]=="indexer" for s in spec["stages"])) == (attention=="dsa")
     args = base_parser().parse_args(spec["stages"][1]["args"])
     assert args.ngram_buckets == 0
+    assert args.residual_mode == "standard" and args.residual_span == 0
     if ep:
         assert stats["cpt_experts_per_rank"] == 32
         for entry in spec["stages"]:
@@ -52,6 +53,35 @@ def test_architecture(attention,ep):
     args.embedding_precision = "A"
     ref = build_model_meta(args,12,"mha",32768,"float32",aspect_ratio=64)
     assert not ref.config.csa_learned_pool and ref.config.dsa_score_gap is None
+
+
+@pytest.mark.parametrize("options", [
+    {"residual_mode": "attention-gated"},
+    {"residual_mode": "streams", "residual_streams": 4},
+    {"residual_span": 2, "gated_residual": True},
+])
+def test_formal_residual_options(options):
+    spec, _ = compile_recipe(16, "dsa", 0, **options)
+    args = base_parser().parse_args(spec["stages"][1]["args"])
+    assert all(getattr(args, key) == value for key, value in options.items())
+
+
+@pytest.mark.parametrize("ep", [0, 2])
+def test_formal_compute_dtype_reaches_training_stages(ep, tmp_path):
+    from scripts.mid_train import compile_plan
+
+    spec, _ = compile_recipe(16, "dsa", ep, compute_dtype="bfloat16")
+    for stage in spec["stages"]:
+        mode = stage["mode"]
+        if mode in NATIVE or mode in ("base", "sft"):
+            assert "--compute-dtype=bfloat16" in stage["args"]
+        elif mode == "indexer":
+            assert stage["compute_dtype"] == "bfloat16"
+        else:
+            assert not any(arg.startswith("--compute-dtype") for arg in stage["args"])
+    mid = compile_plan(spec["mid_training"], tmp_path)
+    assert all("--compute-dtype=bfloat16" in stage["args"] for stage in mid["stages"])
+    assert spec["self_improve"]["compute_dtype"] == "bfloat16"
 
 
 def test_formal_tasks():

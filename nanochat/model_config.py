@@ -40,6 +40,7 @@ class GPTConfig:
     router_bias_rate: float = 0.
     residual_mode: str = "standard"
     residual_streams: int = 3
+    qwen_gated_streams: bool = False
     experts: int = 0
     expert_top_k: int = 1
     mtp_attention: bool = False
@@ -58,6 +59,7 @@ class GPTConfig:
     qsa_kv_heads: int | None = None
     dsa_score_gap: float | None = None
     qsa_tie_policy: str = "stable"
+    qsa_reference_graph: bool = False
     qsa_budget: int | None = None
     attention_variant: str | None = None
     sparse_budget: int = 128
@@ -70,6 +72,9 @@ class GPTConfig:
     ngram_buckets: int = 0
     gated_residual: bool = False
     attention_dropout: float = 0.0
+    mx_qat: bool = False
+    vision_image_size: int = 0
+    vision_patch_size: int = 16
 
 
     @property
@@ -183,6 +188,12 @@ def model_config_document(config):
     for key, default in DEFAULTS.items():
         if values[key] == default:
             del values[key]
+    if config.text_profile == "qwen4":
+        # Existing Qwen4 bindings imply four streams when the field is absent.
+        if config.qwen_gated_streams:
+            del values["qwen_gated_streams"]
+        else:
+            values["qwen_gated_streams"] = False
     return {
         "model_config_schema_version": MODEL_CONFIG_SCHEMA_VERSION,
         "architecture": "nanochat_moe_gpt" if config.experts else MODEL_ARCHITECTURE,
@@ -224,6 +235,8 @@ def parse_model_config(document, *, require_digest=False):
             values = _LEGACY_DEFAULTS | {"n_kv_head": values["n_head"]} | values
     if missing:
         raise ValueError(f"missing GPTConfig fields: {sorted(missing)}")
+    if (binding or require_digest) and values.get("text_profile") == "qwen4":
+        values.setdefault("qwen_gated_streams", True)
     config = GPTConfig(**values)
     # Keep the on-disk identity unchanged. Only restored configurations may
     # request BF16 embeddings with FP32 AdamW moments (historical policy B).

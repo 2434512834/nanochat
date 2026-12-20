@@ -163,10 +163,15 @@ def main(argv=None):
                         help="Reject a stepwise response with more than this many steps after generation")
     parser.add_argument("--enable-tools", type=int, choices=(0, 1), help="Override tool execution")
     parser.add_argument("--speculative", action="store_true", help="Use verified MTP on a greedy, tool-free native checkpoint")
+    parser.add_argument("--mtp-draft-cache", action="store_true", help="Cache the speculative MTP draft attention state")
     parser.add_argument("--json", action="store_true", help="Emit the full structured one-shot response")
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.mtp_draft_cache and not args.speculative:
+        parser.error("--mtp-draft-cache requires --speculative")
+    if (args.packed_mx or args.moe_skip_empty) and args.qwen:
+        parser.error("--packed-mx and --moe-skip-empty require native checkpoints")
     if args.speculative and (args.qwen or args.prefix_cache_mib or args.prefill_chunk_size):
         parser.error("--speculative requires the native engine with ordinary prefill")
     if args.qwen_keep_bf16 != "none" and args.qwen_precision not in ("fp8-row", "nf4", "fp4"):
@@ -224,6 +229,8 @@ def main(argv=None):
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
             context_validation_report=args.context_validation_report,
             attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+            **({"packed_mx": True} if args.packed_mx else {}),
+            **({"moe_skip_empty": True} if args.moe_skip_empty else {}),
         )
         policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)
         options = {"prefix_cache_bytes": args.prefix_cache_mib << 20} if args.prefix_cache_mib else {}
@@ -233,6 +240,8 @@ def main(argv=None):
     generation_kwargs = generation.engine_kwargs()
     if args.speculative:
         generation_kwargs["speculative"] = True
+        if args.mtp_draft_cache:
+            generation_kwargs["mtp_draft_cache"] = True
     if args.prefix_cache_mib:
         generation_kwargs["cache_scope"] = "local-cli"
     if args.prefill_chunk_size is not None:

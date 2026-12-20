@@ -86,6 +86,11 @@ def main(argv=None):
                         help="Converted dataset root with train Parquet hash columns; repeatable")
     parser.add_argument("--split-audit-report", type=Path, action="append", default=[],
                         help="Passing split audit JSON; repeat once per --train-dataset-dir")
+    parser.add_argument("--near-overlap-jsonl", type=Path, action="append", default=[],
+                        help="Optional training JSONL for character-shingle overlap with evaluation prompts")
+    parser.add_argument("--near-overlap-threshold", type=float, default=.8)
+    parser.add_argument("--near-overlap-width", type=int, default=4)
+    parser.add_argument("--near-overlap-action", choices=("report", "error"), default="report")
     parser.add_argument("--model-tag")
     parser.add_argument("--step", type=int)
     parser.add_argument("--output", type=Path, required=True)
@@ -128,7 +133,7 @@ def main(argv=None):
     device_type = args.device_type or autodetect_device_type()
     distributed, rank, _, world_size, device = compute_init(device_type)
     try:
-        cases = suite_hash = overlap = None
+        cases = suite_hash = overlap = near_overlap = None
         split_audits = []
         local_error = None
         try:
@@ -140,9 +145,18 @@ def main(argv=None):
                 cases, hash_file=args.train_hashes,
                 dataset_dirs=args.train_dataset_dir,
             )
+            if args.near_overlap_jsonl:
+                from eval.near_overlap import scan_near_overlap
+                near_overlap = scan_near_overlap(cases, args.near_overlap_jsonl,
+                                                 threshold=args.near_overlap_threshold,
+                                                 width=args.near_overlap_width)
+                if args.near_overlap_action == "error" and near_overlap["matches"]:
+                    raise ValueError(f"Near-overlap audit matched {len(near_overlap['matches'])} cases")
             if rank == 0:
                 if args.output.resolve() == args.suite.resolve():
                     raise ValueError("Evaluation report cannot replace the input suite")
+                if args.output.resolve() in {source.resolve() for source in args.near_overlap_jsonl}:
+                    raise ValueError("Evaluation report cannot replace a near-overlap input")
                 if args.output.exists() and not args.overwrite:
                     raise FileExistsError(f"Report already exists: {args.output}; use --overwrite")
         except Exception as error:
@@ -203,6 +217,9 @@ def main(argv=None):
                 "compute_dtype": str(model.cos.dtype),
                 "train_hash_stream_sha256": overlap.get("train_hash_stream_sha256"),
             }
+            if near_overlap is not None:
+                settings["near_overlap"] = {key: near_overlap[key] for key in ("method", "width", "threshold")}
+                settings["near_overlap"]["source_sha256"] = [item["sha256"] for item in near_overlap["sources"]]
             protocol = fingerprint_protocol(
                 suite_sha256=suite_hash, tokenizer_sha256=tokenizer_sha256(tokenizer),
                 checkpoint_id=meta["checkpoint_id"], settings=settings,
@@ -320,6 +337,8 @@ def main(argv=None):
                                      "model_config_verified": meta.get("model_config_verified", False),
                                      "checkpoint_file_sha256": model_hashes[0] if len(model_hashes) == 1 else None,
                                      "run_identity": meta.get("run_identity")}})
+            if near_overlap is not None:
+                report["near_overlap"] = near_overlap
             if args.compare_with is not None:
                 with args.compare_with.open("r", encoding="utf-8") as stream:
                     earlier = json.load(stream)

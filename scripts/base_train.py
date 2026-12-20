@@ -74,7 +74,7 @@ from nanochat.cooperative_stop import (
     StopSignals, checkpoint_timer_due_on_primary, stop_flags,
 )
 from nanochat.run_identity import RunRecorder, local_device_topology
-from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
+from nanochat.update_diagnostics import capture_update_probe, probe_residual_gates, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.offline import offline_enabled, preflight_offline
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
@@ -730,6 +730,12 @@ if resuming:
     num_flops_per_token = model.estimate_flops()
 
 prior_policy = meta_data.get("training_policy", {}) if resuming else {}
+if args.residual_gate_probe_every < 0 or args.residual_gate_probe_tokens < 1:
+    parser.error("Residual gate probing requires a nonnegative interval and positive token cap")
+if args.residual_gate_probe_every and model.stream_readout is None:
+    parser.error("Residual gate probing requires enabled Qwen four-stream gates")
+if model.config.mx_qat and args.fp8:
+    parser.error("--mx-qat cannot be combined with --fp8")
 check_fp8(gpu_profile, args.fp8, parser)
 preference = gpu_attention.choose(gpu_profile, explicit_backend or prior_policy.get("attention_backend"),
                                   model.config, precision.dtype, args.independent_documents, args.fa2_mode)
@@ -873,7 +879,12 @@ if gpu_report["graph"] and 0 < remaining_microsteps <= 3:
     parser.error("--cuda-graph=on needs at least 4 microsteps (3 warmups and 1 replay)")
 if args.expert_parallel and not graph_reason:
     parser.error("Expert parallelism requires --cuda-graph=off")
-if graph_reason and not args.expert_parallel:
+if args.compile_graph_model:
+    if graph_reason:
+        parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
+    # The explicit GraphedTrainStep owns capture and static buffers.
+    model = torch.compile(model, dynamic=False, options={"triton.cudagraphs": False})
+elif graph_reason and not args.expert_parallel and not orig_model.config.mx_qat:
     model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
@@ -1720,6 +1731,8 @@ while True:
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
     window_audit_attempts = []
+    probe_due = args.residual_gate_probe_every and (step + 1) % args.residual_gate_probe_every == 0
+    gate_stats = None
     for attempt in range(max_window_retries + 1):
         if attempt:
             # The state replays the first unconsumed batch of this window. This
@@ -1737,6 +1750,10 @@ while True:
             torch.set_rng_state(cpu_rng_before_window)
             if cuda_rng_before_window is not None:
                 torch.cuda.set_rng_state(cuda_rng_before_window, device)
+        if probe_due:
+            probe_tokens = x[:1, :args.residual_gate_probe_tokens].clone()
+            probe_docs = (None if document_ids is None
+                          else document_ids[:1, :args.residual_gate_probe_tokens].clone())
         model.zero_grad(set_to_none=True)
         window_nats = torch.zeros((), dtype=torch.float64, device=device)
         window_targets = torch.zeros((), dtype=torch.int64, device=device)
@@ -1888,6 +1905,9 @@ while True:
             routing = finish_routing(orig_model, report=step % 100 == 0)
             if routing:
                 print0(f"Router usage at step {step}: {routing}")
+        if probe_due:
+            gate_stats = probe_residual_gates(orig_model, probe_tokens, document_ids=probe_docs,
+                                              reset_document_positions=args.reset_document_positions)
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
@@ -2079,6 +2099,7 @@ while True:
         fp16_overflows=total_overflows,
         gradient_stats=optimizer.last_step_stats if step % 100 == 0 else None,
         parameter_update_probe=update_probe_stats,
+        **({"residual_gate_probe": gate_stats} if gate_stats is not None else {}),
         fp8_weight_scale_samples=fp8_scale_stats,
         step_seconds=dt, nominal_tokens=total_batch_size,
         compiled=step_compile_seconds > 0,
@@ -2088,12 +2109,13 @@ while True:
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
     # it spends ~500ms scanning for cycles quite frequently, just to end up cleaning up very few tiny objects each time.
     # So we manually manage and help it out here
-    if first_step_of_run:
-        gc.collect() # manually collect a lot of garbage from setup
-        gc.freeze() # immediately freeze all currently surviving objects and exclude them from GC
-        gc.disable() # nuclear intervention here: disable GC entirely except:
-    elif step % 5000 == 0: # every 5000 steps...
-        gc.collect() # manually collect, just to be safe for very, very long runs
+    if not args.keep_python_gc:
+        if first_step_of_run:
+            gc.collect()
+            gc.freeze()
+            gc.disable()
+        elif step % 5000 == 0:
+            gc.collect()
 
 # print a few more stats
 if train_profiler is not None and not profile_closed:

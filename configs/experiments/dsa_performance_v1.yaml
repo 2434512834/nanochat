@@ -1,0 +1,32 @@
+kind: EXPERIMENT
+version: 1
+entrypoint: scripts.base_train
+checkpoint: null
+tokenizer: null
+architecture: inherit unchanged from verified multi-KV DSA Base weights
+dsa_top_k: inherit
+dsa_index_heads: inherit
+dataset_path: data/base
+data_manifest:
+  data/base/train/shard_00000.parquet: 054ddbd98abf30d773c54de578fc9d579bafeb6c14e04e97bd36aa90e825bf9b
+  data/base/train/shard_00001.parquet: d4cfe1de19f4fd976022a9047458655968bc5583582ec5fa714801ec2be2c93c
+  data/base/val/shard_06542.parquet: 769fe59d108dfd2cfa186c63173b83fbfb90a7adb3519519ba6eaa6ca9889f94
+independent_documents: true
+compute_dtype: bfloat16
+attention_backend: sdpa
+full_sequence_backend: torch
+world_size: 1
+total_batch_size: 8192
+seed: 2026
+warmup_steps: 5
+measured_steps: 15
+profiler_steps: 1
+cases:
+  dsa_2048:
+    max_seq_len: 2048
+    device_batch_size: 2
+    gradient_accumulation: 2
+  dsa_4096:
+    max_seq_len: 4096
+    device_batch_size: 2
+    gradient_accumulation: 1

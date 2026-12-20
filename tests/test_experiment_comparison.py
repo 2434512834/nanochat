@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from nanochat.experiment_comparison import compare_paired_runs
+from nanochat.experiment_comparison import compare_paired_runs, promotion_decision
 
 
 def run(condition, seed, score):
@@ -29,6 +29,20 @@ def test_paired_ablation_reports_differences_and_exploratory_scope():
     assert result["mean_difference"] == pytest.approx(0.1)
     assert result["interpretation"] == "screening only"
     assert result["bootstrap_95pct_mean_interval"] is None
+
+
+def test_promotion_requires_frozen_seeds_quality_and_cost():
+    records = []
+    for seed in range(3):
+        candidate = run("candidate", seed, .4)
+        candidate["metrics"]["device_seconds"] = 10
+        records.extend((run("baseline", seed, .5), candidate))
+    args = dict(changed_factor="attention_backend", metric="accuracy", seeds=[0, 1, 2],
+                direction="lower", min_gain=.05, max_candidate_seconds=30)
+    assert promotion_decision(records, **args)["promote"]
+    assert promotion_decision(records[:-1], **args)["missing_runs"] == [{"seed": 2, "condition": "candidate"}]
+    assert promotion_decision(records, **(args | {"direction": "higher"}))["reason"] == "quality_threshold_not_met"
+    assert promotion_decision(records, **(args | {"max_candidate_seconds": 29}))["reason"] == "cost_ceiling_exceeded"
 
 
 def test_ablation_rejects_changed_controls_or_multiple_factors():

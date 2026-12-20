@@ -9,8 +9,10 @@ from nanochat.model_config import bind_model_config, parse_model_config
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("profile", ["kimi-pro", "qwen4"])
-def test_text_profile(profile, device):
+@pytest.mark.parametrize(("profile", "gated_streams"), [
+    ("kimi-pro", False), ("qwen4", False), ("qwen4", True),
+])
+def test_text_profile(profile, gated_streams, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.manual_seed(123)
@@ -19,10 +21,19 @@ def test_text_profile(profile, device):
                                                   ngram_buckets=37, mtp_attention=True, ffn_activation="swiglu"))
     cfg = GPTConfig(n_head=4, n_kv_head=4, n_embd=32, sequence_len=32, vocab_size=32,
                     compute_dtype="float32", experts=4, expert_top_k=2, shared_expert=True,
-                    text_profile=profile, **({"n_layer": 4} | options))
-    assert parse_model_config(bind_model_config(cfg), require_digest=True) == cfg
+                    text_profile=profile, qwen_gated_streams=gated_streams, **({"n_layer": 4} | options))
+    binding = bind_model_config(cfg)
+    if gated_streams:
+        assert "qwen_gated_streams" not in binding["model_config"]
+        legacy = {key: value for key, value in vars(cfg).items() if key != "qwen_gated_streams"}
+        assert parse_model_config({"model_config": legacy}, require_digest=True) == cfg
+    elif profile == "qwen4":
+        assert binding["model_config"]["qwen_gated_streams"] is False
+    assert parse_model_config(binding, require_digest=True) == cfg
     with torch.device("meta"):
         model = GPT(cfg)
+    assert (model.stream_readout is not None) == gated_streams
+    assert all((block.attn_stream is not None) == gated_streams for block in model.transformer.h)
     model.to_empty(device=device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
@@ -88,3 +99,22 @@ def test_qwen_projection_geometry_and_ties():
     starts = torch.zeros(1, 1, dtype=torch.long)
     scores, choice = sparse._rank(query, keys, torch.arange(0, 28, 4)[None], starts, starts + 24)
     assert torch.equal(choice, scores.topk(1).indices)
+
+
+@pytest.mark.parametrize("length", [8, 20])
+def test_qwen_qsa_reference_graph_topk_gradient(length):
+    """Both dense-mask and compact TopK paths follow the reference graph."""
+    cfg = GPTConfig(n_embd=32, n_head=4, n_kv_head=2, n_layer=4,
+                    sequence_len=32, qsa_budget=4, text_profile="qwen4", qsa_reference_graph=True)
+    assert parse_model_config(bind_model_config(cfg), require_digest=True) == cfg
+    sparse = attention_class(cfg, 3)(cfg, 3)
+    x = torch.randn(2, length, 32, requires_grad=True)
+    cos = x.new_ones(1, length, 1, cfg.attention_head_dim // 2)
+    sin = torch.zeros_like(cos)
+    sparse(x, (cos, sin), (-1, 0), None).square().sum().backward()
+    assert sparse.c_q.weight.grad is not None
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    for name in ("index_q", "index_k"):
+        assert getattr(sparse, name).weight.grad is None
+    assert sparse.query_scale.grad is None
+    assert sparse.key_scale.grad is None

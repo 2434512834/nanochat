@@ -22,6 +22,9 @@ class GatedDeltaNet(nn.Module):
         c, h = config.n_embd, config.n_head
         self.heads, self.dim = h, c // h
         self.grouped_values = config.text_profile == "qwen4"
+        # The diagnostic Qwen4 reference graph preserves the official BF16
+        # gated-norm cast order. Formal training keeps its existing path.
+        self.reference_gated_norm = self.grouped_values and config.qsa_reference_graph
         if self.grouped_values:
             self.heads = 2 * h
             self.decay_log_scale = nn.Parameter(torch.zeros(1, self.heads))
@@ -122,6 +125,12 @@ class GatedDeltaNet(nn.Module):
 
     def _output(self, normalized, x):
         if self.grouped_values:
+            if self.reference_gated_norm:
+                # Official Qwen4 casts normalized values to the input dtype
+                # before scaling, then evaluates the sigmoid gate in FP32.
+                scaled = normalized.to(x.dtype) * self.output_scale
+                gate = self.gate(x).float().sigmoid()
+                return self.c_proj((scaled * gate).to(x.dtype).flatten(-2))
             normalized = normalized * self.output_scale
             gate = self.gate(x).sigmoid()
         else:

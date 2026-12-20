@@ -71,3 +71,21 @@ def test_csa_matches_masked():
     torch.testing.assert_close(y, ref)
     torch.testing.assert_close(torch.autograd.grad(y.sum(), x, retain_graph=True)[0],
                                torch.autograd.grad(ref.sum(), x)[0], atol=2e-6, rtol=1e-4)
+
+
+def test_distance_observer_reports_sparse_teacher_support():
+    from nanochat.attention.dsa import DeepSeekSparseAttention
+    from nanochat.attention.indexer_loss import IndexTeacher
+
+    cfg = replace(small_config(make_tokenizer()), dsa_top_k=2, compute_dtype="float32")
+    layer = DeepSeekSparseAttention(cfg, 0)
+    observer = IndexTeacher(distance_bounds=(1, 3))
+    length = 6
+    x = torch.randn(1, length, cfg.n_embd)
+    q = k = torch.randn(1, length, cfg.n_head, cfg.attention_head_dim)
+    observer(layer, x, q, k, torch.ones((1, length, length), dtype=torch.bool).tril())
+    report = observer.summary()
+    assert report["invalid_selected_keys"] == 0
+    assert report["sparse_queries"] == 4
+    assert sum(band["keys"] for band in report["sparse_teacher_distance"]) == 8
+    assert sum(band["matched"] for band in report["sparse_teacher_distance"]) / 8 == report["sparse_recall"]

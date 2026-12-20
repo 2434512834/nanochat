@@ -361,7 +361,8 @@ class Engine:
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
                        top_k=None, seed=42, *, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
-                       action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False):
+                       action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
+                       images=None, mtp_draft_cache=False):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -395,6 +396,10 @@ class Engine:
             raise TypeError("stop_on_terminal and enable_tools must be bool")
         if type(pure_llm_mode) is not bool:
             raise TypeError("pure_llm_mode must be bool")
+        if type(mtp_draft_cache) is not bool or (mtp_draft_cache and not speculative):
+            raise ValueError("mtp_draft_cache requires speculative decoding")
+        if images is not None and (prefill_chunk_size is not None or cache_scope is not None or speculative):
+            raise ValueError("Image input requires an unchunked, uncached prompt without speculative decoding")
         if pure_llm_mode:
             enable_tools = False
         if not stop_on_terminal and enable_tools:
@@ -440,7 +445,8 @@ class Engine:
             from nanochat.mtp_decode import verified_tokens
             cache = KVCache(batch_size=1, seq_len=len(tokens)+max_tokens, device=device, dtype=dtype,
                             **kv_model_kwargs)
-            for count, token in enumerate(verified_tokens(self.model, tokens, cache, max_tokens), 1):
+            output = verified_tokens(self.model, tokens, cache, max_tokens, cache_draft=mtp_draft_cache)
+            for count, token in enumerate(output, 1):
                 reason = None
                 if stop_on_terminal and token in (assistant_end, bos):
                     reason = "eos" if token == assistant_end else "bos"
@@ -484,7 +490,8 @@ class Engine:
             while start + size < len(tokens):
                 self.model.forward(ids[:, start:start + size], kv_cache=kv_cache_prefill, logits_mode="none")
                 start += size
-            return self.model.forward(ids[:, start:], kv_cache=kv_cache_prefill, logits_mode="last")
+            extra = {} if images is None else {"images": images}
+            return self.model.forward(ids[:, start:], kv_cache=kv_cache_prefill, logits_mode="last", **extra)
 
         def observe_phase(name, run):
             return run() if phase_observer is None else phase_observer(name, run)

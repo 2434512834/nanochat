@@ -1,6 +1,8 @@
 """Parameter, compute and KV memory estimates shared by GPT and benchmarks."""
 from torch import nn
 
+from nanochat.mx_quant import PackedMXLinear
+
 
 def _window_key_count(left, context_len):
     """A left window counts earlier keys; the current position is also visible."""
@@ -43,12 +45,16 @@ class ModelStats:
         """
         # FP8 conversion replaces our Linear with another nn.Linear subclass;
         # the model FLOPs must not change with the chosen matmul precision.
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        def count(module):
+            return sum(layer.in_features * layer.out_features for layer in module.modules()
+                       if isinstance(layer, (nn.Linear, PackedMXLinear)))
+
+        matmul_params = count(self)
         if self.config.experts:
             matmul_params -= sum(
-                (len(block.mlp.experts) - self.config.expert_top_k) * p.numel()
+                (len(block.mlp.experts) - self.config.expert_top_k) * count(block.mlp.experts[0])
                 for block in self.transformer.h if hasattr(block.mlp, "experts")
-                for p in block.mlp.experts[0].parameters())
+            )
         return matmul_params
 
     def estimate_decode_flops(self, context_len):
@@ -119,6 +125,9 @@ class ModelStats:
             transformer_matrices += sum(p.numel() for p in self.stream_readout.parameters())
         if self.mtp_layer is not None:
             transformer_matrices += sum(p.numel() for p in self.mtp_layer.parameters())
+        if self.vision is not None:
+            wte += self.vision.positions.weight.numel()
+            transformer_matrices += sum(p.numel() for p in self.vision.projection_parameters())
         scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel() + self.smear_lambda.numel() + self.backout_lambda.numel()
         total = wte + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"

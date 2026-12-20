@@ -167,6 +167,10 @@ def base_parser():
     parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
+    parser.add_argument("--residual-gate-probe-every", type=int, default=0,
+                        help="Sample four-stream read/write gates every N committed updates (0 disables)")
+    parser.add_argument("--residual-gate-probe-tokens", type=int, default=128,
+                        help="Maximum input tokens from one row for the scheduled gate probe")
     parser.add_argument("--eval-final-only", action="store_true",
                         help="evaluate val bpb only at the final step when validation is enabled")
     parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -188,6 +192,10 @@ def base_parser():
     parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
     parser.add_argument("--mtp-weight", type=float, default=0.1)
     parser.add_argument("--fim-rate", type=float, default=0., help="Reorder eligible documents for code infilling")
+    parser.add_argument("--compile-graph-model", action="store_true",
+                        help="Compile the Base model before explicit forward/backward CUDA Graph capture")
+    parser.add_argument("--keep-python-gc", action="store_true",
+                        help="Leave Python GC under the caller's control when hosting multiple Base runs in one process")
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
     return parser
 

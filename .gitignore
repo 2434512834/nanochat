@@ -18,5 +18,10 @@ wandb/
 /data/mid/
 /outputs/scale-pilot/
 /outputs/qwen_plus/
+/outputs/qwen4_official_parity/reference_env/
+/outputs/qwen4_official_parity/checkpoint/
+/outputs/qwen4_official_parity/reference_metadata/*.header.bin
+/outputs/qwen4_official_parity/reference_metadata/*.first_mib.bin
+/outputs/qwen4_official_parity/reference_metadata/transformers-*.tar.gz
 /data/mid_reviewed/
 /data/mid_specialist/

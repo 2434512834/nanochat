@@ -17,7 +17,7 @@ class PredictionLayer(torch.nn.Module):
         self.output = Linear(width, width, bias=False)
         self.ffn = make_ffn(config)
 
-    def forward(self, states, teacher, segments, cos, sin):
+    def project(self, states, teacher, cos, sin):
         from nanochat.attention_common import apply_rotary_emb
         shape = (states.size(-1),)
         x = self.input(torch.cat((F.rms_norm(states, shape), F.rms_norm(teacher, shape)), -1))
@@ -25,11 +25,18 @@ class PredictionLayer(torch.nn.Module):
         rotary = q.size(-1) // 2
         q = apply_rotary_emb(q, cos[..., :rotary], sin[..., :rotary])
         k = apply_rotary_emb(k, cos[..., :rotary], sin[..., :rotary])
-        causal = (segments[:, :, None] == segments[:, None, :]).tril()
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
-                                             v.transpose(1, 2), attn_mask=causal[:, None])
-        x = x + self.output(out.transpose(1, 2).reshape_as(x))
+        return x, q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+
+    def finish(self, x, attention):
+        x = x + self.output(attention.transpose(1, 2).reshape_as(x))
+        shape = (x.size(-1),)
         return F.rms_norm(x + self.ffn(F.rms_norm(x, shape)), shape)
+
+    def forward(self, states, teacher, segments, cos, sin):
+        x, q, k, v = self.project(states, teacher, cos, sin)
+        causal = (segments[:, :, None] == segments[:, None, :]).tril()
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=causal[:, None])
+        return self.finish(x, out)
 
 
 def resolve_depth(enabled, depth, *, explicit=False, resume=False):

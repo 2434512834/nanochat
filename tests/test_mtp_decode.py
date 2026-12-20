@@ -7,8 +7,28 @@ from nanochat import mtp_decode
 from test_checkpoint_manager import make_tokenizer
 
 
+def test_incremental_draft_features_match_full_prefix(monkeypatch):
+    torch.manual_seed(5)
+    config = GPTConfig(n_layer=1, n_head=2, n_kv_head=2, n_embd=32, sequence_len=16,
+                       vocab_size=64, compute_dtype="float32", mtp_attention=True)
+    model = GPT(config).eval()
+    model.init_weights()
+    monkeypatch.setattr(mtp_decode, "greedy", lambda model, features: features[:, -1])
+    states = torch.randn(1, 9, 32)
+    teachers = torch.randint(0, 64, (1, 9))
+    cache = mtp_decode.DraftCache(9)
+    start = 0
+    with torch.inference_mode():
+        for end in (3, 5, 7, 9):
+            expected = mtp_decode.draft_token(model, states[:, :end], teachers[:, :end])
+            actual = mtp_decode.cached_draft_token(model, states[:, start:end], teachers[:, start:end], cache)
+            torch.testing.assert_close(actual, expected)
+            start = end
+
+
 @pytest.mark.parametrize("route", ["dense", "gdn_qsa", "kda_dsa"])
-def test_verified_cache_continuation(route, monkeypatch):
+@pytest.mark.parametrize("cached", [False, True])
+def test_verified_cache_continuation(route, cached, monkeypatch):
     torch.manual_seed(59)
     tok = make_tokenizer()
     options = {"dense": {}, "gdn_qsa": dict(qsa_budget=8,text_profile="qwen4",ngram_buckets=37),
@@ -25,19 +45,21 @@ def test_verified_cache_continuation(route, monkeypatch):
     prompt = [10,21,32,43]
     args = dict(max_tokens=10,temperature=0,enable_tools=False,stop_on_terminal=False)
     expected = list(engine.generate_steps(prompt,**args))
-    assert list(engine.generate_steps(prompt,speculative=True,**args))==expected
+    speculative = dict(speculative=True, mtp_draft_cache=cached)
+    draft_function = "cached_draft_token" if cached else "draft_token"
+    assert list(engine.generate_steps(prompt,**speculative,**args))==expected
     for decisions in ((True,), (False,), (True,False), (False,True)):
         calls = []
-        def controlled(model, hidden, ids):
+        def controlled(model, hidden, ids, *cache):
             i = len(calls)
             accept = decisions[i%len(decisions)]
             token = expected[2*i+1].token_ids[0]
             calls.append(accept)
             return ids.new_tensor([[token if accept else (token+1)%config.vocab_size]])
-        monkeypatch.setattr(mtp_decode,"draft_token",controlled)
-        assert list(engine.generate_steps(prompt,speculative=True,**args))==expected
+        monkeypatch.setattr(mtp_decode,draft_function,controlled)
+        assert list(engine.generate_steps(prompt,**speculative,**args))==expected
         assert len(calls)==5
     monkeypatch.setattr(tok,"get_bos_token_id",lambda: expected[1].token_ids[0])
     args["stop_on_terminal"] = True
-    monkeypatch.setattr(mtp_decode,"draft_token",lambda model,h,ids: ids.new_tensor([[7]]))
-    assert list(engine.generate_steps(prompt,speculative=True,**args))==list(engine.generate_steps(prompt,**args))
+    monkeypatch.setattr(mtp_decode,draft_function,lambda model,h,ids,*cache: ids.new_tensor([[7]]))
+    assert list(engine.generate_steps(prompt,**speculative,**args))==list(engine.generate_steps(prompt,**args))

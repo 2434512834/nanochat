@@ -179,6 +179,37 @@ class ProcessVerifier(RewardVerifier):
         return self.progress(response, environment) == 1.
 
 
+class AlgebraProcessVerifier(RewardVerifier):
+    """Score the verified prefix of a bounded polynomial derivation."""
+
+    def inspect(self, response, environment):
+        expected = environment["steps"]
+        if (not isinstance(expected, list) or not 1 <= len(expected) <= 64
+                or any(not isinstance(step, str) for step in expected)):
+            raise ValueError("Algebra process needs 1 to 64 trusted step expressions")
+        steps = response.strip().splitlines()
+        matched = 0
+        for answer, target in zip(steps, expected):
+            try:
+                if not equivalent(target, answer, {}):
+                    break
+            except (ArithmeticError, ValueError, SyntaxError, RecursionError):
+                break
+            matched += 1
+        complete = matched == len(expected) == len(steps)
+        return dict(matched=matched, expected=len(expected), complete=complete,
+                    first_invalid_step=None if complete else matched + 1)
+
+    def progress(self, response, environment):
+        report = self.inspect(response, environment)
+        if report["matched"] == report["expected"] and not report["complete"]:
+            return 0.
+        return report["matched"] / report["expected"]
+
+    def verify(self, prompt, response, reference, environment):
+        return self.inspect(response, environment)["complete"]
+
+
 class PreferenceVerifier(RewardVerifier):
     def verify(self, prompt, response, reference, environment):
         votes = Counter(environment["votes"])
@@ -197,7 +228,7 @@ class StrictDecimalVerifier(RewardVerifier):
 VERIFIERS = dict(calculation=CalculationVerifier(), evidence=EvidenceVerifier(), numeric_strict=StrictDecimalVerifier(), math=MathVerifier(), code=CodeVerifier(), logic=LogicVerifier(),
                  instruction=InstructionVerifier(), json=JsonVerifier(), tool=ToolVerifier(),
                  conversation=ConversationVerifier(), fact=FactVerifier(), agent=AgentVerifier(),
-                 process=ProcessVerifier(), preference=PreferenceVerifier())
+                 process=ProcessVerifier(), algebra_process=AlgebraProcessVerifier(), preference=PreferenceVerifier())
 NAMES = ("exact", "numeric_last", *VERIFIERS)
 
 
@@ -209,7 +240,7 @@ def score(name, prompt, response, reference, environment):
     if not response.strip() or len(response) > 32768:
         return 0.
     try:
-        if name == "process":
+        if name in ("process", "algebra_process"):
             return verifier.progress(response, environment)
         return float(verifier.verify(prompt, response, reference, environment))
     except (ArithmeticError, ValueError, TypeError, LookupError, SyntaxError, RecursionError, subprocess.TimeoutExpired):

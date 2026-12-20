@@ -1258,6 +1258,9 @@ data = [
 gpu = [
     { name = "torch", version = "2.9.1+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" } },
 ]
+vision = [
+    { name = "pillow" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -1275,6 +1278,7 @@ requires-dist = [
     { name = "kernels", specifier = ">=0.11.7" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "openpyxl", marker = "extra == 'data'", specifier = ">=3.1.5" },
+    { name = "pillow", marker = "extra == 'vision'", specifier = ">=10.0.0" },
     { name = "psutil", specifier = ">=7.1.0" },
     { name = "pyarrow", specifier = ">=21.0.0" },
     { name = "rustbpe", specifier = ">=0.1.0" },
@@ -1285,7 +1289,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'gpu'", specifier = "==2.9.1", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "nanochat", extra = "gpu" } },
     { name = "wandb", specifier = ">=0.21.3" },
 ]
-provides-extras = ["data", "cpu", "gpu"]
+provides-extras = ["vision", "data", "cpu", "gpu"]
 
 [package.metadata.requires-dev]
 dev = [

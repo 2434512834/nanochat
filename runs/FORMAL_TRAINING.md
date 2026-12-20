@@ -18,12 +18,21 @@ summary.json 中 frontier 仅在同档至少两个试验的实际估算量与目
 ```bash
 .venv/bin/python -m scripts.formal_plan --depth 32 --attention dsa
 .venv/bin/python -m scripts.formal_plan --depth 32 --attention csa2 --cpt-ep 8 --output runs/local_moe.json
+.venv/bin/python -m scripts.formal_plan --depth 32 --attention dsa --compute-dtype=bfloat16 --output runs/local_bf16.json
 ```
 
-默认 plans 取深度 16、24、32 或 40。可用 --steps 指定基础训练更新次数。使用 --output 时生成新文件，命令本身不会训练。默认 32 层的 DSA 配方也已保存为 runs/formal_cycle.json。两种架构都启用 attention-gated，跨层注意力负责读取历史层，逐通道可学习门控控制当前层的残差更新。
+训练计划支持深度 16、24、32 或 40。可用 `--steps` 指定基础训练更新次数。使用 `--output` 时生成新文件，命令本身不启动训练。默认 32 层的 DSA 配方已保存为 runs/formal_cycle.json。两种架构都默认使用原有单路残差。可追加 `--residual-mode attention-gated` 开启带门控的跨层注意力，或用 `--residual-mode streams --residual-streams 4` 启用四路残差。
+
+`--compute-dtype=bfloat16` 或 `--compute-dtype=float32` 为生成配方中的各训练阶段显式设置计算精度。直接调用 `base_train`、`indexer_train`、`cpt_train`、`chat_sft`、`distill_train`、`rlvr_train`、`chat_rl` 或 `chat_dpo` 时也可传同名参数。若在配方中单独设置 Indexer，使用该阶段的 `compute_dtype` 字段，其余训练阶段使用 `args`。自动纠错训练使用 `self_improve.compute_dtype`。需要 DPO 时，在配方中增加 `dpo` 阶段并指定训练与验证偏好数据。
 
 - DSA 使用 Top-128 和分差裁剪。独立索引训练阶段从 512 降至 128，LM 损失权重 0.2，验证集稀疏注意力质量下限 0.5。
 - CSA2 启用可学习池化，跳过 DSA 专用索引训练。--cpt-ep 8 将基础架构改为 64 个路由专家、Top-4、一个共享专家和两层前置稠密层。七个 CPT 阶段使用 8 进程，每进程持有每层 8 个路由专家及对应优化器状态。基础训练、SFT、RLVR 和推理仍使用完整模型。不要把 CPT 并行度当成全流程并行度。
+
+## GDN 的 Muon 基准
+
+GDN 的正式训练对照采用三个独立的 Q、K、V 权重矩阵，每个矩阵按自己的形状执行 Muon 更新。可运行的原生 GDN 对照见 [A22 基准脚本](../outputs/a22_gdn_muon/benchmark.py) 的 `separate` 组。当前正式配方采用 DSA，GDN 训练入口目前只提供融合 QKV 权重。
+
+融合 QKV 的 `whole`、`projection`、`head` 保留用于实验。A22 实测显示三种融合模式均与独立 Q/K/V 更新存在差异。[A22 审计结果](../outputs/a22_gdn_muon/audit.md)
 
 ## 数据与训练
 

@@ -11,6 +11,9 @@ def graph_enabled(args, device, world_size=1):
 
 
 def enable_training_graphs(model):
+    if getattr(getattr(model, "config", None), "mx_qat", False):
+        print("Using eager training for reference MX-QAT", flush=True)
+        return
     # Preserve parameter names and keep sampling, reference scoring and evaluation eager.
     forward = model.forward
     compiled = torch.compile(forward, mode="reduce-overhead", dynamic=False)

@@ -48,7 +48,6 @@
         "--attention=dsa",
         "--dsa-top-k=128",
         "--dsa-score-gap=4",
-        "--residual-mode=attention-gated",
         "--ngram-buckets=0",
         "--eval-tokens=1048576",
         "--eval-every=500",

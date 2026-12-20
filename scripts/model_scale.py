@@ -17,7 +17,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     if extensions["text_profile"] == "qwen4" and (getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0)):
         extensions["mtp_attention"] = True
     if aspect_ratio is not None and attention == "mha":
-        for name in ("qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
+        for name in ("qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "qwen_gated_streams", "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
                      "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
             extensions[name] = DEFAULTS[name]

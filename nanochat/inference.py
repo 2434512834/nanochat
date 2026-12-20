@@ -8,6 +8,7 @@ import torch
 from nanochat import checkpoint_manager
 from nanochat.common import resolve_precision_policy
 from nanochat.gpt import Linear
+from nanochat.mx_quant import PackedMXLinear, pack_inference_weights
 
 
 def add_inference_weight_arguments(parser):
@@ -21,11 +22,16 @@ def add_inference_weight_arguments(parser):
         "--no-resident-weights", dest="resident_weights", action="store_false",
         help="Keep checkpoint Linear weights and cast during forward instead of once on CUDA",
     )
+    parser.add_argument("--packed-mx", action="store_true",
+                        help="Use packed MXFP4 FFN weights on an MX-QAT checkpoint")
+    parser.add_argument("--moe-skip-empty", action="store_true",
+                        help="Skip local unrouted experts during inference without gradients")
 
 
 def load_inference_model(source, device, *, resident_weights=True, model_tag=None, step=None,
                          attention_backend=None, allow_unverified_tokenizer=False,
-                         inference_context_len=None, inference_dtype=None, context_validation_report=None):
+                         inference_context_len=None, inference_dtype=None, context_validation_report=None,
+                         packed_mx=False, moe_skip_empty=False):
     """Load a fresh eval checkpoint. The only conversion site is inside this loader."""
     precision = resolve_precision_policy(device, inference_dtype or os.getenv("NANOCHAT_INFER_DTYPE"))
     model, tokenizer, meta = checkpoint_manager.load_model(
@@ -49,6 +55,19 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
         return sum(p.numel() * p.element_size() for p in model.parameters())
 
     before = parameter_bytes()
+    if packed_mx and not model.config.mx_qat:
+        raise ValueError("Packed MX weights require an MX-QAT checkpoint")
+    packed_layers = pack_inference_weights(model) if packed_mx else []
+    if moe_skip_empty:
+        from nanochat.training_routes.experts import SparseExperts
+        if not model.config.experts:
+            raise ValueError("Skipping empty experts requires an MoE checkpoint")
+        for layer in model.modules():
+            if isinstance(layer, SparseExperts):
+                layer.skip_empty_inference = True
+    packed_bytes = sum(buffer.numel() * buffer.element_size()
+                       for layer in model.modules() if isinstance(layer, PackedMXLinear)
+                       for buffer in layer.buffers())
     converted = []
     dtype = model.compute_dtype
     enabled = (resident_weights and model.cos.is_cuda
@@ -67,4 +86,8 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
         "parameter_bytes_before": before,
         "parameter_bytes_after": parameter_bytes(),
     }
+    if packed_layers:
+        report.update(mx_packed_layers=packed_layers, mx_packed_buffer_bytes=packed_bytes)
+    if moe_skip_empty:
+        report["moe_skip_empty"] = True
     return model, tokenizer, {**meta, "inference_weights": report}

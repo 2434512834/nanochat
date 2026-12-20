@@ -3,18 +3,23 @@ import argparse
 import json
 from pathlib import Path
 
+from nanochat.training_routes.architecture import DEFAULTS, residual_options
 from scripts.model_scale import estimate
 from scripts.training_cli import base_parser
-from scripts.training_cycle import validate
+from scripts.training_cycle import NATIVE, validate
 
 
-def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, specialist_mid=False):
+def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, specialist_mid=False,
+                   residual_mode=DEFAULTS["residual_mode"], residual_streams=DEFAULTS["residual_streams"],
+                   residual_span=0, gated_residual=False, compute_dtype=None):
     if depth not in (16,24,32,40) or ep not in (0,2,4,8,16,32,64):
         raise ValueError("Expected supported depth and equal expert partitions")
     recipe = json.loads(Path("runs/formal_cycle.json").read_bytes())
     if reviewed_mid and specialist_mid:
         raise ValueError("Choose one mid-training corpus")
-    if reviewed_mid or specialist_mid or ep:
+    if compute_dtype not in (None, "bfloat16", "float32"):
+        raise ValueError("Formal stages support bfloat16 or float32")
+    if reviewed_mid or specialist_mid or ep or compute_dtype:
         data = Path(recipe["mid_training"]).read_text()
         if reviewed_mid:
             data = data.replace("data/mid/", "data/mid_reviewed/")
@@ -24,6 +29,12 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
     base = recipe["stages"][1]
     flags = [a for a in base["args"] if not a.startswith(("--depth=", "--model-type="))]
     flags.append(f"--depth={depth}")
+    for key, value in (("residual_mode", residual_mode), ("residual_streams", residual_streams),
+                       ("residual_span", residual_span)):
+        if value != DEFAULTS[key]:
+            flags.append(f"--{key.replace('_', '-')}={value}")
+    if gated_residual:
+        flags.append("--gated-residual")
     if attention == "csa2":
         flags = [a for a in flags if not a.startswith(("--attention=", "--dsa-"))]
         flags.extend(["--attention=csa2","--csa-learned-pool","--sparse-budget=128"])
@@ -38,7 +49,8 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
                       "--first-dense-layers=2",f"--expert-hidden-dim={depth*32}",
                       f"--expert-latent-dim={depth*32}","--router-bias-rate=0.001","--router-z-loss=0.001"])
         mid = recipe["mid_training"]
-        mid.update(processes=ep, runtime_args=["--parallel=data","--expert-parallel"])
+        parallel_args = ["--parallel=data", "--expert-parallel"]
+        mid.update(processes=ep, runtime_args=[*mid.get("runtime_args", []), *parallel_args])
         recipe["mid_training"] = mid
         recipe["self_improve"]["expert_processes"] = ep
         for stage in recipe["stages"]:
@@ -49,7 +61,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
                 stage["processes"] = ep
             if stage["mode"] in {"cold_start", "joint", "agent"}:
                 stage["processes"] = ep
-                stage["args"].extend(mid["runtime_args"])
+                stage["args"].extend(parallel_args)
     else:
         flags.append("--model-type=dense")
     base["args"] = flags
@@ -59,6 +71,16 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
         recipe["run_dir"] += "-reviewed"
     if specialist_mid:
         recipe["run_dir"] += "-specialist"
+    if compute_dtype:
+        dtype_arg = f"--compute-dtype={compute_dtype}"
+        for stage in recipe["stages"]:
+            if stage["mode"] == "indexer":
+                stage["compute_dtype"] = compute_dtype
+            elif stage["mode"] in NATIVE or stage["mode"] in {"base", "sft"}:
+                stage.setdefault("args", []).append(dtype_arg)
+        recipe["mid_training"].setdefault("runtime_args", []).append(dtype_arg)
+        recipe["self_improve"]["compute_dtype"] = compute_dtype
+        recipe["run_dir"] += f"-{compute_dtype}"
     validate(recipe)
     parsed = base_parser().parse_args([*flags, f"--num-iterations={base['steps']}"])
     stats = estimate(parsed, 32768)
@@ -75,9 +97,18 @@ if __name__ == "__main__":
     parser.add_argument("--specialist-mid", action="store_true")
     parser.add_argument("--reviewed-mid", action="store_true")
     parser.add_argument("--steps", type=int)
+    parser.add_argument("--compute-dtype", choices=("bfloat16", "float32"),
+                        help="Set compute precision for every training stage in the generated recipe")
     parser.add_argument("--output", type=Path)
+    residual_options(parser)
     opts = parser.parse_args()
-    config, summary = compile_recipe(opts.depth, opts.attention, opts.cpt_ep, opts.steps, reviewed_mid=opts.reviewed_mid, specialist_mid=opts.specialist_mid)
+    config, summary = compile_recipe(
+        opts.depth, opts.attention, opts.cpt_ep, opts.steps,
+        reviewed_mid=opts.reviewed_mid, specialist_mid=opts.specialist_mid,
+        residual_mode=opts.residual_mode, residual_streams=opts.residual_streams,
+        residual_span=opts.residual_span, gated_residual=opts.gated_residual,
+        compute_dtype=opts.compute_dtype,
+    )
     print(json.dumps(summary, indent=2))
     if opts.output:
         with opts.output.open("x", encoding="utf8") as stream:

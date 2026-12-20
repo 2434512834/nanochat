@@ -88,6 +88,9 @@ def run(spec, *, promotion_check=None, audit_stage=None):
     workers = spec.get("expert_processes", 1)
     if type(workers) is not int or workers < 1:
         raise ValueError("Expected a positive expert process count")
+    compute_dtype = spec.get("compute_dtype")
+    if compute_dtype not in (None, "bfloat16", "float32"):
+        raise ValueError("Repair compute_dtype must be bfloat16 or float32")
     policy = Policy(**spec.get("search", {}))
     device = spec.get("device", "cpu")
     rounds, patience = spec["rounds"], spec.get("patience", 1)
@@ -174,6 +177,8 @@ def run(spec, *, promotion_check=None, audit_stage=None):
         if workers > 1:
             stage["processes"] = workers
             stage["args"].extend(["--parallel=data", "--expert-parallel"])
+        if compute_dtype:
+            stage["args"].extend(["--compute-dtype", compute_dtype])
         manifest = folder/"pipeline.json"
         if "continual_config" in spec:
             stage["args"].extend(["--continual-config",spec["continual_config"]])

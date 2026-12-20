@@ -1,5 +1,7 @@
 # MoE 与残差实验
 
+新建训练默认使用原有单路残差（`--residual-mode=standard`）。基础训练和正式配方生成器都可用 `--residual-mode` 选择 `attention`、`attention-gated`、`learned` 或 `streams`。`--residual-mode=streams --residual-streams=4` 选择四路残差。保留 `standard` 时可额外设置 `--residual-span 2 --gated-residual`，开启带门控的跨层残差。续训使用 checkpoint 保存的架构。
+
 在 WSL 的项目根目录预览六组命令。加上 `--execute` 才会启动训练，执行前需准备好分词器和数据，并选择尚不存在的输出目录。
 
 ```bash

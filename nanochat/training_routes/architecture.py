@@ -1,10 +1,11 @@
 import math
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(qsa_tie_policy="stable", ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
+DEFAULTS = dict(qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
-                attention_dropout=0.0, first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
-                router_bias_rate=0., residual_mode="standard", residual_streams=3,
+                attention_dropout=0.0, mx_qat=False, vision_image_size=0, vision_patch_size=16,
+                first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
+                router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
                 ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
 
@@ -13,8 +14,19 @@ def profile_attention(profile, fallback):
     return {"qwen4": "gdn+qsa", "kimi-pro": "kda+dsa"}.get(profile, fallback)
 
 
+def residual_options(parser):
+    parser.add_argument("--residual-mode", choices=("standard", "attention", "attention-gated", "learned", "streams"),
+                        default=DEFAULTS["residual_mode"], help="Residual strategy (default: standard single stream)")
+    parser.add_argument("--residual-streams", type=int, default=DEFAULTS["residual_streams"],
+                        help="Number of streams in streams mode (default: 3)")
+    parser.add_argument("--gated-residual", action="store_true", help="Gate the extra residual across each span")
+    parser.add_argument("--residual-span", type=int, default=0, help="Extra residual every N layers (0 disables)")
+
+
 def architecture_options(parser):
     parser.add_argument("--mtp-attention", action="store_true", help="Use a dedicated causal MTP decoder")
+    parser.add_argument("--mx-qat", action="store_true",
+                        help="Simulate MXFP4 weights and MXFP8 activations in FFN projections")
     parser.add_argument("--text-profile", choices=("native", "qwen4", "kimi-pro"), default="native",
                         help="Select vendor text operators with the configured model dimensions")
     parser.add_argument("--attention-dropout", type=float, default=0.0,
@@ -24,9 +36,9 @@ def architecture_options(parser):
     parser.add_argument("--expert-latent-dim", type=int)
     parser.add_argument("--router-bias-rate", type=float, default=0.,
                         help="Per-update selection bias step (0 disables auxiliary-free balancing)")
-    parser.add_argument("--residual-mode", choices=("standard", "attention", "attention-gated", "learned", "streams"),
-                        default="standard")
-    parser.add_argument("--residual-streams", type=int, default=3)
+    residual_options(parser)
+    parser.add_argument("--qwen-gated-streams", action="store_true",
+                        help="Enable four gated residual streams with the qwen4 text profile")
     parser.add_argument("--dsa-mla", action="store_true")
     parser.add_argument("--dsa-index-heads", type=int)
     parser.add_argument("--dsa-index-dim", type=int)
@@ -44,8 +56,6 @@ def architecture_options(parser):
     parser.add_argument("--qsa-multiscale", action="store_true", help="Blend 4- and 16-token QSA scores")
     parser.add_argument("--ngram-eos-id", type=int, help="EOS boundary token for Qwen layer n-grams")
     parser.add_argument("--ngram-buckets", type=int, default=0, help="Hashed bigram table size (0 disables)")
-    parser.add_argument("--gated-residual", action="store_true")
-    parser.add_argument("--residual-span", type=int, default=0, help="Extra residual every N layers (0 disables)")
     parser.add_argument("--model-type", choices=("dense", "moe"),
                         help="FFN type (default: dense, or inherit on resume). moe defaults to 8 experts.")
     parser.add_argument("--experts", type=int, default=0)
@@ -79,14 +89,26 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 def validate_extensions(c):
     if type(c.mtp_attention) is not bool:
         raise ValueError("mtp_attention must be boolean")
+    if type(c.mx_qat) is not bool:
+        raise ValueError("mx_qat must be boolean")
+    size, patch = c.vision_image_size, c.vision_patch_size
+    if (type(size) is not int or type(patch) is not int or size < 0 or patch < 1 or size % patch
+            or (size and (size // patch) ** 2 + 2 > c.sequence_len)
+            or (not size and patch != DEFAULTS["vision_patch_size"])):
+        raise ValueError("Vision needs a square image divisible by patch size, with room for image and text tokens")
     if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.text_profile != "qwen4"):
         raise ValueError("upstream QSA tie ordering requires the qwen4 profile")
+    if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and
+            (c.text_profile != "qwen4" or c.qsa_budget is None)):
+        raise ValueError("qsa_reference_graph requires Qwen4 GDN+QSA")
     if c.text_profile not in ("native", "qwen4", "kimi-pro"):
         raise ValueError("Invalid text_profile")
     if c.text_profile == "qwen4" and c.qsa_budget is None:
         raise ValueError("qwen4 requires GDN+QSA")
-    if c.text_profile == "qwen4" and (c.residual_mode != "standard" or c.residual_span):
-        raise ValueError("qwen4 already uses four gated residual streams")
+    if type(c.qwen_gated_streams) is not bool:
+        raise ValueError("qwen_gated_streams must be boolean")
+    if c.qwen_gated_streams and (c.text_profile != "qwen4" or c.residual_mode != "standard" or c.residual_span):
+        raise ValueError("qwen_gated_streams requires qwen4 with standard residual_mode and no residual_span")
     if c.text_profile == "kimi-pro" and c.attention_variant != "kda+dsa":
         raise ValueError("kimi-pro requires KDA+DSA")
     dsa_budget = c.sparse_budget if c.text_profile == "kimi-pro" else c.dsa_top_k

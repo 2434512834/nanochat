@@ -38,3 +38,40 @@ def summarize_update_probe(captured) -> dict:
                        "sampled_values": before.numel(), "finite": finite,
                        "update_ratio": ratio})
     return {"groups": groups, "all_finite": all(group["finite"] for group in groups)}
+
+
+@torch.inference_mode()
+def probe_residual_gates(model, inputs, *, document_ids=None, reset_document_positions=False, threshold=.05):
+    """Measure four-stream gate activation and saturation on an eager probe."""
+    from nanochat.residual import StreamGate
+    from nanochat.training_routes.continual import evaluating
+
+    if not 0 < threshold < .5:
+        raise ValueError("Gate saturation threshold must be between 0 and 0.5")
+    measurements, hooks = {}, []
+
+    def record(name, mode):
+        def observe(_, args, value):
+            logits = value.float().reshape(-1, 4, value.size(-1) // 4)
+            gate = (logits / 4 if mode == "write" else logits).sigmoid()
+            saturated = (gate <= threshold) | (gate >= 1 - threshold)
+            measurements[name + "." + mode] = torch.stack((gate.mean((0, 2)), saturated.float().mean((0, 2))))
+        return observe
+
+    try:
+        for name, layer in model.named_modules():
+            if isinstance(layer, StreamGate):
+                hooks.append(layer.up.register_forward_hook(record(name, "read")))
+                if layer.inject is not None:
+                    hooks.append(layer.inject.register_forward_hook(record(name, "write")))
+        if not hooks:
+            raise ValueError("Residual gate probe requires four-stream gated residual layers")
+        with evaluating(model):
+            model(inputs, logits_mode="hidden", document_ids=document_ids,
+                  reset_document_positions=reset_document_positions)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    totals = torch.stack(list(measurements.values())).tolist()
+    return {name: {"mean": mean, "saturation": saturated}
+            for name, (mean, saturated) in zip(measurements, totals, strict=True)}

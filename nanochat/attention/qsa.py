@@ -23,6 +23,9 @@ class QwenSparseAttention(CausalSelfAttention):
         self.gate = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
         self.upstream_ties = config.qsa_tie_policy == "upstream"
         self.reference_selection = config.text_profile == "qwen4"
+        # Public HF Qwen4 forward uses discrete TopK without an LM-loss score
+        # surrogate. The training route keeps its historical proxy by default.
+        self.reference_graph = config.qsa_reference_graph
         if self.reference_selection:
             self.attention_q_scale = torch.nn.Parameter(torch.ones(1, self.head_dim))
             self.attention_k_scale = torch.nn.Parameter(torch.ones(1, self.head_dim))
@@ -72,8 +75,14 @@ class QwenSparseAttention(CausalSelfAttention):
         local = pos - starts
         groups = (local % self.group == 0).long().cumsum(1) - 1
         count = s if document_mask is not None else (s + self.group - 1) // self.group
-        pooled = ik.new_zeros(b, count, d).scatter_add(
-            1, groups.unsqueeze(-1).expand_as(ik), ik / self.group)
+        # Qwen4 compresses in FP32 and rounds only after the group mean.
+        # Keep the historical reduction for the other experimental routes.
+        if self.reference_selection:
+            pooled = (ik.float().new_zeros(b, count, d).scatter_add(
+                1, groups.unsqueeze(-1).expand_as(ik), ik.float()) / self.group).to(ik.dtype)
+        else:
+            pooled = ik.new_zeros(b, count, d).scatter_add(
+                1, groups.unsqueeze(-1).expand_as(ik), ik / self.group)
         first = groups.new_full((b, count), s).scatter_reduce(
             1, groups, pos.expand(b, s), reduce="amin")
         rows = torch.arange(b, device=iq.device)[:, None]
@@ -99,6 +108,10 @@ class QwenSparseAttention(CausalSelfAttention):
         token_groups = groups[:, None].expand(b, t, s)
         unfinished = (pos >= tail.unsqueeze(-1)) & (pos <= pos[-t:, None])
         visible = selected.gather(-1, token_groups) | unfinished
+        if self.reference_graph:
+            # The reference selector passes integer TopK indices to attention;
+            # its language-model loss has no score-gradient surrogate.
+            return torch.zeros_like(scores).gather(-1, token_groups).masked_fill(~visible, -torch.inf)
         proxy = scores.masked_fill(~selected, 0).gather(-1, token_groups)
         return (proxy - proxy.detach()).masked_fill(~visible, -torch.inf)
 
@@ -112,8 +125,11 @@ class QwenSparseAttention(CausalSelfAttention):
         offsets = torch.arange(self.group, device=chosen.device)
         ids = (base[..., None] + offsets).flatten(-2).clamp_max(length - 1)
         logits = scores.gather(-1, chosen).repeat_interleave(self.group, -1)
-        proxy = logits.masked_fill(~logits.isfinite(), 0.)
-        bias = (proxy - proxy.detach()).masked_fill(~logits.isfinite(), -torch.inf)
+        if self.reference_graph:
+            bias = torch.zeros_like(logits).masked_fill(~logits.isfinite(), -torch.inf)
+        else:
+            proxy = logits.masked_fill(~logits.isfinite(), 0.)
+            bias = (proxy - proxy.detach()).masked_fill(~logits.isfinite(), -torch.inf)
         suffix = tail.unsqueeze(-1) + offsets[:-1]
         suffix_bias = torch.zeros_like(suffix, dtype=bias.dtype).masked_fill(
             suffix > positions[:, None], -torch.inf)
@@ -128,7 +144,9 @@ class QwenSparseAttention(CausalSelfAttention):
             cos, sin = torch.cat((old_cos, cos), 1), torch.cat((old_sin, sin), 1)
         complete = ik.size(1) // self.group * self.group
         if complete:
-            pooled = ik[:, :complete].reshape(ik.size(0), -1, self.group, self.index_dim).mean(2)
+            groups = ik[:, :complete].reshape(ik.size(0), -1, self.group, self.index_dim)
+            pooled = (groups.float().mean(2).to(ik.dtype) if self.reference_selection
+                      else groups.mean(2))
             new = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                    cos[:, :complete:self.group], sin[:, :complete:self.group])
             keys = torch.cat((keys, new.squeeze(2)), 1)
@@ -160,8 +178,11 @@ class QwenSparseAttention(CausalSelfAttention):
     def _group_mask(self, iq, scores, ids, tail, pos):
         selected = scores.gather(-1, ids)
         valid = selected.isfinite()
-        proxy = selected.masked_fill(~valid, 0)
-        bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf)
+        if self.reference_graph:
+            bias = torch.zeros_like(selected).masked_fill(~valid, -torch.inf)
+        else:
+            proxy = selected.masked_fill(~valid, 0)
+            bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf)
         mask = iq.new_full(scores.shape, -torch.inf).scatter(-1, ids, bias.to(iq.dtype))
         # Unfinished tokens are always visible and do not carry index gradients.
         mask = mask.repeat_interleave(self.group, -1)

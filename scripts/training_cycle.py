@@ -61,6 +61,8 @@ def validate(spec):
         if s["mode"] == "indexer":
             if args or not all(s.get(k) for k in ("train", "validation")):
                 raise ValueError("Indexer uses train and validation fields without extra args")
+            if s.get("compute_dtype") not in (None, "bfloat16", "float32"):
+                raise ValueError("Indexer compute_dtype must be bfloat16 or float32")
             if not 0 < s.get("min_mass", 0) <= 1:
                 raise ValueError("Indexer needs a positive min_mass threshold")
         if s["mode"] == "context" and "--extend-context-to" not in options:
@@ -318,6 +320,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                         args.append("--selected-only")
                     if "sparse_weight" in stage:
                         args.extend(["--sparse-weight", str(stage["sparse_weight"])])
+                    if stage.get("compute_dtype") is not None:
+                        args.extend(["--compute-dtype", stage["compute_dtype"]])
                     args.extend(stage.get("args", []))
                     workers = stage.get("processes", 1)
                     if workers > 1:

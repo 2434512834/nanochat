@@ -95,18 +95,18 @@ class LayerHashEmbedding(nn.Module):
 
 
 class LayerNgramEmbedding(nn.Module):
-    """Inject bigram and trigram values into four streams with a causal dilated convolution."""
+    """Inject bigram and trigram values with a causal dilated convolution."""
 
-    def __init__(self, buckets, width, vocab_size, eos):
+    def __init__(self, buckets, width, vocab_size, eos, *, num_streams=4):
         super().__init__()
         from nanochat.attention_common import Linear
         self.lookup = LayerHashEmbedding(buckets, width, vocab_size, eos)
-        self.key = Linear(width, 4 * width, bias=False)
+        self.key = Linear(width, num_streams * width, bias=False)
         self.value = Linear(width, width, bias=False)
-        self.taps = nn.Parameter(torch.empty(4, 4 * width))
-        self.norm_key = nn.Parameter(torch.ones(4, width))
-        self.norm_query = nn.Parameter(torch.ones(4, width))
-        self.norm_conv = nn.Parameter(torch.ones(4, width))
+        self.taps = nn.Parameter(torch.empty(4, num_streams * width))
+        self.norm_key = nn.Parameter(torch.ones(num_streams, width))
+        self.norm_query = nn.Parameter(torch.ones(num_streams, width))
+        self.norm_conv = nn.Parameter(torch.ones(num_streams, width))
 
     def reset_parameters(self):
         nn.init.normal_(self.lookup.table.weight, std=0.02)
@@ -114,10 +114,15 @@ class LayerNgramEmbedding(nn.Module):
         self.value.reset_parameters()
         for scale in (self.norm_key, self.norm_query, self.norm_conv):
             nn.init.ones_(scale)
-        nn.init.uniform_(self.taps, -0.5, 0.5)
+        # Qwen4 initializes the PLE depthwise convolution at zero so the
+        # lexical injection starts without a convolutional contribution.
+        nn.init.zeros_(self.taps)
 
     def forward(self, streams, ids, starts, cached):
         import torch.nn.functional as F
+        single = streams.ndim == 3
+        if single:
+            streams = streams.unsqueeze(-2)
         length = ids.size(1)
         if cached is not None:
             ids = torch.cat((cached[0], ids), 1)
@@ -138,4 +143,5 @@ class LayerNgramEmbedding(nn.Module):
             neighbors = F.pad(segments, (9, 0), value=-1).unfold(1, 10, 1)[..., ::3]
             frames = frames * (neighbors == segments.unsqueeze(-1)).unsqueeze(-2)
         conv = (frames * self.taps.T.to(frames.dtype)).sum(-1)
-        return streams + values + F.silu(conv).reshape_as(streams), (ids[:, -2:].clone(), context[:, -9:].clone())
+        output = streams + values + F.silu(conv).reshape_as(streams)
+        return (output.squeeze(-2) if single else output), (ids[:, -2:].clone(), context[:, -9:].clone())

@@ -95,4 +95,7 @@ class StreamGate(nn.Module):
         nn.init.ones_(self.scale)
         for projection in (self.down, self.up, self.inject):
             if projection is not None:
-                projection.reset_parameters()
+                # Qwen4 initializes ordinary linear projections with a normal
+                # distribution; its zero-centered RMSNorm weight starts at zero,
+                # which is equivalent to our multiplicative scale of one.
+                nn.init.normal_(projection.weight, mean=0.0, std=0.02)

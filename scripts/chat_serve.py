@@ -1,0 +1,176 @@
+"""Serve local greedy chat through the opt-in continuous batch scheduler."""
+
+import argparse
+from dataclasses import asdict, dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from queue import Empty, Full, Queue
+from threading import BoundedSemaphore, Event, Thread
+import time
+
+from nanochat.common import autodetect_device_type, compute_init
+from nanochat.continuous_batch import ContinuousBatch
+from nanochat.engine import Engine
+from nanochat.inference import add_inference_weight_arguments, load_inference_model
+
+
+@dataclass
+class _Stream:
+    tokens: list[int]
+    max_tokens: int
+    received_at: float
+    events: Queue = field(default_factory=Queue)
+    disconnected: Event = field(default_factory=Event)
+
+
+class _Worker:
+    def __init__(self, scheduler, batch_wait):
+        self.scheduler = scheduler
+        self.batch_wait = batch_wait
+        self.stop = Event()
+        self.incoming = Queue(scheduler.max_pending)
+        self.slots = BoundedSemaphore(scheduler.max_pending)
+
+    def run(self):
+        streams = {}
+        while not self.stop.is_set():
+            for request_id, stream in list(streams.items()):
+                if stream.disconnected.is_set():
+                    self.scheduler.cancel(request_id)
+                    del streams[request_id]
+            deadline = None
+            for index in range(self.scheduler.max_pending - len(streams)):
+                try:
+                    if not streams:
+                        stream = self.incoming.get(timeout=.05)
+                        deadline = time.monotonic() + self.batch_wait
+                    elif deadline is not None and index < self.scheduler.batch_size:
+                        stream = self.incoming.get(timeout=max(0., deadline - time.monotonic()))
+                    else:
+                        stream = self.incoming.get_nowait()
+                except Empty:
+                    break
+                if stream.disconnected.is_set():
+                    continue
+                try:
+                    request_id = self.scheduler.submit(stream.tokens, stream.max_tokens,
+                                                       submitted_at=stream.received_at)
+                except (ValueError, OverflowError) as error:
+                    stream.events.put({"error": str(error)})
+                else:
+                    streams[request_id] = stream
+            if not streams:
+                continue
+            try:
+                for event in self.scheduler.tick():
+                    streams[event.request_id].events.put(asdict(event))
+                    if event.finish_reason:
+                        del streams[event.request_id]
+            except Exception as error:
+                for request_id, stream in streams.items():
+                    self.scheduler.cancel(request_id)
+                    stream.events.put({"error": f"Generation failed: {error}"})
+                streams.clear()
+
+
+def _handler(worker, tokenizer, max_new_tokens):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/generate":
+                self.send_error(404)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 64 * 1024:
+                    raise ValueError("Expected a JSON body of at most 64 KiB")
+                self.connection.settimeout(30)
+                request = json.loads(self.rfile.read(size))
+                if not isinstance(request, dict) or request.keys() - {"prompt", "max_new_tokens"}:
+                    raise ValueError("Expected prompt and optional max_new_tokens")
+                prompt = request.get("prompt")
+                count = request.get("max_new_tokens", min(128, max_new_tokens))
+                if not isinstance(prompt, str) or not prompt.strip() or type(count) is not int or not 0 < count <= max_new_tokens:
+                    raise ValueError("Use a nonempty prompt and a supported max_new_tokens")
+                stream = _Stream(tokenizer.render_next_turn(prompt), count, time.monotonic())
+                if not worker.slots.acquire(blocking=False):
+                    raise Full
+                try:
+                    worker.incoming.put_nowait(stream)
+                except Full:
+                    worker.slots.release()
+                    raise
+            except Full:
+                self.send_error(503, "Generation queue is full")
+                return
+            except (ValueError, OSError) as error:
+                self.send_error(400, str(error))
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                tokens = []
+                while not worker.stop.is_set():
+                    try:
+                        event = stream.events.get(timeout=.1)
+                    except Empty:
+                        continue
+                    reason = event.get("finish_reason")
+                    if "token_id" in event and reason not in ("eos", "bos"):
+                        tokens.append(event["token_id"])
+                    if reason:
+                        event["text"] = tokenizer.decode(tokens)
+                    self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                    if reason or "error" in event:
+                        break
+            except OSError:
+                pass
+            finally:
+                stream.disconnected.set()
+                worker.slots.release()
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", default="sft")
+    parser.add_argument("--model-tag")
+    parser.add_argument("--step", type=int)
+    parser.add_argument("--device-type", choices=("cpu", "cuda", "mps"))
+    parser.add_argument("--continuous-batch-size", type=int, required=True)
+    parser.add_argument("--batch-wait-ms", type=float, default=0.,
+                        help="Optional initial wait for additional requests when the scheduler is idle")
+    parser.add_argument("--max-pending", type=int)
+    parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument("--port", type=int, default=8080)
+    add_inference_weight_arguments(parser)
+    args = parser.parse_args()
+    if args.max_new_tokens < 1 or not 0 <= args.batch_wait_ms < math.inf:
+        parser.error("Token limit must be positive and initial batch wait must be finite and nonnegative")
+    _, _, _, _, device = compute_init(args.device_type or autodetect_device_type())
+    model, tokenizer, _ = load_inference_model(
+        args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag,
+        step=args.step, inference_context_len=args.inference_context_len,
+        inference_dtype=args.inference_dtype, context_validation_report=args.context_validation_report,
+        packed_mx=args.packed_mx, moe_skip_empty=args.moe_skip_empty,
+    )
+    worker = _Worker(ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
+                                    max_pending=args.max_pending), args.batch_wait_ms / 1000)
+    thread = Thread(target=worker.run, daemon=True)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), _handler(worker, tokenizer, args.max_new_tokens)) as server:
+        thread.start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            worker.stop.set()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

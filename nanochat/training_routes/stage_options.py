@@ -9,6 +9,10 @@ def parse_routes(parser, mode):
     parser.add_argument("--continual-config", type=Path)
     if mode == "cpt":
         parser.add_argument("--cross-rank-experts", action="store_true")
+        parser.add_argument("--mx-qat", action="store_true",
+                            help="Enable MXFP4/MXFP8 quantization-aware FFN training on the source checkpoint")
+        parser.add_argument("--audit-domain-supervision", action="store_true",
+                            help="Record input and supervised token counts separately for each corpus")
         parser.add_argument("--extend-context-to", type=int)
         parser.add_argument("--corpus-context", nargs=3, action="append", default=[],
                             metavar=("SPLIT", "TOKENS", "OVERLAP"),
@@ -103,8 +107,8 @@ def stage_settings(args):
     if hasattr(args, "kl_coef"):
         from .policy import DEFAULTS
         for key, default in DEFAULTS.items():
-            if settings[key] == default:
-                settings.pop(key)
+            if settings.get(key, default) == default:
+                settings.pop(key, None)
     if not settings.get("ffn_sharding"):
         settings.pop("ffn_sharding", None)
     if not settings.get("require_agent_steps"):
@@ -124,7 +128,7 @@ def stage_settings(args):
             settings.pop(key)
     if hasattr(args, "fim_rate"):
         for key, default in {"extend_context_to": None, "extension_rope": "auto", "fim_rate": 0.0,
-                             "reject_overlap_tokens": 0,
+                             "reject_overlap_tokens": 0, "audit_domain_supervision": False, "mx_qat": False,
                              "teacher_dir": None, "teacher_step": None, "temperature": 2.0,
                              "soft_weight": 0.5}.items():
             if settings[key] == default:

@@ -5,7 +5,7 @@ from . import execution, loss, moe, policy
 
 
 def configure(model, args, device, distributed, profile):
-    args, switches = policy.resolve(args, profile, model.config.experts)
+    args, switches = policy.resolve(args, profile, model.config.experts, mx_qat=model.config.mx_qat)
     local_attention = bool(profile and profile.name == "4060" and device.type == "cuda"
                            and model.compute_dtype == torch.bfloat16 and not args.fp8
                            and not distributed and not getattr(args, "independent_documents", True))

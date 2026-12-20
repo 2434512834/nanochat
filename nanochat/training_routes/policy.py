@@ -12,7 +12,8 @@ from .episodes import prompt, sample_group, stream_groups
 DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.2, clip_high=.28, kl_coef=0., kl_target=0.,
                 dynamic_retries=0, length_mode="sequence", normalize_tasks=False,
                 difficulty_start=1., max_repeat=0, joint_policy=False, task_controls="{}",
-                turn_discount=1., rollout_queue="", rollout_timeout=300., max_policy_lag=1)
+                turn_discount=1., rollout_queue="", rollout_timeout=300., max_policy_lag=1,
+                joint_rollout_audit=False)
 
 
 def add_options(parser):
@@ -40,8 +41,8 @@ def check_options(parser, args):
     if not 0 < args.turn_discount <= 1 or not 0 < args.rollout_timeout < math.inf:
         parser.error("Invalid turn discount or worker timeout")
     if not args.joint_policy and (args.task_controls != "{}" or args.turn_discount != 1.
-                                  or args.rollout_queue or args.max_policy_lag != 1):
-        parser.error("Task controls, discount and rollout queue require --joint-policy")
+                                  or args.rollout_queue or args.max_policy_lag != 1 or args.joint_rollout_audit):
+        parser.error("Task controls, discount, rollout queue and joint rollout audit require --joint-policy")
     if args.rollout_queue and args.ffn_sharding:
         parser.error("Worker snapshots require unsharded model weights")
     if args.dynamic_retries is None:
@@ -151,6 +152,18 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
     if joint:
         norms, summary = joint.finish(group, device)
+        if getattr(args, "joint_rollout_audit", False):
+            from .joint import reduce_rows
+            local = {name: [0, 0, 0] for name in joint.names}
+            for name, sequences, _, _, verified in groups:
+                local[name][0] += 1
+                local[name][1] += verified
+                local[name][2] += sum(sum(token != -100 for token in sequence[1]) for sequence in sequences)
+            reduced = reduce_rows([local[name] for name in joint.names], group, device)
+            for name, (domain_groups, domain_hits, domain_tokens) in zip(joint.names, reduced, strict=True):
+                summary.setdefault(name, {}).update(active_groups=int(domain_groups),
+                                                    active_verified=int(domain_hits),
+                                                    answer_tokens=int(domain_tokens))
     else:
         norms = scales([g[:3] for g in groups], group, device) if args.normalize_tasks else {}
     records = []
@@ -244,4 +257,4 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     return beta, dict(active_groups=active, sampled_groups=sampled,
                       active_verified_fraction=verified_hits/(active*args.group_size),
                       kl=observed, policy_tokens=tokens,
-                      **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if getattr(args,"rollout_queue","") else "local"} if joint else {"kl_coef":beta}))
+                    **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if getattr(args,"rollout_queue","") else "local"} if joint else {"kl_coef":beta}))

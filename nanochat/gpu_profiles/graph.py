@@ -1,5 +1,22 @@
 """Capture a fixed-shape training microstep on a single GPU."""
+from threading import local
+
 import torch
+
+
+_capture_streams = local()
+
+
+def _capture_stream():
+    # cuBLAS workspaces and allocator segments are stream-specific. Reuse the
+    # side stream across sequential captures, including after a model reload.
+    device = torch.cuda.current_device()
+    if not hasattr(_capture_streams, "by_device"):
+        _capture_streams.by_device = {}
+    streams = _capture_streams.by_device
+    if device not in streams:
+        streams[device] = torch.cuda.Stream(device=device)
+    return streams[device]
 
 
 def graph_blocker(model, args, device, distributed):
@@ -39,7 +56,7 @@ class GraphedTrainStep:
         self.replays = 0
         self.fallbacks = 0
         self.routing = []
-        self.stream = torch.cuda.Stream()
+        self.stream = _capture_stream()
 
     def _step(self, x, y, divisor, options):
         total = self.model(x, y, loss_reduction="sum", **options)

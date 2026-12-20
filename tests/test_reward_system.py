@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from nanochat.fixed_eval import score_case, score_completion
-from nanochat.rewards import NAMES, score, suspicious
+from nanochat.rewards import NAMES, VERIFIERS, score, suspicious
 from nanochat.training_routes.episodes import specification
 from nanochat.training_routes.policy import adapt, clipped
 
@@ -32,6 +32,15 @@ def test_equivalence():
     assert score("process", [], "3\n8", "3\n9", {"steps":[["3"],["9"]]}) == .5
     assert suspicious("a\na\na", 2)
     assert not score_completion("json", '{"n":1}', '{"n":1,"n":1}')
+
+
+def test_algebra_process_rejects_correct_final_answer_after_a_bad_step():
+    env = {"steps": ["(x+1)^2", "(x+1)^2 + 2", "x*x + 2*x + 7"]}
+    answer = "x^2+2*x+1\nx^2+3\nx^2+2*x+7"
+    verifier = VERIFIERS["algebra_process"]
+    assert verifier.inspect(answer, env)["first_invalid_step"] == 2
+    assert score("algebra_process", [], answer, "", env) == 1 / 3
+    assert not verifier.verify([], answer, "", env)
 
 
 def test_code_isolation():

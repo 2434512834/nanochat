@@ -6,6 +6,39 @@ from nanochat.gpu_profiles import attention, detect, memory, runtime
 from scripts.training_cli import base_parser, sft_parser
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_capture_stream_outlives_graph_without_retaining_model():
+    import gc
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from nanochat.gpu_profiles.graph import GraphedTrainStep
+
+    class Scalar(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones((), device="cuda"))
+
+        def forward(self, x, y, loss_reduction):
+            return (self.weight * x - y).square().sum()
+
+    step = GraphedTrainStep(Scalar(), {})
+    x = torch.ones(4, device="cuda")
+    for _ in range(5):
+        step.model.zero_grad(set_to_none=True)
+        step(x, x + 1, 4)
+    torch.cuda.synchronize()
+    assert step.replays == 2
+    stream = step.stream
+    old = [weakref.ref(obj) for obj in (step, step.graph, step.model, step.x, step.y, step.total)]
+    del step
+    gc.collect()
+    assert all(ref() is None for ref in old)
+    assert GraphedTrainStep(Scalar(), {}).stream is stream
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        other = pool.submit(lambda: GraphedTrainStep(Scalar(), {}).stream).result()
+    assert other.cuda_stream != stream.cuda_stream
+
+
 @pytest.mark.parametrize("name,key,sm,batch,backend,fp8", [
     ("NVIDIA GeForce RTX 4060 Ti", "4060", (8, 9), 4, "fa2", True),
     ("NVIDIA GeForce RTX 3090", "3090", (8, 6), 4, "fa2", False),
@@ -34,6 +67,9 @@ def test_hardware_policy(monkeypatch, name, key, sm, batch, backend, fp8):
 
 
 def test_selection_guards():
+    assert not base_parser().parse_args([]).compile_graph_model
+    assert base_parser().parse_args(["--compile-graph-model"]).compile_graph_model
+    assert not hasattr(sft_parser().parse_args([]), "compile_graph_model")
     assert sft_parser().parse_args(["--gpu-model=Ｈ１００"]).gpu_model == "h100"
     assert base_parser().parse_args(["--gpu-model=RTX 4060 Ti"]).gpu_model == "4060"
     assert detect.resolve("auto", "cpu", ()) is None

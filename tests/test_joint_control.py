@@ -68,7 +68,7 @@ def test_service(tmp_path, monkeypatch):
             remote.generate([4],3,temperature=0.,seed=1)
 
 
-def test_joint_resume(tmp_path, monkeypatch):
+def test_joint_resume(tmp_path, monkeypatch, capsys):
     from scripts.stage_train import main
     tok, model = setup()
     src, out = tmp_path/"source",tmp_path/"out"
@@ -94,9 +94,14 @@ def test_joint_resume(tmp_path, monkeypatch):
            "--sampling-schedule",str(sched),"--validation",str(tmp_path/"validation"),
            "--device=cpu","--steps=2","--save-every=1","--joint-policy","--verifier=mixed",
            "--turn-discount=.9","--group-size=8","--retention-every=1","--kl-coef=.01",
-           "--policy-epochs=2","--kl-target=.1","--task-controls", '{"other":{"kl":0.2}}']
+           "--policy-epochs=2","--kl-target=.1","--task-controls", '{"other":{"kl":0.2}}',
+           "--joint-rollout-audit"]
     monkeypatch.setattr(sys,"argv",cmd)
     main("rlvr")
+    reports = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"policy_version"' in line]
+    assert len(reports) == 2
+    assert reports[0]["tasks"]["train"]["answer_tokens"] > 0
+    assert reports[1]["tasks"]["other"]["active_groups"] == 1
     completed = out.rename(tmp_path/"completed")
     shutil.copytree(completed,out,ignore=shutil.ignore_patterns("*000002*"))
     monkeypatch.setattr(sys,"argv",cmd+["--resume-step=1"])

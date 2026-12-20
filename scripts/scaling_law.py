@@ -124,15 +124,52 @@ def frontier(rows, tolerance):
     return result
 
 
+def _holdout_fit(rows, depth, tolerance):
+    if type(depth) is not int or depth < 1 or type(tolerance) not in (int, float) or not 0 < tolerance < 1:
+        raise ValueError("Holdout requires a positive depth and relative error tolerance in (0,1)")
+    prefix = f"d{depth}-"
+    train = {k: row for k, row in rows.items() if not k.startswith(prefix)}
+    held = {k: row for k, row in rows.items() if k.startswith(prefix)}
+    if len({name.split("-", 1)[0] for name in train}) < 3 or len(held) < 2:
+        return train, {"depth": depth, "passed": False, "reason": "need three fit depths and two held-out budgets"}
+    fit = summarize(train, False).get("log_bpb_fit")
+    if fit is None:
+        return train, {"depth": depth, "passed": False, "reason": "fit unavailable"}
+    import math
+
+    trials = {}
+    for name, row in held.items():
+        size = row.get("active_matmul_params", row["params"])
+        tokens, bpb = row["tokens"], row["bpb"]
+        if any(not math.isfinite(value) or value <= 0 for value in (size, tokens, bpb)):
+            raise ValueError("Expected positive finite held-out measurements")
+        predicted = math.exp(fit["intercept"] + fit["log_params"] * math.log(size)
+                             + fit["log_tokens"] * math.log(tokens))
+        trials[name] = dict(predicted_bpb=predicted, observed_bpb=bpb,
+                            relative_error=abs(predicted/bpb - 1))
+    return train, {"depth": depth, "trials": trials, "max_relative_error": tolerance,
+                   "passed": all(item["relative_error"] <= tolerance for item in trials.values())}
+
+
 def analysis(rows, spec, ablation):
-    if "target_flops" not in spec:
-        return summarize(rows, ablation)
-    ranking = frontier(rows, spec.get("flops_tolerance", .02))
-    excluded = {k for group in ranking.values() for k in group["excluded"]}
-    rows = {key:row for key,row in rows.items() if key not in excluded}
+    ranking = None
+    if "target_flops" in spec:
+        ranking = frontier(rows, spec.get("flops_tolerance", .02))
+        excluded = {k for group in ranking.values() for k in group["excluded"]}
+        rows = {key:row for key,row in rows.items() if key not in excluded}
+    holdout = None
+    if "holdout_depth" in spec:
+        if ablation:
+            raise ValueError("Depth holdout requires a scaling grid")
+        rows, holdout = _holdout_fit(rows, spec["holdout_depth"], spec.get("holdout_max_relative_error", .05))
     result = summarize(rows, ablation) if rows else {"fit":None, "reason":"No eligible trials"}
-    result.update(frontier=ranking, fit_trials=sorted(rows))
-    if "forecast_flops" in spec:
+    if ranking is not None:
+        result.update(frontier=ranking, fit_trials=sorted(rows))
+    if holdout is not None:
+        result.update(holdout=holdout, fit_trials=sorted(rows))
+    if "forecast_flops" in spec and holdout is not None and not holdout["passed"]:
+        result["forecast_unavailable"] = "Depth holdout did not pass"
+    elif "forecast_flops" in spec:
         from scripts.training_plan import scaling
         if spec["base"].get("experts") or spec["base"].get("model-type") == "moe":
             raise ValueError("Dense 6ND extrapolation does not model expert routing")
@@ -168,6 +205,9 @@ def main(ablation=False):
             or config["base"].get("experts") or config["base"].get("model-type") == "moe"
             or type(config["forecast_flops"]) is not int or config["forecast_flops"] <= 0):
         parser.error("Positive forecast_flops requires a dense FLOPs grid")
+    if "holdout_depth" in config and (ablation or config["holdout_depth"] not in config.get("depths", [])
+                                      or len(config["depths"]) < 4):
+        parser.error("holdout_depth requires a declared depth in a scaling grid with at least four depths")
     validator = base_parser()
     validator.allow_abbrev = False
     jobs, estimates = {}, {}

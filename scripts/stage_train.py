@@ -207,6 +207,13 @@ def train_stage(mode, parser, args, group, resources):
         args.source_dir, args.source_step, device, "train", **ep_args,
         attention_backend=args.attention_backend, precision_policy=precision, allow_precision_change=True,
     )
+    mx_qat = getattr(args, "mx_qat", False)
+    if mx_qat and not model.config.mx_qat:
+        from dataclasses import replace
+        from nanochat.mx_quant import enable_ffn_quantization
+        model.config = replace(model.config, mx_qat=True)
+        if args.resume_step is None:
+            enable_ffn_quantization(model)
     extend = mode == "cpt" and args.extend_context_to is not None
     original_length = model.config.sequence_len
     if extend:
@@ -224,6 +231,8 @@ def train_stage(mode, parser, args, group, resources):
             raise ValueError("Resume checkpoint tokenizer differs from source")
     if extend and model.config != extended:
         raise ValueError("Resume checkpoint has a different context extension")
+    if mx_qat and not model.config.mx_qat:
+        raise ValueError("Resume checkpoint does not use MX quantization")
     reference, reference_meta = None, None
     extra_records = []
     capacity = model.config.sequence_len
@@ -467,7 +476,7 @@ def train_stage(mode, parser, args, group, resources):
     from nanochat.training_routes.fairness import FairSampler
     fair = FairSampler(args.seed) if args.sampler == "fair" else None
     completed = args.resume_step or 0
-    exposure = Exposure(limit) if mode == "cpt" else None
+    exposure = Exposure(limit, domain_supervision=args.audit_domain_supervision) if mode == "cpt" else None
     if resume_meta is not None:
         resume = resume_meta.get("stage_resume", {})
         if resume.get("contract") != contract or resume.get("completed") != completed:
@@ -483,7 +492,8 @@ def train_stage(mode, parser, args, group, resources):
         if beta:
             beta = state.pop("rlvr_kl_coef")
         if exposure is not None:
-            exposure = Exposure(limit, state.pop("cpt_exposure", None))
+            exposure = Exposure(limit, state.pop("cpt_exposure", None),
+                                domain_supervision=args.audit_domain_supervision)
         optimizer.load_state_dict(state)
         rng.setstate(rng_state["sampler"])
         if fair:
@@ -650,6 +660,10 @@ def train_stage(mode, parser, args, group, resources):
                             model, tokenizer, examples, rng, limit, args, scorer, tasks,
                             group, device, reference, beta, optimizer, observed if adaptive else None,
                             joint=joint, splits=sampled_splits, sampler=sampler if sampler is not None else (policy if ep else None), continual=continual)
+                        if args.joint_rollout_audit:
+                            metrics["policy_version"] = getattr(sampler, "version", f"{source['checkpoint_id']}:before-{update}")
+                            metrics["rollout_rank"] = group.rank
+                            metrics["reward_verifiers"] = sorted({task[0] for task in tasks.values()})
                     del policy
                     print(json.dumps(dict(update=update, **metrics)), flush=True)
                 elif mode == "rlvr":

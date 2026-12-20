@@ -739,7 +739,7 @@ def test_auto_selects_once_and_never_retries(mock_flash_loaders, dtype, expected
 
 
 def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_loaders, monkeypatch):
-    from nanochat.gpt import GPT
+    from nanochat.gpt import GPT, GPTConfig
 
     _, calls = mock_flash_loaders
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "test GPU")
@@ -750,7 +750,7 @@ def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_load
 
     monkeypatch.setattr(fa_module, "_load_flash_attention_3", missing)
     model = SimpleNamespace(
-        config=SimpleNamespace(n_embd=128, n_head=2, n_kv_head=1, sequence_len=16),
+        config=GPTConfig(n_embd=128, n_head=2, n_kv_head=1, sequence_len=16),
         cos=torch.zeros(1, dtype=torch.bfloat16), window_sizes=[(8, 0)],
     )
     model.configure_attention_backend = GPT.configure_attention_backend.__get__(model)

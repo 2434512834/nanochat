@@ -9,6 +9,7 @@ import torch
 from nanochat.attention.dsa import DeepSeekSparseAttention
 from nanochat.attention.indexer_loss import IndexTeacher
 from nanochat.checkpoint_manager import build_model, save_checkpoint
+from nanochat.common import resolve_precision_policy
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes.parallel import checkpoint_weights
 
@@ -29,8 +30,13 @@ def run(evaluate=False):
     p.add_argument("--source-step", type=int, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--device", default="cpu")
+    if evaluate:
+        p.add_argument("--distance-bounds", type=int, nargs="+", default=(),
+                       help="Report sparse teacher recall in bands such as 0–127, 128–511 and 512+")
     if not evaluate:
         p.add_argument("--cuda-graph", choices=("on", "off"), default="on")
+        p.add_argument("--compute-dtype", choices=("bfloat16", "float32"),
+                       help="Training compute precision (default: inherit from the source checkpoint)")
         p.add_argument("--output-dir", type=Path, required=True)
         p.add_argument("--continual-config",type=Path)
         p.add_argument("--lr", type=float, default=1e-4)
@@ -61,7 +67,11 @@ def run(evaluate=False):
 
 def _execute(a, p, group, evaluate):
     options = {"expert_group": group} if a.expert_parallel else {}
-    model, tok, meta = build_model(a.source_dir, a.source_step, torch.device(a.device),
+    device = torch.device(a.device)
+    if not evaluate and a.compute_dtype is not None:
+        options.update(precision_policy=resolve_precision_policy(device, a.compute_dtype),
+                       allow_precision_change=True)
+    model, tok, meta = build_model(a.source_dir, a.source_step, device,
                                    "eval" if evaluate else "train", **options)
     if not evaluate and a.convert_top_k is not None:
         from dataclasses import replace
@@ -85,7 +95,9 @@ def _execute(a, p, group, evaluate):
     if not 0 < weight < float("inf"):
         p.error("--sparse-weight must be finite and positive")
     from nanochat.gpu_profiles.stage_graph import graph_enabled
-    observer = IndexTeacher(not evaluate, weight, selected_only=getattr(a, "selected_only", False), cuda_graph=graph_enabled(a, a.device, group.size))
+    observer = IndexTeacher(not evaluate, weight, selected_only=getattr(a, "selected_only", False),
+                           cuda_graph=graph_enabled(a, a.device, group.size),
+                           distance_bounds=getattr(a, "distance_bounds", ()))
     layers = [m for m in model.modules() if isinstance(m, DeepSeekSparseAttention)]
     dense_warmup = getattr(a, "dense_warmup", False)
     if dense_warmup and (a.lm_weight or a.selected_only):
@@ -214,6 +226,8 @@ def _execute(a, p, group, evaluate):
             print(json.dumps(dict(step=step, budget=layers[0].top_k, **metrics), allow_nan=False))
     if not evaluate:
         fields = {k: meta[k] for k in ("precision_policy", "chat_protocol") if k in meta}
+        if a.compute_dtype is not None:
+            fields["precision_policy"] = meta["effective_precision_policy"]
         fields.update(bind_model_config(model.config), step=count, indexer_parent=meta["checkpoint_id"])
         if continual:
             fields.update(continual.metadata())
