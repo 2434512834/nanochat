@@ -6,6 +6,7 @@ configure_offline_environment()
 
 from dataclasses import dataclass
 from functools import cache
+from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
 import torch
@@ -56,7 +57,13 @@ def _load_flash_attention_3(device):
 
     def load(repo_id):
         try:
-            return get_kernel(repo_id).flash_attn_interface
+            package = get_kernel(repo_id)
+            interface = getattr(package, "flash_attn_interface", None)
+            if interface is not None:
+                return interface
+            # kernels can rebuild the package while Python retains the imported
+            # submodule. Reuse it instead of reinitializing the CUDA extension.
+            return import_module(f"{package.__name__}.flash_attn_interface")
         except Exception as error:
             if local_only:
                 raise FileNotFoundError(
