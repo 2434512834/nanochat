@@ -19,6 +19,7 @@ def launch(tmp_path):
     python = tmp_path / "python"
     python.write_text(r"""#!/bin/bash
 printf '%s\t%s\t%s\n' "$NANOCHAT_BASE_DIR" "$*" "${PYTHONUNBUFFERED:-}" >> "$NC_CALLS"
+if [[ "$*" == *"scripts.fp8_preflight"* ]]; then exit "${NC_FP8_EXIT:-0}"; fi
 if [[ "$*" == *"scripts.base_train"* ]]; then
     echo 'Validation bpb: 1.234567 | Unique documents: 20 | Scored bytes: 9000'
     exit "$NC_BASE_EXIT"
@@ -50,6 +51,15 @@ fi
         return result, calls.read_text().splitlines() if calls.exists() else [], storage
 
     return run
+
+
+def test_h100_fp8_failure_blocks_training(launch):
+    result, calls, _ = launch("H100_speedrun", 0, extra_env={"NC_FP8_EXIT": "13"})
+    assert result.returncode == 13
+    probe = next(call for call in calls if "scripts.fp8_preflight" in call)
+    assert all(flag in probe.split() for flag in ("--nproc_per_node=8", "--require-h100",
+                                                  "--depth=24", "--device-batch-size=16", "--fp8"))
+    assert not any("scripts.base_train" in call for call in calls)
 
 
 @pytest.mark.parametrize("name", ["runcpu", "H100_speedrun", "miniseries", "scaling_laws"])

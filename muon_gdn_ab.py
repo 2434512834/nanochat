@@ -21,17 +21,13 @@ import itertools
 train,val=data('train',150),data('valid',32)
 src=inspect.getsource(inspect.unwrap(opt.muon_step_fused))
 src=src[src.index('def muon_step_fused'):]
-# Only change the block boundaries within Polar Express.
-src=src.replace('    X = X /', '''    fused = X.shape[-2:] == (768,256)
-    if fused:
-        X = X.reshape(-1, rows, 256)
-        if sample:
-            errors.append(error(X))
-    X = X /''').replace('if g.size(-2) > g.size(-1)', 'if X.size(-2) > X.size(-1)').replace('    g = X.to', '''    if fused:
-        if sample:
-            errors.append(error(X))
-        X = X.reshape_as(g)
-    g = X.to''').replace('    stacked_params.sub_', '''    if fused:
+# Instrument the production implementation without changing the boundaries.
+src=src.replace('    X = X /', '''    fused = g.shape[-2:] == (768,256)
+    if fused and sample:
+        errors.append(error(X))
+    X = X /''').replace('    g = X.reshape_as', '''    if fused and sample:
+        errors.append(error(X))
+    g = X.reshape_as''').replace('    stacked_params.sub_', '''    if fused:
         updates.append((lr * g + lr * wd * stacked_params * mask).float().norm())
     stacked_params.sub_''')
 def error(x):
@@ -59,7 +55,7 @@ def run(seed,rows):
     torch.manual_seed(seed)
     m=GPT(GPTConfig(sequence_len=128,vocab_size=256,n_layer=4,n_head=4,n_kv_head=4,qsa_budget=16,n_embd=256,ffn_hidden_dim=704,ffn_activation='swiglu',compute_dtype='bfloat16')).cuda()
     m.init_weights()
-    o=m.setup_optimizer()
+    o=m.setup_optimizer(gdn_qkv_split={768:'whole',256:'projection',64:'head'}[rows])
     matched=[n for n,p in m.named_parameters() if tuple(p.shape)==(768,256)]
     assert len(matched)==3 and all(n.endswith('attn.qkv.weight') for n in matched),matched
     errors,updates,events,grads,ticks=[],[],[],[],[]

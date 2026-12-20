@@ -33,4 +33,6 @@ class Exposure:
                 self.counts.setdefault(f"corpus/{name}/{metric}", 0)
 
     def summary(self, group):
-        return {"length": self.limit, **{k: group.total(v) for k, v in self.counts.items()}}
+        keys = sorted(self.counts)
+        totals = group.totals(self.counts[k] for k in keys)
+        return {"length": self.limit, **dict(zip(keys, totals, strict=True))}

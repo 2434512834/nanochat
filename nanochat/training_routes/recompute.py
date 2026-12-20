@@ -3,10 +3,11 @@ from torch.utils.checkpoint import checkpoint
 
 
 def recompute(module, *args):
-    # Graph-eligible GPT blocks and loss projections contain no dropout.
     # Reading the CUDA generator state is forbidden during capture.
     capturing = (not torch.compiler.is_compiling() and isinstance(args[0], torch.Tensor)
                  and args[0].is_cuda and torch.cuda.is_current_stream_capturing())
+    if capturing and getattr(getattr(module, "attn", None), "attention_dropout", 0.0):
+        raise ValueError("CUDA graph block recomputation cannot replay attention dropout. Use --recompute=mlp or off.")
     return checkpoint(module, *args, use_reentrant=False, preserve_rng_state=not capturing)
 
 

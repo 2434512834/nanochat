@@ -218,7 +218,7 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
 # =============================================================================
 # SDPA helpers
 # =============================================================================
-def _sdpa_attention(q, k, v, causal, window_size, enable_gqa):
+def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
     """
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
@@ -229,11 +229,11 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa):
 
     # Full bidirectional cross-attention never needs a quadratic mask.
     if not causal and left < 0 and right < 0:
-        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
     # Full context with equal lengths can also use SDPA without a mask.
     if Tq == Tk and (left < 0 or left >= Tk - 1) and (causal or right < 0 or right >= Tk - 1):
-        return F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=enable_gqa)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
     # A single query is aligned to the last key, so no future key exists.
     if Tq == 1:
@@ -242,7 +242,7 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa):
             start = max(0, Tk - (left + 1))
             k = k[:, :, start:, :]
             v = v[:, :, start:, :]
-        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
     # Unequal query/key lengths align to the lower right, as in FlashAttention.
     device = q.device
@@ -257,7 +257,7 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa):
     if right >= 0:
         mask = mask & (col_idx <= row_idx + right)
 
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
 
 def _document_attention_mask(positions, same_document, left):
@@ -285,7 +285,7 @@ def packed_document_attention_masks(positions, starts, window_sizes):
     }
 
 
-def _document_block(q, k, v, positions, segments, start, end, left):
+def _document_block(q, k, v, positions, segments, start, end, left, dropout_p=0.0):
     first = max(0, start - left) if left >= 0 else 0
     rows = positions[start:end, None]
     cols = positions[None, first:end]
@@ -295,11 +295,11 @@ def _document_block(q, k, v, positions, segments, start, end, left):
     same = segments[:, start:end, None] == segments[:, None, first:end]
     return F.scaled_dot_product_attention(
         q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
-        attn_mask=(same & visible).unsqueeze(1), enable_gqa=q.size(1) != k.size(1),
+        attn_mask=(same & visible).unsqueeze(1), enable_gqa=q.size(1) != k.size(1), dropout_p=dropout_p,
     )
 
 
-def _segmented_sdpa_attention(q, k, v, mask):
+def _segmented_sdpa_attention(q, k, v, mask, dropout_p=0.0):
     """Causal SDPA whose keys are restricted to the query's packed document."""
     sequence_length = q.size(1)
     if k.size(1) != sequence_length or v.size(1) != sequence_length:
@@ -311,21 +311,21 @@ def _segmented_sdpa_attention(q, k, v, mask):
         blocks = []
         for start in range(0, sequence_length, DOCUMENT_QUERY_BLOCK):
             end = min(start + DOCUMENT_QUERY_BLOCK, sequence_length)
-            args = (q, k, v, positions, segments, start, end, left)
+            args = (q, k, v, positions, segments, start, end, left, dropout_p)
             # Rebuild each mask during backward instead of saving all blocks.
             if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
-                block = checkpoint(_document_block, *args, use_reentrant=False, preserve_rng_state=False)
+                block = checkpoint(_document_block, *args, use_reentrant=False, preserve_rng_state=dropout_p > 0)
             else:
                 block = _document_block(*args)
             blocks.append(block)
         return torch.cat(blocks, dim=2).transpose(1, 2)
     output = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1),
+        q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1), dropout_p=dropout_p,
     )
     return output.transpose(1, 2)
 
 
-def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa):
+def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
     """Run the fused PyTorch FlashAttention-2 kernel, including cached decode."""
     query_length = q.size(2)
     key_length = k.size(2)
@@ -344,16 +344,16 @@ def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa):
         causal = False
 
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=enable_gqa)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
 
-def _pytorch_attention(q, k, v, causal, window_size, backend):
+def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     enable_gqa = q.size(1) != k.size(1)
     if backend == TORCH_FA2:
-        output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa)
+        output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
     else:
-        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa)
+        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
     return output.transpose(1, 2)
 
 
@@ -420,7 +420,7 @@ def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
 # Public API: Same interface as FA3
 # =============================================================================
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None,
-                    document_ids=None, _document_mask=None):
+                    document_ids=None, _document_mask=None, dropout_p=0.0):
     """
     Flash Attention for training (no KV cache).
 
@@ -449,13 +449,18 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
             _document_mask = packed_document_attention_masks(positions, starts, (window_size,))[window_size]
-        return _segmented_sdpa_attention(q, k, v, _document_mask)
+        return _segmented_sdpa_attention(q, k, v, _document_mask, dropout_p)
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     if backend.implementation is not None:
+        if dropout_p:
+            if backend.name != "fa2":
+                raise ValueError("Attention dropout requires SDPA or FA2")
+            return backend.implementation.flash_attn_func(q, k, v, causal=causal, window_size=window_size,
+                                                          dropout_p=dropout_p)
         return backend.implementation.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
-    return _pytorch_attention(q, k, v, causal, window_size, backend)
+    return _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p)
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,

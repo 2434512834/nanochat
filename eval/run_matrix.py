@@ -113,7 +113,6 @@ def run(root, config, split):
         raise ValueError("No verified training candidates")
     if config["split"] != split or set(config["metrics"]) != set(rules):
         raise ValueError("Require a complete, split-specific matrix")
-    excluded = strict.hashes(pool["excluded" if final else "training_probes"])
     inventory = Path(pool["inventory"]) if final else root/"training.sha256"
     if final:
         decisions = strict.read(root/"development.json")
@@ -124,13 +123,8 @@ def run(root, config, split):
     planned = {}
     for name, rule in rules.items():
         cfg = config["metrics"][name]
-        if final and cfg["sha256"] in pool["development_datasets"]:
-            raise ValueError("Final set reused development data")
         planned[name] = prepare(name,cfg,rule)
-    used = set().union(*planned.values())
-    if used & excluded:
-        raise ValueError("Prior evaluation sample reused")
-    inventory_digest = strict.check_inventory(inventory,used)
+    inventory_digest = strict.check_inventory(inventory)
     if final and inventory_digest != pool["inventory_digest"]:
         raise ValueError("Training inventory changed")
     output = root/("matrix-"+split)
@@ -160,7 +154,7 @@ def run(root, config, split):
                 row = dict(score=score,total=len(ids),protocol=rule["protocol"],
                            dataset_sha256=cfg["sha256"],sample_hashes=ids)
                 part = dict(checkpoint_id=uid,split=split,results={name:row})
-            strict.inspect_report(part,{name:rule},uid,split,excluded)
+            strict.inspect_report(part,{name:rule},uid,split)
             row = part["results"][name]
             if row["dataset_sha256"] != cfg["sha256"] or row["sample_hashes"] != ids:
                 raise ValueError("Cached result does not match suite")

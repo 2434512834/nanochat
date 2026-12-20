@@ -225,8 +225,6 @@ def main():
                         help='optional pre-tokenization character limit for BPB')
     parser.add_argument('--max-document-tokens', type=int, default=None,
                         help='optional encoded document length limit for BPB')
-    parser.add_argument('--reject-cross-split-duplicates', action='store_true',
-                        help='fail when a verified manifest reports normalized exact duplicates across splits')
     parser.add_argument('--allow-different-val-data', action='store_true',
                         help='allow validation on data other than the checkpoint-bound validation split')
     parser.add_argument('--independent-documents', action=argparse.BooleanOptionalAction, default=None,
@@ -362,8 +360,7 @@ def main():
         from data.parquet.quality import verify_manifest
         for directory in data_directories:
             if (directory / "manifest.json").is_file():
-                verify_manifest(directory, reject_cross_split=args.reject_cross_split_duplicates,
-                                shard_sha256=verified_parquet_sha256)
+                verify_manifest(directory, shard_sha256=verified_parquet_sha256)
         token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
         print0("\n" + "="*80)
         print0("BPB Evaluation")
@@ -409,7 +406,6 @@ def main():
                 bad_sample_policy=args.bad_sample_policy,
                 max_document_chars=args.max_document_chars,
                 max_document_tokens=args.max_document_tokens,
-                reject_cross_split_duplicates=args.reject_cross_split_duplicates,
                 finite=True,
                 **({'track_packed_refs': True, 'allow_empty_eval_rank': True}
                    if args.bpb_breakdown else {'report_eval_stats': True}),

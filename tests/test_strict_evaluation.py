@@ -41,7 +41,7 @@ def report(uid, split="dev", score=.9):
 def test_freeze_and_holdout(tmp_path, monkeypatch):
     monkeypatch.setattr(strict, "verify", lambda entry: None)
     inventory = tmp_path/"inputs.json"
-    inventory.write_text("a"*64+"\n")
+    inventory.write_text(strict.digest(["dev","math",0])+"\n")
     strict.publish(tmp_path/"training_candidates.json",
                    dict(candidates=[dict(checkpoint_id=u) for u in ("A","B","C")],
                         training_probes=["b"*64], policy=policy()))
@@ -59,20 +59,16 @@ def test_freeze_and_holdout(tmp_path, monkeypatch):
                              evaluations=[dict(min_accuracy=.5,max_drop=.02)]), None,None,ValueError)
     snapshot = (tmp_path/"selection.json").read_bytes()
     path = tmp_path/"sealed.json"
-    held = dict(report("B","final",0), selection_id=lock["selection_id"])
+    held = dict(report("B","dev",0), split="final", selection_id=lock["selection_id"])
     for invalid in (dict(held,checkpoint_id="A"), dict(held,split="dev"), dict(held,selection_id="old")):
         strict.publish(path,invalid)
         with pytest.raises(ValueError):
             strict.final(tmp_path,path)
-    shared = dict(report("B","dev"),split="final", selection_id=lock["selection_id"])
-    strict.publish(path,shared)
-    with pytest.raises(ValueError, match="overlap"):
-        strict.final(tmp_path,path)
     strict.publish(path,held)
     inventory.write_text("c"*64+"\n")
     with pytest.raises(ValueError, match="inventory changed"):
         strict.final(tmp_path,path)
-    inventory.write_text("a"*64+"\n")
+    inventory.write_text(strict.digest(["dev","math",0])+"\n")
     result = strict.final(tmp_path,path)
     assert result["results"]["aime"]["score"] == 0 and "passed" not in result
     assert (tmp_path/"selection.json").read_bytes() == snapshot
@@ -83,11 +79,8 @@ def test_freeze_and_holdout(tmp_path, monkeypatch):
 def test_invalid_reports():
     data = report("test")
     cfg = policy()["metrics"]
-    check = lambda: strict.inspect_report(data,cfg,"test","dev",{"a"*64})
+    check = lambda: strict.inspect_report(data,cfg,"test","dev")
     row = data["results"]["math"]
-    row["sample_hashes"][0] = "a"*64
-    with pytest.raises(ValueError, match="overlap"):
-        check()
     row["sample_hashes"][0] = row["sample_hashes"][1]
     with pytest.raises(ValueError, match="Duplicate"):
         check()

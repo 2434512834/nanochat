@@ -127,13 +127,15 @@ def derive_rollout_seed(base_seed: int, attempt_step: int,
 
 
 def example_index(rank: int, world_size: int, task_size: int,
-                  local_cursor: int) -> int:
+                  local_cursor: int, *, fair=False) -> int:
     """Map a checkpointed per-rank cursor to the next logical task example."""
     if (type(rank) is not int or type(world_size) is not int or
             type(task_size) is not int or type(local_cursor) is not int or
             world_size < 1 or task_size < world_size or
             not 0 <= rank < world_size or local_cursor < 0):
         raise ValueError("invalid RL data cursor or distributed task layout")
+    if fair:
+        return (local_cursor * world_size + rank) % task_size
     local_count = len(range(rank, task_size, world_size))
     return rank + (local_cursor % local_count) * world_size
 

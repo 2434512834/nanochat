@@ -35,6 +35,7 @@ from nanochat.dataset import _dataset_directories, get_parquet_paths
 _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
 _PACKING_ALGORITHM = "fifo_bestfit_v1"
+_FAIR_PACKING = "round_robin_v1"
 _LEGACY_PACKING_ALGORITHM = "cropping_bestfit_v1"
 _PARQUET_STAT_SETTLE_NS = 1_000_000_000
 DEFAULT_DATA_SHUFFLE_SEED = 42
@@ -748,6 +749,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
     reject_cross_split_duplicates=False,
     allow_empty_eval_rank=False,
+    fair_packing=None,
     fim_rate=0.0,
     finite=None,
     _track_state=True,
@@ -821,11 +823,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         packing_algorithm = resume_state_dict.get("config", {}).get(
             "packing_algorithm", _LEGACY_PACKING_ALGORITHM,
         )
-        if packing_algorithm not in (_PACKING_ALGORITHM, _LEGACY_PACKING_ALGORITHM):
+        if fair_packing is not None and fair_packing != (packing_algorithm == _FAIR_PACKING):
+            raise ValueError("fair_packing conflicts with checkpoint")
+        if packing_algorithm not in (_PACKING_ALGORITHM, _FAIR_PACKING, _LEGACY_PACKING_ALGORITHM):
             raise ValueError(f"Unsupported dataloader packing algorithm: {packing_algorithm!r}.")
     else:
-        packing_algorithm = _PACKING_ALGORITHM
-    lossless = packing_algorithm == _PACKING_ALGORITHM
+        packing_algorithm = _FAIR_PACKING if fair_packing else _PACKING_ALGORITHM
+    fair = packing_algorithm == _FAIR_PACKING
+    lossless = packing_algorithm != _LEGACY_PACKING_ALGORITHM
     _, rank, _, world_size = get_dist_info()
     if (finite or reject_cross_split_duplicates) and not (_track_state or exact_resume):
         _, verified_hashes = _verified_dataset_manifests(
@@ -1158,6 +1163,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         provenance_cache = _RowGroupProvenanceCache(parquet_paths)
         _resources.callback(provenance_cache.close)
 
+    turn, arrivals = 0, []
+    if fair and resume_state_dict:
+        turn = resume_state_dict["packing_turn"]
+        arrivals = list(resume_state_dict["packing_arrivals"])
+        if (type(turn) is not int or turn < 0 or len(arrivals) != len(doc_buffer)
+                or any(type(t) is not int or not 0 <= t <= turn for t in arrivals)):
+            raise ValueError("Invalid fair packing queue")
+
     def provenance_by_ref(ref):
         _, source_pq, source_rg, source_row = ref
         return provenance_cache.get(source_pq, source_rg, source_row)
@@ -1178,6 +1191,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             }
             if lossless:
                 state_dict["buffer_offsets"] = doc_offsets.copy()
+            if fair:
+                state_dict.update(packing_turn=turn, packing_arrivals=arrivals.copy())
         rejected_before = bad_sample_stats["rejected_rows"]
         batch_metrics = {
             "documents_read": 0, "documents_accepted": 0,
@@ -1186,6 +1201,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "continuation_chunks": 0, "document_body_tokens": 0,
         }
         packed_refs = [] if track_packed_refs and _track_state else None
+        if fair:
+            batch_metrics.update(wait_turns=0, long_chunks=0, short_chunks=0, pending_tail_delta=0)
         previous_group = None
         adjacent_pairs = same_group_pairs = 0
         batch_read_refs = [] if track_packed_refs and _track_state else None
@@ -1204,6 +1221,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 # Ensure buffer has documents
                 while len(doc_buffer) < buffer_size and not source_exhausted:
                     refill_buffer()
+                    if fair:
+                        arrivals.extend([turn] * (len(doc_buffer) - len(arrivals)))
                     if empty_rank:
                         break
                 if empty_rank or not doc_buffer:
@@ -1217,6 +1236,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         if doc_len <= remaining and doc_len > best_len:
                             best_idx = i
                             best_len = doc_len
+                            if fair:
+                                break  # oldest fitting document
                     if best_idx < 0 and not lossless:
                         best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                 if best_idx < 0:
@@ -1230,8 +1251,22 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 original_length = len(doc)
                 offset = doc_offsets[best_idx] if lossless else 1
                 next_offset = min(original_length, offset + remaining - 1)
+                if fair:
+                    batch_metrics["wait_turns"] += turn - arrivals.pop(best_idx)
+                    # Sum only committed deltas across steps and ranks, including resumed tails.
+                    batch_metrics["pending_tail_delta"] += (original_length - next_offset if offset == 1
+                                                            else offset - next_offset)
+                    batch_metrics["long_chunks" if original_length > row_capacity else "short_chunks"] += 1
+                    turn += 1
                 if lossless and next_offset < original_length:
                     doc_offsets[best_idx] = next_offset
+                    if fair:
+                        # Give other documents a turn before resuming this tail.
+                        doc_buffer.append(doc_buffer.pop(best_idx))
+                        doc_offsets.append(doc_offsets.pop(best_idx))
+                        if _track_state:
+                            doc_refs.append(doc_refs.pop(best_idx))
+                        arrivals.append(turn)
                 else:
                     doc_buffer.pop(best_idx)
                     if lossless:

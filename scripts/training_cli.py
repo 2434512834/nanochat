@@ -104,6 +104,8 @@ def base_parser():
                         help="how to handle invalid Parquet text/tokenizer rows (default: error; checkpoint value on resume)")
     parser.add_argument("--max-document-chars", type=int, default=None, help="optional character limit before tokenization")
     parser.add_argument("--max-document-tokens", type=int, default=None, help="optional encoded document length limit")
+    parser.add_argument("--fair-packing", action=argparse.BooleanOptionalAction, default=None,
+                        help="Round-robin long documents and track source exposure")
     parser.add_argument("--track-packed-refs", action=argparse.BooleanOptionalAction, default=None,
                         help="record physical document references and per-source supervised tokens in checkpoints")
     parser.add_argument("--exposure-audit-dir", type=str, default=None,
@@ -149,6 +151,9 @@ def base_parser():
     parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
     parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
     parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+    parser.add_argument("--muon-ns-steps", type=int, choices=(1, 2, 3, 4, 5, 8), default=5)
+    parser.add_argument("--gdn-qkv-split", choices=("whole", "projection", "head"), default="whole",
+                        help="GDN QKV Muon orthogonalization boundary")
     parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")
     parser.add_argument("--lr-phases", type=lr_phases, help="Override LR curve with JSON [progress, multiplier] points")
     parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
@@ -184,6 +189,7 @@ def base_parser():
 
 def sft_parser():
     parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
+    parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
     parser.add_argument("--train-profile-dir", help="optional SFT trace directory, one subdirectory per rank")
@@ -271,7 +277,7 @@ def sft_parser():
     parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
     parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
     parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for reproducible fixed-step SFT epoch permutations")
-    parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first"), default=None,
+    parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first", "fair"), default=None,
                         help="packing policy (new fixed-step runs default to epoch_first)")
     parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
     parser.add_argument("--verify-rl-holdout", action="store_true",

@@ -85,6 +85,7 @@ def sampling_schedule(path, names, steps):
 
 def main(mode):
     parser = argparse.ArgumentParser(description=f"Run nanochat {mode} from a verified checkpoint", allow_abbrev=False)
+    parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     parser.add_argument("--source-dir", type=Path, required=True)
     parser.add_argument("--source-step", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -449,6 +450,9 @@ def train_stage(mode, parser, args, group, resources):
         for block in model.transformer.h:
             if hasattr(block.mlp, "experts"):
                 block.mlp.cross_rank = True
+    from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
+    if graph_enabled(args, device, group.size):
+        enable_training_graphs(model)
     optimizer = make_optimizer(model, args)
     for block in model.transformer.h:
         if hasattr(block.mlp, 'monitor'):
@@ -460,6 +464,8 @@ def train_stage(mode, parser, args, group, resources):
     retention = {}
     adaptive = getattr(args, "adaptive_tasks", False)
     success = {name: 0.5 for name in datasets}
+    from nanochat.training_routes.fairness import FairSampler
+    fair = FairSampler(args.seed) if args.sampler == "fair" else None
     completed = args.resume_step or 0
     exposure = Exposure(limit) if mode == "cpt" else None
     if resume_meta is not None:
@@ -480,6 +486,8 @@ def train_stage(mode, parser, args, group, resources):
             exposure = Exposure(limit, state.pop("cpt_exposure", None))
         optimizer.load_state_dict(state)
         rng.setstate(rng_state["sampler"])
+        if fair:
+            fair.restore(rng_state["fair"])
         torch.set_rng_state(rng_state["cpu"])
         if device.type == "cuda":
             torch.cuda.set_rng_state(rng_state["cuda"], device=device)
@@ -494,14 +502,17 @@ def train_stage(mode, parser, args, group, resources):
         exposure.register(datasets)
     sampled_splits = []
 
-    def sample(update, rng=rng, sampled_splits=sampled_splits):
+    def sample(update, rng=rng, sampled_splits=sampled_splits, queue=fair):
         if schedule:
             active_tasks, weights = schedule[max(start for start in schedule if start <= update)]
             if joint:
                 weights = [w*joint.weight(name) for name,w in zip(active_tasks,weights)]
             if adaptive:
                 weights = [w * (1.5 - success[name]) for name, w in zip(active_tasks, weights)]
-            split = rng.choices(active_tasks, weights=weights, k=1)[0]
+            split = queue.choose(active_tasks, weights) if queue else rng.choices(active_tasks, weights=weights, k=1)[0]
+        elif queue:
+            fraction = args.replay_fraction if replay is not None else 0.
+            split = queue.choose(("train", "replay"), (1 - fraction, fraction))
         else:
             split = "replay" if replay is not None and rng.random() < args.replay_fraction else "train"
         dataset = datasets[split]
@@ -512,7 +523,8 @@ def train_stage(mode, parser, args, group, resources):
             return joint.draw(split, dataset, tasks, rng, cap)
         if mode == "rlvr" and args.difficulty_start < 1:
             return choose_difficulty(dataset, rng, tasks, update, args, difficulty_cache)
-        example = draw(dataset, rng, args, update, objective)
+        example = (dataset[queue.index(split, len(dataset), group.rank, group.size)] if queue
+                   else draw(dataset, rng, args, update, objective))
         if online:
             return sample_reply(model, tokenizer, list(example[0][0]), limit, rng, reference, ranking_weight)
         if student_fraction and rng.random() < student_fraction:
@@ -534,10 +546,11 @@ def train_stage(mode, parser, args, group, resources):
         # Only the consumer advances the RNG published in a checkpoint.
         producer_rng = random.Random(0)
         producer_rng.setstate(rng.getstate())
+        queue = FairSampler(fair.seed, fair.snapshot()) if fair else None
         for index in range(completed + 1, args.steps + 1):
             splits = []
-            items = [sample(index, producer_rng, splits) for _ in range(args.accumulation_steps)]
-            yield (items, splits, producer_rng.getstate()), tuple(map(pair_plan, items))
+            items = [sample(index, producer_rng, splits, queue) for _ in range(args.accumulation_steps)]
+            yield (items, splits, producer_rng.getstate(), queue.snapshot() if queue else None), tuple(map(pair_plan, items))
 
     future_batches = None
     if mode != "rlvr" and not (online or student_fraction or adaptive or joint or args.sampler == "hard"):
@@ -554,6 +567,8 @@ def train_stage(mode, parser, args, group, resources):
             "stage_resume": {"contract": contract, "completed": update,
                              "rank_states": [{"rank": i} for i in range(group.size)]},
         }
+        if fair:
+            metadata["stage_training"]["fairness_per_rank"] = fair.report()
         if mode != "cpt":
             metadata["chat_protocol"] = chat_protocol_record()
             if provenance:
@@ -578,6 +593,7 @@ def train_stage(mode, parser, args, group, resources):
             state["cpt_exposure"] = exposure.counts.copy()
         state["stage_rng"] = {
             "sampler": rng.getstate(), "cpu": torch.get_rng_state(),
+            **({"fair": fair.snapshot()} if fair else {}),
             "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
         }
         save_checkpoint(args.output_dir, update, checkpoint_weights(model), state, metadata,
@@ -614,10 +630,14 @@ def train_stage(mode, parser, args, group, resources):
                 optimizer.param_groups[0]["lr"] = args.lr * factor
                 optimizer.zero_grad(set_to_none=True)
                 sampled_splits.clear()
+                if fair:
+                    started_draw = time.monotonic()
                 if future_batches is None:
                     examples = [sample(update) for _ in range(args.accumulation_steps)]
                 else:
-                    (examples, splits, sampler_state), prepared = next(future_batches)
+                    (examples, splits, sampler_state, queue_state), prepared = next(future_batches)
+                    if fair:
+                        fair.restore(queue_state)
                     sampled_splits.extend(splits)
                     rng.setstate(sampler_state)
                 observed = []
@@ -642,8 +662,7 @@ def train_stage(mode, parser, args, group, resources):
                         if any(adv for _, adv in batch):
                             active += 1
                             backward_group(model, batch, device, 1 / (group.size * len(examples)))
-                    active = group.total(active)
-                    hits = group.total(hits)
+                    active, hits = group.totals((active, hits))
                     if not active:
                         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
                     if group.size > 1:
@@ -713,6 +732,12 @@ def train_stage(mode, parser, args, group, resources):
                         print(json.dumps(dict(update=update, routing=routing)))
                 if exposure is not None:
                     exposure.record(examples, fim=fim is not None, splits=sampled_splits)
+                if fair and (update == 1 or update % 100 == 0 or update == args.steps):
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    elapsed = max(time.monotonic() - started_draw, 1e-9)
+                    print(json.dumps(dict(update=update, rank=group.rank, fairness=fair.report(),
+                                          examples_per_second=len(examples) / elapsed)), flush=True)
                 stopping = group.total(signals.requested)
                 periodic_save = bool(args.save_every and update % args.save_every == 0)
                 if not (stopping or periodic_save or update == args.steps):

@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import random
+import time
 
 import torch
 import torch.nn.functional as F
@@ -90,6 +91,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--fair-packing", action="store_true")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-bpb-increase", type=float, default=0.02)
     parser.add_argument("--save-every", type=int, default=0)
@@ -101,6 +103,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
         parser.add_argument("--replay")
         parser.add_argument("--replay-ratio", type=float, default=0.)
     parser.add_argument("--continual-config")
+    parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     a = parser.parse_args(argv)
     if (a.source_step < 0 or a.steps < 1 or a.save_every < 0 or not 0 < a.lr < math.inf or
             not 0 < a.beta < math.inf or not 0 <= a.max_bpb_increase < math.inf or
@@ -150,6 +153,11 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     general = [(encode(r, "cpt", tok, model.config.sequence_len)[0], len(r["text"].encode()))
                for r in load(a.general, "cpt")]
     config = {k: v for k, v in vars(a).items() if k != "resume"}
+    if not a.fair_packing:
+        config.pop("fair_packing")
+    # Preserve pre-graph checkpoint provenance when using the original execution path.
+    if device.type != "cuda" or a.cuda_graph == "off":
+        config.pop("cuda_graph")
     if not a.continual_config:
         config.pop("continual_config", None)
     config.update(protocol_version=2, precision=meta["effective_precision_policy"],
@@ -178,6 +186,9 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     for param in model.parameters():
         if param.dtype in (torch.bfloat16, torch.float16):
             param.data = param.detach().float()
+    from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
+    if graph_enabled(a, device):
+        enable_training_graphs(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, foreach=False)
     if a.resume:
         optimizer.load_state_dict(load_optimizer_checkpoint(work, a.resume, device))
@@ -185,15 +196,24 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     continual = create(a.continual_config, model, tok, kind, meta, saved if a.resume else None)
     metadata = dict(model_config=asdict(model.config), provenance=provenance, baseline=baseline,
                     precision_policy=meta["effective_precision_policy"])
+    from nanochat.training_routes.fairness import FairSampler
+
     def train_batches():
+        queue = FairSampler(a.seed, saved["fair_state"] if a.resume else None) if a.fair_packing else None
         for index in range((a.resume or 0) + 1, a.steps + 1):
             rng = random.Random(a.seed + index)
-            pool = replay if rng.random() < a.replay_ratio else train
-            examples, ref = rng.choice(pool)
+            if queue:
+                split = queue.choose(("train", "replay"), (1 - a.replay_ratio, a.replay_ratio))
+                pool = replay if split == "replay" else train
+                examples, ref = pool[queue.index(split, len(pool))]
+            else:
+                pool = replay if rng.random() < a.replay_ratio else train
+                examples, ref = rng.choice(pool)
             length = sum(t != -1 for t in examples[0][1])
-            yield (index, ref, length), pair_plan(examples)
+            yield (index, ref, length, queue.snapshot() if queue else None), pair_plan(examples)
 
-    for (step, ref, length), tensors in batches(train_batches(), device):
+    started = time.monotonic()
+    for (step, ref, length, fair_state), tensors in batches(train_batches(), device):
         check_budget()
         optimizer.param_groups[0]["lr"] = a.lr * (1 + math.cos(math.pi * (step-1)/a.steps)) / 2
         optimizer.zero_grad(set_to_none=True)
@@ -211,6 +231,10 @@ def run(kind, argv=None, *, check_budget=lambda: None):
         else:
             optimizer.step()
         metadata["train_loss"] = loss.item()
+        if fair_state:
+            metadata["fair_state"] = fair_state
+            metadata["fairness"] = FairSampler(a.seed, fair_state).report()
+            metadata["fairness"]["examples_per_second"] = (step - (a.resume or 0)) / max(time.monotonic() - started, 1e-9)
         print(step, loss.item())
         if a.save_every and step % a.save_every == 0 and step < a.steps:
             save_checkpoint(work, step, model.state_dict(), optimizer.state_dict(), metadata, tokenizer=tok)

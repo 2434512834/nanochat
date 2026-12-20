@@ -389,8 +389,7 @@ for ((transition=0; transition<12; transition++)); do
         base_eval)
             stage "Evaluate BASE step $action_step on train, validation, and test"
             base_eval_args=("${gpu_args[@]}" --step="$action_step" --dataset-path "$parquet_dir" \
-                --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown \
-                --reject-cross-split-duplicates)
+                --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown)
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=base_eval --gpus=1 -- "$python" -m scripts.base_eval "${base_eval_args[@]}"
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \

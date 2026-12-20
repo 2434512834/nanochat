@@ -13,7 +13,8 @@ The whole thing is made as efficient as possible.
 
 import torch
 import torch.nn.functional as F
-from collections import deque
+from collections import OrderedDict, deque
+from threading import RLock
 from dataclasses import asdict, dataclass
 from nanochat.assistant_response import ToolEvent
 from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
@@ -269,9 +270,83 @@ class GenerationStep:
     # When present, each slot corresponds to the same candidate as token_ids.
     tool_events: tuple[ToolEvent | None, ...] = ()
 
+class _PrefixCache:
+    """Engine-local LRU. Snapshots never participate directly in decode."""
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.lock = RLock()
+        self.entries = OrderedDict()
+        self.used = 0
+        self.revision = None
+        self.hits = self.misses = self.reused_tokens = 0
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.used = 0
+            self.revision = None
+
+    def restore(self, model, scope, tokens, dest):
+        device = dest.k_cache.device
+        # Keep snapshots on their creating stream so eviction cannot race GPU reads.
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        autocast = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else None
+        namespace = (scope, device, dest.k_cache.dtype, stream, autocast)
+        with self.lock:
+            if model.training:
+                self.clear()
+                return None
+            tensors = (*model.parameters(), *model.buffers())
+            if any(t.is_inference() for t in tensors):
+                # Inference tensors have no mutation counter.
+                self.clear()
+                return None
+            revision = (id(model), repr(model.config), tuple((id(t), t._version) for t in tensors))
+            if self.revision != revision:
+                self.clear()
+                self.revision = revision
+            best = None
+            length = 0
+            for key in self.entries:
+                owner, prefix = key
+                if owner == namespace and length < len(prefix) <= len(tokens) and tokens[:len(prefix)] == prefix:
+                    best, length = key, len(prefix)
+            if best is not None:
+                dest.prefill(self.entries[best][0])
+                self.entries.move_to_end(best)
+                self.hits += 1
+                self.reused_tokens += length
+            else:
+                self.misses += 1
+            return self.revision, namespace, length
+
+    def save(self, revision, namespace, tokens, source):
+        length = len(tokens)
+        size = sum(t[:, :, :length].nbytes for t in (source.k_cache, source.v_cache))
+        size += source.cache_seqlens.nbytes
+        size += sum(t.nbytes for t in (source.prev_embedding, source.prev_token) if t is not None)
+        size += sum(t.nbytes for state in source.hybrid.values() for t in state)
+        key = (namespace, tokens)
+        with self.lock:
+            if revision is not self.revision or size > self.capacity or key in self.entries:
+                return
+            while self.used + size > self.capacity:
+                _, (_, removed) = self.entries.popitem(last=False)
+                self.used -= removed
+            snapshot = KVCache(1, source.n_heads, length, source.head_dim, source.n_layers,
+                               source.k_cache.device, source.k_cache.dtype, latent=source.latent)
+            snapshot.prefill(source)
+            self.entries[key] = (snapshot, size)
+            self.used += size
+
+
 class Engine:
 
-    def __init__(self, model, tokenizer, context_policy=None):
+    def __init__(self, model, tokenizer, context_policy=None, *, prefix_cache_bytes=0):
+        if type(prefix_cache_bytes) is not int or prefix_cache_bytes < 0:
+            raise ValueError("prefix_cache_bytes must be a non-negative integer")
+        self.prefix_cache = _PrefixCache(prefix_cache_bytes) if prefix_cache_bytes else None
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
         self.context_policy = context_policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
@@ -280,15 +355,22 @@ class Engine:
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
                        top_k=None, seed=42, *, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
-                       action_logp_observer=None):
+                       action_logp_observer=None, cache_scope=None, prefix_length=None):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
         benchmark mode. It must not be used to report user-visible throughput.
         prefill_chunk_size limits tokens per prompt forward. The observer wraps all chunks once.
+        Supply a trusted, server-derived per-user cache_scope to opt in. Never use
+        client-supplied scopes. prefix_length selects a stable shared boundary.
+        Clear engine.prefix_cache before untracked weight changes (e.g. .data).
         """
         if not isinstance(tokens, list) or not tokens or any(isinstance(t, bool) or not isinstance(t, int) for t in tokens):
             raise ValueError("tokens must be a non-empty list of integers")
+        if cache_scope is not None and (type(cache_scope) is not str or not cache_scope.strip()):
+            raise ValueError("cache_scope must be a non-empty string")
+        if prefix_length is not None and (type(prefix_length) is not int or not 0 < prefix_length < len(tokens)):
+            raise ValueError("prefix_length must leave at least one prompt token")
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
             raise ValueError("num_samples must be a positive integer")
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
@@ -349,6 +431,11 @@ class Engine:
             dtype=dtype,
             **kv_model_kwargs,
         )
+        cache = self.prefix_cache
+        prefix = ()
+        if cache is not None and cache_scope is not None and len(tokens) > 1:
+            tokens = tokens.copy()
+            prefix = tuple(tokens[:prefix_length or len(tokens) - 1])
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
         prefill_calls = 0
 
@@ -359,6 +446,15 @@ class Engine:
             prefill_calls += 1
             size = prefill_chunk_size or len(tokens)
             start = 0
+            restored = cache.restore(self.model, cache_scope, prefix, kv_cache_prefill) if prefix else None
+            if restored is not None:
+                revision, namespace, start = restored
+                if start < len(prefix):
+                    while start < len(prefix):
+                        end = min(start + size, len(prefix))
+                        self.model.forward(ids[:, start:end], kv_cache=kv_cache_prefill, logits_mode="none")
+                        start = end
+                    cache.save(revision, namespace, prefix, kv_cache_prefill)
             while start + size < len(tokens):
                 self.model.forward(ids[:, start:start + size], kv_cache=kv_cache_prefill, logits_mode="none")
                 start += size

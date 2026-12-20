@@ -32,7 +32,7 @@ def _make_optimizer(rank):
     return optimizer, [small, large, *muon]
 
 
-@pytest.mark.parametrize("steps", [0, -1, 6, 8, True, 3.0, None])
+@pytest.mark.parametrize("steps", [0, -1, 6, 7, 9, True, 3.0, None])
 def test_muon_rejects_invalid_steps_before_update(steps):
     optimizer, params = _make_optimizer(0)
     saved = optimizer.state_dict()
@@ -74,7 +74,7 @@ def test_muon_restore_steps_override_still_validates(missing):
     if missing:
         del group["ns_steps"]
     else:
-        group["ns_steps"] = 8
+        group["ns_steps"] = 9
     with pytest.raises(ValueError, match="group 2.*ns_steps"):
         optimizer.load_state_dict(saved, allow_muon_ns_steps_change=True)
     assert optimizer.param_groups[-1]["ns_steps"] == 5

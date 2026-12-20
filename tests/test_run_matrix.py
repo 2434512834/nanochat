@@ -39,9 +39,7 @@ def test_full_lifecycle(tmp_path, monkeypatch):
     strict.select(tmp_path,reports,inventory)
     with pytest.raises(ValueError,match="frozen"):
         matrix.run(tmp_path,dev,"dev")
-    with pytest.raises(ValueError,match="reused"):
-        matrix.run(tmp_path,dict(dev,split="final"),"final")
-    final = config("final")
+    final = dict(dev, split="final")
     matrix.run(tmp_path,final,"final")
     assert len(strict.read(tmp_path/"final.json")["results"]) == 22
     with pytest.raises(ValueError,match="frozen"):

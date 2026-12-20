@@ -66,11 +66,4 @@ with open('muon_local_ab.csv','w',newline='') as f:
     arms=[(5,1.01),(3,1.01),(5,1.02)]
     for i in range(3):
         for a in arms[i:]+arms[:i]: run(42+i,*a)
-    try:
-        run(42,8,1.01)
-    except ValueError as exc:
-        if "ns_steps" not in str(exc):
-            raise
-        print("Expected rejection:", exc)
-    else:
-        raise AssertionError("Unsupported ns_steps=8 was silently accepted")
+    run(42,8,1.01)

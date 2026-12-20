@@ -47,7 +47,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     return model_meta
 
 
-def estimate(args, vocab_size):
+def preview_model(args, vocab_size, dtype):
     from copy import copy
     args = copy(args)
     attention = args.attention or DEFAULT_TRAIN_ATTENTION
@@ -60,7 +60,11 @@ def estimate(args, vocab_size):
     for name in ("dsa_top_k", "qsa_budget", "sparse_budget"):
         if getattr(args, name) is None:
             setattr(args, name, 128)
-    model = build_model_meta(args, args.depth, attention, vocab_size, "float32")
+    return build_model_meta(args, args.depth, attention, vocab_size, dtype)
+
+
+def estimate(args, vocab_size):
+    model = preview_model(args, vocab_size, "float32")
     bind_model_config(model.config)
     batch = args.total_batch_size
     if batch <= 0 or args.device_batch_size <= 0 or batch % (args.device_batch_size * args.max_seq_len):

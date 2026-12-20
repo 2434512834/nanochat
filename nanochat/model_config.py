@@ -58,6 +58,7 @@ class GPTConfig:
     residual_span: int = 0
     ngram_buckets: int = 0
     gated_residual: bool = False
+    attention_dropout: float = 0.0
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))

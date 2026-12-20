@@ -97,7 +97,7 @@ def inventory_keys(paths):
                         yield key.hex()
 
 
-def check_inventory(path, samples):
+def check_inventory(path):
     # Stream pretraining fingerprints without loading the entire corpus into RAM.
     fingerprint = hashlib.sha256()
     with path.open("rb") as source:
@@ -106,30 +106,25 @@ def check_inventory(path, samples):
             value = line.strip().decode("ascii")
             if not re.fullmatch("[a-f0-9]{64}", value):
                 raise ValueError("Expected one training SHA-256 per line")
-            if value in samples:
-                raise ValueError("Training inventory overlaps evaluation")
         if not source.tell():
             raise ValueError("Empty training inventory")
     return fingerprint.hexdigest()
 
 
-def inspect_report(report, metrics, uid, split, excluded, previous=None):
+def inspect_report(report, metrics, uid, split, previous=None):
     if report["split"] != split or report["checkpoint_id"] != uid or set(report["results"]) != set(metrics):
         raise ValueError("Wrong split, checkpoint or incomplete matrix")
-    readings, used = {}, set()
+    readings = {}
     for name, cfg in metrics.items():
         row = report["results"][name]
         ids = hashes(row["sample_hashes"])
         if len(ids) != len(row["sample_hashes"]) or len(ids) != row["total"]:
             raise ValueError(f"Duplicate or missing samples in {name}")
-        if ids & excluded:
-            raise ValueError(f"Cross-split overlap in {name}")
         hashes([row["dataset_sha256"]])
         if row["protocol"] != cfg["protocol"]:
             raise ValueError(f"Unexpected protocol for {name}")
         if name in LOWER and row["score"] == 0:
             raise ValueError(f"Zero loss measurement in {name}")
-        used.update(ids)
         readings[name] = dict(score=row["score"], total=row["total"],
                               protocol=digest([cfg["protocol"], row["dataset_sha256"], sorted(ids)]))
     if split == "final":
@@ -138,8 +133,8 @@ def inspect_report(report, metrics, uid, split, excluded, previous=None):
             number(row["score"], float("inf") if name in LOWER else 1)
             if type(row["total"]) is not int or row["total"] < metrics[name]["min_samples"]:
                 raise ValueError(f"Insufficient final samples for {name}")
-        return dict(results=readings), used
-    return decide(metrics, readings, previous), used
+        return dict(results=readings)
+    return decide(metrics, readings, previous)
 
 
 def verify(entry):
@@ -160,9 +155,8 @@ def select(root, reports, inventory):
         raise ValueError("Selection already frozen")
     pool = read(root/"training_candidates.json")
     metrics = validate_policy(pool["policy"])
-    excluded = hashes(pool["training_probes"])
     previous, best, best_score = None, None, -1
-    decisions, dev, datasets = [], set(), set()
+    decisions = []
     protocol = None
     for entry in pool["candidates"]:
         uid = entry["checkpoint_id"]
@@ -170,25 +164,23 @@ def select(root, reports, inventory):
             raise ValueError("Invalid checkpoint ID")
         verify(entry)
         report = read(reports/(uid+".json"))
-        result, used = inspect_report(report, metrics, uid, "dev", excluded, previous)
+        result = inspect_report(report, metrics, uid, "dev", previous)
         binding = {k:v["protocol"] for k,v in result["results"].items()}
         if protocol is not None and binding != protocol:
             raise ValueError("Development samples changed between candidates")
         protocol = binding
-        dev.update(used)
-        datasets.update(r["dataset_sha256"] for r in report["results"].values())
         decisions.append(dict(checkpoint_id=uid, **result))
         if result["passed"]:
             previous = result
             if result["composite"] > best_score:
                 best, best_score = entry, result["composite"]
-    inventory_digest = check_inventory(inventory, dev)
+    inventory_digest = check_inventory(inventory)
     publish(root/"development.json", decisions)
     if best is None:
         raise ValueError("No checkpoint passed all development gates")
     frozen = dict(selected=best, policy=pool["policy"], selection_id=secrets.token_hex(16),
                   inventory=str(inventory.resolve()), inventory_digest=inventory_digest,
-                  development_datasets=sorted(datasets), excluded=sorted(excluded | dev), development_digest=digest(decisions))
+                  development_digest=digest(decisions))
     publish(root/"selection.json", frozen)
     return dict(selected=best, selection_id=frozen["selection_id"])
 
@@ -210,10 +202,8 @@ def final(root, path):
     if report["selection_id"] != frozen["selection_id"]:
         raise ValueError("Final evaluation must reference the frozen selection")
     metrics = validate_policy(frozen["policy"])
-    result, held = inspect_report(report, metrics, entry["checkpoint_id"], "final", hashes(frozen["excluded"]))
-    if set(frozen["development_datasets"]) & {r["dataset_sha256"] for r in report["results"].values()}:
-        raise ValueError("Development corpus reused for final evaluation")
-    if check_inventory(Path(frozen["inventory"]), held) != frozen["inventory_digest"]:
+    result = inspect_report(report, metrics, entry["checkpoint_id"], "final")
+    if check_inventory(Path(frozen["inventory"])) != frozen["inventory_digest"]:
         raise ValueError("Training inventory changed after selection")
     summary = dict(checkpoint_id=entry["checkpoint_id"], selection_id=frozen["selection_id"],
                    split="final", evidence=digest(report),

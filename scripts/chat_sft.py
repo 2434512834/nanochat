@@ -460,7 +460,10 @@ configure_memory(model, args)
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
-if not args.expert_parallel:
+from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
+if graph_enabled(args, device, ddp_world_size):
+    enable_training_graphs(model)
+elif not args.expert_parallel:
     model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
@@ -1449,6 +1452,9 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         )
     }
     token_summary["cropped_tokens_seen"] = token_summary.pop("cropped_tokens")
+    if args.sft_packing_policy == "fair":
+        token_summary["mean_wait_turns"] = sum(s["packer"]["wait_turns"] for s in rank_states) / max(
+            1, sum(s["packer"]["emitted"] for s in rank_states))
     token_summary["processed_input_slots"] = processed_input_tokens
     skipped_input = sum(state["skipped_packer_input_tokens"] for state in rank_states)
     skipped_padding_input = sum(state["skipped_packer_padding_input_tokens"] for state in rank_states)
@@ -1557,6 +1563,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "sft_content_exposures": global_content_exposures,
             "sft_task_supervised_tokens": dict(global_task_targets),
             "sft_source_supervised_tokens": dict(global_source_targets),
+            "sft_source_target_share": {k: v / max(1, committed_targets) for k, v in global_source_targets.items()},
             "sft_tokens": token_summary,
             "sft_rejected_reasons": dict(rejected_reasons),
             "sft_resume": {
@@ -1918,7 +1925,8 @@ while True:
     if train_profiler is not None and not profile_started and step - launch_step >= args.timing_warmup_steps:
         train_profiler.start()
         profile_started = True
-    synchronize()
+    if ddp or train_profiler is not None:
+        synchronize()
     t0 = time.monotonic()
     compile_before_update = compile_timer.seconds
     empty_attempts = 0
@@ -1967,18 +1975,25 @@ while True:
         sparse_batches = [sparse_capacity > 0 and count <= sparse_capacity
                           for count in expected_batch_targets]
         actual_batch_targets = torch.stack([(y != -1).sum() for _, y, _, _, _ in window])
-        expected_targets = torch.tensor(expected_batch_targets, dtype=torch.int64, device=device)
-        target_mismatch = actual_batch_targets.ne(expected_targets).any().reshape(1).to(dtype=torch.int64)
-        totals = torch.tensor([local_targets, local_examples, sum(sparse_batches)],
-                              dtype=torch.int64, device=device)
-        counts = torch.cat((target_mismatch, totals))
+        cpu_counts = [local_targets, local_examples, sum(sparse_batches)]
+        # Upload the DDP counters together with the per-batch validation data.
+        expected = torch.tensor(expected_batch_targets + cpu_counts if ddp else expected_batch_targets,
+                                dtype=torch.int64, device=device)
+        target_mismatch = actual_batch_targets.ne(expected[:len(window)]).any().reshape(1).long()
+        parts = [target_mismatch]
+        if ddp:
+            parts.append(expected[len(window):])
         if track_regions:
             local_region_counts = torch.stack([count_target_regions(regions) for *_, regions in window]).sum(dim=0)
-            counts = torch.cat((counts, local_region_counts))
+            parts.append(local_region_counts)
+        counts = torch.cat(parts) if len(parts) > 1 else target_mismatch
         if ddp:
             with profile_region("nanochat.train.communication"):
                 dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-        mismatches, global_targets, global_examples, global_sparse_batches, *global_region_counts = counts.tolist()
+            mismatches, global_targets, global_examples, global_sparse_batches, *global_region_counts = counts.tolist()
+        else:
+            mismatches, *global_region_counts = counts.tolist()
+            global_targets, global_examples, global_sparse_batches = cpu_counts
         if mismatches:
             raise RuntimeError("SFT logical-item supervision counts disagree with final targets")
         if track_regions and sum(global_region_counts[1:]) != global_targets:
@@ -2181,10 +2196,13 @@ while True:
     loss_metrics = dict(window_ce=window_ce, ce_ema=ce_ema, objective=objective, objective_ema=objective_ema)
     record_run_event(
         "update", step=step, valid_targets=global_targets, **loss_metrics,
+        valid_targets_per_second=global_targets / max(dt, 1e-9),
+        **({"rank_mean_wait_turns": train_packer.wait_turns / max(1, train_packer.emitted),
+            "rank_cropped_tokens": train_packer.cropped_tokens} if args.sft_packing_policy == "fair" else {}),
         step_seconds=dt, nominal_tokens=actual_input_tokens, profiled=bool(args.train_profile_dir),
         compiled=step_compile_seconds > 0,
         **({"compile_seconds": step_compile_seconds} if args.profile_compile else {}),
-        loss_nats_sum=loss_total.item(), loss_target_count=global_targets,
+        loss_nats_sum=total if track_regions else loss_total.item(), loss_target_count=global_targets,
         committed_examples=committed_examples,
         lr_progress=lr_progress, completed_progress=progress, lr_multiplier=lrm, learning_rates=learning_rates,
         lr_epoch_examples=lr_epoch_examples,

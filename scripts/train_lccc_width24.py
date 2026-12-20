@@ -70,6 +70,7 @@ def main():
     parser.add_argument("dataset", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--base-steps", type=int, default=2400)
+    parser.add_argument("--fair-packing", action="store_true")
     parser.add_argument("--sft-steps", type=int, default=3000)
     parser.add_argument("--early-stop-patience", type=int, default=0, help="SFT validation patience (0 disables early stopping)")
     parser.add_argument("--batch", type=int, default=16)
@@ -99,13 +100,15 @@ def main():
               "--model-tag", TAG, "--max-seq-len", CONTEXT, "--device-batch-size", args.batch,
               "--total-batch-size", slots, "--eval-tokens", 8 * slots)
     if not args.start_sft:
-        run(root, "scripts.base_train", *common, "--dataset-path", dataset, "--depth", 24,
+        run(root, "scripts.base_train", *common, *(["--fair-packing"] if args.fair_packing else []),
+            "--dataset-path", dataset, "--depth", 24,
             "--aspect-ratio", 1, "--head-dim", 2, "--attention", "gqa-4", "--ffn-activation", "relu2",
             "--ffn-hidden-dim", 96, "--ffn-align", 8, "--window-pattern", "L", "--independent-documents",
             "--reset-document-positions", "--num-iterations", args.base_steps, "--warmup-steps", 40,
             "--eval-every", 200, "--save-every", 400, "--core-metric-every=-1", "--sample-every=-1",
             "--packing-buffer-size", 128, "--model-seed", 1729, "--data-shuffle-seed", 1729)
-    run(root, "scripts.chat_sft", *common, "--sft-dataset-path", sft_dataset, "--model-step",
+    run(root, "scripts.chat_sft", *common, *(["--sft-packing-policy", "fair"] if args.fair_packing else []),
+        "--sft-dataset-path", sft_dataset, "--model-step",
         args.base_steps, "--num-iterations", args.sft_steps, "--load-optimizer", 0,
         "--sft-shuffle-seed", 1729, "--isolate-conversations", 1, "--reset-conversation-positions", 1,
         "--eval-every", 200, "--sft-test-tokens", 8 * slots, "--chatcore-every=-1",

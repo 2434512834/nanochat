@@ -9,10 +9,10 @@ from nanochat.gpt import GPT
 from scripts.post_train import encode, run
 
 
-@pytest.mark.parametrize("kind", ["cpt", "kd", "dpo"])
+@pytest.mark.parametrize("kind,fair", [("cpt", False), ("kd", False), ("dpo", False), ("cpt", True)])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="requires CUDA BF16"))])
-def test_stage(tmp_path, kind, monkeypatch, device):
+def test_stage(tmp_path, kind, monkeypatch, device, fair):
     torch.manual_seed(5)
     tok = make_tokenizer()
     config = small_config(tok)
@@ -26,6 +26,8 @@ def test_stage(tmp_path, kind, monkeypatch, device):
     save_checkpoint(src, 1, model.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tok)
     args = ["--source", str(src), "--source-step", "1", "--output", str(out),
             "--steps", "2", "--save-every", "1", "--device", device, "--max-bpb-increase", "1"]
+    if fair:
+        args.append("--fair-packing")
     for split in ["train", "valid", "general"]:
         path = tmp_path / split
         row = dict(text=split[0] + "xxxxxxxxxx", prompt=split[0], teacher="tiny",
@@ -35,6 +37,8 @@ def test_stage(tmp_path, kind, monkeypatch, device):
     run(kind, args)
     first, _, meta = build_model(out, 2, torch.device(device), "eval")
     assert meta["provenance"]["stage"] == kind
+    if fair:
+        assert meta["fairness"]["examples"] == 2
     assert meta["provenance"]["config"]["attention_backend"] == first.attention_backend
     assert meta["after"]["loss"] < meta["baseline"]["loss"]
     if kind == "cpt":

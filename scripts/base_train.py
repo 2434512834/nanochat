@@ -309,6 +309,7 @@ if resuming:
                           "router_balance": 0.0, "router_z_loss": 0.0,
                           "loss_chunk_size": 0, **meta_data.get("user_config", {})}
     frozen_options = (
+        "gdn_qkv_split", "muon_ns_steps",
         "router_balance", "router_z_loss", "fim_rate",
         "lr_phases", "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
@@ -452,6 +453,12 @@ if resuming:
     if args.row_group_cache_mib is not None and args.row_group_cache_bytes != sizes[0]:
         parser.error("--row-group-cache-mib conflicts with the checkpoint dataloader state")
     args.row_group_cache_bytes = sizes[0]
+if resuming and args.fair_packing is None:
+    args.fair_packing = saved_shuffle_states[0]["config"].get("packing_algorithm") == "round_robin_v1"
+if args.fair_packing:
+    if args.track_packed_refs is False:
+        parser.error("--fair-packing requires source tracking")
+    args.track_packed_refs = True
 if args.packing_buffer_size <= 0:
     parser.error("--packing-buffer-size must be positive")
 for option, default in (("bad_sample_policy", "error"),
@@ -874,6 +881,8 @@ optimizer = model.setup_optimizer(
     scalar_lr=args.scalar_lr * batch_lr_scale,
     # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
+    gdn_qkv_split=args.gdn_qkv_split,
+    muon_ns_steps=args.muon_ns_steps,
     weight_decay=weight_decay_scaled,
 )
 
@@ -941,6 +950,7 @@ with measure_phase("data_init"):
             shuffle_buffer_size=args.shuffle_buffer_size, shuffle_active_groups=args.shuffle_active_groups,
             shuffle_buffer_bytes=args.shuffle_buffer_bytes,
             buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate,
+            fair_packing=args.fair_packing,
             row_group_cache_bytes=args.row_group_cache_bytes,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
@@ -1119,6 +1129,7 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 DATA_METRIC_NAMES = (
+    "wait_turns", "long_chunks", "short_chunks", "continuation_chunks", "pending_tail_delta",
     "packed_adjacent_pairs", "packed_same_group_pairs",
     "documents_read", "documents_accepted", "documents_packed", "documents_cropped",
     "cropped_tokens", "input_tokens", "supervised_tokens", "boundary_targets_masked",
@@ -1963,6 +1974,14 @@ while True:
             log_data["train/fp8_weight_scale_samples"] = fp8_scale_stats
         if args.track_packed_refs:
             log_data["data/domain_supervised_tokens"] = dict(domain_supervised_tokens)
+            if args.fair_packing:
+                total = max(1, sum(source_supervised_tokens.values()))
+                log_data["data/source_token_share"] = {k: v / total for k, v in source_supervised_tokens.items()}
+                log_data["data/mean_wait_turns"] = cumulative_data_metrics["wait_turns"] / max(
+                    1, cumulative_data_metrics["documents_packed"])
+                log_data["data/pending_tail_tokens"] = cumulative_data_metrics["pending_tail_delta"]
+                for key in ("long_chunks", "short_chunks", "continuation_chunks"):
+                    log_data["data/" + key] = cumulative_data_metrics[key]
         if args.row_group_cache_bytes:
             stats = dict(zip(cache_fields, reduced_metrics[len(DATA_METRIC_NAMES):], strict=True))
             log_data.update({f"data/row_group_cache_{key}": value for key, value in stats.items()})

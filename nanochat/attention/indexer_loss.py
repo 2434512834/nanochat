@@ -4,8 +4,18 @@ import torch
 from .selection import stable_indices
 
 
+def _index_loss(layer, x, k, visible, target):
+    iq = layer.index_q(x).view(*x.shape[:2], layer.index_heads, layer.index_dim)
+    scores = layer._scores(iq, layer.index_k(k.mean(2)), layer.index_weight(x), visible)
+    logp = scores.log_softmax(-1).masked_fill(~visible, 0.)
+    kl = (target * (target.clamp_min(1e-30).log() - logp)).sum(-1)
+    return scores, kl
+
+
 class IndexTeacher:
-    def __init__(self, train=False, sparse_weight=1.):
+    def __init__(self, train=False, sparse_weight=1., *, cuda_graph=False):
+        self.index_loss = (torch.compile(_index_loss, mode="reduce-overhead", dynamic=False)
+                           if train and cuda_graph else _index_loss)
         self.sparse_weight = sparse_weight
         self.train = train
         self.rows = []
@@ -21,11 +31,7 @@ class IndexTeacher:
                 target = target + (dots / q.size(-1)**.5).masked_fill(~visible, -torch.inf).softmax(-1)
             target = target / heads
         with torch.set_grad_enabled(self.train):
-            x = x.detach()
-            iq = layer.index_q(x).view(*x.shape[:2], layer.index_heads, layer.index_dim)
-            scores = layer._scores(iq, layer.index_k(k.detach().mean(2)), layer.index_weight(x), visible)
-            logp = scores.log_softmax(-1).masked_fill(~visible, 0.)
-            kl = (target * (target.clamp_min(1e-30).log() - logp)).sum(-1)
+            scores, kl = self.index_loss(layer, x.detach(), k.detach(), visible, target)
             sparse = (visible.sum(-1) > layer.top_k).expand_as(kl)
             if self.train:
                 weights = 1. + (self.sparse_weight - 1.) * sparse.float()

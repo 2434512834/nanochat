@@ -9,6 +9,7 @@ class MultiHeadLatentAttention(AttentionBase):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.layer_idx = layer_idx
+        self.attention_dropout = config.attention_dropout
         width = config.n_embd
         self.n_head = config.n_head
         self.head_dim = width // self.n_head

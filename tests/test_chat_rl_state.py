@@ -26,6 +26,10 @@ def test_rollout_seed_and_cursor_are_stable_and_cover_all_samples():
         derive_rollout_seed(42, -1, 5, 0)
 
 
+def test_global_fair_cursor_covers_uneven_shards_before_repeating():
+    assert [example_index(r, 2, 5, c, fair=True) for c in range(5) for r in range(2)] == list(range(5)) * 2
+
+
 def test_collective_update_decision_has_zero_target_priority():
     assert update_decision(0, 0) == "zero_valid_targets"
     assert update_decision(4, 0) == "no_mixed_reward_group"

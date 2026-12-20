@@ -314,7 +314,8 @@ class GPT(ModelStats, nn.Module):
         return self.transformer.wte.weight.device
 
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
-                        weight_decay=0.0, scalar_lr=0.5, *, adamw_weight_decay=None):
+                        weight_decay=0.0, scalar_lr=0.5, *, adamw_weight_decay=None,
+                        gdn_qkv_split="whole", muon_ns_steps=5):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
@@ -349,12 +350,25 @@ class GPT(ModelStats, nn.Module):
         if adamw_weight_decay is not None:
             for group in param_groups:
                 group["weight_decay"] = adamw_weight_decay
-        # Muon groups (matrix params, grouped by shape for stacking)
-        for shape in sorted({p.shape for p in matrix_params}):
-            group_params = [p for p in matrix_params if p.shape == shape]
+        # Only GDN's fused QKV has the [projection, head, channel] layout.
+        if gdn_qkv_split not in ("whole", "projection", "head"):
+            raise ValueError("Invalid GDN QKV split")
+        rows = {}
+        if gdn_qkv_split != "whole":
+            for block in self.transformer.h:
+                attn = block.attn
+                if type(attn) is GatedDeltaNet:
+                    rows[attn.qkv.weight] = attn.dim if gdn_qkv_split == "head" else model_dim
+            if not rows:
+                raise ValueError("GDN QKV splitting requires GatedDeltaNet layers")
+        buckets = {}
+        for p in matrix_params:
+            buckets.setdefault((p.shape, rows.get(p, 0)), []).append(p)
+        for (_, block_rows), group_params in sorted(buckets.items()):
             param_groups.append(dict(
                 kind='muon', params=group_params, lr=matrix_lr,
-                momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
+                block_rows=block_rows,
+                momentum=0.95, ns_steps=muon_ns_steps, beta2=0.9, weight_decay=weight_decay,
                 use_bf16=self.compute_dtype == torch.bfloat16,
             ))
 

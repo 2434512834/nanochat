@@ -35,6 +35,30 @@ def read_batches(loader, count):
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
 
 
+def test_round_robin_preserves_tails_and_waits(tmp_path):
+    class Tokens(SyntheticTokenizer):
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend, *map(int, doc.split())] for doc in documents]
+
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": ["1 2 3 4 5 6 7 8", "9 10", "11 12"]}), split / "tiny.parquet")
+
+    def loader(state=None):
+        return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            Tokens(), 1, 4, "val", device="cpu", data_dir=tmp_path, buffer_size=3,
+            tokenizer_batch_size=3, resume_state_dict=state, fair_packing=True, track_packed_refs=True)
+
+    result = read_batches(loader(), 20)
+    assert [t for _, y, _ in result for t in y[0] if t > 0] == [1, 2, 3, 4, 9, 10, 11, 12, 5, 6, 7, 8]
+    assert sum(s["batch_metrics"]["wait_turns"] for _, _, s in result) == 5
+    assert [s["batch_metrics"]["pending_tail_delta"] for _, _, s in result] == [4, 0, 0, -4]
+    assert not sum(s["batch_metrics"]["cropped_tokens"] for _, _, s in result)
+    replay = read_batches(loader(json.loads(json.dumps(result[1][2]))), 20)
+    assert [(x, y, s["batch_metrics"]) for x, y, s in replay] == [
+        (x, y, s["batch_metrics"]) for x, y, s in result[1:]]
+
+
 def test_lossless_validation_replays_tail_and_counts_every_document_once(tmp_path):
     class SequenceTokenizer(SyntheticTokenizer):
         def encode(self, documents, *, prepend, num_threads):

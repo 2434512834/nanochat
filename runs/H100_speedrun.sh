@@ -40,6 +40,11 @@ if [[ -n ${NANOCHAT_TOKENIZER_DIR:-} || -n ${NANOCHAT_TOKENIZER_SHA256:-} ]]; th
 else
     "$python" -m scripts.tok_train
 fi
+base_args=(--depth=24 --target-param-data-ratio=8 --device-batch-size=16 --fp8)
+echo "Checking FP8 forward, dInput and dWeight on all eight H100s"
+"${torchrun[@]}" -m scripts.fp8_preflight "${base_args[@]}" \
+    --require-h100 --report-dir="$NANOCHAT_BASE_DIR/fp8_preflight"
+
 # evaluate the tokenizer (report compression ratio etc.)
 "$python" -m scripts.tok_eval
 
@@ -47,8 +52,7 @@ fi
 # Base model (pretraining)
 
 # d24 model (slightly undertrained to beat GPT-2 => decrease data:params ratio from compute optimal 10.5 (default) to 8)
-"${torchrun[@]}" -m scripts.base_train --depth=24 --target-param-data-ratio=8 \
-    --device-batch-size=16 --fp8 --run="$WANDB_RUN" --model-tag="$model_tag" \
+"${torchrun[@]}" -m scripts.base_train "${base_args[@]}" --run="$WANDB_RUN" --model-tag="$model_tag" \
     --eval-final-only --eval-tokens=$((80 * 524288))
 base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
 # evaluate the model: CORE metric, BPB on train/val, and draw samples

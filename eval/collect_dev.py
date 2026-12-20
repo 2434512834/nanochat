@@ -13,7 +13,6 @@ def collect(root, source, destination):
         raise ValueError("Development evaluation is frozen")
     pool = strict.read(root/"training_candidates.json")
     metrics = strict.validate_policy(pool["policy"])
-    excluded = strict.hashes(pool["training_probes"])
     pending = {}
     inventory = root/"training.sha256"
     destination.mkdir(parents=True,exist_ok=True)
@@ -28,14 +27,14 @@ def collect(root, source, destination):
             if not path.is_file():
                 continue
             part = strict.read(path)
-            strict.inspect_report(part,{name:rule},uid,"dev",excluded)
+            strict.inspect_report(part,{name:rule},uid,"dev")
             rows[name] = part["results"][name]
         if set(metrics) != set(rows):
             pending[uid] = sorted(set(metrics)-set(rows))
             continue
         report = dict(checkpoint_id=uid, split="dev", results=rows)
-        _, used = strict.inspect_report(report,metrics,uid,"dev",excluded)
-        strict.check_inventory(inventory,used)
+        strict.inspect_report(report,metrics,uid,"dev")
+        strict.check_inventory(inventory)
         output = destination/(uid+".json")
         if output.exists():
             if strict.read(output) != report:

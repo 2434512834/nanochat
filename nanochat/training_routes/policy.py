@@ -143,7 +143,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         if not pending:
             break
 
-    active = group.total(len(groups))
+    active, sampled = group.totals((len(groups), attempts))
     if not active:
         if joint:
             _, report = joint.finish(group, device)
@@ -181,7 +181,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         with torch.no_grad():
             for _ in range(padding):
                 token_logps(model, ([0], [0]), device)
-    tokens = group.total(sum(sum(t != -100 for t in seq[1]) for seq,*_ in records))
+    local_tokens = sum(sum(t != -100 for t in seq[1]) for seq,*_ in records)
+    tokens, verified_hits = group.totals((local_tokens, hits))
     mode = "token" if args.advantage == "dapo" else args.length_mode
     denominator = tokens if mode == "token" else active*args.group_size
     for epoch in range(args.policy_epochs):
@@ -240,7 +241,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 continual.step(optimizer)
             else:
                 optimizer.step()
-    return beta, dict(active_groups=active, sampled_groups=group.total(attempts),
-                      active_verified_fraction=group.total(hits)/(active*args.group_size),
+    return beta, dict(active_groups=active, sampled_groups=sampled,
+                      active_verified_fraction=verified_hits/(active*args.group_size),
                       kl=observed, policy_tokens=tokens,
                       **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if getattr(args,"rollout_queue","") else "local"} if joint else {"kl_coef":beta}))

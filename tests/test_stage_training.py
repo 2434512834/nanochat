@@ -81,8 +81,8 @@ def test_curriculum_changes_weights_at_configured_step(tmp_path):
         sampling_schedule(path, {"train", "hard"}, 3)
 
 
-@pytest.mark.parametrize("storage", ["memory", "disk"])
-def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage):
+@pytest.mark.parametrize("storage,sampler", [("memory", "uniform"), ("disk", "uniform"), ("disk", "fair")])
+def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage, sampler):
     from scripts import stage_train
     from nanochat.checkpoint_manager import find_last_step
 
@@ -98,7 +98,7 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     val.write_text('{"text":"ijk"}\n', encoding="utf-8")
     argv = ["cpt", "--source-dir", str(source), "--source-step", "0",
             "--train", str(train), "--validation", str(val), "--steps", "3",
-            "--accumulation-steps", "2", "--device", "cpu", "--example-storage", storage]
+            "--accumulation-steps", "2", "--device", "cpu", "--example-storage", storage, "--sampler", sampler]
     uninterrupted = tmp_path / "uninterrupted"
     resumed = tmp_path / "resumed"
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(uninterrupted)])

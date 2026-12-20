@@ -23,6 +23,7 @@ from dataclasses import asdict
 import json
 import os
 import math
+import time
 import re
 import sys
 from pathlib import Path
@@ -140,6 +141,8 @@ parser.add_argument("--advantage", choices=("center", "grpo", "rloo"), default="
 from scripts.optimization_profile import add_stage_budget, stage_budget
 add_stage_budget(parser)
 parser.add_argument("--continual-config")
+parser.add_argument("--fair-packing", action="store_true", help="Cover every prompt before repeating globally")
+parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
 args = parser.parse_args()
 if args.resume_from_step < 0 and args.init_source != "sft" and (not args.model_tag or args.model_step is None):
     parser.error("post-training initialization requires --model-tag and --model-step")
@@ -271,6 +274,8 @@ if resuming:
         "init_lr_frac", "eval_every", "eval_examples", "save_every",
         "policy_probe_every", "policy_probe_examples", "max_no_signal_windows",
     )
+    if not cli_supplied("fair_packing"):
+        args.fair_packing = saved_rl_resume.get("fair_packing", False)
     saved_source = saved_config.get("init_source", "sft")
     if cli_supplied("init_source") and args.init_source != saved_source:
         parser.error("--init-source conflicts with the RL checkpoint")
@@ -293,8 +298,9 @@ if resuming:
             or saved_rl_resume.get("attention_backend") != model.attention_backend
             or saved_rl_resume.get("world_size") != ddp_world_size
             or saved_rl_resume.get("device_type") != device.type
+            or saved_rl_resume.get("fair_packing", False) != args.fair_packing
             or saved_rl_resume.get("base_seed") != args.sampling_base_seed):
-        raise ValueError("RL checkpoint precision, backend, device, world size or seed changed")
+        raise ValueError("RL checkpoint precision, backend, device, world size, packing policy or seed changed")
     num_sampling_steps = validate_sampling_config(args.num_samples, args.device_batch_size)
     validate_runtime_config(args, ddp_world_size)
 if args.compute_dtype is None and not args.strict_fp32:
@@ -358,6 +364,8 @@ user_config["validation_partition"] = validation_partition
 if not use_dummy_wandb:
     wandb_run.config.update({"validation_partition": validation_partition}, allow_val_change=True)
 num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
+if args.fair_packing:
+    num_steps = math.ceil(len(train_task) * args.num_epochs / args.examples_per_step)
 if num_steps <= 0:
     parser.error("RL schedule has zero updates; reduce --examples-per-step or increase --num-epochs")
 print0(f"Calculated number of steps: {num_steps}")
@@ -400,7 +408,7 @@ def get_batch(start_cursor):
 
     def prompts():
         for cursor in range(start_cursor, num_steps * examples_per_rank):
-            idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor)
+            idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor, fair=args.fair_packing)
             item = train_task[idx]
             prompt = render_completion_prompt(
                 tokenizer, item, rollout_policy, model=model,
@@ -468,6 +476,9 @@ from eval.gsm8k import run_gsm8k_eval
 # Training loop
 
 # Init the optimizer
+from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
+if graph_enabled(args, device, ddp_world_size):
+    enable_training_graphs(model)
 optimizer = model.setup_optimizer(
     unembedding_lr=args.unembedding_lr,
     embedding_lr=args.embedding_lr,
@@ -645,6 +656,7 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
             "successful_update_step": successful_updates,
             "num_attempts": num_steps,
             "base_seed": args.sampling_base_seed,
+            "fair_packing": args.fair_packing,
             "data_fingerprint": train_data_fingerprint,
             "eval_data_fingerprint": dev_data_fingerprint,
             "validation_partition": validation_partition,
@@ -679,9 +691,12 @@ if attempt_start < num_steps:
     prompt_error = None
     try:
         local_examples = len(range(ddp_rank, len(train_task), ddp_world_size))
+        if args.fair_packing:
+            local_examples = len(train_task) // math.gcd(len(train_task), ddp_world_size)
         remaining_examples = (num_steps - attempt_start) * examples_per_rank
         for offset in range(min(local_examples, remaining_examples)):
-            index = example_index(ddp_rank, ddp_world_size, len(train_task), local_example_cursor + offset)
+            index = example_index(ddp_rank, ddp_world_size, len(train_task), local_example_cursor + offset,
+                                  fair=args.fair_packing)
             render_completion_prompt(
                 tokenizer, train_task[index], rollout_policy,
                 model=model, max_new_tokens=args.max_new_tokens, label=f"RL train example {index}",
@@ -783,6 +798,7 @@ while attempt_step <= num_steps:
         break
 
     # Forward/Backward on rollouts over multiple examples in the dataset
+    rollout_start = time.monotonic()
     rewards_list = []
     sequence_lengths = []
     valid_targets_local = torch.zeros((), dtype=torch.int64, device=device)
@@ -897,6 +913,8 @@ while attempt_step <= num_steps:
         "step": attempt_step,
         "reward": mean_reward,
         "sequence_length": mean_sequence_length,
+        "rollout/mixed_targets_per_second": reward_diagnostics["mixed_group_sampled_tokens"] / max(
+            time.monotonic() - rollout_start, 1e-9),
         **{f"rollout/{key}": value for key, value in reward_diagnostics.items()},
     })
 

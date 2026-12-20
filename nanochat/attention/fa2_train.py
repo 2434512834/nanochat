@@ -42,19 +42,21 @@ def packed_offsets(starts):
 
 
 @torch.compiler.disable
-def packed_fa2(q, k, v, offsets, window_size):
+def packed_fa2(q, k, v, offsets, window_size, dropout_p=0.0):
     from flash_attn import flash_attn_varlen_func
     t = q.size(1)
     out = flash_attn_varlen_func(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1),
-                                 offsets, offsets, t, t, causal=True, window_size=window_size)
+                                 offsets, offsets, t, t, dropout_p=dropout_p, causal=True, window_size=window_size)
     return out.view_as(q)
 
 
-def segmented_fa2(q, k, v, mode, stride):
+def segmented_fa2(q, k, v, mode, stride, dropout_p=0.0):
     if mode == "merged-graph":
+        if dropout_p:
+            raise ValueError('merged-graph FA2 does not support attention dropout')
         return PrefixForward.apply(q, k, v, stride)
     from flash_attn import flash_attn_func
-    return torch.cat([flash_attn_func(q[:, i:i+stride], k[:, :i+stride], v[:, :i+stride], causal=True)
+    return torch.cat([flash_attn_func(q[:, i:i+stride], k[:, :i+stride], v[:, :i+stride], dropout_p=dropout_p, causal=True)
                       for i in range(0, q.size(1), stride)], dim=1)
 
 

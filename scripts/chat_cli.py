@@ -49,6 +49,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
     add_inference_weight_arguments(parser)
+    parser.add_argument("--prefix-cache-mib", type=int, default=0,
+                        help="KV snapshot budget for this local conversation in MiB (default: disabled)")
     add_generation_arguments(parser, short_flags=True)
     parser.add_argument("--prefill-chunk-size", type=int, help="Prompt tokens per forward (default: whole prompt)")
     parser.add_argument("-i", "--source", default="sft", help="Source of the model: sft|rl")
@@ -70,6 +72,8 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.prefix_cache_mib < 0:
+        parser.error("--prefix-cache-mib must be non-negative")
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
         parser.error("--prefill-chunk-size must be positive")
     one_shot = args.prompt is not None
@@ -100,10 +104,13 @@ def main(argv=None):
             attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
         )
         policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)
-        engine = Engine(model, tokenizer, policy)
+        options = {"prefix_cache_bytes": args.prefix_cache_mib << 20} if args.prefix_cache_mib else {}
+        engine = Engine(model, tokenizer, policy, **options)
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()
+    if args.prefix_cache_mib:
+        generation_kwargs["cache_scope"] = "local-cli"
     if args.prefill_chunk_size is not None:
         generation_kwargs["prefill_chunk_size"] = args.prefill_chunk_size
     print("Generation settings " + json.dumps(generation.as_dict(), sort_keys=True), file=sys.stderr)
@@ -129,6 +136,8 @@ def main(argv=None):
                 print("Goodbye!")
                 break
             if command == "clear":
+                if args.prefix_cache_mib:
+                    engine.prefix_cache.clear()
                 conversation_tokens = None
                 print("Conversation cleared.")
                 continue

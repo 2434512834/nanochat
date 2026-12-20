@@ -32,6 +32,7 @@ class AttentionBase(nn.Module):
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None):
+        dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
         B, T, _ = x.shape
         if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
             q, k, v = self.compiled_projection(self, x, cos_sin)
@@ -39,16 +40,16 @@ class AttentionBase(nn.Module):
             q, k, v = self.project(x, cos_sin)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
         if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
-            y = packed_fa2(q, k, v, document_mask, window_size)
+            y = packed_fa2(q, k, v, document_mask, window_size, dropout_p)
         elif kv_cache is None and self.training and self.fa2_mode != "full":
             if document_mask is not None or attention_backend.name != "fa2":
                 raise ValueError("Segmented FA2 needs continuous FA2 input")
-            y = segmented_fa2(q, k, v, self.fa2_mode, self.fa2_chunk_size)
+            y = segmented_fa2(q, k, v, self.fa2_mode, self.fa2_chunk_size, dropout_p)
         elif kv_cache is None:
             # Training: causal attention with optional sliding window
             y = flash_attn.flash_attn_func(
                 q, k, v, causal=True, window_size=window_size, backend=attention_backend,
-                _document_mask=document_mask,
+                _document_mask=document_mask, dropout_p=dropout_p,
             )
         else:
             # Inference: use flash_attn_with_kvcache which handles cache management
@@ -75,6 +76,7 @@ class CausalSelfAttention(AttentionBase):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.layer_idx = layer_idx
+        self.attention_dropout = config.attention_dropout
         self.n_head = config.n_head
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd

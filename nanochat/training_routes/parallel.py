@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+from nanochat.training_routes.metric_reduction import sum_cpu_counters
 from filelock import FileLock, Timeout
 
 
@@ -33,11 +34,10 @@ class StageGroup:
                 raise ValueError("Stage inputs or hardware differ between ranks")
 
     def total(self, value):
-        if self.size == 1:
-            return int(value)
-        result = torch.tensor(int(value), device=self.device, dtype=torch.long)
-        dist.all_reduce(result)
-        return result.item()
+        return self.totals((value,))[0]
+
+    def totals(self, values):
+        return sum_cpu_counters(values, distributed=self.size > 1, device=self.device)
 
     def sum_float(self, value):
         if self.size == 1:

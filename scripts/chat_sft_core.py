@@ -380,6 +380,7 @@ def training_batches(packer, device, *, isolate, track_regions, region=nullconte
     def prepare():
         producer = copy(packer)
         producer.buffer = list(packer.buffer)
+        producer.arrivals = packer.arrivals.copy()
         store = producer.prepared_examples
         if store is not None:
             producer.prepared_examples = store.worker_reader()
@@ -398,6 +399,7 @@ def training_batches(packer, device, *, isolate, track_regions, region=nullconte
                 snapshot = {k: v for k, v in vars(producer).items() if k not in
                             {"dataset", "render", "source_info", "prepared_examples", "_local_order", "data_binding"}}
                 snapshot["buffer"] = [previous.get(entry[:2], entry) for entry in producer.buffer]
+                snapshot["arrivals"] = producer.arrivals.copy()
                 if packed is None:
                     yield (snapshot, None), None
                     return
@@ -441,7 +443,7 @@ class ConversationPacker:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
             raise ValueError("SFT rank must be in [0, world_size)")
-        if packing_policy not in ("best_fit", "epoch_first"):
+        if packing_policy not in ("best_fit", "epoch_first", "fair"):
             raise ValueError("Unknown SFT packing policy")
         self.dataset = dataset
         self.render = render
@@ -466,6 +468,8 @@ class ConversationPacker:
         self._local_order = self._make_local_order() if repeat else None
         self.cursor = rank
         self.buffer = []
+        self.arrivals = []
+        self.wait_turns = 0
         self.rejected = Counter()
         self.rejection_records = []
         self.read_counts = Counter()
@@ -535,6 +539,8 @@ class ConversationPacker:
             else:
                 ids, mask, regions, cropped = rendered
                 self.buffer.append((item_epoch, index, ids, mask, regions))
+                if self.packing_policy == "fair":
+                    self.arrivals.append(self.emitted)
                 self._epoch_valid_count += 1
                 self.cropped_tokens += cropped
                 self._bad_cycle = 0
@@ -596,7 +602,9 @@ class ConversationPacker:
                 if self.repeat and active_epoch is not None and self.buffer and self.buffer[0][0] != active_epoch:
                     break
                 remaining = self.row_capacity - len(row)
-                if self.packing_policy == "epoch_first" and self.repeat and not row and self.buffer:
+                if self.packing_policy == "fair":
+                    best = next((i for i, entry in enumerate(self.buffer) if len(entry[2]) <= remaining), None)
+                elif self.packing_policy == "epoch_first" and self.repeat and not row and self.buffer:
                     best = 0
                 else:
                     best = max(
@@ -606,6 +614,8 @@ class ConversationPacker:
                 if best is None:
                     break
                 item_epoch, index, ids, mask, regions = self.buffer.pop(best)
+                if self.packing_policy == "fair":
+                    self.wait_turns += self.emitted - self.arrivals.pop(best)
                 active_epoch = item_epoch
                 document = len(item_ids)
                 row.extend(ids)
@@ -682,6 +692,8 @@ class ConversationPacker:
             "emitted": self.emitted,
             "fetched": self.fetched,
             "bad_cycle": self._bad_cycle,
+            **({"arrivals": self.arrivals.copy(), "wait_turns": self.wait_turns}
+               if self.packing_policy == "fair" else {}),
         }
 
     def load_state_dict(self, state):
@@ -742,4 +754,10 @@ class ConversationPacker:
         self.emitted_batches = state["emitted_batches"]
         self.emitted = state["emitted"]
         self.fetched = state["fetched"]
+        if self.packing_policy == "fair":
+            self.arrivals = list(state["arrivals"])
+            self.wait_turns = state["wait_turns"]
+            if (len(self.arrivals) != len(self.buffer) or type(self.wait_turns) is not int or self.wait_turns < 0
+                    or any(type(t) is not int or not 0 <= t <= state["emitted"] for t in self.arrivals)):
+                raise ValueError("Invalid SFT fair packing queue")
         self._bad_cycle = state["bad_cycle"]

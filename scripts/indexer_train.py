@@ -1,6 +1,7 @@
 """Warm up DSA indexers on a JSONL of independent text documents."""
 import argparse
 import json
+import time
 from pathlib import Path
 
 import torch
@@ -12,6 +13,16 @@ from nanochat.model_config import bind_model_config
 from nanochat.training_routes.parallel import checkpoint_weights
 
 
+def document_windows(ids, capacity, fair):
+    if len(ids) < 2 or capacity < 2:
+        raise ValueError("Need at least two tokens")
+    yield ids[:capacity]
+    if fair:
+        # One context token overlaps so even a single trailing target is trained.
+        for start in range(capacity - 1, len(ids) - 1, capacity - 1):
+            yield ids[start:start + capacity]
+
+
 def run(evaluate=False):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--source-dir", type=Path, required=True)
@@ -19,6 +30,7 @@ def run(evaluate=False):
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--device", default="cpu")
     if not evaluate:
+        p.add_argument("--cuda-graph", choices=("on", "off"), default="on")
         p.add_argument("--output-dir", type=Path, required=True)
         p.add_argument("--continual-config",type=Path)
         p.add_argument("--lr", type=float, default=1e-4)
@@ -30,6 +42,7 @@ def run(evaluate=False):
         p.add_argument("--validation", type=Path)
         p.add_argument("--min-mass", type=float, default=0.)
         p.add_argument("--expected-steps", type=int)
+        p.add_argument("--fair-packing", action="store_true", help="Use all document windows, one update per window")
     p.add_argument("--expert-parallel", action="store_true")
     a = p.parse_args()
     from nanochat.training_routes.parallel import StageGroup
@@ -69,7 +82,8 @@ def _execute(a, p, group, evaluate):
     weight = getattr(a, "sparse_weight", 1.)
     if not 0 < weight < float("inf"):
         p.error("--sparse-weight must be finite and positive")
-    observer = IndexTeacher(not evaluate, weight)
+    from nanochat.gpu_profiles.stage_graph import graph_enabled
+    observer = IndexTeacher(not evaluate, weight, cuda_graph=graph_enabled(a, a.device, group.size))
     layers = [m for m in model.modules() if isinstance(m, DeepSeekSparseAttention)]
     params = []
     for layer in layers:
@@ -104,22 +118,31 @@ def _execute(a, p, group, evaluate):
                 if not layer.reuse:
                     layer.observer = observer
     with a.data.open() as f:
-        count = sum(1 for line in f if line.strip())
+        fair = not evaluate and a.fair_packing
+        capacity = model.config.sequence_len
+        if fair:
+            count = sum(1 for line in filter(str.strip, f)
+                        for _ in document_windows(tok.encode(json.loads(line)["text"]), capacity, True))
+        else:
+            count = sum(1 for line in f if line.strip())
         f.seek(0)
         if not evaluate and a.expected_steps is not None and count != a.expected_steps:
-            p.error("Expected one training document per planned step")
+            p.error("Expected one training window per planned step")
         if not count:
             p.error("Empty dataset")
         from nanochat.stage_prefetch import Matrix, batches
 
         def documents():
-            for index, line in enumerate(filter(str.strip, f), 1):
-                ids = tok.encode(json.loads(line)["text"])[:model.config.sequence_len]
-                if len(ids) < 2:
-                    raise ValueError("Need at least two tokens")
-                yield index, Matrix([ids])
+            index = 0
+            for line in filter(str.strip, f):
+                ids = tok.encode(json.loads(line)["text"])
+                for window in document_windows(ids, capacity, fair):
+                    index += 1
+                    yield (index, 0 if fair else len(ids) - len(window)), Matrix([window])
 
-        for step, tokens in batches(documents(), a.device):
+        started = time.monotonic()
+        total_targets = 0
+        for (step, cropped), tokens in batches(documents(), a.device):
             if not evaluate:
                 opt.zero_grad(set_to_none=True)
                 for layer in layers:
@@ -177,6 +200,8 @@ def _execute(a, p, group, evaluate):
                             layer.observer = observer
                 else:
                     opt.step()
+            total_targets += tokens.shape[1] - 1
+            metrics.update(cropped_tokens=cropped, targets_per_second=total_targets / max(time.monotonic() - started, 1e-9))
             print(json.dumps(dict(step=step, budget=layers[0].top_k, **metrics), allow_nan=False))
     if not evaluate:
         fields = {k: meta[k] for k in ("precision_policy", "chat_protocol") if k in meta}
@@ -185,6 +210,7 @@ def _execute(a, p, group, evaluate):
             fields.update(continual.metadata())
         from nanochat.fixed_eval import sha256_file
         fields["indexer_lm_weight"] = a.lm_weight
+        fields["indexer_fair_packing"] = fair
         fields["indexer_sparse_weight"] = weight
         fields["indexer_train_sha256"] = sha256_file(a.data)
         if a.validation:

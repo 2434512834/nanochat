@@ -41,7 +41,7 @@ def parse_routes(parser, mode):
     parser.add_argument("--optimizer", choices=("adamw", "cpu-adamw"), default="adamw")
     parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="off")
-    parser.add_argument("--sampler", choices=("uniform", "length", "hard"), default="uniform")
+    parser.add_argument("--sampler", choices=("uniform", "length", "hard", "fair"), default="uniform")
     parser.add_argument("--initial-fraction", type=float, default=0.25)
     parser.add_argument("--hard-candidates", type=int, default=4)
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")

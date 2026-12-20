@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import io
 import json
+import time
 from pathlib import Path
 
 import torch
@@ -89,6 +90,7 @@ def fit(train, valid, kind, epochs):
         torch.nn.init.zeros_(head.bias)
     opt = torch.optim.AdamW(head.parameters(), lr=0.01)
     best = None
+    started = time.monotonic()
     for epoch in range(epochs):
         opt.zero_grad()
         loss = F.binary_cross_entropy_with_logits(head(x).flatten(), y)
@@ -104,6 +106,9 @@ def fit(train, valid, kind, epochs):
                 margin = logits * (2 * valid[1] - 1)
                 best = dict(epoch=epoch+1, loss=val.item(), accuracy=((margin.sign()+1)/2).mean().item(),
                             weight=head.weight[0].clone(), bias=0. if head.bias is None else head.bias.item())
+    best["training_examples"] = len(y)
+    best["example_visits"] = len(y) * epochs
+    best["fit_examples_per_second"] = len(y) * epochs / max(time.monotonic() - started, 1e-9)
     return best
 
 

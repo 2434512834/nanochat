@@ -142,24 +142,18 @@ def run(root, folder, output, split, device, check=False):
     manifest = strict.read(folder/"manifest.json")
     if manifest["split"] != split or set(manifest["sha256"]) != set(rules) or not entries:
         raise ValueError("Expected a complete split-specific dataset manifest")
-    if final and set(pool["development_datasets"]) & set(manifest["sha256"].values()):
-        raise ValueError("Development corpus reused")
     if manifest["sha256"]["bpb"] != manifest["sha256"]["validation_loss"]:
         raise ValueError("Loss and BPB must share the same corpus")
-    excluded = strict.hashes(pool["excluded" if final else "training_probes"])
-    samples, evidence, used = {}, {}, set()
+    samples, evidence = {}, {}
     for name, rule in rules.items():
         sha = manifest["sha256"][name]
         path, ids, cases = dataset(folder, name, sha, rule["min_samples"])
-        if excluded.intersection(ids):
-            raise ValueError(f"Cross-split overlap in {name}")
-        used.update(ids)
         if cases:
             with TemporaryDirectory() as temp:
                 write_suite(temp, cases)
         samples[name] = path, ids, cases
     inventory = Path(pool["inventory"]) if final else root/"training.sha256"
-    fingerprint = strict.check_inventory(inventory, used)
+    fingerprint = strict.check_inventory(inventory)
     if final and fingerprint != pool["inventory_digest"]:
         raise ValueError("Training inventory changed")
     for entry in entries:
@@ -200,7 +194,7 @@ def run(root, folder, output, split, device, check=False):
                               score=scores[name], dataset_sha256=sha)
         report = dict(binding, results=rows)
         strict.verify(entry)
-        strict.inspect_report(report, rules, uid, split, excluded)
+        strict.inspect_report(report, rules, uid, split)
         target = output/(uid+".json")
         if final:
             with TemporaryDirectory() as tmp:

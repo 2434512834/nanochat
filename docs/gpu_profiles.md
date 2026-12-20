@@ -60,6 +60,17 @@ NANOCHAT_CUDA_GRAPH 环境变量不再控制这个入口。显卡型号识别和
 多卡 MoE 另需 `--tune-gemm off`。共享专家、Top-K 大于 2 或专家输入宽度超过 8192 时，
 必须指定 `--moe-fusion off`。若要关闭分组路径，需同时关闭依赖项
 `--grouped-gemm off --moe-fusion off --tune-gemm off` 以及图路径。
+
+### 后训练阶段
+
+SFT、CPT（含中训）、蒸馏、偏好训练、RL、RLVR 和 Agent 训练默认使用
+`--cuda-graph on`。单卡 CUDA 训练通过 [训练入口封装](../nanochat/gpu_profiles/stage_graph.py)
+调用 `torch.compile(mode="reduce-overhead")`，由 PyTorch 对可捕获的前向和反向计算使用图重放。
+DSA 索引器只编译打分和 KL 损失。采样、验证、优化器更新和 CPU 奖励头拟合保持原执行方式。
+多进程训练、专家并行和跨卡 FFN 分片跳过此优化。
+
+不同长度可能触发重新编译，短任务或长度频繁变化的任务可传 `--cuda-graph off`。
+开启开关不保证每个算子都能重放。预训练仍使用上面的独立捕获逻辑及开关组合。
 复用现有 `--recompute` 和 `--loss-chunk-size` 控制显存，不主动改变用户的重计算语义。
 模型结构、专家数、Top-K、词表和检查点参数名均不随显卡改变。
 

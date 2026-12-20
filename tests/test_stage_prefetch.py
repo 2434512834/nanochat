@@ -44,11 +44,13 @@ def test_bounded_stop_and_error(monkeypatch):
 @pytest.mark.parametrize("repeat", [False, True])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
-def test_sft_replay_and_accounting(monkeypatch, repeat, device):
+@pytest.mark.parametrize("policy", ["best_fit", "fair"])
+def test_sft_replay_and_accounting(monkeypatch, repeat, device, policy):
     data = [([i + 3] * 5, [0, 1, 1, 1, 1]) if i % 4 else None for i in range(21)]
 
     def make():
-        return ConversationPacker(data, lambda item: item, 1, 8, 2, buffer_size=3, repeat=repeat)
+        return ConversationPacker(data, lambda item: item, 1, 8, 2, buffer_size=3, repeat=repeat,
+                                  packing_policy=policy)
 
     monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "4")
     reference, consumer = make(), make()

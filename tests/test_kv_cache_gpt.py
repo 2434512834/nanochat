@@ -9,6 +9,69 @@ from nanochat.flash_attention import TORCH_FA2
 from nanochat.gpt import GPT, GPTConfig
 
 
+def test_scoped_prefix_reuse(model, monkeypatch):
+    from nanochat.engine import Engine
+    from test_engine import ByteTokenizer
+
+    engine = Engine(model, ByteTokenizer(), prefix_cache_bytes=65536)
+    calls = []
+    forward = model.forward
+
+    def record(ids, **kwargs):
+        calls.append(ids.shape[1])
+        return forward(ids, **kwargs)
+
+    monkeypatch.setattr(model, "forward", record)
+
+    def run(scope, tail=5):
+        calls.clear()
+        return engine.generate_batch([1, 2, 3, 4, tail], cache_scope=scope, temperature=0,
+                                     max_tokens=2, num_samples=2, prefill_chunk_size=2)
+
+    expected = run(None)
+    assert run("alice") == expected
+    assert calls == [2, 2, 1, 1]
+    expected = run(None, 6)
+    assert run("alice", 6) == expected
+    assert calls == [1, 1]
+    cache = engine.prefix_cache
+    assert cache.reused_tokens == 4
+    entry_size = cache.used
+    run("bob")
+    assert calls == [2, 2, 1, 1]
+    assert len(cache.entries) == 2
+    run("alice")
+    assert calls == [1, 1]
+    cache.clear()
+    cache.capacity = entry_size
+    run("bob")
+    run("alice")
+    assert len(cache.entries) == 1
+    assert cache.misses == 4
+    with torch.no_grad():
+        model.smear_lambda.add_(0.01)
+    run("alice")
+    assert cache.misses == 5
+    cache.clear()
+    assert cache.used == 0
+    cache.capacity = 1
+    run("alice")
+    assert not cache.entries
+
+
+def test_explicit_prefix_boundary(model):
+    from nanochat.engine import Engine
+    from test_engine import ByteTokenizer
+
+    engine = Engine(model, ByteTokenizer(), prefix_cache_bytes=65536)
+    for prompt in ([1, 2, 3, 4], [1, 2, 5, 6, 7], [1, 9, 5, 6, 7]):
+        expected = engine.generate_batch(prompt, max_tokens=1, temperature=0)
+        assert engine.generate_batch(prompt, max_tokens=1, temperature=0,
+                                     cache_scope="alice", prefix_length=2) == expected
+    assert engine.prefix_cache.reused_tokens == 2
+    assert engine.prefix_cache.misses == 2
+
+
 @pytest.fixture
 def model(monkeypatch):
     # Keep the numerical comparison precise and runnable on CPU/SDPA.

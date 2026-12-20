@@ -1,13 +1,15 @@
 import math
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
+DEFAULTS = dict(attention_dropout=0.0, first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
                 ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
 
 
 def architecture_options(parser):
+    parser.add_argument("--attention-dropout", type=float, default=0.0,
+                        help="Training dropout probability on attention weights (default: 0, disabled)")
     parser.add_argument("--first-dense-layers", type=int, default=0)
     parser.add_argument("--expert-hidden-dim", type=int)
     parser.add_argument("--expert-latent-dim", type=int)
@@ -56,6 +58,11 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 
 def validate_extensions(c):
+    if type(c.attention_dropout) not in (float, int) or not 0 <= c.attention_dropout < 1:
+        raise ValueError("attention_dropout must be in [0, 1)")
+    if c.attention_dropout and (c.dsa_top_k is not None or c.qsa_budget is not None
+                                or c.attention_variant not in (None, "kda+gated-mla")):
+        raise ValueError("attention_dropout requires dense or MLA attention")
     if c.index_refresh_threshold is not None and (
             c.attention_variant != "gated-dsa+indexcache" or
             type(c.index_refresh_threshold) not in (int, float) or not -1 <= c.index_refresh_threshold <= 1):
