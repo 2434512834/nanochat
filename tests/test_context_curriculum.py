@@ -137,3 +137,9 @@ def test_real_cpt_and_context_probe(tmp_path, monkeypatch):
     assert level["supported"] and len(level["rows"]) == len(POSITIONS) + 1
     assert all(row["input_tokens"] == 500 for row in level["rows"])
     assert report["failures"]
+
+def test_8k_context_plan():
+    spec = json.loads(Path("runs/context_8k.example.json").read_bytes())
+    stages = validate(spec)
+    assert "--context-overlap=256" in stages[1]["args"]
+    assert [s["args"][0] for s in stages[2:]] == ["--extend-context-to=4096", "--extend-context-to=8192"]

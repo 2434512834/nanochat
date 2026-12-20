@@ -106,6 +106,10 @@ def base_parser():
     parser.add_argument("--max-document-tokens", type=int, default=None, help="optional encoded document length limit")
     parser.add_argument("--fair-packing", action=argparse.BooleanOptionalAction, default=None,
                         help="Round-robin long documents and track source exposure")
+    parser.add_argument("--context-overlap", type=int, default=None,
+                        help="Replay this many masked body tokens at each continuation (default 0)")
+    parser.add_argument("--long-doc-fraction", type=float, default=None,
+                        help="Soft row scheduling target for fresh body tokens from documents longer than T")
     parser.add_argument("--track-packed-refs", action=argparse.BooleanOptionalAction, default=None,
                         help="record physical document references and per-source supervised tokens in checkpoints")
     parser.add_argument("--exposure-audit-dir", type=str, default=None,

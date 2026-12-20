@@ -415,3 +415,17 @@ def test_two_rank_sft_stop_counts_include_sparse_and_empty_local_batches(tmp_pat
         assert result["evaluated_examples"] == 3
         assert result["bpb"] == pytest.approx(expected_text_ce / math.log(2), abs=1e-6)
         assert result["target_ce"] == pytest.approx(expected_text_ce + 4 / 6, abs=1e-6)
+
+def test_bpb_prefix_buckets_reset_and_ignore_masked_targets():
+    x = torch.ones((1, 800), dtype=torch.long)
+    x[0, [0, 520]] = 0
+    y = torch.ones_like(x)
+    y[0, 256:260] = -1
+    y[0, 519] = 0
+    state = {"batch_metrics": {"documents_started": 2}}
+    details = evaluate_bpb(_ConstantLossModel(), [(x, y, state, None)], 1,
+                           torch.tensor([0, 1]), return_details=True, context_bos_id=0)
+    assert details["prefix_loss"] == {
+        "0": {"loss": 1.0, "targets": 512}, "256": {"loss": 1.0, "targets": 276},
+        "512": {"loss": 1.0, "targets": 7},
+    }

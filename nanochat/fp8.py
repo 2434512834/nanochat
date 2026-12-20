@@ -256,7 +256,14 @@ class Float8Linear(nn.Linear):
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
+        # Weight backward reduces over tokens, which must be aligned for _scaled_mm.
+        tokens = input_2d.shape[0]
+        padding = (-tokens) % 16
+        if padding and torch.is_grad_enabled() and (input.requires_grad or self.weight.requires_grad):
+            input_2d = torch.nn.functional.pad(input_2d, (0, 0, 0, padding))
         output = _Float8Matmul.apply(input_2d, self.weight)
+        if padding:
+            output = output[:tokens]
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)

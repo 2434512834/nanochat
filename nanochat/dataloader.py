@@ -45,6 +45,8 @@ _TRAIN_DATA_IDENTITY_FIELDS = (
     "shuffle_seed",
     "shuffle_algorithm",
     "packing_algorithm",
+    "context_overlap",
+    "long_doc_fraction",
     "batch_size",
     "sequence_length",
     "buffer_size",
@@ -107,6 +109,8 @@ def assert_distributed_train_loader_consistent(state):
     config = config if isinstance(config, dict) else {}
     local = {field: config[field] for field in _TRAIN_DATA_IDENTITY_FIELDS if field in config}
     local.setdefault("row_group_cache_bytes", 0)
+    local.setdefault("context_overlap", 0)
+    local.setdefault("long_doc_fraction", None)
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, local)
 
@@ -750,6 +754,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     reject_cross_split_duplicates=False,
     allow_empty_eval_rank=False,
     fair_packing=None,
+    context_overlap=None, long_doc_fraction=None,
     fim_rate=0.0,
     finite=None,
     _track_state=True,
@@ -831,6 +836,29 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         packing_algorithm = _FAIR_PACKING if fair_packing else _PACKING_ALGORITHM
     fair = packing_algorithm == _FAIR_PACKING
     lossless = packing_algorithm != _LEGACY_PACKING_ALGORITHM
+    saved = resume_state_dict["config"] if exact_resume else {}
+    if context_overlap is None:
+        context_overlap = saved.get("context_overlap", 0)
+    if long_doc_fraction is None:
+        long_doc_fraction = saved.get("long_doc_fraction")
+    if type(context_overlap) is not int or not 0 <= context_overlap < T:
+        raise ValueError("context_overlap must be an integer in [0, T)")
+    if long_doc_fraction is not None and (
+        type(long_doc_fraction) not in (int, float) or not 0 <= long_doc_fraction <= 1
+    ):
+        raise ValueError("long_doc_fraction must be between 0 and 1")
+    if exact_resume and (context_overlap != saved.get("context_overlap", 0)
+                         or long_doc_fraction != saved.get("long_doc_fraction")):
+        raise ValueError("Length policy conflicts with checkpoint")
+    if not lossless and (context_overlap or long_doc_fraction is not None):
+        raise ValueError("Length policy requires lossless packing")
+    length_mix = long_doc_fraction is not None
+    balance, rows_seen = 0.0, 0
+    if length_mix and exact_resume:
+        balance, rows_seen = resume_state_dict["length_mix_state"]
+        if (type(rows_seen) is not int or rows_seen < 0 or
+                type(balance) not in (float, int) or not -T <= balance <= T):
+            raise ValueError("Invalid length mix state")
     _, rank, _, world_size = get_dist_info()
     if (finite or reject_cross_split_duplicates) and not (_track_state or exact_resume):
         _, verified_hashes = _verified_dataset_manifests(
@@ -881,6 +909,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         # Preserve fingerprints for runs created without a cache setting.
         if fim:
             config["fim_rate"] = fim_rate
+        if context_overlap:
+            config["context_overlap"] = context_overlap
+        if length_mix:
+            config["long_doc_fraction"] = long_doc_fraction
         if shuffle_enabled and shuffle_buffer_size:
             config.update(shuffle_algorithm=f"window_v1:{shuffle_buffer_size}:{shuffle_active_groups}:{shuffle_buffer_bytes}",
                           shuffle_buffer_size=shuffle_buffer_size, shuffle_active_groups=shuffle_active_groups,
@@ -1164,6 +1196,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         _resources.callback(provenance_cache.close)
 
     turn, arrivals = 0, []
+    pending_tail = sum(len(doc) - offset for doc, offset in zip(doc_buffer, doc_offsets)
+                       if offset > 1) if lossless else 0
     if fair and resume_state_dict:
         turn = resume_state_dict["packing_turn"]
         arrivals = list(resume_state_dict["packing_arrivals"])
@@ -1191,6 +1225,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             }
             if lossless:
                 state_dict["buffer_offsets"] = doc_offsets.copy()
+            if length_mix:
+                state_dict["length_mix_state"] = [balance, rows_seen]
             if fair:
                 state_dict.update(packing_turn=turn, packing_arrivals=arrivals.copy())
         rejected_before = bad_sample_stats["rejected_rows"]
@@ -1201,11 +1237,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "continuation_chunks": 0, "document_body_tokens": 0,
         }
         packed_refs = [] if track_packed_refs and _track_state else None
+        batch_metrics.update(long_chunks=0, short_chunks=0, short_fragments=0,
+                             long_cropped_tokens=0, pending_tail_delta=0)
         if fair:
-            batch_metrics.update(wait_turns=0, long_chunks=0, short_chunks=0, pending_tail_delta=0)
+            batch_metrics["wait_turns"] = 0
         previous_group = None
         adjacent_pairs = same_group_pairs = 0
         batch_read_refs = [] if track_packed_refs and _track_state else None
+        overlap_spans = []
+        batch_metrics.update(long_body_tokens=0, overlap_tokens=0)
         real_token_buffer.zero_()
         for row_idx in range(B):
             pos = 0
@@ -1229,10 +1269,20 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     continue
 
                 best_idx = 0 if lossless and pos == 0 else -1
+                if length_mix and pos == 0:
+                    # Two logical length buckets. Periodically serve the oldest entry
+                    # even if its bucket is over quota, so neither bucket can starve.
+                    if rows_seen % 16 != 15:
+                        want_long = balance + long_doc_fraction * T >= T / 2
+                        best_idx = next((i for i, d in enumerate(doc_buffer)
+                                         if (len(d) > row_capacity) == want_long), 0)
+                    rows_seen += 1
                 if best_idx < 0:
                     best_len = 0
                     for i, doc in enumerate(doc_buffer):
                         doc_len = len(doc) - doc_offsets[i] + 1 if lossless else len(doc)
+                        if context_overlap and doc_offsets[i] > 1:
+                            doc_len += min(context_overlap, doc_offsets[i] - 1)
                         if doc_len <= remaining and doc_len > best_len:
                             best_idx = i
                             best_len = doc_len
@@ -1250,14 +1300,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 ref = doc_refs[best_idx] if _track_state else None
                 original_length = len(doc)
                 offset = doc_offsets[best_idx] if lossless else 1
-                next_offset = min(original_length, offset + remaining - 1)
+                overlap = min(context_overlap, offset - 1)
+                next_offset = min(original_length, offset + remaining - 1 - overlap)
                 if fair:
                     batch_metrics["wait_turns"] += turn - arrivals.pop(best_idx)
+                    turn += 1
+                is_long = original_length > row_capacity
+                batch_metrics["long_chunks" if is_long else "short_chunks"] += 1
+                if lossless:
                     # Sum only committed deltas across steps and ranks, including resumed tails.
                     batch_metrics["pending_tail_delta"] += (original_length - next_offset if offset == 1
                                                             else offset - next_offset)
-                    batch_metrics["long_chunks" if original_length > row_capacity else "short_chunks"] += 1
-                    turn += 1
                 if lossless and next_offset < original_length:
                     doc_offsets[best_idx] = next_offset
                     if fair:
@@ -1284,30 +1337,52 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 batch_metrics["continuation_chunks"] += offset > 1
                 if lossless:
                     if offset != 1 or next_offset < original_length:
-                        doc = [bos_token, *doc[offset:next_offset]]
+                        doc = [bos_token, *doc[offset - overlap:next_offset]]
                     cropped_tokens = 0
                 elif len(doc) > remaining:
                     cropped_tokens = len(doc) - remaining
                     batch_metrics["documents_cropped"] += 1
                     batch_metrics["cropped_tokens"] += cropped_tokens
+                    if is_long:
+                        batch_metrics["long_cropped_tokens"] += cropped_tokens
                     doc = doc[:remaining]
                 else:
                     cropped_tokens = 0
                 if not doc:
                     raise ValueError("Tokenizer produced an empty document; packing cannot advance.")
-                batch_metrics["document_body_tokens"] += len(doc) - 1
+                fresh = len(doc) - 1 - overlap
+                batch_metrics["document_body_tokens"] += fresh
+                if is_long:
+                    batch_metrics["long_body_tokens"] += fresh
+                if length_mix:
+                    balance = max(-T, min(T, balance + fresh * (long_doc_fraction - is_long)))
+                if overlap:
+                    overlap_spans.append((row_idx, pos, pos + overlap))
+                    batch_metrics["overlap_tokens"] += overlap
+                if context_overlap or length_mix:
+                    # Weight segment lengths by new body targets, excluding replayed prefixes.
+                    bucket = max(0, ((len(doc) - 1) * 32 - 1) // T)
+                    key = f"context_bin_{bucket}"
+                    batch_metrics[key] = batch_metrics.get(key, 0) + fresh
+                if not is_long and (offset > 1 or len(doc) < original_length):
+                    batch_metrics["short_fragments"] += 1
                 end = pos + len(doc)
                 if packed_refs is not None:
+                    # In continuous mode the previous segment predicts this BOS.
+                    if pos and not independent_documents:
+                        packed_refs[-1]["supervised_tokens"] += 1
                     input_count = max(0, min(end, T) - pos)
                     packed_entry = {
                         "ref": list(ref), "file": parquet_paths[ref[1]],
                         "row": row_idx, "start": pos,
                         "original_tokens": original_length,
                         "placed_tokens": len(doc), "input_tokens": input_count,
-                        "supervised_tokens": 0,
+                        "supervised_tokens": fresh,
                         "cropped_tokens": cropped_tokens, "document_offset": offset,
                     }
                     packed_entry.update(provenance_by_ref(ref))
+                    if overlap:
+                        packed_entry.update(overlap_tokens=overlap, document_offset=offset - overlap)
                     packed_refs.append(packed_entry)
                 row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
                 real_token_buffer[row_idx, pos:end] = True
@@ -1324,6 +1399,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
+        for row, start, stop in overlap_spans:
+            cpu_targets[row, start:stop] = -1
         cpu_targets.masked_fill_(
             ~(real_token_buffer[:, :-1] & real_token_buffer[:, 1:]), -1,
         )
@@ -1337,14 +1414,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             ).sum().item())
             cpu_targets.masked_fill_(boundary_targets, -1)
 
-        if packed_refs is not None:
-            for packed_entry in packed_refs:
-                row_idx = packed_entry["row"]
-                start = packed_entry["start"]
-                end = min(start + packed_entry["placed_tokens"], T)
-                packed_entry["supervised_tokens"] = int(
-                    (cpu_targets[row_idx, start:end] != -1).sum().item()
-                )
+        pending_tail += batch_metrics["pending_tail_delta"]
+        batch_metrics["pending_tail_tokens"] = pending_tail
 
         batch_metrics.update({
             "packed_adjacent_pairs": adjacent_pairs,

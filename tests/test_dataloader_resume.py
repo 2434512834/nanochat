@@ -402,3 +402,69 @@ def test_resume_rejects_changed_dataset(training_shards, monkeypatch):
 
     with pytest.raises(ValueError, match="dataset_signature"):
         next(make_loader(training_shards, state))
+
+@pytest.mark.parametrize("fair", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+def test_tail_snapshot_and_source_counts(tmp_path, fair, independent):
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": ["7", "8", "16", "24"]}), split / "tiny.parquet")
+    batches = list(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        SyntheticTokenizer(), 1, 5, "val", device="cpu", data_dir=tmp_path,
+        buffer_size=4, fair_packing=fair, independent_documents=independent, track_packed_refs=True))
+    metrics = [batch[2]["batch_metrics"] for batch in batches]
+    assert metrics[0]["pending_tail_tokens"] == 3
+    assert metrics[-1]["pending_tail_tokens"] == 0
+    assert sum(m["short_chunks"] for m in metrics) == 3
+    assert not any(m["short_fragments"] or m["long_cropped_tokens"] for m in metrics)
+    for batch in batches:
+        state = batch[2]
+        assert sum(r["supervised_tokens"] for r in state["packed_refs"]) == state["batch_metrics"]["supervised_tokens"]
+
+@pytest.mark.parametrize("independent", [True, False])
+@pytest.mark.parametrize("fair", [True, False])
+@pytest.mark.parametrize("overlap", [1, 3, 4])
+def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
+    class Tokens(SyntheticTokenizer):
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend, *map(int, d.split())] for d in documents]
+
+    split = tmp_path / "val"
+    split.mkdir()
+    docs = [range(1, 14), range(14, 16), range(16, 25), range(25, 26)]
+    pq.write_table(pa.table({"text": [" ".join(map(str, d)) for d in docs]}), split / "mix.parquet")
+
+    def load(state=None, **opts):
+        return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            Tokens(), 1, 5, "val", device="cpu", data_dir=tmp_path, buffer_size=4,
+            tokenizer_batch_size=4, track_packed_refs=True, independent_documents=independent,
+            fair_packing=fair, resume_state_dict=state, **opts)
+
+    def consume(loader):
+        return [(x.tolist()[0], y.tolist()[0], state) for x, y, state, *_ in loader]
+
+    batches = consume(load(context_overlap=overlap, long_doc_fraction=0.6))
+    assert sorted(t for _, y, _ in batches for t in y if t > 0) == list(range(1, 26))
+    debt = 0
+    for x, y, state in batches:
+        m = state["batch_metrics"]
+        debt += m["pending_tail_delta"]
+        assert debt == m["pending_tail_tokens"] >= 0
+        assert not (m["short_fragments"] or m["cropped_tokens"])
+        assert sum(r["supervised_tokens"] for r in state["packed_refs"]) == sum(t >= 0 for t in y)
+        for r in state["packed_refs"]:
+            n = r.get("overlap_tokens", 0)
+            if n:
+                start = r["start"]
+                assert n == overlap
+                assert y[start:start+n] == [-1] * n
+                first = y[start+n]
+                assert x[start+1:start+n+1] == list(range(first-n, first))
+    assert debt == 0
+    assert sum(s["batch_metrics"]["long_body_tokens"] for _, _, s in batches) == 22
+    checkpoint = json.loads(json.dumps(batches[1][2]))
+    assert consume(load(checkpoint)) == batches[1:]
+    with pytest.raises(ValueError, match="conflicts"):
+        next(load(checkpoint, context_overlap=0))
+    with pytest.raises(ValueError, match="context_overlap"):
+        next(load(context_overlap=5))

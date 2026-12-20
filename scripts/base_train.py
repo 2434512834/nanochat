@@ -455,6 +455,19 @@ if resuming:
     args.row_group_cache_bytes = sizes[0]
 if resuming and args.fair_packing is None:
     args.fair_packing = saved_shuffle_states[0]["config"].get("packing_algorithm") == "round_robin_v1"
+for option, default in (("context_overlap", 0), ("long_doc_fraction", None)):
+    value = getattr(args, option)
+    if resuming:
+        saved = saved_shuffle_states[0]["config"].get(option, default)
+        if value is not None and value != saved:
+            parser.error(f"--{option.replace('_', '-')} conflicts with checkpoint")
+        value = saved
+    setattr(args, option, default if value is None else value)
+if not 0 <= args.context_overlap < args.max_seq_len:
+    parser.error("--context-overlap must be nonnegative and below --max-seq-len")
+if args.long_doc_fraction is not None and not 0 <= args.long_doc_fraction <= 1:
+    parser.error("--long-doc-fraction must be between 0 and 1")
+monitor_context = bool(args.context_overlap or args.long_doc_fraction is not None)
 if args.fair_packing:
     if args.track_packed_refs is False:
         parser.error("--fair-packing requires source tracking")
@@ -951,6 +964,7 @@ with measure_phase("data_init"):
             shuffle_buffer_bytes=args.shuffle_buffer_bytes,
             buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate,
             fair_packing=args.fair_packing,
+            context_overlap=args.context_overlap, long_doc_fraction=args.long_doc_fraction,
             row_group_cache_bytes=args.row_group_cache_bytes,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
@@ -1128,7 +1142,10 @@ else:
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
+context_bins = tuple(f"context_bin_{i}" for i in range(32)) if monitor_context else ()
 DATA_METRIC_NAMES = (
+    *context_bins, "document_body_tokens", "long_body_tokens", "overlap_tokens",
+    "short_fragments", "long_cropped_tokens", "pending_tail_tokens", "fetch_ns",
     "wait_turns", "long_chunks", "short_chunks", "continuation_chunks", "pending_tail_delta",
     "packed_adjacent_pairs", "packed_same_group_pairs",
     "documents_read", "documents_accepted", "documents_packed", "documents_cropped",
@@ -1379,6 +1396,7 @@ while True:
                     validation_details = evaluate_bpb(
                         model, val_loader, eval_steps, token_bytes,
                         reset_document_positions=args.reset_document_positions, return_details=True,
+                        context_bos_id=tokenizer.get_bos_token_id() if monitor_context else None,
                     )
                 val_bpb = validation_details["bpb"]
                 checkpoint_validation_protocol = validation_protocol
@@ -1405,6 +1423,9 @@ while True:
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
             "val/bpb": val_bpb,
+            **{f"val/prefix_{lo}_{key}": v
+               for lo, values in validation_details.get("prefix_loss", {}).items()
+               for key, v in values.items()},
         })
         if last_step:
             final_evaluation_complete = True
@@ -1700,7 +1721,9 @@ while True:
         window_loader_error = None
         for micro_step in range(grad_accum_steps):
             for name, value in dataloader_state_dict.get("batch_metrics", {}).items():
-                if isinstance(value, int):
+                if name == "pending_tail_tokens":
+                    window_data_metrics[name] = value  # last committed microbatch per rank
+                elif isinstance(value, int):
                     window_data_metrics[name] = window_data_metrics.get(name, 0) + value
             if args.track_packed_refs:
                 packed_refs = dataloader_state_dict.get("packed_refs", ())
@@ -1743,7 +1766,11 @@ while True:
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
             try:
-                x, y, dataloader_state_dict, document_ids = next_train_batch() # prefetch while the GPU is busy
+                fetch_start = time.perf_counter_ns()
+                x, y, dataloader_state_dict, document_ids = next_train_batch()
+                window_data_metrics["fetch_ns"] = (
+                    window_data_metrics.get("fetch_ns", 0) + (time.perf_counter_ns() - fetch_start)
+                )
             except Exception as error:
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
@@ -1882,7 +1909,10 @@ while True:
         elif audit_step_error:
             raise RuntimeError(f"Exposure audit write failed: {audit_step_error}")
     for name, value in zip(DATA_METRIC_NAMES, reduced_metrics[:len(DATA_METRIC_NAMES)]):
-        cumulative_data_metrics[name] = cumulative_data_metrics.get(name, 0) + value
+        if name == "pending_tail_tokens":
+            cumulative_data_metrics[name] = value
+        else:
+            cumulative_data_metrics[name] = cumulative_data_metrics.get(name, 0) + value
     if args.track_packed_refs:
         for source_map, domain_map in source_maps:
             for source, value in source_map.items():
@@ -1972,16 +2002,34 @@ while True:
             }
         if fp8_scale_stats is not None:
             log_data["train/fp8_weight_scale_samples"] = fp8_scale_stats
+        log_data["data/mean_fetch_ms"] = (
+            reduced_metrics[DATA_METRIC_NAMES.index("fetch_ns")] / (1e6 * ddp_world_size * grad_accum_steps)
+        )
+        body = cumulative_data_metrics["document_body_tokens"]
+        slots = max(1, cumulative_data_metrics["input_tokens"])
+        log_data["data/long_body_share"] = cumulative_data_metrics["long_body_tokens"] / max(1, body)
+        log_data["data/overlap_tokens"] = cumulative_data_metrics["overlap_tokens"]
+        log_data["data/overlap_slot_share"] = cumulative_data_metrics["overlap_tokens"] / slots
+        log_data["data/valid_slot_share"] = cumulative_data_metrics["supervised_tokens"] / slots
+        if monitor_context:
+            counts = [cumulative_data_metrics[key] for key in context_bins]
+            for percentile in (50, 90, 99):
+                threshold = (sum(counts) * percentile + 99) // 100
+                for i, count in enumerate(counts):
+                    threshold -= count
+                    if threshold <= 0:
+                        log_data[f"data/segment_p{percentile}_upper"] = (i + 1) * args.max_seq_len // 32
+                        break
+        for key in ("long_chunks", "short_chunks", "short_fragments", "continuation_chunks",
+                    "long_cropped_tokens", "pending_tail_tokens"):
+            log_data["data/" + key] = cumulative_data_metrics[key]
         if args.track_packed_refs:
             log_data["data/domain_supervised_tokens"] = dict(domain_supervised_tokens)
+            total = max(1, sum(source_supervised_tokens.values()))
+            log_data["data/source_token_share"] = {k: v / total for k, v in source_supervised_tokens.items()}
             if args.fair_packing:
-                total = max(1, sum(source_supervised_tokens.values()))
-                log_data["data/source_token_share"] = {k: v / total for k, v in source_supervised_tokens.items()}
                 log_data["data/mean_wait_turns"] = cumulative_data_metrics["wait_turns"] / max(
                     1, cumulative_data_metrics["documents_packed"])
-                log_data["data/pending_tail_tokens"] = cumulative_data_metrics["pending_tail_delta"]
-                for key in ("long_chunks", "short_chunks", "continuation_chunks"):
-                    log_data["data/" + key] = cumulative_data_metrics[key]
         if args.row_group_cache_bytes:
             stats = dict(zip(cache_fields, reduced_metrics[len(DATA_METRIC_NAMES):], strict=True))
             log_data.update({f"data/row_group_cache_{key}": value for key, value in stats.items()})

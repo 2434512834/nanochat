@@ -43,7 +43,7 @@ def _validate_eval_batch_tensors(x, y, document_ids):
 
 @torch.no_grad()
 def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions=False,
-                 return_details=False):
+                 return_details=False, context_bos_id=None):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -78,6 +78,10 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     total_bytes = torch.tensor(0, dtype=torch.int64, device=device)
     local_batches = 0
     local_documents = 0
+    # Prefix lengths count preceding document body tokens, excluding BOS.
+    edges = (256, 512, 1024, 2048, 4096, 8192)
+    if context_bos_id is not None:
+        by_prefix = torch.zeros((len(edges) + 1, 2), dtype=torch.float64, device=device)
     for batch_index in range(steps):
         batch_error = None
         batch = None
@@ -125,6 +129,16 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
                 _require_finite_scored_losses(selected, "BPB evaluation")
                 total_nats += selected.sum(dtype=torch.float64)
                 total_bytes += byte_lengths.sum(dtype=torch.int64)
+                if context_bos_id is not None:
+                    positions = torch.arange(x.size(1), device=x.device)
+                    starts = torch.where(x == context_bos_id, positions, 0).cummax(dim=1).values
+                    prefixes = (positions - starts).reshape(-1)
+                    for i, (lo, hi) in enumerate(zip((0, *edges), (*edges, x.size(1)))):
+                        if lo >= x.size(1):
+                            break
+                        mask = (prefixes >= lo) & (prefixes < hi) & (byte_lengths > 0)
+                        by_prefix[i, 0] += torch.where(mask, loss2d, 0).sum(dtype=torch.float64)
+                        by_prefix[i, 1] += mask.sum()
         except Exception as error:
             batch_error = error
         _synchronize_eval_error(batch_error, f"BPB batch {batch_index} scoring failed")
@@ -145,8 +159,16 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
         if world_size > 1:
             dist.all_reduce(documents, op=dist.ReduceOp.SUM)
             dist.all_reduce(max_batches, op=dist.ReduceOp.MAX)
-        return {"bpb": bpb, "scored_bytes": total_bytes, "unique_documents": documents.item(),
-                "max_batches": max_batches.item()}
+        details = {"bpb": bpb, "scored_bytes": total_bytes, "unique_documents": documents.item(),
+                   "max_batches": max_batches.item()}
+        if context_bos_id is not None:
+            if world_size > 1:
+                dist.all_reduce(by_prefix, op=dist.ReduceOp.SUM)
+            details["prefix_loss"] = {
+                str(lo): {"loss": nats / count, "targets": int(count)}
+                for lo, (nats, count) in zip((0, *edges), by_prefix.tolist()) if count
+            }
+        return details
     return bpb
 
 
