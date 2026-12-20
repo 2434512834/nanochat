@@ -38,3 +38,13 @@
 - 共享索引仅在本次前向传播内有效。IndexCache 和 CSA2 跳过整块重计算以避免再次执行时覆盖共享状态，仍可使用 MLP 重计算。
 - 现有 KVCache 仍按所有层和头预分配。CSA2 用稠密掩码计算，递归层使用 PyTorch 扫描。显存占用、吞吐量和长上下文表现需单独实测。
 - 入口为 scripts/base_train.py。独立的 GPU 预检搜索工具尚未覆盖这些实验架构。
+
+## DSA and QSA alignment options
+
+The base training CLI preserves the existing projections and budgets by default. The following examples use four-layer models. Set the head count through the existing depth, aspect ratio and head dimension options.
+
+- `--attention=dsa --dsa-mla --dsa-index-pattern=FFFS --dsa-index-heads=32 --dsa-index-dim=128 --dsa-top-k=2048` enables the local MLA projections, compressed decoding cache and explicit layer schedule. Supply one character per layer. Each F computes new indices and each S reuses the latest F. For the GLM-5.3 schedule start with FFF, then repeat SSSF and truncate to model depth. For independent DeepSeek-style selectors omit the schedule. The released DeepSeek-V3.2 uses 64 index heads.
+- In `scripts.indexer_train`, dense-teacher KL is the default objective. Use `--dense-warmup` to keep all visible keys in main attention during index-only warm-up. Add `--selected-only --lm-weight=1` for joint LM training and KL restricted to the selected support. In this mode only KL updates the selector. The training-cycle indexer stage accepts `"selected_only": true`. Dense MLA checkpoints can be converted using `--convert-top-k`.
+- `--attention=gdn+qsa --qsa-kv-heads=2 --qsa-index-dim=128 --qsa-rope-dim=64 --qsa-budget=2048` uses grouped KV heads, a separate index width and partial main-attention RoPE. Choose an even main head dimension at least as large as both widths, and a query head count divisible by the KV head count. The budget counts tokens in completed four-token blocks. Decode caches completed index keys plus the unfinished block. Long sequences gather selected KV in query chunks.
+
+Reference configurations: [DeepSeek-V3.2](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json), [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3/blob/main/config.json), [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).

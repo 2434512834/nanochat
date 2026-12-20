@@ -1,6 +1,7 @@
 import errno
 import io
 import json
+import os
 import sys
 import zipfile
 from contextlib import nullcontext
@@ -18,6 +19,19 @@ from scripts.base_eval import ensure_core_bundle
 from tasks.common import load_hub_dataset
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat import flash_attention
+
+
+@pytest.fixture(autouse=True)
+def isolate_offline_settings(monkeypatch):
+    # configure_offline_environment writes directly to os.environ, including
+    # during the FA3 cache test. Restore every setting before the next test.
+    for key in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE",
+                "WANDB_MODE", "HF_HUB_DISABLE_PROGRESS_BARS"):
+        if key in os.environ:
+            monkeypatch.setenv(key, os.environ[key])
+        else:
+            monkeypatch.setenv(key, "")
+            monkeypatch.delenv(key)
 
 
 def test_offline_switch_configures_library_network_guards(monkeypatch):
@@ -140,8 +154,11 @@ def test_tiktoken_cache_miss_is_blocked_offline(monkeypatch):
     assert tiktoken_load.read_file is original
 
 
-def test_offline_fa3_reads_cache_without_hub_probe(monkeypatch):
-    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+@pytest.mark.parametrize("flag", ["NANOCHAT_OFFLINE", "HF_HUB_OFFLINE"])
+def test_offline_fa3_reads_cache_without_hub_probe(monkeypatch, flag):
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
+    monkeypatch.setenv(flag, "1")
     monkeypatch.setattr(flash_attention.torch.cuda, "device", lambda _device: nullcontext())
     monkeypatch.setattr(flash_attention.torch.cuda, "get_device_capability", lambda _device: (8, 9))
     expected = object()

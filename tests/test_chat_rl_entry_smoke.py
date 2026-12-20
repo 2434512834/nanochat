@@ -92,6 +92,8 @@ def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=Fal
 
 
 def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypatch):
+    # TinyTask supplies all examples; don't require an unrelated GSM8K cache.
+    monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
     torch.set_num_threads(1)
     tokenizer = make_tokenizer()
     real_load_model = checkpoint_manager.load_model

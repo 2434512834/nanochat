@@ -8,6 +8,9 @@ from nanochat.attention_common import AttentionBase, Linear, apply_rotary_emb
 class MultiHeadLatentAttention(AttentionBase):
     def __init__(self, config, layer_idx):
         super().__init__()
+        self._init_projections(config, layer_idx)
+
+    def _init_projections(self, config, layer_idx):
         self.layer_idx = layer_idx
         self.attention_dropout = config.attention_dropout
         width = config.n_embd

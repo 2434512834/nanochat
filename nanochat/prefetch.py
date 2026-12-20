@@ -7,14 +7,23 @@ import struct
 import subprocess
 import sys
 import traceback
+from collections import deque
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
+DEFAULT_BATCHES = 16
 HEADER = struct.Struct("<Q")
 DIRECT = b"ncdirect"
 SUPPORTED = sys.platform == "linux" and all(
     hasattr(os, name) for name in ("memfd_create", "eventfd", "eventfd_read", "eventfd_write", "EFD_SEMAPHORE")
 )
+
+
+def low_watermark(high):
+    """Stop before fetching another item at high, then drain to one quarter."""
+    if type(high) is not int or not 1 <= high <= 256:
+        raise ValueError("Prefetch queue depth must be between 1 and 256")
+    return min(high - 1, max(1, high // 4))
 
 
 def memory_limits():
@@ -109,7 +118,7 @@ class Ring:
         return data
 
 
-def _produce(fd, ready, released, count):
+def _produce(fd, ready, released, count, slots):
     # Only this parent process owns the anonymous descriptors and stdin pipe.
     args, kwargs, budget = pickle.load(sys.stdin.buffer)
     from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
@@ -120,8 +129,24 @@ def _produce(fd, ready, released, count):
     with mmap.mmap(fd, size) as mapping:
         ring = Ring(mapping)
         free = size
+        # Each ACK counts records. Retain sizes locally to release the exact
+        # byte budget even when eventfd combines multiple consumer reads.
+        pending = deque()
+        low = low_watermark(slots)
+
+        def reclaim():
+            nonlocal free
+            for _ in range(os.eventfd_read(released)):
+                free += pending.popleft()
+            budget.resize(size-free)
+
         pressure = False
         for i in range(count):
+            if len(pending) >= slots:
+                while len(pending) > low:
+                    if 0 in select.select([released, 0], [], [])[0]:
+                        return
+                    reclaim()
             if i % 32 == 0:
                 total, available = memory_limits()
                 pressure = available < total // 5
@@ -137,8 +162,7 @@ def _produce(fd, ready, released, count):
             direct = False
             while True:
                 if select.select([released], [], [], 0)[0]:
-                    free += os.eventfd_read(released)
-                    budget.resize(size-free)
+                    reclaim()
                 if free >= needed and not pressure and budget.resize(size-free+needed):
                     break
                 if free == size:
@@ -159,19 +183,20 @@ def _produce(fd, ready, released, count):
             if not direct:
                 ring.put(data)
                 free -= needed
+                pending.append(needed)
                 os.eventfd_write(ready, 1)
         # Keep the lease alive until the last buffered record has been copied out.
         while free < size:
             readable, _, _ = select.select([released, 0], [], [])
             if 0 in readable:
                 return
-            free += os.eventfd_read(released)
-            budget.resize(size-free)
+            reclaim()
 
 
-def prefetch(*args, batches, capacity, **kwargs):
+def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
     """Publish each batch only after the worker has finished writing it."""
     import torch
+    low_watermark(slots)  # Reject unlimited depths before spawning a worker.
     device = torch.device(kwargs["device"])
     kwargs["device"] = "cpu"
     transfer = torch.cuda.Stream(device=device) if device.type == "cuda" else None
@@ -190,7 +215,7 @@ def prefetch(*args, batches, capacity, **kwargs):
         ring = Ring(stack.enter_context(mmap.mmap(fd, capacity)))
         ready = own(os.eventfd(0, os.EFD_SEMAPHORE))
         released = own(os.eventfd(0))
-        cmd = [sys.executable, "-m", "nanochat.prefetch", *map(str, (fd, ready, released, batches))]
+        cmd = [sys.executable, "-m", "nanochat.prefetch", *map(str, (fd, ready, released, batches, slots))]
         proc = subprocess.Popen(cmd, pass_fds=(fd, ready, released, budget.fd, budget.lock), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, start_new_session=True,
                                 env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
@@ -201,8 +226,8 @@ def prefetch(*args, batches, capacity, **kwargs):
                 readable, _, _ = select.select([ready, proc.stdout], [], [])
                 if ready in readable or select.select([ready], [], [], 0)[0]:
                     os.eventfd_read(ready)
-                    data, consumed = ring.pop()
-                    os.eventfd_write(released, consumed)
+                    data, _ = ring.pop()
+                    os.eventfd_write(released, 1)
                 else:
                     marker = proc.stdout.read(len(DIRECT))
                     if marker != DIRECT:

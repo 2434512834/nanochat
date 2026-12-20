@@ -6,7 +6,10 @@ def kd_loss(student, teacher, labels, args):
     if args.kd_loss == "forward":
         return distillation_loss(student, teacher, labels, args.temperature, args.soft_weight)
     active = labels.ne(-100)
-    s, t = student[active].float(), teacher.detach()[active].float()
+    s = student[active].float()
+    if s.size(0) == 0 and args.kd_loss in ("reverse", "topk"):
+        return s.sum()
+    t = teacher.detach()[active].float()
     temp = args.temperature
     p = F.log_softmax(s / temp, dim=-1)
     q = F.log_softmax(t / temp, dim=-1)

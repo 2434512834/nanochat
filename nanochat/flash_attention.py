@@ -50,15 +50,18 @@ def _load_flash_attention_3(device):
     configure_offline_environment()
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     from kernels import get_kernel, has_kernel
+    local_only = offline_enabled() or os.getenv("HF_HUB_OFFLINE", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
 
     def load(repo_id):
         try:
             return get_kernel(repo_id).flash_attn_interface
         except Exception as error:
-            if offline_enabled():
+            if local_only:
                 raise FileNotFoundError(
                     f"Compatible cached FA3 kernel {repo_id} is missing or cannot be loaded on {device}; "
-                    "NANOCHAT_OFFLINE=1 forbids fetching one"
+                    "offline mode forbids fetching one"
                 ) from error
             raise
 
@@ -67,7 +70,7 @@ def _load_flash_attention_3(device):
         if major == 9:
             return load("varunneal/flash-attention-3")
         hf_kernel = "kernels-community/flash-attn3"
-        if offline_enabled():
+        if local_only:
             # This installed kernels version implements has_kernel through the
             # Hub API, which cannot answer from cache in offline mode.
             return load(hf_kernel)

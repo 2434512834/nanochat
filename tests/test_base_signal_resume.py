@@ -150,6 +150,44 @@ def _assert_trajectory_state(actual, expected):
         _assert_same_state(actual["loop_state"][key], expected["loop_state"][key])
 
 
+def test_base_overlap_training(tmp_path):
+    base = tmp_path / "base"
+    _make_tokenizer(base / "tokenizer")
+    for split in ("train", "val"):
+        folder = tmp_path / "dataset" / split
+        folder.mkdir(parents=True)
+        pq.write_table(pa.table({"text": [split + str(i) * 40 for i in range(8)]}),
+                       folder / "tiny.parquet", row_group_size=4)
+    args = [
+        "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
+        "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
+        "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
+        "--embedding-precision=C", "--device-batch-size=1", "--independent-documents",
+        "--total-batch-size=16", "--num-iterations=2", "--context-overlap=2",
+        "--long-doc-fraction=0.6", "--track-packed-refs", "--packing-buffer-size=4",
+        "--eval-every=1", "--eval-tokens=16", "--core-metric-every=-1",
+        "--sample-every=-1", "--save-every=1", "--model-tag=overlap",
+        f"--dataset-path={tmp_path / 'dataset'}",
+    ]
+    result = _run_training(args, base_dir=base, send_signal=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    directory = base / "base_checkpoints" / "overlap"
+    meta = json.loads((directory / "meta_000002.json").read_text())
+    counters = meta["loop_state"]["cumulative_data_metrics"]
+    assert counters["overlap_tokens"] == 6
+    assert counters["supervised_tokens"] == 26
+    assert counters["pending_tail_tokens"] == 19
+    assert "fetch_ns" not in counters
+    identity = meta["run_identity"]
+    events = _events(directory / "run_records" / identity["run_id"] / identity["attempt_id"])
+    assert any(e["event"] == "context_validation" and e["prefix_loss"]["0"]["targets"] for e in events)
+    stats = [e["packing_stats"] for e in events if e["event"] == "update"][-1]
+    assert stats["data/segment_p90_upper"] == 8
+    assert stats["data/overlap_slot_share"] == 6 / 32
+    assert stats["data/long_body_share"] == 1
+    assert sum(stats["data/source_token_share"].values()) == 1
+
+
 @pytest.mark.parametrize("cache_mib", [0, 1])
 def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_path, cache_mib):
     base_dir = tmp_path / "base"

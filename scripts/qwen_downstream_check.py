@@ -18,7 +18,8 @@ def inference(model, ids):
     cached = model(ids[:, -1:], past_key_values=past, use_cache=True).logits[:, -1].float()
     assert torch.isfinite(full).all() and torch.isfinite(cached).all()
     cosine = torch.nn.functional.cosine_similarity(full, cached).item()
-    generated = model.generate(ids, do_sample=False, max_new_tokens=16, use_cache=True)
+    generated = model.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
+                               temperature=None, top_p=None, top_k=None, max_new_tokens=16, use_cache=True)
     assert generated.size(1) > ids.size(1)
     return full, cosine, generated[:, ids.size(1):]
 
@@ -32,6 +33,18 @@ def update(model, opt, ids):
     opt.step()
     opt.zero_grad(set_to_none=True)
     return loss.item(), norm.item()
+
+
+def restore_weights(model, weights, mode):
+    if mode in ("nf4", "fp4"):
+        from bitsandbytes.nn import Linear4bit, Params4bit
+        for name, module in model.named_modules():
+            if isinstance(module, Linear4bit):
+                key = name + ".weight"
+                stats = {k: weights.pop(k) for k in list(weights) if k.startswith(key + ".")}
+                module.weight = Params4bit.from_prequantized(weights[key], stats, module=module)
+                assert module.weight.quant_type == mode
+    model.load_state_dict(weights, strict=True)
 
 
 def check(mode, tok, ids, result):
@@ -55,7 +68,7 @@ def check(mode, tok, ids, result):
         torch.cuda.empty_cache()
         model = load(mode)
         weights, state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        model.load_state_dict(weights, strict=True)
+        restore_weights(model, weights, mode)
         if train:
             opt = torch.optim.AdamW(model.parameters(), lr=1e-5, fused=True)
             opt.load_state_dict(state)

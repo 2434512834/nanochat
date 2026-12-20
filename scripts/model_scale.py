@@ -15,7 +15,8 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key) for key in DEFAULTS}
     if aspect_ratio is not None and attention == "mha":
-        for name in ("dsa_score_gap", "qsa_multiscale", "qsa_adaptive",
+        for name in ("dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
+                     "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
             extensions[name] = DEFAULTS[name]
     # Model dim is nudged up to nearest multiple of head_dim for clean division
@@ -31,7 +32,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         **extensions,
-        n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
+        n_layer=depth, n_head=num_heads, n_kv_head=(extensions["qsa_kv_heads"] or num_kv_heads), n_embd=model_dim,
         use_mla=attention == "mla",
         dsa_top_k=args.dsa_top_k if attention == "dsa" else None,
         qsa_budget=args.qsa_budget if attention == "gdn+qsa" else None,

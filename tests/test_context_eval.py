@@ -142,3 +142,17 @@ def test_context_cli_report_records_actual_lengths_and_run_identity(tmp_path, mo
     assert report["summary"]["by_target_length"]["512"]["scored"] == 12
     assert all(row["finish_reason"] == "eos" and row["context_band"] == "training"
                for row in report["items"])
+
+
+def test_join_answer_and_evidence_are_independent():
+
+    row, _ = build_probe(kind="join", seed=21, position="middle",
+                         target_input_tokens=300, context_limit=360, max_new_tokens=12,
+                         encode_prompt=lambda text: list(text.encode()))
+    amount, project, rule = row["answer"].split("/")
+    assert score_probe(row, row["answer"])["normalized_correct"]
+    swapped = score_probe(row, f"{amount}/{rule}/{project}")
+    assert swapped["answer_correct"] and not swapped["evidence_correct"]
+    wrong = score_probe(row, f"0/{project}/{rule}")
+    assert wrong["evidence_correct"] and not wrong["answer_correct"]
+

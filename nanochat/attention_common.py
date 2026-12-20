@@ -99,7 +99,13 @@ class CausalSelfAttention(AttentionBase):
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        rotary = getattr(self, "rotary_dim", self.head_dim)
+        if rotary == self.head_dim:
+            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        else:
+            cos, sin = cos[..., :rotary // 2], sin[..., :rotary // 2]
+            q = torch.cat((apply_rotary_emb(q[..., :rotary], cos, sin), q[..., rotary:]), -1)
+            k = torch.cat((apply_rotary_emb(k[..., :rotary], cos, sin), k[..., rotary:]), -1)
         q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,)) # QK norm
         q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
         k = k * 1.2

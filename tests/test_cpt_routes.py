@@ -65,8 +65,20 @@ def test_cpt_extension_kd_fim_resume(tmp_path, monkeypatch):
 
     run("full")
     with monkeypatch.context() as patch:
-        patch.setattr(stage_train.StopSignals, "install", lambda self: setattr(self, "requested", True))
-        patch.setattr(stage_train.StopSignals, "restore", lambda self: None)
+        # A signal before the first update correctly exits at step zero.
+        # Request it after the optimizer commits the step we want to resume.
+        signals = stage_train.StopSignals()
+        patch.setattr(stage_train, "StopSignals", lambda: signals)
+        patch.setattr(signals, "install", lambda: None)
+        patch.setattr(signals, "restore", lambda: None)
+        make_optimizer = stage_train.make_optimizer
+
+        def interrupt_after_update(*args, **kwargs):
+            optimizer = make_optimizer(*args, **kwargs)
+            optimizer.register_step_post_hook(lambda *_: setattr(signals, "requested", True))
+            return optimizer
+
+        patch.setattr(stage_train, "make_optimizer", interrupt_after_update)
         with pytest.raises(SystemExit):
             run("resumed")
     run("resumed", ["--resume-step", "1"])

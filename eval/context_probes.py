@@ -52,6 +52,22 @@ def _filler(seed: int, index: int, kind: str) -> str:
 
 
 def _render(seed: int, kind: str, position: str, filler_count: int):
+    if kind == "join":
+        rng = random.Random(seed)
+        project, other = rng.sample(range(10, 99), 2)
+        rule, decoy = rng.sample(range(10, 99), 2)
+        amount, wrong = rng.sample(range(10, 99), 2)
+        first, second, noise, noise_value = rng.sample(range(10, 99), 4)
+        link = f"[{first}] P{project}=R{rule}\n"
+        value = f"[{second}] R{rule}={amount}\n"
+        distractor = f"[{noise}] P{other}=R{decoy}\n"
+        filler = [f"P{100+i}=R{100+i},{100+i+i%7}\n" for i in range(filler_count)]
+        entries = [distractor, *filler, f"[{noise_value}] R{decoy}={wrong}\n"]
+        index = {"head": 0, "middle": len(entries)//2, "tail": len(entries)}[position]
+        entries.insert(index, link)
+        entries.insert(rng.choice((0, 1)) if position == "tail" else len(entries) - rng.randrange(2), value)
+        prompt = "".join(entries) + f"P{project}的值？输出 值/项目行号/规则行号"
+        return prompt, prompt.index(link), f"{amount}/{first}/{second}", "literal_v2"
     key, answer, field, rule = _record_for(kind, seed)
     if position == "head":
         before_count = 0
@@ -74,7 +90,7 @@ def build_probe(*, kind: str, position: str, target_input_tokens: int,
                 seed: int, context_limit: int, max_new_tokens: int,
                 encode_prompt: Callable[[str], list[int]]) -> tuple[dict, list[int]]:
     """Fit distractors without truncating; return probe metadata and real IDs."""
-    if kind not in KINDS or position not in POSITIONS:
+    if kind not in (*KINDS, "join") or position not in POSITIONS:
         raise ValueError("unknown probe kind or position")
     if any(type(value) is not int or value <= 0 for value in
            (target_input_tokens, context_limit, max_new_tokens)):
@@ -180,6 +196,10 @@ def summarize_probes(rows: list[dict], *, accuracy_threshold: float = 0.8,
             "normalized_accuracy": normalized_correct / len(scored) if scored else None,
             "by_position": positions, "passes_probe_threshold": passing,
         }
+        join = [row for row in scored if "answer_correct" in row]
+        if join:
+            lengths[target]["answer_accuracy"] = sum(r["answer_correct"] for r in join) / len(join)
+            lengths[target]["evidence_accuracy"] = sum(r["evidence_correct"] for r in join) / len(join)
     return {"probe_version": PROBE_VERSION,
             "scoring_rules_version": SCORING_RULES_VERSION,
             "accuracy_threshold": accuracy_threshold,
@@ -192,5 +212,10 @@ def summarize_probes(rows: list[dict], *, accuracy_threshold: float = 0.8,
 def score_probe(probe: dict, completion: str) -> dict:
     if probe["status"] != "ready":
         raise ValueError("only ready probes can be scored")
-    return {**probe, "completion": completion, **score_case(probe, completion),
-            "status": "scored"}
+    scores = score_case(probe, completion)
+    if probe["kind"] == "join":
+        actual = completion.strip().split("/")
+        expected = probe["answer"].split("/")
+        scores["answer_correct"] = actual[0].strip() == expected[0]
+        scores["evidence_correct"] = [s.strip() for s in actual[1:]] == expected[1:]
+    return {**probe, "completion": completion, **scores, "status": "scored"}

@@ -468,3 +468,18 @@ def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
         next(load(checkpoint, context_overlap=0))
     with pytest.raises(ValueError, match="context_overlap"):
         next(load(context_overlap=5))
+
+
+@pytest.mark.parametrize("fraction", [0.25, 0.75])
+def test_length_buckets_control_fresh_body_share(tmp_path, fraction):
+    split = tmp_path / "val"
+    split.mkdir()
+    # Four-token short docs fill a row, eight-token long docs need two rows.
+    pq.write_table(pa.table({"text": ["3", "7"] * 64}), split / "mix.parquet")
+    loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        SyntheticTokenizer(), 4, 4, "val", device="cpu", data_dir=tmp_path,
+        buffer_size=128, tokenizer_batch_size=128, long_doc_fraction=fraction)
+    metrics = [s["batch_metrics"] for _, _, s in islice(loader, 8)]
+    loader.close()
+    # An oldest-first turn at the end can move the result by one row.
+    assert abs(sum(m["long_body_tokens"] for m in metrics) - 128 * fraction) <= 4

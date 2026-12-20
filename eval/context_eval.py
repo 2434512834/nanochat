@@ -59,6 +59,7 @@ def main(argv=None):
     parser.add_argument("--max-new-tokens", type=int, default=24)
     parser.add_argument("--candidate-max-len", type=int,
                         help="Test a larger total context in this evaluation process only")
+    parser.add_argument("--probe-suite", choices=("retrieval", "join"), default="retrieval")
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--accept-accuracy", type=float, default=0.8)
@@ -123,7 +124,7 @@ def main(argv=None):
             tokens_by_index = {}
             for target in lengths:
                 for position in POSITIONS:
-                    for kind in KINDS:
+                    for kind in (KINDS if args.probe_suite == "retrieval" else ("join",)):
                         for repeat in range(args.repeats):
                             index = len(probes)
                             seed = args.seed + index * 1_000_003
@@ -247,7 +248,7 @@ def main(argv=None):
                     "protocol": {
                         "version": PROBE_VERSION, "probe_suite_sha256": suite_digest,
                         "checkpoint_id": meta["checkpoint_id"],
-                        "source": args.source, "step": meta.get("step"),
+                        "probe_suite": args.probe_suite, "source": args.source, "step": meta.get("step"),
                         "training_run_identity": meta.get("run_identity"),
                         "evaluation_run_identity": evaluation_identity,
                         "tokenizer_sha256": tokenizer_sha256(tokenizer),

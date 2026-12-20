@@ -12,6 +12,14 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 """
 
 import os
+import sys
+
+# Dispatch before importing the native GPT stack and its optional dependencies.
+if __name__ == "__main__" and sys.argv[1:2] == ["--qwen"]:
+    from scripts.qwen_train import main as qwen_main
+    qwen_main(sys.argv[2:])
+    raise SystemExit(0)
+
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
 import copy
@@ -458,10 +466,10 @@ if resuming and args.fair_packing is None:
 for option, default in (("context_overlap", 0), ("long_doc_fraction", None)):
     value = getattr(args, option)
     if resuming:
-        saved = saved_shuffle_states[0]["config"].get(option, default)
-        if value is not None and value != saved:
+        saved_values = {state["config"].get(option, default) for state in saved_shuffle_states}
+        if len(saved_values) != 1 or (value is not None and value not in saved_values):
             parser.error(f"--{option.replace('_', '-')} conflicts with checkpoint")
-        value = saved
+        value = saved_values.pop()
     setattr(args, option, default if value is None else value)
 if not 0 <= args.context_overlap < args.max_seq_len:
     parser.error("--context-overlap must be nonnegative and below --max-seq-len")
@@ -646,7 +654,7 @@ if resuming:
                 or (args.attention == "gdn+qsa") != (model_config.qsa_budget is not None)
                 or (args.attention == "mla") != model_config.use_mla):
             parser.error("--attention conflicts with checkpoint attention type")
-        if requested_kv_heads != model_config.n_kv_head:
+        if args.attention != "gdn+qsa" and requested_kv_heads != model_config.n_kv_head:
             parser.error(
                 f"--attention={args.attention} conflicts with the checkpoint's {model_config.n_kv_head} KV heads. "
                 "Omit --attention to resume with the saved architecture."
@@ -948,7 +956,9 @@ with measure_phase("data_init"):
         total_ram, available_ram = prefetch.memory_limits()
         capacity = prefetch.ring_capacity(total_ram, local_ranks)
         print0(f"CPU prefetch: RAM limit {total_ram / 2**30:.2f} GiB, "
-               f"available {available_ram / 2**30:.2f} GiB, ring {capacity / 2**30:.2f} GiB/rank")
+               f"available {available_ram / 2**30:.2f} GiB, safety cap {capacity / 2**30:.2f} GiB/rank, "
+               f"pause at {prefetch.DEFAULT_BATCHES} batches, resume at "
+               f"{prefetch.low_watermark(prefetch.DEFAULT_BATCHES)}")
 
     def make_train_loader(resume_state, start_step):
         factory = tokenizing_distributed_data_loader_with_state_bos_bestfit
@@ -1418,6 +1428,9 @@ while True:
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
             val_improved = True
+        if monitor_context:
+            log_run_event("context_validation", step=step, bpb=val_bpb,
+                          prefix_loss=validation_details["prefix_loss"])
         wandb_run.log({
             "step": step,
             "total_training_flops": flops_so_far,
@@ -1909,6 +1922,8 @@ while True:
         elif audit_step_error:
             raise RuntimeError(f"Exposure audit write failed: {audit_step_error}")
     for name, value in zip(DATA_METRIC_NAMES, reduced_metrics[:len(DATA_METRIC_NAMES)]):
+        if name == "fetch_ns":
+            continue  # wall time must not enter deterministic replay counters
         if name == "pending_tail_tokens":
             cumulative_data_metrics[name] = value
         else:
@@ -1965,7 +1980,8 @@ while True:
     if step == first_step or (step + 1) % 100 == 0 or step + 1 == num_iterations:
         print0(f"[BASE] Update {step + 1}/{num_iterations} | LR multiplier {lrm:.8g} | "
                f"Group LR {', '.join(f'{rate:.8g}' for rate in learning_rates)}")
-    if (step + 1) % 100 == 0:
+    packing_stats = None
+    if (step + 1) % 100 == 0 or (monitor_context and (step == first_step or step + 1 == num_iterations)):
         log_data = {
             "step": step + 1,
             "total_training_flops": flops_so_far,
@@ -2035,11 +2051,15 @@ while True:
             log_data.update({f"data/row_group_cache_{key}": value for key, value in stats.items()})
             log_data["data/row_group_cache_hit_rate"] = stats["hits"] / max(1, stats["hits"] + stats["misses"])
         wandb_run.log(log_data)
+        if monitor_context:
+            packing_stats = {k: v for k, v in log_data.items()
+                             if k.startswith("data/") or k == "train/valid_tok_per_sec"}
 
     # state update
     step += 1
     log_run_event(
         "update", step=step, valid_targets=valid_targets,
+        packing_stats=packing_stats,
         loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
         lr_multiplier=lrm, learning_rates=learning_rates,
         fp16_overflows=total_overflows,

@@ -14,7 +14,7 @@ class InvalidAnswer(ValueError):
 
 
 @torch.no_grad()
-def generate(model, tok, prompt, limit, *, temperature=0, seed=42):
+def generate(model, tok, prompt, limit, *, temperature=0, seed=42, token_counter=None):
     history = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
     prefix = tok.render_for_completion({"messages": [*history, {"role": "assistant", "content": ""}]})
     stop = tok.encode_special("<|assistant_end|>")
@@ -26,6 +26,8 @@ def generate(model, tok, prompt, limit, *, temperature=0, seed=42):
     if budget < 2:
         raise InvalidAnswer("Prompt leaves no room for teacher answer")
     for token in model.generate(prefix, budget, temperature=temperature, seed=seed):
+        if token_counter is not None:
+            token_counter["generated"] += 1
         if token == stop:
             answer = tok.decode(tokens)
             if answer.strip() and "\ufffd" not in answer:

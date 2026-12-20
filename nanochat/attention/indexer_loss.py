@@ -4,18 +4,35 @@ import torch
 from .selection import stable_indices
 
 
-def _index_loss(layer, x, k, visible, target):
+def _index_loss(layer, x, q, k, visible, target, selected_only=False):
     iq = layer.index_q(x).view(*x.shape[:2], layer.index_heads, layer.index_dim)
     scores = layer._scores(iq, layer.index_k(k.mean(2)), layer.index_weight(x), visible)
-    logp = scores.log_softmax(-1).masked_fill(~visible, 0.)
+    logits = scores
+    support = visible
+    if selected_only:
+        ids = stable_indices(scores.detach(), layer.top_k)
+        logits = layer.prune(scores.gather(-1, ids))
+        support = logits.isfinite()
+        # Each main-attention head normalizes over the deployed sparse support.
+        # Averaging dense probabilities first would reweight heads by retained mass.
+        with torch.no_grad():
+            target = 0.
+            rows = torch.arange(q.size(0), device=q.device)[:, None, None]
+            for h in range(q.size(2)):
+                key = k[:, :, h * k.size(2) // q.size(2)]
+                selected = torch.einsum("btd,btkd->btk", q[:, :, h].float(), key[rows, ids].float())
+                selected = selected * q.size(-1) ** -0.5
+                target = target + selected.masked_fill(~support, -torch.inf).softmax(-1)
+            target = target / q.size(2)
+    logp = logits.log_softmax(-1).masked_fill(~support, 0.)
     kl = (target * (target.clamp_min(1e-30).log() - logp)).sum(-1)
     return scores, kl
 
-
 class IndexTeacher:
-    def __init__(self, train=False, sparse_weight=1., *, cuda_graph=False):
+    def __init__(self, train=False, sparse_weight=1., *, selected_only=False, cuda_graph=False):
         self.index_loss = (torch.compile(_index_loss, mode="reduce-overhead", dynamic=False)
                            if train and cuda_graph else _index_loss)
+        self.selected_only = selected_only
         self.sparse_weight = sparse_weight
         self.train = train
         self.rows = []
@@ -31,7 +48,7 @@ class IndexTeacher:
                 target = target + (dots / q.size(-1)**.5).masked_fill(~visible, -torch.inf).softmax(-1)
             target = target / heads
         with torch.set_grad_enabled(self.train):
-            scores, kl = self.index_loss(layer, x.detach(), k.detach(), visible, target)
+            scores, kl = self.index_loss(layer, x.detach(), q.detach(), k.detach(), visible, target, self.selected_only)
             sparse = (visible.sum(-1) > layer.top_k).expand_as(kl)
             if self.train:
                 weights = 1. + (self.sparse_weight - 1.) * sparse.float()

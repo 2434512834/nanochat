@@ -1,32 +1,90 @@
 """Offline Qwen3 CUDA diagnostic. Run with python -m scripts.qwen_quant_check MODE."""
 import argparse
+import gc
+import hashlib
 import json
 import math
 import time
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
 from nanochat.fp8 import Float8Linear, convert_to_float8_training
 
 
-def batches(path, tokenizer, count):
-    with path.open(encoding="utf8") as f:
-        raw = f.read(2_000_000)
-    records, pos = [], raw.index("[") + 1
+def conversations(path):
+    """Stream a JSON array, checking separators and record contents."""
     decoder = json.JSONDecoder()
-    for _ in range(2000):
-        pos = raw.index("[", pos)
-        turns, pos = decoder.raw_decode(raw, pos)
-        records.append("\n".join(t.replace(" ", "") for t in turns))
-    ids = tokenizer.encode(tokenizer.eos_token.join(records))
-    return torch.tensor(ids[:count*128], device="cuda").reshape(count, 128)
+    with path.open(encoding="utf-8-sig") as f:
+        raw = ""
+        def skip_space():
+            nonlocal raw
+            raw = raw.lstrip(" \t\r\n")
+            while not raw:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                raw = chunk.lstrip(" \t\r\n")
+        skip_space()
+        if not raw.startswith("["):
+            raise ValueError(f"Expected JSON array in {path}")
+        raw = raw[1:]
+        index = 0
+        while True:
+            skip_space()
+            index += 1
+            if not raw.startswith("["):
+                raise ValueError(f"{path}: expected dialogue at record {index}")
+            while True:
+                try:
+                    turns, end = decoder.raw_decode(raw)
+                    break
+                except json.JSONDecodeError as exc:
+                    chunk = f.read(65536)
+                    if not chunk or len(raw) > 2_000_000:
+                        raise ValueError(f"{path}: invalid dialogue at record {index}") from exc
+                    raw += chunk
+            raw = raw[end:]
+            if not turns or not all(isinstance(t, str) and t.strip() for t in turns):
+                raise ValueError(f"{path}: empty or invalid utterance at record {index}")
+            skip_space()
+            if not raw.startswith((",", "]")):
+                raise ValueError(f"{path}: missing delimiter after record {index}")
+            last = raw.startswith("]")
+            raw = raw[1:]
+            skip_space()
+            if last and raw:
+                raise ValueError(f"{path}: trailing JSON data")
+            if not last and not raw.startswith("["):
+                raise ValueError(f"{path}: expected dialogue after record {index}")
+            yield turns
+            if last:
+                return
 
 
-def load(mode):
+def batches(path, tokenizer, count, device="cuda", *, validate_all=False):
+    ids = []
+    for turns in conversations(path):
+        if len(ids) < count*128:
+            ids.extend(tokenizer.encode("\n".join(t.replace(" ", "") for t in turns),
+                                        add_special_tokens=False))
+            ids.append(tokenizer.eos_token_id)
+        if not validate_all and len(ids) >= count*128:
+            break
+    if count < 1 or len(ids) < count*128:
+        raise ValueError(f"Invalid or insufficient windows in {path}: {count}")
+    return torch.tensor(ids[:count*128], device=device).reshape(count, 128)
+
+
+def load(mode, *, keep_bf16="none"):
+    from transformers import AutoModelForCausalLM
+    from nanochat.qwen_inference import keep_bf16_projection, prepare_inference
+    if keep_bf16 != "none" and mode not in ("fp8-row", "fp4", "nf4"):
+        raise ValueError("Mixed precision requires fp8-row, nf4 or fp4")
     model = AutoModelForCausalLM.from_pretrained(
         "Qwen/Qwen3-0.6B", local_files_only=True, dtype=torch.bfloat16
     ).eval()
+    if mode == "fp8-row":
+        return prepare_inference(model.cuda(), mode, keep_bf16=keep_bf16)
     if mode == "fp8":
         convert_to_float8_training(model, module_filter_fn=lambda _, name: name != "lm_head")
         assert sum(isinstance(m, Float8Linear) for m in model.modules()) == 196
@@ -34,6 +92,8 @@ def load(mode):
         import bitsandbytes as bnb
         for name, layer in list(model.model.named_modules()):
             if isinstance(layer, torch.nn.Linear):
+                if keep_bf16_projection(name, len(model.model.layers), keep_bf16):
+                    continue
                 dims = (layer.in_features, layer.out_features)
                 if mode == "int8":
                     new = bnb.nn.Linear8bitLt(*dims, bias=False, has_fp16_weights=False, threshold=6.)
@@ -53,11 +113,16 @@ def similarity(a, b):
 
 @torch.no_grad()
 def evaluate(m, val):
-    losses = []
+    if val.ndim != 2 or not len(val) or val.size(1) < 2:
+        raise ValueError("Evaluation needs at least one next-token target")
+    total = targets = 0
     for x in val.split(4):
-        losses.append(m(x, labels=x, use_cache=False).loss.item())
-    assert all(map(math.isfinite, losses))
-    return math.exp(sum(losses)/len(losses))
+        n = x.size(0) * (x.size(1)-1)
+        total += n * m(x, labels=x, use_cache=False).loss.item()
+        targets += n
+    if not math.isfinite(total):
+        raise FloatingPointError("Non-finite evaluation loss")
+    return math.exp(total/targets)
 
 
 def sync():
@@ -70,21 +135,42 @@ def peak():
 
 
 def main():
+    from transformers import AutoTokenizer
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["bf16", "fp8", "int8", "nf4", "fp4"])
+    parser.add_argument("mode", choices=["bf16", "fp8", "fp8-row", "int8", "nf4", "fp4"])
+    parser.add_argument("--keep-bf16", choices=["none", "edges", "attention-edges"], default="none")
     parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=Path("outputs/qwen_quant"))
+    parser.add_argument("--validate-all", action="store_true")
     args = parser.parse_args()
     mode = args.mode
+    if args.keep_bf16 != "none" and mode not in ("fp8-row", "nf4", "fp4"):
+        parser.error("--keep-bf16 requires fp8-row, nf4 or fp4")
     torch.manual_seed(42)
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B", local_files_only=True)
-    val = batches(args.data/"LCCC-base_valid.json", tok, 64)
-    train = batches(args.data/"LCCC-base_train.json", tok, 100)
-    out = Path("outputs/qwen_quant")
+    val = batches(args.data/"LCCC-base_valid.json", tok, 64, validate_all=args.validate_all)
+    train = batches(args.data/"LCCC-base_train.json", tok, 100, validate_all=args.validate_all)
+    out = args.output
     out.mkdir(parents=True, exist_ok=True)
-    m = load(mode)
-    result = dict(mode=mode, torch=str(torch.__version__), gpu=torch.cuda.get_device_name())
+    # Compute references in this run, never read stale tensors from another run.
+    if mode != "bf16":
+        base = load("bf16")
+        with torch.no_grad():
+            hidden = [v.cpu() for v in base(val[:4], use_cache=False, logits_to_keep=1,
+                                            output_hidden_states=True).hidden_states[1:]]
+        if mode == "fp8":
+            base.train()(train[:1], labels=train[:1], use_cache=False).loss.backward()
+            baseline = {k:p.grad.cpu() for k,p in base.model.layers.named_parameters() if p.ndim == 2}
+        del base
+        gc.collect()
+        torch.manual_seed(42)
+    m = load(mode, keep_bf16=args.keep_bf16)
+    tag = mode if args.keep_bf16 == "none" else f"{mode}-{args.keep_bf16}"
+    result = dict(mode=mode, keep_bf16=args.keep_bf16, torch=str(torch.__version__), gpu=torch.cuda.get_device_name(),
+                  revision=m.config._commit_hash, model=m.config._name_or_path,
+                  data_hash=hashlib.sha256(torch.cat((train,val)).cpu().numpy().tobytes()).hexdigest())
     def save():
-        (out/f"{mode}.json").write_text(json.dumps(result, indent=2, allow_nan=False))
+        (out/f"{tag}.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     with torch.no_grad():
         x = val[:4]
         def forward():
@@ -100,12 +186,10 @@ def main():
         print(result, flush=True)
         save()
         states = m(x, use_cache=False, logits_to_keep=1, output_hidden_states=True).hidden_states[1:]
-        ref = out/"hidden.pt"
-        if mode == "bf16":
-            torch.save([v.cpu() for v in states], ref)
-        else:
+        if mode != "bf16":
             result["hidden_cos_relerr"] = [similarity(a,b.cpu()) for a,b in
-                zip(torch.load(ref, weights_only=True),states,strict=True)]
+                zip(hidden,states,strict=True)]
+            del hidden
         del states
         save()
     if mode not in ("bf16","fp8"):
@@ -121,16 +205,10 @@ def main():
         opt.zero_grad(set_to_none=True)
         loss = m(x, labels=x, use_cache=False).loss
         loss.backward()
-        if i == 0:
+        if i == 0 and mode == "fp8":
             grads = {k:p.grad.cpu() for k,p in m.model.layers.named_parameters() if p.ndim == 2}
-            ref = out/"grad.pt"
-            if mode == "bf16":
-                torch.save(grads, ref)
-            else:
-                baseline = torch.load(ref, weights_only=True, mmap=True)
-                result["grad_cos_relerr"] = {k:similarity(baseline[k],g) for k,g in grads.items()}
-                del baseline
-            del grads
+            result["grad_cos_relerr"] = {k:similarity(baseline[k],g) for k,g in grads.items()}
+            del grads, baseline
         norm = torch.nn.utils.clip_grad_norm_(m.parameters(), 1., error_if_nonfinite=True)
         opt.step()
         result["loss"].append(loss.item())

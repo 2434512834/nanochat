@@ -17,5 +17,6 @@ wandb/
 /data/dialogue/
 /data/mid/
 /outputs/scale-pilot/
+/outputs/qwen_plus/
 /data/mid_reviewed/
 /data/mid_specialist/

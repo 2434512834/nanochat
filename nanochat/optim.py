@@ -22,7 +22,9 @@ Good old AdamW optimizer, fused kernel.
 https://arxiv.org/abs/1711.05101
 """
 
-@torch.compile(dynamic=False, fullgraph=True)
+# Allow eager execution when many parameter shapes exhaust Dynamo's
+# specialization cache in a long-lived training process.
+@torch.compile(dynamic=False, fullgraph=False)
 def adamw_step_fused(
     p: Tensor,              # (32768, 768) - parameter tensor
     grad: Tensor,           # (32768, 768) - gradient, same shape as p
@@ -130,7 +132,7 @@ def _ns_steps_error(steps):
     return None
 
 
-@torch.compile(dynamic=False, fullgraph=True)
+@torch.compile(dynamic=False, fullgraph=False)
 def muon_step_fused(
     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
     stacked_params: Tensor,         # (12, 768, 3072) - stacked parameters
@@ -662,7 +664,11 @@ class MuonAdamW(torch.optim.Optimizer):
             self._adamw_beta2_t.fill_(group['betas'][1])
             self._adamw_eps_t.fill_(group['eps'])
             self._adamw_wd_t.fill_(group['weight_decay'])
-            adamw_step_fused(
+            # Avoid compiling a separate CPU graph per parameter shape.
+            adam_step = adamw_step_fused
+            if p_slice.device.type == "cpu":
+                adam_step = getattr(adam_step, "__wrapped__", adam_step)
+            adam_step(
                 p_slice, grad_slice, state['exp_avg'], state['exp_avg_sq'],
                 self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
                 self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t,
@@ -704,7 +710,10 @@ class MuonAdamW(torch.optim.Optimizer):
             self._muon_beta2_t.fill_(group["beta2"])
             self._muon_lr_t.fill_(self._muon_effective_lr(group["lr"], shape))
             self._muon_wd_t.fill_(group["weight_decay"])
-            muon_step_fused(
+            muon_step = muon_step_fused
+            if stacked_owned.device.type == "cpu":
+                muon_step = getattr(muon_step, "__wrapped__", muon_step)
+            muon_step(
                 grad_chunk[:num_owned], stacked_owned,
                 state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
                 self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,

@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch.utils._pytree import tree_map_only
 
-from .prefetch import Ring, memory_limits
+from .prefetch import Ring, low_watermark, memory_limits
 from .prefetch_budget import Budget
 
 
@@ -86,6 +86,7 @@ def ordered(source, slots):
 
 
 def pump(source, slots, fd, ring, budget):
+    low = low_watermark(slots)
     cond = Condition()
     used = count = 0
     stopped = done = waiting = False
@@ -99,7 +100,6 @@ def pump(source, slots, fd, ring, budget):
                 index = 0
                 while True:
                     with cond:
-                        cond.wait_for(lambda: stopped or not slots or count < slots)
                         if stopped:
                             conn.send(None)
                             return
@@ -148,6 +148,8 @@ def pump(source, slots, fd, ring, budget):
                     with cond:
                         count += 1
                         cond.notify_all()
+                        if count >= slots:
+                            cond.wait_for(lambda: stopped or count <= low)
         except BaseException as exc:
             error = exc
         finally:

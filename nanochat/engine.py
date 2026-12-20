@@ -32,7 +32,7 @@ class KVCache:
     after the final layer.
     """
 
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *, latent=False):
+    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *, latent=False, kv_layers=None):
         self.batch_size = batch_size
         self.max_seq_len = seq_len
         self.n_layers = num_layers
@@ -40,6 +40,11 @@ class KVCache:
         self.head_dim = head_dim
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
         self.latent = latent
+        self.kv_layers = tuple(range(num_layers) if kv_layers is None else kv_layers)
+        if tuple(sorted(set(self.kv_layers))) != self.kv_layers or any(
+                i < 0 or i >= num_layers for i in self.kv_layers):
+            raise ValueError("Invalid KV layer selection")
+        self.layer_slots = {layer: slot for slot, layer in enumerate(self.kv_layers)}
         key_shape, value_shape = self._shapes()
         self.k_cache = torch.zeros(key_shape, device=device, dtype=dtype)
         self.v_cache = torch.zeros(value_shape, device=device, dtype=dtype)
@@ -64,7 +69,7 @@ class KVCache:
         return self.validate_layout()
 
     def _shapes(self):
-        base = (self.n_layers, self.batch_size, self.max_seq_len)
+        base = (len(self.kv_layers), self.batch_size, self.max_seq_len)
         if self.latent:
             return (*base, 1, self.n_heads * self.head_dim // 4), (*base, 1, 2 * max(1, self.head_dim // 4))
         return (base + (self.n_heads, self.head_dim),) * 2
@@ -97,7 +102,8 @@ class KVCache:
 
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
-        return self.k_cache[layer_idx], self.v_cache[layer_idx]
+        slot = self.layer_slots[layer_idx]
+        return self.k_cache[slot], self.v_cache[slot]
 
     def advance(self, num_tokens, *, _validated_pos=None):
         """Advance the cache position by num_tokens."""
@@ -125,7 +131,7 @@ class KVCache:
         if self.validate_layout() != 0 or self.prev_embedding is not None:
             raise ValueError("Cannot prefill a non-empty KV cache")
         other_pos = other.validate_layout()
-        if (self.latent != other.latent or self.n_layers != other.n_layers or self.n_heads != other.n_heads
+        if (self.kv_layers != other.kv_layers or self.latent != other.latent or self.n_layers != other.n_layers or self.n_heads != other.n_heads
                 or self.head_dim != other.head_dim or self.max_seq_len < other_pos):
             raise ValueError("Incompatible KV cache dimensions for prefill")
         if other.batch_size not in (1, self.batch_size):
@@ -335,7 +341,7 @@ class _PrefixCache:
                 _, (_, removed) = self.entries.popitem(last=False)
                 self.used -= removed
             snapshot = KVCache(1, source.n_heads, length, source.head_dim, source.n_layers,
-                               source.k_cache.device, source.k_cache.dtype, latent=source.latent)
+                               source.k_cache.device, source.k_cache.dtype, latent=source.latent, kv_layers=source.kv_layers)
             snapshot.prefill(source)
             self.entries[key] = (snapshot, size)
             self.used += size
@@ -422,7 +428,9 @@ class Engine:
         # decode; multiple candidates only copy the prompt if they continue.
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
-        if getattr(m, "use_mla", False):
+        if hasattr(self.model, "kv_cache_layers"):
+            kv_model_kwargs["kv_layers"] = self.model.kv_cache_layers()
+        if getattr(m, "use_mla", False) or getattr(m, "dsa_mla", False):
             kv_model_kwargs["latent"] = True
         kv_cache_prefill = KVCache(
             batch_size=1,

@@ -312,6 +312,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                             args.extend(["--" + key.replace("_", "-"), str(stage[key])])
                     if "initial_k" in stage:
                         args.extend(["--initial-k", str(stage["initial_k"])])
+                    if stage.get("dense_warmup", False):
+                        args.append("--dense-warmup")
+                    if stage.get("selected_only", False):
+                        args.append("--selected-only")
                     if "sparse_weight" in stage:
                         args.extend(["--sparse-weight", str(stage["sparse_weight"])])
                     args.extend(stage.get("args", []))

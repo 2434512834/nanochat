@@ -83,8 +83,12 @@ class ModelStats:
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = self.compute_dtype.itemsize # the KV cache is kept in the compute dtype
-        if self.config.use_mla:
-            return self.config.n_layer * (self.config.n_embd // 4 + 2 * max(1, head_dim // 4)) * kv_dtype_bytes
+        if self.config.use_mla or self.config.dsa_mla:
+            elements = self.config.n_layer * (self.config.n_embd // 4 + 2 * max(1, head_dim // 4))
+            if self.config.dsa_mla:
+                layers = (self.config.dsa_index_pattern or "F" * self.config.n_layer).count("F")
+                elements += layers * (self.config.dsa_index_dim or min(32, head_dim))
+            return elements * kv_dtype_bytes
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):

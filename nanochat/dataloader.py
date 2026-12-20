@@ -761,11 +761,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     _resources=None,
 ):
     """
-    BOS-aligned packing with an oldest-first document at each row start.
+    BOS-aligned packing with oldest-first row starts by default.
 
-    The rest of each row uses complete best-fit documents. Any fragment of an
-    overlong first document stays at the front for the next row. Old checkpoints
-    with the cropping packer retain their saved training trajectory.
+    Optional length buckets steer row starts by fresh body-token share. Fair
+    packing rotates tails and takes the oldest fitting filler. Continuations
+    replay up to context_overlap prior tokens as input only. Saved offsets
+    always identify the first unseen token, even for overlapping windows.
 
     The state yielded with a batch replays that batch on resume. This lets the
     trainer save its prefetched, unconsumed batch without copying tokens off the device.

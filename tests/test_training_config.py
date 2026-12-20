@@ -83,6 +83,8 @@ def test_sft_context_can_be_shorter_than_checkpoint_capacity():
 def test_base_rejects_bad_schedule_before_allocating_model(
     monkeypatch, tmp_path, capsys, launch_args, expected_error,
 ):
+    # Exercise schedule validation, independent of the host's offline data cache.
+    monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
     import runpy
     import sys
 

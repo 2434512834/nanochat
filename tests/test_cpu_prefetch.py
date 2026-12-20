@@ -61,3 +61,46 @@ def test_oversize_batch_fails_instead_of_skipping(inputs):
     args, kwargs = inputs
     with pytest.raises(RuntimeError, match="Batch requires"):
         next(prefetch.prefetch(*args, **kwargs, batches=2, capacity=100))
+
+
+def test_base_stops_before_consuming_ram_budget(inputs, monkeypatch):
+    import os
+    import time
+    from pathlib import Path
+
+    original = os.eventfd
+    ready = []
+
+    def capture(value, flags=0):
+        fd = original(value, flags)
+        if flags & os.EFD_SEMAPHORE:
+            ready.append(fd)
+        return fd
+
+    def buffered():
+        info = Path(f"/proc/self/fdinfo/{ready[0]}").read_text()
+        return int(info.split("eventfd-count:")[1].split()[0], 16)
+
+    def wait_for(minimum):
+        deadline = time.monotonic()+5
+        while buffered() < minimum and time.monotonic() < deadline:
+            time.sleep(.01)
+        time.sleep(.05)
+        return buffered()
+
+    monkeypatch.setattr(os, "eventfd", capture)
+    args, kwargs = inputs
+    loader = prefetch.prefetch(*args, **kwargs, batches=100, capacity=16*1024**2)
+    try:
+        next(loader)
+        # The first ACK can arrive before or after the initial fill.
+        full = wait_for(15)
+        assert full in (15, 16)
+        for _ in range(full-5):
+            next(loader)
+        time.sleep(.1)
+        assert buffered() == 5
+        next(loader)
+        assert wait_for(16) == 16
+    finally:
+        loader.close()

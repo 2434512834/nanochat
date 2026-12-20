@@ -6,6 +6,7 @@ import torch
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.advantages import group_advantages
+from nanochat.training_routes.chunked_loss import projected_loss
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.sampling import prepare_datasets, draw
 from nanochat.training_routes.decay import decay_fraction
@@ -38,6 +39,24 @@ def test_gradients(route, reduction):
     assert run()[0].sum() == 0
 
 
+@pytest.mark.parametrize("micro", [1, 2, 4, 8, 16])
+def test_token_weighted_accumulation_against_dense_double(micro):
+    rng = torch.Generator().manual_seed(42)
+    x = torch.randn(16, 7, 16, generator=rng)
+    w = torch.randn(23, 16, generator=rng)
+    y = torch.randint(23, (16, 7), generator=rng)
+    y[torch.arange(7)[None, :] >= torch.arange(16)[:, None] % 8] = -1
+    ref = w.double().requires_grad_()
+    logits = torch.nn.functional.linear(x.double(), ref)
+    torch.nn.functional.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=-1).backward()
+    w.requires_grad_()
+    count = y.ne(-1).sum()
+    for states, labels in zip(x.split(micro), y.split(micro), strict=True):
+        total = projected_loss(lambda z: torch.nn.functional.linear(z, w), states, labels, 5, "sum")
+        (total / count).backward()
+    torch.testing.assert_close(w.grad.double(), ref.grad, atol=1e-7, rtol=1e-5)
+
+
 @pytest.mark.parametrize("method", ["forward", "reverse", "topk"])
 def test_distill(method):
     args = SimpleNamespace(kd_loss=method, temperature=2, teacher_top_k=3, soft_weight=0.5)
@@ -46,6 +65,18 @@ def test_distill(method):
     kd_loss(student, teacher, torch.tensor([[-100, 1]]), args).backward()
     assert teacher.grad is None and not student.grad[0, 0].any()
     assert student.grad[0, 1].isfinite().all() and student.grad[0, 1].any()
+
+
+@pytest.mark.parametrize("method", ["forward", "reverse", "topk"])
+def test_distill_all_ignored(method):
+    args = SimpleNamespace(kd_loss=method, temperature=2, teacher_top_k=3, soft_weight=0.5)
+    student = torch.randn(2, 3, 6, dtype=torch.bfloat16, requires_grad=True)
+    teacher = torch.randn_like(student, requires_grad=True)
+    loss = kd_loss(student, teacher, torch.full((2, 3), -100), args)
+    assert loss.dtype == torch.float32 and loss.item() == 0
+    loss.backward()
+    torch.testing.assert_close(student.grad, torch.zeros_like(student))
+    assert teacher.grad is None
 
 
 @pytest.mark.parametrize("method", ["dpo", "ipo", "simpo"])

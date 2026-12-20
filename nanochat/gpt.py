@@ -438,6 +438,11 @@ class GPT(ModelStats, nn.Module):
             return None
         return sparse_path(states, targets)
 
+    def kv_cache_layers(self):
+        """Delta recurrence keeps its own state instead of token KV history."""
+        return tuple(i for i, block in enumerate(self.transformer.h)
+                     if not isinstance(block.attn, GatedDeltaNet))
+
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
@@ -495,13 +500,14 @@ class GPT(ModelStats, nn.Module):
         T0 = 0
         if kv_cache is not None:
             T0 = kv_cache.validate_layout()
-            if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT:
+            if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT or (kv_cache.latent and self.config.dsa_mla):
                 kv_cache.pending_hybrid.clear()
                 if T0 and any(i not in kv_cache.hybrid for i, block in enumerate(self.transformer.h)
-                              if self.config.qsa_budget is not None or isinstance(block.attn, GatedDeltaNet)):
+                              if self.config.qsa_budget is not None or isinstance(block.attn, GatedDeltaNet)
+                              or (self.config.dsa_mla and not block.attn.reuse)):
                     raise ValueError("Missing hybrid attention cache state")
             head_dim = self.config.n_embd // self.config.n_head
-            if kv_cache.latent and not self.config.use_mla:
+            if kv_cache.latent and not (self.config.use_mla or self.config.dsa_mla):
                 raise ValueError("Latent cache requires MLA")
             if (kv_cache.n_layers != self.config.n_layer or kv_cache.batch_size != B
                     or kv_cache.n_heads != self.config.n_kv_head or kv_cache.head_dim != head_dim
@@ -578,7 +584,7 @@ class GPT(ModelStats, nn.Module):
         penalties = 0
         history = []
         span = self.config.residual_span
-        shared = {} if self.config.attention_variant in SHARED else None
+        shared = {} if self.config.attention_variant in SHARED or self.config.dsa_index_pattern else None
         for i, block in enumerate(self.transformer.h):
             if span and i % span == 0:
                 start_residual = x
@@ -620,7 +626,7 @@ class GPT(ModelStats, nn.Module):
             if kv_cache is not None:
                 # Only publish a successful chunk. Retries overwrite any uncommitted suffix.
                 kv_cache.advance(T, _validated_pos=T0)
-                if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT:
+                if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT or (kv_cache.latent and self.config.dsa_mla):
                     kv_cache.hybrid, kv_cache.pending_hybrid = kv_cache.pending_hybrid, {}
                 kv_cache.prev_embedding = next_embedding
                 if self.ngram is not None:

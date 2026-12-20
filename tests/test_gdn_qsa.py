@@ -34,14 +34,17 @@ def test_hybrid_train(dtype):
         assert param.grad.isfinite().all() and param.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @torch.no_grad()
-def test_cache():
+def test_cache(compact):
     model = make_model().eval()
     ids = torch.randint(32, (1, 17))
-    cache = KVCache(1, 4, 24, 8, 4, "cpu", torch.float32)
+    layers = model.kv_cache_layers() if compact else None
+    cache = KVCache(1, 4, 24, 8, 4, "cpu", torch.float32, kv_layers=layers)
+    assert cache.k_cache.shape[0] == (1 if compact else 4)
     parts = [model(chunk, kv_cache=cache) for chunk in ids.split([2, 4, 7, 3, 1], 1)]
     torch.testing.assert_close(torch.cat(parts, 1), model(ids), atol=1e-6, rtol=1e-4)
-    other = KVCache(2, 4, 24, 8, 4, "cpu", torch.float32)
+    other = KVCache(2, 4, 24, 8, 4, "cpu", torch.float32, kv_layers=layers)
     other.prefill(cache)
     extra = torch.tensor([[3], [7]])
     expected = model(torch.cat((ids.expand(2, -1), extra), 1))[:, -1:]

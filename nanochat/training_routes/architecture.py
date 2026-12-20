@@ -1,7 +1,9 @@
 import math
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(attention_dropout=0.0, first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
+DEFAULTS = dict(dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
+                qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
+                attention_dropout=0.0, first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
                 ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
@@ -18,6 +20,13 @@ def architecture_options(parser):
     parser.add_argument("--residual-mode", choices=("standard", "attention", "attention-gated", "learned", "streams"),
                         default="standard")
     parser.add_argument("--residual-streams", type=int, default=3)
+    parser.add_argument("--dsa-mla", action="store_true")
+    parser.add_argument("--dsa-index-heads", type=int)
+    parser.add_argument("--dsa-index-dim", type=int)
+    parser.add_argument("--dsa-index-pattern", type=str, help="Per-layer F (full) or S (shared) indexer schedule")
+    parser.add_argument("--qsa-index-dim", type=int)
+    parser.add_argument("--qsa-rope-dim", type=int)
+    parser.add_argument("--qsa-kv-heads", type=int)
     parser.add_argument("--dsa-score-gap", type=float, help="Keep top-k keys within this score gap of the winner")
     parser.add_argument("--index-refresh-threshold", type=float,
                         help="Refresh cached DSA indices below this per-token cosine similarity")
@@ -58,6 +67,26 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 
 def validate_extensions(c):
+    for name in ("dsa_index_heads", "dsa_index_dim", "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads"):
+        value = getattr(c, name)
+        budget = c.dsa_top_k if name.startswith("dsa") else c.qsa_budget
+        if value is not None and (budget is None or type(value) is not int or value < 1):
+            raise ValueError(f"Invalid {name} for selected attention")
+    dim = c.n_embd // c.n_head
+    if type(c.dsa_mla) is not bool or c.dsa_mla and (c.dsa_top_k is None or dim < 4):
+        raise ValueError("dsa_mla requires DSA and head dimension >= 4")
+    if c.dsa_index_pattern is not None and (c.dsa_top_k is None or not isinstance(c.dsa_index_pattern, str)
+            or len(c.dsa_index_pattern) != c.n_layer or set(c.dsa_index_pattern) - set("FS")
+            or not c.dsa_index_pattern.startswith("F")):
+        raise ValueError("dsa_index_pattern needs one F/S per layer and an initial F")
+    if c.dsa_index_pattern and "S" in c.dsa_index_pattern and c.window_pattern.upper() != "L":
+        raise ValueError("Shared DSA indices require full windows across the layer schedule")
+    if c.qsa_kv_heads is not None and c.qsa_kv_heads != c.n_kv_head:
+        raise ValueError("qsa_kv_heads must match the KV cache layout")
+    if c.qsa_rope_dim and (c.qsa_rope_dim % 2 or c.qsa_rope_dim > dim):
+        raise ValueError("Invalid QSA rotary dimension")
+    if c.qsa_index_dim and (c.qsa_index_dim % 2 or c.qsa_index_dim > dim):
+        raise ValueError("QSA index dimension must be even and fit the rotary table")
     if type(c.attention_dropout) not in (float, int) or not 0 <= c.attention_dropout < 1:
         raise ValueError("attention_dropout must be in [0, 1)")
     if c.attention_dropout and (c.dsa_top_k is not None or c.qsa_budget is not None

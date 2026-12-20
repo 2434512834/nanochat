@@ -8,14 +8,12 @@ import numpy as np
 import torch
 from torch.utils._pytree import tree_map_only
 
-from .prefetch import SUPPORTED
+from .prefetch import DEFAULT_BATCHES, SUPPORTED, low_watermark
 from .prefetch_worker import Matrix, Supervised, arrays
 
 
 def depth(device):
-    if SUPPORTED and torch.device(device).type == "cuda" and "NANOCHAT_PREFETCH_BATCHES" not in os.environ:
-        return -1  # Linux automatic byte budget, no fixed item count.
-    default = 8 if torch.device(device).type == "cuda" else 0
+    default = DEFAULT_BATCHES if torch.device(device).type == "cuda" else 0
     n = int(os.environ.get("NANOCHAT_PREFETCH_BATCHES", default))
     if not 0 <= n <= 256:
         raise ValueError("NANOCHAT_PREFETCH_BATCHES must be between 0 and 256")
@@ -24,11 +22,11 @@ def depth(device):
 
 def _produce(source, device, pending, condition, stopped):
     """The producer owns the source, including thread-local database handles."""
+    low = low_watermark(pending.maxlen)
     try:
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
             while True:
                 with condition:
-                    condition.wait_for(lambda: stopped.is_set() or len(pending) < pending.maxlen)
                     if stopped.is_set():
                         return
                 item = next(source, None)
@@ -37,6 +35,8 @@ def _produce(source, device, pending, condition, stopped):
                 with condition:
                     pending.append(item)
                     condition.notify()
+                    if len(pending) >= pending.maxlen:
+                        condition.wait_for(lambda: stopped.is_set() or len(pending) <= low)
     finally:
         if hasattr(source, "close"):
             source.close()
@@ -48,7 +48,7 @@ def _ordered(source, slots, device):
         return
     if SUPPORTED:
         from .stage_ring import ordered
-        yield from ordered(source, max(0, slots))
+        yield from ordered(source, slots)
         return
     # A full deque must never silently evict a batch. Exactly one writer
     # checks for a free slot before advancing the dataset.

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.attention_common import CausalSelfAttention, Linear
+from nanochat.mla import MultiHeadLatentAttention
 from nanochat.training_routes.recompute import recompute
 
 
@@ -14,18 +15,34 @@ class DeepSeekSparseAttention(CausalSelfAttention):
     """Select keys after projection, including during cached decoding."""
 
     def __init__(self, config, layer_idx):
-        super().__init__(config, layer_idx)
+        if config.dsa_mla:
+            torch.nn.Module.__init__(self)
+            MultiHeadLatentAttention._init_projections(self, config, layer_idx)
+            self.n_embd, self.n_kv_head = config.n_embd, config.n_kv_head
+        else:
+            super().__init__(config, layer_idx)
+        self.latent_projection = config.dsa_mla
         self.score_gap = config.dsa_score_gap
         self.top_k = config.dsa_top_k or config.sparse_budget
         self.refresh_threshold = config.index_refresh_threshold
         self.reuse = config.attention_variant == "gated-dsa+indexcache" and layer_idx % 2 == 1
+        if config.dsa_index_pattern:
+            self.reuse = config.dsa_index_pattern[layer_idx] == "S"
+        self.selector_heads = config.dsa_index_heads or min(4, self.n_head)
         if self.reuse:
             return
-        self.index_heads = min(4, self.n_head)
-        self.index_dim = min(32, self.head_dim)
+        self.index_heads = self.selector_heads
+        self.index_dim = config.dsa_index_dim or min(32, self.head_dim)
         self.index_q = Linear(config.n_embd, self.index_heads * self.index_dim, bias=False)
         self.index_k = Linear(self.head_dim, self.index_dim, bias=False)
         self.index_weight = Linear(config.n_embd, self.index_heads, bias=False)
+
+    _latent = MultiHeadLatentAttention._latent
+
+    def project(self, x, cos_sin):
+        if self.latent_projection:
+            return MultiHeadLatentAttention.project(self, x, cos_sin)
+        return super().project(x, cos_sin)
 
     def _scores(self, iq, ik, weights, visible):
         # One shared key per token, with query-dependent mixing of index heads.
@@ -41,6 +58,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def _select(self, iq, ik, weights, visible):
         ids, scores = self._candidates(iq, ik, weights, visible)
+        if getattr(self, "kl_only_indexer", False):
+            scores = scores.detach()
         return ids, self.prune(scores)
 
     def _candidates(self, iq, ik, weights, visible):
@@ -90,15 +109,33 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         proxy = selected.masked_fill(~valid, 0)
         bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf).to(q.dtype)
         return F.scaled_dot_product_attention(
-            q.unsqueeze(-2), keys, values, attn_mask=bias[:, :, None, None, :]
+            q.unsqueeze(-2), keys, values, scale=self.head_dim ** -0.5, attn_mask=bias[:, :, None, None, :]
         ).squeeze(-2)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, shared=None):
         b, t, width = x.shape
-        q, k, v = self.project(x, cos_sin)
         offset = 0
-        if kv_cache is not None:
+        if kv_cache is not None and kv_cache.latent:
+            offset = kv_cache.get_pos() if _validated_pos is None else _validated_pos
+            end = offset + t
+            qc, qr, latent, kr = self._latent(x, cos_sin)
+            memory, rotary = kv_cache.get_layer_cache(self.layer_idx)
+            memory[:, offset:end, 0].copy_(latent)
+            rotary[:, offset:end].copy_(kr)
+            wk, wv = self.kv_up.weight.to(qc.dtype).view(self.n_head, -1, latent.size(-1)).split(
+                (self.content_dim, self.head_dim), dim=1)
+            q = torch.cat((torch.einsum("bthd,hdl->bthl", qc, wk), qr), -1)
+            k = torch.cat((memory[:, :end], rotary[:, :end]), -1)
+            v = memory[:, :end]
+            if not self.reuse:
+                mean_key = F.linear(latent, wk.mean(0))
+                new_index = self.index_k(torch.cat((mean_key, kr.squeeze(2)), -1))
+                ik = torch.cat((kv_cache.hybrid[self.layer_idx][0], new_index), 1) if offset else new_index
+                kv_cache.pending_hybrid[self.layer_idx] = (ik,)
+        else:
+            q, k, v = self.project(x, cos_sin)
+        if kv_cache is not None and not kv_cache.latent:
             offset = kv_cache.get_pos() if _validated_pos is None else _validated_pos
             kc, vc = kv_cache.get_layer_cache(self.layer_idx)
             end = offset + t
@@ -108,7 +145,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
         if not self.reuse:
             iq = self.index_q(x).view(b, t, self.index_heads, self.index_dim)
-            ik = self.index_k(k.mean(dim=2))
+            if kv_cache is None or not kv_cache.latent:
+                ik = self.index_k(k.mean(dim=2))
             weights = self.index_weight(x)
             if shared is not None:
                 shared.clear()
@@ -118,7 +156,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         outputs = []
         # Bound gathered K/V temporaries and recompute them during backward.
         chunk = max(1, min(64, 4194304 // (b * width * min(self.top_k, k.size(1)))))
-        full = kv_cache is None and getattr(self, "full_sequence_backend", None)
+        # Bound the full-sequence score/mask allocation, including wider vendor layouts.
+        index_heads = self.selector_heads
+        full = (kv_cache is None and getattr(self, "full_sequence_backend", None)
+                and t <= 4096 and b * t * t * index_heads <= 64 * 1024 * 1024)
+        if shared is not None and self.latent_projection:
+            full = False
         if full:
             chunk = t
         attend = self._attend
@@ -138,6 +181,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                 visible = visible & document_mask[:, 0, start:stop, :end]
             if not self.reuse and getattr(self, "observer", None) is not None:
                 self.observer(self, x[:, start:stop], q[:, start:stop], k[:, :end], visible)
+            if getattr(self, "dense_warmup", False):
+                out = F.scaled_dot_product_attention(
+                    q[:, start:stop].transpose(1, 2), k[:, :end].transpose(1, 2), v[:, :end].transpose(1, 2),
+                    attn_mask=visible.unsqueeze(-3)).transpose(1, 2)
+                outputs.append(out)
+                continue
             if full and (shared is None or self.refresh_threshold is None):
                 if self.reuse:
                     ids, scores = shared[start]
@@ -172,6 +221,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                     shared[start] = self._refresh(x[:, start:stop], k[:, :end], visible,
                                                   prior[:, start:stop], indexer, shared[start])
                 out = self._gather(q[:, start:stop], k, v, *shared[start])
+            if kv_cache is not None and kv_cache.latent:
+                out = torch.einsum("bthl,hdl->bthd", out, wv)
             outputs.append(out)
         y = torch.cat(outputs, dim=1).reshape(b, t, width)
         if hasattr(self, "output_gate"):

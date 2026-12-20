@@ -181,10 +181,11 @@ class _Float8Matmul(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input_2d, weight):
+    def forward(ctx, input_2d, weight, cast):
+        ctx.cast = cast
         # Quantize both operands to e4m3 (higher precision format)
-        input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
-        weight_fp8, weight_inv = _to_fp8(weight, torch.float8_e4m3fn)
+        input_fp8, input_inv = cast(input_2d, torch.float8_e4m3fn)
+        weight_fp8, weight_inv = cast(weight, torch.float8_e4m3fn)
         ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
 
         # output = input @ weight.T
@@ -211,7 +212,7 @@ class _Float8Matmul(torch.autograd.Function):
         # === GEMM 1: grad_input = grad_output @ weight ===
         # Shapes: [B, N] @ [N, K] -> [B, K]
         # Gradients use e5m2 (wider range), weights use e4m3 (higher precision)
-        go_fp8, go_inv = _to_fp8(grad_output, torch.float8_e5m2)
+        go_fp8, go_inv = ctx.cast(grad_output, torch.float8_e5m2)
         # go_fp8 is [B, N] contiguous = row-major, good for first arg
         # w_fp8 is [N, K] contiguous = row-major, need column-major for second arg
         w_col = _to_col_major(w_fp8)
@@ -240,7 +241,7 @@ class _Float8Matmul(torch.autograd.Function):
             use_fast_accum=False,
         )
 
-        return grad_input, grad_weight
+        return grad_input, grad_weight, None
 
 
 class Float8Linear(nn.Linear):
@@ -261,7 +262,7 @@ class Float8Linear(nn.Linear):
         padding = (-tokens) % 16
         if padding and torch.is_grad_enabled() and (input.requires_grad or self.weight.requires_grad):
             input_2d = torch.nn.functional.pad(input_2d, (0, 0, 0, padding))
-        output = _Float8Matmul.apply(input_2d, self.weight)
+        output = _Float8Matmul.apply(input_2d, self.weight, getattr(self, "cast_fp8", _to_fp8))
         if padding:
             output = output[:tokens]
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
@@ -322,7 +323,7 @@ def compare_float8_linear(layer, activations):
     with torch.enable_grad():
         x = activations.detach().requires_grad_()
         weight = layer.weight.detach().requires_grad_()
-        fp8_output = _Float8Matmul.apply(x, weight)
+        fp8_output = _Float8Matmul.apply(x, weight, _to_fp8)
         fp8_grad_x, fp8_grad_weight = torch.autograd.grad(
             fp8_output.float().square().mean(), (x, weight),
         )

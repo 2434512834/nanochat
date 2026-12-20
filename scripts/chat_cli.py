@@ -45,6 +45,83 @@ def verified_arithmetic_response(engine, tokenizer, prompt, retry_prompt, settin
     return first if status == "passed" else None, report
 
 
+def qwen_chat(args, generation, device):
+    """Use HF's Qwen template and KV cache with the common checkpoint selector."""
+    import torch
+    from nanochat.qwen_runtime import resolve_qwen, load_qwen
+    from nanochat.qwen_inference import GreedyGraph, prepare_inference
+    path = resolve_qwen(args.qwen, args.step)
+    if path is None:
+        raise ValueError("Expected a local Qwen model, adapter or training directory")
+    model, tok, meta = load_qwen(path, args.step, device, "eval", args.attention_backend)
+    mode = meta["mode"]
+    if mode in ("bf16", "fp8") and not getattr(model, "peft_config", None):
+        if device.type == "cuda":
+            if args.qwen_precision == "auto":
+                mode = "bf16"
+                if args.qwen_priority == "memory":
+                    mode = "fp8" if torch.cuda.get_device_capability(device) >= (8, 9) else "int8"
+            elif args.qwen_precision != "checkpoint":
+                mode = args.qwen_precision
+            prepare_inference(model, mode, cache=args.resident_weights, keep_bf16=args.qwen_keep_bf16)
+        else:
+            if args.qwen_precision not in ("checkpoint","auto"):
+                raise ValueError("Explicit Qwen quantization needs CUDA")
+            mode = "float32"
+    elif args.qwen_precision not in ("checkpoint","auto") or args.qwen_graph:
+        raise ValueError("Adapter inference preserves its original precision and uses eager decoding")
+    if args.inference_dtype not in (None, "auto", str(model.dtype).split(".")[-1]):
+        raise ValueError("Requested inference dtype does not match Qwen base weights")
+    limit = model.config.max_position_embeddings
+    if args.inference_context_len is not None:
+        limit = min(limit, args.inference_context_len)
+    graph = None
+    torch.manual_seed(generation.seed)
+    initial = [{"role": "system", "content": args.system}] if args.system else []
+    history = initial.copy()
+    while True:
+        if args.prompt is None:
+            try:
+                prompt = input("User: ").strip()
+            except EOFError:
+                return
+            if prompt in ("quit", "exit"):
+                return
+            if prompt == "clear":
+                history = initial.copy()
+                continue
+            if not prompt:
+                continue
+        else:
+            prompt = args.prompt
+        history.append({"role": "user", "content": prompt})
+        text = tok.apply_chat_template(history, tokenize=False, add_generation_prompt=True,
+                                       enable_thinking=False)
+        batch = tok(text, add_special_tokens=False, return_tensors="pt").to(device)
+        length = batch.input_ids.size(1)
+        needed = length + generation.max_new_tokens
+        if needed > limit:
+            raise ValueError(f"Qwen context limit exceeded: {needed} > {limit}")
+        sample = generation.temperature > 0
+        if args.qwen_graph:
+            if graph is None or graph.capacity < needed:
+                graph = GreedyGraph(model, min(limit, 1 << (needed-1).bit_length()))
+            ids = graph.generate(batch.input_ids, generation.max_new_tokens, model.generation_config.eos_token_id)
+        else:
+            tokens = model.generate(**batch, use_cache=True, max_new_tokens=generation.max_new_tokens,
+                                    do_sample=sample, temperature=generation.temperature if sample else None,
+                                    top_k=(generation.top_k or 0) if sample else None, top_p=1. if sample else None)
+            ids = tokens[0, length:]
+        answer = tok.decode(ids, skip_special_tokens=True)
+        history.append({"role":"assistant", "content":answer})
+        response = dict(content=answer, step=meta["step"], mode=mode)
+        if args.qwen_keep_bf16 != "none":
+            response["keep_bf16"] = args.qwen_keep_bf16
+        print(json.dumps(response, ensure_ascii=False) if args.json else answer)
+        if args.prompt is not None:
+            return
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
@@ -55,6 +132,14 @@ def main(argv=None):
     parser.add_argument("--prefill-chunk-size", type=int, help="Prompt tokens per forward (default: whole prompt)")
     parser.add_argument("-i", "--source", default="sft", help="Source of the model: sft|rl")
     parser.add_argument("-g", "--model-tag", help="Model tag to load")
+    parser.add_argument("--qwen", help="Local Qwen checkpoint or training run directory")
+    parser.add_argument("--qwen-precision", choices=("checkpoint","auto","bf16","fp8","fp8-row","int8","nf4","fp4"),
+                        default="checkpoint")
+    parser.add_argument("--qwen-keep-bf16", choices=("none", "edges", "attention-edges"), default="none",
+                        help="Keep first/last two blocks, optionally all attention projections, in BF16")
+    parser.add_argument("--qwen-priority", choices=("speed","memory"), default="speed",
+                        help="Auto: BF16 for speed, packed FP8 on SM89+ or INT8 for memory")
+    parser.add_argument("--qwen-graph", action="store_true", help="Reusable CUDA greedy decoding (-t 0)")
     parser.add_argument("-s", "--step", type=int, help="Step to load")
     parser.add_argument("--allow-unverified-tokenizer", action="store_true",
                         help="Allow a legacy checkpoint with no verified tokenizer binding")
@@ -72,6 +157,16 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.qwen_keep_bf16 != "none" and args.qwen_precision not in ("fp8-row", "nf4", "fp4"):
+        parser.error("--qwen-keep-bf16 requires --qwen-precision fp8-row, nf4 or fp4")
+    if args.qwen_graph and args.qwen_precision in ("nf4", "fp4"):
+        parser.error("4-bit Qwen inference uses eager decoding")
+    if not args.qwen and (args.qwen_graph or args.qwen_precision != "checkpoint" or args.qwen_priority != "speed"):
+        parser.error("Qwen options require --qwen")
+    if args.qwen_priority == "memory" and args.qwen_precision != "auto":
+        parser.error("--qwen-priority memory requires --qwen-precision auto")
+    if args.qwen and args.inference_context_len is not None and args.inference_context_len < 1:
+        parser.error("--inference-context-len must be positive")
     if args.prefix_cache_mib < 0:
         parser.error("--prefix-cache-mib must be non-negative")
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
@@ -94,9 +189,24 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
+    output = sys.stdout
     with redirect_stdout(sys.stderr) if args.json else nullcontext():
         device_type = args.device_type or autodetect_device_type()
         _, _, _, _, device = compute_init(device_type)
+        if args.qwen:
+            if args.qwen_graph and (device.type != "cuda" or generation.temperature != 0):
+                parser.error("--qwen-graph requires CUDA and greedy decoding (-t 0)")
+            if args.context_validation_report or (not args.resident_weights and (
+                    args.qwen_precision in ("int8","fp8-row","nf4","fp4") or args.qwen_priority == "memory")):
+                parser.error("Unsupported Qwen context report or non-resident packed projection")
+            if (args.verify_arithmetic or args.prefix_cache_mib or args.prefill_chunk_size or args.model_tag
+                    or args.tools == "calculator" or generation.num_samples != 1 or args.answer_mode == "steps"):
+                parser.error("Qwen supports one chat or direct response without nanochat tools or prefix caching")
+            with redirect_stdout(output):
+                try:
+                    return qwen_chat(args, generation, device)
+                except ValueError as exc:
+                    parser.error(str(exc))
         model, tokenizer, meta = load_model(
             args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag, step=args.step,
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,

@@ -22,6 +22,9 @@ def dpo_margin_loss(policy_gap, reference_gap, beta):
 def distillation_loss(student_logits, teacher_logits, targets, temperature, weight):
     active = targets != -100
     student = student_logits[active].float()
+    if student.size(0) == 0:
+        # An empty sum keeps the student graph connected without averaging zero tokens.
+        return student.sum()
     teacher = teacher_logits.detach()[active].float()
     soft_loss = F.kl_div(
         F.log_softmax(student / temperature, dim=-1),

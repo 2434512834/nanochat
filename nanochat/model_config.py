@@ -47,6 +47,13 @@ class GPTConfig:
     rope_factor: float = 1.0
     use_mla: bool = False
     dsa_top_k: int | None = None
+    dsa_mla: bool = False
+    dsa_index_heads: int | None = None
+    dsa_index_dim: int | None = None
+    dsa_index_pattern: str | None = None
+    qsa_index_dim: int | None = None
+    qsa_rope_dim: int | None = None
+    qsa_kv_heads: int | None = None
     dsa_score_gap: float | None = None
     qsa_budget: int | None = None
     attention_variant: str | None = None
@@ -119,8 +126,8 @@ def validate_model_config(config):
     if variant not in BUDGETED and config.sparse_budget != 128:
         raise ValueError("sparse_budget requires a sparse attention variant")
     if config.qsa_budget is not None:
-        if config.use_mla or config.dsa_top_k is not None or config.n_kv_head != config.n_head:
-            raise ValueError("GDN+QSA requires equal head counts and excludes MLA and DSA")
+        if config.use_mla or config.dsa_top_k is not None:
+            raise ValueError("GDN+QSA excludes MLA and DSA")
         if type(config.qsa_budget) is not int or config.qsa_budget < 4 or config.qsa_budget % 4:
             raise ValueError("qsa_budget must be a positive multiple of four")
         if config.n_layer < 4 or config.window_pattern != "L":

@@ -37,6 +37,8 @@ def run(evaluate=False):
         p.add_argument("--convert-top-k", type=int)
         p.add_argument("--lm-weight", type=float, default=0.)
         p.add_argument("--initial-k", type=int)
+        p.add_argument("--dense-warmup", action="store_true", help="Run dense attention while fitting only indexers")
+        p.add_argument("--selected-only", action="store_true", help="Distill on selected positions during sparse training")
         p.add_argument("--sparse-weight", type=float, default=1.,
                        help="KL multiplier for queries with more visible keys than the current budget")
         p.add_argument("--validation", type=Path)
@@ -64,9 +66,9 @@ def _execute(a, p, group, evaluate):
     if not evaluate and a.convert_top_k is not None:
         from dataclasses import replace
         cfg = model.config
-        if cfg.use_mla or cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget or not 2 <= a.convert_top_k < cfg.sequence_len:
+        if cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget or not 2 <= a.convert_top_k < cfg.sequence_len:
             p.error("Conversion requires dense attention and a budget below context length")
-        model.config = replace(cfg, dsa_top_k=a.convert_top_k)
+        model.config = replace(cfg, dsa_top_k=a.convert_top_k, dsa_mla=cfg.use_mla, use_mla=False)
         bind_model_config(model.config)
         for i, block in enumerate(model.transformer.h):
             sparse = DeepSeekSparseAttention(model.config, i).to(a.device)
@@ -83,10 +85,15 @@ def _execute(a, p, group, evaluate):
     if not 0 < weight < float("inf"):
         p.error("--sparse-weight must be finite and positive")
     from nanochat.gpu_profiles.stage_graph import graph_enabled
-    observer = IndexTeacher(not evaluate, weight, cuda_graph=graph_enabled(a, a.device, group.size))
+    observer = IndexTeacher(not evaluate, weight, selected_only=getattr(a, "selected_only", False), cuda_graph=graph_enabled(a, a.device, group.size))
     layers = [m for m in model.modules() if isinstance(m, DeepSeekSparseAttention)]
+    dense_warmup = getattr(a, "dense_warmup", False)
+    if dense_warmup and (a.lm_weight or a.selected_only):
+        p.error("--dense-warmup requires index-only training on dense support")
     params = []
     for layer in layers:
+        layer.dense_warmup = dense_warmup
+        layer.kl_only_indexer = getattr(a, "selected_only", False)
         if not layer.reuse:
             layer.observer = observer
             params.extend(v for k, v in layer.named_parameters() if k.startswith("index_"))
@@ -193,9 +200,11 @@ def _execute(a, p, group, evaluate):
                     for layer in layers:
                         layer.observer = None
                         layer.top_k = final
+                        layer.dense_warmup = False
                     opt.param_groups[0]["lr"] = a.lr
                     continual.step(opt)
                     for layer in layers:
+                        layer.dense_warmup = dense_warmup
                         if not layer.reuse:
                             layer.observer = observer
                 else:
@@ -209,6 +218,10 @@ def _execute(a, p, group, evaluate):
         if continual:
             fields.update(continual.metadata())
         from nanochat.fixed_eval import sha256_file
+        for layer in layers:
+            layer.dense_warmup = False
+        fields["indexer_dense_warmup"] = dense_warmup
+        fields["indexer_selected_only"] = getattr(a, "selected_only", False)
         fields["indexer_lm_weight"] = a.lm_weight
         fields["indexer_fair_packing"] = fair
         fields["indexer_sparse_weight"] = weight

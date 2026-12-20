@@ -85,3 +85,54 @@ def test_cuda_order_across_slot_reuse(monkeypatch):
     with torch.cuda.stream(torch.cuda.Stream()):
         values = [x.sum() + y.sum() for _, ((x, y),) in batches(source, "cuda")]
         assert torch.stack(values).cpu().tolist() == [17 * i - 100 for i in range(100)]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_high_low_watermarks(monkeypatch, shared):
+    from nanochat import stage_prefetch as stage
+    import time
+    if shared and not stage.SUPPORTED:
+        pytest.skip("Linux memfd required")
+    monkeypatch.setattr(stage, "SUPPORTED", shared)
+    monkeypatch.delenv("NANOCHAT_PREFETCH_BATCHES", raising=False)
+    assert stage.depth("cuda") == 16
+    assert stage.depth("cpu") == 0
+    seen = []
+    def source():
+        for i in range(100):
+            seen.append(i)
+            yield i, None
+
+    stream = stage._ordered(source(), stage.depth("cuda"), torch.device("cpu"))
+    try:
+        assert next(stream)[0] == 0
+        deadline = time.monotonic()+5
+        while len(seen)<16 and time.monotonic()<deadline:
+            time.sleep(.01)
+        time.sleep(.05)
+        full = len(seen)-1
+        assert full in (15,16)
+        for i in range(1, full-4):
+            assert next(stream)[0] == i
+        time.sleep(.1)
+        assert len(seen) == full+1
+        assert next(stream)[0] == full-4
+        deadline = time.monotonic()+5
+        while len(seen)<full+13 and time.monotonic()<deadline:
+            time.sleep(.01)
+        assert len(seen) == full+13
+    finally:
+        stream.close()
+
+
+def test_invalid_depth_cannot_enable_unlimited_prefetch(monkeypatch):
+    from nanochat import stage_prefetch as stage
+    from nanochat.prefetch import low_watermark
+
+    assert [low_watermark(n) for n in (1, 2, 8, 16, 32)] == [0, 1, 2, 4, 8]
+    for n in (-1, 0, 257):
+        with pytest.raises(ValueError):
+            low_watermark(n)
+    monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "-1")
+    with pytest.raises(ValueError):
+        stage.depth("cuda")
