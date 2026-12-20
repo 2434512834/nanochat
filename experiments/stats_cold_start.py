@@ -91,12 +91,29 @@ def main():
     ap.add_argument("--counterfactual", action="store_true",
                     help="Reopen a completed run and retest changed CSV contents with fixed prompts and sums")
     ap.add_argument("--budget-ab", action="store_true", help="Repeat paired evaluation with 64 tokens per action")
+    ap.add_argument("--average-with", type=Path, help="Evaluate equal-weight averaging with the specified parent")
     ap.add_argument("--reply-budget", type=int, default=64)
     args = ap.parse_args()
-    if args.counterfactual or args.budget_ab:
+    if args.counterfactual or args.budget_ab or args.average_with:
         torch.set_num_threads(2)
         report = json.loads((args.output/"comparison.json").read_text())
         model, tok, _ = build_model(args.output/"checkpoint", report["updates"], torch.device("cpu"), "eval")
+        if args.average_with:
+            parent, _, parent_meta = build_model(args.average_with, args.source_step, torch.device("cpu"), "eval")
+            if parent_meta["checkpoint_id"] != report["source"] or parent.config != model.config:
+                raise ValueError("Averaging requires the direct parent with matching architecture")
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    param.lerp_(parent.get_parameter(name), 0.5)
+            dest = args.output/"average"
+            save_checkpoint(dest, 0, model.state_dict(), None, dict(step=0, phase="tool_action_sft_average",
+                            model_config=asdict(model.config), parent_ids=[report["source"], report["checkpoint_id"]]),
+                            tokenizer=tok)
+            saved, tok, meta = build_model(dest, 0, torch.device("cpu"), "eval")
+            rows = evaluate(saved, tok, report["cases"], args.reply_budget)
+            (args.output/"average.json").write_text(json.dumps(dict(checkpoint_id=meta["checkpoint_id"],
+                          reply_budget=args.reply_budget, rows=rows), indent=2))
+            return
         if args.budget_ab:
             parent, _, source_meta = build_model(args.source, args.source_step, torch.device("cpu"), "eval")
             if source_meta["checkpoint_id"] != report["source"]:
@@ -123,7 +140,21 @@ def main():
                             goal=dict(required=["stats"], answer=value))
                 changed.append((f"median-{value}", prompt, env2, target))
         rows = evaluate(model, tok, changed, args.reply_budget)
-        (args.output/f"counterfactual-{args.reply_budget}.json").write_text(json.dumps(dict(cases=changed, rows=rows), indent=2))
+        extraction = []
+        for _, prompt, env, target in changed:
+            session = Session(env)
+            call = action(**target)
+            obs = session.step(call)
+            history = [dict(role="user", content=prompt), dict(role="assistant", content=call),
+                       dict(role="user", content=obs)]
+            try:
+                finish = generate(model, tok, history, args.reply_budget)
+                session.step(finish)
+            except InvalidAnswer as error:
+                finish = str(error)
+            extraction.append(dict(expected=env["goal"]["answer"], finish=finish, passed=session.passed))
+        output = dict(cases=changed, rows=rows, given_correct_call=extraction)
+        (args.output/f"counterfactual-{args.reply_budget}.json").write_text(json.dumps(output, indent=2))
         return
     args.output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(2)
