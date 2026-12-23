@@ -17,9 +17,9 @@
 |[011 Cerebras-GPT](projects/011.md)|D|实现或配置定位|核对了 Cerebras-GPT 论文和现行 GPT2 实现。保留训练位置、监督标签与计算量分账，CS 硬件路径不进入 CUDA 单卡。|
 |[012 BLOOM](projects/012.md)|D|实现或配置定位|区分 BLOOM 实际训练量与调度预算。对齐 EOD 输入掩码和本地 BOS 目标掩码，保留本地整窗归一，暂不迁移流水线并行。|
 |[013 Pythia](projects/013.md)|A|实现或配置定位|已在本机 A1 同一轨迹第 2、4 步执行固定题面复测。两步均未通过短抄写，暂不能判断长程退化或能力拐点。A 限于对照方法。|
-|[014 OpenLM](projects/014.md)|F|实现或配置定位|main 负责分块读数和检查点，train_one_epoch 管理反传。比较跨文件恢复时有无少读或重复计数。|
-|[015 LLM Foundry](projects/015.md)|F|实现或配置定位|train_from_yaml 进入配置校验与训练。对照本地计划，优先复查配置覆盖后的最终值。|
-|[016 DeepSpeed](projects/016.md)|D|实现或配置定位|DeepSpeedEngine 包装 backward 与 step。单卡无 ZeRO 分片收益证据，保留显式优化器审计。|
+|[014 OpenLM](projects/014.md)|F|实现或配置定位|核对首个未读分片、已见样本与乱序种子。A1 用冻结张量和优化器起点对齐回放，尚无跨文件断点逐样本一致的证据。|
+|[015 LLM Foundry](projects/015.md)|A|实现或配置定位|复核运行时配置、提示屏蔽、目标移位和序列边界。A 仅指本地已实测最终配置与逐行监督检查，未迁移框架。|
+|[016 DeepSpeed](projects/016.md)|D|实现或配置定位|核对 DeepSpeed 累积缩放、溢出跳步和检查点约束。本地保留整窗归一与实际更新计数，单卡暂不接入 ZeRO。|
 |[017 Transformers + Trainer](projects/017.md)|A|实现或配置定位|Trainer 管理训练步、回调、优化器与恢复。作为通用参照，已有入口保持独立数据身份和门禁。|
 |[018 TRL](projects/018.md)|F|实现或配置定位|DPOTrainer 把偏好整理与损失分开。对照同一提示的截断、参考分数和 response mask 再换实现。|
 |[019 LLaMA-Factory](projects/019.md)|A|实现或配置定位|run_exp 按任务派发工作流。与本地按阶段生成子命令相近，复用本地路由避免第二套配置。|

@@ -17,9 +17,9 @@
 |11|[Cerebras-GPT](projects/011.md)|版本与开放范围|[Cerebras/modelzoo](https://github.com/Cerebras/modelzoo)|复核|
 |12|[BLOOM](projects/012.md)|预训练与模型|[bigscience-workshop/Megatron-DeepSpeed](https://github.com/bigscience-workshop/Megatron-DeepSpeed)|复核|
 |13|[Pythia](projects/013.md)|数据与配方|[EleutherAI/pythia](https://github.com/EleutherAI/pythia)|复核|
-|14|[OpenLM](projects/014.md)|训练框架|[mlfoundations/open_lm](https://github.com/mlfoundations/open_lm)|初筛|
-|15|[LLM Foundry](projects/015.md)|训练框架|[mosaicml/llm-foundry](https://github.com/mosaicml/llm-foundry)|初筛|
-|16|[DeepSpeed](projects/016.md)|训练框架|[deepspeedai/DeepSpeed](https://github.com/deepspeedai/DeepSpeed)|初筛|
+|14|[OpenLM](projects/014.md)|训练框架|[mlfoundations/open_lm](https://github.com/mlfoundations/open_lm)|复核|
+|15|[LLM Foundry](projects/015.md)|训练框架|[mosaicml/llm-foundry](https://github.com/mosaicml/llm-foundry)|复核|
+|16|[DeepSpeed](projects/016.md)|训练框架|[deepspeedai/DeepSpeed](https://github.com/deepspeedai/DeepSpeed)|复核|
 |17|[Transformers + Trainer](projects/017.md)|训练框架|[huggingface/transformers](https://github.com/huggingface/transformers)|初筛|
 |18|[TRL](projects/018.md)|偏好与强化|[huggingface/trl](https://github.com/huggingface/trl)|初筛|
 |19|[LLaMA-Factory](projects/019.md)|微调与指令|[hiyouga/LlamaFactory](https://github.com/hiyouga/LlamaFactory)|初筛|
