@@ -1,0 +1,81 @@
+{
+  "model": {
+    "layers": [
+      "dense",
+      "dense",
+      "dense",
+      "dense"
+    ],
+    "width": 128,
+    "heads": 4,
+    "kv_heads": 2,
+    "hidden": 384,
+    "activation": "swiglu",
+    "context": 2048,
+    "vocab": 13000,
+    "residual": "standard",
+    "span": 0,
+    "gated": false,
+    "position": {
+      "mode": "native",
+      "base": 100000.0,
+      "fraction": 1.0,
+      "factor": 1.0,
+      "original_length": 0,
+      "beta_fast": 32.0,
+      "beta_slow": 1.0
+    },
+    "experts": {
+      "count": 0,
+      "shared": 0,
+      "top_k": 1,
+      "width": 0,
+      "balance": 0.0,
+      "capacity_factor": 0.0,
+      "router": "learned",
+      "score": "softmax",
+      "dtype": "float32"
+    },
+    "sparse_k": 0,
+    "gdn_chunk": 0,
+    "dropout": 0.0,
+    "backend": "sdpa"
+  },
+  "training": {
+    "seed": 20261224,
+    "precision": "bfloat16",
+    "steps": 960,
+    "warmup": 16,
+    "micro_batch": 2,
+    "accumulation": 1,
+    "lr": 0.002,
+    "min_lr_ratio": 0.1,
+    "scheduler": "cosine",
+    "optimizer": "adamw",
+    "beta1": 0.9,
+    "beta2": 0.95,
+    "eps": 1e-08,
+    "decay": 0.1,
+    "clip": 1.0,
+    "recompute": "none",
+    "loss_chunk": 1024,
+    "save_every": 240,
+    "world_size": 1,
+    "stage": "sft"
+  },
+  "data": {
+    "dataset": "lccc_base",
+    "tokenizer": "rustbpe_train",
+    "train_rows": 30000,
+    "val_rows": 4000,
+    "val_batches": 2
+  },
+  "evaluation": {
+    "chunk": 1024,
+    "max_new_tokens": 512,
+    "seed": 781,
+    "long_tasks": false,
+    "web": true,
+    "reasoning": true
+  }
+}
