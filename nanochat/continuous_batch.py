@@ -127,6 +127,9 @@ class ContinuousBatch:
 
 
 def _gather_cache(batch, caches, position):
+    if any(cache.state_owner is not caches[0].state_owner for cache in caches):
+        raise ValueError("Cannot batch caches from different models")
+    batch.state_owner = caches[0].state_owner
     for row, cache in enumerate(caches):
         batch.k_cache[:, row:row + 1, :position].copy_(cache.k_cache[:, :, :position])
         batch.v_cache[:, row:row + 1, :position].copy_(cache.v_cache[:, :, :position])
@@ -143,6 +146,7 @@ def _scatter_cache(batch, row, cache, start, end):
     cache.k_cache[:, :, start:end].copy_(batch.k_cache[:, rows, start:end])
     cache.v_cache[:, :, start:end].copy_(batch.v_cache[:, rows, start:end])
     cache.cache_seqlens.fill_(end)
+    cache.state_owner = batch.state_owner
     cache.prev_embedding = batch.prev_embedding[rows].clone()
     cache.prev_token = None if batch.prev_token is None else batch.prev_token[rows].clone()
     cache.hybrid = {layer: tuple(value[rows].clone() for value in state) for layer, state in batch.hybrid.items()}

@@ -53,6 +53,7 @@ class KVCache:
         # Previous token's normalized embedding for smear (set by model forward pass)
         self.prev_embedding = None
         self.prev_token = None
+        self.state_owner = None
         self.hybrid = {}
         self.pending_hybrid = {}
 
@@ -61,6 +62,7 @@ class KVCache:
         self.cache_seqlens.zero_()
         self.prev_embedding = None
         self.prev_token = None
+        self.state_owner = None
         self.hybrid.clear()
         self.pending_hybrid.clear()
 
@@ -146,6 +148,7 @@ class KVCache:
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
+        self.state_owner = other.state_owner
         self.hybrid = {
             layer: tuple(item.expand(self.batch_size, *item.shape[1:]).clone() for item in state)
             for layer, state in other.hybrid.items()
