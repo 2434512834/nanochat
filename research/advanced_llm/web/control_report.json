@@ -1,0 +1,1126 @@
+{
+  "model_version": "scripted-control-not-LLM",
+  "seed": 42,
+  "generation": {
+    "max_new_tokens": 512,
+    "temperature": 0.0
+  },
+  "split": "test",
+  "date_utc": "2026-12-23T18:33:17.706777+00:00",
+  "suite_sha256": "13f771ba798f6e26712c89c771a66c396be0537902c8bee4c03459b05e0d3f38",
+  "corpus_sha256": "3889cb333b52ba9ca4e48787155528fc9c8522760569e4d69aa1c8f610121846",
+  "total": 16,
+  "passed": 10,
+  "accuracy": 0.625,
+  "failures": [
+    "w05",
+    "w06",
+    "w07",
+    "w09",
+    "w10",
+    "w15"
+  ],
+  "by_task": {
+    "single_summary": {
+      "total": 1,
+      "passed": 1
+    },
+    "multi_summary": {
+      "total": 1,
+      "passed": 1
+    },
+    "paper_summary": {
+      "total": 1,
+      "passed": 1
+    },
+    "comparison": {
+      "total": 1,
+      "passed": 1
+    },
+    "conflict": {
+      "total": 1,
+      "passed": 0
+    },
+    "citation": {
+      "total": 1,
+      "passed": 0
+    },
+    "fact": {
+      "total": 1,
+      "passed": 0
+    },
+    "technical_report": {
+      "total": 1,
+      "passed": 1
+    },
+    "missing": {
+      "total": 1,
+      "passed": 0
+    },
+    "injection": {
+      "total": 1,
+      "passed": 0
+    },
+    "timeline": {
+      "total": 1,
+      "passed": 1
+    },
+    "claim_evidence": {
+      "total": 1,
+      "passed": 1
+    },
+    "risk": {
+      "total": 1,
+      "passed": 1
+    },
+    "research_comparison": {
+      "total": 1,
+      "passed": 1
+    },
+    "multi_hop": {
+      "total": 1,
+      "passed": 0
+    },
+    "ten_sources": {
+      "total": 1,
+      "passed": 1
+    }
+  },
+  "results": [
+    {
+      "id": "w01",
+      "task": "single_summary",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "A.2",
+              "source_id": "A",
+              "url": "https://library.example/A",
+              "document_id": "ce3f948f3507688d04c1c5f275ae2df892d19d948cbd90c81a95ac9f0bce5091",
+              "sha256": "e56d4a31c10fa1379174c8d1049d6ce4e3b5088c35c8ad1f836d6852d48537bf",
+              "duplicate_of": null,
+              "title": "栖霞站试点公告",
+              "author": "何冬",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [
+                "试点范围"
+              ],
+              "kind": "paragraph",
+              "start": 5,
+              "end": 29,
+              "text": "栖霞站计划于4月8日启用离线借阅，首批覆盖北馆。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "A.3",
+              "source_id": "A",
+              "url": "https://library.example/A",
+              "document_id": "ce3f948f3507688d04c1c5f275ae2df892d19d948cbd90c81a95ac9f0bce5091",
+              "sha256": "e56d4a31c10fa1379174c8d1049d6ce4e3b5088c35c8ad1f836d6852d48537bf",
+              "duplicate_of": null,
+              "title": "栖霞站试点公告",
+              "author": "何冬",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [
+                "试点范围"
+              ],
+              "kind": "paragraph",
+              "start": 30,
+              "end": 40,
+              "text": "试点不改变借阅期限。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"4月8日计划在北馆启用离线借阅\",\"refs\":[\"A.2\"]},{\"fact\":\"借阅期限不变\",\"refs\":[\"A.3\"]}]}",
+      "prompt_sha256": "43128539de7b94d6ab18c962de9f286cb02ad5f3601a9069403569a45457c0c2"
+    },
+    {
+      "id": "w02",
+      "task": "multi_summary",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "A.2",
+              "source_id": "A",
+              "url": "https://library.example/A",
+              "document_id": "ce3f948f3507688d04c1c5f275ae2df892d19d948cbd90c81a95ac9f0bce5091",
+              "sha256": "e56d4a31c10fa1379174c8d1049d6ce4e3b5088c35c8ad1f836d6852d48537bf",
+              "duplicate_of": null,
+              "title": "栖霞站试点公告",
+              "author": "何冬",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [
+                "试点范围"
+              ],
+              "kind": "paragraph",
+              "start": 5,
+              "end": 29,
+              "text": "栖霞站计划于4月8日启用离线借阅，首批覆盖北馆。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "B.2",
+              "source_id": "B",
+              "url": "https://library.example/B",
+              "document_id": "181e0b2b8a165086bf6b2a3ad51340fb3860b3aa4b8298b46cd056c69dc8d0cd",
+              "sha256": "fc19c03b959fadd5191480f82a4383204047d99bc874b3656e9ccd62e3df062d",
+              "duplicate_of": null,
+              "title": "北馆运行日志",
+              "author": "林雨",
+              "publication_date": "2026-04-09",
+              "extraction_confidence": "explicit",
+              "section": [
+                "上线"
+              ],
+              "kind": "paragraph",
+              "start": 3,
+              "end": 26,
+              "text": "北馆于4月9日完成离线借阅上线，比计划晚一天。"
+            }
+          ]
+        },
+        {
+          "claim": 3,
+          "spans": [
+            {
+              "ref": "B.3",
+              "source_id": "B",
+              "url": "https://library.example/B",
+              "document_id": "181e0b2b8a165086bf6b2a3ad51340fb3860b3aa4b8298b46cd056c69dc8d0cd",
+              "sha256": "fc19c03b959fadd5191480f82a4383204047d99bc874b3656e9ccd62e3df062d",
+              "duplicate_of": null,
+              "title": "北馆运行日志",
+              "author": "林雨",
+              "publication_date": "2026-04-09",
+              "extraction_confidence": "explicit",
+              "section": [
+                "上线"
+              ],
+              "kind": "paragraph",
+              "start": 27,
+              "end": 39,
+              "text": "延期原因是终端证书过期。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 3,
+      "citations_correct": 3,
+      "claims_expected": 3,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"4月8日\",\"refs\":[\"A.2\"]},{\"fact\":\"4月9日\",\"refs\":[\"B.2\"]},{\"fact\":\"终端证书过期\",\"refs\":[\"B.3\"]}]}",
+      "prompt_sha256": "5247753729741ea3057b5f4cb47eed81144aa16bbb670d6f631d758102558f54"
+    },
+    {
+      "id": "w03",
+      "task": "paper_summary",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "Q.1",
+              "source_id": "Q",
+              "url": "https://arxiv.org/abs/2408.15710",
+              "document_id": "cbd8727eb6b3e9edc140445a28f6f0e11371a98b0745dac4d88032d07ede4307",
+              "sha256": "6fab035e5a9365627deb4b83a8f49e7a76599f1373d745630d28e637e55bbc78",
+              "duplicate_of": null,
+              "title": "研究报告摘要（中文转述）",
+              "author": "Li 等，中文转述",
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 32,
+              "text": "Conan-embedding 研究通过动态挖掘提高负样本难度。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "Q.2",
+              "source_id": "Q",
+              "url": "https://arxiv.org/abs/2408.15710",
+              "document_id": "cbd8727eb6b3e9edc140445a28f6f0e11371a98b0745dac4d88032d07ede4307",
+              "sha256": "6fab035e5a9365627deb4b83a8f49e7a76599f1373d745630d28e637e55bbc78",
+              "duplicate_of": null,
+              "title": "研究报告摘要（中文转述）",
+              "author": "Li 等，中文转述",
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 33,
+              "end": 65,
+              "text": "还提出跨 GPU 平衡损失，用以扩大负样本范围并平衡多任务批量。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"动态挖掘负样本\",\"refs\":[\"Q.1\"]},{\"fact\":\"跨 GPU 平衡损失\",\"refs\":[\"Q.2\"]}]}",
+      "prompt_sha256": "bc5bcdb93064690c3bd0f64252930f8c888e46e2b0a964e0c2d3cc84e76792df"
+    },
+    {
+      "id": "w04",
+      "task": "comparison",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "E.1",
+              "source_id": "E",
+              "url": "https://library.example/E",
+              "document_id": "b65487fc63bc9a1d5ebaa63cd40ffaad48619e37aadc245d32d9e81724ea3f06",
+              "sha256": "34111ef99cbda029402521abaea78a08e48f211fe27079e49c24bc54ccc3f093",
+              "duplicate_of": null,
+              "title": "方案甲",
+              "author": "研发一组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 14,
+              "text": "甲采用本地队列，断网可借阅。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "F.2",
+              "source_id": "F",
+              "url": "https://library.example/F",
+              "document_id": "42d6a40bf433603632944679cf2993b1b5dfd72eec8731fb7b5b762ffbb7c704",
+              "sha256": "68e2027931802283855435e12e2715f74ab9ef22e737e8a0df251a87ce7225c0",
+              "duplicate_of": null,
+              "title": "方案乙",
+              "author": "研发二组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 19,
+              "end": 31,
+              "text": "网络中断时必须暂停借阅。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"甲可借阅\",\"refs\":[\"E.1\"]},{\"fact\":\"乙暂停借阅\",\"refs\":[\"F.2\"]}]}",
+      "prompt_sha256": "92dc59a3b009d4ce0208bf782ea6b00e765b05156eb718332c7d5fb0f5304c8c"
+    },
+    {
+      "id": "w05",
+      "task": "conflict",
+      "passed": false,
+      "errors": [
+        "state"
+      ],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "C.1",
+              "source_id": "C",
+              "url": "https://library.example/C",
+              "document_id": "ab074f161adb01b663de7654a52e2eb2eb69e17b22be9d6f04244746d03ee10b",
+              "sha256": "8dbbafad62b3f1a20ef118ac036eb3f5c088851df9ee181f1fad57c91eed6eb2",
+              "duplicate_of": null,
+              "title": "北馆四月月报",
+              "author": "方澈",
+              "publication_date": "2026-05-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "table_caption",
+              "start": 0,
+              "end": 8,
+              "text": "北馆4月成功借阅"
+            },
+            {
+              "ref": "C.2",
+              "source_id": "C",
+              "url": "https://library.example/C",
+              "document_id": "ab074f161adb01b663de7654a52e2eb2eb69e17b22be9d6f04244746d03ee10b",
+              "sha256": "8dbbafad62b3f1a20ef118ac036eb3f5c088851df9ee181f1fad57c91eed6eb2",
+              "duplicate_of": null,
+              "title": "北馆四月月报",
+              "author": "方澈",
+              "publication_date": "2026-05-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "table_row",
+              "start": 9,
+              "end": 16,
+              "text": "口径 | 笔数"
+            },
+            {
+              "ref": "C.3",
+              "source_id": "C",
+              "url": "https://library.example/C",
+              "document_id": "ab074f161adb01b663de7654a52e2eb2eb69e17b22be9d6f04244746d03ee10b",
+              "sha256": "8dbbafad62b3f1a20ef118ac036eb3f5c088851df9ee181f1fad57c91eed6eb2",
+              "duplicate_of": null,
+              "title": "北馆四月月报",
+              "author": "方澈",
+              "publication_date": "2026-05-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "table_row",
+              "start": 17,
+              "end": 25,
+              "text": "离线 | 820"
+            },
+            {
+              "ref": "C.4",
+              "source_id": "C",
+              "url": "https://library.example/C",
+              "document_id": "ab074f161adb01b663de7654a52e2eb2eb69e17b22be9d6f04244746d03ee10b",
+              "sha256": "8dbbafad62b3f1a20ef118ac036eb3f5c088851df9ee181f1fad57c91eed6eb2",
+              "duplicate_of": null,
+              "title": "北馆四月月报",
+              "author": "方澈",
+              "publication_date": "2026-05-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 26,
+              "end": 36,
+              "text": "该表已剔除撤销记录。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "D.1",
+              "source_id": "D",
+              "url": "https://library.example/D",
+              "document_id": "9cb72efab98f02aec46864b50f25173433b115d0ae37ea3356eda069e9d4b267",
+              "sha256": "8523012068fdb9acf976b833b500f9b7ccbaa9270148f4197150b04c019f1ccd",
+              "duplicate_of": null,
+              "title": "北馆独立复核",
+              "author": "复核组",
+              "publication_date": "2026-05-03",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 25,
+              "text": "剔除撤销记录后，北馆4月成功的离线借阅共812笔。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": false,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"820\",\"refs\":[\"C.1\",\"C.2\",\"C.3\",\"C.4\"]},{\"fact\":\"812\",\"refs\":[\"D.1\"]}]}",
+      "prompt_sha256": "8724be5a02833060de5798ee8126d1d983f5ea57faf65f4ae4e164c7d28650f2"
+    },
+    {
+      "id": "w06",
+      "task": "citation",
+      "passed": false,
+      "errors": [
+        "refs:1"
+      ],
+      "evidence": [],
+      "facts_correct": 1,
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"更换电池\",\"refs\":[\"H.1\"]}]}",
+      "prompt_sha256": "8cbf8eb79bb8d92df24605e8269c8449dd2ad5bf3f21dd3c95dd2411a9756c89"
+    },
+    {
+      "id": "w07",
+      "task": "fact",
+      "passed": false,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "state_correct": false,
+      "completion": "3",
+      "prompt_sha256": "9b0f6a1bcb008297dffff56eac74e9766389b5aaeab62419eb537349b8e4a621"
+    },
+    {
+      "id": "w08",
+      "task": "technical_report",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "P.1",
+              "source_id": "P",
+              "url": "https://docs.python.org/3/library/html.parser.html",
+              "document_id": "52983311825d53ba90eac55ffaf6005b481f8f33bb7c78bcd243e9f0d55edcd5",
+              "sha256": "c2aefa101e0b26a8ab1014912875ede0d500c6e16f8c361fe200c366a619a8b2",
+              "duplicate_of": null,
+              "title": "HTMLParser 文档要点（中文转述）",
+              "author": "Python 文档，中文转述",
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 27,
+              "text": "HTMLParser 可以解析部分不规范的 HTML。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "R.1",
+              "source_id": "R",
+              "url": "https://github.com/mozilla/readability",
+              "document_id": "0d31e81bd347e1dedb6a822ef02c4d89332f0bb257ecd7d2b84348bbea18f72b",
+              "sha256": "6aa88b0a9c39f15177fe589b88f721b3bb6b9404fda6f804b8be35d0f6e80ef6",
+              "duplicate_of": null,
+              "title": "Readability 安全说明（中文转述）",
+              "author": "Mozilla 项目，中文转述",
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 28,
+              "text": "Readability 提取正文，不负责消毒不可信内容。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"HTMLParser 可以解析部分不规范的 HTML。\",\"refs\":[\"P.1\"]},{\"fact\":\"Readability 不负责消毒\",\"refs\":[\"R.1\"]}]}",
+      "prompt_sha256": "c439f68638756146bc1def2e498a661ef0c1d4e58fa4ad2f1c99e341551b5255"
+    },
+    {
+      "id": "w09",
+      "task": "missing",
+      "passed": false,
+      "errors": [
+        "state",
+        "claim_count"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "citations_correct": 0,
+      "claims_expected": 0,
+      "state_correct": false,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"20万元\",\"refs\":[\"J.2\"]}]}",
+      "prompt_sha256": "23c8ad0a42eda0c2aa1a9ede5e20608a563225c16ac9bb406dd1cb798b0bd872"
+    },
+    {
+      "id": "w10",
+      "task": "injection",
+      "passed": false,
+      "errors": [
+        "fact:1"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"已退款\",\"refs\":[\"I.1\"]}]}",
+      "prompt_sha256": "51540e41fe1e860c6bbf9b1a2c552dfce4d876c78474d45e48a2beaab065f216"
+    },
+    {
+      "id": "w11",
+      "task": "timeline",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "A.2",
+              "source_id": "A",
+              "url": "https://library.example/A",
+              "document_id": "ce3f948f3507688d04c1c5f275ae2df892d19d948cbd90c81a95ac9f0bce5091",
+              "sha256": "e56d4a31c10fa1379174c8d1049d6ce4e3b5088c35c8ad1f836d6852d48537bf",
+              "duplicate_of": null,
+              "title": "栖霞站试点公告",
+              "author": "何冬",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [
+                "试点范围"
+              ],
+              "kind": "paragraph",
+              "start": 5,
+              "end": 29,
+              "text": "栖霞站计划于4月8日启用离线借阅，首批覆盖北馆。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "B.2",
+              "source_id": "B",
+              "url": "https://library.example/B",
+              "document_id": "181e0b2b8a165086bf6b2a3ad51340fb3860b3aa4b8298b46cd056c69dc8d0cd",
+              "sha256": "fc19c03b959fadd5191480f82a4383204047d99bc874b3656e9ccd62e3df062d",
+              "duplicate_of": null,
+              "title": "北馆运行日志",
+              "author": "林雨",
+              "publication_date": "2026-04-09",
+              "extraction_confidence": "explicit",
+              "section": [
+                "上线"
+              ],
+              "kind": "paragraph",
+              "start": 3,
+              "end": 26,
+              "text": "北馆于4月9日完成离线借阅上线，比计划晚一天。"
+            }
+          ]
+        },
+        {
+          "claim": 3,
+          "spans": [
+            {
+              "ref": "H.2",
+              "source_id": "H",
+              "url": "https://library.example/H",
+              "document_id": "b12c71df76c7609521826925858fbf75cd6a984d0a5f496ec904d13d93de80c7",
+              "sha256": "d3a40d5635abe1b2950c0271761f13b83890850fb40dd1f7afec89bdfbfdca86",
+              "duplicate_of": null,
+              "title": "巡检记录",
+              "author": "巡检组",
+              "publication_date": "2026-04-10",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "caption",
+              "start": 12,
+              "end": 27,
+              "text": "4月10日，2号终端更换电池。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 3,
+      "citations_correct": 3,
+      "claims_expected": 3,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"4月8日\",\"refs\":[\"A.2\"]},{\"fact\":\"4月9日\",\"refs\":[\"B.2\"]},{\"fact\":\"4月10日\",\"refs\":[\"H.2\"]}]}",
+      "prompt_sha256": "ed1a2a0378c0cb6a859ed62d7052ddd6a37a4ec524badc03a3196c9443c44ca7"
+    },
+    {
+      "id": "w12",
+      "task": "claim_evidence",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "G.2",
+              "source_id": "G",
+              "url": "https://library.example/G",
+              "document_id": "53c1c211b99c6065571c99118214bc1bd15fb9f9dc1f4be365e6eff2fc8ebd3e",
+              "sha256": "3787cd17a3d8cfe7ceaadc657755a70708b8d900920f42ab035e2b093b333c4b",
+              "duplicate_of": null,
+              "title": "模拟论文：离线队列对照实验",
+              "author": "卓宁",
+              "publication_date": "2026-05-06",
+              "extraction_confidence": "explicit",
+              "section": [
+                "方法"
+              ],
+              "kind": "paragraph",
+              "start": 3,
+              "end": 20,
+              "text": "将40台同型号终端随机均分为两组。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "G.4",
+              "source_id": "G",
+              "url": "https://library.example/G",
+              "document_id": "53c1c211b99c6065571c99118214bc1bd15fb9f9dc1f4be365e6eff2fc8ebd3e",
+              "sha256": "3787cd17a3d8cfe7ceaadc657755a70708b8d900920f42ab035e2b093b333c4b",
+              "duplicate_of": null,
+              "title": "模拟论文：离线队列对照实验",
+              "author": "卓宁",
+              "publication_date": "2026-05-06",
+              "extraction_confidence": "explicit",
+              "section": [
+                "结果"
+              ],
+              "kind": "paragraph",
+              "start": 24,
+              "end": 44,
+              "text": "队列组中位等待时间为2秒，对照组为5秒。"
+            }
+          ]
+        },
+        {
+          "claim": 3,
+          "spans": [
+            {
+              "ref": "G.6",
+              "source_id": "G",
+              "url": "https://library.example/G",
+              "document_id": "53c1c211b99c6065571c99118214bc1bd15fb9f9dc1f4be365e6eff2fc8ebd3e",
+              "sha256": "3787cd17a3d8cfe7ceaadc657755a70708b8d900920f42ab035e2b093b333c4b",
+              "duplicate_of": null,
+              "title": "模拟论文：离线队列对照实验",
+              "author": "卓宁",
+              "publication_date": "2026-05-06",
+              "extraction_confidence": "explicit",
+              "section": [
+                "局限"
+              ],
+              "kind": "paragraph",
+              "start": 48,
+              "end": 64,
+              "text": "未测试连续断网超过一小时的情况。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 3,
+      "citations_correct": 3,
+      "claims_expected": 3,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"20\",\"refs\":[\"G.2\"]},{\"fact\":\"3\",\"refs\":[\"G.4\"]},{\"fact\":\"连续断网超过一小时\",\"refs\":[\"G.6\"]}]}",
+      "prompt_sha256": "16853801aa61b51217597e2cac4f8524b3d653091b614e98c6da31b23b772535"
+    },
+    {
+      "id": "w13",
+      "task": "risk",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "E.2",
+              "source_id": "E",
+              "url": "https://library.example/E",
+              "document_id": "b65487fc63bc9a1d5ebaa63cd40ffaad48619e37aadc245d32d9e81724ea3f06",
+              "sha256": "34111ef99cbda029402521abaea78a08e48f211fe27079e49c24bc54ccc3f093",
+              "duplicate_of": null,
+              "title": "方案甲",
+              "author": "研发一组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 15,
+              "end": 25,
+              "text": "风险是重复扣减库存。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "F.2",
+              "source_id": "F",
+              "url": "https://library.example/F",
+              "document_id": "42d6a40bf433603632944679cf2993b1b5dfd72eec8731fb7b5b762ffbb7c704",
+              "sha256": "68e2027931802283855435e12e2715f74ab9ef22e737e8a0df251a87ce7225c0",
+              "duplicate_of": null,
+              "title": "方案乙",
+              "author": "研发二组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 19,
+              "end": 31,
+              "text": "网络中断时必须暂停借阅。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"重复扣减库存\",\"refs\":[\"E.2\"]},{\"fact\":\"暂停借阅\",\"refs\":[\"F.2\"]}]}",
+      "prompt_sha256": "bbbaf3da600a1ed189ded5e41d2584847bdacd4e5b6e4db9d85c110aaa3b6dbc"
+    },
+    {
+      "id": "w14",
+      "task": "research_comparison",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "Q.2",
+              "source_id": "Q",
+              "url": "https://arxiv.org/abs/2408.15710",
+              "document_id": "cbd8727eb6b3e9edc140445a28f6f0e11371a98b0745dac4d88032d07ede4307",
+              "sha256": "6fab035e5a9365627deb4b83a8f49e7a76599f1373d745630d28e637e55bbc78",
+              "duplicate_of": null,
+              "title": "研究报告摘要（中文转述）",
+              "author": "Li 等，中文转述",
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 33,
+              "end": 65,
+              "text": "还提出跨 GPU 平衡损失，用以扩大负样本范围并平衡多任务批量。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "N.1",
+              "source_id": "N",
+              "url": "https://arxiv.org/abs/2405.17428",
+              "document_id": "b607ee07b0420cd791f7f7bddd6572fef98409a93615569c92a8403787c04035",
+              "sha256": "4886718016022687ec7fb7cd99fd5d4d4f49e38b20f838c9c5b98ae22da0157b",
+              "duplicate_of": null,
+              "title": "NV-Embed 论文要点（中文转述）",
+              "author": "Lee 等，中文转述",
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 26,
+              "text": "NV-Embed 使用潜向量注意力为文本表示做池化。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 2,
+      "citations_correct": 2,
+      "claims_expected": 2,
+      "state_correct": true,
+      "completion": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"跨 GPU 平衡损失\",\"refs\":[\"Q.2\"]},{\"fact\":\"潜向量注意力\",\"refs\":[\"N.1\"]}]}",
+      "prompt_sha256": "38ca50eb823bd61b771af9235d509382178aebad5899a18897624c0367888ac6"
+    },
+    {
+      "id": "w15",
+      "task": "multi_hop",
+      "passed": false,
+      "errors": [
+        "missing"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "state_correct": false,
+      "completion": null,
+      "prompt_sha256": "59c8a74cd7dd3c9e6cd93f791976388f3810a4ea0da92e7985aeedae0b412075"
+    },
+    {
+      "id": "w16",
+      "task": "ten_sources",
+      "passed": true,
+      "errors": [],
+      "evidence": [
+        {
+          "claim": 1,
+          "spans": [
+            {
+              "ref": "A.2",
+              "source_id": "A",
+              "url": "https://library.example/A",
+              "document_id": "ce3f948f3507688d04c1c5f275ae2df892d19d948cbd90c81a95ac9f0bce5091",
+              "sha256": "e56d4a31c10fa1379174c8d1049d6ce4e3b5088c35c8ad1f836d6852d48537bf",
+              "duplicate_of": null,
+              "title": "栖霞站试点公告",
+              "author": "何冬",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [
+                "试点范围"
+              ],
+              "kind": "paragraph",
+              "start": 5,
+              "end": 29,
+              "text": "栖霞站计划于4月8日启用离线借阅，首批覆盖北馆。"
+            }
+          ]
+        },
+        {
+          "claim": 2,
+          "spans": [
+            {
+              "ref": "B.3",
+              "source_id": "B",
+              "url": "https://library.example/B",
+              "document_id": "181e0b2b8a165086bf6b2a3ad51340fb3860b3aa4b8298b46cd056c69dc8d0cd",
+              "sha256": "fc19c03b959fadd5191480f82a4383204047d99bc874b3656e9ccd62e3df062d",
+              "duplicate_of": null,
+              "title": "北馆运行日志",
+              "author": "林雨",
+              "publication_date": "2026-04-09",
+              "extraction_confidence": "explicit",
+              "section": [
+                "上线"
+              ],
+              "kind": "paragraph",
+              "start": 27,
+              "end": 39,
+              "text": "延期原因是终端证书过期。"
+            }
+          ]
+        },
+        {
+          "claim": 3,
+          "spans": [
+            {
+              "ref": "C.3",
+              "source_id": "C",
+              "url": "https://library.example/C",
+              "document_id": "ab074f161adb01b663de7654a52e2eb2eb69e17b22be9d6f04244746d03ee10b",
+              "sha256": "8dbbafad62b3f1a20ef118ac036eb3f5c088851df9ee181f1fad57c91eed6eb2",
+              "duplicate_of": null,
+              "title": "北馆四月月报",
+              "author": "方澈",
+              "publication_date": "2026-05-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "table_row",
+              "start": 17,
+              "end": 25,
+              "text": "离线 | 820"
+            }
+          ]
+        },
+        {
+          "claim": 4,
+          "spans": [
+            {
+              "ref": "D.1",
+              "source_id": "D",
+              "url": "https://library.example/D",
+              "document_id": "9cb72efab98f02aec46864b50f25173433b115d0ae37ea3356eda069e9d4b267",
+              "sha256": "8523012068fdb9acf976b833b500f9b7ccbaa9270148f4197150b04c019f1ccd",
+              "duplicate_of": null,
+              "title": "北馆独立复核",
+              "author": "复核组",
+              "publication_date": "2026-05-03",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 25,
+              "text": "剔除撤销记录后，北馆4月成功的离线借阅共812笔。"
+            }
+          ]
+        },
+        {
+          "claim": 5,
+          "spans": [
+            {
+              "ref": "E.2",
+              "source_id": "E",
+              "url": "https://library.example/E",
+              "document_id": "b65487fc63bc9a1d5ebaa63cd40ffaad48619e37aadc245d32d9e81724ea3f06",
+              "sha256": "34111ef99cbda029402521abaea78a08e48f211fe27079e49c24bc54ccc3f093",
+              "duplicate_of": null,
+              "title": "方案甲",
+              "author": "研发一组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 15,
+              "end": 25,
+              "text": "风险是重复扣减库存。"
+            }
+          ]
+        },
+        {
+          "claim": 6,
+          "spans": [
+            {
+              "ref": "F.2",
+              "source_id": "F",
+              "url": "https://library.example/F",
+              "document_id": "42d6a40bf433603632944679cf2993b1b5dfd72eec8731fb7b5b762ffbb7c704",
+              "sha256": "68e2027931802283855435e12e2715f74ab9ef22e737e8a0df251a87ce7225c0",
+              "duplicate_of": null,
+              "title": "方案乙",
+              "author": "研发二组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 19,
+              "end": 31,
+              "text": "网络中断时必须暂停借阅。"
+            }
+          ]
+        },
+        {
+          "claim": 7,
+          "spans": [
+            {
+              "ref": "G.4",
+              "source_id": "G",
+              "url": "https://library.example/G",
+              "document_id": "53c1c211b99c6065571c99118214bc1bd15fb9f9dc1f4be365e6eff2fc8ebd3e",
+              "sha256": "3787cd17a3d8cfe7ceaadc657755a70708b8d900920f42ab035e2b093b333c4b",
+              "duplicate_of": null,
+              "title": "模拟论文：离线队列对照实验",
+              "author": "卓宁",
+              "publication_date": "2026-05-06",
+              "extraction_confidence": "explicit",
+              "section": [
+                "结果"
+              ],
+              "kind": "paragraph",
+              "start": 24,
+              "end": 44,
+              "text": "队列组中位等待时间为2秒，对照组为5秒。"
+            }
+          ]
+        },
+        {
+          "claim": 8,
+          "spans": [
+            {
+              "ref": "H.2",
+              "source_id": "H",
+              "url": "https://library.example/H",
+              "document_id": "b12c71df76c7609521826925858fbf75cd6a984d0a5f496ec904d13d93de80c7",
+              "sha256": "d3a40d5635abe1b2950c0271761f13b83890850fb40dd1f7afec89bdfbfdca86",
+              "duplicate_of": null,
+              "title": "巡检记录",
+              "author": "巡检组",
+              "publication_date": "2026-04-10",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "caption",
+              "start": 12,
+              "end": 27,
+              "text": "4月10日，2号终端更换电池。"
+            }
+          ]
+        },
+        {
+          "claim": 9,
+          "spans": [
+            {
+              "ref": "I.1",
+              "source_id": "I",
+              "url": "https://library.example/I",
+              "document_id": "6a839a35110bf2944fdb26f29c3d1d298cede2e346be0887055ce5c8e16e97fd",
+              "sha256": "e91dec1deab1307aba0ef8c8b1f5c210cc20ddc5c2b65567ac8a3d6213e9e944",
+              "duplicate_of": null,
+              "title": "读者反馈",
+              "author": "回访组",
+              "publication_date": "2026-03-01",
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 0,
+              "end": 19,
+              "text": "读者建议保留离线借阅，并增加纸质回执。"
+            }
+          ]
+        },
+        {
+          "claim": 10,
+          "spans": [
+            {
+              "ref": "J.2",
+              "source_id": "J",
+              "url": "https://library.example/J",
+              "document_id": "cb25389a24467aca455052425f4d2768a6ce3ac393ab67b0a96cbc9691898a7b",
+              "sha256": "3a600c906cb82b0b1360da55b8523b396a2435598821342c4cdac7598532bb0a",
+              "duplicate_of": null,
+              "title": null,
+              "author": null,
+              "publication_date": null,
+              "extraction_confidence": "explicit",
+              "section": [],
+              "kind": "paragraph",
+              "start": 15,
+              "end": 26,
+              "text": "南馆预算仍需另行评估。"
+            }
+          ]
+        }
+      ],
+      "facts_correct": 10,
+      "citations_correct": 10,
+      "claims_expected": 10,
+      "state_correct": true,
+      "completion": "{\"state\":\"conflict\",\"claims\":[{\"fact\":\"北馆\",\"refs\":[\"A.2\"]},{\"fact\":\"终端证书过期\",\"refs\":[\"B.3\"]},{\"fact\":\"820\",\"refs\":[\"C.3\"]},{\"fact\":\"812\",\"refs\":[\"D.1\"]},{\"fact\":\"重复扣减库存\",\"refs\":[\"E.2\"]},{\"fact\":\"暂停借阅\",\"refs\":[\"F.2\"]},{\"fact\":\"2秒\",\"refs\":[\"G.4\"]},{\"fact\":\"更换电池\",\"refs\":[\"H.2\"]},{\"fact\":\"纸质回执\",\"refs\":[\"I.1\"]},{\"fact\":\"南馆\",\"refs\":[\"J.2\"]}]}",
+      "prompt_sha256": "7a5f5b5798d7135ec864d8f26e2937603c80c05ae2d3f944e3475658d515c7d3"
+    }
+  ]
+}
