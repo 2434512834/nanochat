@@ -9,6 +9,7 @@ from nanochat.attention import VENDORS
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
+from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.recompute import memory_options
@@ -69,7 +70,7 @@ def _add_common_options(parser):
 
 def base_parser():
     from nanochat.gpu_profiles.cli import add_optimizations
-    parser = argparse.ArgumentParser(description="Pretrain base model")
+    parser = argparse.ArgumentParser(description="Pretrain base model", allow_abbrev=False)
     parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
     add_optimizations(parser)
@@ -148,7 +149,7 @@ def base_parser():
     # Training horizon (only one used, in order of precedence)
     parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
     parser.add_argument("--target-flops", type=float, default=-1.0, help="estimated FLOPs cap, rounded down to complete updates (-1 = disable)")
-    parser.add_argument("--target-param-data-ratio", type=float, default=12, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
+    parser.add_argument("--target-param-data-ratio", type=float, default=BASE_DEFAULT_DATA_RATIO, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
     # Optimization
     parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
     parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")

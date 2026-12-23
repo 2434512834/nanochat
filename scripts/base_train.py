@@ -67,7 +67,8 @@ from nanochat.checkpoint_manager import (
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow, training_snapshot
 from nanochat.training_config import (
-    BASE_REFERENCE_BATCH_SIZE, accumulation_plan, base_batch_lr_scale, flops_budget_steps, head_layout,
+    BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, accumulation_plan, align_base_batch_size,
+    base_batch_lr_scale, flops_budget_steps, head_layout,
     validate_distributed_launch,
 )
 from nanochat.cooperative_stop import (
@@ -86,7 +87,7 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
-from nanochat.training_routes.decay import decay_fraction
+from nanochat.training_routes.decay import base_lr_multiplier
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
 from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
 from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, validate_mode
@@ -260,6 +261,7 @@ gpu_peaks = None
 gpu_peak_flops = None
 
 resuming = args.resume_from_step != -1
+saved_schedule = None
 if not resuming and args.num_iterations > 0 and args.target_flops > 0:
     parser.error("Choose either --num-iterations or --target-flops for a fresh run")
 timing_mode = "resume" if resuming else "fresh"
@@ -562,22 +564,27 @@ def get_scaling_params(m):
 
 def resolve_training_batch(m):
     scaling_params = get_scaling_params(m)
-    target_tokens = int(args.target_param_data_ratio * scaling_params)
+    ratio = args.target_param_data_ratio
+    target_tokens = int(ratio * scaling_params) if ratio > 0 else None
     # The scaling reference must satisfy Smear's minimum width even when the
     # requested model reaches it by using more layers with a smaller aspect ratio.
     reference_width = math.ceil(12 * args.aspect_ratio / args.head_dim) * args.head_dim
     reference_aspect = args.aspect_ratio if reference_width >= 24 else 2
     d12_ref = build_model_meta(12, "mha", aspect_ratio=reference_aspect)
-    d_ref = args.target_param_data_ratio * get_scaling_params(d12_ref)
+    reference_params = get_scaling_params(d12_ref)
+    d_ref = (ratio if ratio > 0 else BASE_DEFAULT_DATA_RATIO) * reference_params
     b_ref = BASE_REFERENCE_BATCH_SIZE
     batch_size = args.total_batch_size
-    if target_tokens == 0:
+    if target_tokens == 0 and args.num_iterations == -1 and args.target_flops == -1:
         parser.error("--target-param-data-ratio gives zero target tokens; increase the ratio")
     if batch_size == -1:
         # Power Lines scaling, rounded to the nearest power of two.
-        batch_size_ratio = target_tokens / d_ref
+        batch_size_ratio = target_tokens / d_ref if target_tokens else scaling_params / reference_params
         predicted_batch_size = b_ref * batch_size_ratio ** 0.383
+        auto_microbatch = not resuming and not distributed and not cli_supplied("device_batch_size")
+        microbatch_tokens = args.max_seq_len * ddp_world_size * (1 if auto_microbatch else args.device_batch_size)
         batch_size = 2 ** round(math.log2(predicted_batch_size))
+        batch_size = align_base_batch_size(batch_size, microbatch_tokens)
         print0(f"Auto-computed optimal batch size: {batch_size:,} tokens")
     if not resuming and not distributed and not cli_supplied("device_batch_size"):
         args.device_batch_size = memory.select_microbatch(
@@ -914,7 +921,17 @@ if batch_lr_scale != 1.0:
 # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
 # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
-weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+legacy_schedule = resuming and not (saved_schedule or {}).get("lr_update_endpoint", False)
+planned_train_tokens = total_batch_size * num_iterations
+saved_weight_decay = (saved_schedule or {}).get("weight_decay_scaled")
+if saved_weight_decay is not None:
+    weight_decay_scaled = saved_weight_decay
+else:
+    # Older checkpoints without a stored coefficient used the ratio-derived horizon.
+    decay_tokens = target_tokens if legacy_schedule and target_tokens is not None else planned_train_tokens
+    if legacy_schedule and target_tokens is None:
+        decay_tokens = BASE_DEFAULT_DATA_RATIO * num_scaling_params
+    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / decay_tokens)
 if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
@@ -1102,7 +1119,7 @@ if args.exposure_audit_dir:
 
 # The horizon was resolved from model shapes before allocating fresh weights.
 print0(f"{horizon_label}: {num_iterations:,}")
-total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
+total_tokens = planned_train_tokens
 print0(f"Total number of training tokens: {total_tokens:,}")
 print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num_scaling_params:.2f}") # e.g. Chinchilla was ~20
 print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
@@ -1112,15 +1129,10 @@ def get_lr_multiplier(it):
     if args.lr_phases:
         from scripts.training_cli import phase_multiplier
         return phase_multiplier(args.lr_phases, it, num_iterations)
-    warmup_iters = args.warmup_steps
-    warmdown_iters = round(args.warmdown_ratio * num_iterations)
-    if it < warmup_iters:
-        return (it + 1) / warmup_iters
-    elif it <= num_iterations - warmdown_iters:
-        return 1.0
-    else:
-        progress = decay_fraction(args.lr_decay, (num_iterations - it) / warmdown_iters)
-        return progress * 1.0 + (1 - progress) * args.final_lr_frac
+    return base_lr_multiplier(
+        it, num_iterations, args.warmup_steps, args.warmdown_ratio,
+        args.final_lr_frac, args.lr_decay, legacy=legacy_schedule,
+    )
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
@@ -1579,6 +1591,7 @@ while True:
                     "warmup_steps": args.warmup_steps,
                     "warmdown_ratio": args.warmdown_ratio,
                     "final_lr_frac": args.final_lr_frac,
+                    "lr_update_endpoint": not legacy_schedule,
                     "weight_decay_scaled": weight_decay_scaled,
                     "model_seed": args.model_seed,
                     "data_shuffle_seed": args.data_shuffle_seed,

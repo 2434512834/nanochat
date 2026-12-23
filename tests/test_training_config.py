@@ -3,8 +3,44 @@
 import pytest
 
 from nanochat.training_config import (
-    accumulation_plan, head_layout, validate_distributed_launch, validate_sft_context_length,
+    accumulation_plan, align_base_batch_size, head_layout, validate_distributed_launch,
+    validate_sft_context_length,
 )
+from nanochat.training_routes.decay import base_lr_multiplier
+
+
+@pytest.mark.parametrize("estimate, microbatch_tokens, expected", [
+    (524288, 3072, 525312),
+    (524288, 98304, 491520),
+    (1024, 3072, 3072),
+    (524288, 65536, 524288),
+])
+def test_base_auto_batch_aligns_to_whole_global_microbatches(estimate, microbatch_tokens, expected):
+    assert align_base_batch_size(estimate, microbatch_tokens) == expected
+
+
+@pytest.mark.parametrize("decay", ["linear", "cosine", "sqrt"])
+@pytest.mark.parametrize("steps, warmup_steps", [(1, 40), (2, 40), (10, 40), (10, 0), (100, 4)])
+def test_base_lr_reaches_final_fraction_on_last_update(decay, steps, warmup_steps):
+    curve = [base_lr_multiplier(step, steps, warmup_steps, 0.65, 0.05, decay)
+             for step in range(steps)]
+    assert curve[-1] == 0.05
+    if steps > 1:
+        assert max(curve) == 1.0
+
+
+def test_base_lr_legacy_and_no_warmdown():
+    assert base_lr_multiplier(9, 10, 0, 0.65, 0.05, "linear", legacy=True) == pytest.approx(0.2083333333)
+    assert base_lr_multiplier(9, 10, 40, 0, 0.05, "linear") == 1.0
+
+
+def test_base_parser_rejects_abbreviated_resume_options(capsys):
+    from scripts.training_cli import base_parser
+
+    with pytest.raises(SystemExit) as error:
+        base_parser().parse_args(["--resume-from-step=1", "--matrix-l=0.01"])
+    assert error.value.code == 2
+    assert "unrecognized arguments: --matrix-l=0.01" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -75,6 +111,8 @@ def test_sft_context_can_be_shorter_than_checkpoint_capacity():
     (["--max-seq-len=1", "--device-batch-size=1", "--total-batch-size=1"],
      "--max-seq-len must be at least 2"),
     (["--max-seq-len=8", "--device-batch-size=1", "--total-batch-size=8", "--target-flops=1"],
+     "yields zero optimizer steps"),
+    (["--max-seq-len=3072", "--device-batch-size=1", "--target-flops=1"],
      "yields zero optimizer steps"),
     (["--max-seq-len=8", "--device-batch-size=1", "--total-batch-size=8",
       "--target-param-data-ratio=0.000001"],

@@ -2,6 +2,12 @@
 
 DEFAULT_VOCAB_SIZE = 32_768
 BASE_REFERENCE_BATCH_SIZE = 2**19
+BASE_DEFAULT_DATA_RATIO = 12
+
+
+def align_base_batch_size(batch_size: int, microbatch_tokens: int) -> int:
+    """Round the automatic batch to the nearest positive whole microbatch."""
+    return max(1, (batch_size + microbatch_tokens // 2) // microbatch_tokens) * microbatch_tokens
 
 
 def flops_budget_steps(target_flops, flops_per_token, total_batch_size):

@@ -209,7 +209,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     ]
 
     if cache_mib:
-        args.append(f"--row-group-cache-mib={cache_mib}")
+        args.extend([f"--row-group-cache-mib={cache_mib}", "--target-param-data-ratio=-1"])
     from nanochat.prefetch import SUPPORTED
     if SUPPORTED and cache_mib:
         args.append("--prefetch")
@@ -221,6 +221,18 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     assert first_metadata["checkpoint_saved_wall_time"] > 0
     assert first_metadata["optimization_run"]["status"] == "signal_stopped"
     assert first_metadata["training_schedule"]["num_iterations"] == 2
+    assert first_metadata["training_schedule"]["lr_update_endpoint"] is True
+    from scripts.model_scale import preview_model
+    from scripts.training_cli import base_parser
+    from nanochat.training_config import BASE_REFERENCE_BATCH_SIZE
+
+    reference_args = base_parser().parse_args(args)
+    reference_args.depth = 12
+    reference_model = preview_model(reference_args, first_metadata["model_config"]["vocab_size"], "float32")
+    counts = reference_model.num_scaling_params()
+    reference_tokens = 12 * (counts["transformer_matrices"] + counts["lm_head"])
+    expected_decay = 0.28 * (8 / BASE_REFERENCE_BATCH_SIZE) ** 0.5 * reference_tokens / 16
+    assert first_metadata["training_schedule"]["weight_decay_scaled"] == pytest.approx(expected_decay)
     assert first_metadata["training_policy"]["max_grad_norm"] == 0.1
     report = first_metadata["training_policy"]["attention_preflight"]
     assert report["training_backend"] == "sdpa" and report["status"] == "not_applicable"
@@ -250,6 +262,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     final_metadata = json.loads((checkpoint_dir / "meta_000002.json").read_text(encoding="utf-8"))
     assert final_metadata["optimization_run"]["status"] == "complete"
     assert final_metadata["training_schedule"]["num_iterations"] == 2
+    assert final_metadata["training_schedule"] == first_metadata["training_schedule"]
     assert final_metadata["training_policy"]["max_grad_norm"] == 0.1
     final_identity = final_metadata["run_identity"]
     assert final_identity["run_id"] == first_identity["run_id"]
@@ -265,6 +278,8 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
         checkpoint_dir, 2, torch.device("cpu"), load_optimizer=True,
     )
     assert final_optimizer is not None
+    for group in final_optimizer["param_groups"]:
+        assert group["lr"] == group["initial_lr"] * 0.05
     assert final_meta["checkpoint_file_integrity"] == "sha256_model_and_optimizer"
 
     # The uninterrupted reference has the same N=2 schedule, seed, data and

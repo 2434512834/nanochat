@@ -1,5 +1,7 @@
 # P1 分块损失初测
 
+BF16 长序列额外配对实测，序列 2048、microbatch 2、每步 4096 token、120 步去掉前 20 步，其余沿用 P0。无分块为 188,870 tokens/s，峰值 allocated/reserved 为 476.29/572.00 MiB。512 token 分块为 179,863 tokens/s，峰值 318.02/412.00 MiB。两项峰值分别降低 33.23% 和 27.97%，吞吐为基线的 95.23%，本轮未通过 98% 门槛。两边正常退出并发布最终 checkpoint。日志 `outputs/p1-context2048-0.n40eMG/train.log` 和 `outputs/p1-context2048-512.kMoZVy/train.log`。
+
 Apple CCE 完整训练试验入口为 `scripts/p1_cce_train.py`。BF16 使用 P0 图配置时第 3 步 CUDA Graph capture 失败，日志 `outputs/p1-cce-bf16.Gto2sE/train.log`。随后显式关闭 CUDA Graph、projection compile、RMSNorm compile 做配对，两边均完成 120 步。原生为 43,280 tokens/s（100 步）、136.62 / 166.00 MiB，Apple CCE 为 30,504 tokens/s（95 步）、139.17 / 198.00 MiB。Apple CCE 吞吐约为对照的 70.48%，两项峰值均增加。日志 `outputs/p1-nograph-base_train.yWl5l4/train.log` 与 `outputs/p1-nograph-p1_cce_train.wDFXW3/train.log`。此入口为实验用，未纳入正式配置。FP16 完整实验、BPB 与续训仍为 NOT RUN。
 
 Apple CCE 25.1.1 算子微基准已完成，脚本 `scripts/p1_cce_probe.py`，日志 `outputs/p1-cce-probe.log`。P0 的 LM Head 形状，固定随机输入，每轮 10 次预热和 100 次前向与反向，原生、Apple、Apple、原生顺序串行测量。BF16 原生 0.617 / 0.673 ms，Apple 3.204 / 1.310 ms。FP16 原生 0.752 / 1.284 ms，Apple 2.404 / 1.776 ms。两种精度的峰值 allocated 相对步前增量均从原生 28.01 MiB 降至 Apple 12.25 MiB。该结果限于损失算子；完整训练吞吐与显存仍为 NOT RUN，不能据此判定通过 P1。
