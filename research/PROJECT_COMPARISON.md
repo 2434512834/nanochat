@@ -14,9 +14,9 @@
 |[008 TorchTitan](projects/008.md)|F|实现或配置定位|train.py 解析配置并交给 Trainer，入口层负责失败报告。单独核验配置快照及实际 Trainer 后再评估并行切分。|
 |[009 OLMo / OLMo-core](projects/009.md)|F|实现或配置定位|示例按实验配置组建 trainer，状态含全局步和数据进度。评估回调异常时能否保存完整训练事务。|
 |[010 nanotron](projects/010.md)|C|实现或配置定位|run_train 按阶段与数据目录传递已消耗样本和 token。建议为 MID 跨阶段重用同一语料增加逐来源累计消费账本。|
-|[011 Cerebras-GPT](projects/011.md)|D|实现或配置定位|Cerebras modelzoo 的 GPT2ModelConfig 与 Trainer 分工清晰，属于框架旁证。CS 系列硬件路径不进入 CUDA 单卡。|
-|[012 BLOOM](projects/012.md)|D|实现或配置定位|BigScience 的 Megatron 分支把流水线取批、损失与前向拆开。保留对齐掩码的测试，不采用流水线并行。|
-|[013 Pythia](projects/013.md)|F|实现或配置定位|Pythia 发布库含分片校验工具。训练主体需查 GPT-NeoX 与具体配置。建议用检查点序列研究中文能力拐点。|
+|[011 Cerebras-GPT](projects/011.md)|D|实现或配置定位|核对了 Cerebras-GPT 论文和现行 GPT2 实现。保留训练位置、监督标签与计算量分账，CS 硬件路径不进入 CUDA 单卡。|
+|[012 BLOOM](projects/012.md)|D|实现或配置定位|区分 BLOOM 实际训练量与调度预算。对齐 EOD 输入掩码和本地 BOS 目标掩码，保留本地整窗归一，暂不迁移流水线并行。|
+|[013 Pythia](projects/013.md)|A|实现或配置定位|已在本机 A1 同一轨迹第 2、4 步执行固定题面复测。两步均未通过短抄写，暂不能判断长程退化或能力拐点。A 限于对照方法。|
 |[014 OpenLM](projects/014.md)|F|实现或配置定位|main 负责分块读数和检查点，train_one_epoch 管理反传。比较跨文件恢复时有无少读或重复计数。|
 |[015 LLM Foundry](projects/015.md)|F|实现或配置定位|train_from_yaml 进入配置校验与训练。对照本地计划，优先复查配置覆盖后的最终值。|
 |[016 DeepSpeed](projects/016.md)|D|实现或配置定位|DeepSpeedEngine 包装 backward 与 step。单卡无 ZeRO 分片收益证据，保留显式优化器审计。|

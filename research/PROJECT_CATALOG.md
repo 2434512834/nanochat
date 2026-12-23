@@ -14,9 +14,9 @@
 |8|[TorchTitan](projects/008.md)|训练框架|[pytorch/torchtitan](https://github.com/pytorch/torchtitan)|复核|
 |9|[OLMo / OLMo-core](projects/009.md)|训练框架|[allenai/Olmo-core](https://github.com/allenai/Olmo-core)|复核|
 |10|[nanotron](projects/010.md)|训练框架|[huggingface/nanotron](https://github.com/huggingface/nanotron)|复核|
-|11|[Cerebras-GPT](projects/011.md)|版本与开放范围|[Cerebras/modelzoo](https://github.com/Cerebras/modelzoo)|初筛|
-|12|[BLOOM](projects/012.md)|预训练与模型|[bigscience-workshop/Megatron-DeepSpeed](https://github.com/bigscience-workshop/Megatron-DeepSpeed)|初筛|
-|13|[Pythia](projects/013.md)|数据与配方|[EleutherAI/pythia](https://github.com/EleutherAI/pythia)|初筛|
+|11|[Cerebras-GPT](projects/011.md)|版本与开放范围|[Cerebras/modelzoo](https://github.com/Cerebras/modelzoo)|复核|
+|12|[BLOOM](projects/012.md)|预训练与模型|[bigscience-workshop/Megatron-DeepSpeed](https://github.com/bigscience-workshop/Megatron-DeepSpeed)|复核|
+|13|[Pythia](projects/013.md)|数据与配方|[EleutherAI/pythia](https://github.com/EleutherAI/pythia)|复核|
 |14|[OpenLM](projects/014.md)|训练框架|[mlfoundations/open_lm](https://github.com/mlfoundations/open_lm)|初筛|
 |15|[LLM Foundry](projects/015.md)|训练框架|[mosaicml/llm-foundry](https://github.com/mosaicml/llm-foundry)|初筛|
 |16|[DeepSpeed](projects/016.md)|训练框架|[deepspeedai/DeepSpeed](https://github.com/deepspeedai/DeepSpeed)|初筛|
