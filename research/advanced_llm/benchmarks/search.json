@@ -1,0 +1,110 @@
+[
+  {
+    "cache": {
+      "cursor": 512,
+      "kv_bytes": 524288,
+      "max_abs": 0.0,
+      "smear_bytes": 256,
+      "state_bytes": 0,
+      "top1_equal": true
+    },
+    "checkpoint": "70cace6005724444925368fec88fdf84cf3afc2943a82579df93192a90867b79",
+    "dev_ce": 9.39320357489359,
+    "median_tps": 186.80751440059473,
+    "name": "trial-001",
+    "parameters": {
+      "active_per_token_upper": 4128802,
+      "dense_flops_estimate_per_token": 17891472,
+      "linear_flops_per_token": 14745744,
+      "total": 4128802
+    },
+    "scores": {
+      "zh": {
+        "correct": 0,
+        "errors": 0,
+        "total": 15
+      }
+    }
+  },
+  {
+    "cache": {
+      "cursor": 512,
+      "kv_bytes": 524288,
+      "max_abs": 0.0,
+      "smear_bytes": 256,
+      "state_bytes": 0,
+      "top1_equal": true
+    },
+    "checkpoint": "fbe6a749d0a180948d0162cd76b9ccd1db2b245300b6e4ace87bc39281be6586",
+    "dev_ce": 9.393245141149224,
+    "median_tps": 184.44144934484905,
+    "name": "trial-000",
+    "parameters": {
+      "active_per_token_upper": 4128802,
+      "dense_flops_estimate_per_token": 17891472,
+      "linear_flops_per_token": 14745744,
+      "total": 4128802
+    },
+    "scores": {
+      "zh": {
+        "correct": 0,
+        "errors": 0,
+        "total": 15
+      }
+    }
+  },
+  {
+    "cache": {
+      "cursor": 512,
+      "kv_bytes": 262144,
+      "max_abs": 0.0,
+      "smear_bytes": 256,
+      "state_bytes": 37376,
+      "top1_equal": true
+    },
+    "checkpoint": "7571db75f6eb0fa2a95ddd904323c6e0ad0f9d63ebbc9a62f3133f0c43e4c997",
+    "dev_ce": 9.397256040310467,
+    "median_tps": 184.3971168861748,
+    "name": "trial-003",
+    "parameters": {
+      "active_per_token_upper": 4199458,
+      "dense_flops_estimate_per_token": null,
+      "linear_flops_per_token": 15151248,
+      "total": 4199458
+    },
+    "scores": {
+      "zh": {
+        "correct": 0,
+        "errors": 0,
+        "total": 15
+      }
+    }
+  },
+  {
+    "cache": {
+      "cursor": 512,
+      "kv_bytes": 262144,
+      "max_abs": 0.0,
+      "smear_bytes": 256,
+      "state_bytes": 37376,
+      "top1_equal": true
+    },
+    "checkpoint": "931c89fb6a1b6cd7010648fac49bbc8eae9e164cdfe7decc2f47ef0a53ef4844",
+    "dev_ce": 9.397570476808964,
+    "median_tps": 179.8825162750565,
+    "name": "trial-002",
+    "parameters": {
+      "active_per_token_upper": 4199458,
+      "dense_flops_estimate_per_token": null,
+      "linear_flops_per_token": 15151248,
+      "total": 4199458
+    },
+    "scores": {
+      "zh": {
+        "correct": 0,
+        "errors": 0,
+        "total": 15
+      }
+    }
+  }
+]

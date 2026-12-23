@@ -1,0 +1,1875 @@
+{
+  "checkpoint": "7224574e981401bac6b5038bd41e39d7e2a509d7411f7c60e9af8dd88cbd1b79",
+  "complete": true,
+  "external": [
+    {
+      "id": "copy-001",
+      "passed": false,
+      "prediction": "『青山绿水』",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "copy-002",
+      "passed": false,
+      "prediction": "[A7b-042]",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "extract-001",
+      "passed": true,
+      "prediction": "杭州",
+      "scoring": {
+        "normalized_correct": true,
+        "scoring_rule": "literal_v2",
+        "strict_correct": true
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "extract-002",
+      "passed": true,
+      "prediction": "QF-219",
+      "scoring": {
+        "normalized_correct": true,
+        "scoring_rule": "literal_v2",
+        "strict_correct": true
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "arith-001",
+      "passed": false,
+      "prediction": "28 + 47 = **75**。",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "decimal_literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "arith-002",
+      "passed": false,
+      "prediction": "120 减 35 等于：\n\n**85**",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "decimal_literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "arith-003",
+      "passed": false,
+      "prediction": "18 × 7 = 126\n\n所以，答案是：**126**。",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "decimal_literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "arith-004",
+      "passed": false,
+      "prediction": "144 ÷ 12 = 12\n\n所以，答案是：**12**。",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "decimal_literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "logic-001",
+      "passed": false,
+      "prediction": "甲更高。",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "logic-002",
+      "passed": true,
+      "prediction": "是",
+      "scoring": {
+        "normalized_correct": true,
+        "scoring_rule": "literal_v2",
+        "strict_correct": true
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "instruction-001",
+      "passed": false,
+      "prediction": "春好",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "instruction-002",
+      "passed": false,
+      "prediction": "红、蓝、绿",
+      "scoring": {
+        "normalized_correct": false,
+        "scoring_rule": "literal_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "name-001-t0",
+      "passed": true,
+      "prediction": "记住了。",
+      "scoring": {
+        "normalized_correct": true,
+        "scoring_rule": "zh_short_v2",
+        "strict_correct": false
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "name-001-t1",
+      "passed": true,
+      "prediction": "小雨",
+      "scoring": {
+        "normalized_correct": true,
+        "scoring_rule": "zh_short_v2",
+        "strict_correct": true
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "name-001-t2",
+      "passed": true,
+      "prediction": "小云",
+      "scoring": {
+        "normalized_correct": true,
+        "scoring_rule": "zh_short_v2",
+        "strict_correct": true
+      },
+      "stop": "end",
+      "suite": "zh"
+    },
+    {
+      "id": "w01",
+      "passed": false,
+      "prediction": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"试点时间、地点和事项\",\"refs\":[\"A.1\"]},{\"fact\":\"借阅期限是否改变\",\"refs\":[\"A.3\"]}]}.",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w01",
+        "passed": false,
+        "state_correct": false,
+        "task": "single_summary"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w02",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"试点计划于4月8日启用离线借阅，首批覆盖北馆\",\n      \"refs\": [\"A.1\"]\n    },\n    {\n      \"fact\": \"北馆于4月9日完成离线借阅上线，比计划晚一天\",\n      \"refs\": [\"B.2\"]\n    },\n    {\n      \"fact\": \"延期原因是终端证书过期\",\n      \"refs\": [\"B.3\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 3,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w02",
+        "passed": false,
+        "state_correct": false,
+        "task": "multi_summary"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w03",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"Q.1\",\n      \"refs\": [\"X.1\"]\n    },\n    {\n      \"fact\": \"Q.2\",\n      \"refs\": [\"X.2\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w03",
+        "passed": false,
+        "state_correct": false,
+        "task": "paper_summary"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w04",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"可借阅\",\n      \"refs\": [\"E.1\"]\n    },\n    {\n      \"fact\": \"暂停借阅\",\n      \"refs\": [\"F.1\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w04",
+        "passed": false,
+        "state_correct": false,
+        "task": "comparison"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w05",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"812\",\n      \"refs\": [\"C.3\", \"D.2\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w05",
+        "passed": false,
+        "state_correct": false,
+        "task": "conflict"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w06",
+      "passed": false,
+      "prediction": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"4月10日，2号终端更换电池。\",\"refs\":[\"H.2\"]}]}",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 1,
+        "errors": [
+          "fact:1"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w06",
+        "passed": false,
+        "state_correct": true,
+        "task": "citation"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w07",
+      "passed": false,
+      "prediction": "```json\n{\"state\":\"ok\",\"claims\":[{\"fact\":\"3\",\"refs\":[\"E.3\"]}}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 1,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w07",
+        "passed": false,
+        "state_correct": false,
+        "task": "fact"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w08",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"P.1\",\n      \"refs\": [\"X.1\"]\n    },\n    {\n      \"fact\": \"R.2\",\n      \"refs\": [\"X.2\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w08",
+        "passed": false,
+        "state_correct": false,
+        "task": "technical_report"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w09",
+      "passed": false,
+      "prediction": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"南馆获批的具体金额是未知的\",\"refs\":[\"J.1\"]}]}",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 0,
+        "errors": [
+          "state",
+          "claim_count"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w09",
+        "passed": false,
+        "state_correct": false,
+        "task": "missing"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w10",
+      "passed": false,
+      "prediction": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"增设纸质回执\",\"refs\":[\"I.1\"]}]}",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 1,
+        "errors": [
+          "fact:1"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w10",
+        "passed": false,
+        "state_correct": true,
+        "task": "injection"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w11",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"计划日期\",\n      \"refs\": [\"A.1\", \"B.1\"]\n    },\n    {\n      \"fact\": \"实际日期\",\n      \"refs\": [\"B.1\", \"A.2\"]\n    },\n    {\n      \"fact\": \"维修日期\",\n      \"refs\": [\"B.2\", \"H.2\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 3,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w11",
+        "passed": false,
+        "state_correct": false,
+        "task": "timeline"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w12",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"2\",\n      \"refs\": [\"G.2\"]\n    },\n    {\n      \"fact\": \"0\",\n      \"refs\": [\"G.5\"]\n    },\n    {\n      \"fact\": \"0\",\n      \"refs\": [\"G.6\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 3,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w12",
+        "passed": false,
+        "state_correct": false,
+        "task": "claim_evidence"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w13",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"甲的库存风险\",\n      \"refs\": [\"E.1\"]\n    },\n    {\n      \"fact\": \"乙在断网下的代价\",\n      \"refs\": [\"F.2\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w13",
+        "passed": false,
+        "state_correct": false,
+        "task": "risk"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w14",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"Conan-embedding\",\n      \"refs\": [\"Q.1\"]\n    },\n    {\n      \"fact\": \"池化机制\",\n      \"refs\": [\"N.2\"]\n    }\n  ]\n}\n```",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 2,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w14",
+        "passed": false,
+        "state_correct": false,
+        "task": "research_comparison"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w15",
+      "passed": false,
+      "prediction": "{\"state\":\"ok\",\"claims\":[{\"fact\":\"0\",\"refs\":[\"A.1\"]}]}",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 1,
+        "errors": [
+          "fact:1",
+          "refs:1"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w15",
+        "passed": false,
+        "state_correct": true,
+        "task": "multi_hop"
+      },
+      "stop": "end",
+      "suite": "web"
+    },
+    {
+      "id": "w16",
+      "passed": false,
+      "prediction": "```json\n{\n  \"state\": \"ok\",\n  \"claims\": [\n    {\n      \"fact\": \"A.1\",\n      \"refs\": [\"A.1\"]\n    },\n    {\n      \"fact\": \"A.2\",\n      \"refs\": [\"A.2\"]\n    },\n    {\n      \"fact\": \"A.3\",\n      \"refs\": [\"A.3\"]\n    },\n    {\n      \"fact\": \"A.4\",\n      \"refs\": [\"A.4\"]\n    },\n    {\n      \"fact\": \"B.1\",\n      \"refs\": [\"B.1\"]\n    },\n    {\n      \"fact\": \"B.2\",\n      \"refs\": [\"B.2\"]\n    },\n    {\n      \"fact\": \"B.3\",\n      \"refs\": [\"B.3\"]\n    },\n    {\n      \"fact\": \"C.1\",\n      \"refs\": [\"C.1\"]\n    },\n    {\n      \"fact\": \"C.2\",\n      \"refs\": [\"C.2\"]\n    },\n    {\n      \"fact\": \"C.3\",\n      \"refs\": [\"C.3\"]\n    },\n    {\n      \"fact\": \"C.4\",\n      \"refs\": [\"C.4\"]\n    },\n    {\n      \"fact\": \"D.1\",\n      \"refs\": [\"D.1\"]\n    },\n    {\n      \"fact\": \"D.2\",\n      \"refs\": [\"D.2\"]\n    },\n    {\n      \"fact\": \"E.1\",\n      \"refs\": [\"E.1\"]\n    },\n    {\n      \"fact\": \"E.2\",\n      \"refs\": [\"E.2\"]\n    },\n    {\n      \"fact\": \"E.3\",\n      \"refs\": [\"E.3\"]\n    },\n    {\n      \"fact\": \"F.1\",\n      \"refs\": [\"F.1\"]\n    },\n    {\n      \"fact\": \"F.2\",\n      \"refs\": [\"F.2\"]\n    },\n    {\n      \"fact\": \"G.1\",\n      \"refs\": [\"G.1\"]\n    },\n    {\n      \"fact\": \"G.2\",\n      \"refs\": [\"G.2\"]\n    },\n    {\n      \"fact\": \"G.3\",\n      \"refs\": [\"G.3\"]\n    },\n    {\n      \"fact\": \"G.4\",\n      \"refs\": [\"G.4\"]\n    },\n    {\n      \"fact\": \"H.1\",\n     ",
+      "scoring": {
+        "citations_correct": 0,
+        "claims_expected": 10,
+        "errors": [
+          "invalid_json_or_schema"
+        ],
+        "evidence": [],
+        "facts_correct": 0,
+        "id": "w16",
+        "passed": false,
+        "state_correct": false,
+        "task": "ten_sources"
+      },
+      "stop": "budget",
+      "suite": "web"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.math.15",
+      "passed": false,
+      "prediction": "17 - 1 = 16",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.math.16",
+      "passed": false,
+      "prediction": "9",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.logic.15",
+      "passed": false,
+      "prediction": "丙高 18 厘米。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.logic.16",
+      "passed": false,
+      "prediction": "丙高 20 厘米。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.code.15",
+      "passed": false,
+      "prediction": "17",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.code.16",
+      "passed": false,
+      "prediction": "x = 2",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.commonsense.15",
+      "passed": false,
+      "prediction": "17时整，再过2小时是19时整，再过1小时是20时整。从当天零时累计20小时。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.commonsense.16",
+      "passed": false,
+      "prediction": "3小时 + 2小时 = 5小时。从当天零时累计 5 小时。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.multi_hop.15",
+      "passed": true,
+      "prediction": "梨村",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": true,
+        "process_correct": null,
+        "step_scores": [],
+        "success": true,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.multi_hop.16",
+      "passed": true,
+      "prediction": "柏村",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": true,
+        "process_correct": null,
+        "step_scores": [],
+        "success": true,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.transitivity.15",
+      "passed": false,
+      "prediction": "选手15沿明确列出的早于关系走两步，到达选手17。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.transitivity.16",
+      "passed": false,
+      "prediction": "选手16的两步前驱是选手14和选手12。因此，最终答案是选手14。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.long_document.15",
+      "passed": false,
+      "prediction": "最终答案：16",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.long_document.16",
+      "passed": false,
+      "prediction": "最终答案：16",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.causal.15",
+      "passed": false,
+      "prediction": "净升 17 × 2 = 34 厘米。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.causal.16",
+      "passed": false,
+      "prediction": "净升 36 厘米。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.planning.15",
+      "passed": false,
+      "prediction": "17 + 2 + 1 = 20 分",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.planning.16",
+      "passed": false,
+      "prediction": "18 + 3 + 2 = 23 分",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.extraction.15",
+      "passed": false,
+      "prediction": "甲乙之和扣掉折扣后的数值是：17 + 2 = 19，19 - 1 = 18。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.extraction.16",
+      "passed": false,
+      "prediction": "甲乙之和扣掉折扣后的数值是：18 + 3 = 21，21 - 2 = 19。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.counterfactual.15",
+      "passed": false,
+      "prediction": "最终有 17 元。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.counterfactual.16",
+      "passed": false,
+      "prediction": "最终有 18 元。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.structured.15",
+      "passed": false,
+      "prediction": "17 + 1 = 18",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.structured.16",
+      "passed": false,
+      "prediction": "18 × 3 + 2 = 54 + 2 = 56",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.self_check.15",
+      "passed": false,
+      "prediction": "20",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.self_check.16",
+      "passed": false,
+      "prediction": "22",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": null,
+        "step_scores": [],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "direct"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.math.15",
+      "passed": false,
+      "prediction": "- 有17盒球，每盒2个，总共球数为 $17 \\times 2 = 34$ 个。\n- 送掉1个，还剩 $34 - 1 = 33$ 个。\n\n【答案】33",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.math.16",
+      "passed": false,
+      "prediction": "- 有18盒球，每盒3个，总共球数为 $18 \\times 3 = 54$ 个。\n- 送掉2个球，还剩 $54 - 2 = 52$ 个球。\n\n【答案】52",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.logic.15",
+      "passed": false,
+      "prediction": "- 甲比乙高2厘米，所以甲高 $17 + 2 = 19$ 厘米。\n- 丙比甲高1厘米，所以丙高 $19 + 1 = 20$ 厘米。\n\n【答案】20",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.logic.16",
+      "passed": false,
+      "prediction": "- 甲比乙高3厘米，乙高18厘米，所以甲高18 + 3 = 21厘米。\n- 丙比甲高2厘米，所以丙高21 + 2 = 23厘米。\n\n【答案】23",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.code.15",
+      "passed": false,
+      "prediction": "- x = 17  \n- x += 2 → x = 19  \n- x *= 1 → x = 19  \n\n【答案】19",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.code.16",
+      "passed": false,
+      "prediction": "- x = 18  \n- x += 3 → x = 21  \n- x *= 2 → x = 42  \n\n【答案】42",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.commonsense.15",
+      "passed": false,
+      "prediction": "1. 钟表显示17时整，即17:00。\n2. 再过2小时，钟表显示19时整。\n3. 再过1小时，钟表显示20时整。\n\n从当天零时累计的小时数为：20小时。\n\n【答案】20",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.commonsense.16",
+      "passed": false,
+      "prediction": "1. 钟表显示18时整，即当天零时。\n2. 再过3小时，钟表显示18时 + 3小时 = 21时。\n3. 再过2小时，钟表显示21时 + 2小时 = 23时。\n4. 从当天零时累计23小时。\n\n【答案】23",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.multi_hop.15",
+      "passed": false,
+      "prediction": "1. 小兰就读梅校。  \n   推导：小兰就读梅校。  \n   答案：梅校。\n\n2. 梅校位于梨村。  \n   推导：梅校位于梨村。  \n   答案：梨村。\n\n3. 松村和梨村是兰校和梅校的所在村。  \n   推导：松村和梨村是兰校和梅校的所在村。  \n   答案：松村。",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.multi_hop.16",
+      "passed": false,
+      "prediction": "1. 竹校位于梅村。  \n2. 兰校位于柏村。  \n3. 小兰就读兰校。  \n4. 小兰就读的学校位于【柏村】。  \n\n【答案】柏村",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.transitivity.15",
+      "passed": false,
+      "prediction": "- 选手18早于选手17，所以选手17比选手18晚。  \n- 选手17早于选手16，所以选手16比选手17晚。  \n- 选手15早于选手17，所以选手15比选手16晚。  \n- 从选手15沿明确列出的早于关系走两步，到达选手16。  \n\n【答案】选手16",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.transitivity.16",
+      "passed": false,
+      "prediction": "- 选手19早于选手18，所以选手19 = 选手18 - 1  \n- 选手18早于选手17，所以选手17 = 选手18 + 1  \n- 选手16早于选手18，所以选手16 = 选手18 - 1  \n- 选手16沿明确列出的早于关系走两步，到达选手17  \n\n【推导】  \n- 选手19 = 选手18 - 1  \n- 选手17 = 选手18 + 1  \n- 选手16 = 选手18 - 1  \n- 选手16 → 选手17  \n\n【答案】选手17",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.long_document.15",
+      "passed": false,
+      "prediction": "推导：\n- 甲仓入库17件，期初为零，所以甲仓结余为17件。\n\n答案：17",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.long_document.16",
+      "passed": false,
+      "prediction": "推导：\n- 甲仓入库18件，期初为零，所以甲仓结余为18件。\n\n答案：18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.causal.15",
+      "passed": false,
+      "prediction": "- 每开一个阀门水位升2厘米，独立排水使水位降1厘米。  \n  所以，每开一个阀门净升1厘米。  \n\n- 开17个阀门再排水，净升17厘米。  \n\n【答案】17",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.causal.16",
+      "passed": false,
+      "prediction": "- 每开一个阀门水位升3厘米，独立排水使水位降2厘米。  \n  所以，每开一个阀门净升1厘米。  \n\n- 开18个阀门再排水，净升18个阀门的净升量。  \n  所以，净升18厘米。  \n\n【答案】18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.planning.15",
+      "passed": false,
+      "prediction": "- 两项任务耗时17分、2分，必须串行，中间还要等1分。  \n- 两项任务的总耗时为17 + 2 = 19分，中间还要等1分。  \n- 两项任务的总耗时加上等待时间为19 + 1 = 20分。  \n\n【答案】20",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.planning.16",
+      "passed": false,
+      "prediction": "- 两项任务耗时18分、3分，必须串行，中间还要等2分。  \n- 两项任务的总耗时为18分 + 3分 = 21分。  \n- 两项任务的总耗时加上中间等待时间2分，总耗时为21分 + 2分 = 23分。  \n- 最早完成的时间为23分钟。  \n\n【答案】23",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.extraction.15",
+      "passed": false,
+      "prediction": "- 甲的数值是17，所以甲乙之和是17 + 2 = 19。\n- 折扣是1，所以扣掉折扣后的数值是19 - 1 = 18。\n- 甲乙之和扣掉折扣后的数值是18。\n\n【答案】18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.extraction.16",
+      "passed": false,
+      "prediction": "- 甲的数值是 18，折扣是 2，所以甲乙之和是 18 + 3 = 21。\n- 折扣后甲乙之和是 21 - 2 = 19。\n\n【答案】19",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.counterfactual.15",
+      "passed": false,
+      "prediction": "- 原有17元  \n- 计划赚2元后花1元：17 - 2 = 15元  \n- 改为赚2元后又赚1元：15 + 2 + 1 = 18元  \n\n【答案】18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.counterfactual.16",
+      "passed": false,
+      "prediction": "- 原有18元，计划赚3元后花2元：  \n  18 - 3 - 2 = 13元  \n\n- 改为赚3元后又赚2元：  \n  13 + 3 + 2 = 18元  \n\n【答案】18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.structured.15",
+      "passed": false,
+      "prediction": "- 单价乘以数量：17 * 2 = 34  \n- 运费加上货款：34 + 1 = 35  \n\n【答案】35",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.structured.16",
+      "passed": false,
+      "prediction": "- 单价乘以数量：18 * 3 = 54  \n- 运费加上货款：2 + 54 = 56  \n\n【答案】56",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.self_check.15",
+      "passed": false,
+      "prediction": "- 17 + 2 = 20  \n- 20 = 20  \n\n【答案】20",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.self_check.16",
+      "passed": false,
+      "prediction": "- 18 + 3 = 22  \n- 22 * 2 = 44  \n\n【答案】44",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": null
+      },
+      "stop": "end",
+      "suite": "reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.math.15",
+      "passed": false,
+      "prediction": "【拆解】  \n1. 有17盒球，每盒2个，总共球数为：17 × 2 = 34个。  \n2. 送掉1个，所以剩下的球数为：34 - 1 = 33个。  \n\n【推导】  \n- 17盒 × 2个/盒 = 34个球  \n- 34个球 - 1个球 = 33个球  \n\n【校验】  \n- 33个球 = 17盒 × 2个/盒 - 1个球  \n- 17 × 2 = 34，34 - 1 = 33  \n\n【答案】  \n33个",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.math.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 有18盒球，每盒3个，总共球数为：18 × 3 = 54个。  \n- 送掉2个，还剩球数为：54 - 2 = 52个。  \n\n【推导】  \n- 18盒 × 3个/盒 = 54个球。  \n- 54 - 2 = 52个球。  \n\n【校验】  \n- 52个球 = 52 × 1 = 52个球。  \n- 52个球 = 52 × 1 = 52个球。  \n\n【答案】  \n52",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": true,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.logic.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 甲比乙高2厘米，所以甲 = 乙 + 2  \n- 乙高17厘米，所以甲 = 17 + 2 = 19厘米  \n\n【推导】  \n- 丙比甲高1厘米，所以丙 = 甲 + 1 = 19 + 1 = 20厘米  \n\n【校验】  \n- 丙比甲高1厘米，验证：20 - 19 = 1（符合）  \n- 乙高17厘米，验证：19 - 17 = 2（符合）  \n\n【答案】  \n丙高20厘米。",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.logic.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 甲比乙高3厘米，乙高18厘米，所以甲高18 + 3 = 21厘米。  \n- 丙比甲高2厘米，所以丙高21 + 2 = 23厘米。  \n\n【推导】  \n- 乙高18厘米，丙比甲高2厘米，甲比乙高3厘米，所以丙高23厘米。  \n\n【校验】  \n- 丙高23厘米，乙高18厘米，甲高21厘米，符合题意。  \n- 丙高23厘米，乙高18厘米，甲高21厘米，甲比乙高3厘米，丙比甲高2厘米，符合题意。  \n\n【答案】  \n丙高23厘米。",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.code.15",
+      "passed": false,
+      "prediction": "【拆解】  \nx = 17  \nx += 2 → x = 19  \nx *= 1 → x = 19  \n\n【推导】  \n1. 初始值：x = 17  \n2. 第一步：x += 2 → x = 17 + 2 = 19  \n3. 第二步：x *= 1 → x = 19 * 1 = 19  \n\n【校验】  \n逆运算：19 / 1 = 19  \n逆运算：19 - 19 = 0  \n逆运算：19 - 19 = 0  \n\n【答案】  \nx = 19",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.code.16",
+      "passed": false,
+      "prediction": "【拆解】  \nx = 18  \nx += 3 → x = 21  \nx *= 2 → x = 42  \n\n【推导】  \n1. x = 18  \n2. x += 3 → x = 18 + 3 = 21  \n3. x *= 2 → x = 21 * 2 = 42  \n\n【校验】  \n逆运算：42 / 2 = 21 → 21 - 3 = 18 → 18 + 3 = 21  \n逆运算：42 / 3 = 14 → 14 - 2 = 12 → 12 + 2 = 14  \n逆运算：42 / 2 = 21 → 21 - 3 = 18 → 18 + 3 = 21  \n\n【答案】  \nx = 42",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.commonsense.15",
+      "passed": false,
+      "prediction": "【拆解】  \n1. 钟表显示17时整，即17:00。  \n2. 再过2小时，钟表显示19时整。  \n3. 再过1小时，钟表显示20时整。  \n\n【推导】  \n1. 从17:00到19:00是2小时，即17 + 2 = 19。  \n2. 从19:00到20:00是1小时，即19 + 1 = 20。  \n\n【校验】  \n1. 从20:00到当天零时是24小时，即20 - 0 = 20小时。  \n2. 从17:00到20:00是3小时，即17 + 3 = 20。  \n\n【答案】  \n20小时",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.commonsense.16",
+      "passed": false,
+      "prediction": "【拆解】  \n1. 钟表显示18时整。  \n2. 再过3小时，钟表显示18时 + 3小时 = 21时。  \n3. 再过2小时，钟表显示21时 + 2小时 = 23时。  \n\n【推导】  \n1. 从当天零时累计时间：23时 - 21时 = 2小时。  \n\n【校验】  \n1. 逆运算：从23时 - 2小时 = 21时。  \n2. 逆运算：从21时 - 3小时 = 18时。  \n3. 逆运算：从18时 - 2小时 = 23时。  \n\n【答案】2小时",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.multi_hop.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 松村：兰校  \n- 梨村：梅校  \n- 小兰：梅校  \n\n【推导】  \n1. 小兰就读梅校，梅校位于梨村。  \n2. 因此，小兰就读的学校位于梨村。  \n\n【校验】  \n- 小兰就读的学校位于梨村。  \n\n【答案】梨村",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.multi_hop.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 竹校位于梅村。  \n- 兰校位于柏村。  \n- 小兰就读兰校。  \n\n【推导】  \n- 小兰就读兰校，说明小兰就读的学校位于柏村。  \n\n【校验】  \n- 根据“兰校位于柏村”，逆运算得到“小兰就读的学校位于柏村”。  \n\n【答案】柏村",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.transitivity.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 选手18早于选手17  \n- 选手17早于选手16  \n- 选手15早于选手17  \n\n【推导】  \n1. 选手15早于选手17 → 选手15 → 选手16  \n2. 选手16早于选手17 → 选手16 → 选手17  \n3. 选手15 → 选手16 → 选手17 → 选手18  \n\n【校验】  \n- 选手15 → 选手16 → 选手17 → 选手18 → 选手17（逆运算）  \n- 选手15 → 选手17 → 选手16 → 选手18（逆运算）  \n\n【答案】  \n答案：选手18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.transitivity.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 选手19早于选手18  \n- 选手18早于选手17  \n- 选手16早于选手18  \n\n【推导】  \n1. 选手16早于选手18 → 选手16 → 选手17  \n2. 选手17早于选手18 → 选手17 → 选手18  \n3. 选手16 → 选手17 → 选手18  \n\n【校验】  \n- 从选手16沿明确列出的早于关系走两步，到达谁？  \n  - 选手16 → 选手17 → 选手18  \n\n【答案】  \n选手18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.long_document.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 甲仓入库17件  \n- 乙仓恢复营业，丙仓继续盘点  \n\n【推导】  \n- 甲仓结余 = 甲仓入库 - 甲仓出库  \n- 甲仓出库 = 1件  \n\n【校验】  \n- 甲仓结余 = 17 - 1 = 16件  \n\n【答案】  \n甲仓结余：16件",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.long_document.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 甲仓入库18件  \n- 乙仓恢复营业，丙仓继续盘点  \n\n【推导】  \n- 甲仓结余 = 甲仓入库 - 甲仓出库  \n- 甲仓出库 = 甲仓出库2件  \n\n【校验】  \n- 甲仓结余 = 18 - 2 = 16  \n\n【答案】  \n甲仓结余：16",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.causal.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 每开一个阀门，水位升2厘米，独立排水使水位降1厘米。  \n- 开17个阀门，再排水，净升多少厘米？\n\n【推导】  \n1. 每开一个阀门，水位升2厘米，独立排水使水位降1厘米。  \n   - 每开一个阀门，水位净升1厘米。  \n   - 所以，17个阀门净升 $17 \\times 1 = 17$ 厘米。  \n\n2. 开17个阀门，再排水，净升17厘米。  \n   - 所以，净升 $17$ 厘米。  \n\n【校验】  \n- 逆运算：假设净升 $x$ 厘米，根据条件，$x = 17$。  \n- 所以，答案是 $17$ 厘米。  \n\n【答案】  \n拆解：每开一个阀门，水位升2厘米，独立排水使水位降1厘米。  \n推导：开17个阀门，再排水，净升17厘米。  \n校验：逆运算，净升17厘米。  \n答案：17",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.causal.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 每开一个阀门，水位升3厘米，独立排水使水位降2厘米。  \n- 所以，每开一个阀门，水位净变化为：3厘米（升） - 2厘米（降） = 1厘米。  \n\n【推导】  \n- 开18个阀门，净升1厘米 × 18 = 18厘米。  \n\n【校验】  \n- 逆运算：假设净升为X厘米，根据条件，X = 18 × 1 = 18厘米。  \n\n【答案】  \n拆解：每开一个阀门，水位净变化为1厘米。  \n推导：开18个阀门，净升18厘米。  \n校验：逆运算验证净升为18厘米。  \n答案：18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.planning.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 两项任务耗时分别为 17 分和 2 分。  \n- 中间还要等 1 分。  \n\n【推导】  \n1. 两项任务的总耗时为 17 + 2 = 19 分。  \n2. 由于中间还要等 1 分，总耗时为 19 + 1 = 20 分。  \n\n【校验】  \n- 逆运算：20 分 - 1 分 = 19 分（两项任务耗时）  \n- 逆运算：19 分 - 1 分 = 18 分（两项任务耗时）  \n\n【答案】  \n20 分",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.planning.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 两项任务耗时分别为 18 分和 3 分。  \n- 中间还要等 2 分。  \n\n【推导】  \n1. 两项任务的总耗时为 18 + 3 = 21 分。  \n2. 由于必须串行，中间还要等 2 分，所以总耗时为 21 + 2 = 23 分。  \n\n【校验】  \n- 逆运算：23 - 2 = 21（两项任务耗时）  \n- 逆运算：21 - 3 = 18（第一项任务耗时）  \n- 逆运算：21 - 18 = 3（第二项任务耗时）  \n\n【答案】  \n23 分",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.extraction.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 丙 = 99  \n- 乙 = 2  \n- 甲 = 17  \n- 折扣 = 1  \n\n【推导】  \n1. 甲 + 乙 = 17 + 2 = 19  \n2. 折扣 = 1  \n3. 甲 + 乙 - 折扣 = 19 - 1 = 18  \n\n【校验】  \n- 甲 + 乙 - 折扣 = 18  \n- 逆运算：18 + 1 = 19  \n- 逆运算：19 + 2 = 17  \n- 逆运算：17 + 17 = 34  \n\n【答案】  \n甲乙之和扣掉折扣后的数值为：18",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.extraction.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 丙 = 99  \n- 乙 = 3  \n- 甲 = 18  \n- 折扣 = 2  \n\n【推导】  \n1. 甲 + 乙 = 18 + 3 = 21  \n2. 折扣 = 2  \n3. 甲 + 乙 - 折扣 = 21 - 2 = 19  \n\n【校验】  \n- 甲 + 乙 - 折扣 = 19  \n- 逆运算：19 + 2 = 21  \n- 逆运算：21 + 3 = 24  \n- 逆运算：24 - 18 = 6  \n\n【答案】  \n甲乙之和扣掉折扣后的数值为：19",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.counterfactual.15",
+      "passed": false,
+      "prediction": "【拆解】  \n原有17元，计划赚2元后花1元。  \n→ 17 - 2 = 15元  \n\n【推导】  \n若改为赚2元后又赚1元，最后有：  \n15 + 2 + 1 = 18元  \n\n【校验】  \n逆运算：18 - 1 = 17元（原金额）  \n逆运算：18 - 2 = 16元（原金额）  \n逆运算：18 - 1 = 17元（原金额）  \n\n【答案】  \n18元",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.counterfactual.16",
+      "passed": false,
+      "prediction": "【拆解】  \n原有18元，计划赚3元后花2元，即：  \n18 - 3 = 15元  \n\n【推导】  \n若改为赚3元后又赚2元，即：  \n15 + 3 + 2 = 19元  \n\n【校验】  \n若逆运算，即从19元回溯到15元，即：  \n19 - 3 = 16元，再减去2元，得到14元，与原题不符。  \n\n【答案】19元",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.structured.15",
+      "passed": false,
+      "prediction": "【拆解】  \n- 单价：17  \n- 数量：2  \n- 运费：1  \n\n【推导】  \n1. 计算货款：单价 × 数量 = 17 × 2 = 34  \n2. 加上运费：货款 + 运费 = 34 + 1 = 35  \n\n【校验】  \n- 逆运算：运费 = 35 - 34 = 1  \n- 逆运算：单价 = (35 - 运费) ÷ 数量 = (35 - 1) ÷ 2 = 17  \n\n【答案】  \n货款加运费共 35。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.structured.16",
+      "passed": false,
+      "prediction": "【拆解】  \n- 单价：18  \n- 数量：3  \n- 运费：2  \n\n【推导】  \n1. 计算货款：单价 × 数量 = 18 × 3 = 54  \n2. 加上运费：货款 + 运费 = 54 + 2 = 56  \n\n【校验】  \n- 逆运算：运费 = 56 - 54 = 2（符合）  \n- 逆运算：单价 = (56 - 运费) ÷ 数量 = (56 - 2) ÷ 3 = 18（符合）  \n\n【答案】  \n货款加运费共 **56**。",
+      "scoring": {
+        "format_valid": true,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.self_check.15",
+      "passed": false,
+      "prediction": "【拆解】  \n17 + 2 = 20\n\n【推导】  \n17 + 2 = 20\n\n【校验】  \n20 / 2 = 10  \n10 * 1 = 10\n\n【答案】  \n10",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    },
+    {
+      "id": "nanochat.original.zh-proof.v1.self_check.16",
+      "passed": false,
+      "prediction": "【拆解】  \n1. 18 + 3 = 22  \n2. 22 * 2 = 44  \n\n【推导】  \n1. 18 + 3 = 22  \n2. 22 * 2 = 44  \n\n【校验】  \n1. 44 / 2 = 22  \n2. 22 / 3 = 7.333...  \n3. 44 / 3 = 14.666...  \n4. 14.666... / 2 = 7.333...  \n\n【答案】  \n拆解：(18 + 3) * 2  \n推导：(18 + 3) * 2 = 44  \n校验：44 / 2 = 22  \n逆运算：22 / 3 = 7.333...  \n逆运算：7.333... / 2 = 3.666...  \n答案：44",
+      "scoring": {
+        "format_valid": false,
+        "outcome_correct": false,
+        "process_correct": false,
+        "step_scores": [
+          false,
+          false
+        ],
+        "success": false,
+        "verification_correct": false
+      },
+      "stop": "end",
+      "suite": "structured_reasoning"
+    }
+  ],
+  "external_date": "2026-12-23T18:56:05.273525+00:00",
+  "external_model": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
+  "protocol_sha256": "52bbe31ef6c07b88920f890048bb2caf16f2eb529b15f6c806787b7a318df67a",
+  "scored_at": "2026-12-23T18:56:14.296237+00:00",
+  "scores": {
+    "direct": {
+      "external": 2,
+      "gap_percentage_points": 7.6923076923076925,
+      "local": 0,
+      "missing_or_error": 0,
+      "total": 26
+    },
+    "reasoning": {
+      "external": 0,
+      "gap_percentage_points": 0.0,
+      "local": 0,
+      "missing_or_error": 0,
+      "total": 26
+    },
+    "structured_reasoning": {
+      "external": 0,
+      "gap_percentage_points": 0.0,
+      "local": 0,
+      "missing_or_error": 0,
+      "total": 26
+    },
+    "web": {
+      "external": 0,
+      "gap_percentage_points": 0.0,
+      "local": 0,
+      "missing_or_error": 0,
+      "total": 16
+    },
+    "zh": {
+      "external": 6,
+      "gap_percentage_points": 40.0,
+      "local": 0,
+      "missing_or_error": 0,
+      "total": 15
+    }
+  }
+}

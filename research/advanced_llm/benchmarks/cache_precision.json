@@ -1,0 +1,40 @@
+{
+  "checkpoint": "7224574e981401bac6b5038bd41e39d7e2a509d7411f7c60e9af8dd88cbd1b79",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti",
+  "samples": [
+    {
+      "backend": "math",
+      "chunk": 1024,
+      "dtype": "float32",
+      "last_abs": 2.384185791015625e-06,
+      "last_agrees": true,
+      "max_abs": 7.62939453125e-06,
+      "mean_abs": 7.282844762812601e-07,
+      "mismatches": 0,
+      "tokens": 2048
+    },
+    {
+      "backend": "math",
+      "chunk": 1024,
+      "dtype": "bfloat16",
+      "last_abs": 0.0,
+      "last_agrees": true,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "mismatches": 0,
+      "tokens": 2048
+    },
+    {
+      "backend": "auto",
+      "chunk": 1024,
+      "dtype": "bfloat16",
+      "last_abs": 0.04752349853515625,
+      "last_agrees": true,
+      "max_abs": 0.06086540222167969,
+      "mean_abs": 0.002717197174206376,
+      "mismatches": 1,
+      "tokens": 2048
+    }
+  ],
+  "torch": "2.9.1+cu128"
+}

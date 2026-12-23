@@ -1,0 +1,74 @@
+{
+  "post0": {
+    "pass": 1115,
+    "new": 1115,
+    "skips": 1,
+    "xml_sha256": "821b3d14a0af6cdc186d77326c0a28f63d58777e67d62294991cec1ad0c37294"
+  },
+  "post1": {
+    "pass": 949,
+    "new": 949,
+    "skips": 8,
+    "xml_sha256": "fb6cb43030d59b08800bcb32a7ffb5c9fe8b763d3dce949ed92d41865aa3a0c9"
+  },
+  "final": {
+    "pass": 470,
+    "new": 105,
+    "skips": 1,
+    "xml_sha256": "dbde420ac733f857c4ba9a105d0911227c15b037b7ca0cb3cb5c9a8c08d4c91e"
+  },
+  "compare": {
+    "pass": 2,
+    "new": 2,
+    "xml_sha256": "80a8b6a8cc3285524f85067200fd5aa8295af786a829a55ab1dadc56fa43a917"
+  },
+  "extra": {
+    "pass": 17,
+    "new": 17,
+    "xml_sha256": "e5c01f70864acc82559fd078f2ef8aa6487403f8f04dcf1e024babf46a7e857d"
+  },
+  "docs": {
+    "pass": 7,
+    "new": 7,
+    "xml_sha256": "f6bd5b19acd6c070f7d0eff6213c04637acd29b22d0351fc98b17112b53a8c9f"
+  },
+  "clean4": {
+    "pass": 99,
+    "new": 0,
+    "xml_sha256": "e57c27636c55a1602ac081ff6ab80d59acf6608726871f6e4b0a4c7598fa9584"
+  },
+  "allnew": {
+    "pass": 100,
+    "new": 1,
+    "xml_sha256": "3034c7ae95d43d09e18ca7b959d8a75d10a0eb9b43ad86a36280e30942e5046d"
+  },
+  "clean5": {
+    "pass": 100,
+    "new": 0,
+    "xml_sha256": "2129136dd58b5a845a8dc96ec6cd3a0c8fb0955c523e78cfe179352a0ba86891"
+  },
+  "branch": {
+    "pass": 100,
+    "new": 0,
+    "xml_sha256": "8b0056be4f2e1b0593e931a0e40d9d2b7336d033846dc2d1e3c4f601d5a12c0e",
+    "commit": "8148cf4"
+  },
+  "infer": {
+    "pass": 101,
+    "new": 1,
+    "xml_sha256": "39a3817e56410653e2b2a7dd50243d5336d7533fe14a90b7c87f170f92878b0e"
+  },
+  "checked": {
+    "pass": 101,
+    "new": 0,
+    "xml_sha256": "40b713a0fb581a26bb7658c660e94b55c58a58d900db752c32477efd62ab9485",
+    "commit": "7b18b1e"
+  },
+  "unique_pass": 2197,
+  "unresolved_skips": [
+    [
+      "tests.test_attention_fallback.TestFlashAttentionVsSDPA",
+      "test_backward_gradients_match[fa3-gqa-fp16-padded-head]"
+    ]
+  ]
+}

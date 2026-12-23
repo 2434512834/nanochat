@@ -1,0 +1,273 @@
+{
+  "backend_ops": [
+    "aten::_scaled_dot_product_flash_attention",
+    "aten::_scaled_dot_product_flash_attention_backward",
+    "aten::scaled_dot_product_attention"
+  ],
+  "cache": {
+    "cursor": 12288,
+    "kv_bytes": 12582912,
+    "max_abs": 0.0,
+    "smear_bytes": 256,
+    "state_bytes": 0,
+    "top1_equal": true
+  },
+  "checkpoint": "21c48dc01404789813dde50038692cd56bdcf35ef7fea94e7d5560ac8d4db802",
+  "completed": true,
+  "cursor_start": 0,
+  "gpu_mean_pct": 40.5625,
+  "gpu_samples": 16,
+  "identity": {
+    "config": {
+      "data": {
+        "dataset": "lccc_base",
+        "tokenizer": "rustbpe_train",
+        "train_rows": 30000,
+        "val_batches": 2,
+        "val_rows": 4000
+      },
+      "evaluation": {
+        "chunk": 1025,
+        "long_tasks": true,
+        "max_new_tokens": 16,
+        "reasoning": false,
+        "seed": 781,
+        "web": false
+      },
+      "model": {
+        "activation": "swiglu",
+        "backend": "sdpa",
+        "context": 12288,
+        "dropout": 0.0,
+        "experts": {
+          "balance": 0.0,
+          "capacity_factor": 0.0,
+          "count": 0,
+          "dtype": "float32",
+          "router": "learned",
+          "score": "softmax",
+          "shared": 0,
+          "top_k": 1,
+          "width": 0
+        },
+        "gated": false,
+        "gdn_chunk": 0,
+        "heads": 4,
+        "hidden": 384,
+        "kv_heads": 2,
+        "layers": [
+          "dense",
+          "dense",
+          "dense",
+          "dense"
+        ],
+        "position": {
+          "base": 100000.0,
+          "beta_fast": 32.0,
+          "beta_slow": 1.0,
+          "factor": 1.0,
+          "fraction": 1.0,
+          "mode": "native",
+          "original_length": 0
+        },
+        "residual": "standard",
+        "span": 0,
+        "sparse_k": 0,
+        "vocab": 13000,
+        "width": 128
+      },
+      "training": {
+        "accumulation": 1,
+        "beta1": 0.9,
+        "beta2": 0.95,
+        "clip": 1.0,
+        "decay": 0.1,
+        "eps": 1e-08,
+        "loss_chunk": 1024,
+        "lr": 0.001,
+        "micro_batch": 1,
+        "min_lr_ratio": 0.1,
+        "optimizer": "adamw",
+        "precision": "bfloat16",
+        "recompute": "none",
+        "save_every": 2,
+        "scheduler": "cosine",
+        "seed": 20261224,
+        "stage": "base",
+        "steps": 4,
+        "warmup": 1,
+        "world_size": 1
+      }
+    },
+    "environment": {
+      "cuda": "12.8",
+      "deterministic": false,
+      "device": "cuda",
+      "gpu": "NVIDIA GeForce RTX 4060 Ti",
+      "threads": 2,
+      "torch": "2.9.1+cu128"
+    },
+    "source_code": "34ab0098129b67285fa862e4fae44057b9cbb2ff75ad2566696353807f2e9e38",
+    "sources": {
+      "dev": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+      "tokenizer": "0869b5304df89657b3eabfc26186ff9b0d92b73947f8142c22080fb2606ead0a",
+      "train": {
+        "heldout_hits": 0,
+        "path": "train/part-00000.parquet",
+        "rows": 30000,
+        "sha256": "8c32dfe442e1da69f4b9fcac4405df9f18a052b450f6b521afd0f2111c36491e",
+        "targets": 47920,
+        "tokens": "1ca5879a4892eef53bc46fb3612021e50ab89e8d0e55713722bc5c16fbc2768d",
+        "unique": 29993
+      },
+      "val": {
+        "heldout_hits": 0,
+        "path": "val/part-00000.parquet",
+        "rows": 4000,
+        "sha256": "7559f1d92775bffd4dfe1e93d0d1a22d7d0fa4c40715612cf71676c7e1f68b71",
+        "targets": 23909,
+        "tokens": "68f6c9b14e7c0b9ecd18e2866f25322f0dd658760e225cee2ae0775f0dadef3d",
+        "unique": 4000
+      }
+    },
+    "stage": "base"
+  },
+  "layer_rms_in_out_delta": {
+    "0": [
+      1.3492251634597778,
+      1.3498891592025757,
+      0.017211509868502617
+    ],
+    "1": [
+      1.659377098083496,
+      1.660111427307129,
+      0.014657927677035332
+    ],
+    "2": [
+      1.9035075902938843,
+      1.9043864011764526,
+      0.015379051677882671
+    ],
+    "3": [
+      2.0425045490264893,
+      2.043879270553589,
+      0.020405488088726997
+    ]
+  },
+  "median_tps": 104021.88304470277,
+  "parameters": {
+    "active_per_token_upper": 4128802,
+    "dense_flops_estimate_per_token": 90243216,
+    "linear_flops_per_token": 14745744,
+    "total": 4128802
+  },
+  "peak_train_mib": 579.21923828125,
+  "scores": {
+    "long": {
+      "correct": 0,
+      "errors": 0,
+      "total": 10
+    },
+    "zh": {
+      "correct": 0,
+      "errors": 0,
+      "total": 15
+    }
+  },
+  "sft_dev": null,
+  "steps": [
+    {
+      "changed_tensors": 35,
+      "cpu_process_s": 0.1281351000000015,
+      "effective_tps": 91693.63479405367,
+      "event_s": 0.1305870361328125,
+      "gradient_before_clip": 0.21259234845638275,
+      "labels": 11974,
+      "layer_grad_after_clip": [
+        0.0007511439034715295,
+        0.0005437362124212086,
+        0.0006258894572965801,
+        0.0006911440286785364
+      ],
+      "lr": 0.001,
+      "objective": 9.472931861877441,
+      "optimizer_states": 35,
+      "routed": [],
+      "step": 1,
+      "tokens_per_second": 94098.16137876495,
+      "update_norm": 1.4814707040786743,
+      "wall_s": 0.126573484000005
+    },
+    {
+      "changed_tensors": 35,
+      "cpu_process_s": 0.11739289999999869,
+      "effective_tps": 100924.31936876153,
+      "event_s": 0.118504638671875,
+      "gradient_before_clip": 0.2025432288646698,
+      "labels": 11960,
+      "layer_grad_after_clip": [
+        0.005624632351100445,
+        0.0038613509386777878,
+        0.00473657064139843,
+        0.0051382300443947315
+      ],
+      "lr": 0.001,
+      "objective": 9.455724716186523,
+      "optimizer_states": 35,
+      "routed": [],
+      "step": 2,
+      "tokens_per_second": 103692.1435119851,
+      "update_norm": 1.3465405702590942,
+      "wall_s": 0.1148549729999786
+    },
+    {
+      "changed_tensors": 35,
+      "cpu_process_s": 0.11846229999999736,
+      "effective_tps": 101456.89032314149,
+      "event_s": 0.11812899017333985,
+      "gradient_before_clip": 0.2148352414369583,
+      "labels": 11985,
+      "layer_grad_after_clip": [
+        0.011469422839581966,
+        0.007761350832879543,
+        0.00982735212892294,
+        0.01041842345148325
+      ],
+      "lr": 0.0005499999999999999,
+      "objective": 9.436594009399414,
+      "optimizer_states": 35,
+      "routed": [],
+      "step": 3,
+      "tokens_per_second": 104021.88304470277,
+      "update_norm": 0.7072614431381226,
+      "wall_s": 0.11449035900000126
+    },
+    {
+      "changed_tensors": 35,
+      "cpu_process_s": 0.11821760000000126,
+      "effective_tps": 101793.9918706921,
+      "event_s": 0.11789497375488281,
+      "gradient_before_clip": 0.2169203758239746,
+      "labels": 12001,
+      "layer_grad_after_clip": [
+        0.01604088768362999,
+        0.011484403163194656,
+        0.013627356849610806,
+        0.014508165419101715
+      ],
+      "lr": 0.0001,
+      "objective": 9.424688339233398,
+      "optimizer_states": 35,
+      "routed": [],
+      "step": 4,
+      "tokens_per_second": 104228.36197875715,
+      "update_norm": 0.1272428184747696,
+      "wall_s": 0.11420643600001767
+    }
+  ],
+  "timestamp": "2026-12-23T18:43:10.198115+00:00",
+  "validation": [
+    9.472914226860178,
+    9.432800867351206
+  ]
+}

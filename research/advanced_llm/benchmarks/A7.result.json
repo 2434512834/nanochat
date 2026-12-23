@@ -1,0 +1,923 @@
+{
+  "backend_ops": [
+    "aten::_scaled_dot_product_attention_math",
+    "aten::scaled_dot_product_attention"
+  ],
+  "cache": {
+    "cursor": 512,
+    "kv_bytes": 131072,
+    "max_abs": 0.00048828125,
+    "smear_bytes": 256,
+    "state_bytes": 64256,
+    "top1_equal": true
+  },
+  "checkpoint": "83cb16fba663e453fcdf748fc61b9f1b21a4287667526673e28c4793396ed632",
+  "completed": true,
+  "cursor_start": 0,
+  "gpu_mean_pct": 12.176470588235293,
+  "gpu_samples": 51,
+  "identity": {
+    "config": {
+      "data": {
+        "dataset": "lccc_base",
+        "tokenizer": "rustbpe_train",
+        "train_rows": 30000,
+        "val_batches": 2,
+        "val_rows": 4000
+      },
+      "evaluation": {
+        "chunk": 257,
+        "long_tasks": false,
+        "max_new_tokens": 16,
+        "reasoning": false,
+        "seed": 781,
+        "web": false
+      },
+      "model": {
+        "activation": "swiglu",
+        "backend": "sdpa",
+        "context": 512,
+        "dropout": 0.0,
+        "experts": {
+          "balance": 0.01,
+          "capacity_factor": 1.25,
+          "count": 4,
+          "dtype": "float32",
+          "router": "learned",
+          "score": "softmax",
+          "shared": 1,
+          "top_k": 2,
+          "width": 128
+        },
+        "gated": false,
+        "gdn_chunk": 128,
+        "heads": 4,
+        "hidden": 384,
+        "kv_heads": 2,
+        "layers": [
+          "gdn",
+          "gdn",
+          "gdn",
+          "qsa"
+        ],
+        "position": {
+          "base": 100000.0,
+          "beta_fast": 32.0,
+          "beta_slow": 1.0,
+          "factor": 1.0,
+          "fraction": 1.0,
+          "mode": "native",
+          "original_length": 0
+        },
+        "residual": "standard",
+        "span": 0,
+        "sparse_k": 32,
+        "vocab": 13000,
+        "width": 128
+      },
+      "training": {
+        "accumulation": 1,
+        "beta1": 0.9,
+        "beta2": 0.95,
+        "clip": 1.0,
+        "decay": 0.1,
+        "eps": 1e-08,
+        "loss_chunk": 1024,
+        "lr": 0.001,
+        "micro_batch": 2,
+        "min_lr_ratio": 0.1,
+        "optimizer": "adamw",
+        "precision": "bfloat16",
+        "recompute": "none",
+        "save_every": 4,
+        "scheduler": "cosine",
+        "seed": 20261224,
+        "stage": "base",
+        "steps": 8,
+        "warmup": 2,
+        "world_size": 1
+      }
+    },
+    "environment": {
+      "cuda": "12.8",
+      "deterministic": false,
+      "device": "cuda",
+      "gpu": "NVIDIA GeForce RTX 4060 Ti",
+      "threads": 2,
+      "torch": "2.9.1+cu128"
+    },
+    "source_code": "34ab0098129b67285fa862e4fae44057b9cbb2ff75ad2566696353807f2e9e38",
+    "sources": {
+      "dev": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+      "tokenizer": "0869b5304df89657b3eabfc26186ff9b0d92b73947f8142c22080fb2606ead0a",
+      "train": {
+        "heldout_hits": 0,
+        "path": "train/part-00000.parquet",
+        "rows": 30000,
+        "sha256": "8c32dfe442e1da69f4b9fcac4405df9f18a052b450f6b521afd0f2111c36491e",
+        "targets": 7977,
+        "tokens": "94beeba8aeecdb0294839fc9ef20d84e281af15607e93a359ac4d21a97df4b71",
+        "unique": 29993
+      },
+      "val": {
+        "heldout_hits": 0,
+        "path": "val/part-00000.parquet",
+        "rows": 4000,
+        "sha256": "7559f1d92775bffd4dfe1e93d0d1a22d7d0fa4c40715612cf71676c7e1f68b71",
+        "targets": 1997,
+        "tokens": "0fee57a606ba26118877e8c4b0b90d7931afc8393b25a34966ee4e464f2a9818",
+        "unique": 4000
+      }
+    },
+    "stage": "base"
+  },
+  "layer_rms_in_out_delta": {
+    "0": [
+      1.3455849885940552,
+      1.3467986583709717,
+      0.026159537956118584
+    ],
+    "1": [
+      1.6519688367843628,
+      1.6534276008605957,
+      0.0269158985465765
+    ],
+    "2": [
+      1.8798959255218506,
+      1.881681203842163,
+      0.026581205427646637
+    ],
+    "3": [
+      2.0172739028930664,
+      2.0214178562164307,
+      0.03956848382949829
+    ]
+  },
+  "median_tps": 5003.7386928341675,
+  "parameters": {
+    "active_per_token_upper": 4273698,
+    "dense_flops_estimate_per_token": null,
+    "linear_flops_per_token": 15587472,
+    "total": 4666914
+  },
+  "peak_train_mib": 333.1015625,
+  "scores": {
+    "zh": {
+      "correct": 0,
+      "errors": 0,
+      "total": 15
+    }
+  },
+  "sft_dev": null,
+  "steps": [
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.2587325999999983,
+      "effective_tps": 3820.1907784610353,
+      "event_s": 0.26307586669921873,
+      "gradient_before_clip": 0.41655030846595764,
+      "labels": 1005,
+      "layer_grad_after_clip": [
+        0.0014026520075276494,
+        0.001279989373870194,
+        0.001372769009321928,
+        0.0006841318099759519
+      ],
+      "lr": 0.0005,
+      "objective": 9.483108520507812,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              557,
+              548,
+              460,
+              483
+            ],
+            "served": [
+              557,
+              548,
+              460,
+              483
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              487,
+              594,
+              478,
+              489
+            ],
+            "served": [
+              487,
+              594,
+              478,
+              489
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              536,
+              524,
+              499,
+              489
+            ],
+            "served": [
+              536,
+              524,
+              499,
+              489
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              524,
+              533,
+              557,
+              434
+            ],
+            "served": [
+              524,
+              533,
+              557,
+              434
+            ]
+          }
+        ]
+      ],
+      "step": 1,
+      "tokens_per_second": 3892.413290690647,
+      "update_norm": 0.7215380072593689,
+      "wall_s": 0.2548713300000145
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.3484257000000035,
+      "effective_tps": 2874.1734273509423,
+      "event_s": 0.3479261169433594,
+      "gradient_before_clip": 0.4388471245765686,
+      "labels": 1000,
+      "layer_grad_after_clip": [
+        0.001753705320879817,
+        0.0016029305988922715,
+        0.0016544240061193705,
+        0.0014718933962285519
+      ],
+      "lr": 0.001,
+      "objective": 9.47806453704834,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              498,
+              518,
+              509,
+              523
+            ],
+            "served": [
+              498,
+              518,
+              509,
+              523
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              468,
+              564,
+              567,
+              449
+            ],
+            "served": [
+              468,
+              564,
+              567,
+              449
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              501,
+              495,
+              550,
+              502
+            ],
+            "served": [
+              501,
+              495,
+              550,
+              502
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              478,
+              528,
+              570,
+              472
+            ],
+            "served": [
+              478,
+              528,
+              570,
+              472
+            ]
+          }
+        ]
+      ],
+      "step": 2,
+      "tokens_per_second": 2943.1535896073647,
+      "update_norm": 1.279244303703308,
+      "wall_s": 0.3325976469999432
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.18591239999999942,
+      "effective_tps": 5354.44925169477,
+      "event_s": 0.1854532470703125,
+      "gradient_before_clip": 0.4040849208831787,
+      "labels": 993,
+      "layer_grad_after_clip": [
+        0.002823181450366974,
+        0.0027829748578369617,
+        0.0029234227258712053,
+        0.0034756266977638006
+      ],
+      "lr": 0.001,
+      "objective": 9.470852851867676,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              515,
+              524,
+              513,
+              496
+            ],
+            "served": [
+              515,
+              524,
+              513,
+              496
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              478,
+              508,
+              547,
+              515
+            ],
+            "served": [
+              478,
+              508,
+              547,
+              515
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              513,
+              518,
+              502,
+              515
+            ],
+            "served": [
+              513,
+              518,
+              502,
+              515
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              510,
+              530,
+              538,
+              470
+            ],
+            "served": [
+              510,
+              530,
+              538,
+              470
+            ]
+          }
+        ]
+      ],
+      "step": 3,
+      "tokens_per_second": 5521.607284728544,
+      "update_norm": 1.2399938106536865,
+      "wall_s": 0.17627553100010118
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.20172449999999742,
+      "effective_tps": 4937.576401517308,
+      "event_s": 0.201515869140625,
+      "gradient_before_clip": 0.4187505543231964,
+      "labels": 995,
+      "layer_grad_after_clip": [
+        0.004662948194891214,
+        0.004729911219328642,
+        0.004436355549842119,
+        0.006794459652155638
+      ],
+      "lr": 0.0009140576474687263,
+      "objective": 9.457451820373535,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              522,
+              532,
+              508,
+              486
+            ],
+            "served": [
+              522,
+              532,
+              508,
+              486
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              484,
+              548,
+              519,
+              497
+            ],
+            "served": [
+              484,
+              548,
+              519,
+              497
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              525,
+              491,
+              487,
+              545
+            ],
+            "served": [
+              525,
+              491,
+              487,
+              545
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              481,
+              574,
+              531,
+              462
+            ],
+            "served": [
+              481,
+              574,
+              531,
+              462
+            ]
+          }
+        ]
+      ],
+      "step": 4,
+      "tokens_per_second": 5081.4856634710795,
+      "update_norm": 1.1379649639129639,
+      "wall_s": 0.19144420199995693
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.2338394000000008,
+      "effective_tps": 4247.811905229702,
+      "event_s": 0.23353199768066407,
+      "gradient_before_clip": 0.3994876444339752,
+      "labels": 992,
+      "layer_grad_after_clip": [
+        0.006550379563122988,
+        0.006214542780071497,
+        0.006323744542896748,
+        0.009053118526935577
+      ],
+      "lr": 0.0006890576474687264,
+      "objective": 9.450861930847168,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              465,
+              538,
+              510,
+              535
+            ],
+            "served": [
+              465,
+              538,
+              510,
+              535
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              486,
+              548,
+              512,
+              502
+            ],
+            "served": [
+              486,
+              548,
+              512,
+              502
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              503,
+              512,
+              503,
+              530
+            ],
+            "served": [
+              503,
+              512,
+              503,
+              530
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              545,
+              488,
+              518,
+              497
+            ],
+            "served": [
+              545,
+              488,
+              518,
+              497
+            ]
+          }
+        ]
+      ],
+      "step": 5,
+      "tokens_per_second": 4384.838095720983,
+      "update_norm": 0.8646284937858582,
+      "wall_s": 0.22186864299999343
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.21353189999999955,
+      "effective_tps": 4684.27487087344,
+      "event_s": 0.21305325317382812,
+      "gradient_before_clip": 0.41169893741607666,
+      "labels": 998,
+      "layer_grad_after_clip": [
+        0.008447973057627678,
+        0.007991851307451725,
+        0.008202950470149517,
+        0.014197142794728279
+      ],
+      "lr": 0.0004109423525312737,
+      "objective": 9.433126449584961,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              467,
+              517,
+              519,
+              545
+            ],
+            "served": [
+              467,
+              517,
+              519,
+              545
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              471,
+              562,
+              535,
+              480
+            ],
+            "served": [
+              471,
+              562,
+              535,
+              480
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              527,
+              508,
+              506,
+              507
+            ],
+            "served": [
+              527,
+              508,
+              506,
+              507
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              485,
+              509,
+              539,
+              515
+            ],
+            "served": [
+              485,
+              509,
+              539,
+              515
+            ]
+          }
+        ]
+      ],
+      "step": 6,
+      "tokens_per_second": 4806.310087950303,
+      "update_norm": 0.5219206809997559,
+      "wall_s": 0.20243421600002875
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.20831780000000322,
+      "effective_tps": 4800.917713625842,
+      "event_s": 0.20787692260742188,
+      "gradient_before_clip": 0.43228304386138916,
+      "labels": 998,
+      "layer_grad_after_clip": [
+        0.009713091887533665,
+        0.008400064893066883,
+        0.008760788477957249,
+        0.015037632547318935
+      ],
+      "lr": 0.00018594235253127368,
+      "objective": 9.427229881286621,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              531,
+              529,
+              512,
+              476
+            ],
+            "served": [
+              531,
+              529,
+              512,
+              476
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              484,
+              546,
+              536,
+              482
+            ],
+            "served": [
+              484,
+              546,
+              536,
+              482
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              529,
+              523,
+              506,
+              490
+            ],
+            "served": [
+              529,
+              523,
+              506,
+              490
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              511,
+              489,
+              526,
+              522
+            ],
+            "served": [
+              511,
+              489,
+              526,
+              522
+            ]
+          }
+        ]
+      ],
+      "step": 7,
+      "tokens_per_second": 4925.991722197256,
+      "update_norm": 0.238845095038414,
+      "wall_s": 0.19749216399998204
+    },
+    {
+      "changed_tensors": 93,
+      "cpu_process_s": 0.1834598000000014,
+      "effective_tps": 5442.169175347054,
+      "event_s": 0.1830152587890625,
+      "gradient_before_clip": 0.39978334307670593,
+      "labels": 996,
+      "layer_grad_after_clip": [
+        0.00926926452666521,
+        0.009220471605658531,
+        0.009691393934190273,
+        0.015802353620529175
+      ],
+      "lr": 0.0001,
+      "objective": 9.425952911376953,
+      "optimizer_states": 93,
+      "routed": [
+        [
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              522,
+              507,
+              509,
+              510
+            ],
+            "served": [
+              522,
+              507,
+              509,
+              510
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              497,
+              544,
+              527,
+              480
+            ],
+            "served": [
+              497,
+              544,
+              527,
+              480
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              528,
+              523,
+              494,
+              503
+            ],
+            "served": [
+              528,
+              523,
+              494,
+              503
+            ]
+          },
+          {
+            "active": 4,
+            "capacity": 640,
+            "dropped_assignments": 0,
+            "requested": [
+              493,
+              533,
+              511,
+              511
+            ],
+            "served": [
+              493,
+              533,
+              511,
+              511
+            ]
+          }
+        ]
+      ],
+      "step": 8,
+      "tokens_per_second": 5595.161883087735,
+      "update_norm": 0.13021203875541687,
+      "wall_s": 0.17390346400009093
+    }
+  ],
+  "timestamp": "2026-12-23T18:42:58.182417+00:00",
+  "validation": [
+    9.472628376157987,
+    9.424989535083876
+  ]
+}

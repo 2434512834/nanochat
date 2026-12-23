@@ -1,0 +1,2140 @@
+[
+  {
+    "expected": "青山绿水",
+    "id": "copy-001",
+    "input_tokens": 33,
+    "normalized_correct": false,
+    "output_tokens": 11,
+    "passed": false,
+    "prediction": "1\n【答案】\n11",
+    "prompt_sha256": "b815a435bac2dea1fe78eacf48e34024ab34ea8298b7c21da293e2dcd6147497",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "A7b-042",
+    "id": "copy-002",
+    "input_tokens": 41,
+    "normalized_correct": false,
+    "output_tokens": 23,
+    "passed": false,
+    "prediction": "【推导】\n4+4+4\n3【校验】\n24",
+    "prompt_sha256": "a4eef35d4c73f87c9883367ac00ffd1cd9f9b8a979d022d8d812778bf1c7edad",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "杭州",
+    "id": "extract-001",
+    "input_tokens": 25,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n12",
+    "prompt_sha256": "62f125110e02cbb2179f5a4dcffa283a7c4f1b82c2b919d5f3e9c1f9a427ae70",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "QF-219",
+    "id": "extract-002",
+    "input_tokens": 32,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【校验】\n12",
+    "prompt_sha256": "f3b93159a72aa48c1fedbe82bfffb8f61c362bc4dc7d3970842780b65be8d0c1",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "75",
+    "id": "arith-001",
+    "input_tokens": 21,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n24",
+    "prompt_sha256": "c9f56d73cfd5fb1dab734858910e78cbfda6f2187237b3f4c27235de89d371c3",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "85",
+    "id": "arith-002",
+    "input_tokens": 22,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n24",
+    "prompt_sha256": "5551f0878936e4b8d805bb2a383d22f8c6e7e3b03db880d26ed1e6eccff9ddb0",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "126",
+    "id": "arith-003",
+    "input_tokens": 20,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n12",
+    "prompt_sha256": "5469b0b909482a5c0a1f1206c67c524245f2756f236abdc4bf276a1d5660364b",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "12",
+    "id": "arith-004",
+    "input_tokens": 23,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n12",
+    "prompt_sha256": "502ae689a8ea2c32239d0f04affb767f066dd0624c1c6b461e3c8ff269d29676",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "甲",
+    "id": "logic-001",
+    "input_tokens": 32,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n12",
+    "prompt_sha256": "7a29dd5a2eb5c8e4a48c2c2694eb3fd1b7dec79b63eeed8b357abe3bbb2b56bc",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "是",
+    "id": "logic-002",
+    "input_tokens": 24,
+    "normalized_correct": false,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n24",
+    "prompt_sha256": "71f8bdaa2588d295031c5327d623a1643efa88a60cf438de913fa765f2f7190d",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "春天好",
+    "id": "instruction-001",
+    "input_tokens": 20,
+    "normalized_correct": false,
+    "output_tokens": 77,
+    "passed": false,
+    "prediction": "24+24+24+2=24\n24+2=24\n24=24=24+2=24+2=24\n【校验2\n24=2=24\n24+2=24+2=24\n【答案】\n24",
+    "prompt_sha256": "eb9897c704c25e1553f41c06d58bfeede3742d448cf921072d32f195c44b5f2a",
+    "scoring_rule": "literal_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "绿、蓝、红",
+    "id": "instruction-002",
+    "input_tokens": 36,
+    "normalized_correct": false,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "【答案】\n24+4=24\n24=24=24=24=24+2=24+2=24\n【校验】\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n24=24+2=24\n【答案】\n24+2=24\n24=24=24\n24=24=24=24=24=24=24+2=24\n【答案】\n24-2=24\n24=24+2=24+2=24\n24+2=24-2=24\n2=24\n24=24\n24=24\n2=24-2=24\n2=24\n2=24-2=24\n24=24=24=24\n24\n2=24\n24+2=24\n24\n2=24\n2=24\n2=24\n2=24+2=24\n24\n24=24\n2=24\n24\n24=24=24\n2=24\n2=24\n2=24\n24=24+2=24\n2=24\n【答案】\n24-2=24\n24-2=24\n24=24=24=24\n24=24+2=24-2=24\n2=24\n24\n2=24\n24+2=24-2=24\n【答案】\n24-2=24\n2=24-2=24=24\n2=24\n2=24\n2=24\n24",
+    "prompt_sha256": "378d620c8cb33e0f6da993298d7667834d2d1bdbfa4e7a5cf79a273ee378e83c",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "记住了",
+    "id": "name-001-t0",
+    "input_tokens": 19,
+    "normalized_correct": false,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "10",
+    "prompt_sha256": "a4c825e4e815c79e47b343a58dfd1b0e9b3babc6d2732a71a8d1400cbed2a12f",
+    "scoring_rule": "zh_short_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "小雨",
+    "id": "name-001-t1",
+    "input_tokens": 37,
+    "normalized_correct": false,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n4+4+4\n6\n36-2=12\n【答案】\n12",
+    "prompt_sha256": "022451913d4c48aa3d841c3ba927ff6e82f5e879603058fe58c039f89f33dab8",
+    "scoring_rule": "zh_short_v2",
+    "stop": "end",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "小云",
+    "id": "name-001-t2",
+    "input_tokens": 56,
+    "normalized_correct": false,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "【答案】\n24+4=24\n24\n24\n24=24\n24+2=24+2=24\n【校验】\n24+2=24\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n【校验】\n24-2=24\n【答案】\n24+2=24\n【校验】\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n【答案】\n24+2=24\n24+2=24\n24\n【答案】\n24+2=24\n2=24\n24+2=24\n24=24\n2=24\n【答案】\n24+2=24\n24\n24=24+2=24\n24=24+2=24\n24+2=24+2=24\n24+2=24+2=24\n24\n24+2=24+2=24\n2=24+2=24+2=24\n24\n24\n2=24\n2=24\n2=24\n24\n24\n24\n2=24\n24+2=24\n24\n24=24+2=24\n24\n24+2=24-2=24\n24+2=24+2=24\n24+2=24+2=24\n24+2=24+2=24\n2=24\n2=24\n24\n24+2=24-2=24\n24\n24=24-2=24\n24=24+2=24\n24-2=24+2=24\n24=24+",
+    "prompt_sha256": "6a48b54a4df47b6929584fba227410d0e14080f32eb99c6a308450db237f8403",
+    "scoring_rule": "zh_short_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "id": "w01",
+    "input_tokens": 297,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[\":[{\":[{\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":\":[\":[\":[\":[\":\":[\":\":[\":[\":\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":\":\":\":\":\":[\":\":[\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "01ff20393c7eeca71b41e19fe39d321944d6e94a0979166af934682d22e6a783",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w01",
+      "passed": false,
+      "state_correct": false,
+      "task": "single_summary"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w02",
+    "input_tokens": 386,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[\":[\":[\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":[\":\":\":\":\":\":[\":[\":[\":[\":[\":\":\":\":\":\":[\":\":[\":[\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "12896a6b3848f73bcea50036413dd82a9caf07b79703a09ab61906c05fe7b881",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 3,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w02",
+      "passed": false,
+      "state_correct": false,
+      "task": "multi_summary"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w03",
+    "input_tokens": 288,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[{\":[\":[\":[{\":[{\":[\":[\":[\":[{\":[\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":\":\":[\":[\":\":\":\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":[\":\":\":\":\":\":\":[\":\":\":\":\":\":[\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "337f0f98af3c239df8a4f17a907c1609b22fc6332222f1715cd8b4929e06f780",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w03",
+      "passed": false,
+      "state_correct": false,
+      "task": "paper_summary"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w04",
+    "input_tokens": 390,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[\":[{\":[{\":[\":[\":[\":[{\":[\":[{\":[{\":[\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":[\":[\":[\":[\":\":[\":\":\":\":[\":[\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "9cd9c3a2f39d1d0e167f93c327c368b7a6416c274cf683f6a52aef0afd45e0b2",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w04",
+      "passed": false,
+      "state_correct": false,
+      "task": "comparison"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w05",
+    "input_tokens": 392,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[\":[\":[\":[{\":[{\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":\":[\":\":\":[\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\"",
+    "prompt_sha256": "04dd6bf91ef628083d97fe3ed337bcc9205f404cf0506598eab9b33066a19804",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w05",
+      "passed": false,
+      "state_correct": false,
+      "task": "conflict"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w06",
+    "input_tokens": 249,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[\":[\":[\":[{\":[{\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\"",
+    "prompt_sha256": "89fc9e54d831b9049128d478a48580146e06e7daf3a441db8fcce40edf852669",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w06",
+      "passed": false,
+      "state_correct": false,
+      "task": "citation"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w07",
+    "input_tokens": 290,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":\":[\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "5aaee5bb6f3b1ba40c86bb2ebdd06c5e5adcb74c13863441f70a04b23bf951ff",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w07",
+      "passed": false,
+      "state_correct": false,
+      "task": "fact"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w08",
+    "input_tokens": 406,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[\":[\":[\":[\":[\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":[\":\":\":\":\":[\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\"",
+    "prompt_sha256": "0e82b621a75766d0a146cd0078527a17c09393fe3e582ec051102b6721c17fd4",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w08",
+      "passed": false,
+      "state_correct": false,
+      "task": "technical_report"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w09",
+    "input_tokens": 328,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":\":[\":\":\":[\":[\":[\":[\":[\":[\":\":\":\":\":[\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "c378454f87bc3275b92d65a7ed22902168a9946f111dbdb214655375aa179278",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 0,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w09",
+      "passed": false,
+      "state_correct": false,
+      "task": "missing"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w10",
+    "input_tokens": 286,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[{\":[{\":[\":[{\":[{\":[{\":[{\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":[\":[\":[\":\":\":\":[\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "294677e1d29c038eb7c036d59cdc0c6222d03e9ed40e4dd204f6826c50a52d8e",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w10",
+      "passed": false,
+      "state_correct": false,
+      "task": "injection"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w11",
+    "input_tokens": 460,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":\":[\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "8958b544f2b8ef7246e3ced57ac29eed7138f00378eff08ee6c97e05d1f1300c",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 3,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w11",
+      "passed": false,
+      "state_correct": false,
+      "task": "timeline"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w12",
+    "input_tokens": 345,
+    "output_tokens": 9,
+    "passed": false,
+    "prediction": "【答案】\n12",
+    "prompt_sha256": "3765249b61a4fdb550a5017a8ffbc648a7181c03847d4f4fa3d5a64b31f48d3b",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 3,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w12",
+      "passed": false,
+      "state_correct": false,
+      "task": "claim_evidence"
+    },
+    "stop": "end",
+    "suite": "web"
+  },
+  {
+    "id": "w13",
+    "input_tokens": 374,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":[\":[\":[\":[\":[\":\":[\":[\":\":\":\":[\":[\":\":\":\":\":\":[\":\":\":\":\":[\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":",
+    "prompt_sha256": "a7814a9b300e3c56da884d8c16921ff5c32925eedfbf1f8538953fc6f507e1ff",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w13",
+      "passed": false,
+      "state_correct": false,
+      "task": "risk"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w14",
+    "input_tokens": 407,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[{\":[{\":[{\":[{\":[{\":[\":[\":[\":[{\":[\":[\":[\":[{\":[\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":[\":\":\":\":\":\":\":[\":\":[\":[\":[\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\"",
+    "prompt_sha256": "cfcb446bbfca945038e8469ee66c0b961356771862786eec36a781e417d25b08",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 2,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w14",
+      "passed": false,
+      "state_correct": false,
+      "task": "research_comparison"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w15",
+    "input_tokens": 395,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[{\":[\":[{\":[{\":[\":[\":[\":[\":[\":[{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":\":\":\":\":\":[\":[\":[\":[\":[\":[\":\":\":\":\":[\":[\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":[\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\":\"",
+    "prompt_sha256": "e57ad6c4d29c336edf083db8ecc90c9b7d62ec732b809c6244fb699ff88317a9",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 1,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w15",
+      "passed": false,
+      "state_correct": false,
+      "task": "multi_hop"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "w16",
+    "input_tokens": 1251,
+    "output_tokens": 512,
+    "passed": false,
+    "prediction": "{\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\":[\"",
+    "prompt_sha256": "38d2b41b7e7b638916ca201f526c43f71473d43fb7d7f9b5f9f00eb633df4ba0",
+    "scoring": {
+      "citations_correct": 0,
+      "claims_expected": 10,
+      "errors": [
+        "invalid_json_or_schema"
+      ],
+      "evidence": [],
+      "facts_correct": 0,
+      "id": "w16",
+      "passed": false,
+      "state_correct": false,
+      "task": "ten_sources"
+    },
+    "stop": "budget",
+    "suite": "web"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.math.15",
+    "input_tokens": 53,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "c071c01ddf058d19249d192cd416b927f236b27c7245e93200e52d6c0d222202",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.math.16",
+    "input_tokens": 53,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "fb661b6989695f2d1442b1b7ece2e9227441f7b8dda38d7da400495ff83df6ed",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.logic.15",
+    "input_tokens": 66,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "11",
+    "prompt_sha256": "41c61086fd441175cc424ea04917d1460a3ab4cf99002a4154c3e116358aa280",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.logic.16",
+    "input_tokens": 66,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "11",
+    "prompt_sha256": "fac5c6b42f66ce32c45fb09f6439cfae3783cf2e0e82ed7a656074352d4bb33f",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.code.15",
+    "input_tokens": 58,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "3816cc53d84462ffdf914e88c68b7da609a0900c5b728f34ff6b8e07dc9ba900",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.code.16",
+    "input_tokens": 58,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "7f4de413ae448937348417e3ae2a068de1277820076d96a249f631c84a7c237d",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.commonsense.15",
+    "input_tokens": 61,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "555de8214fbbe1999c6000b4e10cd675a5b2b908cbe2db26c4b367c3506654af",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.commonsense.16",
+    "input_tokens": 61,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "3b058c839550b3fcbcd26d8e0cfba0a7ad6fc90f2368ef1904feddf01297e947",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.multi_hop.15",
+    "input_tokens": 55,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "桃村",
+    "prompt_sha256": "7443ae3dc51232b2bde239ceefaeabece8106148cddbf3f678234c9959b34ec1",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.multi_hop.16",
+    "input_tokens": 55,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "桃村",
+    "prompt_sha256": "a19bd12c942ecf92aa497a38bb87de579576d3ee88e0bf019014a28473a7a7d6",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.transitivity.15",
+    "input_tokens": 79,
+    "output_tokens": 4,
+    "passed": false,
+    "prediction": "选手11",
+    "prompt_sha256": "79167f4a3e49b5acea04e2e9e05c49896b70b4a8a9ca95741dcb372588e8a380",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.transitivity.16",
+    "input_tokens": 79,
+    "output_tokens": 4,
+    "passed": false,
+    "prediction": "选手11",
+    "prompt_sha256": "74efdca62acce078d7dbdb20698d0aed45855616e8d96e7a152b50810211bf53",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.long_document.15",
+    "input_tokens": 700,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "921724a893a47a83bfe44a4de357bf2621c78734af290d2c2244a65d1a25afb2",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.long_document.16",
+    "input_tokens": 700,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "a4d71725a3716fbf5f72ec69c6e330f4c0fb6fb80ea29e2dff1ed0d7bfc046b8",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.causal.15",
+    "input_tokens": 75,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "800400f6247952d2b0dbfa4873f997558a64e067df8eef7281dd0ee499539171",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.causal.16",
+    "input_tokens": 75,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "9ca5b6bee2186f09cd82884412a4de567fcc736dcdf403c098a79af9fca29a20",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.planning.15",
+    "input_tokens": 65,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "11",
+    "prompt_sha256": "bad97b9a948d11f631402b49fcaf10a6b0464ceafc635350357c3833e26acc35",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.planning.16",
+    "input_tokens": 65,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "e46386959b4b6f4f07214a7edb5e06cea2a0f673cd0700e03ca74efbb409d7dd",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.extraction.15",
+    "input_tokens": 75,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "d8438dbddee3c4e116b0282b5a562173f5f938d6707a762856256627aa79eb5b",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.extraction.16",
+    "input_tokens": 75,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "186fcc936027fc307eaef9ee0f264af0f9a9286da2723ce99c23caf402636869",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.counterfactual.15",
+    "input_tokens": 66,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "90cded92c9a60286f9609ca91d208d18b069650f2b4d4e9887765695eb173a1c",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.counterfactual.16",
+    "input_tokens": 66,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "cb5153729a23ca98855f3f4836e67dba42ce2f04725026c325ce80da7ff9c74e",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.structured.15",
+    "input_tokens": 67,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "82f3e02ffffcf115b83524e0ec2becc64c282d72321506ce6faed7d5eaea23ad",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.structured.16",
+    "input_tokens": 67,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "66b1b1d28d4fe8ef35c833fa5bc5f2ea7464dd9383bef22d693fab93226e7f65",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.self_check.15",
+    "input_tokens": 71,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "12",
+    "prompt_sha256": "75d3c068a2d82c430c1235f7e42b7326f81b4c0bb1ee3090f273648a8d05742b",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.self_check.16",
+    "input_tokens": 71,
+    "output_tokens": 2,
+    "passed": false,
+    "prediction": "24",
+    "prompt_sha256": "a7c630baad2d5fa2aa910487387c0c8b34eeaeede282ee0e6e77c2131023400e",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": null,
+      "step_scores": [],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "direct"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.math.15",
+    "input_tokens": 106,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "4d90327068f524e83141a305f63c09a8cb2f99ca8f87c64a8e3f50091359905f",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.math.16",
+    "input_tokens": 106,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "f3f06b6b4b0fe594606f36c895ac3c7687ef2a9e21568b1cb1087eea8ed05168",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.logic.15",
+    "input_tokens": 119,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "bf01b044a5b335c456e0b0ff29fed128a24c869cfd56e872610f88bd5504c007",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.logic.16",
+    "input_tokens": 119,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "4a68c26e73892fe211ee655aef401f06de165adb06e39594cf9a556b90d04db7",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.code.15",
+    "input_tokens": 111,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "833d25e9b823335af3ca3e805d222bfc32cd64a4b1834fc8225ada7a74f61c6d",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.code.16",
+    "input_tokens": 111,
+    "output_tokens": 31,
+    "passed": false,
+    "prediction": "【推导】\n9+4=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "3424e49175fb83accbf12b77666b94d668fd83184af72b2383e315b127a272ce",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.commonsense.15",
+    "input_tokens": 114,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "00ef9b23f98d011b25c56659b0ea62d9756822a41c02e91ac889407dfc6d9661",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.commonsense.16",
+    "input_tokens": 114,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "f2ffffff8ecb8bf49f5ac395ca4e6609318e5a2d5eb87a679d35598b8c69971b",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.multi_hop.15",
+    "input_tokens": 108,
+    "output_tokens": 30,
+    "passed": false,
+    "prediction": "【推导】\n小梅就读梅校\n梅校位于桃村\n【答案】\n桃村",
+    "prompt_sha256": "2fe7fb6d702608c1d067e0737c614855918c483f230fcdfcc2d4d08c940bfe12",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.multi_hop.16",
+    "input_tokens": 108,
+    "output_tokens": 30,
+    "passed": false,
+    "prediction": "【推导】\n小梅就读梅校\n梅校位于梅村\n【答案】\n梅村",
+    "prompt_sha256": "1722e3850c982d523d0923a6065febf9190e9e720476805025944500bcc99312",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.transitivity.15",
+    "input_tokens": 132,
+    "output_tokens": 10,
+    "passed": false,
+    "prediction": "【推导】\n选手1",
+    "prompt_sha256": "c5bb8559f43afdc28d82f639e1789c99ddf7d544c69597d598481753e1247f77",
+    "scoring": {
+      "format_valid": false,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.transitivity.16",
+    "input_tokens": 132,
+    "output_tokens": 10,
+    "passed": false,
+    "prediction": "【推导】\n选手1",
+    "prompt_sha256": "3740e44075e6b3c9f1c1fd5bf1e02de817bee9f389700e04450f3728cfff26c0",
+    "scoring": {
+      "format_valid": false,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.long_document.15",
+    "input_tokens": 753,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "1d7412c1b43171007244053d026f1b3c737638e29989ae7fd3c41d4f2d261a2a",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.long_document.16",
+    "input_tokens": 753,
+    "output_tokens": 31,
+    "passed": false,
+    "prediction": "【推导】\n4+4=12\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "8636c3dc76bc066de51919f529765d9459590999bced347ed4ba375ea4459d18",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.causal.15",
+    "input_tokens": 128,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "b1a69c1503eb0f501137a1608f67aeff6754ea23bf98e8fbe1c9829224d009aa",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.causal.16",
+    "input_tokens": 128,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "6945ae6977e1f36dc2ed5b1ac5ea4f2088755bce1b43bda072db818e766fd8e3",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.planning.15",
+    "input_tokens": 118,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "b2e5e24be8d2a69c3c9f8dd18bd7b233e470f93fe1394185caf865a8550650de",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.planning.16",
+    "input_tokens": 118,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "5d8c8ec75d39facad7777a0f5aee617bb9e954f86702597aaa5eb117cb09909f",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.extraction.15",
+    "input_tokens": 128,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12-1=12\n【答案】\n12",
+    "prompt_sha256": "e98434851a7deddefc86e5162910736680d337c36f1c3eaead3d3914be6e9b2c",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.extraction.16",
+    "input_tokens": 128,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12-1=12\n【答案】\n12",
+    "prompt_sha256": "47147e19ca1a7c14810e8d820236397e84a69d001dfc8c05cac6914ee8387599",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.counterfactual.15",
+    "input_tokens": 119,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "75087d160577363a42946cb217e7a2b837e330c5b61c5a127f05fef953e6bac3",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.counterfactual.16",
+    "input_tokens": 119,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "2194514cca8cba118a5f1cd62f5debbc4cf2398eb271fe08c294b50e7b04ef0b",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.structured.15",
+    "input_tokens": 120,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "5c969a21aacedeeea5cff6ece74be641ff3f88ffc2a850a749028bbe7fe9d0b8",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.structured.16",
+    "input_tokens": 120,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "e3cee1f6bfa5d3e3c4553c54031e9c71f3b6fed3111e7f23f5b75cf42fcd4eb8",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.self_check.15",
+    "input_tokens": 124,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+3=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "3fcb9edadbe20c799dd85867ffcdc19f03f117999664d1e8e2c8982497e28f27",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.self_check.16",
+    "input_tokens": 124,
+    "output_tokens": 32,
+    "passed": false,
+    "prediction": "【推导】\n12+2=12\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "ab721a2cf2e006700c231c68df5f294d6d0c853042da2475142a56a259daf9e1",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": null
+    },
+    "stop": "end",
+    "suite": "reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.math.15",
+    "input_tokens": 133,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n求总量再减去赠送量\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "f54a39d7e4069cb1f994c93038afdda6bafae262272f9e7c1837f00f4384a255",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.math.16",
+    "input_tokens": 133,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n读取字段计算总价\n【推导】\n12+2=12\n12+2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "83949d4038081ea10c62a373b06019bbe6b465607843ad8237bf8309c0009b89",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.logic.15",
+    "input_tokens": 146,
+    "output_tokens": 67,
+    "passed": false,
+    "prediction": "【拆解】\n从乙推出甲再推出丙\n【推导】\n12+2=12\n12-2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "707f8aee950919ea49dca3f0dd7b43cde9cd21d423fc6cacafc9809c1be07385",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.logic.16",
+    "input_tokens": 146,
+    "output_tokens": 67,
+    "passed": false,
+    "prediction": "【拆解】\n从乙推出甲再推出丙\n【推导】\n12+2=12\n12-2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "3165fb3b1b74cbd504ff6cc8a2a142319561501a9289f2105288d7f1e0a54bd0",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.code.15",
+    "input_tokens": 138,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n求总量再减去赠送量\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "e0795a7ab45c076350f9aa1171635b22619b55115af101e4731f819351aa1912",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.code.16",
+    "input_tokens": 138,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n读取字段计算总价\n【推导】\n12+2=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "dd6c425275830458579b8f6583708e0f4589fe01881d0f61ab07f08531339a09",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.commonsense.15",
+    "input_tokens": 141,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n先后累加两段时长\n【推导】\n12+3=12\n12+2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "ae5f3fb6ed3d9ccf4903ea31fb0f8b14a54fb2b4918b0854b37620c2801b8275",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.commonsense.16",
+    "input_tokens": 141,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n先后累加两段时长\n【推导】\n12+2=12\n12+2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "0c622c3328d4bb7b7cd59125ebe6b28f3f42e879bf1f3a225a9d479e4dce8cc2",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.multi_hop.15",
+    "input_tokens": 135,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n先查学校再查村庄\n【推导】\n小梅就读梅校\n梅校位于桃村\n【校验】\n桃村←梅校←小梅\n【答案】\n桃村",
+    "prompt_sha256": "e5e2c4806a161034aa9b3f9ca9710ed7bc041c919ada060f1a503c01b93e2372",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.multi_hop.16",
+    "input_tokens": 135,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n先查学校再查村庄\n【推导】\n小梅就读梅校\n梅校位于桃村\n【校验】\n梅村←梅校←小梅\n【答案】\n桃村",
+    "prompt_sha256": "43cc9ba9edba04e14c3c538c4785f6a73627fc3466044d7c8a8b893a63763588",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.transitivity.15",
+    "input_tokens": 159,
+    "output_tokens": 83,
+    "passed": false,
+    "prediction": "【拆解】\n沿先后关系推两步\n【推导】\n选手10早于选手10\n选手10早于选手10\n【校验】\n选手10←选手10←选手10\n【答案】\n选手10",
+    "prompt_sha256": "703422998eeea056ce479206b21861bb54ce82acc9a80f593778145f1c570834",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.transitivity.16",
+    "input_tokens": 159,
+    "output_tokens": 83,
+    "passed": false,
+    "prediction": "【拆解】\n沿先后关系推两步\n【推导】\n选手10早于选手10\n选手10早于选手10\n【校验】\n选手10←选手10←选手11\n【答案】\n选手10",
+    "prompt_sha256": "92859e097fbf554b2e7c46d23aa334347596974b0e982c173bf6ef5acc3fc028",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.long_document.15",
+    "input_tokens": 780,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n只合并甲仓三段记录\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "58ca4e4705a8453c427d997f0d60e78ac4b3564fbee062b1f49d09956492ff24",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.long_document.16",
+    "input_tokens": 780,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n只合并甲仓三段记录\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "120718cc87b7789ef3c10f1b246449597e153b0ff0e42e99644535dc66ccb932",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.causal.15",
+    "input_tokens": 155,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n合并独立升降效应\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "7ddc13006649985bcba2c385e25f68f94ff47b0b811286dadbac9fa744a76745",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.causal.16",
+    "input_tokens": 155,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n合并独立升降效应\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "9a29dde08c1f1ce8e5023a2d4f13feddc22e4c2d4ecc4dffbeb9b85a94ca8a69",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.planning.15",
+    "input_tokens": 145,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n先后累加两段时长\n【推导】\n12+3=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "63a69396e5e16cb316b2dde994ffb865aba039b127c1964f1e5ee26004791f96",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.planning.16",
+    "input_tokens": 145,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n先后累加两段时长\n【推导】\n12+2=12\n12+2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "daa4abef7008dc43be5cf1458a7826d56397dd6e45b4314c9fdaf0788e1638bc",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.extraction.15",
+    "input_tokens": 155,
+    "output_tokens": 65,
+    "passed": false,
+    "prediction": "【拆解】\n选出甲乙再扣折扣\n【推导】\n12+3=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "f2f9e67987ecdbc554baba41205d040955d735129d57a7a1d6b77e7fcadd8c59",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.extraction.16",
+    "input_tokens": 155,
+    "output_tokens": 65,
+    "passed": false,
+    "prediction": "【拆解】\n选出甲乙再扣折扣\n【推导】\n12+2=12\n12-2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "3d0363c3965d9672498c9466e599bb9a169457fa8b3fc47589e318608d57db37",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.counterfactual.15",
+    "input_tokens": 146,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n替换支出为收入后汇总\n【推导】\n12+3=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "9e57c1a7e6697b04603790fe86993ce98f2e9dbe9e2cb855045f729df0769e58",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.counterfactual.16",
+    "input_tokens": 146,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n替换支出为收入后汇总\n【推导】\n12+2=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "7f379bcb438b264a5ff2db59743438e8bca8e0d49a8d2856748f83ce6b43dda4",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.structured.15",
+    "input_tokens": 147,
+    "output_tokens": 64,
+    "passed": false,
+    "prediction": "【拆解】\n读取字段计算总价\n【推导】\n12+3=12\n12+2=12\n【校验】\n12+2=12\n【答案】\n12",
+    "prompt_sha256": "cd279a4cd0895080ed2081bacba79d00c9350804c101add072a39a8e8181456f",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.structured.16",
+    "input_tokens": 147,
+    "output_tokens": 63,
+    "passed": false,
+    "prediction": "【拆解】\n读取字段计算总价\n【推导】\n4+4=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "0202527b19f8face0e64c3e503d7e87ee06543724ffd8337d860c6ea515cf772",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.self_check.15",
+    "input_tokens": 151,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n重算草稿首步再相乘\n【推导】\n12+2=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "91c31977cb4c95e190f83f794c52e9bbac403270c3cb8accf6c6d62bc5370ad3",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  },
+  {
+    "id": "nanochat.original.zh-proof.v1.self_check.16",
+    "input_tokens": 151,
+    "output_tokens": 66,
+    "passed": false,
+    "prediction": "【拆解】\n重算草稿首步再相乘\n【推导】\n12+2=12\n12+2=12\n【校验】\n12-2=12\n【答案】\n12",
+    "prompt_sha256": "5e84bc7f933884001f008070fb44c5b014bd7ae71fd55ad4299cbdf1c588fdbe",
+    "scoring": {
+      "format_valid": true,
+      "outcome_correct": false,
+      "process_correct": false,
+      "step_scores": [
+        false,
+        false
+      ],
+      "success": false,
+      "verification_correct": false
+    },
+    "stop": "end",
+    "suite": "structured_reasoning"
+  }
+]

@@ -1,0 +1,356 @@
+[
+  {
+    "expected": "青山绿水",
+    "id": "copy-001",
+    "input_tokens": 33,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "b815a435bac2dea1fe78eacf48e34024ab34ea8298b7c21da293e2dcd6147497",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "A7b-042",
+    "id": "copy-002",
+    "input_tokens": 41,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "a4eef35d4c73f87c9883367ac00ffd1cd9f9b8a979d022d8d812778bf1c7edad",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "杭州",
+    "id": "extract-001",
+    "input_tokens": 25,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "62f125110e02cbb2179f5a4dcffa283a7c4f1b82c2b919d5f3e9c1f9a427ae70",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "QF-219",
+    "id": "extract-002",
+    "input_tokens": 32,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "f3b93159a72aa48c1fedbe82bfffb8f61c362bc4dc7d3970842780b65be8d0c1",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "75",
+    "id": "arith-001",
+    "input_tokens": 21,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "c9f56d73cfd5fb1dab734858910e78cbfda6f2187237b3f4c27235de89d371c3",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "85",
+    "id": "arith-002",
+    "input_tokens": 22,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "5551f0878936e4b8d805bb2a383d22f8c6e7e3b03db880d26ed1e6eccff9ddb0",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "126",
+    "id": "arith-003",
+    "input_tokens": 20,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "5469b0b909482a5c0a1f1206c67c524245f2756f236abdc4bf276a1d5660364b",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "12",
+    "id": "arith-004",
+    "input_tokens": 23,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "502ae689a8ea2c32239d0f04affb767f066dd0624c1c6b461e3c8ff269d29676",
+    "scoring_rule": "decimal_literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "甲",
+    "id": "logic-001",
+    "input_tokens": 32,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 而且 还会 卖萌 几号 执着 气温饼 居然 不去 九 六彼此彼此 热 坑",
+    "prompt_sha256": "7a29dd5a2eb5c8e4a48c2c2694eb3fd1b7dec79b63eeed8b357abe3bbb2b56bc",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "是",
+    "id": "logic-002",
+    "input_tokens": 24,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 而且 还会 卖萌 几号 执着 气温饼 居然 不去 九 六彼此彼此 热 坑",
+    "prompt_sha256": "71f8bdaa2588d295031c5327d623a1643efa88a60cf438de913fa765f2f7190d",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "春天好",
+    "id": "instruction-001",
+    "input_tokens": 20,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "eb9897c704c25e1553f41c06d58bfeede3742d448cf921072d32f195c44b5f2a",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "绿、蓝、红",
+    "id": "instruction-002",
+    "input_tokens": 36,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "378d620c8cb33e0f6da993298d7667834d2d1bdbfa4e7a5cf79a273ee378e83c",
+    "scoring_rule": "literal_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "记住了",
+    "id": "name-001-t0",
+    "input_tokens": 19,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "a4c825e4e815c79e47b343a58dfd1b0e9b3babc6d2732a71a8d1400cbed2a12f",
+    "scoring_rule": "zh_short_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "小雨",
+    "id": "name-001-t1",
+    "input_tokens": 37,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "022451913d4c48aa3d841c3ba927ff6e82f5e879603058fe58c039f89f33dab8",
+    "scoring_rule": "zh_short_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "小云",
+    "id": "name-001-t2",
+    "input_tokens": 56,
+    "normalized_correct": false,
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "6a48b54a4df47b6929584fba227410d0e14080f32eb99c6a308450db237f8403",
+    "scoring_rule": "zh_short_v2",
+    "stop": "budget",
+    "strict_correct": false,
+    "suite": "zh"
+  },
+  {
+    "expected": "1294",
+    "id": "early-0",
+    "input_tokens": 12272,
+    "offsets": [
+      367
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "3796668f7326dca79f1545deed8a02c88876978733f6eee9721a637773d86ad0",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "6371",
+    "id": "early-1",
+    "input_tokens": 12272,
+    "offsets": [
+      367
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "45b4c34eed6a55a9c3cf3eff40ef3d2ed248a86a03e338c82ba7f807e3c7d3ac",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "1294",
+    "id": "middle-0",
+    "input_tokens": 12272,
+    "offsets": [
+      6131
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "2a0fd5c0cabb75e6db5e2a01694a06588a17e5c81fb2c8614df5a665deb41a2f",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "6371",
+    "id": "middle-1",
+    "input_tokens": 12272,
+    "offsets": [
+      6131
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "44c226c2b9eda787c09d68b257a1353cef60c4fcc733c985cc3db7e9f75d6402",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "1294",
+    "id": "late-0",
+    "input_tokens": 12272,
+    "offsets": [
+      11648
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "ca73dffb29076e84c4552f459506d691f3ae9286f98418d4181b41f30fa1d3f8",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "6371",
+    "id": "late-1",
+    "input_tokens": 12272,
+    "offsets": [
+      11648
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "1f7724cf9d4b9b56df550bbb5c67c8acc057d38828bcbb29529e33d2e0fd4edc",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "1294,6371",
+    "id": "multi-0",
+    "input_tokens": 12272,
+    "offsets": [
+      857,
+      10781
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "425145373687ab15a9c7b245ae5d9446eab074a552b3a76a97109f6add17db20",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "6371,1294",
+    "id": "multi-1",
+    "input_tokens": 12272,
+    "offsets": [
+      857,
+      10781
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "5966bdfafef72a3506a49bbc917cf582bf8981f8087711504f462d259e39bde4",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "1294",
+    "id": "join-0",
+    "input_tokens": 12272,
+    "offsets": [
+      612,
+      11153
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "7f80722983610527901db0cc3a597a24747513893449539b9c38ab5fae933fa0",
+    "stop": "budget",
+    "suite": "long"
+  },
+  {
+    "expected": "6371",
+    "id": "join-1",
+    "input_tokens": 12272,
+    "offsets": [
+      612,
+      11153
+    ],
+    "output_tokens": 16,
+    "passed": false,
+    "prediction": "钱 呀 养着 七彩 祥云画\n希望咯 不论 八字",
+    "prompt_sha256": "9945465e00486dcb0d65f80e06198630e8a1d5ca2032fc6be525e9d887218389",
+    "stop": "budget",
+    "suite": "long"
+  }
+]
