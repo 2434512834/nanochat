@@ -137,3 +137,30 @@ def test_recipes_are_self_contained():
         recipe = load(p)
         assert recipe.training.stage == obj["training"]["stage"]
         assert recipe.base().sequence_len == obj["model"]["context"]
+
+
+def test_explicit_inference_policy_and_identity(tmp_path):
+    from advanced_llm.evaluation import generate
+    from advanced_llm.infer import policy, restore
+
+    r = inputs(tmp_path)
+    device = torch.device("cpu")
+    out = tmp_path / "finished"
+    result = run(r, tmp_path, out, device)
+    model, tok, stamp = restore(out, device)
+    assert stamp == result["checkpoint"] and not model.training
+    with policy("math", r.model.context):
+        row = generate(model, tok, tok.render_next_turn("测试"))
+    assert "error" not in row and 0 <= row["output_tokens"] <= 3
+    with policy("auto", 12288):
+        assert not model.training
+    for name, length in (("fast", 192), ("math", 4097)):
+        with pytest.raises(ValueError, match="math reference"):
+            policy(name, length)
+    (out / "tokenizer.json").write_bytes(b"invalid")
+    with pytest.raises(ValueError, match="Tokenizer"):
+        restore(out, device)
+    partial = tmp_path / "partial"
+    run(r, tmp_path, partial, device, stop_after=2)
+    with pytest.raises(ValueError, match="completed"):
+        restore(partial, device)
