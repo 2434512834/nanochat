@@ -1,0 +1,339 @@
+"""Prepare, check or launch a V2 text curriculum on one local CUDA host."""
+import argparse
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from eval.fixed_scoring import load_suite
+from eval.promotion import evaluate_dev, GateRejected
+from nanochat.gpu_profiles import detect
+from nanochat.training_config import accumulation_plan
+from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
+from scripts import training_cycle
+from scripts.formal_plan import compile_recipe
+from scripts.mid_train import compile_plan
+from scripts.model_scale import estimate
+from scripts.qwen4_teacher import PACK, read_manifest
+from scripts.stage_pipeline import run_pipeline
+from scripts.training_cli import base_parser, sft_parser
+
+EXPERIMENTS = ("rtx", "3090")
+
+
+def choose_device(family, requested, *, live):
+    allowed = ("4060", "4090", "5090") if family == "rtx" else (family,)
+    key = requested
+    if live:
+        import torch
+        if int(os.getenv("WORLD_SIZE", "1")) != 1 or "LOCAL_RANK" in os.environ or "RANK" in os.environ:
+            raise ValueError("Use one standalone process, without torchrun")
+        if torch.cuda.device_count() != 1:
+            raise ValueError("Exactly one CUDA device must be visible")
+        profile = detect.resolve(requested, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
+        if profile is None or profile.name not in allowed:
+            raise ValueError(f"Device 0 does not match {allowed}")
+        if family == "3090":
+            # Catch missing BF16 and old SDPA builds before staging a training view.
+            if not torch.cuda.is_bf16_supported():
+                raise ValueError("The 3090 experiment needs BF16")
+            try:
+                probe_gqa("cuda")
+            except (RuntimeError, TypeError) as exc:
+                raise ValueError(f"3090 BF16 GQA preflight failed on torch {torch.__version__}: {exc}") from exc
+        key = profile.name
+    elif requested == "auto":
+        key = allowed[0]
+    if key not in allowed:
+        raise ValueError(f"Expected one of {allowed}, got {key}")
+    return key
+
+
+def probe_gqa(device):
+    """Check grouped KV, independent document masking and backward without consuming RNG."""
+    import torch
+    from torch.nn.functional import scaled_dot_product_attention
+    with torch.enable_grad():
+        # Uniform scores, distinct values and keys give an exact derivative oracle.
+        # The two documents use disjoint value ranges. Each KV head serves two Q heads.
+        q = torch.ones((1, 4, 4, 64), dtype=torch.bfloat16, device=device, requires_grad=True)
+        k = q.new_ones((1, 2, 4, 64))
+        k[:, :, ::2, :2] = q.new_tensor([2, 0])
+        k[:, :, 1::2, :2] = q.new_tensor([0, 2])
+        k.requires_grad_()
+        values = q.new_tensor([2, 4, 10, 14])[:, None] + q.new_tensor([0, 20])[None, :, None, None]
+        v = values.expand_as(k).contiguous().requires_grad_()
+        pairs = torch.eye(2, dtype=torch.bool, device=device)
+        mask = pairs.repeat_interleave(2, 0).repeat_interleave(2, 1).tril()
+        out = scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+        dq, dk, dv = torch.autograd.grad(out.sum(), (q, k, v))
+        expected = q.new_tensor([2, 3, 10, 12])[:, None] + q.new_tensor([0, 0, 20, 20])[None, :, None, None]
+        # Equal scores. For a pair, softmax gives d(score₂) = 64 * delta(V) / 4.
+        # Q sees delta(K) = (-2, 2, 0, ...). K accumulates two Q heads at scale 1/8.
+        expected_q = torch.zeros_like(q)
+        expected_q[:, :, 1, :2] = q.new_tensor([-8, 8])
+        expected_q[:, :, 3, :2] = q.new_tensor([-16, 16])
+        checks = [(out, expected), (dq, expected_q), (dk, q.new_tensor([-8, 8, -16, 16])[:, None]),
+                  (dv, q.new_tensor([3, 1, 3, 1])[:, None])]
+        if not all(torch.equal(value, ref.expand_as(value)) for value, ref in checks):
+            raise ValueError("Invalid BF16 GQA output or gradients")
+
+
+def build_plan(options, gpu):
+    experiment = options.family in EXPERIMENTS
+    spec, _ = compile_recipe(32, "dsa", 0, compute_dtype="bfloat16")
+    spec["run_dir"] = str(options.run_dir or Path("outputs") / f"text-{gpu}-p1")
+    stages = spec["stages"]
+    base = stages[1]
+    mid = spec["mid_training"]
+    sft = next(s for s in stages if s["mode"] == "sft")
+    if experiment:
+        # Keep the seven MID contexts and all qualification gates. No DSA indexer on GQA.
+        stages[:] = [s for s in stages if s["mode"] != "indexer"]
+        stages[0]["args"].append("--max-chars=2000000")
+        depth = 6 if options.family == "3090" else 2
+        base.update(steps=options.base_steps or 20, args=[
+            "--dataset-path=data/base", "--model-type=dense", f"--depth={depth}", "--aspect-ratio=128",
+            "--head-dim=64", "--attention=gqa-2", "--ffn-activation=relu2", "--max-seq-len=2048",
+            "--window-pattern=L", "--device-batch-size=1", "--total-batch-size=2048",
+            "--independent-documents", "--reset-document-positions", "--compute-dtype=bfloat16",
+            "--warmup-steps=2", "--weight-decay=0", "--eval-every=10", "--eval-tokens=4096",
+            "--sample-every=-1", "--core-metric-every=-1",
+        ])
+        for stage in mid["stages"]:
+            stage["steps"] = options.mid_steps or 2
+        sft["steps"] = options.sft_steps or 8
+    # Independent documents + continual replay cannot capture the BASE graph.
+    common = [f"--gpu-model={gpu}", "--cuda-graph=off", "--attention-backend=sdpa"]
+    for stage in (base, sft):
+        stage["processes"] = 1
+        stage["args"].extend([*common, "--device-type=cuda"])
+    base["args"].extend(["--compile-projection=off", "--compile-rmsnorm=off",
+                         "--fused-ce=off", "--embedding-precision=C",
+                         "--save-every=5" if experiment else "--save-every=500"])
+    context = mid["stages"][-1]["context"]
+    batch = context if experiment else 262144
+    sft["args"].extend([f"--max-seq-len={context}", "--device-batch-size=1",
+                        f"--total-batch-size={batch}", f"--eval-tokens={max(batch, 2 * context)}",
+                        "--eval-every=2" if experiment else "--eval-every=200"])
+    # Keep all trainable stages on one rank. The indexer defaults to one rank.
+    native = [*common, "--device=cuda"]
+    mid.update(processes=1)
+    mid["runtime_args"].extend(native)
+    teacher = None
+    if not options.distill and not options.no_teacher:
+        root = options.qwen4_teacher or PACK
+        meta = read_manifest(root)
+        teacher = dict(directory=str(root), manifest=meta)
+    for mode in ("distill", "dpo"):
+        inputs = getattr(options, mode)
+        if mode == "distill" and teacher:
+            steps = options.teacher_steps if options.teacher_steps is not None else meta["train"]["count"]
+            inputs = root / "train.jsonl", root / "validation.jsonl", steps
+        if inputs:
+            train, validation, steps = inputs
+            pos = training_cycle.ORDER.index(mode)
+            index = next((i for i, s in enumerate(stages)
+                          if training_cycle.ORDER.index(s["mode"]) > pos), len(stages))
+            stages.insert(index, dict(mode=mode, steps=int(steps),
+                                      args=[f"--train={train}", f"--validation={validation}",
+                                            "--compute-dtype=bfloat16"],
+                                      gates=[dict(split="validation", metric="loss",
+                                                  op="max_increase", value=0)]))
+            if mode == "distill" and teacher:
+                stages[index]["qwen4_teacher"] = teacher
+                stages[index]["args"].append(f"--max-seq-len={context}")
+    for stage in stages:
+        if stage["mode"] in training_cycle.NATIVE:
+            stage["args"].extend(native)
+            stage["processes"] = 1
+    training_cycle.validate(spec)
+    for item, parser in ((base, base_parser()), (sft, sft_parser())):
+        args = parser.parse_args([*item["args"], f"--num-iterations={item['steps']}"])
+        _, micro, _ = accumulation_plan(args.total_batch_size, args.device_batch_size,
+                                        args.max_seq_len, item["processes"])
+        if args.eval_tokens < micro:
+            raise ValueError("Validation must cover a global microbatch")
+        if item is base:
+            estimate(args, 32768)  # meta tensors only, including head layout validation
+    return spec
+
+
+def check_inputs(spec, *, check_parquet=True):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from nanochat.training_routes.admission import parse_training_row
+    from nanochat.training_routes.continual import files
+    from nanochat.reasoning.tasks import read_tasks, isolated
+
+    cases = [case for gate in spec["evaluations"]
+             for case in load_suite(gate["suite"], expected_sha256=gate["sha256"])[0]]
+    if "capabilities" in spec:
+        cases.extend(training_cycle.capabilities.validate(spec["capabilities"]))
+    columns = (("base", "text"), ("dialogue", "turns")) if check_parquet else ()
+    for name, column in columns:
+        for split in ("train", "val"):
+            directory = Path("data") / name / split
+            shards = sorted(directory.rglob("*.parquet"))
+            if not shards:
+                raise ValueError(f"Missing Parquet shards in {directory}")
+            for path in shards:
+                with pq.ParquetFile(path) as parquet:
+                    field = parquet.schema_arrow.field(column)
+                    if name == "base" and not (pa.types.is_string(field.type) or pa.types.is_large_string(field.type)):
+                        raise ValueError(f"Expected text strings in {path}")
+                    if not parquet.metadata.num_rows or (name == "dialogue" and
+                            not (pa.types.is_list(field.type) and pa.types.is_string(field.type.value_type))):
+                        raise ValueError(f"Invalid or empty shard {path}")
+    repair = spec.get("self_improve", {})
+    training_cycle.check_teacher_inputs(spec.get("stages", []))
+    policies = set()
+    if "continual_config" in spec:
+        policies.add(spec["continual_config"])
+    paths = {Path(repair[k]) for k in ("train", "validation", "dev", "test") if k in repair}
+    held = set()
+    with TemporaryDirectory() as directory:
+        mid = spec.get("mid_training")
+        if isinstance(mid, str):
+            mid = parse_training_row(Path(mid).read_bytes())
+        stages = compile_plan(mid, Path(directory))["stages"] if mid is not None else []
+        for s in spec.get("stages", []):
+            if s["mode"] == "indexer":
+                stages.append(dict(name="indexer", mode="cpt",
+                                   args=["--train", s["train"], "--validation", s["validation"]]))
+            elif s["mode"] in training_cycle.NATIVE:
+                stages.append(dict(name=s["mode"], mode=training_cycle.NATIVE[s["mode"]], args=s["args"]))
+        for s in stages:
+            for _, p, validation in stage_sources(s):
+                paths.add(Path(p))
+                if validation:
+                    held.add(Path(p))
+            for index, arg in enumerate(s["args"]):
+                if arg == "--continual-config":
+                    policies.add(s["args"][index + 1])
+                elif arg.startswith("--continual-config="):
+                    policies.add(arg.split("=", 1)[1])
+        for policy in policies:
+            for _, split, path in files(policy):
+                paths.add(path)
+                if split == "validation":
+                    held.add(path)
+        # Parquet prompt isolation must also see validation rows from the other stages.
+        validation_cases = []
+        for path in sorted(paths):
+            with path.open(encoding="utf8") as stream:
+                count = 0
+                for count, line in enumerate(stream, 1):
+                    try:
+                        row = parse_training_row(line)
+                        if path in held:
+                            messages = next((row[k] for k in ("messages", "prompt", "text") if k in row), None)
+                            if not messages:
+                                raise ValueError("Missing held-out prompt")
+                            validation_cases.append(dict(messages=messages))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{count} {error}") from error
+                if not count:
+                    raise ValueError(f"Empty input {path}")
+                for s in spec.get("stages", []):
+                    if s["mode"] == "indexer" and path == Path(s["train"]) and count != s["steps"]:
+                        raise ValueError(f"{path} has {count} documents, expected {s['steps']} indexer steps")
+        tasks = {k: read_tasks(repair[k], k) for k in ("train", "validation", "dev", "test") if k in repair}
+        if tasks:
+            isolated(*tasks.values())
+        for split in ("validation", "dev", "test"):
+            for row in tasks.get(split, []):
+                cases.append(dict(messages=row["prompt"], family_id=row.get("group_id", row.get("family_id")),
+                                  sample_id=row.get("sample_id"), parent_id=row.get("parent_id")))
+        audit_stage_splits(stages, cases, continual_paths=policies)
+    return cases + validation_cases
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("family", choices=(*EXPERIMENTS, "a800", "a100"))
+    parser.add_argument("--gpu-model", default="auto", type=detect.normalize,
+                        help="Offline RTX plan defaults to 4060. --run detects and verifies the GPU")
+    parser.add_argument("--run-dir", type=Path)
+    for name in ("base", "mid", "sft"):
+        parser.add_argument(f"--{name}-steps", type=int, help="RTX experiment steps per stage")
+    parser.add_argument("--prepare", nargs=3, type=Path, metavar=("BASE", "DIALOGUE", "KDCONV"),
+                        help="With --run, stage local sources via scripts.prepare_formal_data")
+    teacher = parser.add_mutually_exclusive_group()
+    teacher.add_argument("--qwen4-teacher", type=Path, metavar="PACK",
+                         help=f"Verified Qwen4-35B-A3B text pack (default: {PACK})")
+    teacher.add_argument("--distill", nargs=3, metavar=("TRAIN", "VALIDATION", "STEPS"),
+                         help="Replace the default Qwen4 stage with another sequence teacher")
+    teacher.add_argument("--no-teacher", action="store_true", help="Omit the additional sequence KD stage")
+    parser.add_argument("--teacher-steps", type=int, help="Qwen4 KD updates (default: accepted training count)")
+    parser.add_argument("--dpo", nargs=3, metavar=("TRAIN", "VALIDATION", "STEPS"))
+    parser.add_argument("--exact-view", action="store_true",
+                        help="With --stage-data or --run, deduplicate training rows in a resumable offline view")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--plan", action="store_true", help="Print resolved plan without loading data or using CUDA")
+    action.add_argument("--check", action="store_true", help="Check plan and local data only (default)")
+    action.add_argument("--stage-data", action="store_true",
+                        help="Build or verify the disjoint Parquet view without training")
+    action.add_argument("--run", action="store_true", help="Check GPU and inputs, then run the training cycle")
+    options = parser.parse_args(argv)
+    if options.teacher_steps is not None and (options.teacher_steps < 1 or options.distill or options.no_teacher):
+        parser.error("--teacher-steps requires a Qwen4 teacher and a positive count")
+    if options.exact_view and not (options.stage_data or options.run):
+        parser.error("--exact-view requires --stage-data or --run")
+    if options.prepare and not options.run:
+        parser.error("--prepare writes staged data and requires --run")
+    for steps in (options.base_steps, options.mid_steps, options.sft_steps):
+        if steps is not None and (options.family not in EXPERIMENTS or steps < 1):
+            parser.error("Step overrides require an RTX experiment and positive values")
+    try:
+        gpu = choose_device(options.family, options.gpu_model, live=options.run)
+        spec = build_plan(options, gpu)
+        if options.plan:
+            print(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False))
+            return
+        if options.prepare:
+            from scripts.prepare_formal_data import prepare
+            prepare(Path("data"), *options.prepare)
+        cases = check_inputs(spec)
+        if options.run or options.stage_data:
+            from scripts.text_inventory import bind_view, prepare_view
+            if options.exact_view:
+                from scripts.prepare_exact_view import prepare_exact_view
+                view, manifest = prepare_exact_view(Path("data"), Path("outputs/text_data_exact"), cases)
+            else:
+                view, manifest = prepare_view(Path("data"), Path("outputs/text_data"), cases)
+            bind_view(spec, view, manifest)
+            print(f"Verified {view} | {json.dumps(manifest['stats'])}", flush=True)
+    except (ValueError, OSError, KeyError) as exc:
+        parser.error(str(exc))
+    chain = []
+    for s in spec["stages"]:
+        if s["mode"] == "sft":
+            chain.extend(item["name"] for item in spec["mid_training"]["stages"])
+        chain.append(s["mode"])
+    print(f"{gpu} | {spec['run_dir']} | " + " -> ".join([*chain, "self_improve", "training_candidates"]), flush=True)
+    if not options.run:
+        if not options.stage_data:
+            print("Parquet schema only. Use --stage-data to check prompt isolation before training.")
+        print("Offline input checks passed. GPU, training and quality gates were not run.")
+        return
+    # Evaluation, training and inference read different environment defaults.
+    keys = ("NANOCHAT_TRAIN_ATTENTION_BACKEND", "NANOCHAT_INFER_ATTENTION_BACKEND",
+            "NANOCHAT_ATTENTION_BACKEND")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        os.environ.update(dict.fromkeys(keys, "sdpa"))
+        training_cycle.run_cycle(spec, run_pipeline, evaluate_dev, GateRejected)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except GateRejected as error:
+        raise SystemExit(f"Training stopped at a quality gate. {error}") from error

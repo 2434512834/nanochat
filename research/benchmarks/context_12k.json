@@ -1,0 +1,29 @@
+{
+  "checkpoint_id": "a9d113908cf74411a8c2b0ed46cc54fc",
+  "step": 20,
+  "hardware": "NVIDIA GeForce RTX 4060 Ti",
+  "torch": "2.9.1+cu128",
+  "dtype": "torch.bfloat16",
+  "length": 12288,
+  "mode": "native",
+  "short_tokens": 2048,
+  "identical_short_last_logits": true,
+  "observations": [
+    {
+      "chunk": 1024,
+      "cursor": 12288,
+      "max_abs": 0.0009765028953552246,
+      "mean_abs": 0.00016471750859636813,
+      "same_top1": true
+    },
+    {
+      "chunk": 1025,
+      "cursor": 12288,
+      "max_abs": 0.0009765028953552246,
+      "mean_abs": 0.00019028340466320515,
+      "same_top1": true
+    }
+  ],
+  "peak_mib": 1824.06396484375,
+  "input_sha256": "668614474cb2ffa49bfe811d42dda77f0f5577813d9a0ad9a5cfb9e10849e0e9"
+}

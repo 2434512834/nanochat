@@ -1,0 +1,3113 @@
+{
+  "sha256": "9a1df646e12424ddf74b4082431ce7a5d0d54589b39148d5673be1865760257d",
+  "sheets": [
+    {
+      "name": "开源训练项目",
+      "columns": [
+        "厂商名称",
+        "项目名称",
+        "发布时间",
+        "项目说明",
+        "类型",
+        "开源类型"
+      ],
+      "rows": 196
+    }
+  ],
+  "records": [
+    {
+      "id": 1,
+      "sheet": "开源训练项目",
+      "row": 2,
+      "fields": [
+        "Andrej Karpathy（个人研究者）",
+        "nanoGPT",
+        "2023/12（约）",
+        "简洁的 GPT 训练/微调代码库；包含数据准备、模型定义、训练、采样和评估，可从头训练中小型 GPT。项目已被作者标注为较旧方案，后续可重点看 nanochat。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B2": "https://github.com/QwenLM/Qwen4"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 2,
+      "sheet": "开源训练项目",
+      "row": 3,
+      "fields": [
+        "Andrej Karpathy（个人研究者）",
+        "nanochat",
+        "2025/10/13",
+        "从零构建 ChatGPT 风格模型的完整轻量链路，覆盖 Tokenizer、预训练、中期训练、SFT、评测及可选 RL；适合研究端到端训练流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B3": "https://github.com/modelscope/ms-swift"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 3,
+      "sheet": "开源训练项目",
+      "row": 4,
+      "fields": [
+        "Andrej Karpathy（个人研究者）",
+        "llm.c",
+        "2023/11（约）",
+        "以 C/CUDA 实现 GPT-2 训练，提供训练、数据处理和基准代码；适合研究训练计算、内存布局和 GPU kernel。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B4": "https://github.com/modelscope/ms-swift"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 4,
+      "sheet": "开源训练项目",
+      "row": 5,
+      "fields": [
+        "jingyaogong（个人开发者）",
+        "MiniMind",
+        "2024/08/27",
+        "面向个人复现的中文友好小模型项目，从零训练小参数 LLM，提供预训练、SFT、LoRA、DPO、PPO/GRPO 等脚本；另有视觉与多模态扩展项目。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B5": "https://github.com/modelscope/ms-swift"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 5,
+      "sheet": "开源训练项目",
+      "row": 6,
+      "fields": [
+        "Steel-LLM（个人研究项目）",
+        "Steel-LLM",
+        "2024（具体首发日未核实）",
+        "中文 1B 级预训练项目，公开数据收集、清洗、模型设计、预训练与微调过程及代码；训练规模较大，适合作为中文预训练工程案例。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B6": "https://github.com/modelscope/ms-swift"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 6,
+      "sheet": "开源训练项目",
+      "row": 7,
+      "fields": [
+        "EleutherAI",
+        "GPT-NeoX",
+        "2022/03（约）",
+        "基于 Megatron 与 DeepSpeed 的大规模自回归 Transformer 训练框架，提供配置化训练入口，支持多 GPU/多节点预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B7": "https://github.com/allenai/OLMo-core"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 7,
+      "sheet": "开源训练项目",
+      "row": 8,
+      "fields": [
+        "NVIDIA",
+        "Megatron-LM",
+        "2019/09（约）",
+        "面向大规模 Transformer 训练的参考实现与训练脚本，支持张量、流水线、数据、专家等并行，是大规模预训练的重要基础设施。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B8": "https://github.com/meta-llama/llama-cookbook"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 8,
+      "sheet": "开源训练项目",
+      "row": 9,
+      "fields": [
+        "PyTorch",
+        "TorchTitan",
+        "2024/07（约）",
+        "PyTorch 原生的大模型训练平台，覆盖预训练到 SFT/RL，提供可读的模型 recipe 和分布式训练能力，支持多种并行策略。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B9": "https://github.com/huggingface/smollm"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 9,
+      "sheet": "开源训练项目",
+      "row": 10,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "OLMo / OLMo-core",
+        "2024/02（OLMo 首发；OLMo-core 日期不同）",
+        "开放语言模型研究项目，公开模型、数据与训练细节；OLMo-core 提供官方训练脚本，可用于复现和开展预训练实验。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B10": "https://github.com/meta-llama/llama-cookbook"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 10,
+      "sheet": "开源训练项目",
+      "row": 11,
+      "fields": [
+        "Hugging Face",
+        "nanotron",
+        "2023（具体首发日未核实）",
+        "轻量级分布式 Transformer 训练框架，支持大规模预训练及并行训练，曾用于 SmolLM 等模型训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B11": "https://github.com/QwenLM/Qwen"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 11,
+      "sheet": "开源训练项目",
+      "row": 12,
+      "fields": [
+        "Cerebras Systems",
+        "Cerebras-GPT",
+        "2023/03（约）",
+        "公开 GPT 模型系列及训练配方、数据和模型配置，提供可复用的训练代码与缩放实验参考。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B12": "https://github.com/OpenBMB/MiniCPM"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 12,
+      "sheet": "开源训练项目",
+      "row": 13,
+      "fields": [
+        "BigScience / Hugging Face",
+        "BLOOM",
+        "2022/07/11",
+        "多语言大模型开放科学项目，公开训练过程、数据、模型配置及 Megatron-DeepSpeed 训练基础设施；原始训练需要大规模集群。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B13": "https://github.com/meta-llama/llama-cookbook"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 13,
+      "sheet": "开源训练项目",
+      "row": 14,
+      "fields": [
+        "EleutherAI",
+        "Pythia",
+        "2023/02（约）",
+        "一组从头训练的语言模型及可复现实验套件，公开多个训练检查点、数据顺序和训练过程，适合研究训练动态与可解释性。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B14": "https://github.com/mistralai/mistral-finetune"
+      },
+      "category": "数据与配方"
+    },
+    {
+      "id": 14,
+      "sheet": "开源训练项目",
+      "row": 15,
+      "fields": [
+        "OpenLM Research",
+        "OpenLM",
+        "2023（具体首发日未核实）",
+        "可复现语言模型训练代码库，提供从头预训练不同规模 Transformer 的脚本、配置和评测工具。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B15": "https://github.com/InternLM/InternEvo"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 15,
+      "sheet": "开源训练项目",
+      "row": 16,
+      "fields": [
+        "Databricks / MosaicML",
+        "LLM Foundry",
+        "2023（具体首发日未核实）",
+        "面向生产和研究的 LLM 训练代码库，包含预训练、微调、评估与数据处理配方，可用于训练自定义模型。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B16": "https://github.com/huggingface/smollm"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 16,
+      "sheet": "开源训练项目",
+      "row": 17,
+      "fields": [
+        "Microsoft",
+        "DeepSpeed",
+        "2020/02（约）",
+        "分布式深度学习训练系统，提供 ZeRO、流水线并行及训练示例；通常作为训练基础设施，需结合模型代码和数据配方完成项目。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B17": "https://github.com/QwenLM/Qwen"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 17,
+      "sheet": "开源训练项目",
+      "row": 18,
+      "fields": [
+        "Hugging Face",
+        "Transformers + Trainer",
+        "2019/01（约）",
+        "通用模型训练库，提供 Trainer、分布式训练和大量模型实现；适合全参数微调或基于已有架构自建训练流程，不等同于完整预训练项目。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B18": "https://github.com/mistralai/mistral-finetune"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 18,
+      "sheet": "开源训练项目",
+      "row": 19,
+      "fields": [
+        "Hugging Face",
+        "TRL",
+        "2023（具体首发日未核实）",
+        "大模型后训练库，提供 SFT、DPO、PPO、GRPO 等训练器；主要用于已有基座模型的对齐与强化学习训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B19": "https://github.com/meta-llama/llama-cookbook"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 19,
+      "sheet": "开源训练项目",
+      "row": 20,
+      "fields": [
+        "LLaMA-Factory 社区",
+        "LLaMA-Factory",
+        "2023/07（约）",
+        "统一的大模型微调框架，支持多种模型的全参数微调、LoRA、QLoRA、偏好优化等；主要定位是微调而非从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B20": "https://github.com/mistralai/mistral-finetune"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 20,
+      "sheet": "开源训练项目",
+      "row": 21,
+      "fields": [
+        "Axolotl 社区",
+        "Axolotl",
+        "2023（具体首发日未核实）",
+        "配置驱动的大模型训练/微调工具，支持全参数微调、LoRA、QLoRA、DPO 等，适合已有模型的定制训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B21": "https://github.com/bigcode-project/starcoder2"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 21,
+      "sheet": "开源训练项目",
+      "row": 22,
+      "fields": [
+        "Lightning AI",
+        "LitGPT",
+        "2023/07（约）",
+        "提供清晰的 LLM 模型实现、预训练与微调脚本，覆盖多种开源架构；可从头训练小模型，也可微调已有模型。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B22": "https://github.com/QwenLM/Qwen"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 22,
+      "sheet": "开源训练项目",
+      "row": 23,
+      "fields": [
+        "Google",
+        "T5",
+        "2019/10",
+        "文本到文本统一框架；官方研究代码提供预训练/微调任务实现，是编码器-解码器语言模型训练的重要基线。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B23": "https://github.com/allenai/OLMo"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 23,
+      "sheet": "开源训练项目",
+      "row": 24,
+      "fields": [
+        "Google",
+        "mT5",
+        "2020/10",
+        "多语言 T5 项目，基于 T5 训练体系；公开模型实现和训练代码，可复现多语言 seq2seq 训练路线。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B24": "https://github.com/InternLM/InternEvo"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 24,
+      "sheet": "开源训练项目",
+      "row": 25,
+      "fields": [
+        "Google",
+        "BERT",
+        "2018/10",
+        "经典双向 Transformer 预训练项目，官方代码含预训练数据生成和训练入口；属于早期大规模预训练代表。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B25": "https://github.com/mistralai/mistral-finetune"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 25,
+      "sheet": "开源训练项目",
+      "row": 26,
+      "fields": [
+        "Google",
+        "UL2",
+        "2022/10",
+        "统一语言学习目标的 encoder-decoder 预训练项目，公开研究实现与训练配方，适合研究多目标预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B26": "https://github.com/InternLM/InternEvo"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 26,
+      "sheet": "开源训练项目",
+      "row": 27,
+      "fields": [
+        "Meta",
+        "OPT / metaseq",
+        "2022/05",
+        "OPT 开放预训练模型项目；metaseq 提供大规模语言模型训练基础设施及相关训练配置，公开程度高于仅发布权重的模型。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B27": "https://github.com/QwenLM/Qwen"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 27,
+      "sheet": "开源训练项目",
+      "row": 28,
+      "fields": [
+        "Meta",
+        "Llama Recipes",
+        "2023/07（约）",
+        "Llama 官方示例训练仓库，包含 SFT、LoRA、QLoRA、量化感知训练等配方；属于后训练/微调，不包含完整从零预训练流程。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B28": "https://github.com/meta-llama/llama-cookbook"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 28,
+      "sheet": "开源训练项目",
+      "row": 29,
+      "fields": [
+        "Meta",
+        "MobileLLM",
+        "2024/06（约）",
+        "面向端侧的小语言模型研究项目，公开模型实现与训练/评估代码，关注小参数模型效率和质量。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B29": "https://github.com/bigcode-project/starcoder"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 29,
+      "sheet": "开源训练项目",
+      "row": 30,
+      "fields": [
+        "EleutherAI",
+        "GPT-Neo",
+        "2021/03（约）",
+        "GPT-3 风格自回归语言模型复现项目，公开训练脚本、配置和模型实现，可从头训练 GPT-Neo 系列。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B30": "https://github.com/QwenLM/Qwen"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 30,
+      "sheet": "开源训练项目",
+      "row": 31,
+      "fields": [
+        "EleutherAI",
+        "GPT-J-6B",
+        "2021/06（约）",
+        "6B 参数自回归语言模型，基于 Mesh Transformer JAX 训练体系，公开训练实现和配置，是早期开源大模型代表。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B31": "https://github.com/OptimalScale/LMFlow"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 31,
+      "sheet": "开源训练项目",
+      "row": 32,
+      "fields": [
+        "EleutherAI",
+        "The Pile / Pythia Training Stack",
+        "2022/12（约）",
+        "围绕 The Pile 数据集与 Pythia 模型的可复现实验体系，公开数据、训练过程和检查点，适合研究数据顺序与训练动态。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B32": "https://github.com/yangjianxin1/Firefly"
+      },
+      "category": "数据与配方"
+    },
+    {
+      "id": 32,
+      "sheet": "开源训练项目",
+      "row": 33,
+      "fields": [
+        "BigCode",
+        "SantaCoder",
+        "2022/11",
+        "代码生成模型项目，公开数据处理、训练技术和模型代码，使用大规模代码语料训练自回归代码模型。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B33": "https://github.com/FlagOpen/FlagEmbedding"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 33,
+      "sheet": "开源训练项目",
+      "row": 34,
+      "fields": [
+        "BigCode",
+        "StarCoder / StarCoder2",
+        "2023/05（StarCoder）；2024/02（StarCoder2）",
+        "开源代码大模型系列；公开训练数据与技术报告，相关训练配方/基础设施可参考 BigCode 与 Megatron-DeepSpeed 训练栈。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B34": "https://github.com/MakazhanAlpamys/Soup"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 34,
+      "sheet": "开源训练项目",
+      "row": 35,
+      "fields": [
+        "Salesforce",
+        "CodeGen",
+        "2022/03",
+        "自回归代码语言模型系列，公开模型实现及训练/微调代码，支持研究代码生成模型训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B35": "https://github.com/shibing624/MedicalGPT"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 35,
+      "sheet": "开源训练项目",
+      "row": 36,
+      "fields": [
+        "Salesforce",
+        "CodeT5 / CodeT5+",
+        "2021/09（CodeT5）；2023/05（CodeT5+）",
+        "代码理解与生成模型系列，公开预训练/微调实现，覆盖 encoder-decoder 和统一代码建模任务。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B36": "https://github.com/PaddlePaddle/PaddleFormers"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 36,
+      "sheet": "开源训练项目",
+      "row": 37,
+      "fields": [
+        "MosaicML / Databricks",
+        "MPT",
+        "2023/05",
+        "Mosaic 预训练 Transformer 系列，LLM Foundry 中提供 MPT 训练配置和训练入口；曾广泛出现在开源模型评测与比较中。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B37": "https://github.com/young-geng/EasyLM"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 37,
+      "sheet": "开源训练项目",
+      "row": 38,
+      "fields": [
+        "Together AI",
+        "RedPajama-INCITE",
+        "2023/04",
+        "基于 RedPajama 数据构建的开源 LLM 系列，训练配置与 GPT-NeoX 训练栈公开，强调数据与训练复现。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B38": "https://github.com/FareedKhan-dev/train-llm-from-scratch"
+      },
+      "category": "数据与配方"
+    },
+    {
+      "id": 38,
+      "sheet": "开源训练项目",
+      "row": 39,
+      "fields": [
+        "OpenLM Research",
+        "OpenLLaMA",
+        "2023/05",
+        "开放复现 LLaMA 风格模型项目，公开训练代码、数据处理及检查点，提供从头训练的研究参考。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B39": "https://github.com/LianjiaTech/BELLE"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 39,
+      "sheet": "开源训练项目",
+      "row": 40,
+      "fields": [
+        "TinyLlama Community",
+        "TinyLlama",
+        "2023/09",
+        "1.1B 参数 Llama 架构小模型，从头预训练并公开训练日志、配置和代码，适合小规模训练研究。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B40": "https://github.com/IDEA-CCNL/Fengshenbang-LM"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 40,
+      "sheet": "开源训练项目",
+      "row": 41,
+      "fields": [
+        "Hugging Face",
+        "SmolLM / SmolLM2",
+        "2024/07（SmolLM）；2024/11（SmolLM2）",
+        "小参数语言模型系列，公开数据集、训练细节和 nanotron 训练配方，面向可复现的小模型训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B41": "https://github.com/LlamaChinese/Llama-Chinese"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 41,
+      "sheet": "开源训练项目",
+      "row": 42,
+      "fields": [
+        "AI2",
+        "OLMo 2",
+        "2024/11",
+        "OLMo 第二代开放语言模型，公开训练代码、数据、检查点和详细训练配方，强调真正开放的模型研发流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B42": "https://github.com/langtech-bsc/salamandra"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 42,
+      "sheet": "开源训练项目",
+      "row": 43,
+      "fields": [
+        "AI2",
+        "DCLM",
+        "2024/06",
+        "DataComp for Language Models 项目，公开数据筛选基准、训练数据和模型训练流程，用于研究数据质量对语言模型的影响。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B43": "https://github.com/chrisociepa/allamo"
+      },
+      "category": "数据与配方"
+    },
+    {
+      "id": 43,
+      "sheet": "开源训练项目",
+      "row": 44,
+      "fields": [
+        "上海人工智能实验室",
+        "InternEvo",
+        "2023/09（约）",
+        "大规模语言模型分布式训练框架，支持 InternLM 等模型训练，提供并行策略和训练脚本，是训练基础设施而非单一模型权重项目。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B44": "https://github.com/llm360/k2v2_train"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 44,
+      "sheet": "开源训练项目",
+      "row": 45,
+      "fields": [
+        "上海人工智能实验室",
+        "InternLM / InternLM2",
+        "2023/07（InternLM）；2024/01（InternLM2）",
+        "开源语言模型系列；结合 InternEvo、XTuner 等公开训练工具，可复现继续预训练和指令微调流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B45": "https://github.com/karpathy/minGPT"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 45,
+      "sheet": "开源训练项目",
+      "row": 46,
+      "fields": [
+        "清华大学 / OpenBMB",
+        "CPM-Bee",
+        "2023/05（约）",
+        "开放中文/英文语言模型训练项目，提供模型实现、训练工具和数据处理方案，适合研究中文预训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B46": "https://github.com/EleutherAI/pythia"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 46,
+      "sheet": "开源训练项目",
+      "row": 47,
+      "fields": [
+        "清华大学 / OpenBMB",
+        "CPM-Ant",
+        "2022/09（约）",
+        "中文预训练语言模型项目，公开模型与训练相关实现，面向中文语言理解和生成研究。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B47": "https://github.com/bigcode-project/starcoder"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 47,
+      "sheet": "开源训练项目",
+      "row": 48,
+      "fields": [
+        "清华大学 / THUDM",
+        "ChatGLM3",
+        "2023/10",
+        "对话语言模型系列，官方仓库提供微调示例和训练相关代码；主要适用于基于已有权重开展 SFT，不等同于完整预训练代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B48": "https://github.com/bigcode-project/starcoder2"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 48,
+      "sheet": "开源训练项目",
+      "row": 49,
+      "fields": [
+        "BAAI（北京智源人工智能研究院）",
+        "FlagAI",
+        "2022/05（约）",
+        "通用大模型训练与微调平台，包含多种模型训练脚本和分布式训练支持，可作为模型研发工程框架。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B49": "https://github.com/salesforce/CodeGen"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 49,
+      "sheet": "开源训练项目",
+      "row": 50,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "ms-swift",
+        "2024/03（约）",
+        "支持 Qwen、Llama、InternLM 等模型的训练框架，覆盖预训练、SFT、偏好优化、量化与部署；属于通用训练工具。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B50": "https://github.com/salesforce/CodeT5"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 50,
+      "sheet": "开源训练项目",
+      "row": 51,
+      "fields": [
+        "RWKV Foundation / 社区",
+        "RWKV-LM",
+        "2021/08（约）",
+        "RNN 与 Transformer 思路结合的语言模型架构，公开训练代码、数据处理和推理实现，可从头训练 RWKV 模型。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B51": "https://github.com/mosaicml/llm-foundry"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 51,
+      "sheet": "开源训练项目",
+      "row": 52,
+      "fields": [
+        "Carnegie Mellon University / Princeton 等",
+        "Mamba",
+        "2023/12",
+        "选择性状态空间语言模型项目，公开模型实现与语言模型训练脚本，支持在文本语料上训练 Mamba 模型。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B52": "https://github.com/togethercomputer/RedPajama-Data"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 52,
+      "sheet": "开源训练项目",
+      "row": 53,
+      "fields": [
+        "Microsoft Research",
+        "TorchScale / RetNet",
+        "2023/07（约）",
+        "包含 RetNet 等高效序列建模架构的研究代码库，提供模型实现和训练示例，可用于研究替代注意力架构。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B53": "https://github.com/openlm-research/open_llama"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 53,
+      "sheet": "开源训练项目",
+      "row": 54,
+      "fields": [
+        "NX-AI",
+        "xLSTM",
+        "2024/05",
+        "扩展 LSTM 架构的序列建模研究项目，公开模型和语言建模训练代码，可用于研究非标准 Transformer 语言模型。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B54": "https://github.com/jzhang38/TinyLlama"
+      },
+      "category": "架构研究"
+    },
+    {
+      "id": 54,
+      "sheet": "开源训练项目",
+      "row": 55,
+      "fields": [
+        "NVIDIA",
+        "NeMo Framework",
+        "2022/（项目持续迭代）",
+        "面向大模型预训练、微调、对齐和多模态训练的完整工具链，提供可执行训练 recipe；属于训练框架而非单一模型。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B55": "https://github.com/huggingface/nanotron"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 55,
+      "sheet": "开源训练项目",
+      "row": 56,
+      "fields": [
+        "NVIDIA",
+        "Megatron-Bridge",
+        "2024/（项目公开阶段）",
+        "Megatron 与 Hugging Face 模型生态之间的训练桥接工具，提供模型转换和基于 Megatron 的训练配方，可用于预训练和后训练工程。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B56": "https://github.com/allenai/OLMo"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 56,
+      "sheet": "开源训练项目",
+      "row": 57,
+      "fields": [
+        "BAAI（北京智源人工智能研究院）",
+        "BGE / BGE-M3",
+        "2023/08（约）",
+        "中文及多语言文本向量检索代表模型，在 MTEB/CMTEB 等 embedding 评测中广泛使用；FlagEmbedding 提供训练与微调脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B57": "https://github.com/mlfoundations/dclm"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 57,
+      "sheet": "开源训练项目",
+      "row": 58,
+      "fields": [
+        "Microsoft",
+        "E5 / multilingual-E5",
+        "2022/12（E5）；2023/11（multilingual-E5）",
+        "文本嵌入模型系列，在 MTEB 等检索与向量评测中长期作为基准；公开训练方法和部分训练代码/数据配方。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B58": "https://github.com/InternLM/InternEvo"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 58,
+      "sheet": "开源训练项目",
+      "row": 59,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "GTE",
+        "2023/06（约）",
+        "通用文本嵌入模型系列，在 MTEB 等向量检索排行榜中具有代表性；公开模型实现和训练/微调工具。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B59": "https://github.com/InternLM/InternLM"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 59,
+      "sheet": "开源训练项目",
+      "row": 60,
+      "fields": [
+        "Jina AI",
+        "Jina Embeddings v2 / v3",
+        "2023/11（v2）；2024/09（v3）",
+        "多语言与长上下文文本嵌入模型，在 MTEB 等检索评测中常见；公开模型实现和部分训练代码/技术资料。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B60": "https://github.com/OpenBMB/CPM-Bee"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 60,
+      "sheet": "开源训练项目",
+      "row": 61,
+      "fields": [
+        "Stanford / Hazy Research",
+        "ColBERT / ColBERTv2",
+        "2020/04（ColBERT）；2022/03（ColBERTv2）",
+        "经典神经信息检索模型，长期出现在检索任务基准与排行榜研究中；公开训练、索引和评测代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B61": "https://github.com/OpenBMB/CPM-Ant"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 61,
+      "sheet": "开源训练项目",
+      "row": 62,
+      "fields": [
+        "OpenBMB（清华大学等）",
+        "MiniCPM5",
+        "2026/09/07",
+        "端侧小模型系列。官方公开 Base、Midtrain、SFT 等阶段检查点、训练配方及部分 UltraData 数据，包含预训练、中期训练和大规模后训练路线；是值得纳入的训练研究项目。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {
+        "B62": "https://github.com/THUDM/ChatGLM3"
+      },
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 62,
+      "sheet": "开源训练项目",
+      "row": 63,
+      "fields": [
+        "OpenBMB（清华大学等）",
+        "MiniCPM4 / MiniCPM4.1",
+        "2025/06/06（MiniCPM4）；2025/09/05（4.1）",
+        "面向端侧部署的稀疏注意力语言模型系列；官方提供训练相关技术资料和训练/微调支持，适合研究小模型架构与效率。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 63,
+      "sheet": "开源训练项目",
+      "row": 64,
+      "fields": [
+        "StepFun（阶跃星辰）",
+        "SteptronOss",
+        "2026/（首次公开日期待官方核准）",
+        "轻量级 AI-native 大模型训练框架，官方仓库说明支持 SFT、RLVR 与评测工作流，面向可复现实验和模块化训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 64,
+      "sheet": "开源训练项目",
+      "row": 65,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen3-Embedding / Qwen3-Reranker",
+        "2025/06（约）",
+        "文本向量与重排序模型，在 MTEB 等检索评测生态中受到关注；公开模型实现和微调/训练工具，适合检索增强系统研究。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B65": "https://github.com/01-ai/Yi"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 65,
+      "sheet": "开源训练项目",
+      "row": 66,
+      "fields": [
+        "Hugging Face",
+        "TRL / Open-R1",
+        "2024/（Open-R1 2025/02 约）",
+        "面向推理模型训练的开放项目，覆盖 SFT、偏好优化、GRPO/RL 等后训练流程；适合复现推理能力训练，而非从零预训练底座。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 66,
+      "sheet": "开源训练项目",
+      "row": 67,
+      "fields": [
+        "Hugging Face",
+        "Sentence Transformers",
+        "2019/（项目持续迭代）",
+        "文本嵌入、语义检索和重排序模型训练框架，提供训练器、损失函数和数据集适配，广泛用于 MTEB 榜单模型复现。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B67": "https://github.com/modelscope/ms-swift"
+      },
+      "category": "检索与表示"
+    },
+    {
+      "id": 67,
+      "sheet": "开源训练项目",
+      "row": 68,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "M3E",
+        "2023/（约）",
+        "中文文本嵌入模型，在 C-MTEB 等中文检索评测中具有代表性；公开模型与训练代码，适合中文向量模型训练参考。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 68,
+      "sheet": "开源训练项目",
+      "row": 69,
+      "fields": [
+        "网易有道",
+        "BCE Embedding / BCE Reranker",
+        "2023/（约）",
+        "中文与英文检索嵌入/重排序模型，在 C-MTEB 与检索评测生态中有使用记录；公开训练和微调相关实现。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 69,
+      "sheet": "开源训练项目",
+      "row": 70,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Conan-Embedding",
+        "2024/（约）",
+        "中文/多语言文本向量模型，在 MTEB/C-MTEB 检索评测中作为候选模型；公开训练/微调相关项目资料。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 70,
+      "sheet": "开源训练项目",
+      "row": 71,
+      "fields": [
+        "NVIDIA",
+        "NV-Embed",
+        "2024/06（约）",
+        "文本嵌入模型，在 MTEB 等检索排行榜中取得代表性结果；公开模型实现与训练配方，适合研究对比学习与检索训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 71,
+      "sheet": "开源训练项目",
+      "row": 72,
+      "fields": [
+        "Snowflake",
+        "Arctic-Embed",
+        "2024/04",
+        "文本嵌入模型系列，在 MTEB 检索榜单中具有代表性；公开模型与训练相关代码/配方。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 72,
+      "sheet": "开源训练项目",
+      "row": 73,
+      "fields": [
+        "BAAI（北京智源人工智能研究院）",
+        "BGE-en-icl / BGE-Multilingual-Gemma2",
+        "2024/（约）",
+        "BGE 系列后续文本嵌入模型，在 MTEB/C-MTEB 检索评测中具有代表性；FlagEmbedding 提供训练和微调工具。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 73,
+      "sheet": "开源训练项目",
+      "row": 74,
+      "fields": [
+        "Hugging Face / Sentence Transformers 社区",
+        "Jina-ColBERT-v2",
+        "2025/（约）",
+        "多向量检索模型，在检索与重排序评测生态中具有代表性；开放模型实现和训练/微调相关代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 74,
+      "sheet": "开源训练项目",
+      "row": 75,
+      "fields": [
+        "Hugging Face",
+        "PEFT",
+        "2023/（项目持续迭代）",
+        "参数高效微调训练库，提供 LoRA、AdaLoRA、IA3、Prompt Tuning 等训练实现；不是单一模型，但大量排行榜模型后训练会使用。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 75,
+      "sheet": "开源训练项目",
+      "row": 76,
+      "fields": [
+        "Hugging Face",
+        "Accelerate",
+        "2021/（项目持续迭代）",
+        "分布式训练基础设施，提供单机多卡、多机和混合精度训练支持；常与 Transformers、Diffusers 等结合使用。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 76,
+      "sheet": "开源训练项目",
+      "row": 77,
+      "fields": [
+        "Microsoft",
+        "DeepSpeed-Chat",
+        "2023/04",
+        "面向对话模型 RLHF 的训练工程项目，公开 SFT、奖励模型和 PPO 训练流程，适合研究后训练而非从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 77,
+      "sheet": "开源训练项目",
+      "row": 78,
+      "fields": [
+        "OpenRLHF Community",
+        "OpenRLHF",
+        "2024/（约）",
+        "开源 RLHF/RL 训练框架，支持 PPO、GRPO、DPO 等算法，提供大模型后训练脚本和分布式训练实现。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 78,
+      "sheet": "开源训练项目",
+      "row": 79,
+      "fields": [
+        "verl Community / ByteDance",
+        "verl",
+        "2024/（约）",
+        "面向大语言模型强化学习的训练框架，提供 PPO/GRPO 等训练实现，广泛用于推理模型和 RL 后训练研究。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 79,
+      "sheet": "开源训练项目",
+      "row": 80,
+      "fields": [
+        "Sebastian Raschka / 个人研究者",
+        "LLMs-from-scratch",
+        "2023/07/23",
+        "从零实现 GPT 类语言模型的教学与研究项目；仓库明确包含 GPT 预训练脚本、数据处理、生成、指令微调与 LoRA 示例，适合从小模型开始完整复现。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B80": "https://github.com/PKU-YuanGroup/Open-Sora-Plan"
+      },
+      "category": "预训练与模型"
+    },
+    {
+      "id": 80,
+      "sheet": "开源训练项目",
+      "row": 81,
+      "fields": [
+        "Stanford / Marin 社区",
+        "Marin",
+        "2024/（具体首发日期待核实）",
+        "开放基础模型研发项目，覆盖数据整理、过滤、分词、预训练、后训练和评测；公开训练 recipe、数据流水线、实验记录与检查点，强调从零训练的可复现过程。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 81,
+      "sheet": "开源训练项目",
+      "row": 82,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "Tülu 3",
+        "2024/11/22",
+        "开放指令模型后训练项目；Open-Instruct 仓库公开 SFT、DPO、RLVR/GRPO 训练脚本和复现配方，适合研究指令微调与偏好/强化学习阶段。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 82,
+      "sheet": "开源训练项目",
+      "row": 83,
+      "fields": [
+        "Meta / PyTorch",
+        "torchtune",
+        "2024/04（约）",
+        "PyTorch 原生 LLM 后训练库，提供可执行 recipe 与 YAML 配置，支持单卡/分布式全参数微调、LoRA/QLoRA、SFT、DPO、PPO、GRPO 和量化感知训练。官方仓库注明 2025 年后停止积极维护。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 83,
+      "sheet": "开源训练项目",
+      "row": 84,
+      "fields": [
+        "Apple / MLX 社区",
+        "MLX-LM",
+        "2024/（具体首发日期待核实）",
+        "Apple Silicon 上的 LLM 训练与推理工具，提供 LoRA/QLoRA、DoRA、全参数微调的训练命令和配置，适合 Mac 统一内存设备上的模型定制训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B84": "https://github.com/OpenGVLab/InternVL"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 84,
+      "sheet": "开源训练项目",
+      "row": 85,
+      "fields": [
+        "HPC-AI Tech",
+        "ColossalAI",
+        "2022/（项目持续迭代）",
+        "大模型训练与并行计算框架，提供 GPT、LLaMA 等模型的预训练/训练示例，支持数据、张量、流水线和混合并行，适用于单机到多机训练工程。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B85": "https://github.com/QwenLM/Qwen2-VL"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 85,
+      "sheet": "开源训练项目",
+      "row": 86,
+      "fields": [
+        "LAION-AI",
+        "OpenAssistant",
+        "2023/04（约）",
+        "知名开放对话助手项目，公开数据采集与整理、模型训练/微调脚本和 RLHF 相关工程，适合作为早期开放对话模型训练链路参考。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B86": "https://github.com/LLaVA-VL/LLaVA-NeXT"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 86,
+      "sheet": "开源训练项目",
+      "row": 87,
+      "fields": [
+        "OpenEuroLLM（欧盟多国研究机构联盟）",
+        "OpenEuroLLM",
+        "2025/（项目启动；代码持续公开）",
+        "欧洲多国联合基础模型项目。官方公开 Megatron 预训练/自动实验代码、post-training 代码、训练数据目录和评测工具，覆盖预训练与后训练阶段。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 87,
+      "sheet": "开源训练项目",
+      "row": 88,
+      "fields": [
+        "Swiss AI Initiative（EPFL、ETH Zurich、CSCS 等）",
+        "Apertus",
+        "2025/09（首发约）",
+        "瑞士开放多语言基础模型项目。Swiss AI 官方 GitHub 提供预训练数据重建脚本、Megatron-LM 训练代码和微调 recipes；适合研究透明数据与多语言预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 88,
+      "sheet": "开源训练项目",
+      "row": 89,
+      "fields": [
+        "Prime Intellect",
+        "prime-rl",
+        "2025/（项目首发约）",
+        "面向大规模智能体强化学习的训练框架，官方仓库公开端到端预训练、SFT、RL、LoRA 和评测工作流，提供可直接启动的训练 recipes。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 89,
+      "sheet": "开源训练项目",
+      "row": 90,
+      "fields": [
+        "SkyRL Project",
+        "SkyRL",
+        "2025/06/26",
+        "模块化 LLM 强化学习训练库，公开训练框架、示例与环境，支持多轮工具使用、长程 Agent 训练和分布式 RL。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 90,
+      "sheet": "开源训练项目",
+      "row": 91,
+      "fields": [
+        "NVIDIA",
+        "NeMo-RL",
+        "2025/（项目公开时间约）",
+        "NVIDIA 的大模型后训练库，公开 SFT、DPO、奖励模型、PPO、GRPO/DAPO 等训练脚本与单机/多机 recipes，支持 Megatron 与 AutoModel 后端。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 91,
+      "sheet": "开源训练项目",
+      "row": 92,
+      "fields": [
+        "Hugging Face",
+        "Alignment Handbook",
+        "2023/11/10",
+        "高知名度对齐训练配方库，公开 continued pretraining、SFT、奖励建模、DPO、ORPO 等 scripts 和 YAML recipes，曾用于复现 Zephyr 等模型。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 92,
+      "sheet": "开源训练项目",
+      "row": 93,
+      "fields": [
+        "Stanford University",
+        "Stanford Alpaca",
+        "2023/03/13（约）",
+        "早期高影响力指令微调项目，公开数据生成脚本和 train.py，可复现基于 LLaMA 的指令微调流程；属于 SFT，不是从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 93,
+      "sheet": "开源训练项目",
+      "row": 94,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "Open-Instruct",
+        "2023/（项目持续迭代）",
+        "知名开放后训练代码库，公开统一的 SFT、DPO、偏好优化、RLVR/GRPO 训练代码；Tülu 系列训练配方的重要实现基础。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 94,
+      "sheet": "开源训练项目",
+      "row": 95,
+      "fields": [
+        "Datawhale 社区",
+        "Happy-LLM",
+        "2024/（项目首发约）",
+        "中文高人气 LLM 从零学习与训练项目，覆盖 Transformer 原理、Tokenizer、预训练、SFT、LoRA、评估和部署，含可运行训练代码，适合小模型复现。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 95,
+      "sheet": "开源训练项目",
+      "row": 96,
+      "fields": [
+        "PaddlePaddle（百度）",
+        "PaddleNLP",
+        "2021/（项目持续迭代）",
+        "百度飞桨 NLP 训练框架，提供大模型预训练、指令微调、LoRA、RLHF 和分布式训练脚本，覆盖 ERNIE、Qwen、Llama 等模型训练任务。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 96,
+      "sheet": "开源训练项目",
+      "row": 97,
+      "fields": [
+        "Meta AI Research",
+        "Lingua",
+        "2024/06（约）",
+        "Meta 官方轻量 LLM 研究训练代码库，提供端到端预训练、训练配置、数据加载、评估和推理应用，便于修改模型架构与训练目标。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 97,
+      "sheet": "开源训练项目",
+      "row": 98,
+      "fields": [
+        "Google",
+        "MaxText",
+        "2023/（项目公开时间约）",
+        "Google JAX 大模型训练参考实现，提供 LLM 预训练 recipe、模型配置和分布式训练支持，面向 TPU/GPU 大规模训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B98": "https://github.com/NVIDIA-NeMo/Megatron-Bridge"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 98,
+      "sheet": "开源训练项目",
+      "row": 99,
+      "fields": [
+        "Stanford CRFM / Marin 社区",
+        "Levanter",
+        "2023/（项目公开时间约）",
+        "JAX 语言模型训练框架，提供 GPT 等模型预训练、微调和分布式训练实现；被 Marin 开放模型训练工作流采用。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B99": "https://github.com/nvidia-cosmos/cosmos-predict2.5"
+      },
+      "category": "训练框架"
+    },
+    {
+      "id": 99,
+      "sheet": "开源训练项目",
+      "row": 100,
+      "fields": [
+        "社区 / modded-nanogpt contributors",
+        "modded-nanogpt",
+        "2024/（约）",
+        "基于 nanoGPT 的高性能 GPT 预训练竞速项目，公开可执行训练脚本与优化方案，适合研究单机 GPU 训练吞吐和 kernel 优化。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 100,
+      "sheet": "开源训练项目",
+      "row": 101,
+      "fields": [
+        "ymcui（中文 LLM 社区）",
+        "Chinese-LLaMA-Alpaca",
+        "2023/03（约）",
+        "中文 LLaMA 系列项目，公开中文词表扩展、继续预训练、指令微调及推理相关脚本；适合研究中文增量预训练与 SFT。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B101": "https://github.com/ali-vilab/VACE"
+      },
+      "category": "微调与指令"
+    },
+    {
+      "id": 101,
+      "sheet": "开源训练项目",
+      "row": 102,
+      "fields": [
+        "Tim Dettmers / University of Washington 等",
+        "QLoRA",
+        "2023/05/23",
+        "经典量化低秩适配微调项目，公开 QLoRA 训练实现与示例代码，支持在显存受限 GPU 上对大语言模型开展 4-bit 微调。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 102,
+      "sheet": "开源训练项目",
+      "row": 103,
+      "fields": [
+        "Apple",
+        "OpenELM",
+        "2024/04/24",
+        "端侧语言模型研究项目，Apple CoreNet 官方训练工具箱提供 OpenELM 的预训练/微调训练配置与代码，可复现小型语言模型训练路线。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "架构研究"
+    },
+    {
+      "id": 103,
+      "sheet": "开源训练项目",
+      "row": 104,
+      "fields": [
+        "LMSYS（UC Berkeley 等）",
+        "FastChat / Vicuna Training",
+        "2023/03（FastChat/Vicuna 初始发布约）",
+        "知名聊天模型训练与评测项目，提供 Vicuna 等模型的多轮对话 SFT 训练脚本、数据预处理与分布式训练命令；不包含从零预训练 LLaMA 底座。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 104,
+      "sheet": "开源训练项目",
+      "row": 105,
+      "fields": [
+        "tloen / 社区",
+        "Alpaca-LoRA",
+        "2023/03（约）",
+        "早期高人气 LLaMA 指令微调项目，公开 LoRA 训练脚本，可在消费级 GPU 上复现 Alpaca 风格 SFT；依赖已有基座权重，不是从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 105,
+      "sheet": "开源训练项目",
+      "row": 106,
+      "fields": [
+        "THUDM / 清华大学、Ant Group",
+        "AReaL",
+        "2025/02/24",
+        "面向大语言模型推理与 Agent 的异步强化学习训练框架。公开可执行 GRPO、GSPO、PPO、DAPO 等训练脚本和配置，提供单机及集群训练示例；属于后训练，不是从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B106": "https://github.com/areal-project/AReaL"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 106,
+      "sheet": "开源训练项目",
+      "row": 107,
+      "fields": [
+        "THUDM / 清华大学",
+        "slime",
+        "2025/06（约）",
+        "面向大语言模型 RL scaling 的训练框架，结合 Megatron 与 SGLang，公开 train.py、训练配置、奖励计算和 rollout 工作流；已用于 GLM 系列模型后训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B107": "https://github.com/THUDM/slime"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 107,
+      "sheet": "开源训练项目",
+      "row": 108,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "ROLL",
+        "2024/（项目公开时间约）",
+        "大语言模型强化学习训练框架，公开 PPO、GRPO、Reinforce++ 等算法训练代码，支持 FSDP2/Megatron、vLLM/SGLang 和多轮 Agent RL；属于后训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B108": "https://github.com/alibaba/ROLL"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 108,
+      "sheet": "开源训练项目",
+      "row": 109,
+      "fields": [
+        "ByteDance Seed / 清华大学 AIR",
+        "DAPO",
+        "2025/03（训练代码公开）",
+        "知名开放 RLVR 训练项目，公开 DAPO 算法、数据集、验证器、基础设施和可复现训练脚本；基于 verl 对 Qwen2.5-32B 进行强化学习训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B109": "https://github.com/BytedTsinghua-SIA/DAPO"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 109,
+      "sheet": "开源训练项目",
+      "row": 110,
+      "fields": [
+        "Stanford University",
+        "DPO（Direct Preference Optimization）",
+        "2023/05/29（论文发布）",
+        "经典偏好优化训练项目，公开 train.py、偏好数据处理和训练器实现，包含 SFT 与 DPO 两阶段训练示例；用于已有因果语言模型的后训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B110": "https://github.com/eric-mitchell/direct-preference-optimization"
+      },
+      "category": "偏好与强化"
+    },
+    {
+      "id": 110,
+      "sheet": "开源训练项目",
+      "row": 111,
+      "fields": [
+        "Microsoft Research",
+        "MiniLLM",
+        "2023/（论文/代码公开约）",
+        "大语言模型知识蒸馏训练项目，公开训练代码与配置，使用 on-policy 蒸馏和 reverse-KL 目标将大模型知识迁移到小模型；适合研究小模型能力训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B111": "https://github.com/microsoft/LMOps/tree/main/minillm"
+      },
+      "category": "蒸馏"
+    },
+    {
+      "id": 111,
+      "sheet": "开源训练项目",
+      "row": 112,
+      "fields": [
+        "Microsoft Research",
+        "MiniPLM",
+        "2024/（项目公开约）",
+        "面向预训练阶段的语言模型知识蒸馏项目，公开训练实现与数据/模型配置，研究如何通过教师模型指导小型语言模型预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {
+        "B112": "https://github.com/microsoft/LMOps/tree/main/minillm"
+      },
+      "category": "蒸馏"
+    },
+    {
+      "id": 112,
+      "sheet": "开源训练项目",
+      "row": 113,
+      "fields": [
+        "Microsoft Research Asia",
+        "Agent Lightning",
+        "2025/（早期版本）；2026/10/07 v1.0",
+        "面向 LLM Agent 的强化学习训练框架，公开端到端训练示例、数据清洗、奖励防投机和训练脚本；可结合 verl 训练推理/编码 Agent。属于 RL 后训练，不是基础模型从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 113,
+      "sheet": "开源训练项目",
+      "row": 114,
+      "fields": [
+        "Baichuan Intelligent Technology",
+        "Baichuan2",
+        "2023/09（约）",
+        "中文/英文大语言模型系列，官方仓库提供 fine-tune.py、DeepSpeed 启动命令及 LoRA 训练示例，可基于 Baichuan2-7B-Base 执行监督微调。属于 SFT/微调，不是从零预训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 114,
+      "sheet": "开源训练项目",
+      "row": 115,
+      "fields": [
+        "Databricks",
+        "Dolly 2.0",
+        "2023/04/12",
+        "早期知名开放指令微调 LLM，Databricks 同时公开训练代码、人工指令数据集和模型权重；适合研究基于 Pythia 的指令微调流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 115,
+      "sheet": "开源训练项目",
+      "row": 116,
+      "fields": [
+        "H2O.ai",
+        "H2O LLM Studio",
+        "2023/（项目公开时间约）",
+        "知名开源 LLM 微调平台，提供 GUI、配置和 distributed_train.sh，可进行全参数微调、LoRA/QLoRA 及偏好训练；属于模型后训练工具。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 116,
+      "sheet": "开源训练项目",
+      "row": 117,
+      "fields": [
+        "Linux Foundation AI & Data / Ludwig",
+        "Ludwig",
+        "2019/（项目持续迭代）",
+        "低代码深度学习训练框架，支持通过 YAML/Python 配置训练和微调语言模型，提供数据预处理、分布式训练、超参搜索、评估和模型导出。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 117,
+      "sheet": "开源训练项目",
+      "row": 118,
+      "fields": [
+        "CarperAI",
+        "trlX",
+        "2022/（项目公开时间约）",
+        "早期知名 RLHF 训练框架，公开 PPO、ILQL 训练器、配置与示例，可对 GPT-J、GPT-NeoX、T5 等语言模型执行强化学习微调；项目维护活跃度较低。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 118,
+      "sheet": "开源训练项目",
+      "row": 119,
+      "fields": [
+        "LLM360",
+        "Amber",
+        "2023/12（约）",
+        "强调完全透明的 7B 语言模型项目，公开预训练代码、数据准备代码、训练配置、训练中间检查点和预训练数据；适合研究可复现的完整基础模型预训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 119,
+      "sheet": "开源训练项目",
+      "row": 120,
+      "fields": [
+        "Datawhale 社区",
+        "Self-LLM",
+        "2023/（项目公开时间约）",
+        "高人气开源大模型训练实践指南，提供多种主流 LLM 的全参数微调、LoRA 微调、训练配置与可运行 Notebook；属于训练教程/实践代码集合。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 120,
+      "sheet": "开源训练项目",
+      "row": 121,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "OLMo 3",
+        "2025/11（约）",
+        "OLMo 第三代开放语言模型系列。官方 OLMo-core 仓库公开 7B/32B 的预训练、中期训练、长上下文训练脚本，以及训练数据配方、检查点和训练细节；可复现基础模型训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 121,
+      "sheet": "开源训练项目",
+      "row": 122,
+      "fields": [
+        "Hugging Face",
+        "SmolLM3",
+        "2025/07（约）",
+        "小参数开源语言模型系列。官方 smollm 仓库公开 nanotron 预训练配置与启动命令，并提供继续预训练、SFT/后训练及评估代码；训练配方面向多节点训练，也可调整为单节点配置。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 122,
+      "sheet": "开源训练项目",
+      "row": 123,
+      "fields": [
+        "中国人民大学高瓴人工智能学院",
+        "YuLan-Mini",
+        "2024/12/23",
+        "2.4B 参数数据高效语言模型。官方仓库公开 pretrain 与 post_train 目录、预训练代码和评估资源；README 明确说明训练代码可复现预训练流程，适合小型基础模型研究。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 123,
+      "sheet": "开源训练项目",
+      "row": 124,
+      "fields": [
+        "OpenLLM-France / LINAGORA",
+        "Lucie-7B",
+        "2025/03（约）",
+        "法语及多语言 7B 基础模型。模型卡明确指向 Lucie-Training 训练仓库，公开基于 Megatron-DeepSpeed 的预训练代码、训练配置、三阶段训练说明及训练日志。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 124,
+      "sheet": "开源训练项目",
+      "row": 125,
+      "fields": [
+        "AMD GenAI",
+        "Instella",
+        "2024/12（约）",
+        "AMD 发布的全开放语言模型系列，公开预训练数据、数据准备脚本、configs、scripts/train.py 和 SFT 训练命令，可从头预训练 3B 级模型。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 125,
+      "sheet": "开源训练项目",
+      "row": 126,
+      "fields": [
+        "Moxin Research Community",
+        "Moxin-LLM",
+        "2024/12/08（约）",
+        "完全开放与可复现的 7B 语言模型项目，公开训练数据、预训练代码和后训练文档，包含基于 Tülu 3 的后训练与 GRPO 强化学习流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 126,
+      "sheet": "开源训练项目",
+      "row": 127,
+      "fields": [
+        "LumiOpen / TurkuNLP / AMD Silo AI",
+        "Poro-34B",
+        "2024/04（约）",
+        "面向芬兰语与英语的 34B 多语言基础模型。模型卡公开训练配置和训练代码链接，使用公开的 Megatron-DeepSpeed 分支进行大规模预训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 127,
+      "sheet": "开源训练项目",
+      "row": 128,
+      "fields": [
+        "Together AI / LAION / Ontocord",
+        "OpenChatKit",
+        "2023/02（约）",
+        "早期知名开放聊天模型工具包，公开 GPT-NeoXT-Chat-Base-20B 和 Pythia-Chat-Base-7B 的训练/微调 shell 脚本及训练说明；属于基于已有底座的对话训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 128,
+      "sheet": "开源训练项目",
+      "row": 129,
+      "fields": [
+        "Open-Reasoner-Zero Research Team",
+        "Open-Reasoner-Zero",
+        "2025/02/18",
+        "开放推理模型强化学习项目，公开训练源码、数据、参数设置及 PPO/RL 训练脚本，提供 0.5B、1.5B、7B、32B 等规模训练方案，并报告 AIME、MATH500、GPQA 等结果。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 129,
+      "sheet": "开源训练项目",
+      "row": 130,
+      "fields": [
+        "Skywork AI",
+        "Skywork-OR1",
+        "2025/04/13",
+        "数学与代码推理模型系列，公开 RL 训练代码、训练数据和训练配方；OR1-32B 在 AIME24/AIME25 等数学评测中报告了有竞争力的结果。属于基于底座的强化学习后训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 130,
+      "sheet": "开源训练项目",
+      "row": 131,
+      "fields": [
+        "Google Research",
+        "T5X",
+        "2021/（项目首次公开约）",
+        "Google 的 JAX/Flax 序列模型训练框架，官方提供 T5、mT5 等语言模型的预训练、微调、评估和推理配置及可执行训练入口；是 T5 系列研究与复现的重要训练代码库。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 131,
+      "sheet": "开源训练项目",
+      "row": 132,
+      "fields": [
+        "Oumi AI",
+        "Oumi",
+        "2024/（项目公开约）",
+        "开源基础模型训练平台，提供可执行的预训练、SFT、偏好优化/RL、评估和部署 recipes，支持多种主流文字 LLM；GitHub 热门训练工具目录中具有较高关注度。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 132,
+      "sheet": "开源训练项目",
+      "row": 133,
+      "fields": [
+        "NVIDIA",
+        "NeMo-Aligner",
+        "2023/11（约）",
+        "NVIDIA 大模型对齐训练工具，公开 SFT、奖励模型训练、DPO、PPO/RLHF 和 Rejection Sampling 等独立训练脚本及 YAML 配置；官方文档列出 train_gpt_sft.py、train_gpt_dpo.py、train_gpt_ppo_actor.py 等入口。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 133,
+      "sheet": "开源训练项目",
+      "row": 134,
+      "fields": [
+        "Institute of Foundation Models（IFM）",
+        "K2-Horizon",
+        "2026/11/16",
+        "开放语言模型系列，公开预训练与中期训练数据、训练代码、训练基础设施、训练日志及 380 个阶段检查点；覆盖 0.9B 至 375B-A23B 多种规模，可复现从预训练到后训练的多个阶段。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 134,
+      "sheet": "开源训练项目",
+      "row": 135,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "OLMo-Hybrid-7B",
+        "2026/03（约）",
+        "OLMo 系列混合架构语言模型，结合 Gated DeltaNet 与标准注意力；官方 OLMo-core 提供 torchrun 预训练和 SFT 脚本、配置及阶段检查点，可复现模型训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "架构研究"
+    },
+    {
+      "id": 135,
+      "sheet": "开源训练项目",
+      "row": 136,
+      "fields": [
+        "Databricks / MosaicML",
+        "DBRX",
+        "2024/03/27",
+        "132B 总参数、36B 激活参数的 MoE 语言模型。官方 LLM Foundry 提供模型、数据和训练脚本；DBRX 使用 Composer、LLM Foundry 与 MegaBlocks 训练，项目代码可用于复现/修改训练流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 136,
+      "sheet": "开源训练项目",
+      "row": 137,
+      "fields": [
+        "OpenPipe",
+        "ART（Agent Reinforcement Trainer）",
+        "2025/（项目首次公开约）",
+        "热门 Agent 强化学习训练框架，公开可运行的 GRPO 训练流程、示例 Notebook 和训练服务代码，支持多步工具调用 Agent 的在线训练；属于基于已有 LLM 的 RL 后训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 137,
+      "sheet": "开源训练项目",
+      "row": 138,
+      "fields": [
+        "RLinf 社区 / 上海交通大学等",
+        "RLinf",
+        "2025/12（v0.1 公开）",
+        "开源大模型强化学习训练基础设施，提供 PPO、GRPO 等算法的训练代码与配置，支持 Qwen 等文字 LLM 的数学推理、搜索和 Agent RL 后训练，并支持 FSDP/Megatron 训练后端。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 138,
+      "sheet": "开源训练项目",
+      "row": 139,
+      "fields": [
+        "Google",
+        "Tunix",
+        "2025/09/30",
+        "Google 开源的 JAX LLM 后训练库，提供可运行的 SFT、DPO、GRPO、PPO、知识蒸馏及 Agentic RL 示例 Notebook 和训练脚本，支持 Gemma、Llama、Qwen 等模型。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 139,
+      "sheet": "开源训练项目",
+      "row": 140,
+      "fields": [
+        "AI Singapore",
+        "SEA-LION v1",
+        "2023/（v1 首发约）",
+        "东南亚多语言基础模型，v1 包含 3B/7B 从零预训练版本。官方仓库公开预训练代码、数据与微调代码，并提供 SEA-HELM 评测/排行榜结果；适合研究多语言基础模型训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 140,
+      "sheet": "开源训练项目",
+      "row": 141,
+      "fields": [
+        "Mistral AI",
+        "mistral-finetune",
+        "2023/（官方训练仓库公开约）",
+        "Mistral 官方微调训练代码库，提供可执行 torchrun 训练入口、YAML 配置和数据校验流程，支持对 Mistral 7B、Mixtral、Mistral-Nemo 等已有基座进行 LoRA 微调；属于 SFT/微调，不是从零预训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 141,
+      "sheet": "开源训练项目",
+      "row": 142,
+      "fields": [
+        "NVIDIA",
+        "NeMo AutoModel",
+        "2025/（项目公开约）",
+        "NVIDIA 新一代 LLM 训练 recipe 与配置库，提供可执行的预训练、全参数微调、LoRA/QLoRA 和知识蒸馏示例，覆盖 GPT-2、NanoGPT、DeepSeek-V3 等文本模型；是 NeMo 生态中可直接复用的训练入口。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 142,
+      "sheet": "开源训练项目",
+      "row": 143,
+      "fields": [
+        "AI4Finance Foundation",
+        "FinGPT",
+        "2023/05（约）",
+        "知名金融领域 LLM 研究框架，公开金融语料处理、指令数据构建和 LoRA/QLoRA 微调训练 Notebook/脚本；README 提供 RTX 3090 训练示例和金融情绪等任务评测。属于领域继续训练/微调，不是通用底座从零预训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 143,
+      "sheet": "开源训练项目",
+      "row": 144,
+      "fields": [
+        "OpenChat Team（开源研究团队）",
+        "OpenChat",
+        "2023/05（约）",
+        "曾在 MT-Bench 等对话模型评测中取得突出成绩的开源聊天模型项目。官方仓库提供数据预处理、预分词和 DeepSpeed 训练命令，可基于已有语言模型执行 C-RLFT/对话微调。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 144,
+      "sheet": "开源训练项目",
+      "row": 145,
+      "fields": [
+        "Stanford University",
+        "AlpacaFarm",
+        "2023/06（约）",
+        "知名 RLHF 研究与训练框架，公开 SFT、奖励模型、PPO、Best-of-N 等训练脚本和可复现实验命令，提供 AlpacaFarm 评测基准；主要用于已有语言模型的指令对齐和偏好训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "偏好与强化"
+    },
+    {
+      "id": 145,
+      "sheet": "开源训练项目",
+      "row": 146,
+      "fields": [
+        "Microsoft Research",
+        "Instruction Pre-Training / InstructLM",
+        "2024/06（约）",
+        "Microsoft Research 的指令增强预训练项目，公开语料指令化处理、预训练数据与模型代码，包含 InstructLM-500M/1.3B 从零预训练，以及基于 Llama 3 的领域继续预训练路线。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 146,
+      "sheet": "开源训练项目",
+      "row": 147,
+      "fields": [
+        "National Institute of Informatics（NII）/ LLM-jp 联盟",
+        "LLM-jp / llm-jp-pretrain-scripts",
+        "2023/（项目启动约）",
+        "日本国家信息学研究所主导的日英多语言 LLM 项目。官方 llm-jp/scripts 仓库包含 pretrain 目录及预训练实验 shell scripts；LLM-jp-3/3.1/4 系列公开语料构建、训练配置和阶段训练流程。属于具有公开预训练脚本的模型研发项目。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 147,
+      "sheet": "开源训练项目",
+      "row": 148,
+      "fields": [
+        "Meta AI Research",
+        "fairseq2",
+        "2024/（项目公开约）",
+        "Meta FAIR 的新一代序列建模训练工具包，提供语言模型指令微调和偏好优化官方 recipes，支持 DDP、FSDP、张量并行及多机训练，可训练自定义文本生成模型。与已收录的旧版 fairseq 是独立重构项目。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 148,
+      "sheet": "开源训练项目",
+      "row": 149,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen（Qwen1 / Qwen2 系列）",
+        "2023/08/03",
+        "知名文字 LLM 系列。官方 Qwen 仓库公开 `finetune.py` 及 DeepSpeed/FSDP 启动脚本，支持全参数微调、LoRA、QLoRA；属于基于预训练模型的后训练，不是从零预训练代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 149,
+      "sheet": "开源训练项目",
+      "row": 150,
+      "fields": [
+        "OptimalScale（高校开源团队）",
+        "LMFlow",
+        "2023/（首次公开约）",
+        "较受关注的大模型训练工具包，GitHub 仓库约 8.5K stars。提供可执行的模型微调训练入口和配置，覆盖指令微调、LoRA/QLoRA、偏好优化及评估；主要用于已有基础模型的定制训练。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 150,
+      "sheet": "开源训练项目",
+      "row": 151,
+      "fields": [
+        "个人研究者 / Firefly 社区",
+        "Firefly",
+        "2023/05（约）",
+        "中文社区较受关注的大模型训练项目，支持 Qwen、Llama、Yi、DeepSeek、ChatGLM、InternLM 等主流文字 LLM；公开预训练、指令微调和 DPO 训练代码及数据配置。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 151,
+      "sheet": "开源训练项目",
+      "row": 152,
+      "fields": [
+        "BAAI（北京智源人工智能研究院）",
+        "FlagEmbedding",
+        "2023/（首次公开约）",
+        "知名文本向量与重排序训练框架，GitHub 约 12K stars。官方公开 embedding、reranker 和 LLM reranker 的训练脚本、数据处理与评测代码；属于文本模型训练项目，主要用于检索表征和排序任务。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "检索与表示"
+    },
+    {
+      "id": 152,
+      "sheet": "开源训练项目",
+      "row": 153,
+      "fields": [
+        "MakazhanAlpamys",
+        "Soup",
+        "2026/02/20",
+        "近期高人气文字 LLM 微调工具，GitHub 超过 11K stars。公开 `soup train` 训练命令、训练依赖、配置模板和 smoke tests，支持 SFT、DPO、GRPO、PPO、奖励模型等训练；主要是后训练工具，不是基础模型从零预训练框架。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 153,
+      "sheet": "开源训练项目",
+      "row": 154,
+      "fields": [
+        "shibing624 / 开源社区",
+        "MedicalGPT",
+        "2023/06/05",
+        "中文医疗领域 LLM 训练项目，GitHub 约 5.9K Stars。公开增量预训练、SFT、奖励模型、PPO、DPO、ORPO、GRPO 和 OPD 蒸馏脚本，覆盖从领域继续预训练到对齐后训练的完整链路。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 154,
+      "sheet": "开源训练项目",
+      "row": 155,
+      "fields": [
+        "百度飞桨（PaddlePaddle）",
+        "PaddleFormers",
+        "2024/（首次公开日期待核实）",
+        "热门大模型训练框架，GitHub 约 13K Stars。支持 100+ 主流 LLM 的预训练、继续预训练、SFT、LoRA、DPO 等训练能力，提供训练配置、命令行入口和分布式训练方案。本条仅记录其文字 LLM 训练能力。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 155,
+      "sheet": "开源训练项目",
+      "row": 156,
+      "fields": [
+        "Google / JAX 社区",
+        "EasyLM",
+        "2023/03（约）",
+        "JAX/Flax 大语言模型训练框架，GitHub 约 2.5K Stars。官方定位覆盖预训练、微调、评估和服务，提供 GPT、LLaMA 等模型训练脚本和 TPU/GPU 环境配置。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 156,
+      "sheet": "开源训练项目",
+      "row": 157,
+      "fields": [
+        "Fareed Khan / 开源社区",
+        "Train LLM from Scratch",
+        "2024/（首次公开日期待核实）",
+        "较受关注的从零训练教程与代码库，GitHub 约 13K Stars。提供 GPT 风格 Tokenizer、预训练、SFT、奖励模型、DPO/ORPO/KTO、PPO 和 GRPO 的可执行示例，适合从头训练和后训练流程研究。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 157,
+      "sheet": "开源训练项目",
+      "row": 158,
+      "fields": [
+        "链家技术团队 / BELLE 开源团队",
+        "BELLE",
+        "2023/04/18",
+        "知名中文对话大模型项目，官方仓库公开训练代码（BELLE/train），包含基于 DeepSpeed-Chat 的继续预训练、指令微调、LoRA，以及后续 PPO/DPO 的 RLHF 训练代码；同时公开中文指令数据和评测集。主要是已有底座的继续训练与对齐。",
+        "文字",
+        "训练脚本"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 158,
+      "sheet": "开源训练项目",
+      "row": 159,
+      "fields": [
+        "IDEA 研究院（IDEA-CCNL）",
+        "Fengshenbang-LM（封神榜）",
+        "2021/11/25",
+        "中文预训练语言模型与训练框架项目，官方仓库约 4.1K Stars。提供封神框架，可通过配置和命令行执行大规模语言模型预训练、继续训练和下游微调；旗下姜子牙、二郎神等模型曾进入 FewCLUE、ZeroCLUE 等中文评测榜单。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 159,
+      "sheet": "开源训练项目",
+      "row": 160,
+      "fields": [
+        "LlamaChinese 开源团队",
+        "Llama-Chinese",
+        "2023/（首次公开约）",
+        "中文 LLaMA 适配项目，公开 LLaMA 中文继续预训练脚本（train/pretrain/pretrain.sh、pretrain_clm.py）、DeepSpeed 单卡/多卡配置，以及 LoRA 和全参数微调代码；可复现中文增量预训练和指令微调。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "微调与指令"
+    },
+    {
+      "id": 160,
+      "sheet": "开源训练项目",
+      "row": 161,
+      "fields": [
+        "Barcelona Supercomputing Center（BSC）",
+        "Salamandra",
+        "2025/02/12",
+        "多语言文字基础模型系列，2B/7B/40B 参数，使用 35 种欧洲语言及代码语料从零预训练。官方模型卡明确公开全部训练脚本和配置，指向 langtech-bsc/salamandra 仓库；在 European LLM Leaderboard 中有公开评测记录。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "数据与配方"
+    },
+    {
+      "id": 161,
+      "sheet": "开源训练项目",
+      "row": 162,
+      "fields": [
+        "SpeakLeash / ACK Cyfronet AGH",
+        "Bielik（ALLaMo 训练项目）",
+        "2023/（ALLaMo 训练框架公开约）",
+        "波兰语及多语言文字 LLM 项目，Bielik 系列进入 European LLM Leaderboard。其官方训练框架 ALLaMo 公开 train.py、训练配置、数据准备脚本，支持单卡/多卡预训练、继续训练和微调；模型卡明确说明 Bielik 使用 ALLaMo 训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "训练框架"
+    },
+    {
+      "id": 162,
+      "sheet": "开源训练项目",
+      "row": 163,
+      "fields": [
+        "LLM360 / MBZUAI",
+        "K2-V2",
+        "2025/12/05",
+        "70B 参数开放基础语言模型，强调完整可复现训练。官方公开独立 k2v2_train 仓库，包含 pre-train、mid-train、SFT 目录、主预训练脚本及完整训练数据；技术报告披露其从零训练和分阶段训练过程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 163,
+      "sheet": "开源训练项目",
+      "row": 164,
+      "fields": [
+        "Andrej Karpathy（个人研究者）",
+        "minGPT",
+        "2020/08（约）",
+        "高知名度 GPT 教学与研究代码库，GitHub 约 25K Stars。官方实现同时包含 GPT 模型、训练器和训练示例，可从随机初始化训练字符级语言模型、数字加法 GPT 等；作者注明项目已进入半归档状态，后续由 nanoGPT 接替。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "预训练与模型"
+    },
+    {
+      "id": 164,
+      "sheet": "开源训练项目",
+      "row": 165,
+      "fields": [
+        "OpenBMB（清华大学等）",
+        "MiniCPM5（1B / 2B）",
+        "2026/09/07",
+        "MiniCPM5 系列的 1B、2B 版本。官方仓库公开 Base Training、Mid-training、SFT、RL、OPD 训练配方及配套数据；有公开模型检查点。此条按文字模型版本收录。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 165,
+      "sheet": "开源训练项目",
+      "row": 166,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "OLMo 3（7B / 32B）",
+        "2025/11",
+        "OLMo 第三代文字模型。官方 OLMo-core 提供 7B/32B 的预训练、中期训练、长上下文训练脚本、配置和检查点，公开训练日志与数据配方。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 166,
+      "sheet": "开源训练项目",
+      "row": 167,
+      "fields": [
+        "Hugging Face",
+        "SmolLM3（3B）",
+        "2025/07/08",
+        "SmolLM 第三代 3B 文字模型。官方 smollm 仓库公开 nanotron 预训练启动命令和完整配置，并提供继续预训练、SFT/后训练及评估代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 167,
+      "sheet": "开源训练项目",
+      "row": 168,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen3（0.6B–235B）",
+        "2025/04/29",
+        "Qwen 第三代纯文字 LLM 系列。Qwen 官方文档提供基于 ms-swift 的可执行 SFT 与 GRPO 训练命令，支持全参数、LoRA 及分布式训练；Qwen3 官方仓库也明确建议使用 Swift、LLaMA-Factory 等训练框架。该代码属于后训练，不是 Qwen3 从零预训练脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 168,
+      "sheet": "开源训练项目",
+      "row": 169,
+      "fields": [
+        "上海人工智能实验室",
+        "InternLM3（8B）",
+        "2025/01/15",
+        "InternLM 第三代文字模型。InternEvo 训练框架支持 InternLM3 预训练，官方仓库包含 finetune 代码和训练配置；模型发布页提供 OpenCompass 等评测结果。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 169,
+      "sheet": "开源训练项目",
+      "row": 170,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "OLMo 2（7B / 13B / 32B）",
+        "2024/12/31",
+        "OLMo 第二代文字模型。OLMo-core 官方提供 OLMo2 训练目录和 torchrun 训练脚本；7B/13B 早期版本的脚本与配置位于旧 OLMo 训练代码库。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 170,
+      "sheet": "开源训练项目",
+      "row": 171,
+      "fields": [
+        "Meta",
+        "Llama 3.3（70B）",
+        "2024/12/04",
+        "Llama 3.3 文字模型版本。Meta Llama Cookbook 提供 Llama 系列微调训练 recipe；本条记录的是基于公开模型权重进行 SFT/微调，不代表 Meta 开放了从零预训练脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 171,
+      "sheet": "开源训练项目",
+      "row": 172,
+      "fields": [
+        "Hugging Face",
+        "SmolLM2（135M / 360M / 1.7B）",
+        "2024/11/04",
+        "SmolLM 第二代小型文字模型。官方 nanotron 预训练脚本与配置公开，提供中间检查点和继续预训练示例，后训练可使用 TRL/PEFT。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 172,
+      "sheet": "开源训练项目",
+      "row": 173,
+      "fields": [
+        "Meta",
+        "Llama 3.2 Text（1B / 3B）",
+        "2024/09/25",
+        "Llama 3.2 的纯文字 1B/3B 版本；不包含 11B/90B Vision 版本。Meta Llama Cookbook 提供文字模型微调 recipe，支持基于公开权重进行后训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 173,
+      "sheet": "开源训练项目",
+      "row": 174,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen2.5（0.5B–72B）",
+        "2024/09/19",
+        "Qwen2.5 文字模型系列。Qwen 官方训练仓库提供 finetune.py、DeepSpeed/FSDP 启动脚本及全参数、LoRA、QLoRA 微调 notebook；属于后训练脚本，不是从零预训练。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 174,
+      "sheet": "开源训练项目",
+      "row": 175,
+      "fields": [
+        "OpenBMB（清华大学等）",
+        "MiniCPM3（4B）",
+        "2024/09/05",
+        "MiniCPM 第三代 4B 文字模型。公开模型权重和技术资料；可通过 OpenBMB 官方训练/微调工具链开展后训练。该版本的独立从零预训练脚本未单独公开，故此行只按可执行后训练入口收录。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 175,
+      "sheet": "开源训练项目",
+      "row": 176,
+      "fields": [
+        "Meta",
+        "Llama 3.1（8B / 70B / 405B）",
+        "2024/07/23",
+        "Llama 3.1 文字模型系列。Meta Llama Cookbook 提供模型微调训练脚本和配置；本条指已有权重上的 SFT/微调，不代表从零预训练代码开放。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 176,
+      "sheet": "开源训练项目",
+      "row": 177,
+      "fields": [
+        "Mistral AI",
+        "Mistral-Nemo（12B）",
+        "2024/07/18",
+        "Mistral 与 NVIDIA 联合发布的 12B 文字模型。Mistral 官方 mistral-finetune 提供 torchrun/LoRA 训练脚本，并明确列出 Mistral-Nemo Base/Instruct 模型作为可微调对象。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 177,
+      "sheet": "开源训练项目",
+      "row": 178,
+      "fields": [
+        "上海人工智能实验室",
+        "InternLM2.5（1.8B / 7B / 20B）",
+        "2024/07/03",
+        "InternLM 2.5 文字模型系列。InternEvo 支持 InternLM 系列预训练和微调，官方 InternLM 仓库包含 finetune 目录及训练命令；不同尺寸的发布日期见官方 Model Zoo。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 178,
+      "sheet": "开源训练项目",
+      "row": 179,
+      "fields": [
+        "Hugging Face",
+        "SmolLM（135M / 360M / 1.7B）",
+        "2024/07",
+        "SmolLM 第一代文字小模型。官方 smollm 仓库提供 nanotron 预训练配置和训练启动方式，与 SmolLM2、SmolLM3 共用公开训练代码体系。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 179,
+      "sheet": "开源训练项目",
+      "row": 180,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen2",
+        "2024/06/06",
+        "Qwen 第二代文字模型。Qwen 官方仓库公开 finetune.py、DeepSpeed/FSDP 启动脚本和 LoRA/QLoRA notebook，可对预训练权重执行微调。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 180,
+      "sheet": "开源训练项目",
+      "row": 181,
+      "fields": [
+        "Mistral AI",
+        "Mistral 7B v0.3",
+        "2024/05/22",
+        "Mistral 7B v0.3 文字模型。官方 mistral-finetune 仓库提供 7B Base v3 / Instruct v3 的 LoRA 微调脚本、配置和 torchrun 启动流程。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 181,
+      "sheet": "开源训练项目",
+      "row": 182,
+      "fields": [
+        "Meta",
+        "Llama 3",
+        "2024/04/18",
+        "Llama 3 文字模型系列。Meta 官方 Llama Cookbook 提供 Llama 3 单卡/多卡微调训练脚本和配置；仅覆盖后训练，不是从零预训练代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 182,
+      "sheet": "开源训练项目",
+      "row": 183,
+      "fields": [
+        "Mistral AI",
+        "Mixtral 8x22B",
+        "2024/04/17",
+        "Mixtral 8x22B MoE 文字模型。Mistral 官方 mistral-finetune README 列出 8x22B Base/Instruct 模型，并提供 LoRA 微调脚本与 YAML 配置。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 183,
+      "sheet": "开源训练项目",
+      "row": 184,
+      "fields": [
+        "BigCode（Hugging Face / ServiceNow / NVIDIA 等）",
+        "StarCoder2（3B / 7B / 15B）",
+        "2024/02/28",
+        "StarCoder2 代码语言模型系列。BigCode 官方发布训练代码、数据处理流程和 The Stack v2 数据说明，模型仓库还提供微调训练示例。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 184,
+      "sheet": "开源训练项目",
+      "row": 185,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen1.5",
+        "2024/02/05",
+        "Qwen1.5 文字模型系列。Qwen 官方仓库提供 finetune.py、DeepSpeed/FSDP 启动脚本及 LoRA/QLoRA 微调方式；本条记录基于已有权重的训练入口。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 185,
+      "sheet": "开源训练项目",
+      "row": 186,
+      "fields": [
+        "Allen Institute for AI（Ai2）",
+        "OLMo（1B / 7B / 13B）",
+        "2024/02/01",
+        "第一代 OLMo 文字模型。官方 OLMo/OLMo-core 训练代码公开 OLMo-1B、OLMo-13B 等训练脚本与配置，可从头训练并复现实验。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 186,
+      "sheet": "开源训练项目",
+      "row": 187,
+      "fields": [
+        "上海人工智能实验室",
+        "InternLM2",
+        "2024/01/17",
+        "InternLM 第二代文字模型。InternEvo 支持 InternLM2 预训练和单卡/多卡微调，官方仓库包含 finetune 代码和训练配置。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 187,
+      "sheet": "开源训练项目",
+      "row": 188,
+      "fields": [
+        "Mistral AI",
+        "Mixtral 8x7B",
+        "2023/12/11",
+        "Mixtral 8x7B MoE 文字模型。Mistral 官方 mistral-finetune 仓库列出 8x7B Base/Instruct 模型并提供 LoRA 微调脚本；不是从零预训练脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 188,
+      "sheet": "开源训练项目",
+      "row": 189,
+      "fields": [
+        "上海人工智能实验室",
+        "InternLM（初代 7B / 20B）",
+        "2023/09/20",
+        "InternLM 第一代文字模型。InternEvo 官方训练框架提供预训练入口，支持 InternLM 系列及多机多卡训练；模型仓库提供下游微调代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 189,
+      "sheet": "开源训练项目",
+      "row": 190,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen1",
+        "2023/08/03",
+        "Qwen 第一代文字模型。官方 Qwen 仓库公开 finetune.py 和 DeepSpeed/FSDP 训练脚本，可用于下游任务微调。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 190,
+      "sheet": "开源训练项目",
+      "row": 191,
+      "fields": [
+        "Meta",
+        "Llama 2",
+        "2023/07/18",
+        "Llama 2 文字模型系列。Meta Llama Cookbook/Recipes 提供基于 Llama 2 的 SFT、LoRA/QLoRA 等微调训练 recipe；不包含从零预训练代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 191,
+      "sheet": "开源训练项目",
+      "row": 192,
+      "fields": [
+        "BigCode（Hugging Face / ServiceNow / NVIDIA 等）",
+        "StarCoder（15.5B）",
+        "2023/05/04",
+        "StarCoder 第一代代码语言模型。BigCode 项目公开数据处理和模型训练相关代码，适用于代码语料自回归语言模型训练；属于文字代码 LLM。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 192,
+      "sheet": "开源训练项目",
+      "row": 193,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen4-35B-A3B",
+        "2026/12/04",
+        "Qwen4 新一代 35B-A3B MoE 模型。Qwen 官方仓库建议使用 ms-swift、Unsloth、LLaMA-Factory 进行 SFT/DPO/GRPO；ms-swift v4.6.2 已提供 Day-0 支持和 SFT 示例。注意：Qwen4 原生支持图像/视频输入，本条仅记录其文字生成及文字训练入口，不代表纯文本架构，也不包含从零预训练脚本。",
+        "文字（含多模态输入）",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 193,
+      "sheet": "开源训练项目",
+      "row": 194,
+      "fields": [
+        "DeepSeek",
+        "DeepSeek-V4.1-Flash",
+        "2026/09/21",
+        "DeepSeek-V4.1-Flash 文字 LLM 版本。ms-swift 官方发布说明明确支持 Megatron-SWIFT 全参数 SFT 与 GRPO 训练，并提供对应训练示例；属于后训练，不代表公开 DeepSeek 基础模型从零预训练代码。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 194,
+      "sheet": "开源训练项目",
+      "row": 195,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen3.8（27B / Flash-Next）",
+        "2026/08/26",
+        "Qwen3.8 文字生成模型系列。ModelScope 训练框架提供 Qwen3.8-27B 全参数 CPT/SFT 训练能力，并提供 Qwen3.8-Flash-Next 的 SFT/LoRA 示例；属于基于公开模型的继续训练/微调，不是该系列从零预训练脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 195,
+      "sheet": "开源训练项目",
+      "row": 196,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen3.6（27B）",
+        "2026/04/02",
+        "Qwen3.6 文字生成模型版本。阿里云 Model Studio 的文字生成模型训练目录列出 Qwen3.6-27B，支持全参数 SFT 和高效微调；ms-swift 提供模型训练适配。属于后训练，不是从零预训练脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    },
+    {
+      "id": 196,
+      "sheet": "开源训练项目",
+      "row": 197,
+      "fields": [
+        "Alibaba（阿里巴巴）",
+        "Qwen3.5（4B / 9B / 27B）",
+        "2026/02/15",
+        "Qwen3.5 文字模型系列。ms-swift 官方提供 Qwen3.5-4B LoRA SFT、全参数训练及分布式训练命令；Model Studio 训练目录列出 4B/9B/27B 等版本。属于继续训练/微调入口，不是该系列从零预训练脚本。",
+        "文字",
+        "训练脚本+公开权重"
+      ],
+      "links": {},
+      "category": "版本与开放范围"
+    }
+  ]
+}

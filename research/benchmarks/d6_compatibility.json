@@ -1,0 +1,865 @@
+{
+  "d6control": {
+    "runtime": "2.9.1+cu128 12.8 NVIDIA GeForce RTX 4060 Ti",
+    "seed": 42,
+    "params": 86900774,
+    "updates": [
+      {
+        "step": 1,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21274.7578125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.5,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 2,
+        "valid_targets": 2044,
+        "loss_nats_sum": 21231.12109375,
+        "loss_target_count": 2044,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 3,
+        "valid_targets": 2045,
+        "loss_nats_sum": 21175.66796875,
+        "loss_target_count": 2045,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 4,
+        "valid_targets": 2038,
+        "loss_nats_sum": 21068.396484375,
+        "loss_target_count": 2038,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 5,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21128.345703125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 6,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21055.91796875,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 7,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20935.314453125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 8,
+        "valid_targets": 2038,
+        "loss_nats_sum": 20750.21875,
+        "loss_target_count": 2038,
+        "lr_multiplier": 0.926923076923077,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 9,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20738.6015625,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.8538461538461538,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 10,
+        "valid_targets": 2041,
+        "loss_nats_sum": 20481.171875,
+        "loss_target_count": 2041,
+        "lr_multiplier": 0.7807692307692308,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 11,
+        "valid_targets": 2040,
+        "loss_nats_sum": 20591.125,
+        "loss_target_count": 2040,
+        "lr_multiplier": 0.7076923076923076,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 12,
+        "valid_targets": 2025,
+        "loss_nats_sum": 20210.06640625,
+        "loss_target_count": 2025,
+        "lr_multiplier": 0.6346153846153847,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 13,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20125.06640625,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.5615384615384615,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 14,
+        "valid_targets": 2045,
+        "loss_nats_sum": 20123.875,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.4884615384615385,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 15,
+        "valid_targets": 2026,
+        "loss_nats_sum": 19736.58203125,
+        "loss_target_count": 2026,
+        "lr_multiplier": 0.4153846153846154,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 16,
+        "valid_targets": 2045,
+        "loss_nats_sum": 19661.486328125,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.3423076923076923,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 17,
+        "valid_targets": 2046,
+        "loss_nats_sum": 19876.7265625,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.2692307692307693,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 18,
+        "valid_targets": 2046,
+        "loss_nats_sum": 19572.33203125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.19615384615384618,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 19,
+        "valid_targets": 2045,
+        "loss_nats_sum": 19604.9296875,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.12307692307692308,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 20,
+        "valid_targets": 2044,
+        "loss_nats_sum": 19534.53125,
+        "loss_target_count": 2044,
+        "lr_multiplier": 0.05,
+        "fp16_overflows": 0
+      }
+    ],
+    "changed": [
+      "resid_lambdas",
+      "x0_lambdas",
+      "smear_lambda",
+      "backout_lambda",
+      "transformer.wte.weight",
+      "transformer.h.0.attn.c_q.weight",
+      "transformer.h.0.attn.c_k.weight",
+      "transformer.h.0.attn.c_v.weight",
+      "transformer.h.0.attn.c_proj.weight",
+      "transformer.h.0.mlp.c_fc.weight",
+      "transformer.h.0.mlp.c_proj.weight",
+      "transformer.h.1.attn.c_q.weight",
+      "transformer.h.1.attn.c_k.weight",
+      "transformer.h.1.attn.c_v.weight",
+      "transformer.h.1.attn.c_proj.weight",
+      "transformer.h.1.mlp.c_fc.weight",
+      "transformer.h.1.mlp.c_proj.weight",
+      "transformer.h.2.attn.c_q.weight",
+      "transformer.h.2.attn.c_k.weight",
+      "transformer.h.2.attn.c_v.weight",
+      "transformer.h.2.attn.c_proj.weight",
+      "transformer.h.2.mlp.c_fc.weight",
+      "transformer.h.2.mlp.c_proj.weight",
+      "transformer.h.3.attn.c_q.weight",
+      "transformer.h.3.attn.c_k.weight",
+      "transformer.h.3.attn.c_v.weight",
+      "transformer.h.3.attn.c_proj.weight",
+      "transformer.h.3.mlp.c_fc.weight",
+      "transformer.h.3.mlp.c_proj.weight",
+      "transformer.h.4.attn.c_q.weight",
+      "transformer.h.4.attn.c_k.weight",
+      "transformer.h.4.attn.c_v.weight",
+      "transformer.h.4.attn.c_proj.weight",
+      "transformer.h.4.mlp.c_fc.weight",
+      "transformer.h.4.mlp.c_proj.weight",
+      "transformer.h.5.attn.c_q.weight",
+      "transformer.h.5.attn.c_k.weight",
+      "transformer.h.5.attn.c_v.weight",
+      "transformer.h.5.attn.c_proj.weight",
+      "transformer.h.5.mlp.c_fc.weight",
+      "transformer.h.5.mlp.c_proj.weight",
+      "lm_head.weight",
+      "smear_gate.weight"
+    ],
+    "tensors": 43,
+    "finite": true,
+    "checkpoint_ids": [
+      "a69bceb1026e49b9b3351fd378af44b9",
+      "d93716852b874d629e2b37e550b02ca2",
+      "129b93caeb4a4bf88609548969e63e3d",
+      "ffd60fe2bca841968b8095f0123aee06",
+      "72f12ea07d8e4a16998ba2db2718f9bf"
+    ],
+    "val": [
+      {
+        "bpb": 3.4096573442648794,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      },
+      {
+        "bpb": 3.286868040057878,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      },
+      {
+        "bpb": 3.1220650162565007,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      }
+    ],
+    "log_metrics": [
+      "Step 00000 | Validation bpb: 3.409657 | Unique documents: 5 | Scored bytes: 17995",
+      "Step 00010 | Validation bpb: 3.286868 | Unique documents: 5 | Scored bytes: 17995",
+      "Step 00020 | Validation bpb: 3.122065 | Unique documents: 5 | Scored bytes: 17995",
+      "Run steady-state throughput: 16,112 tok/s | steps: 9",
+      "Peak CUDA memory | allocated: 1747.03MiB | reserved: 1950.00MiB"
+    ],
+    "config": {
+      "sequence_len": 2048,
+      "vocab_size": 32768,
+      "n_layer": 6,
+      "n_head": 12,
+      "n_kv_head": 2,
+      "n_embd": 768,
+      "window_pattern": "L",
+      "ffn_hidden_dim": 3072,
+      "ffn_activation": "relu2",
+      "long_window": null,
+      "short_window": null,
+      "embedding_precision": "C",
+      "compute_dtype": "bfloat16",
+      "backout_mode": "midpoint"
+    },
+    "validation_data_sha256": "7b785fbb4bd2c75f12f88902dfa454eef02d47777b3ca5067b64f1e87622e8ff"
+  },
+  "d6251eager": {
+    "runtime": "2.5.1+cu124 12.4 NVIDIA GeForce RTX 4060 Ti",
+    "seed": 42,
+    "params": 86900774,
+    "updates": [
+      {
+        "step": 1,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21274.7734375,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.5,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 2,
+        "valid_targets": 2044,
+        "loss_nats_sum": 21231.177734375,
+        "loss_target_count": 2044,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 3,
+        "valid_targets": 2045,
+        "loss_nats_sum": 21175.900390625,
+        "loss_target_count": 2045,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 4,
+        "valid_targets": 2038,
+        "loss_nats_sum": 21069.1328125,
+        "loss_target_count": 2038,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 5,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21129.765625,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 6,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21059.2421875,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 7,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20942.078125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 8,
+        "valid_targets": 2038,
+        "loss_nats_sum": 20765.33984375,
+        "loss_target_count": 2038,
+        "lr_multiplier": 0.926923076923077,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 9,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20758.478515625,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.8538461538461538,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 10,
+        "valid_targets": 2041,
+        "loss_nats_sum": 20517.11328125,
+        "loss_target_count": 2041,
+        "lr_multiplier": 0.7807692307692308,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 11,
+        "valid_targets": 2040,
+        "loss_nats_sum": 20632.755859375,
+        "loss_target_count": 2040,
+        "lr_multiplier": 0.7076923076923076,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 12,
+        "valid_targets": 2025,
+        "loss_nats_sum": 20272.84765625,
+        "loss_target_count": 2025,
+        "lr_multiplier": 0.6346153846153847,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 13,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20213.595703125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.5615384615384615,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 14,
+        "valid_targets": 2045,
+        "loss_nats_sum": 20229.001953125,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.4884615384615385,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 15,
+        "valid_targets": 2026,
+        "loss_nats_sum": 19872.341796875,
+        "loss_target_count": 2026,
+        "lr_multiplier": 0.4153846153846154,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 16,
+        "valid_targets": 2045,
+        "loss_nats_sum": 19837.91015625,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.3423076923076923,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 17,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20056.833984375,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.2692307692307693,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 18,
+        "valid_targets": 2046,
+        "loss_nats_sum": 19799.4921875,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.19615384615384618,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 19,
+        "valid_targets": 2045,
+        "loss_nats_sum": 19843.58203125,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.12307692307692308,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 20,
+        "valid_targets": 2044,
+        "loss_nats_sum": 19790.513671875,
+        "loss_target_count": 2044,
+        "lr_multiplier": 0.05,
+        "fp16_overflows": 0
+      }
+    ],
+    "changed": [
+      "resid_lambdas",
+      "x0_lambdas",
+      "smear_lambda",
+      "backout_lambda",
+      "transformer.wte.weight",
+      "transformer.h.0.attn.c_q.weight",
+      "transformer.h.0.attn.c_k.weight",
+      "transformer.h.0.attn.c_v.weight",
+      "transformer.h.0.attn.c_proj.weight",
+      "transformer.h.0.mlp.c_fc.weight",
+      "transformer.h.0.mlp.c_proj.weight",
+      "transformer.h.1.attn.c_q.weight",
+      "transformer.h.1.attn.c_k.weight",
+      "transformer.h.1.attn.c_v.weight",
+      "transformer.h.1.attn.c_proj.weight",
+      "transformer.h.1.mlp.c_fc.weight",
+      "transformer.h.1.mlp.c_proj.weight",
+      "transformer.h.2.attn.c_q.weight",
+      "transformer.h.2.attn.c_k.weight",
+      "transformer.h.2.attn.c_v.weight",
+      "transformer.h.2.attn.c_proj.weight",
+      "transformer.h.2.mlp.c_fc.weight",
+      "transformer.h.2.mlp.c_proj.weight",
+      "transformer.h.3.attn.c_q.weight",
+      "transformer.h.3.attn.c_k.weight",
+      "transformer.h.3.attn.c_v.weight",
+      "transformer.h.3.attn.c_proj.weight",
+      "transformer.h.3.mlp.c_fc.weight",
+      "transformer.h.3.mlp.c_proj.weight",
+      "transformer.h.4.attn.c_q.weight",
+      "transformer.h.4.attn.c_k.weight",
+      "transformer.h.4.attn.c_v.weight",
+      "transformer.h.4.attn.c_proj.weight",
+      "transformer.h.4.mlp.c_fc.weight",
+      "transformer.h.4.mlp.c_proj.weight",
+      "transformer.h.5.attn.c_q.weight",
+      "transformer.h.5.attn.c_k.weight",
+      "transformer.h.5.attn.c_v.weight",
+      "transformer.h.5.attn.c_proj.weight",
+      "transformer.h.5.mlp.c_fc.weight",
+      "transformer.h.5.mlp.c_proj.weight",
+      "lm_head.weight",
+      "smear_gate.weight"
+    ],
+    "tensors": 43,
+    "finite": true,
+    "checkpoint_ids": [
+      "acb039eb67e54dcf9024748ff3cc9c84",
+      "3ae791d5401149deb0ff6d3db51c6a3e",
+      "ca95f5d7433a4377ac0ade3f33f26663",
+      "32bbc4efc1a9430aa2d161e047d9b142",
+      "7c511452362f42a48c8b568cc5fcc1fd"
+    ],
+    "val": [
+      {
+        "bpb": 3.4096573720191232,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      },
+      {
+        "bpb": 3.2960781804826444,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      },
+      {
+        "bpb": 3.168280753754023,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      }
+    ],
+    "log_metrics": [
+      "Step 00000 | Validation bpb: 3.409657 | Unique documents: 5 | Scored bytes: 17995",
+      "Step 00010 | Validation bpb: 3.296078 | Unique documents: 5 | Scored bytes: 17995",
+      "Step 00020 | Validation bpb: 3.168281 | Unique documents: 5 | Scored bytes: 17995",
+      "Run steady-state throughput: 6,233 tok/s | steps: 9",
+      "Peak CUDA memory | allocated: 2336.84MiB | reserved: 2792.00MiB"
+    ],
+    "config": {
+      "sequence_len": 2048,
+      "vocab_size": 32768,
+      "n_layer": 6,
+      "n_head": 12,
+      "n_kv_head": 2,
+      "n_embd": 768,
+      "window_pattern": "L",
+      "ffn_hidden_dim": 3072,
+      "ffn_activation": "relu2",
+      "long_window": null,
+      "short_window": null,
+      "embedding_precision": "C",
+      "compute_dtype": "bfloat16",
+      "backout_mode": "midpoint"
+    },
+    "validation_data_sha256": "7b785fbb4bd2c75f12f88902dfa454eef02d47777b3ca5067b64f1e87622e8ff"
+  },
+  "d6251compilefix": {
+    "runtime": "2.5.1+cu124 12.4 NVIDIA GeForce RTX 4060 Ti",
+    "seed": 42,
+    "params": 86900774,
+    "updates": [
+      {
+        "step": 1,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21274.77734375,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.5,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 2,
+        "valid_targets": 2044,
+        "loss_nats_sum": 21231.18359375,
+        "loss_target_count": 2044,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 3,
+        "valid_targets": 2045,
+        "loss_nats_sum": 21175.767578125,
+        "loss_target_count": 2045,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 4,
+        "valid_targets": 2038,
+        "loss_nats_sum": 21068.5703125,
+        "loss_target_count": 2038,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 5,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21128.33203125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 6,
+        "valid_targets": 2046,
+        "loss_nats_sum": 21055.703125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 7,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20934.19140625,
+        "loss_target_count": 2046,
+        "lr_multiplier": 1.0,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 8,
+        "valid_targets": 2038,
+        "loss_nats_sum": 20747.7890625,
+        "loss_target_count": 2038,
+        "lr_multiplier": 0.926923076923077,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 9,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20734.51171875,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.8538461538461538,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 10,
+        "valid_targets": 2041,
+        "loss_nats_sum": 20472.794921875,
+        "loss_target_count": 2041,
+        "lr_multiplier": 0.7807692307692308,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 11,
+        "valid_targets": 2040,
+        "loss_nats_sum": 20579.03125,
+        "loss_target_count": 2040,
+        "lr_multiplier": 0.7076923076923076,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 12,
+        "valid_targets": 2025,
+        "loss_nats_sum": 20192.630859375,
+        "loss_target_count": 2025,
+        "lr_multiplier": 0.6346153846153847,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 13,
+        "valid_targets": 2046,
+        "loss_nats_sum": 20097.73046875,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.5615384615384615,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 14,
+        "valid_targets": 2045,
+        "loss_nats_sum": 20091.478515625,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.4884615384615385,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 15,
+        "valid_targets": 2026,
+        "loss_nats_sum": 19688.525390625,
+        "loss_target_count": 2026,
+        "lr_multiplier": 0.4153846153846154,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 16,
+        "valid_targets": 2045,
+        "loss_nats_sum": 19599.26171875,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.3423076923076923,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 17,
+        "valid_targets": 2046,
+        "loss_nats_sum": 19809.484375,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.2692307692307693,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 18,
+        "valid_targets": 2046,
+        "loss_nats_sum": 19485.11328125,
+        "loss_target_count": 2046,
+        "lr_multiplier": 0.19615384615384618,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 19,
+        "valid_targets": 2045,
+        "loss_nats_sum": 19512.1484375,
+        "loss_target_count": 2045,
+        "lr_multiplier": 0.12307692307692308,
+        "fp16_overflows": 0
+      },
+      {
+        "step": 20,
+        "valid_targets": 2044,
+        "loss_nats_sum": 19431.31640625,
+        "loss_target_count": 2044,
+        "lr_multiplier": 0.05,
+        "fp16_overflows": 0
+      }
+    ],
+    "changed": [
+      "resid_lambdas",
+      "x0_lambdas",
+      "smear_lambda",
+      "backout_lambda",
+      "transformer.wte.weight",
+      "transformer.h.0.attn.c_q.weight",
+      "transformer.h.0.attn.c_k.weight",
+      "transformer.h.0.attn.c_v.weight",
+      "transformer.h.0.attn.c_proj.weight",
+      "transformer.h.0.mlp.c_fc.weight",
+      "transformer.h.0.mlp.c_proj.weight",
+      "transformer.h.1.attn.c_q.weight",
+      "transformer.h.1.attn.c_k.weight",
+      "transformer.h.1.attn.c_v.weight",
+      "transformer.h.1.attn.c_proj.weight",
+      "transformer.h.1.mlp.c_fc.weight",
+      "transformer.h.1.mlp.c_proj.weight",
+      "transformer.h.2.attn.c_q.weight",
+      "transformer.h.2.attn.c_k.weight",
+      "transformer.h.2.attn.c_v.weight",
+      "transformer.h.2.attn.c_proj.weight",
+      "transformer.h.2.mlp.c_fc.weight",
+      "transformer.h.2.mlp.c_proj.weight",
+      "transformer.h.3.attn.c_q.weight",
+      "transformer.h.3.attn.c_k.weight",
+      "transformer.h.3.attn.c_v.weight",
+      "transformer.h.3.attn.c_proj.weight",
+      "transformer.h.3.mlp.c_fc.weight",
+      "transformer.h.3.mlp.c_proj.weight",
+      "transformer.h.4.attn.c_q.weight",
+      "transformer.h.4.attn.c_k.weight",
+      "transformer.h.4.attn.c_v.weight",
+      "transformer.h.4.attn.c_proj.weight",
+      "transformer.h.4.mlp.c_fc.weight",
+      "transformer.h.4.mlp.c_proj.weight",
+      "transformer.h.5.attn.c_q.weight",
+      "transformer.h.5.attn.c_k.weight",
+      "transformer.h.5.attn.c_v.weight",
+      "transformer.h.5.attn.c_proj.weight",
+      "transformer.h.5.mlp.c_fc.weight",
+      "transformer.h.5.mlp.c_proj.weight",
+      "lm_head.weight",
+      "smear_gate.weight"
+    ],
+    "tensors": 43,
+    "finite": true,
+    "checkpoint_ids": [
+      "d19f98c9705847b0965dd32f7ee6bd59",
+      "403c0c0c04f145d48ed850f181fde486",
+      "69ad198dce2344dcbfb4559c4151b4cf",
+      "19d85b5507384b3a80d05201ac4ec437",
+      "a9d113908cf74411a8c2b0ed46cc54fc"
+    ],
+    "val": [
+      {
+        "bpb": 3.4096584813478397,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      },
+      {
+        "bpb": 3.2848092233677653,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      },
+      {
+        "bpb": 3.1040399538132752,
+        "scored_bytes": 17995,
+        "unique_documents": 5,
+        "max_batches": 2
+      }
+    ],
+    "log_metrics": [
+      "Step 00000 | Validation bpb: 3.409658 | Unique documents: 5 | Scored bytes: 17995",
+      "Step 00010 | Validation bpb: 3.284809 | Unique documents: 5 | Scored bytes: 17995",
+      "Step 00020 | Validation bpb: 3.104040 | Unique documents: 5 | Scored bytes: 17995",
+      "Run steady-state throughput: 16,919 tok/s | steps: 9",
+      "Peak CUDA memory | allocated: 1981.01MiB | reserved: 2338.00MiB"
+    ],
+    "config": {
+      "sequence_len": 2048,
+      "vocab_size": 32768,
+      "n_layer": 6,
+      "n_head": 12,
+      "n_kv_head": 2,
+      "n_embd": 768,
+      "window_pattern": "L",
+      "ffn_hidden_dim": 3072,
+      "ffn_activation": "relu2",
+      "long_window": null,
+      "short_window": null,
+      "embedding_precision": "C",
+      "compute_dtype": "bfloat16",
+      "backout_mode": "midpoint"
+    },
+    "validation_data_sha256": "7b785fbb4bd2c75f12f88902dfa454eef02d47777b3ca5067b64f1e87622e8ff"
+  },
+  "ability": [
+    {
+      "step": 0,
+      "gate": {
+        "suite": "eval/zh_capability_dev_v1.jsonl",
+        "sha256": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+        "device": "cuda",
+        "min_accuracy": 0.6,
+        "max_drop": 0.02
+      },
+      "normalized": {
+        "correct": 0,
+        "total": 15,
+        "accuracy": 0.0
+      },
+      "sha256": "8b69cbf23a2986f10241127be2de7553d6d324a7e9f91afb68eae5ea2a9118eb"
+    },
+    {
+      "step": 0,
+      "gate": {
+        "suite": "eval/zh_multiturn_dev_v2.jsonl",
+        "sha256": "d504439b0d7f771ed3909faf219994537fb130d940536a24998389173c5ba955",
+        "min_accuracy": 0.5,
+        "max_drop": 0.02,
+        "device": "cuda",
+        "max_new_tokens": 128
+      },
+      "normalized": {
+        "correct": 0,
+        "total": 84,
+        "accuracy": 0.0
+      },
+      "sha256": "3fc7fa5de9ed54f42f4f7e1dac19eaf4d77121f85707ae7529bfbb53e87b4ae3"
+    },
+    {
+      "step": 20,
+      "gate": {
+        "suite": "eval/zh_capability_dev_v1.jsonl",
+        "sha256": "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+        "device": "cuda",
+        "min_accuracy": 0.6,
+        "max_drop": 0.02
+      },
+      "normalized": {
+        "correct": 0,
+        "total": 15,
+        "accuracy": 0.0
+      },
+      "sha256": "bd485c94ce30b376d74fe0ab0e9bee94ee24c1ec50601196fab2062572b7c81e"
+    },
+    {
+      "step": 20,
+      "gate": {
+        "suite": "eval/zh_multiturn_dev_v2.jsonl",
+        "sha256": "d504439b0d7f771ed3909faf219994537fb130d940536a24998389173c5ba955",
+        "min_accuracy": 0.5,
+        "max_drop": 0.02,
+        "device": "cuda",
+        "max_new_tokens": 128
+      },
+      "normalized": {
+        "correct": 0,
+        "total": 84,
+        "accuracy": 0.0
+      },
+      "sha256": "0a9f7af3818f4d0c44c95d0a3174dad74ca0fcb83453d958d46c213e7de1f709"
+    }
+  ]
+}

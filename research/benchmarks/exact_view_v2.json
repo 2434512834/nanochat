@@ -1,0 +1,32 @@
+{
+  "version": "exact-pairs-v2",
+  "sha256": "460977c6c0bae54d66fec301816fe0067793c02acd53687ba82ef45e6f809ace",
+  "directory": "94f66804f0642c150047bf598a0be31c560e1a8a7dcfdcb96a1b1c2bb7bd9c1b",
+  "shard_count": 73,
+  "excluded": 1688,
+  "inventory": "9b1e8b6d25a462b2672a7f460523a845b97f60e3a769263decb0b011f35fc2c2",
+  "stats": {
+    "base/train": {
+      "exact_duplicates": 10,
+      "kept": 172022,
+      "rows": 172032
+    },
+    "base/val": {
+      "kept": 84984,
+      "overlap": 8,
+      "rows": 84992
+    },
+    "dialogue/train": {
+      "exact_duplicates": 103671,
+      "kept": 6716835,
+      "odd_tail_removed": 2334446,
+      "rows": 6820506
+    },
+    "dialogue/val": {
+      "kept": 18692,
+      "odd_tail_removed": 5801,
+      "overlap": 1308,
+      "rows": 20000
+    }
+  }
+}
