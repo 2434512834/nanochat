@@ -10,7 +10,8 @@
 |来源|[Qwen4](QWEN_RESEARCH.md)、[DeepSeek](DEEPSEEK_RESEARCH.md)、[31 篇论文](PAPERS_DATABASE.md)、[23 个仓库条目](GITHUB_DATABASE.md)、[15 个模型或转换发布及 4 份数据卡](HF_MODEL_DATABASE.md)、[17 项官方文章与研究](TECH_BLOG_DATABASE.md)|明确缺失全文、受限权重、维护入口变更和统计口径，按新证据增补|
 |配置与架构|[配方](HYPERPARAMETERS.md)、[注意力](ATTENTION_RESEARCH.md)、[MoE](MOE_RESEARCH.md)、[残差](RESIDUAL_RESEARCH.md)，A0–A8 训练和 CPU 搜索 4 个组合|按同激活量和计算预算分离变量，补不同深度 GDN 占比、容量与位置的消融|
 |长窗|[五种原生 12K](LONG_CONTEXT_RESEARCH.md) 均训练四步，逐题均为 0/10|停留 L1，加训练独立实体绑定和真实文档后验证分位置检索。未进入 32K 及以上训练|
-|短程对照|[A1 第 2、4 步](PAIRED_RECALL.md) 短抄写均为 0/8。[独立监督和回放](PROMPT_COPY.md) 后，两组在 128 个新值上均能直接抄写。固定证据只换问题，合成回放 21/64 对全对，LCCC 回放 3/64|同模板抄写有进展，尚未可靠利用问题选取证据。两组改写 0/32，12K 0/24，固定中文 0/15|
+|短程对照|[A1 第 2、4 步](PAIRED_RECALL.md) 短抄写均为 0/8。[独立监督和回放](PROMPT_COPY.md) 后，两组在固定格式 128 个新值上均能直接抄写，原题仍 0/8。固定证据只换问题，合成回放 21/64 对全对，LCCC 回放 3/64|尚未可靠利用问题选取证据。两组改写 0/32，12K 0/24，固定中文 0/15|
+|跨格式抄写|[追加训练](COPY_TRANSFER.md) 后原题 8/8，固定格式 128/128，两个未训练新句式分别 42/64 和 48/64。另一个带后缀的句式仍为 0/64|查找改写与 12K 仍为零，通用 CE 较追加前变差。只保留研究检查点，不晋级|
 |语言保留|[同一聊天起点](PROMPT_COPY.md) 的 LCCC 验证 CE 为 15.448。追加同量训练后，合成回放 17.845，LCCC 回放 10.551，均高于父模型 9.433|单种子取舍。未改默认训练或晋级，保留所有失败|
 |推理与文档|[推理](REASONING_RESEARCH.md) 三模式和后训练探针，[离线网页](WEB_UNDERSTANDING.md) 来源定位与多文档题，[A9](TRAINING_STRATEGIES.md) BASE 接 SFT 真实运行|优先处理过程正确性和遗忘，不扩大未验证的合成采样|
 |分布式|[两 Rank Gloo](DISTRIBUTED.md) 不等标签、空监督、梯度和参数更新|多卡 NCCL 与专家并行未验，不在单卡脚本启用|
