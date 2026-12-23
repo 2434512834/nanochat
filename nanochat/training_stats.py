@@ -10,10 +10,10 @@ class CompileTimer:
         self.seconds = 0.0
         self.started = 0.0
 
-    def start(self, _):
+    def start(self, _=None):
         self.started = time.perf_counter()
 
-    def stop(self, _):
+    def stop(self, _=None):
         self.seconds += time.perf_counter() - self.started
 
 

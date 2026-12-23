@@ -22,6 +22,13 @@ Good old AdamW optimizer, fused kernel.
 https://arxiv.org/abs/1711.05101
 """
 
+def _lerp_weight(target: Tensor, weight: Tensor):
+    """Use the scalar overload for a host coefficient on eager CUDA (torch 2.5)."""
+    if not torch.compiler.is_compiling() and target.is_cuda and weight.device.type == "cpu" and weight.ndim == 0:
+        return weight.item()
+    return weight
+
+
 # Allow eager execution when many parameter shapes exhaust Dynamo's
 # specialization cache in a long-lived training process.
 @torch.compile(dynamic=False, fullgraph=False)
@@ -52,8 +59,8 @@ def adamw_step_fused(
     # Weight decay (decoupled, applied before the update)
     p32.mul_(1 - lr_t * wd_t)
     # Update running averages (lerp_ is cleaner and fuses well)
-    exp_avg32.lerp_(grad32, 1 - beta1_t)
-    exp_avg_sq32.lerp_(grad32.square(), 1 - beta2_t)
+    exp_avg32.lerp_(grad32, _lerp_weight(exp_avg32, 1 - beta1_t))
+    exp_avg_sq32.lerp_(grad32.square(), _lerp_weight(exp_avg_sq32, 1 - beta2_t))
     # Bias corrections
     bias1 = 1 - beta1_t ** step_t
     bias2 = 1 - beta2_t ** step_t
@@ -157,8 +164,8 @@ def muon_step_fused(
         raise ValueError(error)
     # Nesterov momentum
     momentum = momentum_t.to(stacked_grads.dtype)
-    momentum_buffer.lerp_(stacked_grads, 1 - momentum)
-    g = stacked_grads.lerp_(momentum_buffer, momentum)
+    momentum_buffer.lerp_(stacked_grads, _lerp_weight(momentum_buffer, 1 - momentum))
+    g = stacked_grads.lerp_(momentum_buffer, _lerp_weight(stacked_grads, momentum))
 
     # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
     X = g.bfloat16() if use_bf16 else g
@@ -197,7 +204,8 @@ def muon_step_fused(
     red_dim_size = g.size(red_dim)
     v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size
     v_norm = v_norm_sq.sqrt()
-    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1 - beta2)
+    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype),
+                                 _lerp_weight(second_momentum_buffer, 1 - beta2))
     step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
     scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
     v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt()
