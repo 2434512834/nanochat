@@ -272,6 +272,8 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 if reset_document_positions:
                     kwargs["reset_document_positions"] = True
                 logits = model(x, **kwargs)
+                if logits.dtype in (torch.float16, torch.bfloat16):
+                    logits = logits.float()
                 losses = F.cross_entropy(
                     logits.reshape(-1, logits.size(-1)), y.reshape(-1),
                     ignore_index=-1, reduction="none",

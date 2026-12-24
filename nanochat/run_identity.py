@@ -20,6 +20,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import torch
+import torch.distributed as dist
 
 
 SOURCE_DIRS = ("eval", "nanochat", "scripts", "experiments/arithmetic", "tasks", "data/parquet", "data/data_auditor/data_reader")
@@ -166,6 +167,22 @@ def _write_json_atomic(path: Path, value: dict) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(staged, path)
+
+
+def record_run_event(recorder, event, failure_message, *, step, master_process, ddp, **fields):
+    """Write on rank zero and propagate a failed write before training continues."""
+    status = [None]
+    log_error = None
+    if master_process:
+        try:
+            recorder.log(event, step=step, **fields)
+        except Exception as error:
+            log_error = error
+            status[0] = f"{type(error).__name__}: {error}"
+    if ddp:
+        dist.broadcast_object_list(status, src=0)
+    if status[0] is not None:
+        raise RuntimeError(f"{failure_message}: {status[0]}") from log_error
 
 
 class RunRecorder:

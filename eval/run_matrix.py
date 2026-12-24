@@ -124,9 +124,8 @@ def run(root, config, split):
     for name, rule in rules.items():
         cfg = config["metrics"][name]
         planned[name] = prepare(name,cfg,rule)
-    inventory_digest = strict.check_inventory(inventory)
-    if final and inventory_digest != pool["inventory_digest"]:
-        raise ValueError("Training inventory changed")
+    inventory_digest = strict.check_split(root, pool, inventory,
+                                          {key for ids in planned.values() for key in ids}, final=final)
     output = root/("matrix-"+split)
     output.mkdir(exist_ok=True)
     binding = dict(config=config,inventory=inventory_digest,policy=pool["policy"],

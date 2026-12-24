@@ -20,6 +20,7 @@ from nanochat.assistant_response import ToolEvent
 from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.context_policy import resolve_context_policy
+from nanochat.generation_config import validate_prompt_tokens
 from nanochat.generation_config import validate_sampling_config
 
 # -----------------------------------------------------------------------------
@@ -160,14 +161,20 @@ class KVCache:
             self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()
 
 # -----------------------------------------------------------------------------
+def validate_top_p(top_p):
+    if type(top_p) not in (float, int) or not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    return float(top_p)
+
+
 @torch.inference_mode()
-def sample_next_token(logits, rng, temperature=1.0, top_k=None):
+def sample_next_token(logits, rng, temperature=1.0, top_k=None, *, top_p=1.0):
     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
     temperature, top_k = validate_sampling_config(temperature, top_k)
-    return _sample_next_token(logits, rng, temperature, top_k)
+    return _sample_next_token(logits, rng, temperature, top_k, top_p=validate_top_p(top_p))
 
 
-def _sample_next_token(logits, rng, temperature, top_k, *, observer=None, rows=None):
+def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=None, rows=None):
     """Sample with settings already checked at the generation boundary."""
     if logits.ndim != 2 or not logits.is_floating_point() or not logits.shape[0] or not logits.shape[1]:
         raise ValueError("logits must be a non-empty floating BxV tensor")
@@ -189,6 +196,15 @@ def _sample_next_token(logits, rng, temperature, top_k, *, observer=None, rows=N
     if temperature > 1e35:
         work, peak, temperature = work * 0.5, peak * 0.5, temperature * 0.5
     probs = F.softmax((work - peak) / temperature, dim=-1)
+    if top_p < 1:
+        # Smallest prefix reaching the threshold. Stable order breaks exact
+        # probability ties by token ID. Restore vocabulary order before sampling.
+        ordered, indices = probs.sort(dim=-1, descending=True, stable=True)
+        cumulative = ordered.cumsum(dim=-1, dtype=torch.float64)
+        discard = cumulative[:, :-1] >= top_p * cumulative[:, -1:]
+        ordered[:, 1:].masked_fill_(discard, 0.)
+        probs = torch.zeros_like(probs).scatter_(1, indices, ordered)
+        probs.div_(probs.sum(dim=-1, keepdim=True))
     samples = torch.multinomial(probs, num_samples=1, generator=rng)
     if observer is not None:
         observer(tuple(rows), probs.gather(1, samples).squeeze(1).log())
@@ -362,7 +378,7 @@ class Engine:
 
     @torch.inference_mode()
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
-                       top_k=None, seed=42, *, prefill_chunk_size=None, prefill_observer=None,
+                       top_k=None, seed=42, *, top_p=1.0, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
                        action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
                        images=None, mtp_draft_cache=False):
@@ -375,8 +391,9 @@ class Engine:
         client-supplied scopes. prefix_length selects a stable shared boundary.
         Clear engine.prefix_cache before untracked weight changes (e.g. .data).
         """
-        if not isinstance(tokens, list) or not tokens or any(isinstance(t, bool) or not isinstance(t, int) for t in tokens):
-            raise ValueError("tokens must be a non-empty list of integers")
+        if not isinstance(tokens, list):
+            raise ValueError("tokens must be a list")
+        validate_prompt_tokens(tokens, getattr(self.model.config, "vocab_size", getattr(self.model, "vocab_size", None)))
         if cache_scope is not None and (type(cache_scope) is not str or not cache_scope.strip()):
             raise ValueError("cache_scope must be a non-empty string")
         if prefix_length is not None and (type(prefix_length) is not int or not 0 < prefix_length < len(tokens)):
@@ -386,6 +403,7 @@ class Engine:
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0):
             raise ValueError("max_tokens must be a non-negative integer or None")
         temperature, top_k = validate_sampling_config(temperature, top_k)
+        top_p = validate_top_p(top_p)
         if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
             raise ValueError("prefill_chunk_size must be a positive integer or None")
         if prefill_observer is not None and not callable(prefill_observer):
@@ -393,7 +411,7 @@ class Engine:
         if phase_observer is not None and not callable(phase_observer):
             raise TypeError("phase_observer must be callable")
         if action_logp_observer is not None and (
-                not callable(action_logp_observer) or temperature != 1.0 or top_k not in (None, 0)):
+                not callable(action_logp_observer) or temperature != 1.0 or top_k not in (None, 0) or top_p != 1.0):
             raise ValueError("Action logp audit requires a callable and unmodified full-policy sampling")
         if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
             raise TypeError("stop_on_terminal and enable_tools must be bool")
@@ -520,6 +538,8 @@ class Engine:
             if sample_rows:
                 sample_logits = logits if len(sample_rows) == num_samples else logits[sample_rows]
                 def sample():
+                    if top_p < 1.0:
+                        return _sample_next_token(sample_logits, rng, temperature, top_k, top_p=top_p)
                     if action_logp_observer is None:
                         return _sample_next_token(sample_logits, rng, temperature, top_k)
                     return _sample_next_token(sample_logits, rng, temperature, top_k,

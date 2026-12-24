@@ -1,8 +1,9 @@
 from .graph import graph_blocker
 
 
-def configure(model, args, device, distributed):
-    reason = graph_blocker(model, args, device, distributed)
+def configure(model, args, device, distributed, *, reason=None):
+    if reason is None:
+        reason = graph_blocker(model, args, device, distributed)
     if reason and (args.cuda_graph == "on" or args.fa2_mode == "merged-graph"):
         raise ValueError(f"Cannot capture CUDA graph: {reason}")
     local = reason is None

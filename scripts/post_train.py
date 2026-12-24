@@ -9,11 +9,11 @@ import random
 import time
 
 import torch
-import torch.nn.functional as F
 
 from nanochat.stage_prefetch import batches, pair_plan
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
+from nanochat.training_routes.admission import parse_training_row
 from nanochat.stage_objectives import dpo_margin_loss
 from nanochat.common import resolve_precision_policy
 from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
@@ -26,8 +26,8 @@ def digest(value):
 def read_rows(path, hashes):
     raw = Path(path).read_bytes()
     hashes[path] = hashlib.sha256(raw).hexdigest()
-    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
-    if not rows or not all(isinstance(row, dict) for row in rows):
+    rows = [parse_training_row(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+    if not rows:
         raise ValueError(f"{path}: expected nonempty JSONL objects")
     return rows
 

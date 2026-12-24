@@ -97,17 +97,31 @@ def execute(module, args):
     subprocess.run([sys.executable, "-m", "scripts." + module, *args], check=True)
 
 
+def sft_evaluation_complete(output, step):
+    from scripts.chat_sft_core import validate_sft_final_eval_report
+    meta = _verify_candidate_checkpoint(output, step, purpose="model")
+    if not (meta.get("sft_final_eval_required") or meta.get("sft_final_eval_pending")):
+        return True
+    path = output / f"sft_eval_{step:06d}.json"
+    if not path.is_file():
+        return False
+    validate_sft_final_eval_report(json.loads(path.read_bytes()), step, meta["checkpoint_id"])
+    return True
+
+
 def train_direct(stage, output, previous):
     mode = stage["mode"]
     args = [*stage.get("args", []), "--num-iterations", str(stage["steps"]), "--model-tag", output.name]
     if any(output.glob("meta_*.json")):
         step = find_last_step(output, purpose="model")
-        if step == stage["steps"]:
+        # SFT publishes its last checkpoint before the validation report. A crash
+        # in that interval requires a final-step resume, not a new parent model.
+        if step == stage["steps"] and (mode != "sft" or sft_evaluation_complete(output, step)):
             return
         if step > stage["steps"]:
             raise ValueError("Unexpected checkpoint past planned step")
         args.extend(["--resume-from-step" if mode == "base" else "--resume-step", str(step)])
-    if mode == "sft":
+    elif mode == "sft":
         args.extend(["--init-source", previous["family"], "--model-step", str(previous["step"]),
                      "--load-optimizer", "0"])
     module = "base_train" if mode == "base" else "chat_sft"
@@ -132,6 +146,23 @@ def base_directory(root):
             os.environ["NANOCHAT_BASE_DIR"] = previous
 
 
+def check_teacher_inputs(stages):
+    """Bind the verified teacher data to the immutable plan, including on resume."""
+    from scripts.qwen4_teacher import check_pack
+    from nanochat.training_routes.pipeline_audit import stage_sources
+    for stage in stages:
+        if "qwen4_teacher" not in stage:
+            continue
+        ref = stage["qwen4_teacher"]
+        directory = Path(ref["directory"])
+        if (stage["mode"] != "distill" or "generate" in stage or
+                check_pack(directory) != ref["manifest"]):
+            raise ValueError("Qwen4 teacher identity or manifest changed")
+        sources = {name: Path(path).resolve() for name, path, _ in stage_sources(stage)}
+        if sources != {name: (directory / f"{name}.jsonl").resolve() for name in ("train", "validation")}:
+            raise ValueError("Unexpected Qwen4 teacher paths")
+
+
 def run_cycle(spec, run_native, evaluate, gate_rejected):
     root = Path(spec["run_dir"]).resolve()
     if isinstance(spec.get("strict_policy"), str):
@@ -143,6 +174,11 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             recipe = json.loads(Path(recipe).read_bytes())
         spec = dict(spec, mid_training=recipe)
     validate(spec)
+    check_teacher_inputs(spec["stages"])
+    view = spec.get("parquet_view")
+    if view is not None:
+        from scripts.text_inventory import verify_view
+        verify_view(Path(view["directory"]), view)
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root / ".cycle.lock"), timeout=0), base_directory(root):
         if (root/"selection.json").exists() or (root/"final.json").exists():
@@ -155,7 +191,22 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         if json.loads(plan.read_bytes()) != spec:
             raise ValueError("Plan changed. Use a fresh run_dir")
         if "strict_policy" in spec and (root/"training_candidates.json").exists():
-            return json.loads((root/"best.json").read_bytes())
+            from eval.strict import read, check_inventory
+            pool = read(root / "training_candidates.json")
+            entries = pool["candidates"]
+            best = read(root / "best.json")
+            if (not entries or pool["policy"] != spec["strict_policy"]
+                    or best != max(entries, key=lambda entry: entry["mean"])
+                    or read(root / "promoted.json") != entries[-1]):
+                raise ValueError("Completed cycle candidate list changed")
+            if view is not None and (pool.get("inventory_digest") != view["inventory_digest"]
+                                     or check_inventory(root / "training.sha256") != view["inventory_digest"]):
+                raise ValueError("Completed cycle inventory changed")
+            for entry in entries:
+                meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
+                if meta["checkpoint_id"] != entry["checkpoint_id"]:
+                    raise ValueError("Completed cycle checkpoint changed")
+            return best
         if "strict_policy" not in spec and "self_improve" in spec and (root / "improvement.json").exists():
             # Never reopen the sealed test set on a completed cycle restart.
             best = json.loads((root / "best.json").read_bytes())
@@ -233,6 +284,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         if tok.decode(tok.encode(sample)) != sample:
             raise ValueError("Tokenizer roundtrip failed")
         for stage in stages:
+            if "qwen4_teacher" in stage:
+                from scripts.qwen4_teacher import check_student_inputs
+                check_student_inputs(stage, tok)
             if stage["mode"] == "cold_start":
                 from nanochat.reasoning.tasks import check_cold
                 check_cold(stage, tok)
@@ -288,7 +342,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             if not passed:
                 if stage.get("optional"):
                     return False
-                raise ValueError(f"{mode} failed evaluation. Previous promotion retained")
+                details = ", ".join(
+                    f"{Path(g['suite']).name} {score:.2%} (minimum {g['min_accuracy']:.2%})"
+                    for g, score in zip(gates, scores, strict=True)
+                )
+                raise gate_rejected(
+                    f"{mode} failed evaluation. Previous promotion retained. "
+                    f"{details}. See {root / f'decision-{i}.json'}"
+                )
             if matrix:
                 anchor = candidate
             previous = record
@@ -301,7 +362,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             mode = stage["mode"]
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
             tag = Path(previous["dir"]).name if mode == "sft" else f"stage{i}"
-            output = root / CHECKPOINT_FAMILIES.get(family, "rlvr_checkpoints") / tag
+            output = root / CHECKPOINT_FAMILIES[family] / tag
             step = stage["steps"]
             if mode == "indexer":
                 if not any(output.glob("meta_*.json")):
@@ -336,6 +397,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                         info.get("indexer_validation_sha256") != sha256_file(stage["validation"])):
                     raise ValueError("Indexer source or dataset changed")
             elif mode in NATIVE:
+                if "qwen4_teacher" in stage:
+                    check_teacher_inputs([stage])
                 args = list(stage.get("args", []))
                 if mode == "agent":
                     args[:0] = ["--require-agent-steps", "--verifier=mixed"]
@@ -393,7 +456,19 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         best = max(accepted, key=lambda x: x["mean"])
         publish(root / "best.json", best)
         if "strict_policy" in spec:
-            publish(root/"training_candidates.json", dict(policy=spec["strict_policy"],
-                    candidates=accepted, training_probes=sorted(probes)))
+            pool = dict(policy=spec["strict_policy"], candidates=accepted, training_probes=sorted(probes))
+            if view is not None:
+                import shutil
+                verify_view(Path(view["directory"]), view)
+                target = root / "training.sha256"
+                if not target.exists():
+                    with TemporaryDirectory(dir=root) as temp:
+                        copy = Path(temp) / target.name
+                        shutil.copyfile(Path(view["directory"]) / target.name, copy)
+                        copy.rename(target)
+                if sha256_file(target) != view["inventory_digest"]:
+                    raise ValueError("Training inventory changed")
+                pool["inventory_digest"] = view["inventory_digest"]
+            publish(root/"training_candidates.json", pool)
         print(json.dumps(best))
         return best

@@ -78,6 +78,7 @@ def worker(rank, path, native=False):
     try:
         group = object.__new__(StageGroup)
         group.size, group.rank = 2, rank
+        group.device = torch.device("cpu")
         cfg = config(residual_mode="learned", expert_top_k=1)
         dense, shard = make(cfg), make(cfg)
         # Deliberately give rank 0 no routed tokens.
@@ -102,17 +103,19 @@ def worker(rank, path, native=False):
                 dense.load_state_dict(merged)
                 torch.save(merged, path+".weights")
             return
-        for m in (dense,shard):
-            opt = torch.optim.AdamW(m.parameters(), lr=.001)
-            for x in (xs if m is dense else [xs[rank]]):
-                (m(x, targets=x, loss_reduction="sum") / 14).backward()
-            if m is shard:
-                group.sync_gradients(m)
-                norm = clip_expert_gradients(m, .01)
-                torch.testing.assert_close(norm, expected_norm)
-            else:
-                expected_norm = torch.nn.utils.clip_grad_norm_(m.parameters(), .01)
-            opt.step()
+        dense_opt = torch.optim.AdamW(dense.parameters(), lr=.001)
+        for x in xs:
+            (dense(x, targets=x, loss_reduction="sum") / 14).backward()
+        expected_norm = torch.nn.utils.clip_grad_norm_(dense.parameters(), .01)
+        dense_opt.step()
+
+        shard_opt = torch.optim.AdamW(shard.parameters(), lr=.001)
+        x = xs[rank]
+        (shard(x, targets=x, loss_reduction="sum") / 14).backward()
+        group.sync_gradients(shard)
+        norm = clip_expert_gradients(shard, .01)
+        torch.testing.assert_close(norm, expected_norm)
+        shard_opt.step()
         merged = checkpoint_weights(shard)
         if rank == 0:
             torch.testing.assert_close(merged, dense.state_dict(), atol=2e-6, rtol=2e-4)

@@ -1,10 +1,9 @@
 """Cross-stage restrictions for a formal manifest, evaluated before any update."""
 import argparse
 import hashlib
-import json
 from pathlib import Path
 
-from .admission import SplitGuard
+from .admission import SplitGuard, parse_training_row
 
 
 def stage_sources(stage):
@@ -48,7 +47,7 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=()):
                 if (split == "validation") == validation:
                     for line in file.read_bytes().splitlines():
                         if line.strip():
-                            register(held_out,json.loads(line),validation)
+                            register(held_out, parse_training_row(line), validation)
         for stage, name, path, held in sources:
             if validation != held:
                 continue
@@ -61,9 +60,7 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=()):
                     if not line.strip():
                         continue
                     try:
-                        row = json.loads(line)
-                        if not isinstance(row, dict):
-                            raise ValueError("Expected a JSON object")
+                        row = parse_training_row(line)
                         guard.check(row, held)
                     except (KeyError, ValueError, TypeError) as exc:
                         raise ValueError(f"{stage['name']} {path}:{number}: {exc}") from exc

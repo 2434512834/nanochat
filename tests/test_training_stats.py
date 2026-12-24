@@ -18,8 +18,10 @@ def test_global_token_rates_drop_warmup_and_remote_compile_and_include_short_tai
 
 def test_short_sft_context_caps_long_and_sliding_attention_without_mutation():
     from types import SimpleNamespace
+    from nanochat.model_config import GPTConfig
     from nanochat.model_stats import ModelStats
-    model = SimpleNamespace(config=SimpleNamespace(n_head=2, n_embd=64, sequence_len=512),
+    config = GPTConfig(n_head=2, n_kv_head=2, n_layer=2, n_embd=64, sequence_len=512)
+    model = SimpleNamespace(config=config,
                             window_sizes=[(-1, 0), (31, 0)], num_matmul_params=lambda: 10)
     assert ModelStats.estimate_flops(model, sequence_len=128) == 60 + 12 * 64 * (128 + 32)
     assert ModelStats.estimate_flops(model) == 60 + 12 * 64 * (512 + 32)

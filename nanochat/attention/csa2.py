@@ -34,7 +34,6 @@ class CompressedSparseAttention(nn.Module):
                 document_mask=None, *, _validated_pos=None, shared=None):
         b, t, c = x.shape
         stride = t if kv_cache is None and getattr(self, "full_sequence_backend", None) else 64
-        d = self.dim
         if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
             q = self.compiled_projection(self, x, cos_sin)
         else:

@@ -226,6 +226,8 @@ def _execute(a, p, group, evaluate):
             print(json.dumps(dict(step=step, budget=layers[0].top_k, **metrics), allow_nan=False))
     if not evaluate:
         fields = {k: meta[k] for k in ("precision_policy", "chat_protocol") if k in meta}
+        from nanochat.training_routes.decay import base_optimizer_lineage
+        fields.update(base_optimizer_lineage(meta))
         if a.compute_dtype is not None:
             fields["precision_policy"] = meta["effective_precision_policy"]
         fields.update(bind_model_config(model.config), step=count, indexer_parent=meta["checkpoint_id"])

@@ -69,6 +69,10 @@ def test_streaming_http_entry_point():
         inference.start()
         connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
         try:
+            connection.request("POST", "/generate", '{"prompt":"hello","prompt":"override"}')
+            rejected = connection.getresponse()
+            assert rejected.status == 400
+            rejected.read()
             connection.request("POST", "/generate", json.dumps({"prompt": "hello", "max_new_tokens": 1}))
             reply = connection.getresponse()
             assert reply.status == 200

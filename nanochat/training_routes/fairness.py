@@ -3,6 +3,24 @@ import math
 import random
 
 
+def checked_weight_total(weights):
+    """Reject positive tasks that collapse in double-precision choice intervals."""
+    try:
+        if any(type(w) not in (int, float) or not math.isfinite(w) or w < 0 for w in weights):
+            raise ValueError("Task weights must be finite and nonnegative")
+        total = sum(weights)
+        if not 0 < total < math.inf:
+            raise ValueError("Task weights need a positive finite sum")
+        prefix = 0.
+        for w in weights:
+            if w and (w / total < 2. ** -53 or prefix + w == prefix):
+                raise ValueError("Positive task weight is below sampling resolution")
+            prefix += w
+    except OverflowError as exc:
+        raise ValueError("Task weights exceed sampling range") from exc
+    return total
+
+
 class FairSampler:
     def __init__(self, seed, state=None):
         self.seed = seed
@@ -19,7 +37,7 @@ class FairSampler:
         return {name: getattr(self, name).copy() for name in ("counts", "credit", "last", "max_gap")}
 
     def choose(self, names, weights):
-        total = sum(weights)
+        total = checked_weight_total(weights)
         active = []
         for name, weight in zip(names, weights, strict=True):
             if weight > 0:
@@ -31,6 +49,9 @@ class FairSampler:
 
     def index(self, name, size, rank=0, world_size=1):
         # A coprime stride visits every index once, including for disk-backed datasets.
+        if (not all(type(x) is int for x in (size, rank, world_size))
+                or size < 1 or not 0 <= rank < world_size):
+            raise ValueError("Invalid dataset size or sampler rank")
         count = self.counts.get(name, 0)
         epoch, offset = divmod(count * world_size + rank, size)
         rng = random.Random(f"{self.seed}:{name}:{epoch}")

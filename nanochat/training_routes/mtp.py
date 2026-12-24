@@ -48,6 +48,46 @@ def resolve_depth(enabled, depth, *, explicit=False, resume=False):
     return depth
 
 
+def freeze_auxiliary_decoder(model, optimizer):
+    """Remove the dedicated MTP decoder from a primary-only Muon update.
+
+    setup_optimizer appends the decoder last in each matrix bucket. Trim the
+    matching moment rows after importing Base state, before loading SFT state.
+    """
+    layer = getattr(model, "mtp_layer", None)
+    if layer is None:
+        return
+    frozen = set(layer.parameters())
+    active = []
+    for group in optimizer.param_groups:
+        params = group["params"]
+        kept = [p for p in params if p not in frozen]
+        if len(kept) == len(params):
+            active.append(group)
+            continue
+        if group["kind"] != "muon" or any(p in frozen for p in params[:len(kept)]):
+            raise ValueError("Unexpected MTP parameter layout")
+        if not kept:
+            optimizer.state.pop(params[0], None)
+            continue
+        state = optimizer.state.get(params[0], {})
+        if state:
+            dist = torch.distributed
+            world = dist.get_world_size() if dist.is_initialized() else 1
+            chunk = (len(kept) + world - 1) // world
+            for key in ("momentum_buffer", "second_momentum_buffer"):
+                if key not in state:
+                    continue
+                if world > 1 and state[key].size(0) != chunk:
+                    raise ValueError("Removing MTP changes the distributed Muon shard layout. "
+                                     "Start SFT with --load-optimizer=0.")
+                state[key] = state[key][:chunk].clone()
+        group["params"] = kept
+        active.append(group)
+    optimizer.param_groups[:] = active
+    layer.requires_grad_(False)
+
+
 def future_labels(labels, depth, bos):
     # A shifted prediction must not use any ignored label or enter a new document.
     valid = labels.ne(-1) & labels.ne(bos)

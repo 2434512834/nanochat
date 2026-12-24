@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from nanochat.common import resolve_precision_policy
 from nanochat.fp8 import Float8Linear, tensorwise_scale_diagnostics
 from nanochat.gpt import GPT
+from nanochat.gpu_profiles.fp8 import eligible_linear
 from nanochat.model_config import GPTConfig, bind_model_config, load_model_config_json
 
 
@@ -52,11 +53,7 @@ def eligible_shapes(config: GPTConfig) -> list[dict]:
         model = GPT(GPTConfig(**asdict(config)))
     by_shape: dict[tuple[int, int], list[str]] = {}
     for name, module in model.named_modules():
-        if not isinstance(module, nn.Linear):
-            continue
-        if module.in_features % 16 or module.out_features % 16:
-            continue
-        if min(module.in_features, module.out_features) < 128:
+        if not eligible_linear(module, name):
             continue
         by_shape.setdefault((module.in_features, module.out_features), []).append(name)
     return [

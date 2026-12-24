@@ -1,6 +1,31 @@
 """Shared prompt identity and input contracts for training and provenance checks."""
 import hashlib
+import json
+import math
 import unicodedata
+
+
+def _unique_object(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return values
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON numbers must be finite")
+    return number
+
+
+def parse_training_row(line):
+    """Use identical JSON semantics at admission and training, including nested objects."""
+    row = json.loads(line, object_pairs_hook=_unique_object,
+                     parse_float=_finite_float, parse_constant=_finite_float)
+    if not isinstance(row, dict):
+        raise ValueError("Expected a JSON object")
+    return row
 
 
 def required_text(value, name):

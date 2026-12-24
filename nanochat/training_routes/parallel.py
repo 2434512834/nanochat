@@ -48,13 +48,14 @@ class StageGroup:
 
     def sync_gradients(self, model):
         if self.size > 1:
-            for name, p in model.named_parameters():
-                if getattr(model, "expert_parallel", False) and ".mlp.experts." in name:
-                    continue
-                if p.requires_grad:
-                    if p.grad is None:
-                        raise RuntimeError("Missing stage gradient")
-                    dist.all_reduce(p.grad)
+            private = getattr(model, "expert_parallel", False)
+            params = [(name, p) for name, p in model.named_parameters() if p.requires_grad
+                      and not (private and ".mlp.experts." in name)]
+            missing = next((name for name, p in params if p.grad is None), None)
+            if self.total(int(missing is not None)):
+                raise RuntimeError(f"Missing stage gradient: {missing or 'on a peer rank'}")
+            for _, p in params:
+                dist.all_reduce(p.grad)
 
     @contextmanager
     def lock(self, directory):

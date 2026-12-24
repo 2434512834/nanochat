@@ -40,6 +40,10 @@ def test_full_lifecycle(tmp_path, monkeypatch):
     with pytest.raises(ValueError,match="frozen"):
         matrix.run(tmp_path,dev,"dev")
     final = dict(dev, split="final")
+    with pytest.raises(ValueError, match="overlap"):
+        matrix.run(tmp_path,final,"final")
+    assert not (tmp_path/"matrix-final").exists()
+    final = config("final")
     matrix.run(tmp_path,final,"final")
     assert len(strict.read(tmp_path/"final.json")["results"]) == 22
     with pytest.raises(ValueError,match="frozen"):

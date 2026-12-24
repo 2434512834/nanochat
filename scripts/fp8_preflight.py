@@ -8,7 +8,7 @@ import torch
 
 from nanochat.common import resolve_precision_policy
 from nanochat.fp8 import Float8Linear
-from nanochat.gpu_profiles.fp8 import _eligible
+from nanochat.gpu_profiles.fp8 import eligible_linear
 from scripts.model_scale import preview_model
 from scripts.training_cli import base_parser
 
@@ -19,7 +19,7 @@ def inventory(model, batch, chunk=0):
         raise ValueError("Invalid batch or loss chunk size")
     shapes = {}
     for name, layer in model.named_modules():
-        if not _eligible(layer, name):
+        if not eligible_linear(layer, name):
             continue
         sizes = {rows}
         if name == "lm_head" and 0 < chunk < rows:

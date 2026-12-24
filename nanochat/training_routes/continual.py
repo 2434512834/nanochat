@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from .admission import SplitGuard
+from .admission import SplitGuard, parse_training_row
 from .encoding import encode_row
 
 
@@ -115,7 +115,7 @@ class Continual:
             for line in raw.splitlines():
                 if not line.strip():
                     continue
-                row = json.loads(line)
+                row = parse_training_row(line)
                 if row.get("split",split) != split or "messages" in row:
                     raise ValueError("Invalid continual split or format")
                 register(held,row,split=="validation")

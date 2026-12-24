@@ -66,6 +66,21 @@ def test_training_preflight_cuda(name):
     )
 
 
+def test_preflight_populates_empty_report_without_changing_rng():
+    report = {}
+    rng = torch.get_rng_state()
+    fa_module.preflight_attention_backend(
+        fa_module.SDPA, "cpu", torch.float32, 8, 4, 2, [(2, 0), (-1, 0), (2, 0)],
+        batch_size=2, sequence_len=12, report=report,
+    )
+    assert "current_window" not in report
+    assert report["checks"] == [
+        dict(window=[left, 0], forward=True, backward=True, kv_prefill=8, kv_decode=1, cache_batch=1)
+        for left in (2, -1)
+    ]
+    assert torch.equal(torch.get_rng_state(), rng)
+
+
 def test_preflight_stops_on_backward_failure(monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError("CUDA out of memory")

@@ -10,6 +10,7 @@ Further contributions from @karpathy and @chrisjmccormick.
 """
 
 import math
+from ctypes import c_float
 
 import torch
 import torch.distributed as dist
@@ -43,6 +44,7 @@ def adamw_step_fused(
     beta2_t: Tensor,        # () - 0-D CPU tensor, beta2
     eps_t: Tensor,          # () - 0-D CPU tensor, epsilon
     wd_t: Tensor,           # () - 0-D CPU tensor, weight decay
+    *, norm_checked: bool = False,
 ) -> None:
     """
     Fused AdamW step: weight_decay -> momentum_update -> bias_correction -> param_update
@@ -56,6 +58,10 @@ def adamw_step_fused(
     exp_avg32 = exp_avg.float()
     exp_avg_sq32 = exp_avg_sq.float()
     grad32 = grad.float()
+    # A standalone call must satisfy the same FP32 square bound as step().
+    # Production already checked every reduced gradient before any updates.
+    if not norm_checked and not torch.isfinite(grad32.norm().square()):
+        raise NonFiniteGradientError("AdamW squared gradient norm is not finite in FP32")
     # Weight decay (decoupled, applied before the update)
     p32.mul_(1 - lr_t * wd_t)
     # Update running averages (lerp_ is cleaner and fuses well)
@@ -233,6 +239,24 @@ class NonFiniteGradientError(RuntimeError):
     """A reduced gradient or its global FP32 norm is not finite."""
 
 
+def _coefficient_error(group):
+    """Check the actual FP32 coefficients without allocating device scalars."""
+    try:
+        if group["kind"] == "adamw":
+            b1, b2 = (c_float(beta).value for beta in group["betas"])
+            eps = c_float(group["eps"]).value
+            if not (0 <= b1 < 1 and 0 <= b2 < 1 and 0 < eps < math.inf):
+                return "Invalid AdamW betas or epsilon after FP32 conversion"
+            if c_float(group["lr"]).value / (1 - b1) > torch.finfo(torch.float32).max:
+                return "AdamW bias-corrected learning rate overflows FP32"
+        else:
+            if not (0 <= group["momentum"] <= 1 and 0 <= group["beta2"] <= 1):
+                return "Invalid Muon momentum or beta2"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "Invalid optimizer coefficients"
+    return None
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """
     Combined optimizer: Muon for 2D matrix params, AdamW for others.
@@ -358,6 +382,7 @@ class MuonAdamW(torch.optim.Optimizer):
         # Parameter metadata can change without add_param_group or a change
         # in world size. Check it during the existing gradient traversal.
         local_error = None
+        seen = set()
         for index, group in enumerate(self.param_groups):
             kind = group.get("kind")
             params = group["params"]
@@ -382,14 +407,20 @@ class MuonAdamW(torch.optim.Optimizer):
                 if kind == "muon":
                     lr = self._muon_effective_lr(lr, first.shape)
                 limit = min(torch.finfo(torch.float32).max, torch.finfo(dtype).max)
-                if not (0 <= lr <= limit and 0 <= decay <= limit and lr * decay <= limit):
+                if not (0 <= lr <= limit and 0 <= decay <= limit and lr * decay < 1):
                     raise ValueError
             except (KeyError, TypeError, ValueError, OverflowError):
                 local_error = local_error or (
                     f"Optimizer group {index} ({kind}) has an invalid learning rate or weight decay "
-                    f"for {dtype}; the effective values and their product must be finite and nonnegative"
+                    f"for {dtype}; both must be finite and nonnegative, with effective lr * decay < 1"
                 )
+            local_error = local_error or _coefficient_error(group)
             for p in params:
+                if p in seen:
+                    local_error = local_error or "Duplicate optimizer parameter"
+                seen.add(p)
+                if p.dtype == torch.float16 and (kind == "muon" or group.get("state_dtype") != "float32"):
+                    local_error = local_error or "FP16 optimizer moments are unsafe. Use FP32 master weights or FP32 AdamW state."
                 grad = p.grad
                 if grad is None:
                     local_error = local_error or "Optimizer parameter is missing its gradient"
@@ -486,7 +517,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def load_state_dict(
         self, state_dict: dict, *, allow_muon_precision_change: bool = False,
-        allow_muon_ns_steps_change: bool = False,
+        allow_muon_ns_steps_change: bool = False, require_initialized: bool = False,
     ) -> None:
         """Restore FP32 AdamW moments without PyTorch downcasting them to BF16.
 
@@ -498,6 +529,8 @@ class MuonAdamW(torch.optim.Optimizer):
 
         A warm start may change Muon's compute precision while reusing its
         momentum. Exact resumes must keep the saved compute policy.
+        Pass require_initialized=True after a successful update to require
+        complete state. Legacy imports may contain only selected moments.
         Set allow_muon_ns_steps_change=True to adopt a different valid
         iteration count from the checkpoint instead of rejecting the mismatch.
         """
@@ -514,6 +547,8 @@ class MuonAdamW(torch.optim.Optimizer):
         for index, (current_group, saved_group) in enumerate(zip(self.param_groups, saved_groups)):
             if current_group["kind"] != saved_group.get("kind"):
                 raise ValueError("Optimizer parameter group kind does not match checkpoint")
+            if error := _coefficient_error(saved_group):
+                raise ValueError(f"Invalid optimizer checkpoint group {index}: {error}")
             if current_group["kind"] == "muon":
                 if "ns_steps" not in saved_group:
                     raise ValueError(f"Muon checkpoint group {index} is missing ns_steps")
@@ -580,6 +615,35 @@ class MuonAdamW(torch.optim.Optimizer):
                         "exp_avg_sq": _PreservedStateTensor(saved_param_state["exp_avg_sq"]),
                     }
                     preserved_params.append(param)
+
+        # Validate all supplied moments before changing live state. Partial
+        # imports (including legacy B embeddings) are independent of precision.
+        if require_initialized or state_dict["state"]:
+            steps = set()
+            for group in saved_groups:
+                muon = group["kind"] == "muon"
+                ids = group["params"][:1] if muon else group["params"]
+                for index in ids:
+                    if not require_initialized and index not in state_dict["state"]:
+                        continue
+                    state = state_dict["state"].get(index, {})
+                    if not muon:
+                        step = state.get("step")
+                        if type(step) is not int or step < 1:
+                            raise ValueError("Invalid or missing AdamW checkpoint step")
+                        steps.add(step)
+                    keys = (("momentum_buffer", "second_momentum_buffer") if muon
+                            else ("exp_avg", "exp_avg_sq"))
+                    for key in keys:
+                        if key == "second_momentum_buffer" and key not in state and not require_initialized:
+                            continue  # legacy warm start
+                        moment = state.get(key)
+                        if (not isinstance(moment, Tensor) or not moment.is_floating_point()
+                                or not torch.isfinite(moment).all()
+                                or (key == keys[1] and (moment < 0).any())):
+                            raise ValueError(f"Invalid or missing checkpoint {key}")
+            if len(steps) > 1:
+                raise ValueError("Inconsistent AdamW checkpoint steps")
 
         # Give the standard loader its usual parameter/group mapping and hooks.
         # _PreservedStateTensor is deliberately neither a Tensor nor Iterable,
@@ -680,6 +744,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 p_slice, grad_slice, state['exp_avg'], state['exp_avg_sq'],
                 self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
                 self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t,
+                norm_checked=True,
             )
 
             # Large params need all_gather

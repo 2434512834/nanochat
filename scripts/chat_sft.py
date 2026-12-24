@@ -14,6 +14,7 @@ import atexit
 import json
 import math
 from dataclasses import asdict
+from functools import partial
 import hashlib
 import os
 import random
@@ -30,7 +31,7 @@ import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
-                             resolve_precision_policy, apply_precision_policy)
+                             resolve_precision_policy, apply_precision_policy, unscale_and_check_overflow)
 from nanochat.tokenizer import get_token_bytes
 from nanochat.chat_protocol import (
     chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
@@ -45,6 +46,7 @@ from nanochat.supervised_loss import (
 )
 from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_flags
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
+from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 import torch.distributed as dist
@@ -301,7 +303,8 @@ user_config.update(vars(args))
 mark_startup_phase("model_and_checkpoint")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
-pretrain_user_config = meta.get("user_config", {})
+lr_source = meta if resuming else meta.get("base_optimizer", meta)
+pretrain_user_config = lr_source.get("user_config", {})
 pretrain_total_batch_size = meta.get("training_schedule", {}).get(
     "total_batch_size", meta.get("total_batch_size", pretrain_user_config.get("total_batch_size")),
 )
@@ -475,17 +478,21 @@ assistant_end_id = tokenizer.encode_special("<|assistant_end|>")
 
 # When using legacy Base checkpoints, reproduce the effective Base peak from the
 # saved batch size. Explicit SFT overrides continue to use the model-width policy.
-base_lr_scale = 1.0 if resuming else inherited_base_lr_scale(meta)
+base_lr_scale = 1.0 if resuming else inherited_base_lr_scale(lr_source)
+user_config["muon_ns_steps"] = pretrain_user_config.get("muon_ns_steps", 5)
+user_config["gdn_qkv_split"] = pretrain_user_config.get("gdn_qkv_split", "whole")
 optimizer = model.setup_optimizer(
+    muon_ns_steps=user_config["muon_ns_steps"],
+    gdn_qkv_split=user_config["gdn_qkv_split"],
     unembedding_lr=args.unembedding_lr * (1.0 if cli_supplied("unembedding_lr") else base_lr_scale),
     embedding_lr=args.embedding_lr * (1.0 if cli_supplied("embedding_lr") else base_lr_scale),
     matrix_lr=args.matrix_lr * (1.0 if cli_supplied("matrix_lr") else base_lr_scale),
     scalar_lr=(0.5 if resuming else pretrain_user_config.get("scalar_lr", 0.5)) * base_lr_scale,
     weight_decay=0.0, adamw_weight_decay=args.adamw_weight_decay,
 )
-base_group_lrs = meta.get("optimizer_group_initial_lrs") if not resuming else None
+base_group_lrs = lr_source.get("optimizer_group_initial_lrs") if not resuming else None
 if (not resuming and base_group_lrs is None
-        and meta.get("optimizer_lr_policy", {}).get("version", 1) == 1):
+        and lr_source.get("optimizer_lr_policy", {}).get("version", 1) == 1):
     # Historical Base used a fixed 0.2 for this group, including small batches.
     # A new SFT run inherits that actual source peak, rather than pretending
     # that the source had been trained with the corrected scalar-LR policy.
@@ -540,6 +547,8 @@ if not resuming and args.load_optimizer and args.init_source == "base":
         for group, settings in zip(optimizer.param_groups, sft_group_settings):
             group.update(settings)
         print0("Loaded Base optimizer buffers and applied SFT group settings")
+from nanochat.training_routes.mtp import freeze_auxiliary_decoder
+freeze_auxiliary_decoder(orig_model, optimizer)
 optimizer.set_gradient_policy(args.max_grad_norm)
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
@@ -1061,7 +1070,7 @@ if resuming:
         optimizer_data = load_optimizer_checkpoint(
             meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=True,
         )
-        optimizer.load_state_dict(optimizer_data)
+        optimizer.load_state_dict(optimizer_data, require_initialized=meta["step"] > 0)
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
             raise ValueError("SFT resume optimizer is missing its initial learning rates")
@@ -1303,12 +1312,7 @@ def record_run_event(event, *, step, **fields):
     record_sft_event(run_recorder, event, step=step, master_process=master_process, ddp=ddp, **fields)
 
 
-def max_across_ranks(values):
-    if not ddp:
-        return values
-    tensor = torch.tensor(values, dtype=torch.float64, device=device)
-    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
-    return tensor.tolist()
+max_across_ranks = partial(rank_max, distributed=ddp, device=device)
 
 
 def report_sft_timings(step, phases):
@@ -1772,6 +1776,9 @@ while True:
                 patience=args.early_stop_patience, min_delta=args.early_stop_min_delta,
                 min_examples=args.min_val_examples, min_targets=args.min_val_targets,
                 min_task_examples=args.min_val_task_examples, expected_tasks=val_task_names,
+                # A full final microbatch can use the entire admitted epoch
+                # before the next loader read reports exhaustion.
+                final=finished_training or (args.num_iterations == -1 and committed_examples == lr_epoch_examples),
             )
             val_metrics["qualification"] = val_verdict
             regressions = val_verdict.get("regressions", {})
@@ -2079,8 +2086,8 @@ while True:
             except Exception as error:
                 compute_error = f"{type(error).__name__}: {error}"
                 break
-        if track_regions and compute_error is None and not torch.isfinite(local_loss_sum).item():
-            compute_error = "nonfinite regional SFT cross-entropy"
+        if compute_error is None and not torch.isfinite(local_loss_sum).item():
+            compute_error = "nonfinite SFT cross-entropy"
         compute_errors = [compute_error] if not ddp else [None] * ddp_world_size
         if ddp:
             dist.all_gather_object(compute_errors, compute_error)
@@ -2091,12 +2098,7 @@ while True:
         if continual:
             continual.mix(scaler=scaler)
         if scaler is not None:
-            scaler.unscale_(optimizer)
-            overflow = False
-            for found_inf in scaler._found_inf_per_device(optimizer).values():
-                if ddp:
-                    dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
-                overflow |= bool(found_inf.item())
+            overflow = unscale_and_check_overflow(scaler, optimizer, distributed=ddp)
             if overflow:
                 if orig_model.config.experts:
                     from nanochat.training_routes.experts import finish_routing
@@ -2106,20 +2108,16 @@ while True:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("FP16 overflow persisted after whole-window SFT retries")
                 continue
-            update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
-            with profile_region("nanochat.train.optimizer_and_communication"):
-                if continual:
-                    continual.step(optimizer, scaler)
-                else:
-                    scaler.step(optimizer)
+        update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
+        with profile_region("nanochat.train.optimizer_and_communication"):
+            if continual:
+                continual.step(optimizer, scaler)
+            elif scaler is not None:
+                scaler.step(optimizer)
+            else:
+                optimizer.step()
+            if scaler is not None:
                 scaler.update()
-        else:
-            update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
-            with profile_region("nanochat.train.optimizer_and_communication"):
-                if continual:
-                    continual.step(optimizer)
-                else:
-                    optimizer.step()
         if orig_model.config.experts and not continual:
             from nanochat.training_routes.experts import finish_routing
             routing = finish_routing(orig_model, report=step % 100 == 0)

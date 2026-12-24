@@ -42,6 +42,27 @@ def phase_multiplier(points, step, steps):
     raise ValueError("Invalid schedule")
 
 
+def validate_base_lr(args, steps, rates, *, legacy=False):
+    """Validate the discrete updates, including peaks between two optimizer steps."""
+    import math
+    from nanochat.training_routes.decay import base_lr_multiplier
+    if args.lr_phases:
+        # Each segment is affine. Only the grid points bracketing its ends
+        # can maximize it, even when a whole segment is never sampled.
+        indices = {index for progress, _ in args.lr_phases
+                   for index in (math.floor(progress * (steps - 1)), math.ceil(progress * (steps - 1)))}
+        scale = max(phase_multiplier(args.lr_phases, i, steps) for i in indices)
+    else:
+        start = steps - round(args.warmdown_ratio * steps)
+        indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
+        scale = max(base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
+                                       args.final_lr_frac, args.lr_decay, legacy=legacy)
+                    for i in indices if 0 <= i < steps)
+    peak = max(rates, default=0.) * scale
+    if not 2.0 ** -150 < peak <= 3.4028234663852886e38:
+        raise ValueError("BASE needs a positive finite FP32 learning rate on at least one actual update")
+
+
 GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
 DEFAULT_TRAIN_ATTENTION = "gqa-2"
 
@@ -202,7 +223,7 @@ def base_parser():
 
 
 def sft_parser():
-    parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
+    parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model", allow_abbrev=False)
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)

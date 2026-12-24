@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from experiments.stats_cold_start import encode, evaluate, stats_case
-from experiments.tool_cold_start import action, example, task
+from experiments.tool_cold_start import action, example
 from nanochat.agent.session import Session
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.rewards import structured

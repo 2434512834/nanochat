@@ -158,6 +158,11 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
                 return_metadata=True,
             )
             results, _, metadata = generation
+            if len(results) != num_samples or len(metadata) != num_samples:
+                raise ValueError(
+                    f"Expected {num_samples} candidates, got {len(results)} sequences "
+                    f"and {len(metadata)} metadata records"
+                )
             prefix_length = len(encoded_prompt)
             responses = [parse_generation_metadata(item, tokenizer, enable_tools=enable_tools)
                          for item in metadata]

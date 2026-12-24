@@ -43,7 +43,7 @@ from nanochat.checkpoint_manager import (CHECKPOINT_FAMILIES, save_checkpoint, l
                                          publish_checkpoint_labels, tokenizer_sha256)
 from nanochat.engine import Engine
 from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
-from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
+from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology, record_run_event
 from nanochat.offline import offline_enabled, preflight_offline
 from nanochat.context_policy import render_completion_prompt
 from nanochat.training_generation import positive_int, training_context, training_generation
@@ -487,6 +487,9 @@ optimizer = model.setup_optimizer(
     adamw_weight_decay=args.adamw_weight_decay,
 )
 
+from nanochat.training_routes.mtp import freeze_auxiliary_decoder
+freeze_auxiliary_decoder(model, optimizer)
+
 # Set the initial learning rate as a fraction of the base learning rate
 for group in optimizer.param_groups:
     group["lr"] = group["lr"] * args.init_lr_frac
@@ -495,7 +498,7 @@ if resuming:
     optimizer_state = load_optimizer_checkpoint(
         meta["checkpoint_dir"], args.resume_from_step, device, ddp_rank, required=True,
     )
-    optimizer.load_state_dict(optimizer_state)
+    optimizer.load_state_dict(optimizer_state, require_initialized=successful_update_step > 0)
 
 # Learning rate scheduler: simple rampdown to zero over num_steps
 from nanochat.training_routes.continual import create as create_continual
@@ -568,16 +571,8 @@ if run_identity_error:
 
 
 def log_run_event(event, *, step, **fields):
-    error_status = [None]
-    if master_process:
-        try:
-            run_recorder.log(event, step=step, **fields)
-        except Exception as error:
-            error_status[0] = f"{type(error).__name__}: {error}"
-    if ddp:
-        dist.broadcast_object_list(error_status, src=0)
-    if error_status[0]:
-        raise RuntimeError(f"RL run record write failed: {error_status[0]}")
+    record_run_event(run_recorder, event, "RL run record write failed",
+                     step=step, master_process=master_process, ddp=ddp, **fields)
 
 
 if resuming and not eval_fingerprint_lineage_verified:

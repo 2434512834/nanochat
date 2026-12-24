@@ -60,7 +60,7 @@ def main(argv=None):
     parser.add_argument("--candidate-max-len", type=int,
                         help="Test a larger total context in this evaluation process only")
     parser.add_argument("--probe-suite", choices=("retrieval", "join"), default="retrieval")
-    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--repeats", type=int, help="Default covers min-cases-per-position for the selected suite")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--accept-accuracy", type=float, default=0.8)
     parser.add_argument("--min-cases-per-position", type=int, default=8)
@@ -69,6 +69,9 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
+    if args.repeats is None:
+        kinds = len(KINDS) if args.probe_suite == "retrieval" else 1
+        args.repeats = (args.min_cases_per_position + kinds - 1) // kinds
     if args.step is not None and args.step < 0:
         parser.error("--step must be nonnegative")
     if args.max_new_tokens < 1 or args.repeats < 1 or args.min_cases_per_position < 1:

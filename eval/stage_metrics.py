@@ -11,44 +11,45 @@ def evaluate_stage(
     examples, *, model, mode, validation_objective, example_weight, tokenizer, limit, args, rollout, tasks, domains=None
 ):
     from nanochat.training_routes.episodes import prompt
+    from nanochat.training_routes.continual import evaluating
 
-    model.eval()
-    total_loss, correct, count = 0.0, 0.0, 0
-    by_verifier = {}
-    by_domain = {}
-    if mode == "rlvr":
-        from nanochat.training_routes.parallel import rollout_model
-        policy = rollout_model(model)
-    for example in examples:
+    with evaluating(model):
+        total_loss, correct, count = 0.0, 0.0, 0
+        by_verifier = {}
+        by_domain = {}
         if mode == "rlvr":
-            hit = rollout(policy, tokenizer, example, None, limit, args, evaluate=True)
-            correct += hit
-            totals = by_verifier.setdefault(tasks[prompt(example)][0], [0, 0])
-            totals[0] += hit
-            totals[1] += 1
-            if domains is not None:
-                bucket = by_domain.setdefault(domains[prompt(example)], [0,0])
-                bucket[0] += hit
-                bucket[1] += 1
-        loss, margin = validation_objective(example)
-        weight = example_weight(example)
-        total_loss += loss.double() * weight
-        count += weight
-        if margin is not None:
-            correct += (margin.sign() + 1) * 0.5
-    metrics = {"loss": float(total_loss) / count}
-    if mode == "rlvr":
-        metrics["verified_accuracy"] = correct / len(examples)
-        for name,(hits,size) in by_domain.items():
-            metrics[f"domain_accuracy_{name}"] = hits/size
-        if args.verifier == "mixed":
-            for name, (hits, size) in by_verifier.items():
-                metrics[f"verified_accuracy_{name}"] = hits / size
-    if mode == "dpo":
-        metrics["preference_accuracy"] = float(correct) / count
-    if not all(math.isfinite(value) for value in metrics.values()):
-        raise ValueError("Nonfinite validation metric")
-    return metrics
+            from nanochat.training_routes.parallel import rollout_model
+            policy = rollout_model(model)
+        for example in examples:
+            if mode == "rlvr":
+                hit = rollout(policy, tokenizer, example, None, limit, args, evaluate=True)
+                correct += hit
+                totals = by_verifier.setdefault(tasks[prompt(example)][0], [0, 0])
+                totals[0] += hit
+                totals[1] += 1
+                if domains is not None:
+                    bucket = by_domain.setdefault(domains[prompt(example)], [0,0])
+                    bucket[0] += hit
+                    bucket[1] += 1
+            loss, margin = validation_objective(example)
+            weight = example_weight(example)
+            total_loss += loss.double() * weight
+            count += weight
+            if margin is not None:
+                correct += (margin.sign() + 1) * 0.5
+        metrics = {"loss": float(total_loss) / count}
+        if mode == "rlvr":
+            metrics["verified_accuracy"] = correct / len(examples)
+            for name,(hits,size) in by_domain.items():
+                metrics[f"domain_accuracy_{name}"] = hits/size
+            if args.verifier == "mixed":
+                for name, (hits, size) in by_verifier.items():
+                    metrics[f"verified_accuracy_{name}"] = hits / size
+        if mode == "dpo":
+            metrics["preference_accuracy"] = float(correct) / count
+        if not all(math.isfinite(value) for value in metrics.values()):
+            raise ValueError("Nonfinite validation metric")
+        return metrics
 
 
 @torch.no_grad()

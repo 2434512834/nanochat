@@ -5,7 +5,8 @@ from torch import nn
 from nanochat.attention_common import Linear
 
 
-def _eligible(module, fqn):
+def eligible_linear(module, fqn):
+    """Base FP8 conversion policy shared by training, probes and evaluation."""
     return (isinstance(module, nn.Linear) and min(module.in_features, module.out_features) >= 128
             and module.in_features % 16 == 0 and module.out_features % 16 == 0)
 
@@ -15,7 +16,7 @@ def enable(model, device, recipe, log):
 
     config = Float8LinearConfig.from_recipe_name(recipe)
     total = sum(isinstance(m, nn.Linear) for m in model.modules())
-    convert_to_float8_training(model, config=config, module_filter_fn=_eligible)
+    convert_to_float8_training(model, config=config, module_filter_fn=eligible_linear)
     converted = sum("Float8" in type(m).__name__ for m in model.modules())
     log(f"FP8 training enabled ({recipe} scaling), converted {converted}/{total} linear layers")
     report = preflight_float8_training(model, device, model.compute_dtype)

@@ -7,7 +7,7 @@ from uuid import uuid4
 import torch
 
 
-def _version(package):
+def package_version(package):
     try:
         return version(package)
     except PackageNotFoundError:
@@ -21,7 +21,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
         timestamp=datetime.now(timezone.utc).isoformat(), rank=rank, file=path.name,
         requested=requested, selected=None, device=str(device), dtype=str(model.cos.dtype),
         torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
-        flash_attn_version=_version("flash-attn"), kernels_version=_version("kernels"),
+        flash_attn_version=package_version("flash-attn"), kernels_version=package_version("kernels"),
         batch_size=batch_size, sequence_len=config.sequence_len, n_head=config.n_head,
         n_kv_head=config.n_kv_head, head_dim=config.attention_head_dim,
         windows=[list(w) for w in model.window_sizes], independent_documents=independent,

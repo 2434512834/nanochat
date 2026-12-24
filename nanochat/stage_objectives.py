@@ -1,6 +1,5 @@
 """Objectives for checkpoint-initialized language-model training."""
 
-import torch
 import torch.nn.functional as F
 
 

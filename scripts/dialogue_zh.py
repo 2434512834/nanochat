@@ -1,7 +1,6 @@
 """Build a local Mandarin curriculum, or evaluate a checkpoint on unseen replies."""
 import argparse
 import csv
-import hashlib
 import json
 from pathlib import Path
 

@@ -138,6 +138,8 @@ def run_gsm8k_eval(task, tokenizer, engine, *,
     do the reduction across ranks. This is the responsibility of the caller.
     Because the evaluation can take a while, this function will yield records one by one.
     """
+    if not 1 <= num_samples <= device_batch_size:
+        raise ValueError("GSM8K num_samples must be between 1 and device_batch_size")
     max_examples = min(max_examples, len(task)) if max_examples is not None else len(task)
     for idx in range(ddp_rank, max_examples, ddp_world_size):
         conversation = task[idx]
@@ -147,7 +149,6 @@ def run_gsm8k_eval(task, tokenizer, engine, *,
         )
         prefix_length = len(tokens)
         # Generate k samples using batched generation inside the Engine
-        assert num_samples <= device_batch_size # usually this is true. we can add a loop if not...
         generated_token_sequences, masks = engine.generate_batch(
             tokens,
             num_samples=num_samples,
@@ -156,6 +157,11 @@ def run_gsm8k_eval(task, tokenizer, engine, *,
             enable_tools=eval_settings.enable_tools,
             seed=eval_settings.seed, top_k=top_k
         )
+        if len(generated_token_sequences) != num_samples:
+            raise ValueError(
+                f"GSM8K example {idx}: expected {num_samples} candidates, "
+                f"got {len(generated_token_sequences)}"
+            )
         # Check each sample for correctness
         outcomes = []
         for sample_tokens in generated_token_sequences:

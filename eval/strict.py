@@ -44,7 +44,7 @@ def hashes(values):
 
 def training_hashes(stages, cases, repair, continual):
     """Include validation, replay and repair, since all can affect model selection."""
-    from nanochat.training_routes.admission import questions
+    from nanochat.training_routes.admission import parse_training_row, questions
     from nanochat.training_routes.pipeline_audit import stage_sources
     paths = {Path(path) for stage in stages for _, path, _ in stage_sources(stage)}
     if repair:
@@ -57,14 +57,14 @@ def training_hashes(stages, cases, repair, continual):
         with path.open(encoding="utf8") as stream:
             for line in stream:
                 if line.strip():
-                    row = json.loads(line)
+                    row = parse_training_row(line)
                     value = row.get("messages") or row.get("prompt") or row.get("text")
                     used.update(k.hex() for k in questions(value))
     return sorted(used)
 
 
 def inventory_keys(paths):
-    from nanochat.training_routes.admission import questions
+    from nanochat.training_routes.admission import parse_training_row, questions
     import pyarrow.parquet as pq
 
     def records(path):
@@ -72,7 +72,7 @@ def inventory_keys(paths):
             with path.open(encoding="utf8") as stream:
                 for line in stream:
                     if line.strip():
-                        yield json.loads(line)
+                        yield parse_training_row(line)
         else:
             with pq.ParquetFile(path) as file:
                 cols = [k for k in ("text", "messages", "prompt", "turns") if k in file.schema_arrow.names]
@@ -97,7 +97,7 @@ def inventory_keys(paths):
                         yield key.hex()
 
 
-def check_inventory(path):
+def check_inventory(path, *, samples=()):
     # Stream pretraining fingerprints without loading the entire corpus into RAM.
     fingerprint = hashlib.sha256()
     with path.open("rb") as source:
@@ -106,9 +106,39 @@ def check_inventory(path):
             value = line.strip().decode("ascii")
             if not re.fullmatch("[a-f0-9]{64}", value):
                 raise ValueError("Expected one training SHA-256 per line")
+            if value in samples:
+                raise ValueError("Evaluation samples overlap training inventory")
         if not source.tell():
             raise ValueError("Empty training inventory")
     return fingerprint.hexdigest()
+
+
+def check_split(root, pool, inventory, samples, *, final):
+    """Compare across splits, allowing shared corpora between metrics in one split."""
+    fingerprint = check_inventory(inventory, samples=samples)
+    if final:
+        if fingerprint != pool["inventory_digest"]:
+            raise ValueError("Training inventory changed after selection")
+        if "exclusions_digest" not in pool:
+            raise ValueError("Legacy selection lacks frozen development sample hashes")
+        excluded = read(root / "selection_exclusions.json")
+        if digest(excluded) != pool["exclusions_digest"]:
+            raise ValueError("Evaluation exclusions changed after selection")
+        if not samples.isdisjoint(hashes(excluded)):
+            raise ValueError("Final samples overlap training probes or development samples")
+    else:
+        if "inventory_digest" in pool and fingerprint != pool["inventory_digest"]:
+            raise ValueError("Training inventory changed before selection")
+        probes = pool.get("training_probes")
+        if not isinstance(probes, list):
+            raise ValueError("Missing training probe list")
+        if probes and not samples.isdisjoint(hashes(probes)):
+            raise ValueError("Development samples overlap training probes")
+    return fingerprint
+
+
+def report_samples(report):
+    return {key for row in report["results"].values() for key in row["sample_hashes"]}
 
 
 def inspect_report(report, metrics, uid, split, previous=None):
@@ -158,6 +188,7 @@ def select(root, reports, inventory):
     previous, best, best_score = None, None, -1
     decisions = []
     protocol = None
+    samples = set()
     for entry in pool["candidates"]:
         uid = entry["checkpoint_id"]
         if not re.fullmatch("[a-zA-Z0-9_-]+", uid):
@@ -165,6 +196,7 @@ def select(root, reports, inventory):
         verify(entry)
         report = read(reports/(uid+".json"))
         result = inspect_report(report, metrics, uid, "dev", previous)
+        samples.update(report_samples(report))
         binding = {k:v["protocol"] for k,v in result["results"].items()}
         if protocol is not None and binding != protocol:
             raise ValueError("Development samples changed between candidates")
@@ -174,11 +206,14 @@ def select(root, reports, inventory):
             previous = result
             if result["composite"] > best_score:
                 best, best_score = entry, result["composite"]
-    inventory_digest = check_inventory(inventory)
+    inventory_digest = check_split(root, pool, inventory, samples, final=False)
     publish(root/"development.json", decisions)
     if best is None:
         raise ValueError("No checkpoint passed all development gates")
+    excluded = sorted(samples.union(pool["training_probes"]))
+    publish(root/"selection_exclusions.json", excluded)
     frozen = dict(selected=best, policy=pool["policy"], selection_id=secrets.token_hex(16),
+                  exclusions_digest=digest(excluded),
                   inventory=str(inventory.resolve()), inventory_digest=inventory_digest,
                   development_digest=digest(decisions))
     publish(root/"selection.json", frozen)
@@ -203,8 +238,7 @@ def final(root, path):
         raise ValueError("Final evaluation must reference the frozen selection")
     metrics = validate_policy(frozen["policy"])
     result = inspect_report(report, metrics, entry["checkpoint_id"], "final")
-    if check_inventory(Path(frozen["inventory"])) != frozen["inventory_digest"]:
-        raise ValueError("Training inventory changed after selection")
+    check_split(root, frozen, Path(frozen["inventory"]), report_samples(report), final=True)
     summary = dict(checkpoint_id=entry["checkpoint_id"], selection_id=frozen["selection_id"],
                    split="final", evidence=digest(report),
                    results={k:dict(score=r["score"], total=r["total"], protocol=r["protocol"])

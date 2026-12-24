@@ -106,3 +106,34 @@ def test_compiled_gpt_training(dtype):
     for param, saved in zip(model.parameters(), before):
         assert torch.isfinite(param).all()
         assert torch.equal(param, saved)
+
+
+def _check_distributed_scaler(rank, store):
+    import torch.distributed as dist
+    from nanochat.common import unscale_and_check_overflow
+    from nanochat.training_routes.metric_reduction import max_across_ranks
+
+    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2)
+    try:
+        values = [rank + 1e-10, 1 - rank]
+        assert max_across_ranks(values, distributed=True, device="cpu") == [1 + 1e-10, 1]
+        weight = torch.nn.Parameter(torch.ones(1))
+        optimizer = make_optimizer(weight)
+        scaler = torch.amp.GradScaler("cpu", init_scale=8)
+        for overflow in (True, False):
+            optimizer.zero_grad(set_to_none=True)
+            multiplier = float("inf") if overflow and rank == 1 else 2.
+            scaler.scale(weight.sum() * multiplier).backward()
+            assert unscale_and_check_overflow(scaler, optimizer, distributed=True) is overflow
+            if overflow:
+                scaler.update()
+                assert scaler.get_scale() == 4 and not optimizer.state
+            else:
+                assert weight.grad.item() == 2.
+    finally:
+        dist.destroy_process_group()
+
+
+def test_remote_overflow_lowers_scale_on_all_ranks_before_retry(tmp_path):
+    torch.multiprocessing.spawn(_check_distributed_scaler,
+                                args=((tmp_path / "store").as_uri(),), nprocs=2)

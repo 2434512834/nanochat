@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -50,6 +49,16 @@ def test_freeze_and_holdout(tmp_path, monkeypatch):
         if uid == "C":
             data["results"]["aime"]["score"] = .87
         strict.publish(tmp_path/(uid+".json"),data)
+    with pytest.raises(ValueError, match="overlap training inventory"):
+        strict.select(tmp_path,tmp_path,inventory)
+    assert not (tmp_path/"selection.json").exists()
+    inventory.write_text(strict.digest(["train","math",0])+"\n")
+    candidates = strict.read(tmp_path/"training_candidates.json")
+    strict.publish(tmp_path/"training_candidates.json",
+                   dict(candidates, training_probes=[strict.digest(["dev","math",0])]))
+    with pytest.raises(ValueError, match="overlap training probes"):
+        strict.select(tmp_path,tmp_path,inventory)
+    strict.publish(tmp_path/"training_candidates.json", candidates)
     lock = strict.select(tmp_path,tmp_path,inventory)
     assert lock["selected"]["checkpoint_id"] == "B"
     with pytest.raises(ValueError, match="already frozen"):
@@ -68,7 +77,23 @@ def test_freeze_and_holdout(tmp_path, monkeypatch):
     inventory.write_text("c"*64+"\n")
     with pytest.raises(ValueError, match="inventory changed"):
         strict.final(tmp_path,path)
-    inventory.write_text(strict.digest(["dev","math",0])+"\n")
+    inventory.write_text(strict.digest(["train","math",0])+"\n")
+    with pytest.raises(ValueError, match="overlap training probes or development"):
+        strict.final(tmp_path,path)
+    for key in ("b"*64, strict.digest(["dev","aime",0]), strict.digest(["train","math",0])):
+        overlap = dict(report("B","final",0), selection_id=lock["selection_id"])
+        overlap["results"]["math"]["sample_hashes"][0] = key
+        strict.publish(path,overlap)
+        with pytest.raises(ValueError, match="overlap"):
+            strict.final(tmp_path,path)
+        assert not (tmp_path/"final.json").exists()
+    strict.publish(path, dict(report("B","final",0), selection_id=lock["selection_id"]))
+    exclusions = tmp_path/"selection_exclusions.json"
+    original = strict.read(exclusions)
+    strict.publish(exclusions,original[1:])
+    with pytest.raises(ValueError, match="exclusions changed"):
+        strict.final(tmp_path,path)
+    strict.publish(exclusions,original)
     result = strict.final(tmp_path,path)
     assert result["results"]["aime"]["score"] == 0 and "passed" not in result
     assert (tmp_path/"selection.json").read_bytes() == snapshot
@@ -132,6 +157,11 @@ def test_collect_dev(tmp_path, monkeypatch):
     full = report("A")
     for name,row in full["results"].items():
         strict.publish(source/"A"/(name+".json"),dict(full,results={name:row}))
+    (tmp_path/"training.sha256").write_text(full["results"]["aime"]["sample_hashes"][0]+"\n")
+    with pytest.raises(ValueError, match="overlap training inventory"):
+        collect(tmp_path,source,dest)
+    assert not (dest/"A.json").exists()
+    (tmp_path/"training.sha256").write_text("b"*64+"\n")
     assert collect(tmp_path,source,dest) == {}
     assert strict.read(dest/"A.json")==full
     strict.publish(tmp_path/"selection.json",{})

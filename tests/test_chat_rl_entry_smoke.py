@@ -2,7 +2,6 @@
 
 from dataclasses import asdict
 import json
-from pathlib import Path
 import runpy
 import sys
 

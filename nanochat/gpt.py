@@ -58,6 +58,10 @@ def norm(x):
 def _supervised_cross_entropy(logits, targets, reduction):
     targets = targets.reshape(-1)
     logits = logits.reshape(-1, logits.size(-1))
+    # Raw Qwen4 logits retain the activation dtype for generation. Even
+    # finite per-token losses can overflow an FP16 sum before division.
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
     if reduction == 'mean':
         # Ignore-only windows have a connected zero loss in every projection path.
         total = F.cross_entropy(logits, targets, ignore_index=-1, reduction='sum')
@@ -241,8 +245,8 @@ class GPT(ModelStats, nn.Module):
         """
         Initialize the full model in this one function for maximum clarity.
 
-        wte (embedding):     normal, std=1.0
-        lm_head:             normal, std=0.001
+        wte (embedding):     normal, std=0.8 (qwen4: 0.02)
+        lm_head:             normal, std=0.001 (qwen4: 0.02)
         for each block:
             attn.c_q:        uniform, std=1/sqrt(n_embd)
             attn.c_k:        uniform, std=1/sqrt(n_embd)
@@ -826,10 +830,11 @@ class GPT(ModelStats, nn.Module):
         - batch size is 1
         - ids and the yielded tokens are simple Python lists and ints
         """
-        assert isinstance(tokens, list)
-        if not tokens:
-            raise ValueError("Prompt must contain at least one token")
-        if max_tokens < 0:
+        from nanochat.generation_config import validate_prompt_tokens
+        if not isinstance(tokens, list):
+            raise ValueError("tokens must be a list")
+        validate_prompt_tokens(tokens, self.config.vocab_size)
+        if type(max_tokens) is not int or max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
         # Keep the reference generator's candidate set and numerical policy in
         # sync with Engine without importing Engine during module initialization.

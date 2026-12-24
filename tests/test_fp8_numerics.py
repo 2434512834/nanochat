@@ -115,3 +115,14 @@ def test_cpu_control_report_cannot_claim_fp8_acceptance(tmp_path):
     assert len(report["cases"]) == 2
     assert all("bf16" in case["comparisons"] for case in report["cases"])
     assert all("fp8_eager" not in case["comparisons"] for case in report["cases"])
+
+
+@pytest.mark.parametrize("width,height,expected", [
+    (128, 128, True), (144, 256, True), (112, 128, False),
+    (128, 112, False), (129, 128, False), (128, 129, False),
+])
+def test_base_fp8_filter_boundaries(width, height, expected):
+    from nanochat.gpu_profiles.fp8 import eligible_linear
+
+    layer = torch.nn.Linear(width, height, device="meta")
+    assert eligible_linear(layer, "lm_head") is expected

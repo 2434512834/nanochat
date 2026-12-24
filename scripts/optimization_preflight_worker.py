@@ -11,7 +11,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch import nn
 
 from nanochat.common import (apply_precision_policy, compute_cleanup, compute_init,
                              resolve_precision_policy)
@@ -43,15 +42,11 @@ def classify_error(error: Exception) -> str:
 
 def _convert_fp8(model: GPT, recipe: str) -> int:
     from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
+    from nanochat.gpu_profiles.fp8 import eligible_linear
 
     config = Float8LinearConfig.from_recipe_name(recipe)
 
-    def eligible(module: nn.Module, _name: str) -> bool:
-        return (isinstance(module, nn.Linear)
-                and module.in_features % 16 == 0 and module.out_features % 16 == 0
-                and min(module.in_features, module.out_features) >= 128)
-
-    convert_to_float8_training(model, config=config, module_filter_fn=eligible)
+    convert_to_float8_training(model, config=config, module_filter_fn=eligible_linear)
     return sum("Float8" in type(module).__name__ for module in model.modules())
 
 

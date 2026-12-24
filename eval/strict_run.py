@@ -153,9 +153,8 @@ def run(root, folder, output, split, device, check=False):
                 write_suite(temp, cases)
         samples[name] = path, ids, cases
     inventory = Path(pool["inventory"]) if final else root/"training.sha256"
-    fingerprint = strict.check_inventory(inventory)
-    if final and fingerprint != pool["inventory_digest"]:
-        raise ValueError("Training inventory changed")
+    strict.check_split(root, pool, inventory, {key for _, ids, _ in samples.values() for key in ids},
+                       final=final)
     for entry in entries:
         uid = entry["checkpoint_id"]
         if not re.fullmatch("[a-zA-Z0-9_-]+", uid):

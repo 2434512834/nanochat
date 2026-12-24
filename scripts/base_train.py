@@ -23,6 +23,8 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--qwen"]:
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
 import copy
+import random
+import numpy as np
 import hashlib
 import json
 import time
@@ -39,6 +41,7 @@ import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
 from nanochat.gpt import GPT
+from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
 from nanochat.model_config import bind_model_config
 from nanochat import prefetch
@@ -52,7 +55,7 @@ from nanochat.dataloader import (
 from nanochat.dataset import BASE_VALIDATION_PROTOCOL, fingerprint_base_validation
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, print_banner,
                              get_base_dir, autodetect_device_type,
-                             resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
+                             resolve_precision_policy, apply_precision_policy, unscale_and_check_overflow, is_ddp_initialized)
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import (
     finalize_base_checkpoint,
@@ -74,7 +77,8 @@ from nanochat.training_config import (
 from nanochat.cooperative_stop import (
     StopSignals, checkpoint_timer_due_on_primary, stop_flags,
 )
-from nanochat.run_identity import RunRecorder, local_device_topology
+from nanochat.run_identity import RunRecorder, local_device_topology, record_run_event
+from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
 from nanochat.update_diagnostics import capture_update_probe, probe_residual_gates, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.offline import offline_enabled, preflight_offline
@@ -87,7 +91,7 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
-from nanochat.training_routes.decay import base_lr_multiplier
+from nanochat.training_routes.decay import base_lr_multiplier, safe_muon_decay
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
 from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
 from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, validate_mode
@@ -176,6 +180,8 @@ if (args.short_window is not None and args.resume_from_step == -1
     parser.error("--short-window must be between 1 and the long window")
 if args.resume_from_step == -1:
     try:
+        if args.mtp_attention and not resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth")):
+            parser.error("--mtp-attention requires --mtp or a positive --mtp-depth")
         head_layout(args.depth, args.aspect_ratio, args.head_dim,
                     GQA_KV_HEADS.get(args.attention or profile_attention(args.text_profile, DEFAULT_TRAIN_ATTENTION)))
     except ValueError as error:
@@ -279,12 +285,7 @@ def measure_phase(name):
     phase_seconds[name] = phase_seconds.get(name, 0.0) + elapsed
 
 
-def max_across_ranks(values):
-    if not distributed:
-        return values
-    tensor = torch.tensor(values, dtype=torch.float64, device=device)
-    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
-    return tensor.tolist()
+max_across_ranks = partial(rank_max, distributed=distributed, device=device)
 
 
 def report_timings(step, phases):
@@ -820,6 +821,8 @@ try:
 except ValueError as error:
     parser.error(str(error))
 args.mtp = bool(args.mtp_depth)
+if model.mtp_layer is not None and not args.mtp:
+    parser.error("A dedicated MTP decoder requires a positive MTP depth")
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
@@ -873,17 +876,16 @@ if args.router_balance or args.router_z_loss:
     if not args.experts or any(not math.isfinite(w) or w < 0 for w in (args.router_balance, args.router_z_loss)):
         parser.error("Router penalties require experts and finite nonnegative weights")
     mtp_options.update(router_balance=args.router_balance, router_z_loss=args.router_z_loss)
+remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
 try:
-    gpu_report = runtime.configure(model, args, device, distributed, gpu_profile)
+    gpu_report = runtime.configure(model, args, device, distributed, gpu_profile,
+                                   remaining_microsteps=remaining_microsteps)
 except ValueError as error:
     parser.error(str(error))
 user_config["gpu_optimization"] = gpu_report
 print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
 graph_reason = gpu_report["graph_blocker"]
 print0(f"CUDA Graph: {graph_reason or 'required forward/backward replay after 3 warmups'}")
-remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
-if gpu_report["graph"] and 0 < remaining_microsteps <= 3:
-    parser.error("--cuda-graph=on needs at least 4 microsteps (3 warmups and 1 replay)")
 if args.expert_parallel and not graph_reason:
     parser.error("Expert parallelism requires --cuda-graph=off")
 if args.compile_graph_model:
@@ -953,7 +955,7 @@ scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 if resuming:
     with measure_phase("optimizer_restore"), optimizer_restore_guard("Base"):
         optimizer_data = load_optimizer_checkpoint(meta_data["checkpoint_dir"], meta_data["step"], device, ddp_rank)
-        optimizer.load_state_dict(optimizer_data)
+        optimizer.load_state_dict(optimizer_data, require_initialized=meta_data["step"] > 0)
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
             raise ValueError("Base resume optimizer is missing its initial learning rates")
@@ -963,6 +965,27 @@ if resuming:
                 raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
             scaler.load_state_dict(saved_scaler)
 optimizer.set_gradient_policy(args.max_grad_norm)
+peak_multiplier = (max(value for _, value in args.lr_phases) if args.lr_phases
+                   else max(1., args.final_lr_frac))
+try:
+    from scripts.training_cli import validate_base_lr
+    validate_base_lr(args, num_iterations, [group["initial_lr"] for group in optimizer.param_groups
+                                            if any(p.requires_grad for p in group["params"])],
+                     legacy=legacy_schedule)
+    effective_muon_decay = safe_muon_decay(
+        optimizer.param_groups, (saved_schedule or {}).get("effective_muon_decay", weight_decay_scaled)
+        if resuming else weight_decay_scaled, args.weight_decay * batch_lr_scale,
+        peak_multiplier, resume=resuming,
+    )
+except ValueError as error:
+    parser.error(str(error))
+if effective_muon_decay != weight_decay_scaled:
+    print0(f"[BASE] Short-horizon Muon decay would risk reversing weights. "
+           f"Using batch-only scaling: {weight_decay_scaled:.8g} -> {effective_muon_decay:.8g}")
+if not resuming:
+    for group in optimizer.param_groups:
+        if group["kind"] == "muon":
+            group["weight_decay"] = effective_muon_decay
 graph_step = GraphedTrainStep(model, mtp_options, scaler) if not graph_reason else None
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
 optimizer_lr_policy = (
@@ -1149,7 +1172,7 @@ def get_muon_momentum(it):
 
 # Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
 def get_weight_decay(it):
-    return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
+    return effective_muon_decay * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
 
 # -----------------------------------------------------------------------------
 # Training loop
@@ -1291,16 +1314,19 @@ if run_identity_error:
 
 
 def log_run_event(event, *, step, **fields):
-    error_status = [None]
-    if master_process:
-        try:
-            run_recorder.log(event, step=step, **fields)
-        except Exception as error:
-            error_status[0] = f"{type(error).__name__}: {error}"
-    if distributed:
-        dist.broadcast_object_list(error_status, src=0)
-    if error_status[0]:
-        raise RuntimeError(f"Base run record write failed: {error_status[0]}")
+    record_run_event(run_recorder, event, "Base run record write failed",
+                     step=step, master_process=master_process, ddp=distributed, **fields)
+
+
+def gather_checkpoint_rng():
+    """Collect the current boundary, including any replayed quality work."""
+    local = capture_base_rng(device, ddp_rank)
+    if not distributed:
+        return [local]
+    states = [None] * ddp_world_size if master_process else None
+    dist.gather_object(local, states, dst=0)
+    return states
+
 
 def budget_snapshot(status, *, reserve_save=False):
     if budget_guard is None:
@@ -1360,20 +1386,19 @@ report_timings(step, {**phase_seconds, "startup_wall": time.monotonic() - proces
                       "model_and_checkpoint": phase_seconds.get("checkpoint_load", 0.0)
                       + phase_seconds.get("model_init", 0.0)})
 
-# Restore per-rank PyTorch RNG after model, optimizer, and data initialization.
-# The data loader has its own saved shuffle state; this covers model operations
-# that use the global CPU/CUDA generators after a checkpoint is resumed.
+# Seed process-local generators independently of the loader's own shuffle stream.
+# Restore only after initialization, immediately before entering the update loop.
+random.seed(args.model_seed + ddp_rank)
+np.random.seed((args.model_seed + ddp_rank) % 2**32)
 if resuming:
     saved_rng_states = meta_data.get("loop_state", {}).get("torch_rng_states")
     if saved_rng_states is not None:
         if len(saved_rng_states) != ddp_world_size:
             raise ValueError("Checkpoint RNG rank count differs from the current world size.")
-        rank_rng = saved_rng_states[ddp_rank]
-        torch.set_rng_state(torch.tensor(rank_rng["cpu"], dtype=torch.uint8))
-        if device_type == "cuda":
-            if rank_rng.get("cuda") is None:
-                raise ValueError("Checkpoint is missing CUDA RNG state for this rank.")
-            torch.cuda.set_rng_state(torch.tensor(rank_rng["cuda"], dtype=torch.uint8), device)
+        with optimizer_restore_guard("Base RNG"):
+            if not restore_base_rng(saved_rng_states[ddp_rank], device, ddp_rank):
+                print0("Legacy Base checkpoint has no Python/NumPy RNG snapshot. "
+                       "Continuation is not an exact replay of those generators.")
     else:
         print0("Checkpoint has no global PyTorch RNG snapshot; continuation is not an exact RNG replay.")
 
@@ -1546,15 +1571,7 @@ while True:
             dist.gather_object(replay_state, dataloader_states, dst=0)
         else:
             dataloader_states = [replay_state]
-        local_rng_state = {
-            "cpu": torch.get_rng_state().tolist(),
-            "cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
-        }
-        if distributed:
-            torch_rng_states = [None] * ddp_world_size if master_process else None
-            dist.gather_object(local_rng_state, torch_rng_states, dst=0)
-        else:
-            torch_rng_states = [local_rng_state]
+        torch_rng_states = gather_checkpoint_rng()
         persist_budget_ledger(run_status, reserve_save=True)
         if args.train_profile_dir:
             synchronize()
@@ -1593,6 +1610,7 @@ while True:
                     "final_lr_frac": args.final_lr_frac,
                     "lr_update_endpoint": not legacy_schedule,
                     "weight_decay_scaled": weight_decay_scaled,
+                    "effective_muon_decay": effective_muon_decay,
                     "model_seed": args.model_seed,
                     "data_shuffle_seed": args.data_shuffle_seed,
                 },
@@ -1638,6 +1656,7 @@ while True:
                     "cumulative_data_metrics": cumulative_data_metrics,
                     "source_supervised_tokens": source_supervised_tokens,
                     "domain_supervised_tokens": domain_supervised_tokens,
+                    "rng_version": 2,
                     "torch_rng_states": torch_rng_states,
                 },
             },
@@ -1664,15 +1683,7 @@ while True:
     # resulting metric and RNG state before advancing or publishing labels.
     if resuming and step == first_step and (last_step or replay_quality) and not budget_stopped and not signal_stopped:
         if replay_quality:
-            local_rng_state = {
-                "cpu": torch.get_rng_state().tolist(),
-                "cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
-            }
-            if distributed:
-                final_rng_states = [None] * ddp_world_size if master_process else None
-                dist.gather_object(local_rng_state, final_rng_states, dst=0)
-            else:
-                final_rng_states = [local_rng_state]
+            final_rng_states = gather_checkpoint_rng()
             finalize_base_checkpoint(
                 checkpoint_dir, step, checkpoint_id=meta_data["checkpoint_id"],
                 evaluation={
@@ -1728,6 +1739,8 @@ while True:
     t0 = time.perf_counter()
     if max_window_retries:
         window_start_state = copy.deepcopy(dataloader_state_dict)
+        python_rng_before_window = random.getstate()
+        numpy_rng_before_window = np.random.get_state()
         cpu_rng_before_window = torch.get_rng_state()
         cuda_rng_before_window = torch.cuda.get_rng_state(device) if device_type == "cuda" else None
     # Backpropagate a nominal per-token mean, then correct for ignored targets
@@ -1760,6 +1773,8 @@ while True:
             raise_if_distributed_loader_error(
                 reload_error, f"Base dataloader retry failed at step {step}",
             )
+            random.setstate(python_rng_before_window)
+            np.random.set_state(numpy_rng_before_window)
             torch.set_rng_state(cpu_rng_before_window)
             if cuda_rng_before_window is not None:
                 torch.cuda.set_rng_state(cuda_rng_before_window, device)
@@ -1878,15 +1893,7 @@ while True:
         if continual:
             continual.mix(scaler=scaler)
         if scaler is not None:
-            scaler.unscale_(optimizer)
-        if scaler is not None:
-            # The overflow decision must be identical on all ranks. A failed
-            # attempt never advances the data or learning-rate progress.
-            overflow = False
-            for found_inf in scaler._found_inf_per_device(optimizer).values():
-                if distributed:
-                    dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
-                overflow |= bool(found_inf.item())
+            overflow = unscale_and_check_overflow(scaler, optimizer, distributed=distributed)
             if overflow:
                 if orig_model.config.experts:
                     from nanochat.training_routes.experts import finish_routing
@@ -1897,22 +1904,17 @@ while True:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue
-            update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
-            with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
-                  if args.train_profile_dir else nullcontext()):
-                if continual:
-                    continual.step(optimizer, scaler)
-                else:
-                    scaler.step(optimizer)
+        update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
+        with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
+              if args.train_profile_dir else nullcontext()):
+            if continual:
+                continual.step(optimizer, scaler)
+            elif scaler is not None:
+                scaler.step(optimizer)
+            else:
+                optimizer.step()
+        if scaler is not None:
             scaler.update()
-        else:
-            update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
-            with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
-                  if args.train_profile_dir else nullcontext()):
-                if continual:
-                    continual.step(optimizer)
-                else:
-                    optimizer.step()
         if orig_model.config.experts and not continual:
             from nanochat.training_routes.experts import finish_routing
             routing = finish_routing(orig_model, report=step % 100 == 0)

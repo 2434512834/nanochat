@@ -11,6 +11,13 @@ _MAX_GENERATION_CONFIG_BYTES = 16 * 1024
 _GENERATION_KEYS = frozenset(("temperature", "top_k", "max_new_tokens", "seed", "enable_tools", "num_samples", "pure_llm_mode"))
 
 
+def validate_prompt_tokens(tokens, vocab_size):
+    """Reject invalid input IDs, including the padding rows of the embedding."""
+    if not tokens or any(type(t) is not int or t < 0 or
+                         (vocab_size is not None and t >= vocab_size) for t in tokens):
+        raise ValueError("Expected nonempty prompt tokens inside the vocabulary")
+
+
 def validate_sampling_config(temperature, top_k):
     """Reject invalid sampling settings before a model forward or KV mutation."""
     if isinstance(temperature, bool) or not isinstance(temperature, Real):
@@ -83,7 +90,7 @@ CHAT_EVAL_GENERATION_DEFAULTS = GenerationConfig(0.0, 50, 512)
 FIXED_EVAL_GENERATION_DEFAULTS = GenerationConfig(0.0, None, 128)
 
 
-def _unique_object(pairs):
+def unique_generation_fields(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
@@ -98,7 +105,7 @@ def _read_generation_config(path):
     if len(data) > _MAX_GENERATION_CONFIG_BYTES:
         raise ValueError(f"Generation config exceeds {_MAX_GENERATION_CONFIG_BYTES} bytes")
     try:
-        obj = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_generation_fields)
     except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError(f"Invalid generation config JSON: {path}") from error
     if not isinstance(obj, dict):

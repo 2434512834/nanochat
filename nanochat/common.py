@@ -146,6 +146,19 @@ def apply_precision_policy(policy):
         torch.set_float32_matmul_precision("highest")
     return policy
 
+
+def unscale_and_check_overflow(scaler, optimizer, *, distributed):
+    """Share each device's overflow flag before any rank steps or retries."""
+    scaler.unscale_(optimizer)
+    overflow = False
+    for found_inf in scaler._found_inf_per_device(optimizer).values():
+        if distributed:
+            dist.all_reduce(found_inf, op=dist.ReduceOp.MAX)
+        # Every rank must visit every flag, even after the first overflow.
+        overflow |= bool(found_inf.item())
+    return overflow
+
+
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
     # ANSI color codes

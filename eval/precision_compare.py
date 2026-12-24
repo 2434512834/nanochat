@@ -27,7 +27,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import load_model, tokenizer_sha256
@@ -100,15 +99,11 @@ def summarize_pairs(rows: list[dict], *, top_k: int) -> dict:
 def _fp8_tensorwise_compute(model) -> int:
     """Apply the existing Base FP8 tensorwise Linear filter to loaded weights."""
     from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
-
-    def eligible(module: nn.Module, _name: str) -> bool:
-        return (isinstance(module, nn.Linear) and module.in_features % 16 == 0
-                and module.out_features % 16 == 0
-                and min(module.in_features, module.out_features) >= 128)
+    from nanochat.gpu_profiles.fp8 import eligible_linear
 
     convert_to_float8_training(
         model, config=Float8LinearConfig.from_recipe_name("tensorwise"),
-        module_filter_fn=eligible,
+        module_filter_fn=eligible_linear,
     )
     from nanochat.fp8 import Float8Linear
     count = sum(isinstance(module, Float8Linear) for module in model.modules())

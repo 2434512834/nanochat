@@ -56,9 +56,8 @@ class ContinuousBatch:
 
     def submit(self, tokens, max_tokens, *, submitted_at=None):
         tokens = tuple(tokens)
-        if not tokens or any(type(token) is not int or not 0 <= token < self.model.config.vocab_size
-                             for token in tokens):
-            raise ValueError("Expected nonempty prompt tokens inside the vocabulary")
+        from nanochat.generation_config import validate_prompt_tokens
+        validate_prompt_tokens(tokens, self.model.config.vocab_size)
         if type(max_tokens) is not int or max_tokens < 1:
             raise ValueError("max_tokens must be a positive integer")
         self.engine.context_policy.check_request(len(tokens), max_tokens, model=self.model)

@@ -78,3 +78,61 @@ def test_early_stopping_rejects_nonfinite_and_unverified_metrics():
     assert state["best_step"] is None
     with pytest.raises(ValueError, match="finite"):
         advance_early_stopping(state, 1, metrics(float("nan")), **POLICY)
+
+
+def test_final_evaluation_never_consumes_patience_but_can_improve():
+    policy = dict(POLICY, patience=2)
+    state, _ = advance_early_stopping(initial_early_stop_state(), 0, metrics(1.), **policy)
+    state, _ = advance_early_stopping(state, 1, metrics(1.), **policy)
+    terminal, verdict = advance_early_stopping(state, 2, metrics(1.), final=True, **policy)
+    assert terminal["bad_evaluations"] == 1 and not terminal["stopped"]
+    assert verdict["accepted"] and verdict["reason"] == "accepted"
+    best, verdict = advance_early_stopping(state, 2, metrics(.5), final=True, **policy)
+    assert verdict["improved"] and best["best_step"] == 2
+
+
+@pytest.mark.parametrize("steps, status", [(1, "complete"), (-1, "complete"), (2, "early_stopped")])
+def test_final_validation_cannot_turn_a_completed_schedule_into_early_stop(tmp_path, monkeypatch, steps, status):
+    from dataclasses import asdict
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+
+    from nanochat.checkpoint_manager import save_checkpoint
+    from test_lr_policy import _model, _tokenizer
+    import test_sft_trajectory as trajectory
+
+    monkeypatch.setattr(trajectory, "_RUN_SFT", trajectory._RUN_SFT.replace(
+        "import torch", "import torch\nimport nanochat.run_identity as identity\nidentity._git_revision = lambda _: None",
+    ))
+
+    tokenizer = _tokenizer()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(142)
+        model = _model(tokenizer)
+    save_checkpoint(tmp_path / "base_checkpoints" / "trajectory", 0, model.state_dict(), None, {
+        "model_config": asdict(model.config), "training_schedule": {"total_batch_size": 512},
+        "optimizer_lr_policy": {"version": 2, "smear_scalar_lr_ratio": .4},
+    }, tokenizer=tokenizer)
+    dataset = tmp_path / "data"
+    for split in ("train", "val"):
+        folder = dataset / split
+        folder.mkdir(parents=True)
+        row = {"text": f"row {split}", "turns": [f"question {split}", "answer"]}
+        pq.write_table(pa.Table.from_pylist([row]), folder / "tiny.parquet")
+    args = ["--device-type=cpu", "--attention-backend=sdpa", "--model-tag=trajectory",
+            "--model-step=0", f"--sft-dataset-path={dataset}", "--max-seq-len=32",
+            "--device-batch-size=1", "--total-batch-size=32", f"--num-iterations={steps}",
+            "--eval-every=1", "--eval-tokens=32", "--chatcore-every=-1", "--save-every=1",
+            "--early-stop-patience=1", "--early-stop-min-delta=1000",
+            "--load-optimizer=0", "--min-val-examples=1", "--min-val-targets=1",
+            "--min-val-task-examples=1"]
+    result = trajectory._run(args, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = [json.loads(line) for path in tmp_path.rglob("events.jsonl")
+              for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [(e["step"], e["status"]) for e in events if e["event"] == "finished"] == [(1, status)]
+    report = json.loads(next(tmp_path.rglob("sft_eval_000001.json")).read_bytes())
+    expected = "patience_exhausted" if status == "early_stopped" else "accepted"
+    assert report["validation"]["qualification"]["reason"] == expected

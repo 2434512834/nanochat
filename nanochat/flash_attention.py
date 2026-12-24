@@ -209,8 +209,10 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
                         raise RuntimeError("KV 缓存写入结果不匹配")
             del q, k, v
             if report is not None:
-                report["checks"].append(dict(window=list(window), forward=True, backward=True,
-                                             kv_prefill=size, kv_decode=1, cache_batch=1))
+                report.setdefault("checks", []).append(
+                    dict(window=list(window), forward=True, backward=True,
+                         kv_prefill=size, kv_decode=1, cache_batch=1)
+                )
                 report.pop("current_window")
         except Exception as error:
             if report is not None:

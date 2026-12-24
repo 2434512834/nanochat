@@ -34,7 +34,7 @@ def collect(root, source, destination):
             continue
         report = dict(checkpoint_id=uid, split="dev", results=rows)
         strict.inspect_report(report,metrics,uid,"dev")
-        strict.check_inventory(inventory)
+        strict.check_split(root, pool, inventory, strict.report_samples(report), final=False)
         output = destination/(uid+".json")
         if output.exists():
             if strict.read(output) != report:

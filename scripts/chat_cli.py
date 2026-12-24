@@ -115,7 +115,8 @@ def qwen_chat(args, generation, device):
         else:
             tokens = model.generate(**batch, use_cache=True, max_new_tokens=generation.max_new_tokens,
                                     do_sample=sample, temperature=generation.temperature if sample else None,
-                                    top_k=(generation.top_k or 0) if sample else None, top_p=1. if sample else None)
+                                    top_k=(generation.top_k or 0) if sample else None,
+                                    top_p=args.top_p if sample else None)
             ids = tokens[0, length:]
         answer = tok.decode(ids, skip_special_tokens=True)
         history.append({"role":"assistant", "content":answer})
@@ -136,8 +137,9 @@ def main(argv=None):
     parser.add_argument("--prefix-cache-mib", type=int, default=0,
                         help="KV snapshot budget for this local conversation in MiB (default: disabled)")
     add_generation_arguments(parser, short_flags=True)
+    parser.add_argument("--top-p", type=float, default=1., help="Nucleus probability after top-k, in (0, 1]")
     parser.add_argument("--prefill-chunk-size", type=int, help="Prompt tokens per forward (default: whole prompt)")
-    parser.add_argument("-i", "--source", default="sft", help="Source of the model: sft|rl")
+    parser.add_argument("-i", "--source", default="sft", help="Model source: base, cpt, sft, distill, dpo, rl or rlvr")
     parser.add_argument("-g", "--model-tag", help="Model tag to load")
     parser.add_argument("--qwen", help="Local Qwen checkpoint or training run directory")
     parser.add_argument("--qwen-precision", choices=("checkpoint","auto","bf16","fp8","fp8-row","int8","nf4","fp4"),
@@ -168,6 +170,8 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if not 0 < args.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
     if args.mtp_draft_cache and not args.speculative:
         parser.error("--mtp-draft-cache requires --speculative")
     if (args.packed_mx or args.moe_skip_empty) and args.qwen:
@@ -238,6 +242,9 @@ def main(argv=None):
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()
+    if args.top_p < 1:
+        generation_kwargs["top_p"] = args.top_p
+        print(f"Top-p sampling threshold {args.top_p}", file=sys.stderr)
     if args.speculative:
         generation_kwargs["speculative"] = True
         if args.mtp_draft_cache:

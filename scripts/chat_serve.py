@@ -12,6 +12,7 @@ import time
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.continuous_batch import ContinuousBatch
 from nanochat.engine import Engine
+from nanochat.generation_config import unique_generation_fields
 from nanochat.inference import add_inference_weight_arguments, load_inference_model
 
 
@@ -85,7 +86,7 @@ def _handler(worker, tokenizer, max_new_tokens):
                 if not 0 < size <= 64 * 1024:
                     raise ValueError("Expected a JSON body of at most 64 KiB")
                 self.connection.settimeout(30)
-                request = json.loads(self.rfile.read(size))
+                request = json.loads(self.rfile.read(size).decode("utf-8"), object_pairs_hook=unique_generation_fields)
                 if not isinstance(request, dict) or request.keys() - {"prompt", "max_new_tokens"}:
                     raise ValueError("Expected prompt and optional max_new_tokens")
                 prompt = request.get("prompt")
@@ -103,7 +104,7 @@ def _handler(worker, tokenizer, max_new_tokens):
             except Full:
                 self.send_error(503, "Generation queue is full")
                 return
-            except (ValueError, OSError) as error:
+            except (ValueError, OSError, RecursionError) as error:
                 self.send_error(400, str(error))
                 return
             try:

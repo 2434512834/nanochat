@@ -24,6 +24,7 @@ from filelock import FileLock
 from nanochat.common import apply_precision_policy, get_base_dir, resolve_precision_policy
 from nanochat.dataset import BASE_VALIDATION_PROTOCOL, LEGACY_BASE_VALIDATION_PROTOCOLS
 from nanochat.disk_preflight import check_free_space
+from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
@@ -39,6 +40,7 @@ CHECKPOINT_FORMAT_VERSION = 2
 CHECKPOINT_FAMILIES = {
     "base": "base_checkpoints", "cpt": "cpt_checkpoints", "sft": "chatsft_checkpoints",
     "distill": "distill_checkpoints", "dpo": "chatdpo_checkpoints", "rl": "chatrl_checkpoints",
+    "rlvr": "rlvr_checkpoints",
 }
 _CHECKPOINT_FAMILIES = set(CHECKPOINT_FAMILIES.values())
 _FORMAT_FIELDS = {"checkpoint_format_version", "checkpoint_id", "tokenizer", "optimizer_ranks", "checkpoint_manifest"}
@@ -288,38 +290,49 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
                     tokenizer, tokenizer_verified=True):
     """Save immutable step files, publishing metadata after every expected rank has saved."""
     directory = Path(checkpoint_dir).resolve()
-    if not tokenizer_verified:
-        raise _checkpoint_error(directory, step, "cannot save a verified binding with an unverified legacy tokenizer")
     # Model-only saves are called by rank zero, including during distributed RL.
     distributed = optimizer_data is not None and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
-    if rank != (dist.get_rank() if distributed else 0):
-        raise _checkpoint_error(directory, step, f"unexpected saving rank {rank}")
+    # Use the actual rank for collective control flow. A bad caller-provided rank
+    # must fail on all workers rather than skipping one worker's first collective.
+    actual_rank = dist.get_rank() if distributed else 0
     world_size = dist.get_world_size() if distributed else 1
     ranks = list(range(world_size)) if optimizer_data is not None else []
 
     with ExitStack() as resources:
         preparation = [None]
         preparation_error = None
-        if rank == 0:
+        if actual_rank == 0:
             try:
+                if type(step) is not int or step < 0:
+                    raise ValueError("checkpoint step must be a nonnegative integer")
                 directory.mkdir(parents=True, exist_ok=True)
                 resources.enter_context(FileLock(str(directory / f".step_{step:06d}.lock")))
                 if (directory / f"meta_{step:06d}.json").exists():
                     raise ValueError("already published")
                 stage = resources.enter_context(TemporaryDirectory(prefix=f".step_{step:06d}-", dir=directory))
-                preparation[0] = (stage, uuid4().hex, None)
+                preparation[0] = (stage, uuid4().hex, step, None)
             except Exception as error:
                 preparation_error = error
-                preparation[0] = (None, None, str(error))
+                preparation[0] = (None, None, None, str(error))
         if distributed:
             dist.broadcast_object_list(preparation, src=0)
-        stage_path, checkpoint_id, problem = preparation[0]
+        stage_path, checkpoint_id, primary_step, problem = preparation[0]
         if problem is not None:
             raise _checkpoint_error(directory, step, problem) from preparation_error
         stage = Path(stage_path)
 
         estimate_error = None
         try:
+            if type(rank) is not int or rank != actual_rank:
+                raise ValueError(f"unexpected saving rank {rank}")
+            if type(step) is not int or step != primary_step:
+                raise ValueError("checkpoint step differs across ranks")
+            if not tokenizer_verified:
+                raise ValueError("cannot save a verified binding with an unverified legacy tokenizer")
+            if actual_rank == 0 and not isinstance(model_data, dict):
+                raise ValueError("model state must be a dictionary")
+            if optimizer_data is not None and not isinstance(optimizer_data, dict):
+                raise ValueError("optimizer state must be a dictionary")
             local_estimate = _estimate_checkpoint_write_bytes(
                 model_data, optimizer_data, meta_data, tokenizer, rank, directory,
             )
@@ -913,6 +926,20 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
                 (config.get("rank", rank) == rank and config.get("world_size", len(ranks)) == len(ranks)))
 
     dataloader = metadata.get("dataloader")
+    if isinstance(dataloader, dict) and "training_policy" in metadata:
+        training = metadata["training_policy"]
+        if (not isinstance(training, dict)
+                or training.get("target_weighting", "global_valid_token") != "global_valid_token"):
+            raise _checkpoint_error(directory, step, "unsupported BASE target weighting for exact resume")
+    if isinstance(dataloader, dict) and "loop_state" in metadata:
+        try:
+            loop = metadata["loop_state"]
+            policy = metadata.get("precision_policy") or {}
+            if not isinstance(loop, dict) or not isinstance(policy, dict):
+                raise ValueError("Invalid BASE loop or precision state")
+            validate_base_rng(loop, ranks, requires_cuda=str(policy.get("device", "cpu")).startswith("cuda"))
+        except (ValueError, TypeError, RuntimeError, OverflowError) as error:
+            raise _checkpoint_error(directory, step, f"invalid BASE RNG snapshot: {error}") from error
     sft_resume = metadata.get("sft_resume")
     rl_resume = metadata.get("rl_resume")
     stage_resume = metadata.get("stage_resume")
@@ -1156,14 +1183,10 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                         or len(rng_states) != len(metadata["optimizer_ranks"])):
                     raise ValueError("final RNG states do not cover every optimizer rank")
                 original_rng = metadata["loop_state"].get("torch_rng_states", [])
+                validate_base_rng({**metadata["loop_state"], **loop_updates}, metadata["optimizer_ranks"],
+                                  requires_cuda=str((metadata.get("precision_policy") or {}).get(
+                                      "device", "cpu")).startswith("cuda"))
                 for rank_id, state in enumerate(rng_states):
-                    if not isinstance(state, dict) or set(state) != {"cpu", "cuda"}:
-                        raise ValueError("invalid final RNG state")
-                    cpu = state["cpu"]
-                    if (not isinstance(cpu, list) or not cpu
-                            or any(type(value) is not int or not 0 <= value <= 255 for value in cpu)):
-                        raise ValueError("invalid final CPU RNG state")
-                    torch.Generator(device="cpu").set_state(torch.tensor(cpu, dtype=torch.uint8))
                     cuda = state["cuda"]
                     expected_cuda = original_rng[rank_id].get("cuda") if rank_id < len(original_rng) else None
                     if ((cuda is None) != (expected_cuda is None)

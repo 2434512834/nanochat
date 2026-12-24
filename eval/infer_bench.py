@@ -38,12 +38,12 @@ import argparse
 import hashlib
 from pathlib import Path
 import platform
-from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import time
 import torch
 
+from nanochat.attention_report import package_version
 from nanochat.common import compute_init, compute_cleanup, autodetect_device_type
 from nanochat.hardware_metrics import nominal_peaks, modeled_utilization_percent
 from nanochat.inference import add_inference_weight_arguments, load_inference_model
@@ -60,13 +60,6 @@ from nanochat.gpt import Linear
 def weight_bytes(model):
     """Bytes of parameters as stored (each decode step reads all of them)."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
-
-
-def package_version(package):
-    try:
-        return version(package)
-    except PackageNotFoundError:
-        return None
 
 
 def estimate_temporary_weight_bytes(model):

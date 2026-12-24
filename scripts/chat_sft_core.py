@@ -15,10 +15,10 @@ import random
 
 import numpy as np
 import torch
-import torch.distributed as dist
 
 from nanochat.chat_protocol import UnsupportedChatFieldError
 from nanochat.reasoning.protocol import REGION_IDS, REGION_SCHEMA_VERSION
+from nanochat.run_identity import record_run_event
 from nanochat.supervised_loss import valid_region_ids
 from nanochat.training_config import base_batch_lr_scale
 
@@ -110,19 +110,8 @@ def restore_training_rng(state, device):
 
 
 def record_sft_event(recorder, event, *, step, master_process, ddp, **fields):
-    """Write on rank zero and make a JSONL failure visible to every rank."""
-    event_status = [None]
-    log_error = None
-    if master_process:
-        try:
-            recorder.log(event, step=step, **fields)
-        except Exception as error:
-            log_error = error
-            event_status[0] = f"{type(error).__name__}: {error}"
-    if ddp:
-        dist.broadcast_object_list(event_status, src=0)
-    if event_status[0] is not None:
-        raise RuntimeError(f"Cannot write SFT {event} run event: {event_status[0]}") from log_error
+    record_run_event(recorder, event, f"Cannot write SFT {event} run event",
+                     step=step, master_process=master_process, ddp=ddp, **fields)
 
 
 class OversizedConversationError(ValueError):
@@ -187,6 +176,8 @@ def peak_learning_rates(param_groups):
     rates = tuple(group["initial_lr"] for group in param_groups)
     if any(not math.isfinite(rate) or rate < 0 for rate in rates):
         raise ValueError("SFT peak learning rates must be finite and nonnegative")
+    if max(rates, default=0.) <= 2.0 ** -150:
+        raise ValueError("SFT needs a positive FP32 peak learning rate")
     return rates
 
 
@@ -233,7 +224,7 @@ def initial_early_stop_state():
 
 
 def advance_early_stopping(state, step, metrics, *, patience, min_delta,
-                           min_examples, min_targets, min_task_examples, expected_tasks):
+                           min_examples, min_targets, min_task_examples, expected_tasks, final=False):
     """Count only complete, independent validation evidence toward SFT stopping."""
     if step < 0 or patience < 0 or min_delta < 0:
         raise ValueError("invalid SFT early-stopping step or policy")
@@ -283,7 +274,9 @@ def advance_early_stopping(state, step, metrics, *, patience, min_delta,
         updated["best_bpb"] = bpb
         updated["best_step"] = step
         updated["bad_evaluations"] = 0
-    else:
+    elif not final:
+        # A terminal validation may still publish a better checkpoint, but
+        # there are no future updates that patience could cancel.
         updated["bad_evaluations"] += 1
         updated["stopped"] = patience > 0 and updated["bad_evaluations"] >= patience
     return updated, {"accepted": True, "improved": improved, "regressions": regressions,
@@ -655,8 +648,8 @@ class ConversationPacker:
         return PackedBatch(rows, masks, tuple(item_ids), tuple(epoch_ids),
                            tuple(item_target_counts), doc_rows, region_rows)
 
-    def state_dict(self):
-        """State needed to resume at a committed batch boundary."""
+    def _packing_layout(self):
+        """Fields that must agree when restoring a committed batch."""
         return {
             "dataset_size": len(self.dataset),
             "rank": self.rank,
@@ -668,6 +661,12 @@ class ConversationPacker:
             "seed": self.seed,
             "packing_policy": self.packing_policy,
             "region_schema_version": REGION_SCHEMA_VERSION,
+        }
+
+    def state_dict(self):
+        """State needed to resume at a committed batch boundary."""
+        return {
+            **self._packing_layout(),
             **({"data_binding": self.data_binding} if self.data_binding is not None else {}),
             **({"admission_fingerprint": self.prepared_examples.fingerprint}
                if self.prepared_examples is not None else {}),
@@ -699,18 +698,7 @@ class ConversationPacker:
     def load_state_dict(self, state):
         if "packing_policy" not in state and self.packing_policy == "best_fit":
             state = {**state, "packing_policy": "best_fit"}
-        expected = {
-            "dataset_size": len(self.dataset),
-            "rank": self.rank,
-            "world_size": self.world_size,
-            "row_capacity": self.row_capacity,
-            "batch_size": self.batch_size,
-            "buffer_size": self.buffer_size,
-            "repeat": self.repeat,
-            "seed": self.seed,
-            "packing_policy": self.packing_policy,
-            "region_schema_version": REGION_SCHEMA_VERSION,
-        }
+        expected = self._packing_layout()
         if any(state.get(key) != value for key, value in expected.items()):
             raise ValueError("SFT packing state does not match this dataset or distributed layout")
         if state.get("data_binding") != self.data_binding:

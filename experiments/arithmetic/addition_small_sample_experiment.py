@@ -3,7 +3,6 @@
 import argparse
 from collections import Counter, defaultdict
 import itertools
-import json
 from pathlib import Path
 import random
 import re

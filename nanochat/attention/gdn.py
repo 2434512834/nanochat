@@ -54,9 +54,10 @@ class GatedDeltaNet(nn.Module):
             raw = self._expand_keys(raw)
             taps = self._expand_keys(taps.T).T.contiguous()
         decay, beta = rates.float().split((c if self.channel_decay else h, h * self.updates), -1)
-        log_decay = -F.softplus(decay).reshape(b, t, h, -1)
         if self.grouped_values:
             log_decay = (-self.decay_log_scale.exp() * F.softplus(decay.float() + self.decay_bias)).unsqueeze(-1)
+        else:
+            log_decay = -F.softplus(decay).reshape(b, t, h, -1)
         beta = beta.sigmoid().reshape(b, t, self.updates, h)
         return raw, taps, log_decay, beta
 
@@ -130,7 +131,8 @@ class GatedDeltaNet(nn.Module):
                 # before scaling, then evaluates the sigmoid gate in FP32.
                 scaled = normalized.to(x.dtype) * self.output_scale
                 gate = self.gate(x).float().sigmoid()
-                return self.c_proj((scaled * gate).to(x.dtype).flatten(-2))
+                # Scale is shared across heads, but the gate projects all H*D channels.
+                return self.c_proj((scaled.flatten(-2) * gate).to(x.dtype))
             normalized = normalized * self.output_scale
             gate = self.gate(x).sigmoid()
         else:

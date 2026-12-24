@@ -120,6 +120,9 @@
       "steps": 500,
       "args": [
         "--sft-dataset-path=data/dialogue",
+        "--max-seq-len=131072",
+        "--device-batch-size=1",
+        "--total-batch-size=524288",
         "--mmlu-epochs=0",
         "--gsm8k-epochs=0",
         "--chatcore-every=-1"

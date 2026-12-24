@@ -2,6 +2,9 @@
 
 import errno
 import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import timedelta
@@ -227,3 +230,125 @@ def test_one_rank_write_failure_is_reported_to_all_ranks_without_publication(tmp
         assert "rank 1 could not save" in result["error"]
         assert "rank one disk failure" in result["error"]
     assert not (tmp_path / "meta_000001.json").exists()
+
+
+@pytest.mark.parametrize("step,model,optimizer", [
+    (-1, {}, {}), (True, {}, {}), (2, [], {}), (2, {}, [1]),
+])
+def test_invalid_state_cannot_publish_an_unloadable_step(tmp_path, step, model, optimizer):
+    tok = _tokenizer()
+    with pytest.raises(checkpoint_manager.CheckpointError):
+        checkpoint_manager.save_checkpoint(tmp_path, step, model, optimizer,
+                                           _metadata(tok, 1), tokenizer=tok)
+    assert not list(tmp_path.glob("meta_*.json"))
+    assert not list(tmp_path.glob("*.pt"))
+    _save(tmp_path, 1, tok)
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+
+
+def test_process_exit_between_payload_and_commit_preserves_previous_step(tmp_path):
+    tok = _tokenizer()
+    _save(tmp_path, 1, tok)
+    previous = {p:p.read_bytes() for p in tmp_path.glob("*000001*") if p.is_file()}
+    worker = """
+import os, sys
+from pathlib import Path
+from test_checkpoint_faults import _save, _tokenizer
+root = Path(sys.argv[1])
+replace = os.replace
+def stop_before_commit(src, dst):
+    if Path(dst) == root / 'meta_000002.json':
+        os._exit(75)
+    replace(src, dst)
+os.replace = stop_before_commit
+_save(root, 2, _tokenizer())
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH", "")]))
+    result = subprocess.run([sys.executable, "-c", worker, str(tmp_path)], env=env, timeout=90)
+    assert result.returncode == 75
+    assert (tmp_path / "model_000002.pt").is_file()
+    assert (tmp_path / "optim_000002_rank0.pt").is_file()
+    assert not (tmp_path / "meta_000002.json").exists()
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    with pytest.raises(checkpoint_manager.CheckpointError, match="metadata"):
+        checkpoint_manager.load_checkpoint(tmp_path, 2, "cpu", load_optimizer=True)
+    _save(tmp_path, 2, tok)
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
+    assert all(path.read_bytes() == data for path, data in previous.items())
+
+
+def test_base_target_weighting_contract_is_required_for_exact_resume(tmp_path):
+    tok = _tokenizer()
+    _save(tmp_path, 1, tok)  # Older records did not declare target weighting.
+    _save(tmp_path, 2, tok)
+    path = tmp_path / "meta_000002.json"
+    metadata = json.loads(path.read_bytes())
+    metadata["training_policy"] = {"target_weighting": "sequence_mean"}
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(checkpoint_manager.CheckpointError, match="target weighting"):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 2, "cpu")
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == 2
+
+
+@pytest.mark.parametrize("damage", ["cpu", "numpy", "python", "rank", "missing"])
+def test_base_rng_corruption_is_rejected_before_optimizer_restore(tmp_path, damage):
+    from nanochat.base_rng import capture_base_rng
+    tok = _tokenizer()
+    _save(tmp_path, 1, tok)
+    metadata = _metadata(tok, 1)
+    metadata["loop_state"] = dict(rng_version=2, torch_rng_states=[capture_base_rng("cpu", 0)])
+    checkpoint_manager.save_checkpoint(tmp_path, 2, {"weight": torch.ones(1)}, {}, metadata, tokenizer=tok)
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
+    path = tmp_path / "meta_000002.json"
+    data = json.loads(path.read_bytes())
+    row = data["loop_state"]["torch_rng_states"][0]
+    if damage == "cpu":
+        row["cpu"][0] ^= 1
+    elif damage == "numpy":
+        row["numpy"]["keys"][0] ^= 1
+    elif damage == "python":
+        del row["python"]
+    elif damage == "rank":
+        row["rank"] = 1
+    else:
+        del data["loop_state"]["torch_rng_states"]
+    path.write_text(json.dumps(data))
+    with pytest.raises(checkpoint_manager.CheckpointError, match="BASE RNG"):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 2, "cpu")
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == 2
+
+
+def _rank_faults(rank, directory, store_uri):
+    dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=20))
+    root = Path(directory)
+    tok = _tokenizer()
+    try:
+        for fault, message in (("rank", "unexpected saving rank"), ("step", "step differs"),
+                               ("tokenizer", "unverified legacy tokenizer"), ("shard", "optimizer state")):
+            with pytest.raises(checkpoint_manager.CheckpointError, match=message):
+                checkpoint_manager.save_checkpoint(
+                    root, 2 if rank and fault == "step" else 1, {"weight": torch.ones(1)},
+                    [] if rank and fault == "shard" else {}, _metadata(tok, 2),
+                    rank=0 if fault == "rank" else rank, tokenizer=tok,
+                    tokenizer_verified=not (rank and fault == "tokenizer"))
+        (root / f"checked-{rank}").touch()
+        if rank == 1:
+            # Lose the peer after rank 0 creates staging but before any shard is ready.
+            checkpoint_manager._estimate_checkpoint_write_bytes = lambda *_: os._exit(0)
+        with pytest.raises(RuntimeError):
+            _save(root, 1, tok, rank=rank, world_size=2)
+        (root / "peer-exit-detected").touch()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rank_preflight_and_abrupt_exit_do_not_publish(tmp_path):
+    mp.spawn(_rank_faults, args=(str(tmp_path), (tmp_path / "gloo_store").as_uri()), nprocs=2)
+    assert all((tmp_path / f"checked-{rank}").exists() for rank in (0, 1))
+    assert (tmp_path / "peer-exit-detected").exists()
+    assert not list(tmp_path.glob("meta_*.json"))
+    assert not list(tmp_path.glob("*.pt"))

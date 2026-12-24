@@ -1,10 +1,12 @@
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from nanochat.assistant_response import ToolEvent
 from scripts.chat_eval import _tool_summary, run_categorical_eval, run_generative_eval
+from eval.gsm8k import run_gsm8k_eval
 
 
 class _Tokenizer:
@@ -82,6 +84,69 @@ class _CountingTokenizer(_Tokenizer):
     def render_for_completion(self, conversation, *, max_tokens=2048):
         self.renders += 1
         return super().render_for_completion(conversation, max_tokens=max_tokens)
+
+
+@pytest.mark.parametrize("actual", [0, 1, 3])
+def test_evaluators_reject_incorrect_candidate_count(monkeypatch, actual):
+    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+
+    class Engine:
+        context_policy = _Policy()
+
+        def generate_batch(self, prompt, **kwargs):
+            assert kwargs["num_samples"] == 2
+            result = ([prompt + [65]] * actual, [[0, 0, 1]] * actual)
+            if kwargs.get("return_metadata"):
+                return *result, [{"finish_reason": "length", "generated_token_ids": [65],
+                                  "generated_sample_masks": [1]}] * actual
+            return result
+
+    with pytest.raises(ValueError, match="2 candidates"):
+        run_generative_eval(_Task(), _Tokenizer(), _Model(), Engine(), 2, 1, 0.0, 50)
+    with pytest.raises(ValueError, match="2 candidates"):
+        list(run_gsm8k_eval(
+            _Task(), _Tokenizer(), Engine(), ddp_rank=0, ddp_world_size=1,
+            eval_policy=_Policy(), model=_Model(), device_batch_size=2,
+            eval_settings=SimpleNamespace(enable_tools=False, seed=1),
+            max_completion_tokens=1, num_samples=2,
+        ))
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_core_replaces_report_without_modifying_linked_checkpoint(tmp_path, monkeypatch, link):
+    import sys
+    from eval import base_eval
+
+    checkpoint = tmp_path / "base_checkpoints" / "d2" / "model_000002.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"checkpoint")
+    output = tmp_path / "base_eval" / "base_model_000002.csv"
+    output.parent.mkdir()
+    if link == "symlink":
+        output.symlink_to(checkpoint)
+    else:
+        output.hardlink_to(checkpoint)
+    monkeypatch.setattr(sys, "argv", ["base_eval", "--eval=core", "--device-type=cpu"])
+    monkeypatch.setattr(base_eval, "get_base_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(base_eval, "ensure_core_bundle", lambda: None)
+    monkeypatch.setattr(base_eval, "compute_init", lambda dev: (False, 0, 0, 1, "cpu"))
+    monkeypatch.setattr(base_eval, "compute_cleanup", lambda: None)
+    monkeypatch.setattr(base_eval, "load_model", lambda *a, **kw: (
+        None, None, {"step": 2, "model_config": {"sequence_len": 8}},
+    ))
+    scores = {"results": {}, "core_metric": 0.5}
+    monkeypatch.setattr(base_eval, "evaluate_core", lambda *a, **kw: scores)
+    for metric in (0.5, 0.75):
+        scores["core_metric"] = metric
+        base_eval.main()
+        assert checkpoint.read_bytes() == b"checkpoint"
+        assert not output.is_symlink()
+        assert output.read_text().strip().endswith(f"{metric:.6f}")
+    scores["results"] = {"bad_row": 0.5}
+    with pytest.raises(KeyError, match="centered_results"):
+        base_eval.main()
+    assert output.read_text().strip().endswith("0.750000")
+    assert list(output.parent.iterdir()) == [output]
 
 
 def test_generative_item_report_keeps_real_stop_and_tool_mode(monkeypatch):

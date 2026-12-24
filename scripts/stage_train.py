@@ -20,7 +20,7 @@ from nanochat.training_routes.context_extension import extension_config, apply_e
 from nanochat.training_routes.fim import FillMiddle, MARKERS
 from nanochat.training_routes.overlap import ValidationOverlap
 from nanochat.training_routes.exposure import Exposure
-from nanochat.training_routes.admission import SplitGuard, rlvr_messages, questions
+from nanochat.training_routes.admission import SplitGuard, parse_training_row, rlvr_messages, questions
 from nanochat.training_routes.disk_examples import DiskExamples
 from nanochat.training_routes.teachers import load_mixture
 
@@ -33,6 +33,7 @@ from nanochat.training_routes.stage_options import parse_routes, stage_settings
 from nanochat.training_routes.objectives import make_objective
 from nanochat.training_routes.sampling import prepare_datasets, draw
 from nanochat.training_routes.decay import decay_fraction
+from nanochat.training_routes.fairness import FairSampler, checked_weight_total
 from nanochat.training_routes.recompute import configure_memory
 
 
@@ -45,9 +46,7 @@ def load_examples(path, encode, *, storage=None):
             digest.update(line)
             if line.strip():
                 try:
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        raise ValueError("expected a JSON object")
+                    row = parse_training_row(line)
                     examples.extend(encode(row))
                     teacher = row.get("teacher")
                     if isinstance(teacher, str) and teacher.strip():
@@ -76,8 +75,7 @@ def sampling_schedule(path, names, steps):
         if not isinstance(weights, dict) or not weights or weights.keys() - names:
             raise ValueError("Each sampling phase needs weights for known task names")
         values = tuple(weights.values())
-        if any(type(w) not in (float, int) or not math.isfinite(w) or w < 0 for w in values) or not 0 < sum(values) < math.inf:
-            raise ValueError("Task weights must be finite and nonnegative with a positive finite sum")
+        checked_weight_total(values)
         result[start] = (tuple(weights), values)
         previous = start
     return result, {"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()}
@@ -463,6 +461,10 @@ def train_stage(mode, parser, args, group, resources):
     if graph_enabled(args, device, group.size):
         enable_training_graphs(model)
     optimizer = make_optimizer(model, args)
+    if getattr(model, "mtp_layer", None) is not None:
+        # Preserve the original AdamW group layout for older checkpoints.
+        # These objectives do not call the auxiliary decoder.
+        model.mtp_layer.requires_grad_(False)
     for block in model.transformer.h:
         if hasattr(block.mlp, 'monitor'):
             block.mlp.monitor = True
@@ -473,7 +475,6 @@ def train_stage(mode, parser, args, group, resources):
     retention = {}
     adaptive = getattr(args, "adaptive_tasks", False)
     success = {name: 0.5 for name in datasets}
-    from nanochat.training_routes.fairness import FairSampler
     fair = FairSampler(args.seed) if args.sampler == "fair" else None
     completed = args.resume_step or 0
     exposure = Exposure(limit, domain_supervision=args.audit_domain_supervision) if mode == "cpt" else None
@@ -519,6 +520,8 @@ def train_stage(mode, parser, args, group, resources):
                 weights = [w*joint.weight(name) for name,w in zip(active_tasks,weights)]
             if adaptive:
                 weights = [w * (1.5 - success[name]) for name, w in zip(active_tasks, weights)]
+            if not queue:
+                checked_weight_total(weights)
             split = queue.choose(active_tasks, weights) if queue else rng.choices(active_tasks, weights=weights, k=1)[0]
         elif queue:
             fraction = args.replay_fraction if replay is not None else 0.
@@ -568,8 +571,10 @@ def train_stage(mode, parser, args, group, resources):
         resources.callback(future_batches.close)
 
     def publish(update, metrics):
+        from nanochat.training_routes.decay import base_optimizer_lineage
         metadata = {
             **bind_model_config(model.config),
+            **(base_optimizer_lineage(source) if mode == "cpt" else {}),
             **(continual.metadata() if continual else {}),
             "precision_policy": precision.as_dict(),
             "step": update,

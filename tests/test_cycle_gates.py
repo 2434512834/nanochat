@@ -75,6 +75,12 @@ def test_skipped_and_best(tmp_path, monkeypatch):
     assert best["mode"] == "joint"
     assert json.loads((root / "promoted.json").read_bytes())["mode"] == "dpo"
     assert not json.loads((root / "decision-5.json").read_bytes())["passed"]
+    scores = iter([0.0])
+    rejected = tmp_path / "rejected"
+    with pytest.raises(GateRejected, match=r"base failed evaluation.*0.00%.*decision-1.json"):
+        cycle.run_cycle(dict(stages=stages, evaluations=gates, run_dir=str(rejected)),
+                        native, evaluate, GateRejected)
+    assert not (rejected / "promoted.json").exists()
     from scripts import self_improve
     scores = iter([.2, .3, .4, .6, .2, .7, .9, .85, .1, .95])
     def repair(config, promotion_check, **kwargs):

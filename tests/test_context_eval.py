@@ -143,6 +143,12 @@ def test_context_cli_report_records_actual_lengths_and_run_identity(tmp_path, mo
     assert all(row["finish_reason"] == "eos" and row["context_band"] == "training"
                for row in report["items"])
 
+    join = tmp_path / "join.json"
+    assert cli.main(["--source", "base", "--device-type", "cpu", "--probe-suite", "join",
+                     "--target-lengths", "512", "--max-new-tokens", "16",
+                     "--output", str(join)]) == 0
+    assert len(json.loads(join.read_text())["items"]) == 8 * len(POSITIONS)
+
 
 def test_join_answer_and_evidence_are_independent():
 

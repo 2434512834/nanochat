@@ -1,6 +1,6 @@
 """Exact signed-integer goals and their required derivation shapes."""
 
-from operator import add, mul, neg, sub
+from operator import add, mul, sub
 
 
 OPERATIONS = {"addition": "+", "subtraction": "-", "multiplication": "×", "division": "÷"}

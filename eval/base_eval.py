@@ -29,7 +29,6 @@ import argparse
 import math
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
-import torch
 import torch.distributed as dist
 from filelock import FileLock
 
@@ -494,13 +493,18 @@ def main():
             base_dir = get_base_dir()
             output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
             os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
-            with open(output_csv_path, 'w', encoding='utf-8', newline='') as f:
-                f.write(f"{'Task':<35}, {'Accuracy':<10}, {'Centered':<10}\n")
-                for label in core_results["results"]:
-                    acc = core_results["results"][label]
-                    centered = core_results["centered_results"][label]
-                    f.write(f"{label:<35}, {acc:<10.6f}, {centered:<10.6f}\n")
-                f.write(f"{'CORE':<35}, {'':<10}, {core_results['core_metric']:<10.6f}\n")
+            # Keep the stable filename without truncating a linked checkpoint or
+            # publishing a partially formatted report.
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(output_csv_path)) as staging:
+                staged_csv = Path(staging) / "core.csv"
+                with staged_csv.open('w', encoding='utf-8', newline='') as f:
+                    f.write(f"{'Task':<35}, {'Accuracy':<10}, {'Centered':<10}\n")
+                    for label in core_results["results"]:
+                        acc = core_results["results"][label]
+                        centered = core_results["centered_results"][label]
+                        f.write(f"{label:<35}, {acc:<10.6f}, {centered:<10.6f}\n")
+                    f.write(f"{'CORE':<35}, {'':<10}, {core_results['core_metric']:<10.6f}\n")
+                os.replace(staged_csv, output_csv_path)
             print0(f"\nResults written to: {output_csv_path}")
             print0(f"CORE metric: {core_results['core_metric']:.4f}")
 

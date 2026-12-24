@@ -16,6 +16,14 @@ from nanochat.context_policy import resolve_context_policy
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
 
+def _prompt_context(item, continuation_delimiter, fewshot_examples):
+    return {
+        "fewshot_examples": fewshot_examples or [],
+        "continuation_delimiter": continuation_delimiter,
+        "item": item,
+    }
+
+
 def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a multiple choice question"""
     template_str = """
@@ -25,12 +33,7 @@ def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
 {% endfor -%}
 {{ item.query }}{{ continuation_delimiter }}{{ choice }}""".strip()
     template = Template(template_str)
-    fewshot_examples = fewshot_examples or []
-    context = {
-        'fewshot_examples': fewshot_examples,
-        'continuation_delimiter': continuation_delimiter,
-        'item': item
-    }
+    context = _prompt_context(item, continuation_delimiter, fewshot_examples)
     prompts = [template.render(choice=choice, **context) for choice in item['choices']]
     return prompts
 
@@ -44,12 +47,7 @@ def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
 {% endfor -%}
 {{ context }}{{ continuation_delimiter }}{{ item.continuation }}""".strip()
     template = Template(template_str)
-    fewshot_examples = fewshot_examples or []
-    context = {
-        'fewshot_examples': fewshot_examples,
-        'continuation_delimiter': continuation_delimiter,
-        'item': item
-    }
+    context = _prompt_context(item, continuation_delimiter, fewshot_examples)
     prompts = [template.render(context=context_option, **context)
                for context_option in item['context_options']]
     return prompts
@@ -68,12 +66,7 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
 {% endfor -%}
 {{ item.context | trim }}{{ continuation_delimiter }}{% if include_continuation %}{{ item.continuation }}{% endif %}""".strip()
     template = Template(template_str)
-    fewshot_examples = fewshot_examples or []
-    context = {
-        'fewshot_examples': fewshot_examples,
-        'continuation_delimiter': continuation_delimiter,
-        'item': item
-    }
+    context = _prompt_context(item, continuation_delimiter, fewshot_examples)
     # Return two prompts: without and with the continuation
     prompt_without = template.render(include_continuation=False, **context)
     prompt_with = template.render(include_continuation=True, **context)
@@ -162,11 +155,13 @@ def forward_model(model, input_ids):
     """
     batch_size, seq_len = input_ids.size()
     outputs = model(input_ids)
+    if outputs.dtype in (torch.float16, torch.bfloat16):
+        outputs = outputs.float()
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
     target_ids = torch.roll(input_ids, shifts=-1, dims=1)
     # Calculate cross entropy at all positions
     losses = torch.nn.functional.cross_entropy(
-        outputs.view(batch_size * seq_len, -1),
+        outputs.reshape(batch_size * seq_len, -1),
         target_ids.view(batch_size * seq_len),
         reduction='none'
     ).view(batch_size, seq_len)
