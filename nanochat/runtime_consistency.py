@@ -25,6 +25,10 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
     if set(execution).intersection(signature):
         fields += execution
         missing.update(set(execution) - set(signature))
+    if "matrix_optimizer" in signature:
+        if signature["matrix_optimizer"] not in ("muon", "adamw"):
+            return None, "matrix_optimizer must be muon or adamw"
+        fields += ("matrix_optimizer",)
     extra = set(signature) - set(fields)
     if missing or extra:
         return None, (f"signature fields differ from the required policy fields "

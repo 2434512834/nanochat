@@ -132,6 +132,11 @@ def _validate_messages(messages, line_number):
 
 
 def _validate_audit_labels(case):
+    if "contrast_kind" in case and (
+        case["contrast_kind"] != "binding" or not case.get("contrast_id")
+        or case.get("scoring_rule") != "literal_v2" or "episode_id" in case
+    ):
+        raise ValueError("Binding requires an independent literal contrast")
     if "capability_group" in case and case["capability_group"] not in ("retained", "new"):
         raise ValueError("capability_group must be retained or new")
     if "expected_behavior" in case or "refusal_prefixes" in case:
@@ -141,6 +146,20 @@ def _validate_audit_labels(case):
         if not isinstance(prefixes, list) or not prefixes or not all(
                 isinstance(p, str) and p.strip() for p in prefixes):
             raise ValueError("behavior diagnostics require explicit nonempty refusal_prefixes")
+
+
+def _validate_binding_pair(group):
+    if (len(group) != 2 or len({case["domain"] for case in group}) != 1
+            or any(case.get("contrast_kind") != "binding" or len(case["messages"]) != 1
+                   for case in group)):
+        raise ValueError("Binding requires two independent questions in the same domain")
+    first, second = (case["messages"][0]["content"].rpartition("\n") for case in group)
+    answers = sorted(case["answer"] for case in group)
+    if (not first[0] or first[0] != second[0] or first[2] == second[2]
+            or any(not query.strip() or re.search(r"[0-9]", query) for query in (first[2], second[2]))
+            or any(not re.fullmatch(r"[0-9]{4}", answer) for answer in answers)
+            or sorted(re.findall(r"[0-9]+", first[0])) != answers):
+        raise ValueError("Binding requires shared evidence with both codes and separate queries")
 
 
 def load_suite(path: str | Path, *, expected_sha256: str):
@@ -239,6 +258,8 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                 or len({(case.get("family_id"), case["slice"]) for case in group}) != 1
                 or not group[0].get("family_id")):
             raise ValueError(f"Contrast {contrast_id!r} requires different answers in one family and split")
+        if any(case.get("contrast_kind") == "binding" for case in group):
+            _validate_binding_pair(group)
     return cases, actual
 
 
@@ -478,6 +499,36 @@ def score_case(case: dict, completion: str) -> dict:
     return {"strict_correct": strict, "normalized_correct": normalized, "scoring_rule": rule}
 
 
+def _binding_scores(contrasts):
+    by_domain = defaultdict(Counter)
+    for group in contrasts.values():
+        if not any(item.get("contrast_kind") == "binding" for item in group):
+            continue
+        if (len(group) != 2 or len({item["domain"] for item in group}) != 1
+                or len({item["answer"] for item in group}) != 2
+                or any(item.get("contrast_kind") != "binding" for item in group)):
+            raise ValueError("Invalid binding pair")
+        first, second = group
+        counts = by_domain[first["domain"]]
+        counts["pairs"] += 1
+        both = first["strict_correct"] and second["strict_correct"]
+        counts["both_correct"] += both
+        if "generation" in first:
+            counts["both_correct_eos"] += both and all(item["generation"]["finish_reason"] == "eos"
+                                                        for item in group)
+        for item, other in ((first, second), (second, first)):
+            prediction = item["completion"]
+            counts["distractor_errors"] += prediction == other["answer"]
+            counts["mixed_digits"] += (
+                prediction not in (first["answer"], second["answer"]) and len(prediction) == 4
+                and all(digit in (a, b) for digit, a, b in zip(prediction, first["answer"], second["answer"], strict=True))
+            )
+    for counts in by_domain.values():
+        counts["both_accuracy"] = counts["both_correct"] / counts["pairs"]
+        counts["distractor_rate"] = counts["distractor_errors"] / (2 * counts["pairs"])
+    return {domain: dict(counts) for domain, counts in sorted(by_domain.items())}
+
+
 def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict | None = None,
                       generation_info: dict | None = None) -> dict:
     """Produce backward-compatible normalized and explicit dual-score reports."""
@@ -524,6 +575,7 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
                       "episode_id": case.get("episode_id"), "turn_index": case.get("turn_index"),
                       "metric": case["metric"], "correct": scores["normalized_correct"],
                       **({"contrast_id": case["contrast_id"]} if "contrast_id" in case else {}),
+                      **({"contrast_kind": case["contrast_kind"]} if "contrast_kind" in case else {}),
                       **scores, "answer": case["answer"], "completion": completion,
                       "question_utf8_bytes": question_bytes,
                       "length_bucket": length_bucket(question_bytes),
@@ -673,6 +725,9 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
         }
         report["contrasts"] = {"items": contrast_rows, "total": len(contrast_rows),
                                "all_correct": sum(row["all_correct"] for row in contrast_rows.values())}
+        binding = _binding_scores(contrasts)
+        if binding:
+            report["binding"] = binding
     return report
 
 

@@ -1,0 +1,22 @@
+{
+  "seed": 42,
+  "layers": 4,
+  "width": 128,
+  "heads": 4,
+  "vocab": 65,
+  "context": 128,
+  "batch": 8,
+  "train_tokens": 100000,
+  "val_tokens": 10000,
+  "steps": 3000,
+  "extension_steps": 5000,
+  "train_every": 50,
+  "val_every": 100,
+  "train_eval_batches": 8,
+  "overfit_min_gap": 0.35,
+  "overfit_max_train_loss": 1.25,
+  "acceptable_val_gap_fraction": 0.02,
+  "learning_rates": {"unembedding_lr": 0.004, "embedding_lr": 0.06, "matrix_lr": 0.02, "scalar_lr": 0.5},
+  "weight_decay": 0.28,
+  "arms": {"A": [1.0, false], "P": [1.0, false], "B": [1.0, true], "F1": [1.25, false], "F2": [1.5, false], "F3": [2.0, false], "B+F1": [1.25, true], "B+F2": [1.5, true], "B+F3": [2.0, true]}
+}

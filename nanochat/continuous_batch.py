@@ -25,6 +25,7 @@ class _Request:
     limit: int
     submitted: float
     cache: KVCache | None = None
+    prefilled: int = 0
     generated: int = 0
     last_token: int | None = None
     time_to_first_token: float = field(default=0., init=False)
@@ -33,9 +34,12 @@ class _Request:
 class ContinuousBatch:
     """Single-owner scheduler. Admit or cancel requests between GPU batches."""
 
-    def __init__(self, engine, batch_size, *, max_pending=None):
+    def __init__(self, engine, batch_size, *, max_pending=None, prefill_chunk_size=None):
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
+        if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+            raise ValueError("prefill_chunk_size must be a positive integer or None")
+        self.prefill_chunk_size = prefill_chunk_size
         self.batch_size = batch_size
         self.max_pending = batch_size * 4 if max_pending is None else max_pending
         if type(self.max_pending) is not int or self.max_pending < batch_size:
@@ -46,8 +50,13 @@ class ContinuousBatch:
         self.device = self.model.get_device()
         self.cache_options = dict(num_heads=config.n_kv_head, num_layers=config.n_layer,
                                   head_dim=config.attention_head_dim, dtype=self.model.compute_dtype,
-                                  device=self.device, kv_layers=self.model.kv_cache_layers(),
-                                  latent=config.use_mla or config.dsa_mla)
+                                  device=self.device)
+        if hasattr(self.model, "kv_cache_options"):
+            self.cache_options.update(self.model.kv_cache_options())
+        else:
+            if hasattr(self.model, "kv_cache_layers"):
+                self.cache_options["kv_layers"] = self.model.kv_cache_layers()
+            self.cache_options["latent"] = getattr(config, "use_mla", False) or getattr(config, "dsa_mla", False)
         self.bos = engine.tokenizer.get_bos_token_id()
         self.eos = engine.tokenizer.encode_special("<|assistant_end|>")
         self.pending = {}
@@ -78,6 +87,7 @@ class ContinuousBatch:
 
     @torch.inference_mode()
     def tick(self):
+        """Advance each request by one chunk or decode step. Partial chunks emit no events."""
         groups = defaultdict(list)
         vacant = self.batch_size - len(self.active)
         for request_id in list(self.pending)[:vacant]:
@@ -86,18 +96,21 @@ class ContinuousBatch:
             self.active[request_id] = request
         for request_id, request in self.active.items():
             if request.generated:
-                groups[("decode", len(request.tokens) + request.generated - 1)].append((request_id, request))
+                position = len(request.tokens) + request.generated - 1
+                key = ("decode", position, position + 1)
             else:
-                groups[("prefill", len(request.tokens))].append((request_id, request))
+                length = len(request.tokens)
+                end = min(request.prefilled + (self.prefill_chunk_size or length), length)
+                # Equal spans can mix partial and final chunks. Only final chunks sample.
+                key = ("prefill" if end == length else "chunk", request.prefilled, end)
+            groups[key].append((request_id, request))
 
         events = []
-        for (phase, length), requests in groups.items():
-            if phase == "prefill":
-                inputs = [request.tokens for _, request in requests]
-                position, end = 0, length
-            else:
+        for (phase, position, end), requests in groups.items():
+            if phase == "decode":
                 inputs = [(request.last_token,) for _, request in requests]
-                position, end = length, length + 1
+            else:
+                inputs = [request.tokens[position:end] for _, request in requests]
             caches = [request.cache for _, request in requests]
             if len(caches) == 1:
                 batch = caches[0]
@@ -106,10 +119,19 @@ class ContinuousBatch:
                 if position:
                     _gather_cache(batch, caches, position)
             ids = torch.tensor(inputs, dtype=torch.long, device=self.device)
+            if phase == "chunk":
+                self.model(ids, kv_cache=batch, logits_mode="none")
+                for row, (_, request) in enumerate(requests):
+                    if len(caches) > 1:
+                        _scatter_cache(batch, row, request.cache, position, end)
+                    request.prefilled = end
+                continue
             logits = self.model(ids, kv_cache=batch, logits_mode="last")[:, -1]
             proposed = _sample_next_token(logits, None, 0, None).flatten().tolist()
             finished_at = time.monotonic()
             for row, ((request_id, request), token) in enumerate(zip(requests, proposed, strict=True)):
+                if phase == "prefill":
+                    request.prefilled = end
                 request.generated += 1
                 request.last_token = token
                 elapsed = finished_at - request.submitted

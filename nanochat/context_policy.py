@@ -68,8 +68,10 @@ class ContextPolicy:
             return
         for buffer_name in ("cos", "sin"):
             buffer = getattr(model, buffer_name, None)
-            if buffer is not None and physical_length > buffer.size(1):
-                raise ValueError(f"{purpose} requires {physical_length} processed tokens, above {buffer_name} capacity {buffer.size(1)}")
+            if buffer is not None:
+                capacity = getattr(model, "rotary_capacity", buffer.size(1))
+                if physical_length > capacity:
+                    raise ValueError(f"{purpose} requires {physical_length} processed tokens, above {buffer_name} capacity {capacity}")
         windows = getattr(model, "window_sizes", None)
         if windows:
             # The final L layer is the full-context anchor of this architecture.
@@ -109,8 +111,8 @@ class ContextPolicy:
         cos = getattr(model, "cos", None)
         sin = getattr(model, "sin", None)
         if (isinstance(rope_capacity, bool) or not isinstance(rope_capacity, int)
-                or cos is None or sin is None or cos.size(1) != rope_capacity
-                or sin.size(1) != rope_capacity):
+                or cos is None or sin is None or cos.size(1) != sin.size(1)
+                or getattr(model, "rotary_capacity", cos.size(1)) != rope_capacity):
             raise ValueError("Long-context validation record does not match RoPE capacity")
         if record.get("attention_backend") != getattr(model, "attention_backend", None):
             raise ValueError("Long-context validation record does not match attention backend")

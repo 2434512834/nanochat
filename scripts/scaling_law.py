@@ -3,21 +3,73 @@
 import argparse
 import itertools
 import json
+import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import uuid
+from functools import cache
 from pathlib import Path
+
+from nanochat.training_routes.admission import parse_training_row
+
+
+@cache
+def _boolean_switches():
+    """Map BASE switches to their explicit inverse, or None for store_true."""
+    from scripts.training_cli import base_parser
+
+    switches = {}
+    for action in base_parser()._actions:
+        if isinstance(action, argparse.BooleanOptionalAction):
+            positive, negative = action.option_strings
+            switches[positive] = negative
+            switches[negative] = positive
+        elif action.nargs == 0 and action.const is True and action.default is False:
+            switches.update(dict.fromkeys(action.option_strings))
+    return switches
+
+
+def _trial_flags(options):
+    for key, value in options.items():
+        if not re.fullmatch("[a-z][a-z0-9-]*", key) or type(value) not in (bool, str, int, float):
+            raise ValueError(f"Invalid flag {key}")
+        if type(value) is not bool:
+            yield f"--{key}={value}"
+            continue
+        flag = "--" + key
+        switches = _boolean_switches()
+        if flag not in switches:
+            raise ValueError(f"{flag} is not a boolean BASE switch")
+        inverse = switches[flag]
+        if inverse and inverse[2:] in options:
+            raise ValueError(f"Conflicting options {flag} and {inverse}")
+        if value or inverse:
+            yield flag if value else inverse
 
 
 def plan(spec, ablation=False):
+    if not isinstance(spec.get("base"), dict):
+        raise ValueError("Experiment base must be an object")
     common = dict(spec["base"])
+    if "modules" in spec and (not ablation or "variants" in spec or "matched_pairs" in spec):
+        raise ValueError("Module experiments are independent ablations without variant overrides")
+    if "matched_pairs" in spec:
+        pairs = spec["matched_pairs"]
+        if not ablation or "seeds" not in spec or not isinstance(pairs, dict) or not pairs:
+            raise ValueError("matched_pairs requires a nonempty mapping and explicit ablation seeds")
+        variants = {"baseline", *spec["variants"]}
+        for label, pair in pairs.items():
+            if (not label or not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
+                    or any(not isinstance(name, str) or name not in variants for name in pair)):
+                raise ValueError(f"Expected [candidate, reference] naming distinct trials in {label!r}")
     if "seeds" in spec:
         seeds = spec["seeds"]
         if not ablation or not seeds or any(type(s) is not int or not 0 <= s < 2**32 for s in seeds) or len(set(seeds)) != len(seeds):
             raise ValueError("Expected unique unsigned ablation seeds")
-        rest = {k:v for k,v in spec.items() if k != "seeds"}
+        rest = {k:v for k,v in spec.items() if k not in ("seeds", "matched_pairs")}
         for seed in seeds:
             base = {**common, "model-seed": seed, "data-shuffle-seed": seed}
             for name, flags in plan(dict(rest, base=base), True):
@@ -28,7 +80,10 @@ def plan(spec, ablation=False):
         raise ValueError("Choose one scaling budget")
     common.setdefault("model-seed", 42)
     common.setdefault("data-shuffle-seed", 42)
-    if ablation:
+    if "modules" in spec:
+        from scripts.research_modules import components
+        trials = components(spec)
+    elif ablation:
         variants = spec["variants"]
         if not variants or "baseline" in variants:
             raise ValueError("Supply named changes, baseline is automatic")
@@ -46,7 +101,7 @@ def plan(spec, ablation=False):
     for name, changes in trials.items():
         if not re.fullmatch("[a-zA-Z0-9_-]+", name):
             raise ValueError("Invalid trial name")
-        if name != "baseline" and ablation and not any(common.get(k) != v for k, v in changes.items()):
+        if name != "baseline" and ablation and "modules" not in spec and not any(common.get(k) != v for k, v in changes.items()):
             raise ValueError("Ablation must change the baseline")
         if ablation and changes.keys() & {
             "num-iterations",
@@ -65,19 +120,12 @@ def plan(spec, ablation=False):
             value = options.get(key, 250 if key == "eval-every" else None)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"Set a positive {key}")
-        flags = []
-        for key, value in options.items():
-            if not re.fullmatch("[a-z][a-z0-9-]*", key) or type(value) not in (bool, str, int, float):
-                raise ValueError(f"Invalid flag {key}")
-            if value is not False:
-                flags.append("--" + key if value is True else f"--{key}={value}")
-        yield name, flags
+        yield name, list(_trial_flags(options))
 
 
 def summarize(rows, ablation):
     if ablation:
         if "baseline" not in rows:
-            from statistics import mean, stdev
             groups = {}
             for name, row in rows.items():
                 variant, seed = name.rsplit("-seed", 1)
@@ -89,7 +137,7 @@ def summarize(rows, ablation):
             stats = {}
             for v in sorted(variants):
                 values = [d[v] for d in paired.values()]
-                stats[v] = dict(mean=mean(values), stdev=stdev(values) if len(values)>1 else None)
+                stats[v] = _delta_stats(values)
             return dict(paired_delta_bpb=paired, delta_bpb_stats=stats)
         base = rows["baseline"]
         if any(r["tokens"] != base["tokens"] for r in rows.values()):
@@ -109,6 +157,39 @@ def summarize(rows, ablation):
         "log_bpb_fit": dict(zip(("intercept", "log_params", "log_tokens"), coeff.tolist())),
         "log_rmse": float(np.sqrt(np.mean((x @ coeff - y) ** 2))),
     }
+
+
+def _delta_stats(values):
+    return dict(mean=statistics.mean(values), stdev=statistics.stdev(values) if len(values) > 1 else None)
+
+
+def _matched_comparisons(rows, spec, *, preview=False):
+    """Require equal model and token budgets. Negative paired BPB favors the candidate."""
+    if set(rows) != {name for name, _ in plan(spec, ablation=True)}:
+        raise ValueError("Expected all declared ablation trials and seeds")
+    fields = ("params", "active_matmul_params", "estimated_flops", "steps", "tokens")
+    if not preview:
+        fields += ("supervised_tokens",)
+    for name, row in rows.items():
+        if any(type(row.get(key)) is not int or row[key] <= 0 for key in fields):
+            raise ValueError(f"Missing or invalid budget for {name}")
+        if not preview and (type(row.get("bpb")) not in (int, float) or not 0 <= row["bpb"] < math.inf):
+            raise ValueError(f"Invalid validation BPB for {name}")
+    comparisons = {}
+    for label, (candidate, reference) in spec["matched_pairs"].items():
+        deltas = {}
+        for seed in spec["seeds"]:
+            left = rows[f"{candidate}-seed{seed}"]
+            right = rows[f"{reference}-seed{seed}"]
+            for key in fields:
+                if left[key] != right[key]:
+                    raise ValueError(f"{label} seed {seed}: unequal {key}")
+            if not preview:
+                deltas[str(seed)] = left["bpb"] - right["bpb"]
+        if not preview:
+            comparisons[label] = dict(candidate=candidate, reference=reference, by_seed=deltas,
+                                      **_delta_stats(list(deltas.values())))
+    return comparisons
 
 
 def frontier(rows, tolerance):
@@ -135,8 +216,6 @@ def _holdout_fit(rows, depth, tolerance):
     fit = summarize(train, False).get("log_bpb_fit")
     if fit is None:
         return train, {"depth": depth, "passed": False, "reason": "fit unavailable"}
-    import math
-
     trials = {}
     for name, row in held.items():
         size = row.get("active_matmul_params", row["params"])
@@ -162,6 +241,12 @@ def analysis(rows, spec, ablation):
         if ablation:
             raise ValueError("Depth holdout requires a scaling grid")
         rows, holdout = _holdout_fit(rows, spec["holdout_depth"], spec.get("holdout_max_relative_error", .05))
+    if ablation and "modules" in spec:
+        from scripts.research_modules import module_results
+        return dict(summarize(rows, True), module_deltas=module_results(rows, spec))
+    if ablation and "matched_pairs" in spec:
+        matched = _matched_comparisons(rows, spec)
+        return dict(summarize(rows, True), matched_delta_bpb=matched)
     result = summarize(rows, ablation) if rows else {"fit":None, "reason":"No eligible trials"}
     if ranking is not None:
         result.update(frontier=ranking, fit_trials=sorted(rows))
@@ -182,10 +267,12 @@ def analysis(rows, spec, ablation):
     return result
 
 
-def main(ablation=False):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(ablation=False, *, argv=None, gpu_family=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("spec", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    if ablation:
+        parser.add_argument("--only", action="append", help="Compare one module against the baseline (repeatable)")
     parser.add_argument("--workers", type=int, default=1, help="Local torchrun processes per trial")
     parser.add_argument("--chunk-steps", type=int, help="Pause after this many updates of an unfinished trial")
     mode = parser.add_mutually_exclusive_group()
@@ -193,13 +280,40 @@ def main(ablation=False):
     mode.add_argument("--resume-grid", action="store_true",
                       help="Verify completed trials and resume interrupted checkpoints")
     mode.add_argument("--estimate", action="store_true", help="Preview parameter counts and rounded compute budgets")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("Expected at least one training process")
     if args.chunk_steps is not None and (args.chunk_steps < 1 or not (args.execute or args.resume_grid)):
         parser.error("--chunk-steps requires a positive update count and execution mode")
-    config = json.loads(args.spec.read_bytes())
+    config = parse_training_row(args.spec.read_bytes())
+    if ablation and args.only:
+        if "modules" not in config:
+            parser.error("--only requires a module recipe")
+        config["only"] = args.only
+    if not isinstance(config.get("base"), dict):
+        parser.error("Experiment base must be an object")
+    if "modules" in config:
+        if not ablation or not isinstance(config.get("seeds"), list) or not config["seeds"]:
+            parser.error("A module recipe requires a nonempty list of ablation seeds")
+        if "vocab_size" in config and (type(config["vocab_size"]) is not int or config["vocab_size"] < 1):
+            parser.error("Expected a positive integer vocab_size")
     from scripts.training_cli import base_parser
+
+    if gpu_family:
+        from scripts.launch_text import choose_device
+        if args.workers != 1:
+            parser.error("The text launcher binds a single GPU")
+        requested = config["base"].get("gpu-model", "auto")
+        live = args.execute or args.resume_grid
+        try:
+            gpu = choose_device(gpu_family, requested, live=live)
+        except ValueError as error:
+            parser.error(str(error))
+        if any({"device-type", "gpu-model"} & variant.keys() for variant in config.get("variants", {}).values()):
+            parser.error("Ablation variants must share the launcher's GPU")
+        if config["base"].get("device-type", "cuda") != "cuda":
+            parser.error("The text launcher requires CUDA")
+        config["base"].update({"device-type": "cuda", "gpu-model": gpu})
 
     if "forecast_flops" in config and ("target_flops" not in config
             or config["base"].get("experts") or config["base"].get("model-type") == "moe"
@@ -210,14 +324,21 @@ def main(ablation=False):
         parser.error("holdout_depth requires a declared depth in a scaling grid with at least four depths")
     validator = base_parser()
     validator.allow_abbrev = False
-    jobs, estimates = {}, {}
+    jobs, estimates, trial_options, layouts = {}, {}, {}, {}
     tag = uuid.uuid4().hex[:12]
     for name, flags in plan(config, ablation):
         flags.append(f"--model-tag=trial-{tag}-{name}")
         parsed = validator.parse_args(flags)
-        if args.estimate:
+        trial_options[name] = parsed
+        if args.estimate or "matched_pairs" in config or "modules" in config:
             from scripts.model_scale import estimate
             estimates[name] = estimate(parsed, config.get("vocab_size", 32768))
+        if "modules" in config:
+            from scripts.research_modules import describe, check_distinct
+            choice = name.rsplit("-seed", 1)[0]
+            if choice not in layouts:
+                layouts[choice] = describe(parsed, config.get("vocab_size", 32768))
+            estimates[name]["layout"] = layouts[choice]
         if (args.workers > 1 and parsed.device_batch_size and
                 parsed.total_batch_size % (args.workers * parsed.device_batch_size * parsed.max_seq_len)):
             parser.error(f"{name} requires an integral distributed accumulation schedule")
@@ -225,6 +346,10 @@ def main(ablation=False):
         if args.workers > 1:
             prefix.extend(["-m","torch.distributed.run","--standalone",f"--nproc-per-node={args.workers}"])
         jobs[name] = [*prefix, "-m", "scripts.base_train", *flags]
+    if "matched_pairs" in config:
+        _matched_comparisons(estimates, config, preview=True)
+    if "modules" in config:
+        check_distinct(layouts)
     if not (args.execute or args.resume_grid):
         print(json.dumps(estimates if args.estimate else jobs, indent=2))
         return
@@ -232,7 +357,8 @@ def main(ablation=False):
     from filelock import FileLock
     root.mkdir(parents=True, exist_ok=args.resume_grid)
     with FileLock(str(root/".grid.lock"), timeout=0):
-        execute_grid(root, jobs, config, ablation, args.resume_grid, args.chunk_steps)
+        execute_grid(root, jobs, config, ablation, args.resume_grid, args.chunk_steps,
+                     trial_options=trial_options, workers=args.workers)
 
 
 def write_record(path, data):
@@ -241,16 +367,76 @@ def write_record(path, data):
     temporary.replace(path)
 
 
-def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None):
+def _verify_matched_trial(row, meta, options, workers):
+    """Bind a new or resumed trial to its planned model, data, seeds and schedule."""
+    from nanochat.model_config import bind_model_config, parse_model_config
+    from scripts.model_scale import preview_model
+
+    schedule = meta["training_schedule"]
+    for field in ("model_seed", "data_shuffle_seed", "num_iterations", "total_batch_size"):
+        if type(schedule.get(field)) is not int or schedule[field] != getattr(options, field):
+            raise ValueError(f"Trial {field} differs from the plan")
+    if meta["model_init_seed"] != options.model_seed:
+        raise ValueError("Model initialization seed differs from the plan")
+
+    config = parse_model_config(meta, require_digest=True)
+    if options.compute_dtype not in (None, "auto", config.compute_dtype):
+        raise ValueError("Trial compute dtype differs from the plan")
+    model = preview_model(options, config.vocab_size, config.compute_dtype)
+    if bind_model_config(model.config)["model_config_sha256"] != meta["model_config_sha256"]:
+        raise ValueError("Trial architecture differs from the plan")
+    counts = model.num_scaling_params()
+    expected = dict(params=counts["total"], scaling_params=counts["transformer_matrices"] + counts["lm_head"],
+                    active_matmul_params=model.num_matmul_params(), estimated_flops=row["tokens"] * model.estimate_flops())
+    for key, value in expected.items():
+        if type(row.get(key)) is not int or row[key] != value:
+            raise ValueError(f"Trial {key} differs from the bound model")
+
+    states = meta["dataloader"]["states"]
+    if len(states) != workers:
+        raise ValueError("Unexpected number of training ranks")
+    # Compare the complete packing and byte-verified shard configuration. The
+    # planned shuffle seed varies across repeats and is checked independently.
+    training_data = None
+    for rank, state in enumerate(states):
+        loader = dict(state["config"])
+        if (loader.pop("rank") != rank or loader["world_size"] != workers or loader["split"] != "train"
+                or loader.pop("shuffle_seed") != options.data_shuffle_seed
+                or not re.fullmatch("[0-9a-f]{64}", loader.get("dataset_signature", ""))
+                or (training_data is not None and loader != training_data)):
+            raise ValueError(f"Inconsistent training data or seed on rank {rank}")
+        training_data = loader
+    supervised = meta["loop_state"]["cumulative_data_metrics"]["supervised_tokens"]
+    if type(supervised) is not int or not 0 < supervised <= row["tokens"]:
+        raise ValueError("Invalid supervised token count")
+    validation = meta["validation_details"]
+    if (not re.fullmatch("[0-9a-f]{64}", meta["validation_data_fingerprint"])
+            or not meta["validation_protocol"] or validation["bpb"] != row["bpb"]
+            or validation["scored_bytes"] <= 0 or meta["user_config"]["eval_tokens"] != options.eval_tokens):
+        raise ValueError("Inconsistent validation data or BPB")
+    bindings = dict(supervised_tokens=supervised, train_dataset_signature=training_data["dataset_signature"],
+                    validation_data_fingerprint=meta["validation_data_fingerprint"],
+                    validation_scored_bytes=validation["scored_bytes"], model_config_sha256=meta["model_config_sha256"],
+                    tokenizer_sha256=meta["tokenizer"]["sha256"])
+    for key, value in bindings.items():
+        if key in row and row[key] != value:
+            raise ValueError(f"Saved trial {key} differs from checkpoint")
+    row.update(bindings)
+    policy = meta["training_policy"]
+    return (training_data, config.compute_dtype, policy["attention_backend"], policy["reset_document_positions"],
+            options.eval_tokens, validation["scored_bytes"], validation["unique_documents"], validation["max_batches"])
+
+
+def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None, *, trial_options=None, workers=1):
     from nanochat.common import get_base_dir
     from nanochat.checkpoint_manager import find_last_step, _verify_candidate_checkpoint
     plan_path = root/"plan.json"
     binding = root/"grid.json"
     identity = dict(config=config, ablation=ablation, base_dir=str(Path(get_base_dir()).resolve()))
     if resume:
-        if json.loads(binding.read_bytes()) != identity:
+        if parse_training_row(binding.read_bytes()) != identity:
             raise ValueError("Grid configuration or checkpoint root changed")
-        previous = json.loads(plan_path.read_bytes())
+        previous = parse_training_row(plan_path.read_bytes())
         if set(previous) != set(jobs):
             raise ValueError("Grid trial names changed")
         for name, command in jobs.items():
@@ -292,16 +478,13 @@ def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None):
                 return
         else:
             pending = result
-        row = json.loads(pending.read_bytes())
+        row = parse_training_row(pending.read_bytes())
         if row["tag"] != tag or Path(row["checkpoint_dir"]).resolve() != directory:
             raise ValueError("Unexpected trial checkpoint path")
         if row["checkpoint_saved"]:
             meta = _verify_candidate_checkpoint(directory, row["steps"], purpose="model")
             current = (meta["tokenizer"]["sha256"], meta["validation_data_fingerprint"],
                        meta["validation_protocol"])
-            if protocol is not None and current != protocol:
-                raise ValueError("Tokenizer or validation data changed between trials")
-            protocol = current
             schedule = meta["training_schedule"]
             if (not meta["optimization_run"]["eligible_for_full_schedule_ranking"]
                     or not meta["optimization_run"]["final_evaluation_complete"]
@@ -313,6 +496,14 @@ def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None):
             row["checkpoint_id"] = meta["checkpoint_id"]
             if meta["step"] != row["steps"]:
                 raise ValueError("Trial step does not match checkpoint")
+            if "matched_pairs" in config or "modules" in config:
+                current += _verify_matched_trial(row, meta, trial_options[name], workers)
+            if "modules" in config:
+                from scripts.research_modules import verify_module_schedule
+                current += (verify_module_schedule(row, meta, trial_options[name]),)
+            if protocol is not None and current != protocol:
+                raise ValueError("Tokenizer, data, evaluation protocol, or effective matrix decay changed between trials")
+            protocol = current
         else:
             raise ValueError("Cannot reuse an unsaved trial")
         if pending != result:

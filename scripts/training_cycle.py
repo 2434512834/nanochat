@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, _verify_candidate_checkpoint, find_last_step
-from eval.promotion import assess
+from eval.promotion import assess, assess_stage, validate_stage_promotion
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
@@ -40,6 +40,11 @@ def validate(spec):
         validate_checks(spec["context_checks"])
     stages = spec["stages"]
     modes = [s["mode"] for s in stages]
+    if "stage_promotion" in spec:
+        available = set(modes)
+        if "mid_training" in spec:
+            available.add("cpt")
+        validate_stage_promotion(spec["stage_promotion"], available)
     if modes[:2] != ["tokenizer", "base"] or modes != sorted(modes, key=ORDER.index):
         raise ValueError("Expected tokenizer, base, then ordered curriculum stages")
     if any(modes.count(m) > 1 for m in ORDER if m not in ("context", "cpt", "distill")):
@@ -114,10 +119,15 @@ def train_direct(stage, output, previous):
     args = [*stage.get("args", []), "--num-iterations", str(stage["steps"]), "--model-tag", output.name]
     if any(output.glob("meta_*.json")):
         step = find_last_step(output, purpose="model")
-        # SFT publishes its last checkpoint before the validation report. A crash
-        # in that interval requires a final-step resume, not a new parent model.
-        if step == stage["steps"] and (mode != "sft" or sft_evaluation_complete(output, step)):
-            return
+        # The last optimizer step may be saved before terminal validation.
+        if step == stage["steps"]:
+            if mode == "base":
+                meta = _verify_candidate_checkpoint(output, step, purpose="model")
+                run = meta.get("optimization_run", {})
+                if run.get("status") not in ("signal_stopped", "budget_stopped") or run.get("terminal_work_complete"):
+                    return
+            elif sft_evaluation_complete(output, step):
+                return
         if step > stage["steps"]:
             raise ValueError("Unexpected checkpoint past planned step")
         args.extend(["--resume-from-step" if mode == "base" else "--resume-step", str(step)])
@@ -163,6 +173,13 @@ def check_teacher_inputs(stages):
             raise ValueError("Unexpected Qwen4 teacher paths")
 
 
+def _best_candidate(records):
+    # Before the first chat-qualified stage the latest accepted parent is the
+    # continuation point. Monitoring scores never compete with chat candidates.
+    ranked = [record for record in records if "stage_promotion" not in record]
+    return max(ranked, key=lambda record: record["mean"]) if ranked else records[-1]
+
+
 def run_cycle(spec, run_native, evaluate, gate_rejected):
     root = Path(spec["run_dir"]).resolve()
     if isinstance(spec.get("strict_policy"), str):
@@ -196,7 +213,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             entries = pool["candidates"]
             best = read(root / "best.json")
             if (not entries or pool["policy"] != spec["strict_policy"]
-                    or best != max(entries, key=lambda entry: entry["mean"])
+                    or best != _best_candidate(entries)
                     or read(root / "promoted.json") != entries[-1]):
                 raise ValueError("Completed cycle candidate list changed")
             if view is not None and (pool.get("inventory_digest") != view["inventory_digest"]
@@ -317,9 +334,16 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 record["domain_metrics"] = checked["continual"]["history"][-1]["end"]
             if "name" in stage:
                 record["name"] = stage["name"]
-            passed = assess(gates, scores, previous)
-            record["best_scores"] = ([max(a, b) for a, b in zip(previous["best_scores"], scores)]
-                                     if previous else scores)
+            rule = spec.get("stage_promotion", {}).get(mode)
+            chat_parent = next((item for item in reversed(accepted) if "best_scores" in item), None)
+            passed = assess(gates, scores, chat_parent)
+            if rule:
+                record["chat_thresholds_passed"] = passed
+                record["stage_promotion"] = assess_stage(mode, rule, checked)
+                passed = record["stage_promotion"]["passed"]
+            else:
+                record["best_scores"] = ([max(a, b) for a, b in zip(chat_parent["best_scores"], scores)]
+                                         if chat_parent else scores)
             if matrix:
                 result_path = root / f"capabilities-{i}.json"
                 candidate = capabilities.evaluate(matrix, output, step, uid, result_path, anchor)
@@ -346,6 +370,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                     f"{Path(g['suite']).name} {score:.2%} (minimum {g['min_accuracy']:.2%})"
                     for g, score in zip(gates, scores, strict=True)
                 )
+                if rule:
+                    observed = record["stage_promotion"]["observed"]
+                    details = f"{rule['metric']} {observed:.6g} ({rule['op']} {rule['value']})"
                 raise gate_rejected(
                     f"{mode} failed evaluation. Previous promotion retained. "
                     f"{details}. See {root / f'decision-{i}.json'}"
@@ -354,7 +381,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 anchor = candidate
             previous = record
             accepted.append(record)
-            publish(root / "best.json", max(accepted, key=lambda x: x["mean"]))
+            publish(root / "best.json", _best_candidate(accepted))
             publish(root / "promoted.json", previous)
             return True
 
@@ -453,7 +480,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 audit_stage_splits([*native, repair], cases, continual_paths=policies)
 
             publish(root / "improvement.json", run(config, promotion_check=check, audit_stage=audit))
-        best = max(accepted, key=lambda x: x["mean"])
+        best = _best_candidate(accepted)
         publish(root / "best.json", best)
         if "strict_policy" in spec:
             pool = dict(policy=spec["strict_policy"], candidates=accepted, training_probes=sorted(probes))

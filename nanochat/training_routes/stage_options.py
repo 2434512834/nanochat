@@ -17,7 +17,7 @@ def parse_routes(parser, mode):
         parser.add_argument("--corpus-context", nargs=3, action="append", default=[],
                             metavar=("SPLIT", "TOKENS", "OVERLAP"),
                             help="Set a token window and masked overlap per train, validation, replay or task split")
-        parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native"), default="auto")
+        parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native", "yarn"), default="auto")
         parser.add_argument("--fim-rate", type=float, default=0.0)
         parser.add_argument("--reject-overlap-tokens", type=int, default=0)
     if mode in ("distill", "cpt", "dpo", "rlvr"):
@@ -28,6 +28,13 @@ def parse_routes(parser, mode):
                             metavar=("DIR", "STEP", "WEIGHT"))
         parser.add_argument("--kd-loss", choices=("forward", "reverse", "topk"), default="forward")
         parser.add_argument("--teacher-top-k", type=int, default=32)
+        parser.add_argument("--kd-active-only", action="store_true",
+                            help="Project teacher and student vocabulary only on supervised positions")
+    if mode in ("distill", "dpo"):
+        parser.add_argument("--online-max-tokens", type=int, default=256,
+                            help="Maximum generated tokens per attempt including the stop token")
+        parser.add_argument("--online-attempts", type=int, default=4,
+                            help="Attempt cap per KD candidate or DPO pair")
     if mode == "distill":
         parser.add_argument("--student-candidates", type=int, default=1)
         parser.add_argument("--on-policy-fraction", type=float, default=0.)
@@ -50,6 +57,12 @@ def parse_routes(parser, mode):
     parser.add_argument("--hard-candidates", type=int, default=4)
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
     args = parser.parse_args()
+    if mode in ("distill", "dpo"):
+        enabled = args.on_policy_fraction if mode == "distill" else args.online_reward
+        if not enabled and (args.online_max_tokens != 256 or args.online_attempts != 4):
+            parser.error("Online sampling limits require on-policy distillation or online DPO")
+        if args.online_max_tokens < 2 or args.online_attempts < (2 if mode == "dpo" else 1):
+            parser.error("Insufficient online generation or attempt budget")
     if (args.retention_every < 0 or not 0 <= args.max_retention_drop <= 1
             or not 0 <= args.max_loss_drift < math.inf):
         parser.error("Invalid retention limits")
@@ -64,7 +77,7 @@ def parse_routes(parser, mode):
             parser.error("extension-rope requires --extend-context-to")
         if args.extend_context_to is not None and args.max_seq_len not in (None, args.extend_context_to):
             parser.error("max-seq-len must match the extension target")
-    if mode in ("distill", "cpt") and (args.extra_teacher or args.kd_loss != "forward") and not args.teacher_dir:
+    if mode in ("distill", "cpt") and (args.extra_teacher or args.kd_loss != "forward" or args.kd_active_only) and not args.teacher_dir:
         parser.error("Selected KD objective requires --teacher-dir")
     if mode == "distill" and args.on_policy_fraction and (
             not 0 < args.on_policy_fraction <= 1 or not args.teacher_dir or args.soft_weight != 1
@@ -89,6 +102,8 @@ def stage_settings(args):
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.
     settings.pop("extra_teacher", None)
+    if not settings.get("kd_active_only"):
+        settings.pop("kd_active_only", None)
     if not settings.get("continual_config"):
         settings.pop("continual_config", None)
     if not settings.get("retention_every"):
@@ -119,7 +134,8 @@ def stage_settings(args):
         settings.pop("prefetch_groups")
     if settings.get("example_storage") == "memory":
         settings.pop("example_storage")
-    for key, default in {"attention_backend": None, "recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
+    for key, default in {"online_max_tokens": 256, "online_attempts": 4,
+                         "attention_backend": None, "recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
                          "optimizer": "adamw", "compute_dtype": "float32",
                          "parallel": "single", "data_guard": "off", "sampler": "uniform", "initial_fraction": 0.25,
                          "hard_candidates": 4, "lr_decay": "linear",

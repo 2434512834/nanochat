@@ -1,0 +1,2 @@
+{"messages":[{"role":"user","content":"用一句话提醒借阅者，本周二图书馆闭馆，周三恢复开放。"},{"role":"assistant","content":"图书馆本周二闭馆，周三恢复开放，请提前安排借阅。"}]}
+{"messages":[{"role":"user","content":"编辑来信说初审通过。只说明目前状态，不能承诺刊登。"},{"role":"assistant","content":"稿件已通过初审，是否刊登尚未确定。"}]}

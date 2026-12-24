@@ -29,6 +29,89 @@ def test_verified_teacher(tmp_path, monkeypatch):
     assert json.loads(targets.read_bytes())["response"] == "1+2=3"
 
 
+@pytest.mark.parametrize("status", ["signal_stopped", "budget_stopped"])
+def test_base_terminal_evaluation_resumes_at_final_step(tmp_path, monkeypatch, status):
+    (tmp_path / "meta_000004.json").touch()
+    run = dict(status=status, terminal_work_complete=False)
+    calls = []
+    monkeypatch.setattr(cycle, "find_last_step", lambda *a, **kw: 4)
+    monkeypatch.setattr(cycle, "_verify_candidate_checkpoint", lambda *a, **kw: dict(optimization_run=run))
+    monkeypatch.setattr(cycle, "execute", lambda module, args: calls.append((module, args[-2:])))
+    stage = dict(mode="base", steps=4)
+    cycle.train_direct(stage, tmp_path, None)
+    run.update(status="complete", terminal_work_complete=True)
+    cycle.train_direct(stage, tmp_path, None)
+    assert calls == [("base_train", ["--resume-from-step", "4"])]
+
+
+def test_base_bpb_gate_preserves_chat_monitoring_and_sft_floor(tmp_path, monkeypatch):
+    import nanochat.tokenizer
+
+    monkeypatch.setattr(nanochat.tokenizer, "get_tokenizer", make_tokenizer)
+    monkeypatch.setattr(cycle, "load_suite", lambda *a, **k: ([], "digest"))
+    monkeypatch.setattr(cycle, "audit_stage_splits", lambda *a: None)
+    monkeypatch.setattr(cycle, "execute", lambda *a: None)
+    monkeypatch.setattr(cycle, "train_direct", lambda *a: None)
+    checkpoint = dict(val_bpb=1.25, validation_details=dict(bpb=1.25, scored_bytes=256),
+                      optimization_run=dict(final_evaluation_complete=True,
+                                            eligible_for_full_schedule_ranking=True))
+    monkeypatch.setattr(cycle, "_verify_candidate_checkpoint",
+                        lambda path, *a, **kw: dict(checkpoint, checkpoint_id=str(path)))
+    spec = dict(stages=[dict(mode="tokenizer"), dict(mode="base", steps=1), dict(mode="sft", steps=1)],
+                evaluations=[dict(suite="facts", sha256="digest", min_accuracy=.6, max_drop=.02)],
+                stage_promotion={"base": dict(metric="val_bpb", op="max", value=1.25)})
+
+    def evaluate(*args):
+        path = args[-1] / "report.json"
+        cycle.publish(path, {"scoring": {"normalized": {"overall": {"accuracy": next(scores)}}}})
+        return path
+
+    def run(root):
+        return cycle.run_cycle(dict(spec, run_dir=str(root)), None, evaluate, GateRejected)
+
+    scores = iter([0., .59])
+    with pytest.raises(GateRejected, match="sft failed evaluation"):
+        run(tmp_path / "rejected")
+    parent = json.loads((tmp_path / "rejected/promoted.json").read_bytes())
+    assert parent["mode"] == "base" and parent["scores"] == [0.]
+    assert parent["chat_thresholds_passed"] is False
+    assert parent["stage_promotion"]["observed"] == 1.25
+    scores = iter([.99, .61])
+    best = run(tmp_path / "accepted")
+    assert best["mode"] == "sft" and best["best_scores"] == [.61]
+    scores = iter([1.])
+    spec["stage_promotion"]["base"]["value"] = 1.2
+    with pytest.raises(GateRejected, match="val_bpb"):
+        run(tmp_path / "high-bpb")
+    assert not (tmp_path / "high-bpb/promoted.json").exists()
+    checkpoint["optimization_run"]["final_evaluation_complete"] = False
+    scores = iter([1.])
+    with pytest.raises(ValueError, match="complete final BPB"):
+        run(tmp_path / "stale")
+
+
+def test_stage_metrics_require_valid_measurements_and_direction():
+    from eval.promotion import assess_stage, validate_stage_promotion
+
+    mid = dict(metric="validation_loss_change", op="max", value=0.)
+    indexer = dict(metric="attention_mass", op="min", value=.8)
+    validate_stage_promotion({"cpt": mid, "context": mid, "indexer": indexer}, cycle.ORDER)
+    checkpoint = dict(stage_training=dict(before={"validation": {"loss": 2.}},
+                                          after={"validation": {"loss": 1.5}}))
+    assert assess_stage("cpt", mid, checkpoint)["observed"] == -.5
+    checkpoint["stage_training"]["after"]["validation"]["loss"] = 2.1
+    assert not assess_stage("context", mid, checkpoint)["passed"]
+    assert assess_stage("indexer", indexer, {"indexer_quality": {"attention_mass": .8}})["passed"]
+    for bad in (True, float("nan"), float("inf"), None, -1.):
+        with pytest.raises(ValueError):
+            assess_stage("indexer", indexer, {"indexer_quality": {"attention_mass": bad}})
+        with pytest.raises(ValueError):
+            validate_stage_promotion({"base": dict(metric="val_bpb", op="max", value=bad)}, cycle.ORDER)
+    for mode in ("sft", "dpo", "indexer", "unknown"):
+        with pytest.raises(ValueError):
+            validate_stage_promotion({mode: mid}, cycle.ORDER)
+
+
 def test_example_plan(tmp_path):
     from scripts.stage_pipeline import read_manifest
     from scripts.stage_train import sampling_schedule

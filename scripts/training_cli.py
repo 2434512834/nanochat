@@ -176,8 +176,10 @@ def base_parser():
     parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
     parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
     parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
-    parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
-    parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+    parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default="muon",
+                        help="Transformer matrix optimizer. Embeddings, LM head and scalars always use AdamW")
+    parser.add_argument("--weight-decay", type=float, default=0.28, help="scheduled weight decay for Transformer matrices")
+    parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for Transformer matrices before batch scaling")
     parser.add_argument("--muon-ns-steps", type=int, choices=(1, 2, 3, 4, 5, 8), default=5)
     parser.add_argument("--gdn-qkv-split", choices=("whole", "projection", "head"), default="whole",
                         help="GDN QKV Muon orthogonalization boundary")
@@ -190,7 +192,8 @@ def base_parser():
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
     parser.add_argument("--residual-gate-probe-every", type=int, default=0,
-                        help="Sample four-stream read/write gates every N committed updates (0 disables)")
+                        help="Log learned residual gains, rank-local gradients and sampled weight updates "
+                             "or four-stream read/write gates every N committed updates (0 disables)")
     parser.add_argument("--residual-gate-probe-tokens", type=int, default=128,
                         help="Maximum input tokens from one row for the scheduled gate probe")
     parser.add_argument("--eval-final-only", action="store_true",

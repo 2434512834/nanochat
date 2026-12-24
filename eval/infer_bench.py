@@ -62,6 +62,13 @@ def weight_bytes(model):
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
 
+def kv_row_upper_bound(total_vram, weight_size, kv_store, context_limit):
+    """Pure recurrence has no per-token KV from which to infer a row limit."""
+    if kv_store == 0:
+        return None
+    return max(0, (total_vram - weight_size) // (kv_store * context_limit))
+
+
 def estimate_temporary_weight_bytes(model):
     """Model-based traffic estimate; these are not hardware counters."""
     compute_dtype = getattr(model, "compute_dtype", None)
@@ -355,7 +362,7 @@ def main():
     # tokens/sec ceiling at batch 1: every step must at least re-read weights + KV
     ceiling_bs1 = peak_bw / (w_bytes + kv_read) if peak_bw is not None else None
     # how many rows of full-context KV fit next to the weights
-    max_rows = max(0, int((total_vram - w_bytes) / (kv_store * context_limit)))
+    max_rows = kv_row_upper_bound(total_vram, w_bytes, kv_store, context_limit)
 
     print("=" * 100)
     print(f"Model: {args.source} {meta.get('model_tag', '')} (step {meta['step']}) | "
@@ -373,8 +380,9 @@ def main():
     print(f"KV cache: {kv_store:,} bytes/token stored | {kv_read:,} bytes read/step at context {context_mid} "
           f"(window pattern {config.window_pattern})")
     ceiling_text = "n/a" if ceiling_bs1 is None else f"{ceiling_bs1:,.0f} tok/s"
-    print(f"Theoretical decode ceiling at batch 1: {ceiling_text} | "
-          f"KV-only upper bound ~{max_rows:,} full-context rows (excludes runtime overhead)")
+    row_text = ("n/a (no per-token KV)" if max_rows is None else
+                f"~{max_rows:,} full-context rows (excludes runtime overhead)")
+    print(f"Theoretical decode ceiling at batch 1: {ceiling_text} | KV-only upper bound {row_text}")
     print("=" * 100)
 
     # Everything printed above also goes into the final JSON line for scripts
@@ -421,7 +429,10 @@ def main():
         "temperature": args.temperature,
         "mode": args.mode,
         "trials": args.trials,
-        "measurement_note": "Bandwidth traffic and utilization are model estimates, not hardware counters",
+        "measurement_note": (
+            "Bandwidth traffic and utilization are model estimates, not hardware counters. "
+            "KV estimates exclude recurrent and QSA block state. The KV-only row limit is null without token KV."
+        ),
         "timing_version": 2,
         "timing_note": (
             "Synchronized Engine wall times. Decode steps include any first-step cache replication. "

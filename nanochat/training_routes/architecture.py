@@ -1,9 +1,13 @@
 import math
 
+from .rotary import parse_position, validate_rotary
+
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
+DEFAULTS = dict(depth_init="legacy",
+                attention_output_gate=False,
+                qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
-                attention_dropout=0.0, mx_qat=False, vision_image_size=0, vision_patch_size=16,
+                attention_dropout=0.0, mx_qat=False, vision_image_size=0, vision_patch_size=16, position=None,
                 first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
@@ -24,6 +28,10 @@ def residual_options(parser):
 
 
 def architecture_options(parser):
+    parser.add_argument("--attention-output-gate", action="store_true",
+                        help="Native dense MHA/GQA sigmoid gate before output projection")
+    parser.add_argument("--depth-init", choices=("legacy", "scaled", "identity"), default="legacy",
+                        help="Initialization only, never overwrite a loaded residual coefficient.")
     parser.add_argument("--mtp-attention", action="store_true", help="Use a dedicated causal MTP decoder")
     parser.add_argument("--mx-qat", action="store_true",
                         help="Simulate MXFP4 weights and MXFP8 activations in FFN projections")
@@ -61,7 +69,9 @@ def architecture_options(parser):
     parser.add_argument("--experts", type=int, default=0)
     parser.add_argument("--expert-top-k", type=int, default=1)
     parser.add_argument("--shared-expert", action="store_true")
-    parser.add_argument("--rope-mode", choices=("native", "linear", "ntk"), default="native")
+    parser.add_argument("--position", type=parse_position,
+                        help="RoPE geometry and cache settings as a JSON object (native MHA/GQA)")
+    parser.add_argument("--rope-mode", choices=("native", "linear", "ntk", "yarn"), default="native")
     parser.add_argument("--rope-factor", type=float, default=1.0)
 
 
@@ -87,6 +97,14 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 
 def validate_extensions(c):
+    if type(c.attention_output_gate) is not bool or c.attention_output_gate and (
+            c.text_profile != "native" or c.experts or c.mx_qat or c.vision_image_size
+            or c.use_mla or c.dsa_top_k or c.qsa_budget or c.attention_variant):
+        raise ValueError("attention_output_gate requires native dense MHA/GQA")
+    if c.depth_init not in ("legacy", "scaled", "identity"):
+        raise ValueError("unknown depth_init")
+    if c.depth_init != "legacy" and c.text_profile != "native":
+        raise ValueError("depth_init is only defined for native residuals")
     if type(c.mtp_attention) is not bool:
         raise ValueError("mtp_attention must be boolean")
     if type(c.mx_qat) is not bool:
@@ -186,8 +204,4 @@ def validate_extensions(c):
             raise ValueError("Expert options require --experts")
     elif not 1 <= c.expert_top_k < c.experts:
         raise ValueError("Require 1 <= expert_top_k < experts")
-    if (type(c.rope_factor) not in (int, float) or not math.isfinite(c.rope_factor)
-            or c.rope_factor < 1 or c.rope_mode not in ("native", "linear", "ntk")
-            or (c.rope_mode == "native" and c.rope_factor != 1)
-            or (c.rope_mode == "ntk" and c.n_embd // c.n_head <= 2)):
-        raise ValueError("Invalid rotary scaling parameters")
+    validate_rotary(c)

@@ -7,15 +7,15 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from nanochat.attention import BUDGETED, VARIANTS
+from nanochat.ffn import FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
+from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 
 
 MODEL_CONFIG_SCHEMA_VERSION = 1
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
-FFN_ACTIVATIONS = ("relu2", "swiglu", "situ")
-ROPE_BASE = 100_000
 
 
 @dataclass
@@ -75,7 +75,13 @@ class GPTConfig:
     mx_qat: bool = False
     vision_image_size: int = 0
     vision_patch_size: int = 16
+    position: RoPEConfig | None = None
+    depth_init: str = "legacy"
+    attention_output_gate: bool = False
 
+    def __post_init__(self):
+        if isinstance(self.position, dict):
+            self.position = RoPEConfig.from_dict(self.position)
 
     @property
     def attention_head_dim(self):
@@ -131,7 +137,7 @@ def validate_model_config(config):
     if variant is not None:
         if variant not in VARIANTS or config.use_mla or config.qsa_budget is not None or config.dsa_top_k is not None:
             raise ValueError("Invalid or conflicting attention variant")
-        minimum = {"gdp": 1, "gated-dsa+indexcache": 2, "csa2": 3}.get(variant, 4)
+        minimum = {"gdn": 1, "gdp": 1, "gated-dsa+indexcache": 2, "csa2": 3}.get(variant, 4)
         if config.n_layer < minimum or config.window_pattern != "L" or config.n_head != config.n_kv_head:
             raise ValueError(f"{variant} needs >= {minimum} layers, full windows and equal configured head counts")
         if variant == "kda+gated-mla" and config.n_embd // config.n_head < 4:
@@ -160,8 +166,7 @@ def validate_model_config(config):
     long_window, short_window = attention_window_lengths(config)
     if long_window < config.sequence_len or not 1 <= short_window <= long_window:
         raise ValueError("window sizes must satisfy 1 <= short_window <= long_window and long_window >= sequence_len")
-    if config.ffn_activation not in FFN_ACTIVATIONS:
-        raise ValueError(f"Unsupported FFN activation: {config.ffn_activation!r}")
+    get_ffn_activation(config.ffn_activation)
     if config.embedding_precision not in ("A", "C") and not (
             config.embedding_precision == "B" and getattr(config, "_legacy_embedding_b", False)):
         raise ValueError("embedding_precision must be A or C")
@@ -214,6 +219,11 @@ def parse_model_config(document, *, require_digest=False):
     if not isinstance(document, dict) or not isinstance(document.get("model_config"), dict):
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
+    # Older raw configurations can spell out disabled experiment defaults.
+    for key, default in (("ffn_refine_dim", 0), ("ffn_refine_steps", 1), ("ffn_refine_activation", "silu")):
+        value = values.pop(key, default)
+        if type(value) is not type(default) or value != default:
+            raise ValueError(f"{key} requires the isolated FFN experiment")
     unknown = values.keys() - _CONFIG_FIELDS
     if unknown:
         raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")

@@ -11,6 +11,61 @@ class GateRejected(ValueError):
     """A valid candidate missed a configured threshold."""
 
 
+# Only stages before instruction tuning may use a task-specific checkpoint metric
+# in place of the development accuracy thresholds. Native gates still run first.
+_PRETRAIN_METRICS = {
+    "base": ("val_bpb", "max"),
+    "indexer": ("attention_mass", "min"),
+    "cpt": ("validation_loss_change", "max"),
+    "context": ("validation_loss_change", "max"),
+}
+
+
+def validate_stage_promotion(rules, modes):
+    if not isinstance(rules, dict) or not rules:
+        raise ValueError("stage_promotion requires a nonempty map of stage rules")
+    for mode, rule in rules.items():
+        if mode not in modes or mode not in _PRETRAIN_METRICS:
+            raise ValueError(f"Unsupported promotion stage: {mode}")
+        if (not isinstance(rule, dict) or set(rule) != {"metric", "op", "value"}
+                or (rule["metric"], rule["op"]) != _PRETRAIN_METRICS[mode]):
+            raise ValueError(f"Invalid promotion metric or direction for {mode}")
+        value = rule["value"]
+        if (type(value) not in (float, int) or not math.isfinite(value)
+                or (mode == "base" and value <= 0)
+                or (mode == "indexer" and not 0 < value <= 1)):
+            raise ValueError(f"Invalid promotion threshold for {mode}")
+
+
+def assess_stage(mode, rule, checkpoint):
+    """Read only the verified candidate, never a prior validation log or parent."""
+    def measured(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Missing or invalid {mode} measurement for {rule['metric']}")
+        return value
+
+    if mode == "base":
+        run = checkpoint.get("optimization_run") or {}
+        details = checkpoint.get("validation_details") or {}
+        observed = measured(checkpoint.get("val_bpb"))
+        if (run.get("final_evaluation_complete") is not True
+                or run.get("eligible_for_full_schedule_ranking") is not True
+                or measured(details.get("bpb")) != observed
+                or measured(details.get("scored_bytes")) == 0):
+            raise ValueError("BASE promotion requires a complete final BPB evaluation")
+    elif mode == "indexer":
+        observed = measured(checkpoint.get("indexer_quality", {}).get("attention_mass"))
+        if observed > 1:
+            raise ValueError("Invalid attention mass")
+    else:
+        training = checkpoint.get("stage_training", {})
+        before, after = [measured(training.get(point, {}).get("validation", {}).get("loss"))
+                         for point in ("before", "after")]
+        observed = after - before
+    passed = observed <= rule["value"] if rule["op"] == "max" else observed >= rule["value"]
+    return dict(rule, observed=observed, passed=passed)
+
+
 def improves(current, baseline):
     """Require a strict aggregate gain without sacrificing any domain."""
     if current["count"] != baseline["count"] or not baseline["domains"] or (
@@ -77,7 +132,7 @@ def evaluate_dev(gate, directory, step, checkpoint_id, reports, baseline=None):
 
 
 def assess(gates, scores, previous):
-    if len(scores) != len(gates) or not all(math.isfinite(v) and 0 <= v <= 1 for v in scores):
+    if len(scores) != len(gates) or not all(type(v) in (float, int) and 0 <= v <= 1 for v in scores):
         raise ValueError("Invalid development scores")
     return all(
         v >= g["min_accuracy"] and (not previous or v + g["max_drop"] >= previous.get("best_scores", previous["scores"])[i])

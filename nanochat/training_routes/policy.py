@@ -13,7 +13,7 @@ DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.
                 dynamic_retries=0, length_mode="sequence", normalize_tasks=False,
                 difficulty_start=1., max_repeat=0, joint_policy=False, task_controls="{}",
                 turn_discount=1., rollout_queue="", rollout_timeout=300., max_policy_lag=1,
-                joint_rollout_audit=False)
+                joint_rollout_audit=False, verified_bonus_only=False)
 
 
 def add_options(parser):

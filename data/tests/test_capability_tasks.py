@@ -1,11 +1,155 @@
 import hashlib
 import json
+import random
+import re
+from collections import defaultdict
 
 import pytest
 
 from data.capability_tasks import ATOMICS, COMPOSITIONS, SPLITS, UNKNOWN, generate_split, operation_result, write_dataset
 from data.verifiable_tasks import load_split
 from nanochat.fixed_eval import load_suite, scan_unseen_train_hashes, summarize_results
+
+
+def test_binding_evidence_splits_and_sft_reconstruction(tmp_path):
+    root = tmp_path / "paired"
+    original = tmp_path / "old"
+    settings = dict(train_count=12, dev_count=12, test_count=12, everyday=True, seed=7)
+    before = random.getstate()
+    assert "binding" not in write_dataset(original, **settings)
+    manifest = write_dataset(root, binding=True, **settings)
+    assert random.getstate() == before
+    assert manifest["binding"] is True
+    seen_names, seen_codes, seen_rewrites = set(), set(), set()
+    for split in SPLITS:
+        rows = load_split(root, split, for_training=split == "train")
+        path = root / f"{split}.jsonl"
+        unchanged = [line for line in path.read_bytes().splitlines(keepends=True)
+                     if not json.loads(line)["task"].startswith("binding_")]
+        assert b"".join(unchanged) == (original / path.name).read_bytes()
+        paired = [row for row in rows if row["task"].startswith("binding_")]
+        assert len(paired) == 8 * settings[f"{split}_count"]
+        names, codes, rewrites = set(), set(), set()
+        families = defaultdict(list)
+        for row in paired:
+            prompt, target = row["messages"]
+            assert prompt["role"] == "user"
+            assert target == {"role": "assistant", "content": row["answer"]}
+            evidence, query = prompt["content"].split("\n")
+            lookup = dict(re.findall(r"(..)的取件码是([0-9]{4})。", evidence))
+            links = dict(re.findall(r"(..)的包裹在(.)柜。", evidence))
+            assert len(lookup) == 2
+            assert len(links) == (2 if row["task"].startswith("binding_two_hop") else 0)
+            name, = (key for key in links or lookup if key in query)
+            assert lookup[links[name] + "柜" if links else name] == row["answer"]
+            families[row["group_id"]].append((evidence, name, query))
+            names.add(name)
+            codes.add(row["answer"])
+            if row["task"].endswith("_rewrite"):
+                rewrites.add(query.replace(name, "{}"))
+        for family in families.values():
+            assert len(family) == 4 and len({evidence for evidence, _, _ in family}) == 1
+            assert len({name for _, name, _ in family}) == 2
+            assert len({query for _, _, query in family}) == 4
+        assert rewrites and not (seen_names & names or seen_codes & codes or seen_rewrites & rewrites)
+        seen_names.update(names)
+        seen_codes.update(codes)
+        seen_rewrites.update(rewrites)
+
+    path = root / "train.jsonl"
+    tampered = load_split(root, "train")
+    tampered[-1]["messages"][-1]["content"] = tampered[-1]["answer"] = tampered[-2]["answer"]
+    payload = "".join(json.dumps(row) + "\n" for row in tampered).encode()
+    path.write_bytes(payload)
+    manifest["files"]["train"]["sha256"] = hashlib.sha256(payload).hexdigest()
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="generator and seed"):
+        load_split(root, "train", for_training=True)
+
+
+def test_binding_rejects_duplicate_manifest_and_label_keys(tmp_path):
+    root = tmp_path / "paired"
+    manifest = write_dataset(root, binding=True, train_count=3, dev_count=1, test_count=1)
+    path = root / "manifest.json"
+    path.write_text('{"binding":false,' + json.dumps(manifest)[1:])
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        load_split(root, "train", for_training=True)
+    rows = root / "train.jsonl"
+    payload = b'{"answer":"ambiguous",' + rows.read_bytes()[1:]
+    rows.write_bytes(payload)
+    manifest["files"]["train"]["sha256"] = hashlib.sha256(payload).hexdigest()
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        load_split(root, "train", for_training=True)
+
+
+def test_varying_queries_preserves_evidence_and_held_out_bytes(tmp_path):
+    options = dict(binding=True, train_count=24, dev_count=2, test_count=2)
+    fixed, varied = tmp_path / "fixed", tmp_path / "varied"
+    original = write_dataset(fixed, **options)
+    updated = write_dataset(varied, **options, varied_queries=True)
+    assert original["evaluation"] == updated["evaluation"]
+    assert all(original["files"][split] == updated["files"][split] for split in ("dev", "test"))
+    changed = 0
+    for a, b in zip(load_split(fixed, "train"), load_split(varied, "train"), strict=True):
+        if a == b:
+            continue
+        assert a["task"].startswith("binding_") and a["task"].endswith("_rewrite")
+        assert a["group_id"] == b["group_id"] and a["answer"] == b["answer"]
+        assert a["messages"][0]["content"].split("\n")[0] == b["messages"][0]["content"].split("\n")[0]
+        changed += 1
+    assert changed > 0
+    with pytest.raises(ValueError, match="require --binding"):
+        generate_split("train", 1, 42, varied_queries=True)
+
+
+def test_binding_fixed_eval_pair_metrics_and_invalid_evidence(tmp_path):
+    root = tmp_path / "paired"
+    manifest = write_dataset(root, train_count=3, dev_count=1, test_count=2, binding=True)
+    suite = root / "test-eval.jsonl"
+    cases, _ = load_suite(suite, expected_sha256=manifest["evaluation"]["test"]["sha256"])
+    assert scan_unseen_train_hashes(cases, hash_file=root / "train-hashes.txt")["exact_overlap_checked"]
+    predictions = {case["id"]: case["answer"] for case in cases}
+    paired = [case for case in cases if case.get("contrast_kind") == "binding"]
+    for case in paired:
+        predictions[case["id"]] = re.search(r"[0-9]{4}", case["messages"][0]["content"])[0]
+    report = summarize_results(cases, predictions)
+    assert report["contrasts"]["all_correct"] == 2  # Only the grounding groups pass.
+    assert len(report["binding"]) == 4
+    for domain, stats in report["binding"].items():
+        assert report["by_domain"][domain]["accuracy"] == 0.5
+        assert stats == dict(pairs=2, both_correct=0, both_accuracy=0, distractor_errors=2,
+                             distractor_rate=0.5, mixed_digits=0)
+
+    first, second = paired[:2]
+    predictions = {case["id"]: case["answer"] for case in (first, second)}
+    generations = {key: dict(completion=value, finish_reason="eos", generated_tokens=5,
+                             visible_output_tokens=4, tool_tokens=0, tool_call_count=0,
+                             tool_success_count=0, tool_failure_count=0, repeated_3gram_ratio=0.,
+                             replacement_character_count=0) for key, value in predictions.items()}
+    for reason in ("length", "bos", "eos"):
+        generations[second["id"]]["finish_reason"] = reason
+        result = summarize_results([first, second], predictions, generation_info=generations)
+        stats = result["binding"][first["domain"]]
+        assert stats["both_correct"] == 1
+        assert stats["both_correct_eos"] == int(reason == "eos")
+
+    first["messages"][0]["content"] = "篡改证据。" + first["messages"][0]["content"]
+    payload = "".join(json.dumps(case) + "\n" for case in (first, second)).encode()
+    suite.write_bytes(payload)
+    with pytest.raises(ValueError, match="shared evidence"):
+        load_suite(suite, expected_sha256=hashlib.sha256(payload).hexdigest())
+
+
+def test_binding_mixed_digits_and_leading_zeros():
+    _, cases = generate_split("dev", 1, 7, binding=True)
+    pair = [case for case in cases if case["domain"] == "binding_direct"]
+    first, second = pair
+    first["answer"], second["answer"] = "0479", "4803"
+    for prediction, mixed in (("4879", 1), ("479", 0), ("0479 ", 0), ("9999", 0)):
+        report = summarize_results(pair, {first["id"]: prediction, second["id"]: "4803"})
+        assert report["binding"]["binding_direct"]["mixed_digits"] == mixed
+        assert report["overall"]["correct"] == 1
 
 
 def test_everyday_training_and_structured_eval(tmp_path):

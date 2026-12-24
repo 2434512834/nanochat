@@ -1,6 +1,8 @@
+# Bash reads these files directly from Windows checkouts mounted in WSL.
+*.sh text eol=lf
+
 # The research branch binds byte hashes for source snapshots and evaluation fixtures.
 advanced_llm/*.py text eol=lf
 configs/advanced_llm/*.json text eol=lf
 tests/test_advanced*.py text eol=lf
-runs/advanced_llm.sh text eol=lf
 research/advanced_llm/** text eol=lf

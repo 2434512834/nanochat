@@ -3,6 +3,7 @@ import torch
 from nanochat.stage_objectives import completion_logps
 from .distillation import kd_loss
 from .preference import preference_loss
+from .teachers import TeacherMixture, project_positions
 
 
 def make_objective(mode, model, reference, args, device):
@@ -31,9 +32,24 @@ def make_objective(mode, model, reference, args, device):
         else:
             x, y = prepared[0]
         if reference is not None:
-            with torch.no_grad():
-                teacher_logits = reference(x)
-            return kd_loss(model(x), teacher_logits, y, args), None
+            positions = None
+            if getattr(args, "kd_active_only", False):
+                # The stage loader preserves the host labels. Avoid CUDA nonzero
+                # and its data-dependent synchronization in the projection path.
+                active = [i for i, token in enumerate(targets) if token != -100]
+                if not active:
+                    raise ValueError("KD example has no supervised targets")
+                positions = torch.tensor(active, dtype=torch.long, device=x.device)
+                y = y.flatten().index_select(0, positions)
+            teacher_logits = None
+            if args.soft_weight:
+                with torch.no_grad():
+                    if isinstance(reference, TeacherMixture):
+                        teacher_logits = reference(x, positions=positions)
+                    else:
+                        teacher_logits = project_positions(reference, x, positions)
+            logits = project_positions(model, x, positions)
+            return kd_loss(logits, teacher_logits, y, args, preselected=positions is not None), None
         # GPT's native supervised loss uses -1 for ignored targets.
         return model(x, y.masked_fill(y == -100, -1)), None
     return objective

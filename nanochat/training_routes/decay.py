@@ -8,7 +8,7 @@ def base_optimizer_lineage(source):
     if "optimizer_group_initial_lrs" not in source:
         return {}  # legacy or independent CPT
     fields = ("optimizer_group_initial_lrs", "optimizer_lr_policy", "base_lr_scale")
-    options = ("matrix_lr", "embedding_lr", "unembedding_lr", "scalar_lr",
+    options = ("matrix_optimizer", "matrix_lr", "embedding_lr", "unembedding_lr", "scalar_lr",
                "muon_ns_steps", "gdn_qkv_split")
     lineage = {k: source[k] for k in fields if k in source}
     lineage["user_config"] = {k: v for k, v in source.get("user_config", {}).items() if k in options}
@@ -16,20 +16,38 @@ def base_optimizer_lineage(source):
     return {"base_optimizer": lineage}
 
 
-def safe_muon_decay(groups, scaled, reference, max_multiplier, *, resume=False):
+def is_matrix_group(group):
+    # Original Muon checkpoints predate the AdamW matrix role.
+    return group["kind"] == "muon" or group.get("matrix", False)
+
+
+def safe_matrix_decay(groups, scaled, reference, max_multiplier, *, resume=False):
     """Preserve normal schedules. Never extrapolate a short run into a sign flip."""
-    max_lr = max((group["initial_lr"] * math.sqrt(max(1.0, p.shape[0] / p.shape[1]))
-                  for group in groups if group["kind"] == "muon"
-                  for p in group["params"][:1]), default=0.0) * max_multiplier
+    max_lr = 0.0
+    for group in groups:
+        if not is_matrix_group(group):
+            continue
+        lr = group["initial_lr"]
+        if group["kind"] == "muon":
+            rows, columns = group["params"][0].shape
+            lr *= math.sqrt(max(1.0, rows / columns))
+        if not math.isfinite(lr) or lr < 0:
+            raise ValueError("Invalid matrix learning rate")
+        max_lr = max(max_lr, lr)
+    max_lr *= max_multiplier
     if not math.isfinite(max_lr) or not math.isfinite(scaled) or scaled < 0:
-        raise ValueError("Invalid peak Muon learning rate or weight decay")
+        raise ValueError("Invalid peak matrix learning rate or weight decay")
     if max_lr * scaled < 1:
         return scaled
     if not resume and math.isfinite(reference) and 0 <= reference < scaled and max_lr * reference < 1:
         # Keep batch scaling, omit D_ref/D when the requested horizon is too short.
         return reference
-    raise ValueError("Unsafe Muon schedule: peak effective lr * weight_decay >= 1. "
+    raise ValueError("Unsafe Muon or AdamW matrix schedule: peak effective lr * weight_decay >= 1. "
                      "Start a new run with lower decay or a longer schedule.")
+
+
+# Preserve existing callers of the Muon-only helper.
+safe_muon_decay = safe_matrix_decay
 
 
 def base_lr_multiplier(step, steps, warmup_steps, warmdown_ratio, final_lr_frac, decay, *, legacy=False):

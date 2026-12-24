@@ -1,0 +1,53 @@
+{
+  "seeds": [42, 137, 2026],
+  "base": {
+    "dataset-path": "data/base",
+    "model-type": "dense",
+    "text-profile": "native",
+    "depth": 6,
+    "aspect-ratio": 128,
+    "head-dim": 64,
+    "attention": "gqa-2",
+    "attention-backend": "sdpa",
+    "max-seq-len": 2048,
+    "window-pattern": "L",
+    "independent-documents": true,
+    "reset-document-positions": true,
+    "ngram-buckets": 0,
+    "ffn-activation": "relu2",
+    "ffn-hidden-dim": 3072,
+    "ffn-align": 128,
+    "residual-mode": "standard",
+    "residual-span": 0,
+    "compute-dtype": "bfloat16",
+    "embedding-precision": "C",
+    "cuda-graph": "off",
+    "compile-projection": "off",
+    "compile-rmsnorm": "off",
+    "fused-ce": "off",
+    "total-batch-size": 8192,
+    "device-batch-size": 1,
+    "num-iterations": 1000,
+    "warmup-steps": 40,
+    "weight-decay": 0.0,
+    "eval-every": 100,
+    "eval-tokens": 131072,
+    "core-metric-every": -1,
+    "sample-every": -1,
+    "save-every": -1
+  },
+  "variants": {
+    "B_swiglu": {"ffn-activation": "swiglu", "ffn-hidden-dim": 2048},
+    "C_relu2_gate": {"ffn-hidden-dim": 2688, "residual-mode": "learned"},
+    "D_swiglu_gate": {"ffn-activation": "swiglu", "ffn-hidden-dim": 1792, "residual-mode": "learned"},
+    "E_swiglu_add_gate": {"ffn-activation": "swiglu", "ffn-hidden-dim": 2048, "residual-mode": "learned"},
+    "F_swiglu_wider": {"ffn-activation": "swiglu", "ffn-hidden-dim": 2304}
+  },
+  "matched_pairs": {
+    "E_minus_F": ["E_swiglu_add_gate", "F_swiglu_wider"],
+    "D_minus_B": ["D_swiglu_gate", "B_swiglu"],
+    "C_minus_A": ["C_relu2_gate", "baseline"],
+    "B_minus_A": ["B_swiglu", "baseline"],
+    "D_minus_C": ["D_swiglu_gate", "C_relu2_gate"]
+  }
+}

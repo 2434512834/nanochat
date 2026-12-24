@@ -49,7 +49,7 @@ def resolve_depth(enabled, depth, *, explicit=False, resume=False):
 
 
 def freeze_auxiliary_decoder(model, optimizer):
-    """Remove the dedicated MTP decoder from a primary-only Muon update.
+    """Remove the dedicated MTP decoder from a primary-only update.
 
     setup_optimizer appends the decoder last in each matrix bucket. Trim the
     matching moment rows after importing Base state, before loading SFT state.
@@ -64,6 +64,15 @@ def freeze_auxiliary_decoder(model, optimizer):
         kept = [p for p in params if p not in frozen]
         if len(kept) == len(params):
             active.append(group)
+            continue
+        if group["kind"] == "adamw" and group.get("matrix"):
+            # AdamW stores moments by parameter, with no stacked rows to trim.
+            for param in params:
+                if param in frozen:
+                    optimizer.state.pop(param, None)
+            if kept:
+                group["params"] = kept
+                active.append(group)
             continue
         if group["kind"] != "muon" or any(p in frozen for p in params[:len(kept)]):
             raise ValueError("Unexpected MTP parameter layout")

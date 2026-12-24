@@ -547,6 +547,8 @@ class MuonAdamW(torch.optim.Optimizer):
         for index, (current_group, saved_group) in enumerate(zip(self.param_groups, saved_groups)):
             if current_group["kind"] != saved_group.get("kind"):
                 raise ValueError("Optimizer parameter group kind does not match checkpoint")
+            if current_group.get("matrix", False) is not saved_group.get("matrix", False):
+                raise ValueError("Optimizer matrix group role does not match checkpoint")
             if error := _coefficient_error(saved_group):
                 raise ValueError(f"Invalid optimizer checkpoint group {index}: {error}")
             if current_group["kind"] == "muon":

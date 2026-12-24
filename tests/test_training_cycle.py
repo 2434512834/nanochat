@@ -27,8 +27,8 @@ def test_regression():
     assert assess(gate, [.8], {"scores": [.8]})
 
 
-@pytest.mark.parametrize("indexer", [False, True])
-def test_cycle_cpu(tmp_path, monkeypatch, indexer):
+@pytest.mark.parametrize("indexer,stage_metrics", [(False, False), (True, False), (True, True)])
+def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
     from test_base_signal_resume import _write_shard
     monkeypatch.setenv("NANOCHAT_DTYPE", "float32")
     monkeypatch.setenv("TORCHDYNAMO_DISABLE", "1")
@@ -60,6 +60,12 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer):
         valid.write_text('{"text":"qrstuvwxyz"}')
         spec["stages"].append(dict(mode="indexer", steps=1, train=str(train),
                                    validation=str(valid), min_mass=.01, initial_k=4))
+    if stage_metrics:
+        spec["evaluations"][0]["min_accuracy"] = 1.
+        spec["stage_promotion"] = dict(base=dict(metric="val_bpb", op="max", value=100.),
+                                       indexer=dict(metric="attention_mass", op="min", value=.01))
+        base[base.index("--eval-every=-1")] = "--eval-every=1"
+        base[base.index("--eval-tokens=0")] = "--eval-tokens=64"
     path = tmp_path / "cycle.json"
     path.write_text(json.dumps(spec))
     best = run_pipeline(path)
@@ -72,6 +78,12 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer):
         trained = _verify_candidate_checkpoint(Path(promoted["dir"]), promoted["step"], purpose="model")
         assert trained["indexer_quality"]["attention_mass"] >= .01
         assert trained["model_config"]["ngram_buckets"] == 64
+        if stage_metrics:
+            parent = json.loads((root / "decision-1.json").read_bytes())["candidate"]
+            assert parent["stage_promotion"]["observed"] == saved["val_bpb"]
+            assert best == promoted
+            assert best["stage_promotion"]["observed"] == trained["indexer_quality"]["attention_mass"]
+            assert "best_scores" not in best
     else:
         assert best == promoted
     assert best == json.loads((root / "best.json").read_bytes())

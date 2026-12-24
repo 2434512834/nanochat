@@ -7,6 +7,13 @@ import torch
 from nanochat.checkpoint_manager import build_model, tokenizer_sha256
 
 
+def project_positions(model, inputs, positions):
+    if positions is None:
+        return model(inputs)
+    states = model(inputs, logits_mode="hidden").flatten(0, 1)
+    return model._project_logits(states.index_select(0, positions))
+
+
 class TeacherMixture:
     def __init__(self, teachers, temperature):
         self.teachers = teachers
@@ -15,10 +22,10 @@ class TeacherMixture:
         self.log_total = math.log(math.fsum(weight for _, weight in teachers))
 
     @torch.no_grad()
-    def __call__(self, inputs):
+    def __call__(self, inputs, *, positions=None):
         mixture = None
         for teacher, weight in self.teachers:
-            logits = teacher(inputs).float()
+            logits = project_positions(teacher, inputs, positions).float()
             log_p = (logits / self.temperature).log_softmax(-1) + (math.log(weight) - self.log_total)
             mixture = log_p if mixture is None else torch.logaddexp(mixture, log_p)
             del logits

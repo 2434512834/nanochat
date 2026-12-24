@@ -14,19 +14,23 @@ from scripts.chat_serve import _Worker, _handler
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
-@pytest.mark.parametrize("route", [{}, {"qsa_budget": 8, "text_profile": "qwen4", "ngram_buckets": 37},
-                                  {"attention_variant": "kda+dsa", "sparse_budget": 4}])
-def test_continuous_batch_matches_separate_requests_and_releases_slots(route):
+def _engine(route, device="cpu"):
     tokenizer = make_tokenizer()
     torch.manual_seed(59)
     config = GPTConfig(n_layer=4, n_head=4, n_kv_head=4, n_embd=32, sequence_len=32,
                        vocab_size=tokenizer.get_vocab_size(), compute_dtype="float32", **route)
     model = GPT(config).eval()
     model.init_weights()
-    model.configure_attention_backend("cpu", "sdpa")
+    model.configure_attention_backend(device, "sdpa")
     for block in model.transformer.h:
         torch.nn.init.normal_(block.attn.c_proj.weight, std=.04)
-    engine = Engine(model, tokenizer)
+    return Engine(model.to(device), tokenizer)
+
+
+@pytest.mark.parametrize("route", [{}, {"qsa_budget": 8, "text_profile": "qwen4", "ngram_buckets": 37},
+                                  {"attention_variant": "kda+dsa", "sparse_budget": 4}])
+def test_continuous_batch_matches_separate_requests_and_releases_slots(route):
+    engine = _engine(route)
     queue = ContinuousBatch(engine, 2)
     inputs = [(list(range(10, 17)), 1), ([30, 23, 12, 16, 8, 11, 12], 7),
               ([30, 8, 11, 12, 6, 13, 7, 8], 4)]
@@ -54,14 +58,76 @@ def test_continuous_batch_matches_separate_requests_and_releases_slots(route):
     assert not queue.active and not queue.pending
 
 
-def test_streaming_http_entry_point():
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("route", [{}, {"attention_variant": "gdn"}, {"use_mla": True},
+                                   {"qsa_budget": 8, "text_profile": "qwen4", "ngram_buckets": 37}])
+def test_chunked_prefill_matches_individual_generation(route, device):
+    engine = _engine(route, device)
+    queue = ContinuousBatch(engine, 3, prefill_chunk_size=2)
+    inputs = [list(range(10, 17)), [30, 23, 12, 16, 8, 11, 12], [7, 15, 30, 19]]
+    ids = [queue.submit(tokens, 4) for tokens in inputs]
+    calls = []
+    hook = engine.model.register_forward_pre_hook(
+        lambda _, args, kwargs: calls.append((tuple(args[0].shape), kwargs["logits_mode"])), with_kwargs=True)
+    try:
+        assert queue.tick() == []
+        assert calls == [((3, 2), "none")]
+        for request in queue.active.values():
+            assert request.cache.get_pos() == 2
+            assert request.generated == 0 and request.time_to_first_token == 0
+            if route.get("attention_variant") == "gdn":
+                assert request.cache.kv_layers == ()
+                assert len(request.cache.hybrid) == engine.model.config.n_layer
+            if route.get("use_mla"):
+                assert request.cache.latent
+        ready = defaultdict(list)
+        # On tick two, two partial chunks and a final chunk share the same span.
+        for tick in range(2, 8):
+            events = queue.tick()
+            if tick == 2:
+                assert [event.request_id for event in events] == ids[2:]
+            for event in events:
+                if not ready[event.request_id]:
+                    assert tick == (2 if event.request_id == ids[2] else 4)
+                ready[event.request_id].append((event.token_id, event.finish_reason))
+        assert not queue.active and not queue.pending
+        assert all(shape[1] <= 2 for shape, _ in calls)
+    finally:
+        hook.remove()
+    for request_id, tokens in zip(ids, inputs, strict=True):
+        expected = engine.generate_steps(tokens, max_tokens=4, temperature=0, enable_tools=False)
+        assert ready[request_id] == [(step.token_ids[0], step.finish_reason[0]) for step in expected]
+
+
+def test_cancel_during_prefill_releases_slot_for_pending_request():
+    engine = _engine({"attention_variant": "gdn"})
+    for size in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="prefill_chunk_size"):
+            ContinuousBatch(engine, 1, prefill_chunk_size=size)
+    queue = ContinuousBatch(engine, 1, prefill_chunk_size=1)
+    cancelled = queue.submit([10, 11, 12], 3)
+    pending = queue.submit([30, 31], 1)
+    replacement = queue.submit([40, 41], 1)
+    assert queue.tick() == []
+    assert queue.cancel(cancelled) and not queue.cancel(cancelled)
+    assert queue.cancel(pending)
+    assert queue.tick() == []
+    assert queue.active[replacement].cache.get_pos() == 1
+    event, = queue.tick()
+    assert event.request_id == replacement and event.finish_reason
+    assert not queue.active and not queue.pending
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_streaming_http_entry_point(chunk_size):
     tokenizer = make_tokenizer()
     config = small_config(tokenizer)
     config.compute_dtype, config.sequence_len = "float32", 32
     model = GPT(config).eval()
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")
-    worker = _Worker(ContinuousBatch(Engine(model, tokenizer), 2), batch_wait=0)
+    worker = _Worker(ContinuousBatch(Engine(model, tokenizer), 2, prefill_chunk_size=chunk_size), batch_wait=0)
     inference = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", 0), _handler(worker, tokenizer, 8)) as server:
         serving = Thread(target=server.serve_forever, daemon=True)

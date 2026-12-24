@@ -376,6 +376,11 @@ class Engine:
         self.tokenizer = tokenizer # needed for tool use
         self.context_policy = context_policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
 
+    def rank_replies(self, prompt, replies, **kwargs):
+        """Score explicit assistant replies including EOS, without committing to the session."""
+        from nanochat.reasoning.phrases import rank_replies
+        return rank_replies(self, prompt, replies, **kwargs)
+
     @torch.inference_mode()
     def generate_steps(self, tokens, num_samples=1, max_tokens=None, temperature=1.0,
                        top_k=None, seed=42, *, top_p=1.0, prefill_chunk_size=None, prefill_observer=None,
@@ -454,10 +459,13 @@ class Engine:
         # decode; multiple candidates only copy the prompt if they continue.
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": getattr(m, "attention_head_dim", m.n_embd // m.n_head), "num_layers": m.n_layer}
-        if hasattr(self.model, "kv_cache_layers"):
-            kv_model_kwargs["kv_layers"] = self.model.kv_cache_layers()
-        if getattr(m, "use_mla", False) or getattr(m, "dsa_mla", False):
-            kv_model_kwargs["latent"] = True
+        if hasattr(self.model, "kv_cache_options"):
+            kv_model_kwargs.update(self.model.kv_cache_options())
+        else:
+            if hasattr(self.model, "kv_cache_layers"):
+                kv_model_kwargs["kv_layers"] = self.model.kv_cache_layers()
+            if getattr(m, "use_mla", False) or getattr(m, "dsa_mla", False):
+                kv_model_kwargs["latent"] = True
         if speculative:
             if (num_samples != 1 or temperature != 0 or enable_tools or getattr(self.model, "mtp_layer", None) is None
                     or any(arg is not None for arg in (prefill_chunk_size, prefill_observer, phase_observer,

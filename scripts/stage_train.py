@@ -136,6 +136,8 @@ def main(mode):
         parser.error("Adaptive tasks require a sampling schedule")
     if mode == "rlvr":
         check_options(parser, args)
+        if args.verified_bonus_only and (not args.online_reward or args.joint_policy):
+            parser.error("--verified-bonus-only requires ordinary RLVR with --online-reward")
     args.attention_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
     if mode == "rlvr" and (args.group_size < 2 or args.reply_budget < 2 or args.rollout_workers < 1 or
                            args.prefetch_groups < 0 or args.sampler == "hard"):
@@ -539,12 +541,14 @@ def train_stage(mode, parser, args, group, resources):
         example = (dataset[queue.index(split, len(dataset), group.rank, group.size)] if queue
                    else draw(dataset, rng, args, update, objective))
         if online:
-            return sample_reply(model, tokenizer, list(example[0][0]), limit, rng, reference, ranking_weight)
+            return sample_reply(model, tokenizer, list(example[0][0]), limit, rng, reference, ranking_weight,
+                                max_tokens=args.online_max_tokens, attempts=args.online_attempts)
         if student_fraction and rng.random() < student_fraction:
             ids, _ = example[0]
             marker = tokenizer.encode_special("<|assistant_start|>")
             start = max(i for i, token in enumerate(ids) if token == marker)
-            candidates = [sample_reply(model, tokenizer, list(ids[:start+1]), limit, rng)
+            candidates = [sample_reply(model, tokenizer, list(ids[:start+1]), limit, rng,
+                                       max_tokens=args.online_max_tokens, attempts=args.online_attempts)
                           for _ in range(args.student_candidates)]
             if len(candidates) == 1:
                 return candidates[0]
@@ -694,6 +698,8 @@ def train_stage(mode, parser, args, group, resources):
                 else:
                     weights = [example_weight(example) for example in examples]
                     total_weight = group.total(sum(weights))
+                    if total_weight <= 0:
+                        raise ValueError(f"No supervised targets on update {update}")
                     # Hard/online examples must be selected with the current model.
                     if future_batches is None:
                         staged = batches(((i, pair_plan(ex)) for i, ex in enumerate(examples)), device)

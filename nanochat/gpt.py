@@ -36,8 +36,9 @@ from nanochat.attention import RECURRENT, SHARED, attention_class
 from nanochat.attention.fa2_train import packed_offsets
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
+from nanochat.ffn import get_ffn_activation
 from nanochat.model_config import (
-    FFN_ACTIVATIONS, GPTConfig as GPTConfig, ROPE_BASE, attention_window_lengths, ffn_width,
+    FFN_ACTIVATIONS as FFN_ACTIVATIONS, GPTConfig as GPTConfig, ROPE_BASE, attention_window_lengths, ffn_width,
     validate_model_config,
 )
 
@@ -45,7 +46,7 @@ from nanochat.model_config import (
 from nanochat.training_routes.recompute import recompute
 from nanochat.training_routes.chunked_loss import projected_loss
 from nanochat.training_routes.experts import SparseExperts, build_ffn
-from nanochat.training_routes.rotary import scale_frequencies
+from nanochat.training_routes.rotary import rotary_limits, scale_frequencies
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
 from nanochat.mx_quant import MXLinear
 from nanochat.vision import VisionEncoder
@@ -75,24 +76,22 @@ class MLP(nn.Module):
         hidden_dim = ffn_width(config)
         if hidden_dim < 1:
             raise ValueError("ffn_hidden_dim must be positive")
-        if config.ffn_activation not in FFN_ACTIVATIONS:
-            raise ValueError(f"Unsupported FFN activation: {config.ffn_activation!r}")
+        activation = get_ffn_activation(config.ffn_activation)
         linear = MXLinear if config.mx_qat else Linear
         self.c_fc = linear(config.n_embd, hidden_dim, bias=False)
         self.activation = config.ffn_activation
-        self.c_gate = linear(config.n_embd, hidden_dim, bias=False) if config.ffn_activation in ("swiglu", "situ") else None
+        self.activate = activation.apply
+        self.c_gate = linear(config.n_embd, hidden_dim, bias=False) if activation.gated else None
         self.c_proj = linear(hidden_dim, config.n_embd, bias=False)
 
     def forward(self, x):
         value = self.c_fc(x)
         if self.c_gate is None:
-            return self.c_proj(F.relu(value).square())
+            return self.c_proj(self.activate(value))
         return self.c_proj(self.gated_product(self.c_gate(x), value))
 
     def gated_product(self, gate, value):
-        if self.activation == "situ":
-            return (4 * (gate / 4).tanh() * gate.sigmoid()) * (25 * (value / 25).tanh())
-        return F.silu(gate) * value
+        return self.activate(gate, value)
 
 
 class Block(nn.Module):
@@ -110,8 +109,10 @@ class Block(nn.Module):
         self.mixer = DepthMixer(config, layer_idx) if config.residual_mode != "standard" else None
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
+                document_mask=None, report_router=False, *, _validated_pos=None, shared=None, evidence=None):
         kwargs = {} if shared is None else {"shared": shared}
+        if evidence is not None:
+            kwargs["evidence"] = evidence
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
         if self.attn_stream is not None:
             read, gain = self.attn_stream(x)
@@ -148,6 +149,7 @@ class Block(nn.Module):
 
 
 class GPT(ModelStats, nn.Module):
+    block_type = Block
     recompute_mode = "off"
     loss_chunk_size = 0
 
@@ -177,7 +179,7 @@ class GPT(ModelStats, nn.Module):
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
+            "h": nn.ModuleList([self.block_type(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
         self.stream_readout = StreamGate(config.n_embd, read_only=True) if config.qwen_gated_streams else None
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
@@ -208,10 +210,7 @@ class GPT(ModelStats, nn.Module):
             self.smear_lambda.requires_grad_(False)
             self.backout_lambda.requires_grad_(False)
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
-        # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
-        # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
-        # In the future we can dynamically grow the cache, for now it's fine.
-        self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute should be enough, TODO make nicer?
+        self.rotary_seq_len, _ = rotary_limits(config)
         head_dim = config.attention_head_dim
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
@@ -296,6 +295,10 @@ class GPT(ModelStats, nn.Module):
                         stream.reset_parameters()
                 if block.mixer is not None:
                     block.mixer.reset_parameters()
+                # to_empty discards the registered zero buffer. Keep the Qwen
+                # projection initializer below and initialize only the bias.
+                if isinstance(block.mlp, SparseExperts) and block.mlp.bias_rate:
+                    nn.init.zeros_(block.mlp.route_bias)
                 for module in block.mlp.modules():
                     if isinstance(module, nn.Linear):
                         nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -312,7 +315,9 @@ class GPT(ModelStats, nn.Module):
                 torch.nn.init.ones_(block.attn.query_scale)
                 torch.nn.init.ones_(block.attn.key_scale)
             for projection in block.attn.children():
-                if projection is not block.attn.c_proj:
+                if self.config.attention_output_gate and projection is block.attn.output_gate:
+                    nn.init.zeros_(projection.weight)
+                elif projection is not block.attn.c_proj:
                     bound = (3 / projection.in_features) ** 0.5
                     torch.nn.init.uniform_(projection.weight, -bound, bound)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
@@ -353,7 +358,16 @@ class GPT(ModelStats, nn.Module):
         for i in range(n_layer):
             self.x0_lambdas.data[i] = 0.20 - (0.15 * i / max(n_layer - 1, 1))
 
-        # Smear/backout scalars and smear gate must be explicitly initialized 
+        if self.config.depth_init == "identity":
+            self.resid_lambdas.fill_(1.0)
+            self.x0_lambdas.zero_()
+        elif self.config.depth_init == "scaled" and n_layer > 6:
+            # Conservative hypothesis for deeper stacks, anchored at six layers.
+            scale = 6.0 / n_layer
+            self.resid_lambdas.sub_(1.0).mul_(scale).add_(1.0)
+            self.x0_lambdas.mul_(scale)
+
+        # Smear/backout scalars and smear gate must be explicitly initialized
         torch.nn.init.zeros_(self.smear_lambda)
         torch.nn.init.constant_(self.backout_lambda, 0.2)
         torch.nn.init.uniform_(self.smear_gate.weight, 0.0, 0.02)
@@ -373,12 +387,34 @@ class GPT(ModelStats, nn.Module):
         head_dim = self.config.attention_head_dim
         self.cos, self.sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
 
+    @property
+    def rotary_capacity(self):
+        if self.config.position is not None:
+            return rotary_limits(self.config)[1]
+        return min(self.cos.size(1), self.sin.size(1))
+
+    def grow_rotary_cache(self, required):
+        if type(required) is not int or required < 1 or required > self.rotary_capacity:
+            raise ValueError(f"RoPE length {required} exceeds configured limit {self.rotary_capacity}")
+        if required <= self.cos.size(1):
+            return
+        if self.config.position is None or not self.config.position.dynamic_cache:
+            raise ValueError("A static RoPE cache cannot grow")
+        # A later training forward can save these tensors for backward, even
+        # when the first request for a longer prefix came from inference.
+        size = min(self.rotary_capacity, max(required, 2 * self.cos.size(1)))
+        with torch.inference_mode(False), torch.no_grad():
+            cos, sin = self._precompute_rotary_embeddings(size, self.config.attention_head_dim)
+        self.cos, self.sin = cos, sin
+        self.rotary_seq_len = size
+
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None):
-        # TODO: bump base theta more? e.g. 100K is more common more recently
         # autodetect the device from model embeddings
         if device is None:
             device = self.transformer.wte.weight.device
-        # stride the channels
+        if self.config.position is not None:
+            base = self.config.position.base
+            head_dim = int(head_dim * self.config.position.partial_rotary_factor)
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
         if self.config.text_profile == "qwen4":
             base = 10_000_000
@@ -427,7 +463,14 @@ class GPT(ModelStats, nn.Module):
 
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
                         weight_decay=0.0, scalar_lr=0.5, *, adamw_weight_decay=None,
-                        gdn_qkv_split="whole", muon_ns_steps=5):
+                        gdn_qkv_split="whole", muon_ns_steps=5, matrix_optimizer="muon"):
+        if matrix_optimizer not in ("muon", "adamw"):
+            raise ValueError("Expected matrix_optimizer to be muon or adamw")
+        if matrix_optimizer == "adamw":
+            if gdn_qkv_split != "whole" or muon_ns_steps != 5:
+                raise ValueError("GDN QKV splits and custom Muon NS steps require --matrix-optimizer=muon")
+            if getattr(self, "expert_parallel", False):
+                raise ValueError("Expert parallelism requires --matrix-optimizer=muon")
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
@@ -488,6 +531,14 @@ class GPT(ModelStats, nn.Module):
         for p in matrix_params:
             buckets.setdefault((p.shape, rows.get(p, 0)), []).append(p)
         for (_, block_rows), group_params in sorted(buckets.items()):
+            if matrix_optimizer == "adamw":
+                # Preserve bucket order and BASE matrix schedules across optimizer arms.
+                param_groups.append(dict(
+                    kind="adamw", matrix=True, params=group_params, lr=matrix_lr,
+                    betas=(0.9, 0.95), eps=1e-8,
+                    weight_decay=weight_decay if adamw_weight_decay is None else adamw_weight_decay,
+                ))
+                continue
             param_groups.append(dict(
                 kind='muon', params=group_params, lr=matrix_lr,
                 block_rows=block_rows,
@@ -564,6 +615,9 @@ class GPT(ModelStats, nn.Module):
             return None
         return sparse_path(states, targets)
 
+    def kv_cache_options(self):
+        return dict(kv_layers=self.kv_cache_layers(), latent=self.config.use_mla or self.config.dsa_mla)
+
     def kv_cache_layers(self):
         """Delta recurrence keeps its own state instead of token KV history."""
         return tuple(i for i, block in enumerate(self.transformer.h)
@@ -573,8 +627,11 @@ class GPT(ModelStats, nn.Module):
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
-                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None):
+                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None, _evidence=None):
         B, T = idx.size()
+        if _evidence is not None and (not self.training or targets is None or kv_cache is not None
+                                      or self.recompute_mode != "off"):
+            raise ValueError("Evidence requires supervised training without KV or recomputation")
         if logits_mode not in ('all', 'last', 'none', 'hidden'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
         if logits_mode != 'all' and targets is not None:
@@ -651,7 +708,9 @@ class GPT(ModelStats, nn.Module):
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
         if T0 + T > self.cos.size(1):
-            raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
+            if self.config.position is None:
+                raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
+            self.grow_rotary_cache(T0 + T)
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
         document_masks = {}
         if document_ids is not None:
@@ -749,7 +808,8 @@ class GPT(ModelStats, nn.Module):
             else:
                 x = block(x, cos_sin, window_size, kv_cache, attention_backend,
                           document_masks.get(window_size), report_router,
-                          _validated_pos=T0 if kv_cache is not None else None, shared=shared)
+                          _validated_pos=T0 if kv_cache is not None else None, shared=shared,
+                          evidence=_evidence.get(i) if _evidence is not None else None)
             if report_router:
                 x, balance, z_loss = x
                 penalties = penalties + router_balance * balance + router_z_loss * z_loss

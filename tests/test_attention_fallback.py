@@ -32,6 +32,22 @@ def require_cuda_backend(name, dtype, head_dim):
         pytest.skip(str(exc))
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_cpu_bf16_sdpa_rounds_after_attention(packed):
+    generator = torch.Generator().manual_seed(21)
+    inputs = [torch.randn(2, 29, 4, 8, generator=generator).bfloat16().requires_grad_() for _ in range(3)]
+    reference = [x.detach().float().requires_grad_() for x in inputs]
+    docs = (torch.arange(29) >= 5).long().expand(2, -1) if packed else None
+    kwargs = dict(causal=True, document_ids=docs, backend=fa_module.SDPA)
+    actual = flash_attn.flash_attn_func(*inputs, **kwargs)
+    expected = flash_attn.flash_attn_func(*reference, **kwargs)
+    torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+    actual.float().sum().backward()
+    expected.sum().backward()
+    for x, ref in zip(inputs, reference):
+        torch.testing.assert_close(x.grad, ref.grad.bfloat16(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("left", [-1, 0, 4])
 def test_blocked_document_attention_matches_dense(monkeypatch, left):
     ids = torch.tensor([[1, 1, 1, 2, 2, 1, 1, 1, 1, 1], [0] * 10])
@@ -812,6 +828,17 @@ def test_unsupported_dtype_rejects_explicit_fa2(mock_flash_loaders):
     _, calls = mock_flash_loaders
     with pytest.raises(RuntimeError, match="(?i)fa2"):
         resolve_attention_backend("cuda:0", torch.float32, 128, requested="fa2")
+    assert calls == []
+
+
+@pytest.mark.parametrize("dtype,head_dim,reason", [
+    (torch.float16, 128, "unsupported dtype"),
+    (torch.bfloat16, 130, "divisible by 8"),
+])
+def test_fa3_rejects_unsupported_inputs_before_loading(mock_flash_loaders, dtype, head_dim, reason):
+    _, calls = mock_flash_loaders
+    with pytest.raises(RuntimeError, match=reason):
+        resolve_attention_backend("cuda:0", dtype, head_dim, requested="fa3")
     assert calls == []
 
 

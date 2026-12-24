@@ -2,35 +2,96 @@
 import argparse
 from collections import Counter
 import json
+import math
 from pathlib import Path
+import re
 
-from nanochat.reasoning.scaling import Policy, decoder, search
+from nanochat.reasoning.scaling import RANKINGS, Policy, decoder, search
 from nanochat.reasoning.tasks import accepted, read_tasks
+
+
+def _reward_scorer(policy, model, tok, metadata, prompts, device):
+    """Reuse the exact supervised reward readout, without passing task labels."""
+    import torch
+    from nanochat.checkpoint_manager import build_model
+    from nanochat.training_routes.admission import prompt_key
+    from scripts.reward_train import feature, load_head
+
+    if not policy.verifier_head:
+        raise ValueError("Verifier ranking requires --verifier-head")
+    if policy.verifier_dir:
+        model, tok, metadata = build_model(Path(policy.verifier_dir), policy.verifier_step, device, "eval")
+    source_id = metadata["checkpoint_id"]
+    head, sha, weight = load_head(policy.verifier_head, source_id, device, ("pair", "outcome"))
+    known = head.get("prompts")
+    if (not isinstance(known, list) or not known
+            or not all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) for key in known)):
+        raise ValueError("Verifier requires training and validation prompt fingerprints")
+    held = set(known)
+    if any(prompt_key(prompt).hex() in held for prompt in prompts):
+        raise ValueError("Search prompt overlaps verifier training or validation")
+    bias = head.get("bias")
+    if (weight.shape != (model.config.n_embd,) or weight.dtype != torch.float32
+            or not torch.isfinite(weight).all() or type(bias) not in (float, int) or not math.isfinite(bias)):
+        raise ValueError("Invalid verifier readout")
+
+    @torch.inference_mode()
+    def score(prompt, text, allowance):
+        ids, mask = tok.render_conversation({"messages": [
+            {"role": "user", "content": prompt}, {"role": "assistant", "content": text},
+        ]})
+        if len(ids) > min(allowance, model.config.sequence_len, model.context_policy.runtime_max_len):
+            return None, 0
+        model.context_policy.check_sequence_len(len(ids), model=model, purpose="verifier")
+        logit = feature(model, ids, mask.index(1)) @ weight + bias
+        return logit.item(), len(ids)
+
+    return score, dict(checkpoint_id=source_id, head_sha256=sha, kind=head["kind"])
 
 
 def generate_batch(source, rows, policy, device, *, explore=False, seed=42):
     import torch
     from nanochat.checkpoint_manager import build_model
 
-    model, tok, meta = build_model(Path(source["dir"]), source["step"], torch.device(device), "eval")
+    device = torch.device(device)
+    model, tok, meta = build_model(Path(source["dir"]), source["step"], device, "eval")
     if source.get("checkpoint_id", meta["checkpoint_id"]) != meta["checkpoint_id"]:
         raise ValueError("Checkpoint changed")
+    requests = [(row["prompt"], row.get("difficulty")) for row in rows]
+    scorer = verifier = None
+    if policy.ranking == "verifier":
+        scorer, verifier = _reward_scorer(policy, model, tok, meta, (p for p, _ in requests), device)
     draw = decoder(model, tok)
-    return [search(row["prompt"], draw, policy, difficulty=row.get("difficulty"),
-                   explore=explore, seed=seed + i*(policy.candidates + policy.refinements))
-            for i, row in enumerate(rows)]
+    results = []
+    for i, (prompt, difficulty) in enumerate(requests):
+        result = search(prompt, draw, policy, difficulty=difficulty, explore=explore, scorer=scorer,
+                        seed=seed + i * (policy.candidates + policy.refinements))
+        result["checkpoint_id"] = meta["checkpoint_id"]
+        result["verifier"] = verifier
+        results.append(result)
+    return results
 
 
 def evaluate(rows, predictions):
+    if not rows:
+        raise ValueError("Expected a nonempty evaluation split")
     bins = [[0, 0., 0] for _ in range(10)]
     squared = 0.
     correct = Counter()
     totals = Counter()
+    changes = Counter()
     for row, result in zip(rows, predictions, strict=True):
         domain = row.get("domain", "general")
         totals[domain] += 1
         hit = int(accepted(row, result["answer"]))
         correct[domain] += hit
+        if "first" in result:
+            before = accepted(row, result["first"])
+            changes["compared"] += 1
+            changes["first_correct"] += int(before)
+            changes["fixed"] += int(not before and hit)
+            changes["broken"] += int(before and not hit)
+            changes["abstained"] += int(result["answer"] is None)
         if result["attempts"] >= 2 and "agreement" in result:
             confidence = result["agreement"]
             bucket = bins[min(9, int(10 * confidence))]
@@ -43,8 +104,11 @@ def evaluate(rows, predictions):
                        ece=sum(abs(s-h) for _,s,h in bins)/count if count else None,
                        bins=bins)
     return dict(calibration=calibration, accuracy=sum(correct.values())/len(rows), count=len(rows),
+                correction=dict(changes),
                 domains={d:correct[d]/n for d,n in totals.items()},
                 tokens=sum(p["tokens"] for p in predictions),
+                verifier_tokens=sum(p.get("verifier_tokens", 0) for p in predictions),
+                stop_reasons=dict(Counter(p.get("stop_reason", "unknown") for p in predictions)),
                 attempts=sum(p["attempts"] for p in predictions))
 
 
@@ -63,34 +127,63 @@ def calibrate(reference, predictions):
     return adjusted
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", required=True)
     parser.add_argument("--source-step", required=True, type=int)
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     parser.add_argument("--difficulty", type=float)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--calibration", type=Path, help="Separate calibration split for --dev")
-    for key, default in vars(Policy()).items():
-        parser.add_argument("--"+key.replace("_", "-"), type=int, default=default)
+    defaults = vars(Policy())
+    for key, default in defaults.items():
+        if type(default) is int:
+            parser.add_argument("--" + key.replace("_", "-"), type=int, default=default)
+    parser.add_argument("--routing", choices=("adaptive", "fixed"), default=defaults["routing"],
+                        help="Fixed routing uses the requested attempt counts even on easy prompts")
+    parser.add_argument("--ranking", choices=RANKINGS, default=defaults["ranking"])
+    parser.add_argument("--verification", choices=("arithmetic", "off"), default=defaults["verification"])
+    parser.add_argument("--refinement-source", choices=("best", "latest"), default=defaults["refinement_source"])
+    parser.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=defaults["early_stop"])
+    parser.add_argument("--verifier-head", help="Frozen pair/outcome head from scripts.reward_train")
+    parser.add_argument("--verifier-dir", help="Optional separate backbone for the verifier head")
+    parser.add_argument("--verifier-step", type=int)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--prompt")
     group.add_argument("--dev", type=Path)
-    args = parser.parse_args()
-    policy = Policy(**{k:getattr(args,k) for k in vars(Policy())})
+    args = parser.parse_args(argv)
+    try:
+        policy = Policy(**{key: getattr(args, key) for key in defaults})
+    except ValueError as error:
+        parser.error(str(error))
+    if policy.ranking == "verifier" and not policy.verifier_head:
+        parser.error("--ranking verifier requires --verifier-head")
     rows = read_tasks(args.dev, "dev") if args.dev else [dict(prompt=args.prompt, difficulty=args.difficulty)]
     source = dict(dir=args.source_dir, step=args.source_step)
+
+    def predict(tasks):
+        prompts = [dict(prompt=row["prompt"], difficulty=args.difficulty if args.difficulty is not None
+                        else row.get("difficulty")) for row in tasks]
+        return generate_batch(source, prompts, policy, args.device, seed=args.seed)
+
     if args.calibration:
         if not args.dev:
             parser.error("--calibration requires --dev")
         from nanochat.reasoning.tasks import isolated
         calibration = read_tasks(args.calibration, "calibration")
         isolated(calibration, rows)
-        reference = evaluate(calibration, generate_batch(source, calibration, policy, args.device))
-    results = generate_batch(source, rows, policy, args.device)
+        calibrated = predict(calibration)
+        reference = evaluate(calibration, calibrated)
+    results = predict(rows)
     report = evaluate(rows, results) if args.dev else results[0]
+    report.update(policy=vars(policy), seed=args.seed, checkpoint_id=results[0]["checkpoint_id"],
+                  verifier=results[0]["verifier"])
     if args.calibration:
+        if any(calibrated[0][key] != results[0][key] for key in ("checkpoint_id", "verifier")):
+            raise ValueError("Calibration and evaluation models differ")
         report["adjusted"] = evaluate(rows, calibrate(reference, results))["calibration"]
-    print(json.dumps(report, ensure_ascii=False))
+        report["calibration_cost"] = {key: reference[key] for key in ("tokens", "verifier_tokens", "attempts")}
+    print(json.dumps(report, ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == "__main__":

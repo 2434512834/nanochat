@@ -46,6 +46,7 @@ from nanochat.supervised_loss import (
 )
 from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_flags
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
+from nanochat.training_routes.decay import is_matrix_group
 from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
@@ -262,7 +263,11 @@ if resuming and not explicit_precision:
     args.compute_dtype = precision.dtype_name
     args.strict_fp32 = precision.strict_fp32
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
+lr_source = meta if resuming else meta.get("base_optimizer", meta)
+pretrain_user_config = lr_source.get("user_config", {})
+matrix_optimizer = pretrain_user_config.get("matrix_optimizer", "muon")
 validate_runtime_signature({
+    "matrix_optimizer": matrix_optimizer,
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
     "tf32_enabled": precision.tf32_enabled,
@@ -303,8 +308,6 @@ user_config.update(vars(args))
 mark_startup_phase("model_and_checkpoint")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
-lr_source = meta if resuming else meta.get("base_optimizer", meta)
-pretrain_user_config = lr_source.get("user_config", {})
 pretrain_total_batch_size = meta.get("training_schedule", {}).get(
     "total_batch_size", meta.get("total_batch_size", pretrain_user_config.get("total_batch_size")),
 )
@@ -316,6 +319,7 @@ saved_sft_config = saved_sft_state["config"] if resuming else {}
 chat_binding = chat_resume_binding(tokenizer_sha256(tokenizer))
 if resuming:
     require_training_chat_binding(meta, "sft_resume", chat_binding["tokenizer_sha256"])
+    saved_sft_config.setdefault("matrix_optimizer", "muon")
     saved_sft_config.setdefault("sft_packing_policy", "best_fit")
     saved_sft_config.setdefault("max_empty_windows_per_update", 64)
     saved_grad_norm = saved_sft_config.setdefault("max_grad_norm", None)
@@ -459,6 +463,8 @@ if args.expert_parallel:
         parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
     partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
 orig_model = model
+if model.config.position is not None:
+    model.grow_rotary_cache(args.max_seq_len)
 configure_memory(model, args)
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
@@ -479,9 +485,11 @@ assistant_end_id = tokenizer.encode_special("<|assistant_end|>")
 # When using legacy Base checkpoints, reproduce the effective Base peak from the
 # saved batch size. Explicit SFT overrides continue to use the model-width policy.
 base_lr_scale = 1.0 if resuming else inherited_base_lr_scale(lr_source)
+user_config["matrix_optimizer"] = matrix_optimizer
 user_config["muon_ns_steps"] = pretrain_user_config.get("muon_ns_steps", 5)
 user_config["gdn_qkv_split"] = pretrain_user_config.get("gdn_qkv_split", "whole")
 optimizer = model.setup_optimizer(
+    matrix_optimizer=matrix_optimizer,
     muon_ns_steps=user_config["muon_ns_steps"],
     gdn_qkv_split=user_config["gdn_qkv_split"],
     unembedding_lr=args.unembedding_lr * (1.0 if cli_supplied("unembedding_lr") else base_lr_scale),
@@ -509,7 +517,7 @@ if base_group_lrs is not None:
     if cli_supplied("embedding_lr"):
         explicit_params.add(id(orig_model.transformer.wte.weight))
     for group, peak_lr in zip(optimizer.param_groups, base_group_lrs):
-        if (group["kind"] == "muon" and cli_supplied("matrix_lr")
+        if (is_matrix_group(group) and cli_supplied("matrix_lr")
                 or any(id(param) in explicit_params for param in group["params"])):
             continue
         group["lr"] = peak_lr
@@ -806,6 +814,7 @@ resume_config = {
     )
 }
 resume_config["world_size"] = ddp_world_size
+resume_config["matrix_optimizer"] = matrix_optimizer
 resume_config["loss_policy"] = loss_policy
 resume_config["sampling_recipe_sha256"] = sampling_recipe_sha256
 resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256

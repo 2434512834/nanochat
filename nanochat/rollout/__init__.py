@@ -75,7 +75,9 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
         def finish(seq, raw, issue="", bonus=0.):
             if audit:
                 return seq, raw, tuple(lengths), issue, bonus
-            if not bonus:
+            # In strict mode only independently verified successes may
+            # receive a learned bonus. Joint control consumes raw components.
+            if not bonus or (getattr(args, "verified_bonus_only", False) and raw != 1):
                 return seq, raw
             return seq, raw + bonus if raw == 1 else min(.999, raw + bonus)
 
@@ -86,8 +88,6 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
         session = Session(env) if interactive else None
         remaining = getattr(args, "episode_budget", 0) or limit
         for turn in range(turns):
-            if remaining <= 0:
-                return finish(seq, 0., "budget")
             reply = []
             for token in model.generate(prefix, min(remaining, args.reply_budget, limit-len(prefix)),
                                         temperature=0. if evaluate else 1., seed=(seed+turn) % 2**31):
@@ -120,6 +120,11 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
                 return finish(seq, reward, issue, bonus)
             elif not valid or text != steps[turn]["action"].strip():
                 return finish(seq, 0., issue)
+            # Terminal actions above can succeed on the last allowed token.
+            # For unfinished episodes, stop before extending the labels shared
+            # with seq. No observation will be consumed without another turn.
+            if remaining <= 0:
+                return finish(seq, 0., "budget")
             history = prefix + reply
             prefix = tok.render_next_turn(observation if interactive else steps[turn]["observation"],
                                           history_tokens=history)

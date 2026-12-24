@@ -10,8 +10,11 @@ _INTEGER = r"[+-]?[0-9]{1,18}"
 _SYMBOLS = {"+": "addition", "-": "subtraction", "*": "multiplication",
             "×": "multiplication", "/": "division", "÷": "division"}
 _WORDS = {"加上": "addition", "减去": "subtraction", "乘以": "multiplication", "除以": "division"}
+_SPOKEN = {**_WORDS, "加": "addition", "减": "subtraction", "乘": "multiplication"}
 _EXPRESSION = rf"({_INTEGER})\s*([+*×/÷-])\s*({_INTEGER})"
 _SIMPLE = re.compile(rf"(?:请?计算\s*)?{_EXPRESSION}\s*(?:[。?]|=\s*\??)?")
+_CHINESE = re.compile(rf"(?:请?计算\s*)?({_INTEGER})\s*({'|'.join(_SPOKEN)})\s*({_INTEGER})\s*[。?]?")
+_FORMAT = re.compile(r"\s*,\s*只输出(?:数字|整数)\s*。?$")
 _OPERAND = rf"(?:{_INTEGER}|\(负[0-9]{{1,18}}\))"
 _CORPUS = re.compile(rf"请计算\s*({_OPERAND})\s*({'|'.join(_WORDS)})\s*({_OPERAND})\s*\({_EXPRESSION}\)\s*。?")
 _ANSWER = re.compile(r"[+-]?[0-9]{1,37}")
@@ -23,10 +26,14 @@ def _normalize(text):
 
 def arithmetic_goal(prompt):
     """Extract operands from the whole user prompt, without evaluating arbitrary input."""
-    text = _normalize(prompt)
+    text = _FORMAT.sub("", _normalize(prompt))
     simple = _SIMPLE.fullmatch(text)
     if simple:
         left, symbol, right = simple.groups()
+        operation = _SYMBOLS[symbol]
+    elif chinese := _CHINESE.fullmatch(text):
+        left, wording, right = chinese.groups()
+        operation = _SPOKEN[wording]
     else:
         corpus = _CORPUS.fullmatch(text)
         if not corpus:
@@ -40,7 +47,8 @@ def arithmetic_goal(prompt):
             _SYMBOLS[symbol], int(left), int(right)
         ):
             return None
-    goal = (_SYMBOLS[symbol], int(left), int(right))
+        operation = _SYMBOLS[symbol]
+    goal = (operation, int(left), int(right))
     if goal[0] == "division" and (goal[2] == 0 or goal[1] % goal[2]):
         return None
     return goal

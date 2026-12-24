@@ -1,6 +1,7 @@
 """Attention experiments share the same training and cached decoding selection."""
 
 VENDORS = {
+    "gdn": "Gated DeltaNet (recurrent only)",
     "gdn+qsa": "Alibaba Qwen4",
     "dsa": "DeepSeek / Z.ai GLM-5.3",
     "gated-dsa+indexcache": "Tencent Hy4 Preview",
@@ -11,7 +12,7 @@ VENDORS = {
     "csa2": "DeepSeek V4.1 Flash",
 }
 VARIANTS = tuple(k for k in VENDORS if k not in ("dsa", "gdn+qsa"))
-RECURRENT = ("kda+dsa", "kda+gated-mla", "gdp", "gdp+sparse-mqa")
+RECURRENT = ("gdn", "kda+dsa", "kda+gated-mla", "gdp", "gdp+sparse-mqa")
 SHARED = ("csa2", "gated-dsa+indexcache")
 BUDGETED = (*SHARED, "kda+dsa", "gdp+sparse-mqa")
 
@@ -27,6 +28,8 @@ def attention_class(config, layer_idx):
     from .csa2 import CompressedSparseAttention
 
     variant = config.attention_variant
+    if variant == "gdn":
+        return GatedDeltaNet
     if variant == "csa2":
         return CompressedSparseAttention
     if variant == "gated-dsa+indexcache":

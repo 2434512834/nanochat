@@ -5,13 +5,17 @@ from scripts.reward_train import feature
 
 
 @torch.no_grad()
-def sample_reply(model, tok, prefix, limit, rng, reference=None, weight=None):
+def sample_reply(model, tok, prefix, limit, rng, reference=None, weight=None, *,
+                 max_tokens=256, attempts=4):
+    budget = min(max_tokens, limit - len(prefix))
+    if budget < 2 or attempts < (2 if reference is not None else 1):
+        raise ValueError("Insufficient online sampling budget for a terminated response or pair")
     stop = tok.encode_special("<|assistant_end|>")
     specials = {tok.encode_special(s) for s in tok.get_special_tokens()}
     choices = {}
-    for _ in range(4):
+    for _ in range(attempts):
         reply = []
-        for token in model.generate(prefix, min(256, limit - len(prefix)), temperature=0.9,
+        for token in model.generate(prefix, budget, temperature=0.9,
                                     seed=rng.randrange(2**31)):
             if token == stop:
                 text = tok.decode(reply).strip()

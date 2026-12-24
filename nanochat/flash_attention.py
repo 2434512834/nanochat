@@ -1,6 +1,6 @@
 """Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
 import os
-from nanochat.offline import configure_offline_environment, offline_enabled
+from nanochat.offline import configure_offline_environment, fa3_repository, fa3_selector, offline_enabled
 
 configure_offline_environment()
 
@@ -55,9 +55,9 @@ def _load_flash_attention_3(device):
         "1", "true", "yes", "on",
     }
 
-    def load(repo_id):
+    def load(repo_id, selector):
         try:
-            package = get_kernel(repo_id)
+            package = get_kernel(repo_id, **selector)
             interface = getattr(package, "flash_attn_interface", None)
             if interface is not None:
                 return interface
@@ -73,16 +73,12 @@ def _load_flash_attention_3(device):
             raise
 
     with torch.cuda.device(device):
-        major, _ = torch.cuda.get_device_capability(device)
-        if major == 9:
-            return load("varunneal/flash-attention-3")
-        hf_kernel = "kernels-community/flash-attn3"
-        if local_only:
-            # This installed kernels version implements has_kernel through the
-            # Hub API, which cannot answer from cache in offline mode.
-            return load(hf_kernel)
-        if has_kernel(hf_kernel):
-            return load(hf_kernel)
+        capability = torch.cuda.get_device_capability(device)
+        repo_id = fa3_repository(capability)
+        selector = fa3_selector(repo_id)
+        # has_kernel contacts the Hub even when only cached weights are allowed.
+        if local_only or capability[0] == 9 or has_kernel(repo_id, **selector):
+            return load(repo_id, selector)
     return None
 
 
@@ -155,8 +151,7 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
             report["kernel_module"] = getattr(implementation, "__name__", None)
             report["kernel_version"] = getattr(implementation, "__version__", None)
             if backend == "fa3":
-                report["kernel_repo"] = ("varunneal/flash-attention-3" if capability[0] == 9
-                                         else "kernels-community/flash-attn3")
+                report["kernel_repo"] = fa3_repository(capability)
     except Exception as error:
         reason = _cuda_failure_reason(error, "内核不可用")
         raise RuntimeError(
@@ -311,12 +306,22 @@ def _document_block(q, k, v, positions, segments, start, end, left, dropout_p=0.
     )
 
 
+def _cpu_bf16(q, k, v):
+    # CPU fused BF16 SDPA can round identical document-local Q/K/V differently
+    # for an explicit packed mask and an implicit causal mask. Keep the stored
+    # KV cache in its original dtype and round only after the attention kernel.
+    return q.device.type == "cpu" and q.dtype == k.dtype == v.dtype == torch.bfloat16
+
+
 def _segmented_sdpa_attention(q, k, v, mask, dropout_p=0.0):
     """Causal SDPA whose keys are restricted to the query's packed document."""
     sequence_length = q.size(1)
     if k.size(1) != sequence_length or v.size(1) != sequence_length:
         raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
 
+    promote = _cpu_bf16(q, k, v)
+    if promote:
+        q, k, v = q.float(), k.float(), v.float()
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     if isinstance(mask, tuple):
         positions, segments, left = mask
@@ -330,11 +335,12 @@ def _segmented_sdpa_attention(q, k, v, mask, dropout_p=0.0):
             else:
                 block = _document_block(*args)
             blocks.append(block)
-        return torch.cat(blocks, dim=2).transpose(1, 2)
-    output = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1), dropout_p=dropout_p,
-    )
-    return output.transpose(1, 2)
+        output = torch.cat(blocks, dim=2)
+    else:
+        output = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1), dropout_p=dropout_p,
+        )
+    return (output.bfloat16() if promote else output).transpose(1, 2)
 
 
 def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
@@ -364,6 +370,8 @@ def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
     enable_gqa = q.size(1) != k.size(1)
     if backend == TORCH_FA2:
         output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
+    elif _cpu_bf16(q, k, v):
+        output = _sdpa_attention(q.float(), k.float(), v.float(), causal, window_size, enable_gqa, dropout_p).bfloat16()
     else:
         output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
     return output.transpose(1, 2)

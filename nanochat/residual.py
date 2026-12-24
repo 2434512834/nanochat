@@ -43,6 +43,12 @@ class DepthMixer(nn.Module):
             return (history[0] * weights).sum(-2)
         return x
 
+    def forward(self, x, output):
+        """Learned residual update, exposing the applied gain to probe hooks."""
+        gain = 2 * F.linear(F.rms_norm(x, (x.size(-1),)), self.gate.to(x.dtype)).float().sigmoid()
+        gain = gain.to(x.dtype)
+        return x + gain * (output - x), gain
+
     def update(self, x, output, history):
         if self.mode == "attention-gated":
             # Per-channel write gain around one, independent of history selection.
@@ -50,9 +56,8 @@ class DepthMixer(nn.Module):
             gain = 2 * (normalized * self.write_gate.float()).sigmoid()
             return x + gain.to(x.dtype) * (output - x)
         if self.mode == "learned":
-            # Initialized around unit residual gain.
-            gain = 2 * F.linear(F.rms_norm(x, (x.size(-1),)), self.gate.to(x.dtype)).float().sigmoid()
-            return x + gain.to(x.dtype) * (output - x)
+            mixed, _ = self(x, output)
+            return mixed
         if self.mode == "streams":
             gain = (2 * self.write.float().sigmoid()).to(x.dtype)
             history[0] = history[0] + gain * (output - x).unsqueeze(-2)

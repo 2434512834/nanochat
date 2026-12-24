@@ -143,6 +143,8 @@ def main():
     parser.add_argument("--step", type=int)
     parser.add_argument("--device-type", choices=("cpu", "cuda", "mps"))
     parser.add_argument("--continuous-batch-size", type=int, required=True)
+    parser.add_argument("--prefill-chunk-size", type=int,
+                        help="Maximum prompt tokens per request per scheduler tick (default: whole prompt)")
     parser.add_argument("--batch-wait-ms", type=float, default=0.,
                         help="Optional initial wait for additional requests when the scheduler is idle")
     parser.add_argument("--max-pending", type=int)
@@ -150,6 +152,8 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     add_inference_weight_arguments(parser)
     args = parser.parse_args()
+    if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
+        parser.error("--prefill-chunk-size must be a positive integer")
     if args.max_new_tokens < 1 or not 0 <= args.batch_wait_ms < math.inf:
         parser.error("Token limit must be positive and initial batch wait must be finite and nonnegative")
     _, _, _, _, device = compute_init(args.device_type or autodetect_device_type())
@@ -159,8 +163,9 @@ def main():
         inference_dtype=args.inference_dtype, context_validation_report=args.context_validation_report,
         packed_mx=args.packed_mx, moe_skip_empty=args.moe_skip_empty,
     )
-    worker = _Worker(ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
-                                    max_pending=args.max_pending), args.batch_wait_ms / 1000)
+    scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
+                                max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size)
+    worker = _Worker(scheduler, args.batch_wait_ms / 1000)
     thread = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), _handler(worker, tokenizer, args.max_new_tokens)) as server:
         thread.start()

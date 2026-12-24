@@ -5,6 +5,7 @@ import torch.nn.functional as F
 
 from nanochat.flash_attention import flash_attn
 from nanochat.attention.fa2_train import packed_fa2, segmented_fa2
+from nanochat.training_routes.rotary import yarn_gain
 
 
 class Linear(nn.Linear):
@@ -31,13 +32,15 @@ class AttentionBase(nn.Module):
     fa2_chunk_size = 256
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, *, _validated_pos=None):
+                document_mask=None, *, _validated_pos=None, evidence=None):
         dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
         B, T, _ = x.shape
         if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
             q, k, v = self.compiled_projection(self, x, cos_sin)
         else:
             q, k, v = self.project(x, cos_sin)
+        if evidence is not None:
+            evidence(q, k)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
         if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
             y = packed_fa2(q, k, v, document_mask, window_size, dropout_p)
@@ -81,12 +84,17 @@ class CausalSelfAttention(AttentionBase):
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
         self.head_dim = config.attention_head_dim
+        if config.position is not None:
+            self.rotary_dim = int(self.head_dim * config.position.partial_rotary_factor)
+        self.rotary_gain = yarn_gain(config)
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
         self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
+        if getattr(config, "attention_output_gate", False):
+            self.output_gate = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
 
     def project(self, x, cos_sin):
         B, T, C = x.size()
@@ -107,7 +115,7 @@ class CausalSelfAttention(AttentionBase):
             q = torch.cat((apply_rotary_emb(q[..., :rotary], cos, sin), q[..., rotary:]), -1)
             k = torch.cat((apply_rotary_emb(k[..., :rotary], cos, sin), k[..., rotary:]), -1)
         q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,)) # QK norm
-        q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
-        k = k * 1.2
+        q = q * (1.2 * self.rotary_gain)
+        k = k * (1.2 * self.rotary_gain)
 
         return q, k, v

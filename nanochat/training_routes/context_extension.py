@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from nanochat.context_policy import resolve_context_policy
 from nanochat.model_config import validate_model_config
+from .rotary import rotary_limits, yarn_gain
 
 
 class CorpusWindows:
@@ -60,7 +61,12 @@ def extension_config(source, length, method):
         raise ValueError("Cannot change the scaling family of an already scaled checkpoint")
     factor = 1.0 if mode == "native" else source.rope_factor * length / source.sequence_len
     window = None if source.long_window is None else max(source.long_window, length)
-    result = replace(source, sequence_len=length, long_window=window, rope_mode=mode, rope_factor=factor)
+    position = source.position
+    if position is not None and length > position.limits(source.sequence_len)[1]:
+        position = replace(position, max_position_embeddings=length,
+                           initial_max_position=position.initial_max_position if position.dynamic_cache else length)
+    result = replace(source, sequence_len=length, long_window=window, rope_mode=mode, rope_factor=factor,
+                     position=position)
     validate_model_config(result)
     return result
 
@@ -68,7 +74,10 @@ def extension_config(source, length, method):
 def apply_extension(model, config):
     model.config = config
     model.window_sizes = model._compute_window_sizes(config)
-    model.rotary_seq_len = config.sequence_len * 10
+    model.rotary_seq_len, _ = rotary_limits(config)
+    for block in model.transformer.h:
+        if hasattr(block.attn, "rotary_gain"):
+            block.attn.rotary_gain = yarn_gain(config)
     model.init_rotary_embeddings()
     model.context_policy = resolve_context_policy(config)
 

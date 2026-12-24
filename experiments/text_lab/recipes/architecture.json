@@ -1,0 +1,47 @@
+{
+  "seeds": [
+    42,
+    137,
+    2026
+  ],
+  "base": {
+    "dataset-path": "data/base",
+    "model-type": "dense",
+    "text-profile": "native",
+    "depth": 6,
+    "aspect-ratio": 128,
+    "head-dim": 64,
+    "attention": "gqa-2",
+    "attention-backend": "sdpa",
+    "max-seq-len": 2048,
+    "window-pattern": "L",
+    "independent-documents": true,
+    "reset-document-positions": true,
+    "ngram-buckets": 0,
+    "ffn-activation": "swiglu",
+    "ffn-hidden-dim": 2048,
+    "ffn-align": 128,
+    "residual-mode": "standard",
+    "residual-span": 0,
+    "compute-dtype": "bfloat16",
+    "embedding-precision": "C",
+    "total-batch-size": 8192,
+    "device-batch-size": 1,
+    "num-iterations": 1000,
+    "warmup-steps": 40,
+    "weight-decay": 0.0,
+    "eval-every": 100,
+    "eval-tokens": 131072,
+    "core-metric-every": -1,
+    "sample-every": -1,
+    "save-every": -1
+  },
+  "variants": {
+    "wide": {
+      "ffn-hidden-dim": 2304
+    },
+    "write_gate": {
+      "residual-mode": "learned"
+    }
+  }
+}

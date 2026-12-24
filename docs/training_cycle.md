@@ -1,5 +1,7 @@
 # 从分词器到模型筛选
 
+在固定训练流程前，可先用[模块化研究配方](research_modules.md)单独比较注意力、FFN、残差、位置编码、专家和优化器。推理搜索与服务调度可以继续使用同一份检查点。
+
 在 WSL 的项目根目录运行。以下路径均相对于工作目录。复制 [v2 示例](../runs/training_cycle.example.json)，换成实际数据路径、训练步数、上下文长度、验证阈值和一个新的运行目录。示例按 CUDA 编写，包含 128K 实验，不能当成小显存预设。删除不需要的阶段即可。只使用已有模型进行后训练时，原来的 version 1 清单仍然可用。
 
 ```bash
@@ -21,6 +23,40 @@ cp runs/training_cycle.example.json runs/my_cycle.json
 | --model-type moe --experts 8 --expert-top-k 2 | 单独开启稀疏专家 |
 
 MTP 复用最后一个 FFN、词嵌入和输出投影，训练时使用前一位置的真实标签，屏蔽跨 BOS 或忽略标签的目标。推理不额外生成 Token。断点续训继承深度和权重。基础预训练的 FIM 监督完整重排序列，CPT 的 FIM 只监督答案。验证数据不重排。
+
+## 对照残差门和前馈层
+
+`A800.sh`、`A100.sh`、`3090.sh`、`4060_full.sh` 共用单卡入口。`4060.sh ablation` 也转发到该入口。旧版 `4060.sh` 无参数时仍运行 LCCC 流程。各入口都保留原有训练规模。建议先查看参数量和预算。
+
+```bash
+bash runs/A800.sh ablation runs/gate_ablation.json --output outputs/gates --estimate
+```
+
+执行前准备 `data/base/{train,val}` 和 `NANOCHAT_BASE_DIR` 下的分词器。预估默认按 32768 词表计算，可在配方顶层填入实际 `vocab_size`。用 `--execute` 代替 `--estimate` 才会创建实验目录。中断后用相同配置和目录执行 `--resume-grid`。可以附加 `--chunk-steps N` 在未完成的试验内分段运行。
+
+[配方](../runs/gate_ablation.json) 包含六组结构和三个种子，每次正式对照 1000 步。A 到 D 等预算，E 和 F 等预算。检查 `summary.json` 的 `matched_delta_bpb`，负值表示前一组验证 BPB 更低。E 减 F 比较额外参数用于残差门和加宽 SwiGLU 的差异。D 减 B 与 C 减 A 比较缩小前馈层、腾出同等参数加门的效果。训练与验证数据身份、分词器、实际监督量和预算不匹配时拒绝汇总。
+
+只在需要诊断的 learned 变体内设置 `"residual-gate-probe-every": 100`。它会额外做一次短前向，在 BASE 的 `run_records/*/*/events.jsonl` 写入 `residual_gate_probe`。其中梯度范数来自本地裁剪前的整张门矩阵，更新量来自最多 4096 个权重，增益统计默认取 128 个位置。该选项默认关闭。
+
+## 按阶段选择晋级指标
+
+未设置时沿用固定开发集准确率门槛。若要让预训练阶段使用自身指标，可将下例单独保存为 `promotion.json`，或将这个对象放在 v2 清单顶层的 `stage_promotion` 字段下。数值只演示格式，请先依据相同数据与分词器的基线确定。训练时沿用相同文件，变更门槛须另开目录。
+
+```json
+{
+  "base": {"metric": "val_bpb", "op": "max", "value": 1.5},
+  "indexer": {"metric": "attention_mass", "op": "min", "value": 0.5},
+  "cpt": {"metric": "validation_loss_change", "op": "max", "value": 0}
+}
+```
+
+```bash
+bash runs/A800.sh --plan --stage-promotion promotion.json --no-teacher
+```
+
+上例显式省略可选的教师蒸馏。需要蒸馏时保留默认教师包或指定 `--qwen4-teacher PACK`。只填写计划中实际存在的阶段，RTX 的 GQA 计划应去掉 `indexer`。MID 展开为多段 `cpt`，每段各自检查验证损失的末值减初值。显式 `context` 阶段支持同一指标。
+
+固定评测照常写入 `eval-*.json`，阶段决策写入 `decision-*.json`。采用阶段指标时，`chat_thresholds_passed` 仅用于观察，其分数不进入聊天阶段的历史最高分。缺失终评、空 BPB 分母、无效数值均会中止。原生阶段门槛、上下文检查、能力矩阵、SFT 及之后的准确率约束和独立最终评测仍生效。
 
 ## 阶段约定
 

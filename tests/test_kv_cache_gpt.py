@@ -324,15 +324,18 @@ def check_cached_paths(model, ids, boundaries, tol):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-@pytest.mark.parametrize("backend", ["sdpa", "fa2", "fa2-torch", "fa3"])
+@pytest.mark.parametrize("backend,residual_mode", [
+    *(pytest.param(backend, "standard", id=backend) for backend in ("sdpa", "fa2", "fa2-torch", "fa3")),
+    pytest.param("sdpa", "learned", id="sdpa-learned-bf16"),
+])
 @torch.inference_mode()
-def test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear(backend, monkeypatch):
+def test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear(backend, residual_mode, monkeypatch):
     monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
     torch.manual_seed(123)
     config = GPTConfig(
         sequence_len=64, vocab_size=128, n_layer=3, n_head=4, n_kv_head=2,
-        n_embd=256, window_pattern="L",
-        compute_dtype="bfloat16" if backend == "fa3" else "float16",
+        n_embd=256, window_pattern="L", residual_mode=residual_mode,
+        compute_dtype="bfloat16" if backend == "fa3" or residual_mode == "learned" else "float16",
     )
     model = GPT(config).cuda().eval()
     model.init_weights()
@@ -357,7 +360,8 @@ def test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear(backend, monkeyp
             model(ids[:, 8:11], kv_cache=cache)
         assert_cache_unchanged(cache, before)
         model.window_sizes = [(64, 0)] * config.n_layer
-    check_cached_paths(model, ids, (6, 8, 11, 23, 40, 41), tol=0.05 if backend == "fa3" else 0.01)
+    check_cached_paths(model, ids, (6, 8, 11, 23, 40, 41),
+                       tol=0.05 if config.compute_dtype == "bfloat16" else 0.01)
 
 
 @torch.inference_mode()

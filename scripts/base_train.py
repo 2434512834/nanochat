@@ -79,7 +79,9 @@ from nanochat.cooperative_stop import (
 )
 from nanochat.run_identity import RunRecorder, local_device_topology, record_run_event
 from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
-from nanochat.update_diagnostics import capture_update_probe, probe_residual_gates, summarize_update_probe
+from nanochat.update_diagnostics import (
+    capture_learned_gate_updates, capture_update_probe, probe_residual_gates, summarize_update_probe,
+)
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.offline import offline_enabled, preflight_offline
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
@@ -91,7 +93,7 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
-from nanochat.training_routes.decay import base_lr_multiplier, safe_muon_decay
+from nanochat.training_routes.decay import base_lr_multiplier, is_matrix_group, safe_matrix_decay
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
 from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
 from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, validate_mode
@@ -316,12 +318,13 @@ if resuming:
         )
     tokenizer_verified = meta_data["tokenizer_verified"]
     # Historical checkpoints used periodic validation by default.
-    saved_user_options = {"lr_phases": None, "eval_final_only": False, "lr_decay": "linear", "recompute": "off",
+    saved_user_options = {"matrix_optimizer": "muon", "lr_phases": None, "eval_final_only": False,
+                          "lr_decay": "linear", "recompute": "off",
                           "mtp_depth": 0, "mtp_weight": 0.1, "fim_rate": 0.,
                           "router_balance": 0.0, "router_z_loss": 0.0,
                           "loss_chunk_size": 0, **meta_data.get("user_config", {})}
     frozen_options = (
-        "gdn_qkv_split", "muon_ns_steps",
+        "matrix_optimizer", "gdn_qkv_split", "muon_ns_steps",
         "router_balance", "router_z_loss", "fim_rate",
         "lr_phases", "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
@@ -363,6 +366,8 @@ if resuming:
     if args.fp8_recipe != "tensorwise":
         parser.error("the resumed FP8 recipe must be tensorwise; rowwise is not implemented")
     saved_schedule = meta_data.get("training_schedule")
+    if (saved_schedule or {}).get("matrix_optimizer", "muon") != args.matrix_optimizer:
+        parser.error("Checkpoint matrix optimizer differs from the training schedule")
     if saved_schedule is not None:
         for option in ("num_iterations", "total_batch_size"):
             saved_value = saved_schedule[option]
@@ -623,9 +628,13 @@ if resuming:
     model_config = model_config_from_checkpoint(meta_data)
     resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"), checkpoint=model_config)
     for key in DEFAULTS:
-        if cli_supplied(key) and getattr(args, key) != getattr(model_config, key):
+        saved = getattr(model_config, key)
+        if key == "position" and saved is not None:
+            from dataclasses import asdict
+            saved = asdict(saved)
+        if cli_supplied(key) and getattr(args, key) != saved:
             parser.error(f"{key} conflicts with the checkpoint architecture")
-        setattr(args, key, getattr(model_config, key))
+        setattr(args, key, saved)
     if model_config.compute_dtype not in (None, precision.dtype_name):
         parser.error("checkpoint compute dtype conflicts with this training launch")
     model_config.compute_dtype = precision.dtype_name
@@ -737,11 +746,14 @@ if resuming:
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
 
+# Allocate fixed training shapes outside torch.compile and CUDA graph capture.
+if model.config.position is not None:
+    model.grow_rotary_cache(args.max_seq_len)
 prior_policy = meta_data.get("training_policy", {}) if resuming else {}
 if args.residual_gate_probe_every < 0 or args.residual_gate_probe_tokens < 1:
     parser.error("Residual gate probing requires a nonnegative interval and positive token cap")
-if args.residual_gate_probe_every and model.stream_readout is None:
-    parser.error("Residual gate probing requires enabled Qwen four-stream gates")
+if args.residual_gate_probe_every and model.stream_readout is None and model.config.residual_mode != "learned":
+    parser.error("Residual gate probing requires --residual-mode=learned or Qwen four-stream gates")
 if model.config.mx_qat and args.fp8:
     parser.error("--mx-qat cannot be combined with --fp8")
 check_fp8(gpu_profile, args.fp8, parser)
@@ -833,6 +845,7 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", 
 fp8_preflight_report = enable_fp8(model, device, args.fp8_recipe, print0) if args.fp8 else None
 
 validate_runtime_signature({
+    "matrix_optimizer": args.matrix_optimizer,
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
     "tf32_enabled": precision.tf32_enabled,
@@ -938,13 +951,14 @@ if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
-# Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
+# The shared optimizer implements both the mixed and all-AdamW schedules.
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
-    # Muon hyperparameters
+    # Transformer matrix hyperparameters
+    matrix_optimizer=args.matrix_optimizer,
     matrix_lr=args.matrix_lr * batch_lr_scale,
     gdn_qkv_split=args.gdn_qkv_split,
     muon_ns_steps=args.muon_ns_steps,
@@ -965,6 +979,9 @@ if resuming:
                 raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
             scaler.load_state_dict(saved_scaler)
 optimizer.set_gradient_policy(args.max_grad_norm)
+matrix_decay_key = f"effective_{args.matrix_optimizer}_decay"
+if resuming and args.matrix_optimizer == "adamw" and matrix_decay_key not in saved_schedule:
+    parser.error("Checkpoint is missing the AdamW matrix decay policy")
 peak_multiplier = (max(value for _, value in args.lr_phases) if args.lr_phases
                    else max(1., args.final_lr_frac))
 try:
@@ -972,20 +989,20 @@ try:
     validate_base_lr(args, num_iterations, [group["initial_lr"] for group in optimizer.param_groups
                                             if any(p.requires_grad for p in group["params"])],
                      legacy=legacy_schedule)
-    effective_muon_decay = safe_muon_decay(
-        optimizer.param_groups, (saved_schedule or {}).get("effective_muon_decay", weight_decay_scaled)
-        if resuming else weight_decay_scaled, args.weight_decay * batch_lr_scale,
+    effective_matrix_decay = safe_matrix_decay(
+        optimizer.param_groups, (saved_schedule or {}).get(matrix_decay_key, weight_decay_scaled),
+        args.weight_decay * batch_lr_scale,
         peak_multiplier, resume=resuming,
     )
 except ValueError as error:
     parser.error(str(error))
-if effective_muon_decay != weight_decay_scaled:
-    print0(f"[BASE] Short-horizon Muon decay would risk reversing weights. "
-           f"Using batch-only scaling: {weight_decay_scaled:.8g} -> {effective_muon_decay:.8g}")
+if effective_matrix_decay != weight_decay_scaled:
+    print0(f"[BASE] Short-horizon matrix decay would risk reversing weights. "
+           f"Using batch-only scaling: {weight_decay_scaled:.8g} -> {effective_matrix_decay:.8g}")
 if not resuming:
     for group in optimizer.param_groups:
-        if group["kind"] == "muon":
-            group["weight_decay"] = effective_muon_decay
+        if is_matrix_group(group):
+            group["weight_decay"] = effective_matrix_decay
 graph_step = GraphedTrainStep(model, mtp_options, scaler) if not graph_reason else None
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
 optimizer_lr_policy = (
@@ -1170,9 +1187,9 @@ def get_muon_momentum(it):
     else:
         return 0.97
 
-# Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
+# Both matrix optimizers share the cosine weight decay schedule.
 def get_weight_decay(it):
-    return effective_muon_decay * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
+    return effective_matrix_decay * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
 
 # -----------------------------------------------------------------------------
 # Training loop
@@ -1610,7 +1627,8 @@ while True:
                     "final_lr_frac": args.final_lr_frac,
                     "lr_update_endpoint": not legacy_schedule,
                     "weight_decay_scaled": weight_decay_scaled,
-                    "effective_muon_decay": effective_muon_decay,
+                    "matrix_optimizer": args.matrix_optimizer,
+                    matrix_decay_key: effective_matrix_decay,
                     "model_seed": args.model_seed,
                     "data_shuffle_seed": args.data_shuffle_seed,
                 },
@@ -1750,12 +1768,13 @@ while True:
     nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
-    muon_weight_decay = get_weight_decay(step)
+    matrix_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
-            group["weight_decay"] = muon_weight_decay
+        if is_matrix_group(group):
+            group["weight_decay"] = matrix_weight_decay
     window_audit_attempts = []
     probe_due = args.residual_gate_probe_every and (step + 1) % args.residual_gate_probe_every == 0
     gate_stats = None
@@ -1905,6 +1924,9 @@ while True:
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue
         update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
+        if probe_due:
+            gate_updates = (capture_learned_gate_updates(orig_model)
+                            if orig_model.config.residual_mode == "learned" else None)
         with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
               if args.train_profile_dir else nullcontext()):
             if continual:
@@ -1921,8 +1943,17 @@ while True:
             if routing:
                 print0(f"Router usage at step {step}: {routing}")
         if probe_due:
-            gate_stats = probe_residual_gates(orig_model, probe_tokens, document_ids=probe_docs,
-                                              reset_document_positions=args.reset_document_positions)
+            # All ranks participate in the forward for sharded experts.
+            probe_error = None
+            try:
+                gate_stats = probe_residual_gates(
+                    orig_model, probe_tokens, document_ids=probe_docs,
+                    reset_document_positions=args.reset_document_positions, learned_updates=gate_updates,
+                )
+            except Exception as error:
+                probe_error = f"{type(error).__name__}: {error}"
+            del gate_updates, probe_tokens, probe_docs
+            raise_if_distributed_loader_error(probe_error, f"Base residual gate probe failed at update {step + 1}")
         update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
         if update_probe_stats is not None:
             bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)

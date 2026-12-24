@@ -210,3 +210,34 @@ def test_full_attention_training_estimate_keeps_existing_formula():
     assert model.estimate_flops() == (
         6 * model.num_matmul_params() + 12 * config.n_embd * config.sequence_len * config.n_layer
     )
+
+
+def test_learned_residual_projection_cost_and_neutral_gate():
+    settings = dict(sequence_len=8, vocab_size=32, n_layer=2, n_head=2, n_kv_head=1,
+                    n_embd=32, window_pattern="L", compute_dtype="float32")
+    standard = GPT(GPTConfig(**settings))
+    learned = GPT(GPTConfig(**settings, residual_mode="learned"))
+    extra = settings["n_layer"] * settings["n_embd"] ** 2
+    assert learned.num_scaling_params()["total"] - standard.num_scaling_params()["total"] == extra
+    assert learned.num_matmul_params() - standard.num_matmul_params() == extra
+    assert learned.estimate_flops() - standard.estimate_flops() == 6 * extra
+    assert learned.estimate_decode_flops(4) - standard.estimate_decode_flops(4) == 2 * extra
+    for mode in ("all", "last"):
+        assert learned.estimate_prefill_flops(5, mode) - standard.estimate_prefill_flops(5, mode) == 10 * extra
+
+    standard.init_weights()
+    learned.init_weights()
+    # Nonzero block outputs make the neutral-gate check meaningful at initialization.
+    for name, parameter in standard.named_parameters():
+        if name.endswith("c_proj.weight"):
+            torch.nn.init.normal_(parameter, std=.05)
+    state = standard.state_dict()
+    for index, block in enumerate(learned.transformer.h):
+        state[f"transformer.h.{index}.mixer.gate"] = torch.zeros_like(block.mixer.gate)
+    learned.load_state_dict(state)
+    for model in (standard, learned):
+        model.configure_attention_backend("cpu", "sdpa")
+        model.eval()
+    tokens = torch.arange(8).unsqueeze(0)
+    with torch.no_grad():
+        torch.testing.assert_close(learned(tokens), standard(tokens))

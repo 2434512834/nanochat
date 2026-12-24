@@ -57,7 +57,8 @@ def validation_record(model, tokenizer, meta, report):
                           separators=(",", ":")).encode()
     return dict(protocol_version=f"retrieval-v{PROBE_VERSION}", validated_context_len=limit,
                 checkpoint_id=meta["checkpoint_id"], tokenizer_sha256=protocol["tokenizer_sha256"],
-                window_sizes=[list(w) for w in model.window_sizes], rope_capacity=model.cos.size(1),
+                window_sizes=[list(w) for w in model.window_sizes],
+                rope_capacity=getattr(model, "rotary_capacity", model.cos.size(1)),
                 attention_backend=model.attention_backend, evidence_sha256=hashlib.sha256(evidence).hexdigest())
 
 

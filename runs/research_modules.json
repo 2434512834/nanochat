@@ -1,0 +1,67 @@
+{
+  "seeds": [42, 137, 2026],
+  "base": {
+    "dataset-path": "data/base",
+    "text-profile": "native",
+    "depth": 4,
+    "aspect-ratio": 64,
+    "head-dim": 64,
+    "attention-backend": "sdpa",
+    "max-seq-len": 512,
+    "independent-documents": true,
+    "reset-document-positions": true,
+    "compute-dtype": "bfloat16",
+    "embedding-precision": "C",
+    "cuda-graph": "off",
+    "compile-projection": "off",
+    "compile-rmsnorm": "off",
+    "fused-ce": "off",
+    "total-batch-size": 4096,
+    "device-batch-size": 1,
+    "num-iterations": 100,
+    "matrix-lr": 0.001,
+    "weight-decay": 0.0,
+    "warmup-steps": 5,
+    "eval-every": 25,
+    "eval-tokens": 16384,
+    "core-metric-every": -1,
+    "sample-every": -1,
+    "save-every": -1
+  },
+  "modules": {
+    "attention": {
+      "baseline": {"attention": "gqa-2"},
+      "mha": {"attention": "mha"},
+      "mla": {"attention": "mla"},
+      "gdn": {"attention": "gdn"},
+      "dsa": {"attention": "dsa", "dsa-top-k": 64},
+      "hybrid": {"attention": "gdn+qsa", "qsa-budget": 64}
+    },
+    "ffn": {
+      "baseline": {"ffn-activation": "relu2", "ffn-hidden-dim": 1152},
+      "swiglu": {"ffn-activation": "swiglu", "ffn-hidden-dim": 768},
+      "geglu": {"ffn-activation": "geglu", "ffn-hidden-dim": 768},
+      "situ": {"ffn-activation": "situ", "ffn-hidden-dim": 768}
+    },
+    "residual": {
+      "baseline": {"residual-mode": "standard"},
+      "learned": {"residual-mode": "learned"},
+      "span": {"residual-span": 2},
+      "cross_attention": {"residual-mode": "attention"}
+    },
+    "position": {
+      "baseline": {"rope-mode": "native"},
+      "high_base": {"position": {"base": 1000000}},
+      "partial": {"position": {"partial_rotary_factor": 0.5}},
+      "yarn": {"rope-mode": "yarn", "rope-factor": 2.0}
+    },
+    "experts": {
+      "baseline": {"model-type": "dense"},
+      "top2": {"model-type": "moe", "experts": 4, "expert-top-k": 2, "expert-hidden-dim": 576, "router-balance": 0.01}
+    },
+    "optimizer": {
+      "baseline": {"matrix-optimizer": "muon"},
+      "adamw": {"matrix-optimizer": "adamw"}
+    }
+  }
+}

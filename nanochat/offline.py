@@ -99,11 +99,28 @@ def _eval_bundle_issues(base: Path) -> list[str]:
     return issues
 
 
+def fa3_repository(capability):
+    return "varunneal/flash-attention-3" if capability[0] == 9 else "kernels-community/flash-attn3"
+
+
+def fa3_selector(repo_id):
+    """Use the same release for availability, installation, preflight and loading.
+
+    The locked kernels 0.11 API only installs by revision. Newer clients also
+    resolve a major version offline, and require an explicit selector.
+    """
+    import inspect
+    from kernels import install_kernel
+    if repo_id == "kernels-community/flash-attn3" and "version" in inspect.signature(install_kernel).parameters:
+        return {"version": 1}
+    return {"revision": "main"}
+
+
 def _fa3_cache_issue(repo_id: str) -> str | None:
     """Inspect only the local kernel cache; never ask the Hub whether it exists."""
     try:
-        from kernels.utils import install_kernel
-        install_kernel(repo_id, revision="main", local_files_only=True)
+        from kernels import install_kernel
+        install_kernel(repo_id, **fa3_selector(repo_id), local_files_only=True)
     except Exception as error:
         return f"FA3 kernel {repo_id}: no compatible local cache ({type(error).__name__}: {error})"
     return None
@@ -176,7 +193,7 @@ def preflight_offline(*, dataset_paths=(), dataset_splits=("train", "val"),
             except (AssertionError, RuntimeError) as error:
                 missing.append(f"FA3 kernel: CUDA device capability is unavailable ({error})")
         if device_capability is not None:
-            repo_id = "varunneal/flash-attention-3" if device_capability[0] == 9 else "kernels-community/flash-attn3"
+            repo_id = fa3_repository(device_capability)
             issue = _fa3_cache_issue(repo_id)
             if issue:
                 missing.append(issue)

@@ -4,8 +4,15 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 case ${1:-} in
+    ablation)
+        exec bash runs/4060_full.sh "$@"
+        ;;
     sum|addition2|addition)
         exec "${NANOCHAT_4060_PYTHON:-.venv/bin/python}" -m experiments.arithmetic "$@"
+        ;;
+    ?*)
+        printf 'Unknown command %s. Use runs/4060_full.sh for text curriculum options.\n' "$1" >&2
+        exit 2
         ;;
 esac
 

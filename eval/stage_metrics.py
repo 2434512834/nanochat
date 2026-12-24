@@ -37,6 +37,8 @@ def evaluate_stage(
             count += weight
             if margin is not None:
                 correct += (margin.sign() + 1) * 0.5
+        if count <= 0:
+            raise ValueError("Validation has no supervised targets")
         metrics = {"loss": float(total_loss) / count}
         if mode == "rlvr":
             metrics["verified_accuracy"] = correct / len(examples)

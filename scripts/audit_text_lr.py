@@ -6,7 +6,7 @@ from copy import copy
 import sys
 
 from nanochat.training_config import base_batch_lr_scale, BASE_DEFAULT_DATA_RATIO
-from nanochat.training_routes.decay import base_lr_multiplier, safe_muon_decay
+from nanochat.training_routes.decay import base_lr_multiplier, is_matrix_group, safe_matrix_decay
 from scripts.model_scale import preview_model, build_model_meta, estimate
 from scripts.training_cli import base_parser, phase_multiplier, sft_parser
 
@@ -31,7 +31,7 @@ def audit(plan):
     opt = model.setup_optimizer(**{k: getattr(args, k) * scale for k in
                                   ("embedding_lr", "unembedding_lr", "scalar_lr", "matrix_lr")},
                                 weight_decay=wd, muon_ns_steps=args.muon_ns_steps,
-                                gdn_qkv_split=args.gdn_qkv_split)
+                                gdn_qkv_split=args.gdn_qkv_split, matrix_optimizer=args.matrix_optimizer)
     names = {id(p): n for n, p in model.named_parameters() if p.requires_grad}
     grouped = [id(p) for g in opt.param_groups for p in g["params"]]
     assert set(grouped) == set(names) and len(grouped) == len(names)
@@ -39,7 +39,7 @@ def audit(plan):
     curve = [phase_multiplier(args.lr_phases, i, steps) if args.lr_phases else
              base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio, args.final_lr_frac, args.lr_decay)
              for i in range(steps)]
-    effective = safe_muon_decay(opt.param_groups, wd, args.weight_decay * scale, max(curve))
+    effective = safe_matrix_decay(opt.param_groups, wd, args.weight_decay * scale, max(curve))
     report.update(scale=scale, scaling_params=count(model), d12=count(ref), groups=[], tensors=len(names),
                   multipliers=[curve[0], max(curve), curve[-1]], zero_steps=curve.count(0),
                   max_index=curve.index(max(curve)), wd=effective)
@@ -50,7 +50,7 @@ def audit(plan):
         report["groups"].append(dict(name=names[id(p)], shape=list(p.shape), count=len(g["params"]),
                                      peak=lr, first=lr*curve[0], last=lr*curve[-1],
                                      sft_peak=lr*chat.init_lr_frac, shape_multiplier=shape_scale,
-                                     decay=effective if g["kind"] == "muon" else g["weight_decay"]))
+                                     decay=effective if is_matrix_group(g) else g["weight_decay"]))
     return report
 
 

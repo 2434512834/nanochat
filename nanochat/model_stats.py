@@ -2,6 +2,7 @@
 from torch import nn
 
 from nanochat.mx_quant import PackedMXLinear
+from nanochat.residual import DepthMixer
 
 
 def _window_key_count(left, context_len):
@@ -39,9 +40,8 @@ class ModelStats:
     def num_matmul_params(self):
         """
         The number of parameters that participate in matmuls with the token stream,
-        i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
-        matmul in this model goes through the Linear class, while non-matmul params
-        (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
+        i.e. contribute 2 FLOPs/param to the forward pass. Count linear projections
+        and the learned residual projection applied with F.linear.
         """
         # FP8 conversion replaces our Linear with another nn.Linear subclass;
         # the model FLOPs must not change with the chosen matmul precision.
@@ -50,6 +50,12 @@ class ModelStats:
                        if isinstance(layer, (nn.Linear, PackedMXLinear)))
 
         matmul_params = count(self)
+        # Count only the raw matrix. A Linear replacement already belongs to count().
+        matmul_params += sum(
+            mixer.gate.numel() for mixer in self.modules()
+            if isinstance(mixer, DepthMixer) and mixer.mode == "learned"
+            and isinstance(mixer.gate, nn.Parameter)
+        )
         if self.config.experts:
             matmul_params -= sum(
                 (len(block.mlp.experts) - self.config.expert_top_k) * count(block.mlp.experts[0])
@@ -85,23 +91,30 @@ class ModelStats:
             prefill_flops -= 2 * self.lm_head.weight.numel() * max(num_tokens - 1, 0)
         return prefill_flops
 
-    def kv_bytes_per_token(self):
-        """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
+    def _kv_layer_bytes(self):
+        """Yield (layer, bytes per token per row) for the Engine's KV layout."""
+        options = self.kv_cache_options()
         head_dim = self.config.attention_head_dim
-        kv_dtype_bytes = self.compute_dtype.itemsize # the KV cache is kept in the compute dtype
-        if self.config.use_mla or self.config.dsa_mla:
-            elements = self.config.n_layer * (self.config.n_embd // 4 + 2 * max(1, head_dim // 4))
+        width = self.config.n_kv_head * head_dim
+        # Match KVCache._shapes(), even when a sparse layer uses fewer heads.
+        elements = width // 4 + 2 * max(1, head_dim // 4) if options["latent"] else 2 * width
+        for layer in options["kv_layers"]:
+            count = elements
             if self.config.dsa_mla:
-                layers = (self.config.dsa_index_pattern or "F" * self.config.n_layer).count("F")
-                elements += layers * (self.config.dsa_index_dim or min(32, head_dim))
-            return elements * kv_dtype_bytes
-        return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
+                attn = self.transformer.h[layer].attn
+                if not attn.reuse:
+                    count += attn.index_dim
+            yield layer, count * self.compute_dtype.itemsize
+
+    def kv_bytes_per_token(self):
+        """Per-row token KV and latent DSA index bytes, excluding recurrent and QSA block state."""
+        return sum(size for _, size in self._kv_layer_bytes())
 
     def kv_read_bytes(self, context_len):
-        """Bytes of KV cache *read* by one decode step at a given context length, per row.
+        """Estimate visible KV bytes per decode step per row, before sparse selection.
         A left window reads up to `window + 1` keys, including the current one."""
-        per_layer = self.kv_bytes_per_token() // self.config.n_layer
-        return per_layer * sum(_window_key_count(window, context_len) for window, _ in self.window_sizes)
+        return sum(size * _window_key_count(self.window_sizes[layer][0], context_len)
+                   for layer, size in self._kv_layer_bytes())
 
     def num_scaling_params(self):
         """

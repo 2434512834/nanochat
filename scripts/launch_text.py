@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 
 from eval.fixed_scoring import load_suite
@@ -22,6 +23,9 @@ EXPERIMENTS = ("rtx", "3090")
 
 
 def choose_device(family, requested, *, live):
+    if not isinstance(requested, str):
+        raise ValueError("Expected a GPU model name")
+    requested = detect.normalize(requested)
     allowed = ("4060", "4090", "5090") if family == "rtx" else (family,)
     key = requested
     if live:
@@ -103,6 +107,9 @@ def build_plan(options, gpu):
         for stage in mid["stages"]:
             stage["steps"] = options.mid_steps or 2
         sft["steps"] = options.sft_steps or 8
+    if options.stage_promotion:
+        from nanochat.training_routes.admission import parse_training_row
+        spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
     # Independent documents + continual replay cannot capture the BASE graph.
     common = [f"--gpu-model={gpu}", "--cuda-graph=off", "--attention-backend=sdpa"]
     for stage in (base, sft):
@@ -123,7 +130,12 @@ def build_plan(options, gpu):
     teacher = None
     if not options.distill and not options.no_teacher:
         root = options.qwen4_teacher or PACK
-        meta = read_manifest(root)
+        try:
+            meta = read_manifest(root)
+        except FileNotFoundError as error:
+            raise ValueError(f"Missing teacher manifest at {root / 'manifest.json'}. "
+                             "Supply --qwen4-teacher PACK, --distill TRAIN VALIDATION STEPS "
+                             "or explicitly select --no-teacher.") from error
         teacher = dict(directory=str(root), manifest=meta)
     for mode in ("distill", "dpo"):
         inputs = getattr(options, mode)
@@ -250,11 +262,24 @@ def check_inputs(spec, *, check_parquet=True):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("family", choices=(*EXPERIMENTS, "a800", "a100"))
+    argv = sys.argv[1:] if argv is None else argv
+    families = (*EXPERIMENTS, "a800", "a100")
+    if len(argv) >= 2 and argv[0] in families and argv[1] == "evidence":
+        from scripts.evidence_train import main as run_evidence
+        return run_evidence(argv[2:], gpu_family=argv[0])
+    if len(argv) >= 2 and argv[0] in families and argv[1] == "ablation":
+        from scripts.scaling_law import main as run_grid
+        return run_grid(ablation=True, argv=argv[2:], gpu_family=argv[0])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog="BASE comparisons: ablation SPEC --output DIR [--only MODULE] "
+                                            "[--estimate | --execute | --resume-grid]. "
+                                            "Single-device evidence training: evidence --help")
+    parser.add_argument("family", choices=families)
     parser.add_argument("--gpu-model", default="auto", type=detect.normalize,
                         help="Offline RTX plan defaults to 4060. --run detects and verifies the GPU")
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--stage-promotion", type=Path,
+                        help="JSON checkpoint thresholds for BASE, indexer, CPT or context")
     for name in ("base", "mid", "sft"):
         parser.add_argument(f"--{name}-steps", type=int, help="RTX experiment steps per stage")
     parser.add_argument("--prepare", nargs=3, type=Path, metavar=("BASE", "DIALOGUE", "KDCONV"),

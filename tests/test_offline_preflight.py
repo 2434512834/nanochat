@@ -163,17 +163,58 @@ def test_offline_fa3_reads_cache_without_hub_probe(monkeypatch, flag):
     monkeypatch.setattr(flash_attention.torch.cuda, "get_device_capability", lambda _device: (8, 9))
     expected = object()
 
-    def fail_probe(_repo):
+    def fail_probe(_repo, **kwargs):
         pytest.fail("has_kernel would contact the Hub")
 
+    def cached(repo, *, version):
+        assert (repo, version) == ("kernels-community/flash-attn3", 1)
+        return SimpleNamespace(flash_attn_interface=expected)
+
     fake_kernels = SimpleNamespace(
-        get_kernel=lambda _repo: SimpleNamespace(flash_attn_interface=expected),
+        install_kernel=lambda repo, *, version: None,
+        get_kernel=cached,
         has_kernel=fail_probe,
     )
     monkeypatch.setitem(sys.modules, "kernels", fake_kernels)
     flash_attention._load_flash_attention_3.cache_clear()
     try:
         assert flash_attention._load_flash_attention_3("cuda:0") is expected
+    finally:
+        flash_attention._load_flash_attention_3.cache_clear()
+
+
+@pytest.mark.parametrize("modern,capability,expected", [
+    (True, (8, 0), {"version": 1}),
+    (False, (8, 0), {"revision": "main"}),
+    (True, (9, 0), {"revision": "main"}),
+])
+def test_fa3_load_and_preflight_select_same_release(monkeypatch, modern, capability, expected):
+    for flag in ("NANOCHAT_OFFLINE", "HF_HUB_OFFLINE"):
+        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setattr(flash_attention.torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(flash_attention.torch.cuda, "get_device_capability", lambda device: capability)
+    calls = []
+    repo = offline.fa3_repository(capability)
+
+    def current(name, *, version=None, revision=None, local_files_only=False):
+        assert local_files_only
+        calls.append((name, {"version": version} if version else {"revision": revision}))
+
+    def legacy(name, revision, local_files_only=False):
+        current(name, revision=revision, local_files_only=local_files_only)
+
+    def get(name, **selector):
+        calls.append((name, selector))
+        return SimpleNamespace(flash_attn_interface="loaded")
+
+    monkeypatch.setitem(sys.modules, "kernels", SimpleNamespace(
+        install_kernel=current if modern else legacy, get_kernel=get,
+        has_kernel=lambda name, **selector: calls.append((name, selector)) or True))
+    flash_attention._load_flash_attention_3.cache_clear()
+    try:
+        assert offline._fa3_cache_issue(repo) is None
+        assert flash_attention._load_flash_attention_3("cuda") == "loaded"
+        assert calls == [(repo, expected)] * (2 if capability[0] == 9 else 3)
     finally:
         flash_attention._load_flash_attention_3.cache_clear()
 
@@ -258,6 +299,6 @@ def test_fa3_preflight_only_inspects_local_cache(monkeypatch):
         calls.append((repo_id, kwargs))
         raise FileNotFoundError("not cached")
 
-    monkeypatch.setitem(sys.modules, "kernels.utils", SimpleNamespace(install_kernel=install_kernel))
+    monkeypatch.setitem(sys.modules, "kernels", SimpleNamespace(install_kernel=install_kernel))
     assert "no compatible local cache" in offline._fa3_cache_issue("org/kernel")
     assert calls == [("org/kernel", {"revision": "main", "local_files_only": True})]
