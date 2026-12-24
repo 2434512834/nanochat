@@ -34,8 +34,6 @@ for seed in 42 137 2026; do
     bash runs/A800.sh evidence --data outputs/zh-data --output "outputs/zh-$seed-$arm" \
       --seed "$seed" --mode "$arm" --steps 480 --eval-every 80
   done
-  bash runs/A800.sh evidence --data outputs/zh-data --output "outputs/zh-$seed-decay" \
-    --seed "$seed" --mode links --decay cosine --steps 480 --eval-every 80
 done
 ```
 
@@ -51,7 +49,7 @@ done
 ```
 
 - plain 只训练回答和结束符。target 在最后一层监督答案来源。links 再加入首层实体绑定。copy 要求标注的来源 token 与完整回答逐个相同，为每个预测位置监督一个对应的来源 token，排除结束符。无答案时省略来源标注。
-- 辅助损失为目标区间注意力概率和的负对数，先按层内链接求均值，再对层求均值。默认 `--weight 0.5`，可选 `--decay cosine`。不把标注放进提示词。
+- 辅助损失为目标区间注意力概率和的负对数，先按层内链接求均值，再对层求均值。默认 `--weight 0.5`。旧余弦辅助权重仅保留复现与续训兼容，已从推荐消融中移除。学习率调度不变。不把标注放进提示词。
 - 首次运行加 `--stop-at 157`，续训时用相同命令换成 `--resume-step 157`。数据、分词器、来源、结构和训练配置需匹配。已完成的结果禁止覆盖。
 - 每个目录的 `result.json` 记录开发曲线、选中步、测试单题和整组全对数。优先选开发集整组全对数，再比单题和更早步数。生成只输入前缀，验证回复含结束符。测试集参与格式、长度与泄漏检查，不参与更新和选步。
 

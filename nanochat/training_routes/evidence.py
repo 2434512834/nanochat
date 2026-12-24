@@ -30,7 +30,8 @@ def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, rese
         raise ValueError("eager training with gradients and recomputation off required")
     c = model.config
     if (c.text_profile != "native" or c.experts or c.attention_dropout or c.vision_image_size
-            or c.mx_qat or any(type(b.attn) is not CausalSelfAttention for b in model.transformer.h)):
+            or c.mx_qat or c.attention_variant or c.dsa_top_k or c.use_mla
+            or any(not isinstance(b.attn, CausalSelfAttention) for b in model.transformer.h)):
         raise ValueError("requires native dense causal GQA/MHA without dropout or MX")
     if (ids.ndim != 2 or ids.shape != targets.shape or ids.device != targets.device
             or ids.dtype not in (torch.int32, torch.int64) or targets.dtype != torch.long

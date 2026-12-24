@@ -30,7 +30,7 @@ from nanochat.dsa import DeepSeekSparseAttention
 from nanochat.gdn import GatedDeltaNet
 from nanochat.qsa import QwenSparseAttention
 from nanochat.model_stats import ModelStats
-from nanochat.residual import DepthMixer, StreamGate, cross_layer
+from nanochat.residual import StreamGate
 from nanochat.ngram_embedding import BigramEmbedding, LayerNgramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
 from nanochat.attention.fa2_train import packed_offsets
@@ -106,7 +106,10 @@ class Block(nn.Module):
         self.attn_stream = StreamGate(config.n_embd) if config.qwen_gated_streams else None
         self.mlp_stream = StreamGate(config.n_embd) if self.attn_stream is not None else None
         self.mlp = build_ffn(config, MLP, layer_idx)
-        self.mixer = DepthMixer(config, layer_idx) if config.residual_mode != "standard" else None
+        self.mixer = None
+        if config.residual_mode != "standard":
+            from nanochat.experiments.residual import DepthMixer
+            self.mixer = DepthMixer(config, layer_idx)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
@@ -163,6 +166,10 @@ class GPT(ModelStats, nn.Module):
             config.compute_dtype = compute_dtype_name(COMPUTE_DTYPE)
         self.compute_dtype = compute_dtype_from_name(config.compute_dtype)
         self.config = config
+        self.residual_path = None
+        if config.residual_mode != "standard" or config.residual_span:
+            from nanochat.experiments.residual import ResidualPath
+            self.residual_path = ResidualPath
         self.fused_softcap_ce = (config.text_profile != "qwen4"
                                  and os.getenv("NANOCHAT_FUSED_CE", "1") != "0"
                                  and find_spec("triton") is not None)
@@ -319,7 +326,7 @@ class GPT(ModelStats, nn.Module):
                 torch.nn.init.ones_(block.attn.query_scale)
                 torch.nn.init.ones_(block.attn.key_scale)
             for projection in block.attn.children():
-                if self.config.attention_output_gate and projection is block.attn.output_gate:
+                if getattr(projection, "zero_init", False):
                     nn.init.zeros_(projection.weight)
                 elif projection is not block.attn.c_proj:
                     bound = (3 / projection.in_features) ** 0.5
@@ -794,8 +801,7 @@ class GPT(ModelStats, nn.Module):
         x0 = None if self.config.text_profile in ("plain", "qwen4") else x
         x_backout = None
         penalties = 0
-        history = []
-        span = self.config.residual_span
+        path = self.residual_path(self.config) if self.residual_path is not None else None
         shared = {} if self.config.attention_variant in SHARED or self.config.dsa_index_pattern else None
         for i, block in enumerate(self.transformer.h):
             if block.ple is not None:
@@ -803,12 +809,9 @@ class GPT(ModelStats, nn.Module):
                 x, ple_state = block.ple(x, idx, starts if document_ids is not None else None, cached)
                 if kv_cache is not None:
                     kv_cache.pending_hybrid[-1] = ple_state
-            if span and i % span == 0:
-                start_residual = x
-            if x0 is not None:
-                x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            if block.mixer is not None:
-                x = residual_input = block.mixer.combine(x, history)
+            mixed = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0 if x0 is not None else x
+            x = mixed if path is None else path.read(block, i, x, mixed)
+            del mixed
             window_size = self.window_sizes[i]
             if (shared is None and self.training and torch.is_grad_enabled() and kv_cache is None
                     and (self.recompute_mode == "block" or (self.recompute_mode == "alternate" and i % 2 == 0))):
@@ -821,10 +824,8 @@ class GPT(ModelStats, nn.Module):
             if report_router:
                 x, balance, z_loss = x
                 penalties = penalties + router_balance * balance + router_z_loss * z_loss
-            if block.mixer is not None:
-                x = block.mixer.update(residual_input, x, history)
-            if span and (i + 1) % span == 0:
-                x = cross_layer(x, start_residual, self.config.gated_residual)
+            if path is not None:
+                x = path.write(block, i, x)
             if i == self.backout_layer:
                 x_backout = x
         if logits_mode != 'none':

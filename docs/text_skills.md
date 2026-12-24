@@ -39,7 +39,9 @@ python -m scripts.chat_dpo --source-dir outputs/repair --source-step 2 \
 
 两步只用于验通。训练和验证按情境分开。错误草稿只出现在用户提示或偏好负例。写作、归纳、需求动作沿用相同的原生训练入口，参见 `experiments/text_skills/smoke/run.py` 的数据映射。该脚本生成随机小检查点，在云端 CPU 检查训练接口。
 
-## 冻结主干的条件控制
+## 已归档的动作、状态和风格控制实验
+
+旧适配器留在原路径，便于复验。新任务优先使用上面的原生自回归训练入口。正式训练与推理均不加载这些预测头。
 
 ```bash
 python "$lab/control/text_control.py" fit --source-dir "$SOURCE" --source-step "$STEP" \

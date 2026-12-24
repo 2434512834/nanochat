@@ -69,10 +69,10 @@ class AttentionBase(nn.Module):
 
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
-        if hasattr(self, "output_gate"):
-            y = y * self.output_gate(x).sigmoid()
-        y = self.c_proj(y)
-        return y
+        return self.project_output(x, y)
+
+    def project_output(self, x, y):
+        return self.c_proj(y)
 
 
 class CausalSelfAttention(AttentionBase):
@@ -93,8 +93,6 @@ class CausalSelfAttention(AttentionBase):
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
-        if getattr(config, "attention_output_gate", False):
-            self.output_gate = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
 
     def project(self, x, cos_sin):
         B, T, C = x.size()

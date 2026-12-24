@@ -47,4 +47,7 @@ def attention_class(config, layer_idx):
         return QwenSparseAttention if layer_idx % 4 == 3 else GatedDeltaNet
     if config.dsa_top_k is not None:
         return DeepSeekSparseAttention
+    if getattr(config, "attention_output_gate", False):
+        from nanochat.experiments.attention_gate import GatedSelfAttention
+        return GatedSelfAttention
     return MultiHeadLatentAttention if config.use_mla else CausalSelfAttention

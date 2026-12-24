@@ -20,7 +20,12 @@ class GatedDeltaProduct(GatedDeltaNet):
     updates = 3
 
 
-class GatedMLA(MultiHeadLatentAttention):
+class GatedOutput:
+    def project_output(self, x, y):
+        return self.c_proj(y * self.output_gate(x).sigmoid())
+
+
+class GatedMLA(GatedOutput, MultiHeadLatentAttention):
     """Moonshot AI Kimi K3 style."""
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)

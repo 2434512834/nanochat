@@ -114,6 +114,8 @@ def base_parser():
     parser.add_argument("--budget-reserve-seconds", type=float, default=300.0, help="wall seconds reserved for final evaluation and checkpoint")
     parser.add_argument("--budget-expected-step-seconds", type=float, default=0.0, help="conservative wall-time bound for a full optimizer step before calibration")
     parser.add_argument("--model-seed", type=int, default=None, help="seed used for new model weight initialization (default: 42; restored from checkpoint on resume)")
+    parser.add_argument("--native-ablation", choices=("smear", "backout", "resid", "x0"),
+                        help="BASE experiment only: freeze one native coefficient at its neutral value")
     parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
     parser.add_argument("--shuffle-buffer-size", type=int, help="Maximum documents per shuffle window (4096, 0 disables)")
     parser.add_argument("--shuffle-active-groups", type=int, help="Maximum row groups per window (4)")

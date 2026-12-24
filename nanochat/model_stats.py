@@ -2,7 +2,6 @@
 from torch import nn
 
 from nanochat.mx_quant import PackedMXLinear
-from nanochat.residual import DepthMixer
 
 
 def _window_key_count(left, context_len):
@@ -50,12 +49,8 @@ class ModelStats:
                        if isinstance(layer, (nn.Linear, PackedMXLinear)))
 
         matmul_params = count(self)
-        # Count only the raw matrix. A Linear replacement already belongs to count().
-        matmul_params += sum(
-            mixer.gate.numel() for mixer in self.modules()
-            if isinstance(mixer, DepthMixer) and mixer.mode == "learned"
-            and isinstance(mixer.gate, nn.Parameter)
-        )
+        matmul_params += sum(block.mixer.extra_matmul_params() for block in self.transformer.h
+                             if block.mixer is not None)
         if self.config.experts:
             matmul_params -= sum(
                 (len(block.mlp.experts) - self.config.expert_top_k) * count(block.mlp.experts[0])

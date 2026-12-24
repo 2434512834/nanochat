@@ -79,9 +79,7 @@ from nanochat.cooperative_stop import (
 )
 from nanochat.run_identity import RunRecorder, local_device_topology, record_run_event
 from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
-from nanochat.update_diagnostics import (
-    capture_learned_gate_updates, capture_update_probe, probe_residual_gates, summarize_update_probe,
-)
+from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.offline import offline_enabled, preflight_offline
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
@@ -650,6 +648,7 @@ if resuming:
     args.ffn_hidden_dim = model_config.ffn_hidden_dim if saved_user_config.get("ffn_hidden_dim") is not None else None
     for option, saved_value in (
         ("model_seed", saved_user_config.get("model_seed", 42)),
+        ("native_ablation", saved_user_config.get("native_ablation")),
         ("dsa_top_k", model_config.dsa_top_k),
         ("qsa_budget", model_config.qsa_budget),
         ("sparse_budget", model_config.sparse_budget if model_config.attention_variant in BUDGETED else None),
@@ -746,6 +745,10 @@ if resuming:
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
 
+if args.native_ablation is not None:
+    from nanochat.experiments.native_ablation import freeze_component
+    freeze_component(model, args.native_ablation, resuming=resuming)
+
 # Allocate fixed training shapes outside torch.compile and CUDA graph capture.
 if model.config.position is not None:
     model.grow_rotary_cache(args.max_seq_len)
@@ -754,6 +757,8 @@ if args.residual_gate_probe_every < 0 or args.residual_gate_probe_tokens < 1:
     parser.error("Residual gate probing requires a nonnegative interval and positive token cap")
 if args.residual_gate_probe_every and model.stream_readout is None and model.config.residual_mode != "learned":
     parser.error("Residual gate probing requires --residual-mode=learned or Qwen four-stream gates")
+if args.residual_gate_probe_every:
+    from nanochat.experiments.gate_diagnostics import capture_learned_gate_updates, probe_residual_gates
 if model.config.mx_qat and args.fp8:
     parser.error("--mx-qat cannot be combined with --fp8")
 check_fp8(gpu_profile, args.fp8, parser)
@@ -840,6 +845,8 @@ if model.mtp_layer is not None and not args.mtp:
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
+if args.native_ablation is None:
+    user_config.pop("native_ablation")
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 

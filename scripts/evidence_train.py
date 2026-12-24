@@ -50,7 +50,8 @@ def options(argv):
     p.add_argument("--source-step", type=int)
     p.add_argument("--mode", choices=("plain", "target", "links", "copy"), required=True)
     p.add_argument("--weight", type=float)
-    p.add_argument("--decay", choices=("constant", "cosine"), default="constant")
+    # Legacy reproduction and resume only. New recipes use a constant weight.
+    p.add_argument("--decay", choices=("constant", "cosine"), default="constant", help=argparse.SUPPRESS)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=480)
