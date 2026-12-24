@@ -269,7 +269,7 @@ def train_stage(mode, parser, args, group, resources):
                if mode == "cpt" and args.reject_overlap_tokens else None)
 
     student_fraction = getattr(args, "on_policy_fraction", 0.)
-    guard = (SplitGuard(mode,include_documents=bool(args.continual_config))
+    guard = (SplitGuard(mode, include_documents=True)
              if args.continual_config or args.data_guard != "off" or reward_path or student_fraction or mode == "rlvr" else None)
 
     online = mode == "dpo" and reward_path
@@ -508,7 +508,10 @@ def train_stage(mode, parser, args, group, resources):
     else:
         before = validation_metrics()
         if args.retention_every:
-            retention = {split:dict(values) for split,values in before.items()}
+            # Neither fewer ties nor a larger raw margin implies better retention.
+            diagnostics = {"preference_margin", "preference_tie_rate"}
+            retention = {split: {k: v for k, v in values.items() if k not in diagnostics}
+                         for split, values in before.items()}
         print(json.dumps({"before": before}), flush=True)
 
     if exposure is not None:

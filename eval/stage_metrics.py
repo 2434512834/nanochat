@@ -15,6 +15,7 @@ def evaluate_stage(
 
     with evaluating(model):
         total_loss, correct, count = 0.0, 0.0, 0
+        margin_sum, ties = 0.0, 0
         by_verifier = {}
         by_domain = {}
         if mode == "rlvr":
@@ -37,6 +38,8 @@ def evaluate_stage(
             count += weight
             if margin is not None:
                 correct += (margin.sign() + 1) * 0.5
+                margin_sum += margin.double()
+                ties += margin.eq(0).long()
         if count <= 0:
             raise ValueError("Validation has no supervised targets")
         metrics = {"loss": float(total_loss) / count}
@@ -49,6 +52,8 @@ def evaluate_stage(
                     metrics[f"verified_accuracy_{name}"] = hits / size
         if mode == "dpo":
             metrics["preference_accuracy"] = float(correct) / count
+            metrics["preference_margin"] = float(margin_sum) / count
+            metrics["preference_tie_rate"] = int(ties) / count
         if not all(math.isfinite(value) for value in metrics.values()):
             raise ValueError("Nonfinite validation metric")
         return metrics

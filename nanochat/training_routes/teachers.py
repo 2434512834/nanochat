@@ -19,7 +19,11 @@ class TeacherMixture:
         self.teachers = teachers
         self.temperature = temperature
         self.capacity = min(model.config.sequence_len for model, _ in teachers)
-        self.log_total = math.log(math.fsum(weight for _, weight in teachers))
+        try:
+            self.log_total = math.log(math.fsum(weight for _, weight in teachers))
+        except OverflowError:
+            scale = max(weight for _, weight in teachers)
+            self.log_total = math.log(scale) + math.log(math.fsum(weight / scale for _, weight in teachers))
 
     @torch.no_grad()
     def __call__(self, inputs, *, positions=None):

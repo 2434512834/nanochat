@@ -1,0 +1,32 @@
+{"sample_id":"q4cn-v1-1","split":"train","prompt":"图书架有四层，每层有 16 本书，借出 9 本，还剩几本？先用一句话说明算法，最后一行只写数字。","answer":"55","match":"last_line"}
+{"sample_id":"q4cn-v1-2","split":"train","prompt":"一件原价 240 元的外套先打八折，再减 15 元，实付多少元？简短列式，最后一行单写阿拉伯数字。","answer":"177","match":"last_line"}
+{"sample_id":"q4cn-v1-3","split":"train","prompt":"按比例尺 1∶5000 作图，图上 6 厘米对应实际多少米？简要说明单位换算，最后一行只给数值。","answer":"300","match":"last_line"}
+{"sample_id":"q4cn-v1-4","split":"train","prompt":"把 91 分解为两个质数的乘积。只输出用半角星号连接的两个质数，小的在前，不加空格。","answer":"7*13","match":"exact"}
+{"sample_id":"q4cn-v1-5","split":"train","prompt":"有三张卡片 A、B、C。A 在 B 右边，C 在 A 右边。谁在最左边？用一句话说明，最后一行只写字母。","answer":"B","match":"last_line"}
+{"sample_id":"q4cn-v1-6","split":"train","prompt":"一条生产线每 8 分钟完成一批，另一条每 12 分钟完成一批。两条线同时开工后，第一次同时完成各自的一批是几分钟后？简短解释，最后一行只填数字。","answer":"24","match":"last_line"}
+{"sample_id":"q4cn-v1-7","split":"train","prompt":"Python 表达式 len(set([2, True, 1, 2, 3])) 的值是多少？解释一个关键细节，最后一行只写整数。","answer":"3","match":"last_line"}
+{"sample_id":"q4cn-v1-8","split":"train","prompt":"在 Python 中令 x = [4, 7, 2, 8, 9]，求 sum(x[1::2])。先解释切片，最后一行只给数值。","answer":"15","match":"last_line"}
+{"sample_id":"q4cn-v1-9","split":"train","prompt":"请给出一条 SQL 查询语句，统计表 orders 的总行数。使用大写关键字，不加别名和代码块，以分号结尾，仅输出语句。","answer":"SELECT COUNT(*) FROM orders;","match":"exact"}
+{"sample_id":"q4cn-v1-10","split":"train","prompt":"只给出 Python 表达式 'abacaba'.count('aba') 的求值结果。","answer":"2","match":"exact"}
+{"sample_id":"q4cn-v1-11","split":"train","prompt":"仅提取以下记录中的订单号，保留前导零，不附加标签。客户林女士，编号 031，订单号 0005827，金额 32 元。","answer":"0005827","match":"exact"}
+{"sample_id":"q4cn-v1-12","split":"train","prompt":"把 2032 年 4 月 9 日转为 YYYY-MM-DD 格式。只输出日期。","answer":"2032-04-09","match":"exact"}
+{"sample_id":"q4cn-v1-13","split":"train","prompt":"从文本中找出所有以小写字母开头的编号，用英文逗号连接，保持顺序，不加空格。A82 b19 c04 W3 d50","answer":"b19,c04,d50","match":"exact"}
+{"sample_id":"q4cn-v1-14","split":"train","prompt":"把“山、海、云、月”倒序排列，去掉所有标点。只回复四个汉字。","answer":"月云海山","match":"exact"}
+{"sample_id":"q4cn-v1-15","split":"train","prompt":"阅读记录。蓝队 12 分，红队领先蓝队 5 分，绿队比红队少 2 分。绿队多少分？简要说明，最后一行只写分数数字。","answer":"15","match":"last_line"}
+{"sample_id":"q4cn-v1-16","split":"train","prompt":"依据这句话回答。『展馆周三至周六开放，节假日另行通知。』可以据此确定下一个法定节假日开放吗？只能回答“能”或“不能”。","answer":"不能","match":"exact"}
+{"sample_id":"q4cn-v1-17","split":"train","prompt":"将列表 13,7,13,2,7,5 去重后按数值降序排列，只输出英文逗号分隔的整数，不加空格。","answer":"13,7,5,2","match":"exact"}
+{"sample_id":"q4cn-v1-18","split":"train","prompt":"作答时只写一个汉字。成语“亡羊补牢”中哪个字指关牲畜的圈？","answer":"牢","match":"exact"}
+{"sample_id":"q4cn-v1-19","split":"train","prompt":"一段 1800 米的路已经走完了三分之二，还剩多少米？请简述计算，最后一行只写数字。","answer":"600","match":"last_line"}
+{"sample_id":"q4cn-v1-20","split":"train","prompt":"有两个独立公平硬币，同时投一次，恰好一个正面的概率是多少？简要解释，最后一行只写最简分数，格式 a/b。","answer":"1/2","match":"last_line"}
+{"sample_id":"q4cn-v1-21","split":"train","prompt":"一家书店的货架上，小说和散文的数量比为 3:2，两类共 45 本。小说有多少本？给出简要依据，末行仅列数字。","answer":"27","match":"last_line"}
+{"sample_id":"q4cn-v1-22","split":"train","prompt":"Which word comes first in alphabetical order: peach, pear, or peanut? Return only the lowercase word.","answer":"peanut","match":"exact"}
+{"sample_id":"q4cn-v1-23","split":"train","prompt":"Extract the hostname from https://notes.example.org/a?id=4 and return only the hostname.","answer":"notes.example.org","match":"exact"}
+{"sample_id":"q4cn-v1-24","split":"train","prompt":"Given A = {2, 4, 6} and B = {1, 4, 6, 9}, what is the sum of the elements in their intersection? Explain briefly, then write only the integer on the last line.","answer":"10","match":"last_line"}
+{"sample_id":"q4cn-v1-25","split":"validation","prompt":"从 135 分钟里减去 1 小时 18 分钟，还剩多少分钟？简短列式，最后一行只写整数。","answer":"57","match":"last_line"}
+{"sample_id":"q4cn-v1-26","split":"validation","prompt":"数列 5, 9, 13, 17 按等差规律继续，求第 10 项。简述公式，最后一行只写整数。","answer":"41","match":"last_line"}
+{"sample_id":"q4cn-v1-27","split":"validation","prompt":"Python 表达式 sum(i*i for i in range(4)) 的结果是什么？说明 range 的边界，最后一行只写数字。","answer":"14","match":"last_line"}
+{"sample_id":"q4cn-v1-28","split":"validation","prompt":"假如所有茉莉都是白花，而有些白花在夜里开放，能否据此推出所有茉莉都在夜里开放？简述依据，末行只写“能”或“不能”。","answer":"不能","match":"last_line"}
+{"sample_id":"q4cn-v1-29","split":"validation","prompt":"只提取邮件地址的域名，不带 @ 符号。联系地址是 bookdesk@example.net。","answer":"example.net","match":"exact"}
+{"sample_id":"q4cn-v1-30","split":"validation","prompt":"小赵比小孙早到，小王又比小赵早到。仅输出最后到达者的称呼，不加标点。","answer":"小孙","match":"exact"}
+{"sample_id":"q4cn-v1-31","split":"validation","prompt":"Convert 2.5 hours to minutes. Give only the number.","answer":"150","match":"exact"}
+{"sample_id":"q4cn-v1-32","split":"validation","prompt":"把“东门-南桥-西楼”中的连字符替换为斜杠，保持地名和顺序不变，只输出转换结果。","answer":"东门/南桥/西楼","match":"exact"}

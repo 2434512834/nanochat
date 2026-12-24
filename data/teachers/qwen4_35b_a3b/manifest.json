@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "model": "Qwen/Qwen4-35B-A3B",
+  "server_id": "qwen4-35b-a3b-compact",
+  "prompt_sha256": "c04cf8048d0319703a9b7cc7cddae9000eb596127538cf04cf83dc3276477a68",
+  "max_tokens": 192,
+  "temperature": 0,
+  "rejected": [
+    "q4cn-v1-4",
+    "q4cn-v1-8",
+    "q4cn-v1-10",
+    "q4cn-v1-22",
+    "q4cn-v1-26",
+    "q4cn-v1-27"
+  ],
+  "train": {
+    "count": 20,
+    "sha256": "8f15ff8cca148efc950dd8b4c5d3daec54c4dccc7611ebb1a3d4f3dba28da4dc"
+  },
+  "validation": {
+    "count": 6,
+    "sha256": "bf4ac91b6eaa806cf040f0b186b6eaa787881c5d3c964a6fbdfcd7ef5754ad92"
+  }
+}

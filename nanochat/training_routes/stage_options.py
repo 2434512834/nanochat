@@ -41,6 +41,8 @@ def parse_routes(parser, mode):
         parser.add_argument("--student-candidates", type=int, default=1)
         parser.add_argument("--on-policy-fraction", type=float, default=0.)
     if mode == "dpo":
+        parser.add_argument("--skip-prompt-logits", action="store_true",
+                            help="Project the vocabulary only from the first supervised position")
         parser.add_argument("--online-reward", type=Path)
         parser.add_argument("--preference", choices=("dpo", "ipo", "simpo"), default="dpo")
         parser.add_argument("--simpo-margin", type=float, default=0.5)
@@ -143,7 +145,7 @@ def stage_settings(args):
         settings.pop("example_storage")
     for key, default in {"online_max_tokens": 256, "online_attempts": 4,
                          "attention_backend": None, "recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
-                         "optimizer": "adamw", "compute_dtype": "float32",
+                         "optimizer": "adamw", "compute_dtype": "float32", "skip_prompt_logits": False,
                          "parallel": "single", "data_guard": "off", "sampler": "uniform", "initial_fraction": 0.25,
                          "hard_candidates": 4, "lr_decay": "linear",
                          "on_policy_fraction": 0., "online_reward": None, "simpo_margin": 0.5, "kd_loss": "forward", "teacher_top_k": 32}.items():

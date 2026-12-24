@@ -69,8 +69,7 @@ from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from data.capability_tasks import VERSION as CAPABILITY_TASK_VERSION
 from data.verifiable_tasks import load_split as load_verifiable_split
-from nanochat.mix_calibration import (normalized_content_hash, summarize_content_exposures,
-                                      weighted_index_map)
+from nanochat.mix_calibration import frozen_task_map, normalized_content_hash, summarize_content_exposures
 from scripts.chat_sft_core import (
     ConversationPacker, OversizedConversationError, advance_early_stopping,
     capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
@@ -779,10 +778,7 @@ if args.sft_sampling_recipe:
         [normalized_content_hash(task[index]) for index in range(len(task))]
         for task in train_dataset.tasks
     ]
-    content_cluster_map_sha256 = hashlib.sha256(json.dumps(
-        cluster_ids, sort_keys=True, separators=(",", ":"),
-    ).encode("utf-8")).hexdigest()
-    train_dataset.index_map = weighted_index_map(
+    train_dataset.index_map, content_cluster_map_sha256 = frozen_task_map(
         train_dataset.lengths, labels, recipe, source_fingerprint=data_fingerprint,
         cluster_ids=cluster_ids,
     )

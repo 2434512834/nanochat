@@ -7,6 +7,15 @@ from .teachers import TeacherMixture, project_positions
 
 
 def make_objective(mode, model, reference, args, device):
+    def score(net, x, y, start):
+        if start:
+            # Keep the complete causal context, slicing only the final states.
+            states = net(x, logits_mode="hidden")
+            logits = net._project_logits(states[:, start:])
+        else:
+            logits = net(x)
+        return completion_logps(logits, y[:, start:]).squeeze(0)
+
     def objective(example, prepared=None):
         if mode == "dpo":
             scores, baseline = [], []
@@ -15,10 +24,15 @@ def make_objective(mode, model, reference, args, device):
                     x, y = torch.tensor([ids], device=device), torch.tensor([targets], device=device)
                 else:
                     x, y = prepared[i]
+                start = 0
+                if getattr(args, "skip_prompt_logits", False):
+                    start = next((j for j, label in enumerate(targets) if label != -100), None)
+                    if start is None:
+                        raise ValueError("Preference example has no supervised targets")
                 if reference is not None:
                     with torch.no_grad():
-                        baseline.append(completion_logps(reference(x), y).squeeze(0))
-                scores.append(completion_logps(model(x), y).squeeze(0))
+                        baseline.append(score(reference, x, y, start))
+                scores.append(score(model, x, y, start))
             lengths = None
             if args.preference != "dpo":
                 lengths = scores[0].new_tensor([sum(t != -100 for t in labels) for _, labels in example])

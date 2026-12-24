@@ -17,6 +17,7 @@ wandb/
 /data/dialogue/
 /data/mid/
 /outputs/scale-pilot/
+/outputs/**/node_modules/
 /outputs/qwen_plus/
 /outputs/qwen4_official_parity/reference_env/
 /outputs/qwen4_official_parity/checkpoint/

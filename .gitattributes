@@ -1,6 +1,9 @@
 # Bash reads these files directly from Windows checkouts mounted in WSL.
 *.sh text eol=lf
 
+# Teacher manifests validate the exact bytes of prompt and response files.
+data/teachers/**/*.jsonl text eol=lf
+
 # The research branch binds byte hashes for source snapshots and evaluation fixtures.
 advanced_llm/*.py text eol=lf
 configs/advanced_llm/*.json text eol=lf

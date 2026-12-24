@@ -4,7 +4,11 @@ import torch.nn.functional as F
 
 
 def completion_logps(logits, targets):
-    token_nll = F.cross_entropy(logits.float().transpose(1, 2), targets, reduction="none")
+    if logits.ndim != 3 or logits.shape[:2] != targets.shape:
+        raise ValueError("Expected [batch, time, vocab] logits and matching [batch, time] targets")
+    # Ignoring NLL alone leaves 0 * NaN in the log-softmax backward pass.
+    safe = logits.transpose(1, 2).masked_fill(targets.eq(-100).unsqueeze(1), 0)
+    token_nll = F.cross_entropy(safe.float(), targets, reduction="none")
     return -token_nll.sum(dim=1)
 
 

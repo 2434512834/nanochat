@@ -224,6 +224,24 @@ def weighted_index_map(lengths: list[int], labels: list[str], recipe: Mapping,
                        *, source_fingerprint: str,
                        cluster_ids: list[list[str]] | None = None) -> list[tuple[int, int]]:
     """Deterministic task sampling with per-item and optional content-cluster caps."""
+    mapping, _ = _weighted_plan(lengths, labels, recipe, source_fingerprint, cluster_ids)
+    return mapping
+
+
+def frozen_task_map(lengths: list[int], labels: list[str], recipe: Mapping, *,
+                    source_fingerprint: str, cluster_ids: list[list[str]]) -> tuple[list[tuple[int, int]], str]:
+    """Bind the SFT admission cache and resume checks to the same logical examples."""
+    mapping, changed = _weighted_plan(lengths, labels, recipe, source_fingerprint, cluster_ids)
+    # Legacy runs hashed the clusters alone. Preserve that identity exactly when
+    # every draw was legal. A skipped draw changes the order and possibly the RNG
+    # stream, so its old packed buffer must never be resumed under the new map.
+    identity = {"clusters": cluster_ids, "capped_order": mapping} if changed else cluster_ids
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return mapping, hashlib.sha256(payload).hexdigest()
+
+
+def _weighted_plan(lengths: list[int], labels: list[str], recipe: Mapping, source_fingerprint: str,
+                   cluster_ids: list[list[str]] | None) -> tuple[list[tuple[int, int]], bool]:
     validate_sampling_recipe(recipe, field="task", source_fingerprint=source_fingerprint)
     if len(lengths) != len(labels) or any(type(n) is not int or n < 0 for n in lengths):
         raise ValueError("task lengths and labels must align")
@@ -237,6 +255,7 @@ def weighted_index_map(lengths: list[int], labels: list[str], recipe: Mapping,
     mapping = []
     cap = recipe["max_exposures"]
     cluster_counts = Counter()
+    changed = False
     for task_index, (length, label) in enumerate(zip(lengths, labels)):
         weight = recipe["weights"][label]
         if type(weight) not in (float, int) or not math.isfinite(weight) or weight < 0:
@@ -255,17 +274,23 @@ def weighted_index_map(lengths: list[int], labels: list[str], recipe: Mapping,
             if not order:
                 raise ValueError(f"task {label!r} cannot meet its quota under the content-cluster cap")
             rng.shuffle(order)
-            take = min(length, remaining)
-            for local_index in order[:take]:
-                item_counts[local_index] += 1
+            for local_index in order:
                 if cluster_ids is not None:
-                    cluster_counts[cluster_ids[task_index][local_index]] += 1
+                    # Another physical item in this pass can exhaust this cluster.
+                    cluster = cluster_ids[task_index][local_index]
+                    if cluster_counts[cluster] >= cap:
+                        changed = True
+                        continue
+                    cluster_counts[cluster] += 1
+                item_counts[local_index] += 1
                 mapping.append((task_index, local_index))
                 remaining -= 1
+                if not remaining:
+                    break
     if not mapping:
         raise ValueError("recipe yields no training examples")
     rng.shuffle(mapping)
-    return mapping
+    return mapping, changed
 
 
 def normalized_content_hash(example: Mapping) -> str:
