@@ -5,9 +5,10 @@ import json
 import re
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+from typing import Literal
 
 from nanochat.attention import BUDGETED, VARIANTS
-from nanochat.ffn import FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation
+from nanochat.ffn import FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation, resolve_ffn_width
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
 from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
@@ -27,7 +28,8 @@ class GPTConfig:
     n_kv_head: int = 6
     n_embd: int = 768
     window_pattern: str = "L"
-    ffn_hidden_dim: int | None = None
+    # "auto" is constructor-only. Historical null widths mean exactly 4d.
+    ffn_hidden_dim: int | None | Literal["auto"] = "auto"
     ffn_activation: str = "relu2"
     long_window: int | None = None
     short_window: int | None = None
@@ -35,7 +37,7 @@ class GPTConfig:
     compute_dtype: str | None = None
     backout_mode: str = "midpoint"
     first_dense_layers: int = 0
-    expert_hidden_dim: int | None = None
+    expert_hidden_dim: int | None | Literal["auto"] = "auto"
     expert_latent_dim: int | None = None
     router_bias_rate: float = 0.
     residual_mode: str = "standard"
@@ -80,6 +82,12 @@ class GPTConfig:
     attention_output_gate: bool = False
 
     def __post_init__(self):
+        if self.ffn_hidden_dim == "auto":
+            self.ffn_hidden_dim = (resolve_ffn_width(self.n_embd, "swiglu")
+                                   if self.ffn_activation == "swiglu" else None)
+        if self.expert_hidden_dim == "auto":
+            self.expert_hidden_dim = (resolve_ffn_width(self.expert_latent_dim, "swiglu")
+                                      if self.expert_latent_dim and self.ffn_activation == "swiglu" else None)
         if isinstance(self.position, dict):
             self.position = RoPEConfig.from_dict(self.position)
 
@@ -247,6 +255,10 @@ def parse_model_config(document, *, require_digest=False):
         raise ValueError(f"missing GPTConfig fields: {sorted(missing)}")
     if (binding or require_digest) and values.get("text_profile") == "qwen4":
         values.setdefault("qwen_gated_streams", True)
+    # A missing latent expert width used the historical 4 * latent_dim.
+    values.setdefault("expert_hidden_dim", None)
+    if any(values.get(k) == "auto" for k in ("ffn_hidden_dim", "expert_hidden_dim")):
+        raise ValueError("Stored FFN widths must be concrete or legacy null")
     config = GPTConfig(**values)
     # Keep the on-disk identity unchanged. Only restored configurations may
     # request BF16 embeddings with FP32 AdamW moments (historical policy B).

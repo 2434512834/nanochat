@@ -17,7 +17,7 @@ from scripts.mid_train import compile_plan
 from scripts.model_scale import estimate
 from scripts.qwen4_teacher import PACK, read_manifest
 from scripts.stage_pipeline import run_pipeline
-from scripts.training_cli import base_parser, sft_parser
+from scripts.training_cli import add_ffn_options, base_parser, sft_parser
 
 EXPERIMENTS = ("rtx", "3090")
 
@@ -131,6 +131,13 @@ def build_plan(options, gpu):
     elif options.base_microbatch is not None:
         base["args"] = [f"--device-batch-size={options.base_microbatch}"
                         if arg.startswith("--device-batch-size=") else arg for arg in base["args"]]
+    # Keep the card's recipe unless the caller explicitly overrides a field.
+    for key in ("ffn_activation", "ffn_expansion", "ffn_hidden_dim", "ffn_align"):
+        value = getattr(options, key)
+        if value is not None:
+            flag = "--" + key.replace("_", "-") + "="
+            base["args"] = [a for a in base["args"] if not a.startswith(flag)]
+            base["args"].append(f"{flag}{value}")
     if options.stage_promotion:
         from nanochat.training_routes.admission import parse_training_row
         spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
@@ -306,6 +313,7 @@ def main(argv=None):
     parser.add_argument("--gpu-model", default="auto", type=detect.normalize,
                         help="Offline RTX plan defaults to 4060. --run detects and verifies the GPU")
     parser.add_argument("--run-dir", type=Path)
+    add_ffn_options(parser)
     parser.add_argument("--shared-ampere-plan", action="store_true",
                         help="Use a common A100/A800 plan identity. Hardware resume checks still apply")
     parser.add_argument("--backbone", choices=("dsa", "gqa-4", "plain"),

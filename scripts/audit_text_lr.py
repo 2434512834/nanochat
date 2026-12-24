@@ -19,7 +19,7 @@ def audit(plan):
     report = estimate(args, vocab)
     model = preview_model(args, vocab, "bfloat16")
     ref_args = copy(args)
-    ref_args.ffn_expansion = args.ffn_expansion or 4.
+    ref_args.ffn_activation = model.config.ffn_activation
     ref_args.ffn_align = args.ffn_align or 128
     ref = build_model_meta(ref_args, 12, "mha", vocab, "bfloat16", aspect_ratio=args.aspect_ratio)
     def count(m):

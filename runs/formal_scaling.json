@@ -5,7 +5,6 @@
     "head-dim": 128,
     "aspect-ratio": 64,
     "ffn-activation": "swiglu",
-    "ffn-expansion": 2.667,
     "ffn-align": 128,
     "max-seq-len": 2048,
     "total-batch-size": 262144,

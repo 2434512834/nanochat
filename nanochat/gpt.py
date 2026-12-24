@@ -262,8 +262,8 @@ class GPT(ModelStats, nn.Module):
             attn.c_k:        uniform, std=1/sqrt(n_embd)
             attn.c_v:        uniform, std=1/sqrt(n_embd)
             attn.c_proj:     zeros
-            mlp.c_fc:        uniform, std=1/sqrt(n_embd)
-            mlp.c_proj:      zeros
+            mlp.c_fc/c_gate: independent uniform, std=0.4/sqrt(n_embd)
+            mlp.c_proj:      zeros (Qwen4 uses normal std=0.02 for all MLP matrices)
         """
 
         if self.ngram is not None:

@@ -118,12 +118,8 @@ if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or 
     parser.error("--max-grad-norm must be positive and finite")
 if args.model_seed is not None and args.model_seed < 0:
     parser.error("--model-seed must be nonnegative")
-if args.ffn_expansion is not None and (not math.isfinite(args.ffn_expansion) or args.ffn_expansion <= 0):
-    parser.error("--ffn-expansion must be positive and finite")
 if args.ffn_hidden_dim is not None and args.ffn_hidden_dim <= 0:
     parser.error("--ffn-hidden-dim must be positive")
-if args.ffn_hidden_dim is not None and args.ffn_expansion is not None:
-    parser.error("--ffn-hidden-dim and --ffn-expansion are mutually exclusive")
 if args.ffn_align is not None and args.ffn_align <= 0:
     parser.error("--ffn-align must be positive")
 if args.train_profile_steps < 1:
@@ -442,6 +438,10 @@ for name, default, minimum in (("shuffle_buffer_size", 4096, 0), ("shuffle_activ
 
 if resuming:
     saved_user_config = meta_data.get("user_config", {})
+    if "ffn_width_version" in saved_user_config:
+        version = saved_user_config["ffn_width_version"]
+        if type(version) is not int or version != 2:
+            parser.error("Unsupported checkpoint FFN width policy")
     if args.dataset_path is None:
         args.dataset_path = saved_user_config.get("dataset_path")
     check_offline_resources()
@@ -555,7 +555,8 @@ print0(f"Vocab size: {vocab_size:,}")
 def build_model_meta(depth, attention, *, aspect_ratio=None):
     from scripts.model_scale import build_model_meta as build
     try:
-        return build(args, depth, attention, vocab_size, precision.dtype_name, aspect_ratio=aspect_ratio)
+        return build(args, depth, attention, vocab_size, precision.dtype_name, aspect_ratio=aspect_ratio,
+                     legacy_reference=resuming and "ffn_width_version" not in saved_user_config)
     except ValueError as error:
         parser.error(str(error))
 
@@ -656,7 +657,7 @@ if resuming:
         ("ffn_activation", model_config.ffn_activation),
         ("long_window", model_config.long_window),
         ("short_window", model_config.short_window),
-        ("ffn_expansion", saved_user_config.get("ffn_expansion", 4.0)),
+        ("ffn_expansion", saved_user_config.get("ffn_expansion", 4.0 if args.ffn_hidden_dim is None else None)),
         ("ffn_align", saved_user_config.get("ffn_align", 128)),
     ):
         requested = getattr(args, option)
@@ -721,8 +722,6 @@ else:
     args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(args.text_profile, "relu2")
     args.model_seed = 42 if args.model_seed is None else args.model_seed
     args.embedding_precision = args.embedding_precision or "A"
-    if args.ffn_hidden_dim is None:
-        args.ffn_expansion = 4.0 if args.ffn_expansion is None else args.ffn_expansion
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
 
     # Data order has its own seed. Only model initialization uses this seed.
@@ -845,6 +844,8 @@ if model.mtp_layer is not None and not args.mtp:
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
+if not resuming or "ffn_width_version" in saved_user_config:
+    user_config["ffn_width_version"] = 2
 if args.native_ablation is None:
     user_config.pop("native_ablation")
 use_dummy_wandb = args.run == "dummy" or not master_process

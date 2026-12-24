@@ -11,6 +11,8 @@ model:
   attention: gqa-2
   attention_backend: auto
   ffn_activation: relu2
+  # Optional ffn_align (128), and either ffn_expansion (e.g. "8/3")
+  # or ffn_hidden_dim. Omit both for the activation's default.
   context: 512
   independent_documents: true
   reset_document_positions: true

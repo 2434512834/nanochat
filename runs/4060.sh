@@ -103,6 +103,7 @@ import sys
 import yaml
 
 from nanochat.gpt import FFN_ACTIVATIONS
+from nanochat.ffn import resolve_ffn_width
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
 
@@ -124,11 +125,15 @@ try:
         raise ValueError("evaluation tokens must be a multiple of the training context (at least 2)")
     attention, ffn = model["attention"], model["ffn_activation"]
     kv_heads = {"mha": None, "gqa-2": 2, "gqa-4": 4}[attention]
-    _, query_heads, _ = head_layout(depth, aspect, head, kv_heads)
+    width, query_heads, _ = head_layout(depth, aspect, head, kv_heads)
     if kv_heads is not None and query_heads == kv_heads:
         raise ValueError("GQA requires more query heads than KV heads")
     if ffn not in FFN_ACTIVATIONS:
         raise ValueError(f"unknown FFN activation: {ffn!r}")
+    resolve_ffn_width(width, ffn, expansion=model.get("ffn_expansion"),
+                      hidden=model.get("ffn_hidden_dim"), align=model.get("ffn_align", 128))
+    ffn_args = [f"--{key.replace('_','-')}={model[key]}"
+                for key in ("ffn_expansion", "ffn_hidden_dim", "ffn_align") if model.get(key) is not None]
     backend = model.get("attention_backend", "auto")
     if backend not in ATTENTION_BACKENDS:
         raise ValueError(f"unknown attention backend: {backend!r}")
@@ -152,7 +157,7 @@ try:
 except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
     raise SystemExit(f"{path}: {error}") from error
 print(*paths, vocab, max_chars, depth, aspect, head, context, eval_tokens, attention, ffn, backend,
-      int(isolate), int(reset_positions), *sft_eval, sparse_capacity, sep="\n")
+      int(isolate), int(reset_positions), *sft_eval, sparse_capacity, *ffn_args, sep="\n")
 PY
 ) || fail 'Invalid 4060 YAML configuration.'
 mapfile -t config <<<"$config_values"
@@ -170,6 +175,7 @@ isolate=${config[12]} reset_positions=${config[13]}
 sft_eval_every=${config[14]} sft_min_examples=${config[15]} sft_min_targets=${config[16]}
 sft_min_task_examples=${config[17]} sft_early_stop_patience=${config[18]}
 sft_sparse_capacity=${config[19]}
+ffn_args=("${config[@]:20}")
 base_document_args=(--no-independent-documents --no-reset-document-positions)
 if (( isolate )); then base_document_args[0]=--independent-documents; fi
 if (( reset_positions )); then base_document_args[1]=--reset-document-positions; fi
@@ -320,6 +326,9 @@ fi
 if (( ${#sft_holdout_args[@]} )); then
     settings+=$'\nverify-rl-holdout'
 fi
+if (( ${#ffn_args[@]} )); then
+    settings+=$'\n'"ffn-options-${ffn_args[*]}"
+fi
 if [[ $convert_config_sha != none ]]; then
     settings+=$'\n'"convert-config-$convert_config_sha"
 fi
@@ -386,7 +395,7 @@ for ((transition=0; transition<12; transition++)); do
                 -- "$python" -m scripts.base_train "${gpu_args[@]}" "${resume[@]}" --dataset-path "$parquet_dir" \
                 "${budget_args[@]}" \
                 --depth="$depth" --aspect-ratio="$aspect_ratio" --head-dim="$head_dim" \
-                --attention="$attention" --ffn-activation="$ffn_activation" --window-pattern=L --max-seq-len="$context" \
+                --attention="$attention" --ffn-activation="$ffn_activation" "${ffn_args[@]}" --window-pattern=L --max-seq-len="$context" \
                 --reject-cross-split-duplicates "${base_document_args[@]}" \
                 --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
                 --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \

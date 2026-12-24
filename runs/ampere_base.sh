@@ -128,7 +128,13 @@ PY
         *) echo "ROPE_DYNAMIC_CACHE must be on or off." >&2; return 2 ;;
     esac
     local model_tag="d$DEPTH"
+    local -a ffn_args=()
+    if [[ -n ${FFN_ACTIVATION:-} ]]; then ffn_args+=("--ffn-activation=$FFN_ACTIVATION"); fi
+    if [[ -n ${FFN_EXPANSION:-} ]]; then ffn_args+=("--ffn-expansion=$FFN_EXPANSION"); fi
+    if [[ -n ${FFN_HIDDEN_DIM:-} ]]; then ffn_args+=("--ffn-hidden-dim=$FFN_HIDDEN_DIM"); fi
+    if [[ -n ${FFN_ALIGN:-} ]]; then ffn_args+=("--ffn-align=$FFN_ALIGN"); fi
     "${launch[@]}" -m scripts.base_train \
+        "${ffn_args[@]}" \
         --device-type=cuda --gpu-model="$gpu" --compute-dtype=bfloat16 \
         --attention=mha --attention-backend=fa2 --fa2-mode=full \
         "${deterministic_args[@]}" --embedding-precision="${EMBEDDING_PRECISION:-A}" \

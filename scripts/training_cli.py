@@ -9,6 +9,7 @@ from nanochat.attention import VENDORS
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
+from nanochat.ffn import parse_expansion
 from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
@@ -89,6 +90,16 @@ def _add_common_options(parser):
     memory_options(parser)
 
 
+def add_ffn_options(parser):
+    parser.add_argument("--ffn-activation", choices=FFN_ACTIVATIONS,
+                        help="Override the fresh training activation. Resumes use the saved architecture.")
+    width = parser.add_mutually_exclusive_group()
+    width.add_argument("--ffn-expansion", type=parse_expansion,
+                       help="Positive ratio or fraction. Default 8/3 for SwiGLU, 4 for other activations.")
+    width.add_argument("--ffn-hidden-dim", type=int, help="Exact aligned hidden width")
+    parser.add_argument("--ffn-align", type=int, help="FFN alignment multiple (default 128)")
+
+
 def base_parser():
     from nanochat.gpu_profiles.cli import add_optimizations
     parser = argparse.ArgumentParser(description="Pretrain base model", allow_abbrev=False)
@@ -162,11 +173,7 @@ def base_parser():
     parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
     parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
     parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
-    parser.add_argument("--ffn-expansion", type=float, default=None, help="FFN hidden width divided by model width (default: 4.0)")
-    parser.add_argument("--ffn-activation", choices=FFN_ACTIVATIONS, default=None,
-                        help="FFN activation for fresh training (default: relu2); resumes use the saved architecture")
-    parser.add_argument("--ffn-hidden-dim", type=int, default=None, help="exact FFN hidden width; mutually exclusive with --ffn-expansion")
-    parser.add_argument("--ffn-align", type=int, default=None, help="round FFN hidden width up to this multiple (default: 128)")
+    add_ffn_options(parser)
     parser.add_argument("--embedding-precision", choices=("A", "C"), default=None,
                         help="Embedding weights and AdamW moments under BF16 training: A (default) uses BF16, C uses FP32")
     # Training horizon (only one used, in order of precedence)

@@ -1,6 +1,6 @@
 """Build the actual training architecture on meta tensors before allocating weights."""
-import math
 import torch
+from nanochat.ffn import resolve_ffn_width
 
 from nanochat.attention import BUDGETED, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
@@ -10,7 +10,7 @@ from nanochat.training_routes.architecture import profile_attention, DEFAULTS
 from scripts.training_cli import GQA_KV_HEADS, DEFAULT_TRAIN_ATTENTION
 
 
-def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
+def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None, legacy_reference=False):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
@@ -34,10 +34,18 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
         depth, args.aspect_ratio if aspect_ratio is None else aspect_ratio,
         args.head_dim, GQA_KV_HEADS.get(attention),
     )
-    ffn_hidden_dim = (args.ffn_hidden_dim if args.ffn_hidden_dim is not None else
-                      math.ceil(model_dim * args.ffn_expansion / args.ffn_align) * args.ffn_align)
-    if ffn_hidden_dim % args.ffn_align:
-        raise ValueError("--ffn-hidden-dim must be a multiple of --ffn-align")
+    align = 128 if args.ffn_align is None else args.ffn_align
+    if legacy_reference and args.ffn_hidden_dim is None:
+        # Only the scaling reference on a historical BASE resume used float ceil.
+        import math
+        ffn_hidden_dim = math.ceil(model_dim * args.ffn_expansion / align) * align
+    else:
+        ffn_hidden_dim = resolve_ffn_width(model_dim, args.ffn_activation, expansion=args.ffn_expansion,
+                                          hidden=args.ffn_hidden_dim, align=align)
+    if (extensions["expert_latent_dim"] and extensions["expert_hidden_dim"] is None
+            and args.ffn_activation == "swiglu" and not legacy_reference):
+        extensions["expert_hidden_dim"] = resolve_ffn_width(
+            extensions["expert_latent_dim"], args.ffn_activation, expansion=args.ffn_expansion, align=align)
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         **extensions,
@@ -64,7 +72,6 @@ def preview_model(args, vocab_size, dtype):
     args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(getattr(args, "text_profile", "native"), "relu2")
     args.embedding_precision = args.embedding_precision or "A"
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
-    args.ffn_expansion = 4. if args.ffn_expansion is None else args.ffn_expansion
     if args.model_type == "moe" and not args.experts:
         args.experts = 8
     for name in ("dsa_top_k", "qsa_budget", "sparse_budget"):

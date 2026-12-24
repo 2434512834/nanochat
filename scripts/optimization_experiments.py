@@ -47,10 +47,8 @@ def parse_candidate(value: str) -> tuple[int, int, int]:
 
 
 def resolve_ffn_hidden_dim(n_embd: int, ratio: Fraction, align: int) -> int:
-    """Match Base's float CLI expansion and round up to the saved alignment."""
-    if n_embd <= 0 or ratio <= 0 or align <= 0:
-        raise ValueError("n_embd, FFN ratio and alignment must be positive")
-    return math.ceil(n_embd * float(ratio) / align) * align
+    from nanochat.ffn import resolve_ffn_width
+    return resolve_ffn_width(n_embd, "relu2", expansion=ratio, align=align)
 
 
 def build_candidate(

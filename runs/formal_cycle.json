@@ -41,7 +41,6 @@
         "--aspect-ratio=64",
         "--head-dim=128",
         "--ffn-activation=swiglu",
-        "--ffn-expansion=2.667",
         "--ffn-align=128",
         "--total-batch-size=262144",
         "--device-batch-size=1",

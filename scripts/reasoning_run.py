@@ -20,6 +20,7 @@ import yaml
 from data.reasoning_corpus import load_manifest, load_split, normalize_prompt
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataset import fingerprint_parquet_files, get_parquet_paths
+from nanochat.ffn import resolve_ffn_width
 from nanochat.fixed_eval import compare_reports, sha256_file
 from nanochat.run_identity import _write_json_atomic
 from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
@@ -83,6 +84,10 @@ def read_config(path):
     values = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(values, dict) or not isinstance(values.get("answer_weights"), list):
         raise ValueError("Expected a configuration mapping with an answer_weights list")
+    # Store only the resolved integer so existing experiment identities stay stable.
+    width, _, _ = head_layout(values["depth"], values["aspect_ratio"], values["head_dim"], 2)
+    values["ffn_hidden_dim"] = resolve_ffn_width(
+        width, "swiglu", hidden=values.get("ffn_hidden_dim"), expansion=values.pop("ffn_expansion", None))
     config = RunConfig(**(values | {"answer_weights": tuple(values["answer_weights"])}))
     config.validate()
     return config

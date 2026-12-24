@@ -156,10 +156,11 @@ def main(argv=None):
         if (min(width, depth, head_dim) <= 0 or width < 24 or width % depth
                 or head_dim % 2 or width % head_dim or width // head_dim % 4 or width // head_dim <= 4):
             parser.error("Require exact width and more than four query heads divisible by four")
-        for hidden in args.ffn_hidden_dim or [4 * width]:
-            if hidden <= 0 or hidden % 8:
-                parser.error("FFN widths must be positive multiples of eight")
-            for activation in args.activation or ["relu2"]:
+        from nanochat.ffn import resolve_ffn_width
+        for activation in args.activation or ["relu2"]:
+            for hidden in args.ffn_hidden_dim or [resolve_ffn_width(width, activation, align=8)]:
+                if hidden <= 0 or hidden % 8:
+                    parser.error("FFN widths must be positive multiples of eight")
                 for kv in GQA:
                     arm = Arm(width, depth, head_dim, kv, hidden, activation)
                     if arm.tag in arms:
