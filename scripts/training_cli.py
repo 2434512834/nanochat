@@ -190,6 +190,8 @@ def base_parser():
     parser.add_argument("--weight-decay", type=float, default=0.28, help="scheduled weight decay for Transformer matrices")
     parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for Transformer matrices before batch scaling")
     parser.add_argument("--muon-ns-steps", type=int, choices=(1, 2, 3, 4, 5, 8), default=5)
+    parser.add_argument("--muon-update-chunk", type=int, default=0,
+                        help="Preflight only: single-rank Muon group chunk, 0 (default) or >=2")
     parser.add_argument("--gdn-qkv-split", choices=("whole", "projection", "head"), default="whole",
                         help="GDN QKV Muon orthogonalization boundary")
     parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")

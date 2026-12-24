@@ -1,0 +1,13 @@
+{
+  "family": "a100",
+  "seed": 42,
+  "input_tokens": 262144,
+  "context": 2048,
+  "width": 2048,
+  "ffn": 5504,
+  "parameters": 1762000986,
+  "microbatches": [1, 2, 4, 8],
+  "screen": {"runs": 3, "warmup": 5, "updates": 10},
+  "confirm": {"pairs": 5, "warmup": 5, "updates": 20, "min_seconds": 120},
+  "probe": {"muon_update_chunk": 4, "full_sequence_backend": "torch"}
+}

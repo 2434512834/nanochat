@@ -313,12 +313,12 @@ if resuming:
     tokenizer_verified = meta_data["tokenizer_verified"]
     # Historical checkpoints used periodic validation by default.
     saved_user_options = {"matrix_optimizer": "muon", "lr_phases": None, "eval_final_only": False,
-                          "lr_decay": "linear", "recompute": "off",
+                          "lr_decay": "linear", "recompute": "off", "muon_update_chunk": 0,
                           "mtp_depth": 0, "mtp_weight": 0.1, "fim_rate": 0.,
                           "router_balance": 0.0, "router_z_loss": 0.0,
                           "loss_chunk_size": 0, **meta_data.get("user_config", {})}
     frozen_options = (
-        "matrix_optimizer", "gdn_qkv_split", "muon_ns_steps",
+        "matrix_optimizer", "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
         "router_balance", "router_z_loss", "fim_rate",
         "lr_phases", "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
@@ -751,6 +751,13 @@ if args.native_ablation is not None:
 # Allocate fixed training shapes outside torch.compile and CUDA graph capture.
 if model.config.position is not None:
     model.grow_rotary_cache(args.max_seq_len)
+if type(args.muon_update_chunk) is not int or (args.muon_update_chunk != 0 and args.muon_update_chunk < 2):
+    parser.error("--muon-update-chunk must be zero or at least two")
+if args.muon_update_chunk and (distributed or args.matrix_optimizer != "muon"):
+    parser.error("--muon-update-chunk requires single-rank Muon")
+if args.muon_update_chunk and (not os.getenv("NANOCHAT_TRIAL_RESULT")
+                               or os.getenv("NANOCHAT_GRID_CHUNK") not in ("1", "2")):
+    parser.error("Chunked Muon is restricted to one/two-update preflight trials pending numerical acceptance")
 prior_policy = meta_data.get("training_policy", {}) if resuming else {}
 if args.residual_gate_probe_every < 0 or args.residual_gate_probe_tokens < 1:
     parser.error("Residual gate probing requires a nonnegative interval and positive token cap")
@@ -988,6 +995,7 @@ if resuming:
             if saved_scaler is None:
                 raise ValueError("FP16 resume requires a checkpoint with GradScaler state for exact continuation.")
             scaler.load_state_dict(saved_scaler)
+optimizer.muon_update_chunk = args.muon_update_chunk
 optimizer.set_gradient_policy(args.max_grad_norm)
 matrix_decay_key = f"effective_{args.matrix_optimizer}_decay"
 if resuming and args.matrix_optimizer == "adamw" and matrix_decay_key not in saved_schedule:

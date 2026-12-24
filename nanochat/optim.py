@@ -342,6 +342,7 @@ class MuonAdamW(torch.optim.Optimizer):
             if group["kind"] == "adamw" and group.get("state_dtype", "param") not in ("param", "float32"):
                 raise ValueError("AdamW state_dtype must be 'param' or 'float32'")
         super().__init__(param_groups, defaults={})
+        self.muon_update_chunk = 0
         # 0-D CPU tensors to avoid torch.compile recompilation when values change
         self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -382,6 +383,10 @@ class MuonAdamW(torch.optim.Optimizer):
         # Parameter metadata can change without add_param_group or a change
         # in world size. Check it during the existing gradient traversal.
         local_error = None
+        if type(self.muon_update_chunk) is not int or (self.muon_update_chunk != 0 and self.muon_update_chunk < 2):
+            local_error = "muon_update_chunk must be zero or at least two"
+        elif self.muon_update_chunk and world_size != 1:
+            local_error = "Chunked Muon updates require a single rank"
         seen = set()
         for index, group in enumerate(self.param_groups):
             kind = group.get("kind")
@@ -777,25 +782,46 @@ class MuonAdamW(torch.optim.Optimizer):
 
         stacked_owned = None
         if num_owned > 0:
-            owned_params = [params[start_idx + i] for i in range(num_owned)]
-            stacked_owned = torch.stack(owned_params)
-
             # Fill 0-D tensors and run fused kernel
             self._muon_momentum_t.fill_(group["momentum"])
             self._muon_beta2_t.fill_(group["beta2"])
             self._muon_lr_t.fill_(self._muon_effective_lr(group["lr"], shape))
             self._muon_wd_t.fill_(group["weight_decay"])
             muon_step = muon_step_fused
-            if stacked_owned.device.type == "cpu":
+            if device.type == "cpu":
                 muon_step = getattr(muon_step, "__wrapped__", muon_step)
-            muon_step(
-                grad_chunk[:num_owned], stacked_owned,
-                state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
-                self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
-                group["ns_steps"], red_dim,
-                group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16),
-                group.get("block_rows", 0),
-            )
+            # The single-rank reduction owns a private stack, independent of p.grad.
+            # Stage updates there after the global norm check, preserving deferred
+            # copy-back and the original momentum layout. Never split a matrix.
+            limit = self.muon_update_chunk
+            for start in range(0, num_owned, limit or num_owned):
+                stop = min(start + limit, num_owned) if limit else num_owned
+                part = slice(start, stop)
+                stacked_owned = torch.stack(params[start_idx + start:start_idx + stop])
+                work_grad = grad_chunk[part]
+                momentum = state["momentum_buffer"][part]
+                variance = state["second_momentum_buffer"][part]
+                # A singleton tail can switch CUDA from batched GEMM to GEMM.
+                # Keep the original batched arithmetic for the final matrix,
+                # discarding the second independent lane after the update.
+                pad = limit > 1 and num_owned > 1 and stop - start == 1
+                if pad:
+                    work_grad, stacked_owned, momentum, variance = (
+                        torch.cat((t, t)) for t in (work_grad, stacked_owned, momentum, variance))
+                muon_step(
+                    work_grad, stacked_owned, momentum, variance,
+                    self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
+                    group["ns_steps"], red_dim,
+                    group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16),
+                    group.get("block_rows", 0),
+                )
+                if pad:
+                    state["momentum_buffer"][part].copy_(momentum[:1])
+                    state["second_momentum_buffer"][part].copy_(variance[:1])
+                    stacked_owned = stacked_owned[:1]
+                if limit:
+                    grad_chunk[part].copy_(stacked_owned)
+                    stacked_owned = grad_chunk
 
         if info['stacked_grads'] is None:
             # Single rank: no gather needed, the updated stack maps directly onto the params
