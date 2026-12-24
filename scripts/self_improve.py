@@ -85,6 +85,9 @@ def prompts(rows):
 
 
 def run(spec, *, promotion_check=None, audit_stage=None):
+    protect_first = spec.get("protect_first_answer", False)
+    if type(protect_first) is not bool:
+        raise ValueError("protect_first_answer must be boolean")
     workers = spec.get("expert_processes", 1)
     if type(workers) is not int or workers < 1:
         raise ValueError("Expected a positive expert process count")
@@ -192,7 +195,7 @@ def run(spec, *, promotion_check=None, audit_stage=None):
         else:
             candidate = source_id(dict(dir=str(output), step=spec["steps"]))
             metrics = assess(candidate)
-            passed = improves(metrics, score)
+            passed = improves(metrics, score, protect_first_answer=protect_first)
             if passed and promotion_check:
                 passed = promotion_check(candidate, index)
             decision = dict(passed=passed, source=candidate, metrics=metrics)

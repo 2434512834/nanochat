@@ -66,7 +66,7 @@ def assess_stage(mode, rule, checkpoint):
     return dict(rule, observed=observed, passed=passed)
 
 
-def improves(current, baseline):
+def improves(current, baseline, *, protect_first_answer=False):
     """Require a strict aggregate gain without sacrificing any domain."""
     if current["count"] != baseline["count"] or not baseline["domains"] or (
             current["domains"].keys() != baseline["domains"].keys()):
@@ -74,6 +74,15 @@ def improves(current, baseline):
     for row in (current, baseline):
         if not all(0 <= v <= 1 for v in (row["accuracy"], *row["domains"].values())):
             raise ValueError("Invalid development score")
+    if protect_first_answer:
+        for row in (current, baseline):
+            first = row.get("first_domains")
+            if (not isinstance(first, dict) or first.keys() != row["domains"].keys()
+                    or row.get("correction", {}).get("compared") != row["count"]
+                    or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in first.values())):
+                raise ValueError("Missing or invalid first-answer scores")
+        if any(current["first_domains"][k] < v for k, v in baseline["first_domains"].items()):
+            return False
     return current["accuracy"] > baseline["accuracy"] and all(
         current["domains"][k] >= v for k, v in baseline["domains"].items())
 
@@ -119,6 +128,8 @@ def evaluate_dev(gate, directory, step, checkpoint_id, reports, baseline=None):
     ]
     if baseline:
         command.extend(["--compare-with", str(baseline), "--max-accuracy-drop", str(gate["max_drop"])])
+        if "max_domain_drop" in gate:
+            command.extend(["--max-domain-drop", str(gate["max_domain_drop"])])
     subprocess.run(command, check=True)
     result = json.loads(report.read_bytes())
     if result["model"]["checkpoint_id"] != checkpoint_id:
@@ -129,6 +140,29 @@ def evaluate_dev(gate, directory, step, checkpoint_id, reports, baseline=None):
     ):
         raise ValueError(f"Development regression or accuracy below threshold: {report}")
     return report
+
+
+def track_domains(gates, reports, previous):
+    """Track per-suite domain maxima across promoted chat checkpoints only."""
+    best, failures = {}, {}
+    for index, (gate, domains) in enumerate(zip(gates, reports, strict=True)):
+        if "max_domain_drop" not in gate:
+            continue
+        key = str(index)
+        prior = previous.get("best_domains", {}).get(key) if previous else None
+        if not domains or (previous and (not prior or prior.keys() != domains.keys())):
+            raise ValueError("Missing or changed development domains")
+        best[key] = {}
+        for name, row in sorted(domains.items()):
+            old = prior[name] if prior else row
+            total = row["total"]
+            if (type(total) is not int or total < 1 or total != old["total"]
+                    or any(type(r["correct"]) is not int or not 0 <= r["correct"] <= total for r in (row, old))):
+                raise ValueError("Invalid or changed domain counts")
+            if (old["correct"] - row["correct"]) / total > gate["max_domain_drop"]:
+                failures.setdefault(key, []).append(name)
+            best[key][name] = dict(total=total, correct=max(old["correct"], row["correct"]))
+    return best, failures
 
 
 def assess(gates, scores, previous):

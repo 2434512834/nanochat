@@ -51,5 +51,15 @@ def make_objective(mode, model, reference, args, device):
             logits = project_positions(model, x, positions)
             return kd_loss(logits, teacher_logits, y, args, preselected=positions is not None), None
         # GPT's native supervised loss uses -1 for ignored targets.
-        return model(x, y.masked_fill(y == -100, -1)), None
+        labels = y.masked_fill(y == -100, -1)
+        if mode == "distill" and getattr(args, "response_active_only", False):
+            # pair_plan transfers this exact host label vector. Counting here
+            # keeps CUDA nonzero and its synchronization out of the hot path.
+            count = sum(t != -100 for t in targets)
+            if not count:
+                raise ValueError("Text teacher example has no supervised targets")
+            if count < len(targets):
+                return model(x, labels, sparse_lm_head_capacity=count,
+                             sparse_lm_head_targets_verified=True), None
+        return model(x, labels), None
     return objective

@@ -109,10 +109,8 @@ class Block(nn.Module):
         self.mixer = DepthMixer(config, layer_idx) if config.residual_mode != "standard" else None
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, report_router=False, *, _validated_pos=None, shared=None, evidence=None):
+                document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
         kwargs = {} if shared is None else {"shared": shared}
-        if evidence is not None:
-            kwargs["evidence"] = evidence
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
         if self.attn_stream is not None:
             read, gain = self.attn_stream(x)
@@ -185,6 +183,18 @@ class GPT(ModelStats, nn.Module):
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
         self.vision = VisionEncoder(config) if config.vision_image_size else None
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        if config.text_profile == "plain":
+            self.ngram = self.backout_layer = None
+        else:
+            self._build_native_mixing(config)
+        # Rotary buffers are non-persistent and may be constructed on meta.
+        self.rotary_seq_len, _ = rotary_limits(config)
+        head_dim = config.attention_head_dim
+        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    def _build_native_mixing(self, config):
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
@@ -209,12 +219,6 @@ class GPT(ModelStats, nn.Module):
             self.smear_gate.requires_grad_(False)
             self.smear_lambda.requires_grad_(False)
             self.backout_lambda.requires_grad_(False)
-        # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
-        self.rotary_seq_len, _ = rotary_limits(config)
-        head_dim = config.attention_head_dim
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
-        self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
-        self.register_buffer("sin", sin, persistent=False)
 
     @property
     def attention_backend(self):
@@ -349,7 +353,18 @@ class GPT(ModelStats, nn.Module):
         if self.vision is not None:
             self.vision.reset_parameters()
 
-        # Per-layer scalars
+        if self.config.text_profile != "plain":
+            self._init_native_mixing()
+        self.init_rotary_embeddings()
+
+        # Keep FP16 GradScaler master weights in full precision.
+        if self.compute_dtype != torch.float16 and self.config.embedding_precision != "C":
+            self.transformer.wte.to(dtype=self.compute_dtype)
+            if self.ngram is not None:
+                self.ngram.to(dtype=self.compute_dtype)
+
+    @torch.no_grad()
+    def _init_native_mixing(self):
         # Per-layer resid init: stronger residual at early layers, weaker at deep layers
         n_layer = self.config.n_layer
         for i in range(n_layer):
@@ -371,16 +386,6 @@ class GPT(ModelStats, nn.Module):
         torch.nn.init.zeros_(self.smear_lambda)
         torch.nn.init.constant_(self.backout_lambda, 0.2)
         torch.nn.init.uniform_(self.smear_gate.weight, 0.0, 0.02)
-
-        self.init_rotary_embeddings()
-
-        # Cast embeddings to the resolved model compute dtype: optimizer can tolerate reduced-precision
-        # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
-        # because GradScaler cannot unscale fp16 gradients.
-        if self.compute_dtype != torch.float16 and self.config.embedding_precision != "C":
-            self.transformer.wte.to(dtype=self.compute_dtype)
-            if self.ngram is not None:
-                self.ngram.to(dtype=self.compute_dtype)
 
     def init_rotary_embeddings(self):
         """Rebuild the non-persistent RoPE buffers on the embedding device."""
@@ -489,11 +494,13 @@ class GPT(ModelStats, nn.Module):
         if self.ngram is not None:
             embedding_params.append(self.ngram.weight)
         lm_head_params = list(self.lm_head.parameters())
-        resid_params = [self.resid_lambdas] if self.resid_lambdas.requires_grad else []
-        x0_params = [self.x0_lambdas] if self.x0_lambdas.requires_grad else []
-        smear_params = [p for p in (self.smear_gate.weight, self.smear_lambda) if p.requires_grad]
-        if self.backout_lambda.requires_grad:
-            smear_params.append(self.backout_lambda)
+        resid_params, x0_params, smear_params = [], [], []
+        if self.config.text_profile != "plain":
+            resid_params = [self.resid_lambdas] if self.resid_lambdas.requires_grad else []
+            x0_params = [self.x0_lambdas] if self.x0_lambdas.requires_grad else []
+            smear_params = [p for p in (self.smear_gate.weight, self.smear_lambda) if p.requires_grad]
+            if self.backout_lambda.requires_grad:
+                smear_params.append(self.backout_lambda)
         assert sum(p.requires_grad for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(resid_params) + len(x0_params) + len(smear_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
@@ -627,11 +634,8 @@ class GPT(ModelStats, nn.Module):
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
-                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None, _evidence=None):
+                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None):
         B, T = idx.size()
-        if _evidence is not None and (not self.training or targets is None or kv_cache is not None
-                                      or self.recompute_mode != "off"):
-            raise ValueError("Evidence requires supervised training without KV or recomputation")
         if logits_mode not in ('all', 'last', 'none', 'hidden'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
         if logits_mode != 'all' and targets is not None:
@@ -697,7 +701,10 @@ class GPT(ModelStats, nn.Module):
                     or kv_cache.k_cache.device != idx.device or kv_cache.k_cache.dtype != self.compute_dtype):
                 raise ValueError("KV cache is incompatible with this model and input")
             prev = kv_cache.prev_embedding
-            if T0 == 0:
+            if self.config.text_profile == "plain":
+                if prev is not None:
+                    raise ValueError("plain KV cache must not contain prev_embedding")
+            elif T0 == 0:
                 if prev is not None:
                     raise ValueError("Empty KV cache must not have prev_embedding")
             elif (prev is None or prev.shape != (B, 1, self.config.n_embd)
@@ -759,7 +766,9 @@ class GPT(ModelStats, nn.Module):
             x = normalize(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
-        if self.config.text_profile == "qwen4":
+        if self.config.text_profile == "plain":
+            next_embedding = None
+        elif self.config.text_profile == "qwen4":
             if kv_cache is not None:
                 # Keep the cache layout compatible with existing native paths.
                 next_embedding = x[:, -1:, :].clone()
@@ -782,7 +791,7 @@ class GPT(ModelStats, nn.Module):
         # Forward the trunk of the Transformer
         if self.stream_readout is not None:
             x = x.unsqueeze(-2).expand(-1, -1, 4, -1)
-        x0 = x  # save initial normalized embedding for x0 residual
+        x0 = None if self.config.text_profile in ("plain", "qwen4") else x
         x_backout = None
         penalties = 0
         history = []
@@ -796,7 +805,7 @@ class GPT(ModelStats, nn.Module):
                     kv_cache.pending_hybrid[-1] = ple_state
             if span and i % span == 0:
                 start_residual = x
-            if self.config.text_profile != "qwen4":
+            if x0 is not None:
                 x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             if block.mixer is not None:
                 x = residual_input = block.mixer.combine(x, history)
@@ -808,8 +817,7 @@ class GPT(ModelStats, nn.Module):
             else:
                 x = block(x, cos_sin, window_size, kv_cache, attention_backend,
                           document_masks.get(window_size), report_router,
-                          _validated_pos=T0 if kv_cache is not None else None, shared=shared,
-                          evidence=_evidence.get(i) if _evidence is not None else None)
+                          _validated_pos=T0 if kv_cache is not None else None, shared=shared)
             if report_router:
                 x, balance, z_loss = x
                 penalties = penalties + router_balance * balance + router_z_loss * z_loss

@@ -53,7 +53,7 @@ def validate_rotary(c):
     width = c.n_embd // c.n_head
     p = c.position
     if p is not None or c.rope_mode == "yarn":
-        if (c.text_profile != "native" or c.use_mla or c.attention_variant is not None
+        if (c.text_profile not in ("native", "plain") or c.use_mla or c.attention_variant is not None
                 or c.dsa_top_k is not None or c.qsa_budget is not None or c.mtp_attention):
             raise ValueError("Custom RoPE geometry and YaRN work only with existing MHA/GQA attention")
     if p is not None:

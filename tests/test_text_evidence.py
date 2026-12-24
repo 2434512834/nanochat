@@ -1,4 +1,6 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from inspect import signature
 from unittest.mock import patch
 import torch
 from nanochat.gpt import GPT,GPTConfig
@@ -54,6 +56,31 @@ class TestEvidence(unittest.TestCase):
         m.window_sizes[0]=(1,0)
         with self.assertRaises(ValueError):
             evidence_loss(m,x,y,[Link(0,0,0,5,1,2)],weight=.1)
+
+    def test_observation_is_local_to_experiment(self):
+        m,x,y=self.m,self.x,self.y
+        self.assertNotIn("_evidence", signature(m.forward).parameters)
+        self.assertNotIn("evidence", signature(m.transformer.h[0].forward).parameters)
+        attn=m.transformer.h[-1].attn
+        before=m(x).detach()
+        forward=m.forward
+        def interleaved(*args, **kwargs):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                torch.testing.assert_close(pool.submit(forward, x).result(), before)
+            return forward(*args, **kwargs)
+        with patch.object(m, "forward", side_effect=interleaved), patch.object(
+                attn, "project", wraps=attn.project) as project:
+            total,_,_=evidence_loss(m,x,y,[self.link,Link(0,0,0,4,1,2)],weight=.1)
+            self.assertEqual(project.call_count,2)
+        total.backward()
+        for block in m.transformer.h:
+            self.assertFalse(block.attn._forward_pre_hooks)
+            self.assertGreater(block.attn.c_q.weight.grad.abs().max().item(),0.)
+        with patch.object(attn, "project", side_effect=RuntimeError("projection failed")):
+            with self.assertRaisesRegex(RuntimeError, "projection failed"):
+                evidence_loss(m,x,y,[self.link],weight=.1)
+        self.assertFalse(attn._forward_pre_hooks)
+        torch.testing.assert_close(m(x),before)
 
     def test_isolation(self):
         m,x,y=self.m,self.x,self.y

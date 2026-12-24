@@ -1,5 +1,7 @@
 """Opt-in eager training helper. Span annotations never enter the GPT inputs."""
+from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import get_ident
 import math
 import torch
 from nanochat.attention_common import CausalSelfAttention
@@ -92,9 +94,21 @@ def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, rese
             gold_log = torch.logsumexp(scores.masked_fill(~gold,-torch.inf),-1)
             collected.append(all_log-gold_log)
         return observe
-    observers = {layer: capture(layer, annotations) for layer, annotations in groups.items()}
-    main = model(ids, targets, loss_reduction="mean", document_ids=document_ids,
-                 reset_document_positions=reset_positions, _evidence=observers or None)
+    # Only this eager call needs to see post-RoPE Q/K. Leave the GPT and
+    # Block signatures, projection implementation and existing hooks alone.
+    owner = get_ident()
+    with ExitStack() as hooks:
+        for layer, annotations in groups.items():
+            observe = capture(layer, annotations)
+            def attach(module, args, kwargs, *, observer=observe):
+                if get_ident() == owner:
+                    if "_observe_qk" in kwargs:
+                        raise RuntimeError("conflicting Q/K observers")
+                    return args, dict(kwargs, _observe_qk=observer)
+            attn = model.transformer.h[layer].attn
+            hooks.enter_context(attn.register_forward_pre_hook(attach, with_kwargs=True))
+        main = model(ids, targets, loss_reduction="mean", document_ids=document_ids,
+                     reset_document_positions=reset_positions)
     if len(collected) != len(groups):
         raise RuntimeError("the selected layers were not called exactly once")
     aux = torch.stack([values.mean() for values in collected]).mean() if collected else main.new_zeros(())

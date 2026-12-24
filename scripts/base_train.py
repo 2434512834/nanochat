@@ -833,6 +833,8 @@ try:
 except ValueError as error:
     parser.error(str(error))
 args.mtp = bool(args.mtp_depth)
+if args.text_profile == "plain" and args.mtp:
+    parser.error("plain text training does not support MTP")
 if model.mtp_layer is not None and not args.mtp:
     parser.error("A dedicated MTP decoder requires a positive MTP depth")
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:

@@ -103,6 +103,8 @@ def main(argv=None):
                         help="Earlier item-level report under the identical protocol")
     parser.add_argument("--max-accuracy-drop", type=float, default=0.0,
                         help="Predeclared paired accuracy regression threshold, as a fraction")
+    parser.add_argument("--max-domain-drop", type=float,
+                        help="Maximum accuracy drop per domain under --compare-with, as a fraction")
     args = parser.parse_args(argv)
     if args.checkpoint_dir and (args.model_tag or args.step is None):
         parser.error("--checkpoint-dir requires --step and excludes --model-tag")
@@ -112,6 +114,8 @@ def main(argv=None):
         parser.error(str(error))
     if not 0 <= args.max_accuracy_drop <= 1:
         parser.error("--max-accuracy-drop must be between 0 and 1")
+    if args.max_domain_drop is not None and (not args.compare_with or not 0 <= args.max_domain_drop <= 1):
+        parser.error("--max-domain-drop requires --compare-with and a fraction in [0, 1]")
     if args.split_audit_report and len(args.split_audit_report) != len(args.train_dataset_dir):
         parser.error("--split-audit-report must appear once per --train-dataset-dir")
     offline_issues = preflight_offline(
@@ -344,6 +348,7 @@ def main(argv=None):
                     earlier = json.load(stream)
                 report["paired_comparison"] = compare_reports(
                     earlier, report, max_accuracy_drop=args.max_accuracy_drop,
+                    max_domain_drop=args.max_domain_drop,
                 )
             args.output.parent.mkdir(parents=True, exist_ok=True)
             staged = args.output.with_name(f".{args.output.name}.{os.getpid()}.tmp")

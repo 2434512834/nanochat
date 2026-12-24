@@ -27,10 +27,11 @@ def compare(model, tok, batch, repetitions):
         torch.cuda.synchronize()
         return ranked, time.perf_counter()-start, torch.cuda.max_memory_allocated()/2**20
 
-    methods = {"serial": serial, "batch": lambda m,p,a: rank(m,p,a,batch_size=batch)}
+    methods = {"serial": serial, "batch": lambda m,p,a: rank(m,p,a,batch_size=batch),
+               "shared": lambda m,p,a: rank(m,p,a,batch_size=batch,reuse_prefix=True)}
     outputs = {key: measure(fn)[0] for key,fn in methods.items()}
-    original, optimized = ({r["ids"]: r["logp"] for r in outputs[key]} for key in methods)
-    if original.keys() != optimized.keys():
+    original, optimized, shared = ({r["ids"]: r["logp"] for r in outputs[key]} for key in methods)
+    if original.keys() != optimized.keys() or original.keys() != shared.keys():
         raise ValueError("Lost a candidate")
     runs = {name: [] for name in methods}
     for i in range(6):
@@ -43,6 +44,9 @@ def compare(model, tok, batch, repetitions):
     return dict(prefix=len(prefix), lengths=list(map(len, choices)), batch_size=batch,
                 max_abs_logp_delta=max(abs(v-optimized[k]) for k,v in original.items()),
                 same_order=list(original)==list(optimized), same_top=next(iter(original))==next(iter(optimized)),
+                shared_max_abs_logp_delta=max(abs(v-shared[k]) for k,v in original.items()),
+                shared_same_order=list(original)==list(shared),
+                shared_same_top=next(iter(original))==next(iter(shared)),
                 timings=result)
 
 

@@ -155,7 +155,10 @@ def _gather_cache(batch, caches, position):
         batch.k_cache[:, row:row + 1, :position].copy_(cache.k_cache[:, :, :position])
         batch.v_cache[:, row:row + 1, :position].copy_(cache.v_cache[:, :, :position])
     batch.cache_seqlens.fill_(position)
-    batch.prev_embedding = torch.cat([cache.prev_embedding for cache in caches])
+    previous = [cache.prev_embedding for cache in caches]
+    if any(v is None for v in previous) and not all(v is None for v in previous):
+        raise ValueError("Cannot batch mixed embedding cache layouts")
+    batch.prev_embedding = None if previous[0] is None else torch.cat(previous)
     if caches[0].prev_token is not None:
         batch.prev_token = torch.cat([cache.prev_token for cache in caches])
     batch.hybrid = {layer: tuple(torch.cat(parts) for parts in zip(*(cache.hybrid[layer] for cache in caches), strict=True))
@@ -168,6 +171,6 @@ def _scatter_cache(batch, row, cache, start, end):
     cache.v_cache[:, :, start:end].copy_(batch.v_cache[:, rows, start:end])
     cache.cache_seqlens.fill_(end)
     cache.state_owner = batch.state_owner
-    cache.prev_embedding = batch.prev_embedding[rows].clone()
+    cache.prev_embedding = None if batch.prev_embedding is None else batch.prev_embedding[rows].clone()
     cache.prev_token = None if batch.prev_token is None else batch.prev_token[rows].clone()
     cache.hybrid = {layer: tuple(value[rows].clone() for value in state) for layer, state in batch.hybrid.items()}

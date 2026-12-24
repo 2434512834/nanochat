@@ -69,6 +69,8 @@ def create(paths,seed,folder):
     for items in candidates:
         require(dev.keys()==items.keys(),"missing or unexpected candidate IDs")
         require(all(isinstance(row["answer"],str) for row in items.values()),"answers must be strings")
+    protocols = {"stop" in row for items in candidates for row in items.values()}
+    require(len(protocols)==1, "mixed termination protocols")
     rng=random.Random(seed)
     orders=[0,1]*(len(dev)//2)
     rng.shuffle(orders)
@@ -79,7 +81,11 @@ def create(paths,seed,folder):
             row[side]={"answer":candidates[j^k][i]["answer"],"pass":None,
                        "scores":{key:None for key in DIMS},"evidence":""}
         sheets.append(row)
-        backup.append({"id":i,"A_index":k,"original":row})
+        stops = [items[i].get("stop") for items in candidates]
+        if True in protocols:
+            require(all(isinstance(stop,str) and stop for stop in stops), "invalid stop")
+        backup.append({"id":i,"A_index":k,"original":row,
+                       **({"stops":stops} if True in protocols else {})})
     folder=Path(folder)
     folder.mkdir(exist_ok=False,parents=True)
     write(folder/"review.jsonl",sheets)
@@ -92,6 +98,9 @@ def score(sheet,key):
     require(dev.keys()==data.keys()==cases.keys(),"invalid ID set")
     tally={"first":0,"second":0,"tie":0,"both_fail":0}
     rates=[0,0]
+    dimensions=[dict.fromkeys(DIMS,0) for _ in range(2)]
+    regressions=[]
+    gains=[]
     for i,row in cases.items():
         hidden=data[i]
         raw=hidden["original"]
@@ -105,16 +114,26 @@ def score(sheet,key):
             require(type(field["pass"]) is bool,"missing hard decision")
             require(isinstance(field["evidence"],str) and field["evidence"].strip(),"missing rationale")
             if field["pass"]:
+                require("stops" not in hidden or hidden["stops"][j^k]=="assistant_end",
+                        "incomplete generation cannot pass review")
                 require(bool(field["answer"].strip()),"empty answer passed")
                 v=field["scores"]
                 require(v.keys()==set(DIMS) and all(type(n) is int and n in (0,1,2) for n in v.values()),"score range")
                 pair[j^k]=sum(v.values())
+                for dim in DIMS:
+                    dimensions[j^k][dim]+=v[dim]
                 rates[j^k]+=1
             else:
                 pair[j^k]=-1
         a,b=pair
+        if a>=0>b:
+            regressions.append(i)
+        if b>=0>a:
+            gains.append(i)
         tally["first" if a>b else "second" if b>a else "both_fail" if a<0 else "tie"]+=1
-    return {"cases":len(dev),"hard_pass_counts":rates,"outcomes":tally}
+    return {"cases":len(dev),"hard_pass_counts":rates,"outcomes":tally,
+            "dimension_totals_with_failures_zeroed":dimensions,
+            "hard_regressions":sorted(regressions),"hard_gains":sorted(gains)}
 
 def main():
     p=argparse.ArgumentParser()

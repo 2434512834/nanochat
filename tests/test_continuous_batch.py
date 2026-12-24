@@ -27,7 +27,8 @@ def _engine(route, device="cpu"):
     return Engine(model.to(device), tokenizer)
 
 
-@pytest.mark.parametrize("route", [{}, {"qsa_budget": 8, "text_profile": "qwen4", "ngram_buckets": 37},
+@pytest.mark.parametrize("route", [{}, {"text_profile": "plain"},
+                                  {"qsa_budget": 8, "text_profile": "qwen4", "ngram_buckets": 37},
                                   {"attention_variant": "kda+dsa", "sparse_budget": 4}])
 def test_continuous_batch_matches_separate_requests_and_releases_slots(route):
     engine = _engine(route)

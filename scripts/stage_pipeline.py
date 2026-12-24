@@ -108,7 +108,8 @@ def read_manifest(path):
         gate = manifest["dev_gate"]
         if profile != "formal" or not isinstance(gate, dict) or not {"suite", "sha256", "min_accuracy", "max_drop"} <= gate.keys():
             raise ValueError("dev_gate requires formal mode, suite, sha256, min_accuracy and max_drop")
-        if any(type(gate[k]) not in (int, float) or not 0 <= gate[k] <= 1 for k in ("min_accuracy", "max_drop")):
+        if any(type(gate[k]) not in (int, float) or not 0 <= gate[k] <= 1
+               for k in ("min_accuracy", "max_drop", "max_domain_drop") if k in gate):
             raise ValueError("Invalid development thresholds")
         for stage in stages:
             stage["_dev_gate"] = gate

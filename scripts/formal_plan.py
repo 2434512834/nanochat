@@ -35,12 +35,14 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
             flags.append(f"--{key.replace('_', '-')}={value}")
     if gated_residual:
         flags.append("--gated-residual")
-    if attention == "csa2":
+    if attention in ("csa2", "gqa-4"):
         flags = [a for a in flags if not a.startswith(("--attention=", "--dsa-"))]
-        flags.extend(["--attention=csa2","--csa-learned-pool","--sparse-budget=128"])
+        flags.append(f"--attention={attention}")
+        if attention == "csa2":
+            flags.extend(["--csa-learned-pool","--sparse-budget=128"])
         recipe["stages"] = [s for s in recipe["stages"] if s["mode"] != "indexer"]
     elif attention != "dsa":
-        raise ValueError("Use dsa or csa2")
+        raise ValueError("Use dsa, gqa-4 or csa2")
     if ep:
         base["processes"] = ep
         flags.extend(["--expert-parallel", "--cuda-graph=off", "--compile-rmsnorm=off",
@@ -92,7 +94,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--depth", type=int, default=32)
-    parser.add_argument("--attention", choices=("dsa","csa2"), default="dsa")
+    parser.add_argument("--attention", choices=("dsa","csa2","gqa-4"), default="dsa")
     parser.add_argument("--cpt-ep", "--expert-processes", type=int, default=0)
     parser.add_argument("--specialist-mid", action="store_true")
     parser.add_argument("--reviewed-mid", action="store_true")

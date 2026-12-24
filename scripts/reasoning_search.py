@@ -80,6 +80,7 @@ def evaluate(rows, predictions):
     correct = Counter()
     totals = Counter()
     changes = Counter()
+    first_by_domain = Counter()
     for row, result in zip(rows, predictions, strict=True):
         domain = row.get("domain", "general")
         totals[domain] += 1
@@ -89,6 +90,7 @@ def evaluate(rows, predictions):
             before = accepted(row, result["first"])
             changes["compared"] += 1
             changes["first_correct"] += int(before)
+            first_by_domain[domain] += int(before)
             changes["fixed"] += int(not before and hit)
             changes["broken"] += int(before and not hit)
             changes["abstained"] += int(result["answer"] is None)
@@ -105,6 +107,8 @@ def evaluate(rows, predictions):
                        bins=bins)
     return dict(calibration=calibration, accuracy=sum(correct.values())/len(rows), count=len(rows),
                 correction=dict(changes),
+                **({"first_domains": {d:first_by_domain[d]/n for d,n in totals.items()}}
+                   if changes["compared"] == len(rows) else {}),
                 domains={d:correct[d]/n for d,n in totals.items()},
                 tokens=sum(p["tokens"] for p in predictions),
                 verifier_tokens=sum(p.get("verifier_tokens", 0) for p in predictions),

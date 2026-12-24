@@ -65,6 +65,8 @@ def model_config_from_checkpoint(meta_data):
 
 def _patch_missing_keys(model_data, model_config, device):
     """Add default values for new parameters that may be missing in old checkpoints."""
+    if model_config.text_profile == "plain":
+        return
     n_layer = model_config.n_layer
     # resid_lambdas defaults to 1.0 (identity scaling)
     if "resid_lambdas" not in model_data:

@@ -25,13 +25,26 @@ def validate_checks(config):
     for key in ("repeats", "budget"):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"Invalid {key}")
-    if "min_full_fraction" in config and not 0 < config["min_full_fraction"] <= 1:
-        raise ValueError("min_full_fraction must be in (0,1]")
+    for key in ("min_full_fraction", "min_binding"):
+        if key in config and (type(config[key]) not in (int, float) or not 0 < config[key] <= 1):
+            raise ValueError(f"{key} must be in (0,1]")
 
 
-def problem(kind, rng):
+def problem(kind, rng, *, swap=False):
     key = f"K{rng.randrange(100000, 999999)}"
     a, b, c = rng.sample(range(101, 999), 3)
+    if kind == "binding":
+        # Both destinations occur in both variants. Only the order in the
+        # middle routing table changes, independently of the final table.
+        lane = rng.randrange(2)
+        order = rng.randrange(2) ^ swap
+        stations = ("东站", "西站")
+        table = [f"{key} 的{station}领取码为 {code}。" for station, code in zip(stations, (b, c))]
+        rng.shuffle(table)
+        return ([f"订单 {key} 走{'甲乙'[lane]}线。",
+                 f"{key} 的甲线、乙线依次到达以下两站：\n"
+                 f"{stations[order]}\n{stations[1-order]}",
+                 "".join(table)], f"订单 {key} 的领取码是多少？", (b, c)[lane ^ order])
     if kind in POSITIONS:
         parts = ["", "", ""]
         parts[POSITIONS.index(kind)] = f"记录 {key} 的数值为 {a}。"
@@ -98,13 +111,14 @@ def problem(kind, rng):
     )
 
 
-def probe(tok, length, budget, kind, seed):
+def probe(tok, length, budget, kind, seed, *, swap=False):
     """Reserve output tokens and pad with full distractor records, never crop evidence."""
     rng = random.Random(seed)
-    parts, question, answer = problem(kind, rng)
+    parts, question, answer = problem(kind, rng, swap=swap)
     header = [tok.get_bos_token_id()] + tok.encode("阅读全部材料，最后只回答一个整数。\n")
     tail = tok.encode("\n问题：" + question + "\n答案：")
-    blocks = [tok.encode(p + "\n") for p in parts]
+    # Encode lines separately so a permutation preserves the exact token budget.
+    blocks = [[t for line in p.split("\n") for t in tok.encode(line + "\n")] for p in parts]
     room = length - budget - len(header) - len(tail) - sum(map(len, blocks))
     if room < 32 or budget < len(tok.encode(str(answer))) + 1:
         raise ValueError("Insufficient context or generation budget for this probe")
@@ -143,11 +157,16 @@ def measure(engine, tok, length, config):
     rows, scores = [], {}
     budget = config["budget"]
     task = LEVELS.get(length, "paragraphs")
-    for kind in (*POSITIONS, task):
+    kinds = [*POSITIONS, task]
+    if "min_binding" in config:
+        kinds.append("binding")
+    for kind in kinds:
         hits = 0
-        for index in range(config["repeats"]):
+        variants = 2 if kind == "binding" else 1
+        for trial in range(config["repeats"] * variants):
+            index, variant = divmod(trial, variants)
             seed = f"{config.get('seed', 42)}:{length}:{kind}:{index}"
-            ids, expected, spans = probe(tok, length, budget, kind, seed)
+            ids, expected, spans = probe(tok, length, budget, kind, seed, swap=bool(variant))
             if len(ids) + budget != length:
                 raise ValueError("Probe length mismatch")
             output, _, meta = engine.generate_batch(
@@ -164,10 +183,16 @@ def measure(engine, tok, length, config):
             answer = tok.decode(output[0][len(ids) :]).strip()
             reason = meta[0]["finish_reason"]
             ok = reason == "eos" and answer == expected
-            hits += ok
+            if variants == 1:
+                hits += ok
+            elif variant:
+                if rows[-1]["expected"] == expected or rows[-1]["evidence_spans"] != spans:
+                    raise ValueError("Invalid paired binding probe")
+                hits += rows[-1]["correct"] and ok
             rows.append(
                 {
                     "kind": kind,
+                    **({"variant": variant} if variants == 2 else {}),
                     "seed": seed,
                     "input_tokens": len(ids),
                     "evidence_spans": spans,
@@ -199,9 +224,14 @@ def judge(results, baseline, config):
             failures.append(f"{length}:unsupported")
         if old and [r["input_hash"] for r in old["rows"]] != [r["input_hash"] for r in report["rows"]]:
             raise ValueError("Short-context probes differ from the baseline")
-        for kind in (*POSITIONS, report["task"]):
+        thresholds = {k: config["min_retrieval"] for k in POSITIONS}
+        thresholds[report["task"]] = config["min_understanding"]
+        if "min_binding" in config:
+            thresholds["binding"] = config["min_binding"]
+        for kind, threshold in thresholds.items():
             score = report["scores"][kind]
-            threshold = config["min_retrieval" if kind in POSITIONS else "min_understanding"]
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError("Invalid context score")
             if score < threshold or (old and score + config["max_drop"] < old["scores"][kind]):
                 failures.append(f"{length}:{kind}")
     return failures
@@ -221,10 +251,18 @@ def evaluate_checkpoint(directory, step, checkpoint_id, config, baseline):
     with torch.inference_mode():
         results = {str(n): measure(engine, tok, n, config) for n in lengths}
     failures = judge(results, baseline, config)
-    exposure = meta.get("stage_training", {}).get("exposure")
-    if (
-        exposure
-        and exposure["full_length_sequences"] < config.get("min_full_fraction", 0) * exposure["sequences"]
-    ):
-        failures.append("insufficient_full_length_training")
+    training = meta.get("stage_training", {})
+    exposure = training.get("exposure")
+    if "min_full_fraction" in config and (training.get("objective") == "cpt" or exposure is not None):
+        check_exposure(exposure, config["min_full_fraction"], failures)
     return {"checkpoint_id": checkpoint_id, "levels": results, "failures": failures, "exposure": exposure}
+
+
+def check_exposure(exposure, minimum, failures):
+    if not isinstance(exposure, dict):
+        raise ValueError("Missing CPT training exposure")
+    full, total = exposure.get("full_length_sequences"), exposure.get("sequences")
+    if type(total) is not int or type(full) is not int or total <= 0 or not 0 <= full <= total:
+        raise ValueError("Invalid CPT training exposure")
+    if full / total < minimum:
+        failures.append("insufficient_full_length_training")

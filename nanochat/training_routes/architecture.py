@@ -35,8 +35,8 @@ def architecture_options(parser):
     parser.add_argument("--mtp-attention", action="store_true", help="Use a dedicated causal MTP decoder")
     parser.add_argument("--mx-qat", action="store_true",
                         help="Simulate MXFP4 weights and MXFP8 activations in FFN projections")
-    parser.add_argument("--text-profile", choices=("native", "qwen4", "kimi-pro"), default="native",
-                        help="Select vendor text operators with the configured model dimensions")
+    parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro"), default="native",
+                        help="plain uses dense pre-norm blocks without native embedding or residual mixing")
     parser.add_argument("--attention-dropout", type=float, default=0.0,
                         help="Training dropout probability on attention weights (default: 0, disabled)")
     parser.add_argument("--first-dense-layers", type=int, default=0)
@@ -119,8 +119,14 @@ def validate_extensions(c):
     if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and
             (c.text_profile != "qwen4" or c.qsa_budget is None)):
         raise ValueError("qsa_reference_graph requires Qwen4 GDN+QSA")
-    if c.text_profile not in ("native", "qwen4", "kimi-pro"):
+    if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro"):
         raise ValueError("Invalid text_profile")
+    if c.text_profile == "plain" and (
+            c.use_mla or c.dsa_top_k is not None or c.qsa_budget is not None or c.attention_variant is not None
+            or c.experts or c.vision_image_size or c.mx_qat or c.ngram_buckets or c.mtp_attention
+            or c.residual_mode != "standard" or c.residual_span or c.gated_residual
+            or c.ffn_activation not in ("swiglu", "relu2") or c.backout_mode != "midpoint"):
+        raise ValueError("plain requires dense text MHA/GQA, standard residuals and SwiGLU or ReLU2")
     if c.text_profile == "qwen4" and c.qsa_budget is None:
         raise ValueError("qwen4 requires GDN+QSA")
     if type(c.qwen_gated_streams) is not bool:

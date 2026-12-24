@@ -32,15 +32,15 @@ class AttentionBase(nn.Module):
     fa2_chunk_size = 256
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, *, _validated_pos=None, evidence=None):
+                document_mask=None, *, _validated_pos=None, _observe_qk=None):
         dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
         B, T, _ = x.shape
         if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
             q, k, v = self.compiled_projection(self, x, cos_sin)
         else:
             q, k, v = self.project(x, cos_sin)
-        if evidence is not None:
-            evidence(q, k)
+        if _observe_qk is not None:
+            _observe_qk(q, k)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
         if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
             y = packed_fa2(q, k, v, document_mask, window_size, dropout_p)

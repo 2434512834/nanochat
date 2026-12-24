@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, _verify_candidate_checkpoint, find_last_step
-from eval.promotion import assess, assess_stage, validate_stage_promotion
+from eval.promotion import assess, assess_stage, track_domains, validate_stage_promotion
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
@@ -92,7 +92,9 @@ def validate(spec):
     if not gates:
         raise ValueError("At least one development suite is required")
     for gate in gates:
-        for key in ("min_accuracy", "max_drop"):
+        for key in ("min_accuracy", "max_drop", "max_domain_drop"):
+            if key == "max_domain_drop" and key not in gate:
+                continue
             if type(gate[key]) not in (int, float) or not 0 <= gate[key] <= 1:
                 raise ValueError("Invalid development thresholds")
     return stages
@@ -321,12 +323,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             if expected_id and uid != expected_id:
                 raise ValueError("Candidate changed during promotion")
             scores = []
+            domains = []
             for j, gate in enumerate(gates):
                 with TemporaryDirectory(dir=root) as temp:
                     report = evaluate(gate, output, step, uid, Path(temp))
                     result = json.loads(report.read_bytes())
                     publish(root / f"eval-{i}-{j}.json", result)
                     scores.append(result["scoring"]["normalized"]["overall"]["accuracy"])
+                    domains.append(result["scoring"]["normalized"].get("by_domain"))
             record = dict(mode=mode, family=family, dir=str(output), step=step,
                           checkpoint_id=uid, scores=scores, mean=sum(scores)/len(scores))
             if "continual" in checked:
@@ -342,6 +346,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 record["stage_promotion"] = assess_stage(mode, rule, checked)
                 passed = record["stage_promotion"]["passed"]
             else:
+                best, failures = track_domains(gates, domains, chat_parent)
+                if best:
+                    record.update(best_domains=best, domain_regressions=failures)
+                    passed = passed and not failures
                 record["best_scores"] = ([max(a, b) for a, b in zip(chat_parent["best_scores"], scores)]
                                          if chat_parent else scores)
             if matrix:
@@ -373,6 +381,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 if rule:
                     observed = record["stage_promotion"]["observed"]
                     details = f"{rule['metric']} {observed:.6g} ({rule['op']} {rule['value']})"
+                elif record.get("domain_regressions"):
+                    details += f" domain regressions {record['domain_regressions']}"
                 raise gate_rejected(
                     f"{mode} failed evaluation. Previous promotion retained. "
                     f"{details}. See {root / f'decision-{i}.json'}"

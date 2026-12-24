@@ -36,6 +36,8 @@ def parse_routes(parser, mode):
         parser.add_argument("--online-attempts", type=int, default=4,
                             help="Attempt cap per KD candidate or DPO pair")
     if mode == "distill":
+        parser.add_argument("--response-active-only", action="store_true",
+                            help="Use the sparse supervised head for text teacher responses")
         parser.add_argument("--student-candidates", type=int, default=1)
         parser.add_argument("--on-policy-fraction", type=float, default=0.)
     if mode == "dpo":
@@ -79,6 +81,9 @@ def parse_routes(parser, mode):
             parser.error("max-seq-len must match the extension target")
     if mode in ("distill", "cpt") and (args.extra_teacher or args.kd_loss != "forward" or args.kd_active_only) and not args.teacher_dir:
         parser.error("Selected KD objective requires --teacher-dir")
+    if mode == "distill" and args.response_active_only and (
+            args.teacher_dir or args.loss_chunk_size or args.cuda_graph != "off"):
+        parser.error("--response-active-only requires text targets, --cuda-graph=off and no chunked CE")
     if mode == "distill" and args.on_policy_fraction and (
             not 0 < args.on_policy_fraction <= 1 or not args.teacher_dir or args.soft_weight != 1
             or args.parallel != "single"):
@@ -104,6 +109,8 @@ def stage_settings(args):
     settings.pop("extra_teacher", None)
     if not settings.get("kd_active_only"):
         settings.pop("kd_active_only", None)
+    if not settings.get("response_active_only"):
+        settings.pop("response_active_only", None)
     if not settings.get("continual_config"):
         settings.pop("continual_config", None)
     if not settings.get("retention_every"):

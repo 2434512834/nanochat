@@ -742,7 +742,7 @@ def _wilson_interval(correct: int, total: int) -> list[float] | None:
     return [max(0.0, center - radius), min(1.0, center + radius)]
 
 
-def compare_reports(before: dict, after: dict, *, max_accuracy_drop: float = 0.0,
+def compare_reports(before: dict, after: dict, *, max_accuracy_drop: float = 0.0, max_domain_drop=None,
                     bootstrap_repeats: int = 2000, seed: int = 42) -> dict:
     """Compare paired case outcomes under one frozen protocol.
 
@@ -753,6 +753,8 @@ def compare_reports(before: dict, after: dict, *, max_accuracy_drop: float = 0.0
         raise ValueError("max_accuracy_drop must be finite and nonnegative")
     if type(bootstrap_repeats) is not int or bootstrap_repeats < 1:
         raise ValueError("bootstrap_repeats must be positive")
+    if max_domain_drop is not None and (type(max_domain_drop) not in (int, float) or not 0 <= max_domain_drop <= 1):
+        raise ValueError("max_domain_drop must be a fraction in [0, 1]")
     first_protocol = before.get("protocol", {})
     second_protocol = after.get("protocol", {})
     protocol_hash = first_protocol.get("protocol_sha256")
@@ -826,7 +828,11 @@ def compare_reports(before: dict, after: dict, *, max_accuracy_drop: float = 0.0
     grouped = {name: {**row, "accuracy_delta": (row["after_correct"] - row["before_correct"]) / row["total"]}
                for name, row in capabilities.items()}
     retained_ok = "retained" not in grouped or grouped["retained"]["accuracy_delta"] >= -max_accuracy_drop
+    failed = sorted(name for name, row in by_domain.items()
+                    if max_domain_drop is not None and row["accuracy_delta"] < -max_domain_drop)
     return {"protocol_sha256": protocol_hash,
+            **({"max_domain_drop": max_domain_drop, "domain_regressions": failed}
+               if max_domain_drop is not None else {}),
             **({"by_capability": grouped} if grouped else {}),
             **({"retained_threshold_passed": retained_ok} if "retained" in grouped else {}),
             "before_run_sha256": first_protocol.get("run_sha256"),
@@ -840,7 +846,7 @@ def compare_reports(before: dict, after: dict, *, max_accuracy_drop: float = 0.0
             "cluster_bootstrap_95pct_delta": interval,
             "by_domain": by_domain,
             "max_accuracy_drop": float(max_accuracy_drop),
-            "observed_threshold_passed": delta >= -max_accuracy_drop and retained_ok}
+            "observed_threshold_passed": delta >= -max_accuracy_drop and retained_ok and not failed}
 
 
 def fingerprint_protocol(*, suite_sha256: str, tokenizer_sha256: str,

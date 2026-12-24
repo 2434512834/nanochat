@@ -138,7 +138,7 @@ _BINDING_TRAIN_QUERIES = (
 )
 
 
-def binding_groups(split, rng, *, varied_queries, swap_rewrite=False):
+def binding_groups(split, rng, *, varied_queries):
     """Ask both sides independently, then change only the wording of each query."""
     surnames = {"train": "林周许唐沈江", "dev": "陆蒋韩陈顾宋", "test": "罗叶秦何苏谢"}[split]
     names = [surname + rng.choice("宁阳安澄星宇晨晓嘉欣") for surname in rng.sample(surnames, 4)]
@@ -163,27 +163,17 @@ def binding_groups(split, rng, *, varied_queries, swap_rewrite=False):
             rewrite = random.Random(digest([task, evidence])).choice(_BINDING_TRAIN_QUERIES)
         rows = []
         for domain, question in ((task, "{}的取件码是多少？只写四位数字。"), (task + "_rewrite", rewrite)):
-            source = evidence
-            answers = codes[offset:offset+2]
-            if split == "train" and swap_rewrite and domain.endswith("_rewrite"):
-                # Only the assignment changes. Keep the order, query and code frequencies fixed.
-                left, right = answers
-                source = evidence.replace(left, "{code}").replace(right, left).replace("{code}", right)
-                answers.reverse()
             for index in (offset, offset + 1):
-                rows.append((domain, [(source + question.format(names[index]), answers[index-offset])]))
+                rows.append((domain, [(evidence + question.format(names[index]), codes[index])]))
         groups[task] = rows
     return groups
 
 
-def generate_split(split, count, seed, *, everyday=False, binding=False, varied_queries=False,
-                   counterfactual_binding=False):
+def generate_split(split, count, seed, *, everyday=False, binding=False, varied_queries=False):
     if split not in SPLITS or type(count) is not int or count < 1 or type(seed) is not int:
         raise ValueError("Expected a valid split, positive count and integer seed")
     if type(binding) is not bool or type(varied_queries) is not bool or (varied_queries and not binding):
         raise ValueError("Expected boolean flags; varied queries require --binding")
-    if type(counterfactual_binding) is not bool or (counterfactual_binding and not binding):
-        raise ValueError("Counterfactual pairs require --binding")
     rng = random.Random(digest([VERSION, split, seed]))
     prefix = {"train": "A", "dev": "G", "test": "N"}[split]
     rows, cases = [], []
@@ -206,8 +196,7 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
             groups.update(everyday_groups(split, index, random.Random(digest([seed, split, index]))))
         if binding:
             binding_rng = random.Random(digest([VERSION, "binding", seed, split, index]))
-            groups.update(binding_groups(split, binding_rng, varied_queries=varied_queries,
-                                         swap_rewrite=counterfactual_binding and index % 2 == 0))
+            groups.update(binding_groups(split, binding_rng, varied_queries=varied_queries))
         for task_family, transcripts in groups.items():
             group_id = digest([VERSION, split, seed, task_family, index])
             for transcript_index, (task, turns) in enumerate(transcripts):
@@ -243,7 +232,7 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
 
 
 def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, seed=42,
-                  everyday=False, binding=False, varied_queries=False, counterfactual_binding=False):
+                  everyday=False, binding=False, varied_queries=False):
     if type(train_count) is not int or train_count < len(ATOMICS):
         raise ValueError("train-count must cover every atomic operation and training order")
     target = Path(output_dir).resolve()
@@ -260,15 +249,13 @@ def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, s
         manifest["binding"] = True
     if varied_queries:
         manifest["varied_queries"] = True
-    if counterfactual_binding:
-        manifest["counterfactual_binding"] = True
     with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as temporary:
         stage = Path(temporary) / "dataset"
         stage.mkdir()
         previous_hashes = set()
         for split, count in counts.items():
             rows, cases = generate_split(split, count, seed, everyday=everyday, binding=binding,
-                                         varied_queries=varied_queries, counterfactual_binding=counterfactual_binding)
+                                         varied_queries=varied_queries)
             hashes = {case["source_hashes"][0] for case in cases}
             if len(hashes) != len(cases) or hashes & previous_hashes:
                 raise ValueError(f"Duplicate prompt within or across splits: {split}")
@@ -299,8 +286,7 @@ def load_rows(payload, split, manifest):
     count = manifest["groups_per_family"][split]
     expected, _ = generate_split(split, count, manifest["seed"], everyday=manifest.get("everyday", False),
                                  binding=manifest.get("binding", False),
-                                 varied_queries=manifest.get("varied_queries", False),
-                                 counterfactual_binding=manifest.get("counterfactual_binding", False))
+                                 varied_queries=manifest.get("varied_queries", False))
     if rows != expected:
         raise ValueError(f"{split} rows do not match the recorded capability generator and seed")
     return rows
@@ -315,8 +301,6 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--everyday", action="store_true", help="Include Chinese everyday tasks")
     parser.add_argument("--binding", action="store_true", help="Include paired direct and two-hop entity lookup")
-    parser.add_argument("--counterfactual-binding", action="store_true",
-                        help="Swap code assignments for half the training rewrite pairs at fixed sample count")
     parser.add_argument("--varied-queries", action="store_true",
                         help="Vary training paraphrases of --binding questions at fixed example count")
     args = parser.parse_args(argv)

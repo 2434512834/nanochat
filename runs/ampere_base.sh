@@ -22,6 +22,10 @@ nanochat_ampere_base() {
     : "${NANOCHAT_DATASET_DIR:?set the audited Parquet dataset directory}"
     export NANOCHAT_TOKENIZER_SHA256
     export OMP_NUM_THREADS=1
+    if [[ ${OPTIMIZER_AUDIT_EVERY:-0} != 0 ]]; then
+        echo "OPTIMIZER_AUDIT_EVERY is unsupported by scripts.base_train." >&2
+        return 2
+    fi
 
     local name
     for name in NPROC_PER_NODE DEPTH MAX_SEQ_LEN DEVICE_BATCH_SIZE TOTAL_BATCH_SIZE NUM_ITERATIONS; do
@@ -128,7 +132,6 @@ PY
         --device-type=cuda --gpu-model="$gpu" --compute-dtype=bfloat16 \
         --attention=mha --attention-backend=fa2 --fa2-mode=full \
         "${deterministic_args[@]}" --embedding-precision="${EMBEDDING_PRECISION:-A}" \
-        --optimizer-audit-every="${OPTIMIZER_AUDIT_EVERY:-0}" \
         "${rope_args[@]}" \
         --full-sequence-backend=standard --window-pattern=L \
         --independent-documents --no-reset-document-positions \

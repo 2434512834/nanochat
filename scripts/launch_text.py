@@ -85,11 +85,32 @@ def probe_gqa(device):
 
 def build_plan(options, gpu):
     experiment = options.family in EXPERIMENTS
-    spec, _ = compile_recipe(32, "dsa", 0, compute_dtype="bfloat16")
-    spec["run_dir"] = str(options.run_dir or Path("outputs") / f"text-{gpu}-p1")
+    architecture = options.backbone or "dsa"
+    attention = "gqa-4" if architecture == "plain" else architecture
+    spec, _ = compile_recipe(32, attention, 0, compute_dtype="bfloat16")
+    # Keep the resolved hardware check in choose_device. Each child process
+    # detects the visible card; exact-resume checks still own hardware identity.
+    target = "ampere" if options.shared_ampere_plan else gpu
+    if architecture != "dsa":
+        target += "-" + architecture
+    spec["run_dir"] = str(options.run_dir or Path("outputs") / f"text-{target}-p1")
+    if options.max_domain_drop is not None:
+        for gate in spec["evaluations"]:
+            gate["max_domain_drop"] = options.max_domain_drop
+    if options.protect_first_answer:
+        spec["self_improve"]["protect_first_answer"] = True
+    if options.context_checks:
+        from nanochat.training_routes.admission import parse_training_row
+        spec["context_checks"] = parse_training_row(options.context_checks.read_bytes())
     stages = spec["stages"]
     base = stages[1]
     mid = spec["mid_training"]
+    if architecture == "plain":
+        base["args"] = [a for a in base["args"] if not a.startswith("--fim-rate=")]
+        base["args"].extend(["--text-profile=plain", "--no-mtp", "--fim-rate=0"])
+        for stage in mid["stages"]:
+            if stage["objective"] == "fim":
+                stage["objective"] = "ce"
     sft = next(s for s in stages if s["mode"] == "sft")
     if experiment:
         # Keep the seven MID contexts and all qualification gates. No DSA indexer on GQA.
@@ -107,11 +128,15 @@ def build_plan(options, gpu):
         for stage in mid["stages"]:
             stage["steps"] = options.mid_steps or 2
         sft["steps"] = options.sft_steps or 8
+    elif options.base_microbatch is not None:
+        base["args"] = [f"--device-batch-size={options.base_microbatch}"
+                        if arg.startswith("--device-batch-size=") else arg for arg in base["args"]]
     if options.stage_promotion:
         from nanochat.training_routes.admission import parse_training_row
         spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
     # Independent documents + continual replay cannot capture the BASE graph.
-    common = [f"--gpu-model={gpu}", "--cuda-graph=off", "--attention-backend=sdpa"]
+    profile = "auto" if options.shared_ampere_plan else gpu
+    common = [f"--gpu-model={profile}", "--cuda-graph=off", "--attention-backend=sdpa"]
     for stage in (base, sft):
         stage["processes"] = 1
         stage["args"].extend([*common, "--device-type=cuda"])
@@ -120,7 +145,8 @@ def build_plan(options, gpu):
                          "--save-every=5" if experiment else "--save-every=500"])
     context = mid["stages"][-1]["context"]
     batch = context if experiment else 262144
-    sft["args"].extend([f"--max-seq-len={context}", "--device-batch-size=1",
+    sft_batch = 1 if options.sft_microbatch is None else options.sft_microbatch
+    sft["args"].extend([f"--max-seq-len={context}", f"--device-batch-size={sft_batch}",
                         f"--total-batch-size={batch}", f"--eval-tokens={max(batch, 2 * context)}",
                         "--eval-every=2" if experiment else "--eval-every=200"])
     # Keep all trainable stages on one rank. The indexer defaults to one rank.
@@ -158,6 +184,8 @@ def build_plan(options, gpu):
     for stage in stages:
         if stage["mode"] in training_cycle.NATIVE:
             stage["args"].extend(native)
+            if options.response_active_only and stage["mode"] in ("cold_start", "distill"):
+                stage["args"].append("--response-active-only")
             stage["processes"] = 1
     training_cycle.validate(spec)
     for item, parser in ((base, base_parser()), (sft, sft_parser())):
@@ -278,6 +306,18 @@ def main(argv=None):
     parser.add_argument("--gpu-model", default="auto", type=detect.normalize,
                         help="Offline RTX plan defaults to 4060. --run detects and verifies the GPU")
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--shared-ampere-plan", action="store_true",
+                        help="Use a common A100/A800 plan identity. Hardware resume checks still apply")
+    parser.add_argument("--backbone", choices=("dsa", "gqa-4", "plain"),
+                        help="A100/A800 architecture. plain uses GQA-4, SwiGLU and standard residuals")
+    parser.add_argument("--base-microbatch", type=int, help="BASE sequences per device at fixed global tokens")
+    parser.add_argument("--sft-microbatch", type=int, help="SFT sequences per device at fixed global tokens")
+    parser.add_argument("--response-active-only", action="store_true",
+                        help="Project only supervised labels for cold start and text distillation")
+    parser.add_argument("--max-domain-drop", type=float, help="Maximum development accuracy drop per domain")
+    parser.add_argument("--protect-first-answer", action="store_true",
+                        help="Reject repair checkpoints that lose first-answer accuracy in any domain")
+    parser.add_argument("--context-checks", type=Path, help="Pinned context curriculum checks as JSON")
     parser.add_argument("--stage-promotion", type=Path,
                         help="JSON checkpoint thresholds for BASE, indexer, CPT or context")
     for name in ("base", "mid", "sft"):
@@ -301,6 +341,9 @@ def main(argv=None):
                         help="Build or verify the disjoint Parquet view without training")
     action.add_argument("--run", action="store_true", help="Check GPU and inputs, then run the training cycle")
     options = parser.parse_args(argv)
+    if options.family in EXPERIMENTS and (options.shared_ampere_plan or options.backbone
+            or options.base_microbatch is not None or options.sft_microbatch is not None):
+        parser.error("Shared plans, backbone and microbatch overrides require A100 or A800")
     if options.teacher_steps is not None and (options.teacher_steps < 1 or options.distill or options.no_teacher):
         parser.error("--teacher-steps requires a Qwen4 teacher and a positive count")
     if options.exact_view and not (options.stage_data or options.run):
