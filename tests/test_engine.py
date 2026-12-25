@@ -227,35 +227,21 @@ def test_kv_cache_advance_rejects_invalid_current_position(invalid_pos):
     torch.testing.assert_close(cache.cache_seqlens, before)
 
 
-def test_kv_cache_prefill_validates_all_source_state_before_copy():
+@pytest.mark.parametrize("fault, dst_batch", [
+    ("smear_batch_mismatch", 3),
+    ("short_value_cache", 1),
+])
+def test_kv_cache_prefill_validates_all_source_state_before_copy(fault, dst_batch):
     src = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
-    dst = KVCache(3, 2, 6, 8, 2, "cpu", torch.float32)
+    dst = KVCache(dst_batch, 2, 6, 8, 2, "cpu", torch.float32)
     src.advance(2)
     src.k_cache.fill_(1.0)
     src.v_cache.fill_(2.0)
-    dst.k_cache.fill_(3.0)
-    dst.v_cache.fill_(4.0)
-    # The source cache claims batch size 1, but its smear state has batch size 2.
-    src.prev_embedding = torch.ones(2, 1, 16)
-    dst.prev_embedding = None
-    before_k = dst.k_cache.clone()
-    before_v = dst.v_cache.clone()
-    before_pos = dst.cache_seqlens.clone()
+    if fault == "smear_batch_mismatch":
+        src.prev_embedding = torch.ones(2, 1, 16)
+    else:
+        src.v_cache = src.v_cache[:, :, :1]
 
-    with pytest.raises((AssertionError, RuntimeError, TypeError, ValueError)):
-        dst.prefill(src)
-
-    torch.testing.assert_close(dst.k_cache, before_k)
-    torch.testing.assert_close(dst.v_cache, before_v)
-    torch.testing.assert_close(dst.cache_seqlens, before_pos)
-    assert dst.prev_embedding is None
-
-
-def test_kv_cache_prefill_rejects_short_value_cache_before_copy():
-    src = KVCache(1, 2, 4, 8, 2, "cpu", torch.float32)
-    dst = KVCache(1, 2, 6, 8, 2, "cpu", torch.float32)
-    src.advance(2)
-    src.v_cache = src.v_cache[:, :, :1]
     dst.k_cache.fill_(3.0)
     dst.v_cache.fill_(4.0)
     before_k, before_v = dst.k_cache.clone(), dst.v_cache.clone()

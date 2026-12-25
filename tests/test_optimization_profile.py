@@ -43,9 +43,16 @@ def test_profiler_close_without_completed_step(tmp_path):
     assert summary["requested_active_steps"] == 1
 
 
-def test_profiler_trace_covers_successful_optimizer_steps(tmp_path):
-    profiler = TrainingStepProfiler(tmp_path, active_steps=1, use_cuda=False)
-    weight = torch.nn.Parameter(torch.ones(4))
+@pytest.mark.parametrize("device, size", [
+    ("cpu", 4),
+    pytest.param("cuda", 32, marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="CUDA unavailable",
+    )),
+])
+def test_profiler_trace_covers_successful_optimizer_steps(tmp_path, device, size):
+    use_cuda = device == "cuda"
+    profiler = TrainingStepProfiler(tmp_path, active_steps=1, use_cuda=use_cuda)
+    weight = torch.nn.Parameter(torch.ones(size, device=device))
     optimizer = torch.optim.SGD([weight], lr=0.01)
     profiler.start()
     for _ in range(2):  # one profiler warmup and one active full update
@@ -57,28 +64,10 @@ def test_profiler_trace_covers_successful_optimizer_steps(tmp_path):
     profiler.close()
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["completed_steps"] == 2
+    assert summary["cuda"] is use_cuda
     assert summary["trace_saved"] is True
     assert (tmp_path / "trace.json").stat().st_size > 0
     assert "Optimizer.step" in (tmp_path / "operators.txt").read_text()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_profiler_trace_covers_real_cuda_updates(tmp_path):
-    profiler = TrainingStepProfiler(tmp_path, active_steps=1, use_cuda=True)
-    weight = torch.nn.Parameter(torch.ones(32, device="cuda"))
-    optimizer = torch.optim.SGD([weight], lr=0.01)
-    profiler.start()
-    for _ in range(2):
-        loss = weight.square().sum()
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
-        profiler.step()
-    profiler.close()
-    summary = json.loads((tmp_path / "summary.json").read_text())
-    assert summary["cuda"] is True
-    assert summary["trace_saved"] is True
-    assert (tmp_path / "trace.json").stat().st_size > 0
 
 
 def test_event_summary_separates_steady_step_and_end_to_end_time(tmp_path):

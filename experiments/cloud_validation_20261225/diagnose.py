@@ -1,7 +1,6 @@
 """Read-only development diagnostics. No benchmark answers are used in training."""
 from collections import Counter
 import hashlib
-import inspect
 import json
 from pathlib import Path
 import random
@@ -62,11 +61,7 @@ def shortcut():
 
 
 def boundary():
-    # Compile just the candidate function in memory. Do not edit production files.
-    src = inspect.getsource(mid_rows)
-    assert src.count("len(docs)-64") == 1
-    scope = {}
-    exec(src.replace("len(docs)-64", "len(docs)-63"), mid_rows.__globals__, scope)
+    # Check the actual production path against an independent full-group count.
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         for domain in ("film", "travel", "music"):
@@ -75,12 +70,10 @@ def boundary():
         for n in [63, 64, 65, 127, 128, 129, 192]:
             rows = [dict(messages=[dict(message=str(i))]) for i in range(n)]
             (Path(tmp)/"film/dev.json").write_text(json.dumps(rows))
-            values = []
-            for fn in [mid_rows, scope["mid_rows"]]:
-                docs = [s for k,s in fn(Path(tmp), True, set()) if k == "long"]
-                values.append(len(docs))
+            docs = [s for k,s in mid_rows(Path(tmp), True, set()) if k == "long"]
+            assert len(docs) == n // 64
             assert "\n\n".join(docs) == "\n\n".join(map(str,range(n//64*64)))
-            results[n] = values
+            results[n] = len(docs)
     return results
 
 

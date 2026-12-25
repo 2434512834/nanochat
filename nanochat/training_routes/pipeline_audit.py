@@ -70,7 +70,7 @@ def stage_sources(stage):
 
 def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=()):
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
-    check_rewards = any(stage.get("kind") in ("outcome", "process") for stage in stages)
+    check_rewards = any(stage.get("kind") in ("outcome", "process") for stage, *_ in sources)
     held_out = set()
     guard = SplitGuard("dpo", held_out=held_out, reward=check_rewards)
     for case in dev_cases:
