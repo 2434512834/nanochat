@@ -6,7 +6,7 @@ from pathlib import Path
 
 from nanochat.checkpoint_manager import (
     CheckpointError, _CHECKPOINT_FAMILIES, _checkpoint_filenames,
-    _read_metadata, _verify_candidate_checkpoint,
+    _parse_checkpoint_metadata, _read_metadata, _verify_candidate_checkpoint,
 )
 from nanochat.disk_preflight import target_filesystem
 from nanochat.training_routes.admission import parse_training_json
@@ -62,7 +62,10 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         if path.parent == directory and re.fullmatch(r"meta_\d+\.json", path.name):
             continue
         try:
-            data = parse_training_json(path.read_bytes())
+            if re.fullmatch(r"meta_\d+\.json", path.name):
+                data = _parse_checkpoint_metadata(path.read_text(encoding="utf-8"))
+            else:
+                data = parse_training_json(path.read_bytes())
         except (OSError, ValueError) as error:
             raise CheckpointError(f"cannot inspect retention reference {path}: {error}") from error
         referenced.update(reference_ids(data, sources_only=bool(re.fullmatch(r"meta_\d+\.json", path.name))))

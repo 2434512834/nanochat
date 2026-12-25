@@ -673,7 +673,8 @@ def train_stage(mode, parser, args, group, resources):
         before = validation_metrics()
         if args.retention_every:
             # Neither fewer ties nor a larger raw margin implies better retention.
-            diagnostics = {"preference_margin", "preference_tie_rate"}
+            diagnostics = {"preference_margin", "preference_tie_rate", "preference_win_rate",
+                           "preference_count", "preference_decisive_count"}
             retention = {split: {k: v for k, v in values.items() if k not in diagnostics}
                          for split, values in before.items()}
         print(json.dumps({"before": before}), flush=True)

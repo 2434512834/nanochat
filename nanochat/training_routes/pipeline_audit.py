@@ -49,7 +49,8 @@ def reward_sources(stages):
                 or set(flags) & {"--output", "--source-dir", "--source-step"}):
             raise ValueError("Automatic reward training needs unique kind, train and validation options")
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        parser.add_argument("--kind", choices=("process", "outcome"), required=True)
+        kinds = ("pair", "outcome") if stage["mode"] == "dpo" else ("process", "outcome")
+        parser.add_argument("--kind", choices=kinds, required=True)
         parser.add_argument("--train", required=True)
         parser.add_argument("--validation", required=True)
         opts, _ = parser.parse_known_args(args)
@@ -82,7 +83,7 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
     if type(session_isolation) is not bool or (parquet_view is not None and not session_isolation):
         raise ValueError("Parquet session checks require session_isolation")
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
-    check_rewards = any(stage.get("kind") in ("outcome", "process") for stage, *_ in sources)
+    check_rewards = any(stage.get("kind") in ("pair", "outcome", "process") for stage, *_ in sources)
     held_out = set()
     guard = SplitGuard("dpo", held_out=held_out, reward=check_rewards, session_isolation=session_isolation)
     for case in dev_cases:
@@ -133,7 +134,7 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
             if validation != held:
                 continue
             path = Path(path).resolve()
-            reward = stage.get("kind") in ("outcome", "process")
+            reward = stage.get("kind") in ("pair", "outcome", "process")
             guard = SplitGuard(stage["mode"], held_out=held_out, include_documents=True,
                                session_isolation=session_isolation,
                                reward=reward or (validation and check_rewards))

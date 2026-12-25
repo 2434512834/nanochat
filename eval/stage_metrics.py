@@ -15,7 +15,7 @@ def evaluate_stage(
 
     with evaluating(model):
         total_loss, correct, count = 0.0, 0.0, 0
-        margin_sum, ties = 0.0, 0
+        margin_sum, wins, ties = 0.0, 0, 0
         by_verifier = {}
         by_domain = {}
         if mode == "rlvr":
@@ -37,7 +37,7 @@ def evaluate_stage(
             total_loss += loss.double() * weight
             count += weight
             if margin is not None:
-                correct += (margin.sign() + 1) * 0.5
+                wins += margin.gt(0).long()
                 margin_sum += margin.double()
                 ties += margin.eq(0).long()
         if count <= 0:
@@ -51,9 +51,13 @@ def evaluate_stage(
                 for name, (hits, size) in by_verifier.items():
                     metrics[f"verified_accuracy_{name}"] = hits / size
         if mode == "dpo":
-            metrics["preference_accuracy"] = float(correct) / count
+            wins, ties = int(wins), int(ties)
+            metrics["preference_accuracy"] = (wins + 0.5 * ties) / count
+            metrics["preference_win_rate"] = wins / count
+            metrics["preference_count"] = count
+            metrics["preference_decisive_count"] = count - ties
             metrics["preference_margin"] = float(margin_sum) / count
-            metrics["preference_tie_rate"] = int(ties) / count
+            metrics["preference_tie_rate"] = ties / count
         if not all(math.isfinite(value) for value in metrics.values()):
             raise ValueError("Nonfinite validation metric")
         return metrics

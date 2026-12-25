@@ -118,6 +118,12 @@ def validate_data_policy():
 
 
 validate_data_policy()
+if args.init_model_tag is not None and (not args.init_model_tag.strip() or args.resume_step is not None):
+    parser.error("--init-model-tag is only for a fresh SFT stage")
+if args.init_source == "sft" and (not args.init_model_tag or not args.model_tag
+                                  or args.init_model_tag == args.model_tag or args.load_optimizer):
+    parser.error("Fresh SFT from SFT requires distinct parent and output tags and --load-optimizer=0")
+input_tag = args.init_model_tag or args.model_tag
 if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
     parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
 if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0):
@@ -208,7 +214,8 @@ require_sft_offline_resources(
     rank=ddp_rank, world_size=ddp_world_size, ddp=ddp,
     base_dir=offline_base_dir,
     source="sft" if args.resume_step is not None else args.init_source,
-    model_tag=args.model_tag,
+    model_tag=input_tag,
+    fresh_sft=args.resume_step is None,
     step=args.resume_step if args.resume_step is not None else args.model_step,
     load_optimizer=bool(args.load_optimizer),
     dataset_path=args.sft_dataset_path,
@@ -254,7 +261,7 @@ mark_startup_phase("process_and_resources")
 resuming = args.resume_step is not None
 explicit_precision = args.compute_dtype is not None or args.strict_fp32
 model, tokenizer, meta = load_model(
-    "sft" if resuming else args.init_source, device, phase="train", model_tag=args.model_tag,
+    "sft" if resuming else args.init_source, device, phase="train", model_tag=input_tag,
     step=args.resume_step if resuming else args.model_step,
     attention_backend=requested_backend,
     precision_policy=precision if explicit_precision or not resuming else None,

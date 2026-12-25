@@ -4,11 +4,11 @@ from collections import defaultdict
 from nanochat.reasoning.arithmetic import OPERATIONS
 from nanochat.reasoning.protocol import parse_completion
 from nanochat.reasoning.verifier import MAX_ABS_INT, format_answer, score_completion
-from nanochat.training_routes.admission import SplitGuard, required_text
+from nanochat.training_routes.admission import SplitGuard, distill_messages, required_text
 
 
 def _visible(text):
-    return isinstance(text, str) and text.strip() and not any(
+    return isinstance(text, str) and bool(text.strip()) and not any(
         marker in text for marker in ("\ufffd", "<|", "<think>", "</think>")
     )
 
@@ -49,11 +49,13 @@ def validate_prompt(row, *, offline=False):
         raise ValueError("Expected visible teacher prompt and answer")
     if row.get("stage", "sft") not in ("knowledge", "sft", "post_training"):
         raise ValueError("Unknown teacher stage")
+    if row.get("stage") == "post_training" and method != "steps":
+        raise ValueError("Post-training supervision requires steps")
     if method == "steps":
         fields.update(("facts", "goal", "arithmetic_arm"))
         _case(row)
-    elif method == "last_line" and offline:
-        raise ValueError("Offline distillation needs exact or steps verification")
+    elif method == "last_line" and (offline or "stage" in row):
+        raise ValueError("Offline and staged distillation need exact or steps verification")
     elif method not in ("exact", "last_line"):
         raise ValueError("Unknown teacher verifier")
     if set(row) - fields:
@@ -84,9 +86,8 @@ def _steps(text):
     return [line.strip() for line in parsed.reasoning_content.splitlines() if line.strip()]
 
 
-def _paired_views(views, row, chosen, failures):
+def _paired_views(views, row, ids, chosen, failures):
     """Only a checked prefix followed by a known calculation error yields a negative."""
-    ids = {k: row[k] for k in ("sample_id", "group_id", "parent_id", "split") if k in row}
     prompt = row["prompt"]
     steps = _steps(chosen)
     views["process"].append(dict(ids, prompt=prompt, completions=steps, labels=[1] * len(steps)))
@@ -115,6 +116,8 @@ def select_targets(rows, candidates, server_id, identity):
                 or name not in sources or item["model"] != server_id or item["prompt"] != sources[name]["prompt"]
                 or not isinstance(item["finish_reason"], str) or not isinstance(item["response"], str)):
             raise ValueError(f"Invalid or unbound teacher candidate at {name}")
+        item["response"].encode()
+        item["finish_reason"].encode()
         groups[name].append(item)
 
     files = defaultdict(list)
@@ -140,11 +143,13 @@ def select_targets(rows, candidates, server_id, identity):
         target = dict(row, response=chosen, teacher=identity)
         files[split].append(target)
         views = defaultdict(list)
+        ids = {k: row[k] for k in ("sample_id", "group_id", "parent_id", "split") if k in row}
         if row.get("stage") == "knowledge":
-            ids = {k: row[k] for k in ("sample_id", "group_id", "parent_id", "split") if k in row}
             views["cpt"].append(dict(ids, text=row["prompt"] + "\n" + chosen))
+        elif row.get("stage") == "sft":
+            views["sft"].append(dict(ids, messages=distill_messages(target)))
         if row.get("match") == "steps":
-            _paired_views(views, target, chosen, failures)
+            _paired_views(views, target, ids, chosen, failures)
         for name, examples in views.items():
             files[f"{name}/{split}"].extend(examples)
 

@@ -91,7 +91,9 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
-from nanochat.training_routes.decay import base_lr_multiplier, is_matrix_group, safe_matrix_decay, scaled_lr
+from nanochat.training_routes.decay import (
+    base_lr_multiplier, base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
+)
 from nanochat.training_routes.update_watch import watch_updates
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
 from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
@@ -282,6 +284,7 @@ gpu_peak_flops = None
 
 resuming = args.resume_from_step != -1
 saved_schedule = None
+muon_schedule = "bounded_warmup"
 if not resuming and args.num_iterations > 0 and args.target_flops > 0:
     parser.error("Choose either --num-iterations or --target-flops for a fresh run")
 timing_mode = "resume" if resuming else "fresh"
@@ -399,6 +402,10 @@ if resuming:
         parser.error("NANOCHAT_STRICT_REPLAY must match the checkpoint optimizer execution policy")
     if saved_schedule.get("matrix_optimizer") != args.matrix_optimizer:
         parser.error("Checkpoint matrix optimizer differs from the training schedule")
+    # Checkpoints predating the bounded ramp must retain their exact trajectory.
+    muon_schedule = saved_schedule.get("muon_momentum_schedule", "fixed_400")
+    if muon_schedule not in ("fixed_400", "bounded_warmup"):
+        parser.error("Unsupported BASE Muon momentum schedule")
     for option in ("num_iterations", "total_batch_size"):
         saved_value = saved_schedule[option]
         if cli_supplied(option) and getattr(args, option) != saved_value:
@@ -568,6 +575,8 @@ if args.reset_document_positions and not args.independent_documents:
     parser.error("--reset-document-positions requires --independent-documents")
 if resuming:
     saved_audit_dir = meta_data.get("user_config", {}).get("exposure_audit_dir")
+    if saved_policy.get("exposure_audit", bool(saved_audit_dir)) is not bool(saved_audit_dir):
+        parser.error("Checkpoint exposure audit policy and path disagree.")
     if args.exposure_audit_dir is not None and args.exposure_audit_dir != saved_audit_dir:
         parser.error("--exposure-audit-dir conflicts with the checkpoint audit path.")
     args.exposure_audit_dir = saved_audit_dir
@@ -1238,33 +1247,38 @@ if args.exposure_audit_dir:
         json.dumps(audit_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     audit_error = None
+    audit_tokens = 0
     try:
+        # Metadata is the commit marker. A later boundary makes in-place replay
+        # unsafe even if labels.json has not been updated yet.
+        if resuming:
+            for path in Path(checkpoint_dir).glob("meta_*.json"):
+                step_label = path.stem.removeprefix("meta_")
+                if step_label.isdecimal() and int(step_label) > args.resume_from_step:
+                    raise ValueError(f"Cannot rewind exposure audit past newer checkpoint {path.name}")
         exposure_audit = ExposureAudit(
             rank_database_path(args.exposure_audit_dir, ddp_rank), rank=ddp_rank,
             run_fingerprint=audit_fingerprint,
             resume_step=args.resume_from_step if resuming else None,
         )
+        if resuming:
+            audit_tokens = exposure_audit.summary()["supervised_tokens"]
     except Exception as error:
         audit_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    audit_reports = [(audit_error, audit_tokens)] * ddp_world_size
     if distributed:
-        audit_errors = [None] * ddp_world_size
-        dist.all_gather_object(audit_errors, audit_error)
-        if any(audit_errors):
-            if exposure_audit is not None:
-                exposure_audit.close()
-            raise RuntimeError(f"Exposure audit initialization failed: {audit_errors}")
-    elif audit_error:
-        raise RuntimeError(f"Exposure audit initialization failed: {audit_error}")
+        dist.all_gather_object(audit_reports, (audit_error, audit_tokens))
+    audit_errors = [error for error, _ in audit_reports if error]
+    if audit_errors:
+        if exposure_audit is not None:
+            exposure_audit.close()
+        raise RuntimeError(f"Exposure audit initialization failed: {audit_errors}")
     if resuming:
-        audit_summary = exposure_audit.summary()
-        local_step_mismatch = audit_summary["successful_steps"] != args.resume_from_step
-        mismatch = torch.tensor(int(local_step_mismatch), dtype=torch.int32, device=device)
-        supervised_count = torch.tensor(audit_summary["supervised_tokens"], dtype=torch.int64, device=device)
-        if distributed:
-            dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
-            dist.all_reduce(supervised_count, op=dist.ReduceOp.SUM)
-        expected_supervised = meta_data.get("loop_state", {}).get("cumulative_data_metrics", {}).get("supervised_tokens")
-        if mismatch.item() or expected_supervised != int(supervised_count.item()):
+        expected_supervised = meta_data["loop_state"].get("cumulative_data_metrics", {}).get(
+            "supervised_tokens", 0 if args.resume_from_step == 0 else None,
+        )
+        if expected_supervised != sum(tokens for _, tokens in audit_reports):
+            exposure_audit.close()
             raise ValueError("Exposure audit rows do not match the resumed checkpoint's successful updates.")
 
 # -----------------------------------------------------------------------------
@@ -1289,16 +1303,7 @@ def get_lr_multiplier(it):
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
-    warmdown_iters = round(args.warmdown_ratio * num_iterations)
-    warmdown_start = num_iterations - warmdown_iters
-    if it < 400:
-        frac = it / 400
-        return (1 - frac) * 0.85 + frac * 0.97
-    elif it >= warmdown_start:
-        progress = (it - warmdown_start) / warmdown_iters
-        return 0.97 * (1 - progress) + 0.90 * progress
-    else:
-        return 0.97
+    return base_muon_momentum(it, num_iterations, args.warmdown_ratio, legacy=muon_schedule == "fixed_400")
 
 # Both matrix optimizers share the cosine weight decay schedule.
 def get_weight_decay(it):
@@ -1316,7 +1321,7 @@ initial_validation = (validation_details or {}).get("initial_validation")
 if not resuming:
     step = 0
     val_bpb = None # will be set if eval_every > 0
-    min_val_bpb = float("inf")
+    min_val_bpb = None
     smooth_train_loss = 0 # EMA of training loss
     total_training_time = 0 # cumulative measured training time across launches
     total_overflows = 0
@@ -1649,7 +1654,7 @@ while True:
             if health.stop_requested:
                 signal_stopped, run_status = True, "signal_stopped"
                 save_now = step != last_checkpoint_saved_step
-        if val_bpb < min_val_bpb:
+        if min_val_bpb is None or val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
             val_improved = True
         if monitor_context:
@@ -1780,6 +1785,7 @@ while True:
                     "lr_update_endpoint": True,
                     "weight_decay_scaled": weight_decay_scaled,
                     "matrix_optimizer": args.matrix_optimizer,
+                    **({"muon_momentum_schedule": muon_schedule} if args.matrix_optimizer == "muon" else {}),
                     matrix_decay_key: effective_matrix_decay,
                     "model_seed": args.model_seed,
                     "data_shuffle_seed": args.data_shuffle_seed,
@@ -1853,7 +1859,7 @@ while True:
         persist_budget_ledger(run_status)
 
     # A stop can precede scheduled quality work at any boundary. Commit the
-    # resulting metric and RNG state before advancing or publishing labels.
+    # metric, monitoring decisions (including LR reductions) and RNG together.
     if resuming and step == first_step and (last_step or replay_quality) and not budget_stopped and not signal_stopped:
         if replay_quality:
             final_rng_states = gather_checkpoint_rng()
@@ -1866,6 +1872,7 @@ while True:
                     "validation_details": validation_details,
                 },
                 loop_updates={"min_val_bpb": min_val_bpb, "torch_rng_states": final_rng_states},
+                monitor_state=health.state_dict() if health else None,
                 final_evaluation_complete=final_evaluation_complete,
                 budget=budget_snapshot(run_status) if budget_guard is not None else None,
                 finalized_by=run_identity, terminal=last_step,

@@ -17,7 +17,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        world_size, dataset_path, need_test_split, mmlu_epochs,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
                        inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None,
-                       verify_rl_holdout=False, sampling_recipe=None):
+                       verify_rl_holdout=False, sampling_recipe=None, fresh_sft=False):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -53,7 +53,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                 except (OSError, ValueError) as error:
                     issues.append(f"tokenizer binding: {error}")
 
-                if source == "sft":
+                if source == "sft" and not fresh_sft:
                     state = metadata.get("sft_resume") or {}
                     reasoning_corpus = reasoning_corpus or state.get("config", {}).get("reasoning_corpus")
                     sampling_recipe = sampling_recipe or state.get("config", {}).get("sft_sampling_recipe")

@@ -139,3 +139,67 @@ def test_stage_report_distinguishes_repeated_exposures_from_distinct_updates(tmp
         assert row["successful_update_exposures"] == 3
         assert row["effective_updates"] == 2
         assert row["successful_supervised_tokens"] == 9
+
+
+def test_resume_prefix_does_not_mutate_later_updates_on_preflight_or_conflict(tmp_path):
+    path = rank_database_path(tmp_path, 0)
+    first = _document((1, 0, 0, 1), sample_id="first")
+    later = _document((1, 0, 0, 2), sample_id="later")
+    with ExposureAudit(path, rank=0, run_fingerprint="run") as audit:
+        audit.record_step(0, [[first]])
+        audit.record_step(1, [[later]])
+        latest_summary = audit.summary()
+    original = path.read_bytes()
+    with ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=1) as audit:
+        assert audit.fragment_summary()["document_starts"] == 1
+        assert [row["sample_id"] for row in audit.grouped_report("sample_id")] == ["first"]
+        with pytest.raises(ValueError, match="different documents"):
+            audit.record_step(1, [[first]])
+        with pytest.raises(ValueError, match="cannot skip"):
+            audit.record_step(2, [[later]])
+        assert audit.summary()["successful_steps"] == 1
+    assert path.read_bytes() == original
+    with ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=2) as audit:
+        assert audit.summary() == latest_summary
+    # A crash can also leave successful rows ahead of the newest checkpoint.
+    with ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=0) as audit:
+        assert audit.summary()["successful_steps"] == 0
+        assert audit.record_step(0, [[first]])
+        assert not audit.record_step(0, [[first]])
+        assert audit.record_step(1, [[later]])
+        assert audit.summary() == latest_summary
+        assert audit.record_step(2, [[]])
+        assert audit.summary()["successful_steps"] == 3
+
+
+def test_resume_requires_an_intact_prefix_without_creating_a_missing_database(tmp_path):
+    path = rank_database_path(tmp_path, 0)
+    with pytest.raises(ValueError, match="missing exposure audit"):
+        ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=1)
+    assert not path.exists()
+    with ExposureAudit(path, rank=0, run_fingerprint="run") as audit:
+        audit.record_step(0, [[]])
+        audit.record_step(2, [[]])
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="contiguous"):
+        ExposureAudit(path, rank=0, run_fingerprint="run", resume_step=2)
+    assert path.read_bytes() == original
+
+
+def test_base_older_resume_keeps_latest_audit_and_checkpoint_usable(tmp_path, monkeypatch):
+    import test_base_four_step_resume as replay
+
+    _, root, args = replay._prepare(tmp_path, monkeypatch, replay._OBSERVE)
+    args.append(f"--exposure-audit-dir={root / 'audit'}")
+    with monkeypatch.context() as env:
+        env.setenv("EXIT_AT_TWO", "1")
+        stopped = replay.base._run_training(args, base_dir=root, send_signal=False)
+    assert stopped.returncode == 0, stopped.stderr
+    ledger = rank_database_path(root / "audit", 0)
+    original = ledger.read_bytes()
+    old = replay.base._run_training([*args, "--resume-from-step=1"], base_dir=root, send_signal=False)
+    assert old.returncode != 0 and "newer checkpoint" in old.stderr, old.stderr
+    assert ledger.read_bytes() == original
+    latest = replay.base._run_training([*args, "--resume-from-step=2"], base_dir=root, send_signal=False)
+    assert latest.returncode == 0, latest.stderr
+    assert (root / "base_checkpoints" / "trajectory" / "meta_000004.json").is_file()

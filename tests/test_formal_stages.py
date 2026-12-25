@@ -9,15 +9,22 @@ from nanochat.training_ops.formal_recipe import compile_window, slots, validate_
 from nanochat.training_ops.formal_window import STAGES, Window, read, select
 from nanochat.training_ops.window_budget import deadline, ledger_limits, policy, projection, current_assignment
 from nanochat.training_routes.budgets import integer
+from scripts import formal_stages
 from scripts.formal_stages import configuration
 
 
-def example(tmp_path, *, device="cpu"):
-    args = SimpleNamespace(config=Path("runs/a800_6h_formal.json"), start=None, end=None, only="base",
-                           skip=[], device=device, checkpoint=None, rollback=None)
-    config = configuration(args)
+def example(tmp_path, *, device="cpu", micro=None, backend=None, resume=False, template=None):
+    path = tmp_path / "example.json"
+    config = read("runs/a800_6h_formal.json")
     config["run_dir"] = str(tmp_path / "formal")
-    return config
+    if template is not None:
+        target = tmp_path / "template.json"
+        target.write_text(json.dumps(template), encoding="utf8")
+        config["template"] = str(target)
+    path.write_text(json.dumps(config), encoding="utf8")
+    return configuration(SimpleNamespace(config=path, start=None, end=None, only="base", skip=[],
+                         device=device, checkpoint=None, rollback=None, resume=resume,
+                         base_microbatch=micro, full_sequence_backend=backend))
 
 
 def test_registered_order_and_explicit_selection():
@@ -31,7 +38,7 @@ def test_registered_order_and_explicit_selection():
             select(enabled, **kwargs)
 
 
-@pytest.mark.parametrize("name", ["cpu", "4060_ti", "3090", "a800"])
+@pytest.mark.parametrize("name", ["cpu", "4060_ti", "3090", "a800", "a100"])
 def test_compile_preserves_architecture_and_exact_batch(tmp_path, name):
     config = example(tmp_path, device=name)
     window = Window(config["run_dir"], config, slots(config), False)
@@ -40,6 +47,9 @@ def test_compile_preserves_architecture_and_exact_batch(tmp_path, name):
         base = spec["stages"][1]
         assert spec["stages"][0]["mode"] == "tokenizer"
         assert integer(spec["stages"][0], "vocab-size") == 13000
+        assert integer(base, "device-batch-size") == 1
+        backends = [a for a in base["args"] if a.startswith("--full-sequence-backend")]
+        assert backends == (["--full-sequence-backend=torch"] if name in ("a800", "a100") else [])
         assert base["steps"] * integer(base, "total-batch-size") == config["template"]["base_input_tokens"]
         for flag in ("depth", "aspect-ratio", "head-dim"):
             assert integer(base, flag) == integer(config["cycle"]["stages"][1], flag)
@@ -47,6 +57,71 @@ def test_compile_preserves_architecture_and_exact_batch(tmp_path, name):
         spec["stages"][1]["mode"] = "distill"
         with pytest.raises(ValueError):
             validate_order(spec)
+        for slot in window.slots:
+            window.begin(slot, "base")
+            window.finish({"fixture": True})
+
+
+def test_ampere_cli_only_changes_base(monkeypatch, tmp_path):
+    def check(config, resume, argv):
+        config["run_dir"] = str(tmp_path)
+        config["operations"].pop("sft")
+        with Window(tmp_path, config, slots(config), resume).locked() as window:
+            spec = compile_window(window)
+            _, base, indexer, sft = spec["stages"]
+            assert integer(base, "device-batch-size") == 2
+            assert integer(base, "total-batch-size") == 262144
+            assert integer(base, "max-seq-len") == 2048
+            assert "--full-sequence-backend=standard" in base["args"]
+            assert integer(sft, "device-batch-size") == 1
+            assert not any("full-sequence-backend" in a for a in sft["args"])
+            assert indexer["mode"] == "indexer"
+            for slot in window.slots:
+                window.begin(slot, "base")
+                window.finish({"fixture": True})
+
+    monkeypatch.setattr(formal_stages, "run", check)
+    formal_stages.main(["--config", "runs/a800_6h_formal.json", "--run", "--device", "a100",
+                        "--start", "base", "--end", "sft", "--skip", "mid",
+                        "--base-microbatch=2", "--full-sequence-backend=standard"])
+
+
+def test_ampere_override_boundaries(tmp_path):
+    with pytest.raises(ValueError, match="A100/A800"):
+        example(tmp_path, device="3090", backend="torch")
+    with pytest.raises(ValueError, match="positive"):
+        example(tmp_path, device="a100", micro=0)
+    template = read("runs/d32_formal.json")
+    template["base_options"]["attention"] = "gqa-4"
+    assert "full_sequence_backend" not in example(tmp_path, device="a100", template=template)
+    with pytest.raises(ValueError, match="DSA"):
+        example(tmp_path, device="a100", backend="torch", template=template)
+    for micro, accum, message in ((3, 128, "multiple"), (2, 64, "Global batch")):
+        config = example(tmp_path, device="a800", micro=micro)
+        config["template"]["devices"]["a800"]["gradient_accumulation"] = accum
+        with pytest.raises(ValueError, match=message):
+            with Window(tmp_path / str(micro), config, slots(config), False).locked() as window:
+                compile_window(window)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_ampere_resume_preserves_backend_and_window_identity(tmp_path, legacy):
+    config = example(tmp_path, device="a800")
+    if legacy:
+        config["template"]["devices"].pop("a100")
+        config.pop("full_sequence_backend")
+    root = config["run_dir"]
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with Window(root, config, slots(config), False).locked() as window:
+            plan = compile_window(window)
+            raise RuntimeError("interrupted")
+    changed = example(tmp_path, device="a800", micro=2, resume=True)
+    with pytest.raises(ValueError, match="inputs changed"):
+        with Window(root, changed, slots(changed), True).locked():
+            pytest.fail("microbatch drift admitted")
+    restored = example(tmp_path, device="a800", resume=True)
+    with Window(root, restored, slots(restored), True).locked() as window:
+        assert compile_window(window) == plan
         for slot in window.slots:
             window.begin(slot, "base")
             window.finish({"fixture": True})

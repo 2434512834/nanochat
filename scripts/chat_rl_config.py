@@ -29,6 +29,8 @@ def validate_runtime_config(args, world_size: int) -> None:
             continue
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"--{name.replace('_', '-')} must be finite and nonnegative")
+    if args.init_lr_frac == 0:
+        raise ValueError("--init-lr-frac must be positive for RL training")
     for name in ("num_epochs", "examples_per_step", "max_new_tokens", "eval_every",
                  "eval_examples", "save_every", "max_no_signal_windows"):
         if getattr(args, name) <= 0:
@@ -48,3 +50,21 @@ def validate_runtime_config(args, world_size: int) -> None:
         raise ValueError(
             f"--examples-per-step must be divisible by world size ({world_size})"
         )
+
+
+def validate_optimizer_lrs(groups, expected_initial_lrs):
+    """Require a live RL schedule after freezing parameters and restoring shards."""
+    active = False
+    for index, (group, expected) in enumerate(zip(groups, expected_initial_lrs, strict=True)):
+        initial, current = group.get("initial_lr"), group.get("lr")
+        if initial != expected:
+            raise ValueError(f"RL optimizer group {index} initial_lr differs from the frozen configuration")
+        # A scheduled step or a continual-learning retry may reduce a rate, but
+        # the linear ramp never reaches zero within the RL update budget.
+        if (not isinstance(current, (int, float)) or not math.isfinite(current)
+                or current < 0 or (current == 0) != (initial == 0)):
+            raise ValueError(f"Invalid RL optimizer group {index} learning rate")
+        if current > 0 and any(p.requires_grad and p.numel() for p in group["params"]):
+            active = True
+    if not active:
+        raise ValueError("RL requires a positive learning rate for at least one trainable parameter group")

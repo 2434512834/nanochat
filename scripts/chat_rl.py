@@ -41,7 +41,7 @@ import torch.distributed as dist
 from nanochat.common import (compute_init, compute_cleanup, print0, get_base_dir, DummyWandb,
                              autodetect_device_type, resolve_precision_policy, apply_precision_policy)
 from nanochat.checkpoint_manager import (CHECKPOINT_FAMILIES, save_checkpoint, load_model, load_optimizer_checkpoint,
-                                         publish_checkpoint_labels, tokenizer_sha256)
+                                         optimizer_restore_guard, publish_checkpoint_labels, tokenizer_sha256)
 from nanochat.engine import Engine
 from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology, record_run_event
@@ -53,7 +53,7 @@ from scripts.training_cli import cli_supplied
 from nanochat.flash_attention import ATTENTION_BACKENDS, add_attention_backend_argument
 from nanochat.training_config import validate_distributed_launch
 from scripts.chat_sft_core import split_task_holdout
-from scripts.chat_rl_config import validate_sampling_config, validate_runtime_config
+from scripts.chat_rl_config import validate_optimizer_lrs, validate_sampling_config, validate_runtime_config
 from scripts.chat_rl_rollout import tensorize_rollouts
 from scripts.chat_rl_diagnostics import (
     ActionTrace, PolicyAudit, WindowStats, classify_failure, reduce_action_stats, score_group,
@@ -118,7 +118,7 @@ parser.add_argument("--matrix-lr", type=lr_number, default=0.02, help="learning 
 parser.add_argument("--weight-decay", type=float, default=0.0, help="weight decay for Muon matrix parameters")
 parser.add_argument("--adamw-weight-decay", type=float, default=None,
                     help="override AdamW weight decay for all groups (default: model group defaults)")
-parser.add_argument("--init-lr-frac", type=lr_number, default=0.05, help="initial LR as fraction of base LR")
+parser.add_argument("--init-lr-frac", type=lr_number, default=0.05, help="positive initial LR fraction of base LR")
 # Evaluation / checkpointing
 parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k every N steps")
 parser.add_argument("--eval-samples", type=int, help="fixed pass@k sample count up to device batch size")
@@ -131,7 +131,7 @@ parser.add_argument("--policy-probe-examples", type=int, default=2,
 parser.add_argument("--audit-logp", action="store_true",
                     help="Compare sampled and training logp using the existing training forward")
 parser.add_argument("--audit-logp-update", action="store_true",
-                    help="Additionally replay the microbatch after the update (requires --audit-logp)")
+                    help="Replay the microbatch in eval mode before and after the update (requires --audit-logp)")
 parser.add_argument("--audit-trajectories", action="store_true",
                     help="Write local per-rank response text, token IDs, masks and scores for offline review")
 parser.add_argument("--max-no-signal-windows", type=int, default=16,
@@ -248,6 +248,11 @@ chat_binding = chat_resume_binding(tokenizer_sha256(tokenizer))
 source_state = "sft_resume" if args.init_source == "sft" else "stage_training"
 require_training_chat_binding(meta, "rl_resume" if resuming else source_state,
                               chat_binding["tokenizer_sha256"])
+# Keep the RL initialization source stable across attempts. A newly loaded
+# SFT/DPO/distill checkpoint may itself name an earlier training stage.
+source_checkpoint_id = meta.get("source_checkpoint_id") if resuming else meta["checkpoint_id"]
+if not isinstance(source_checkpoint_id, str) or not source_checkpoint_id.strip():
+    raise ValueError("Missing RL source checkpoint ID")
 if resuming:
     if not isinstance(saved_rl_resume, dict):
         raise ValueError("RL checkpoint is model-only and cannot be resumed exactly")
@@ -393,6 +398,9 @@ if resuming:
     attempt_start = saved_rl_resume["attempt_step"]
     successful_update_step = saved_rl_resume["successful_update_step"]
     local_example_cursor = local_resume_state["local_example_cursor"]
+    if (attempt_start == num_steps
+            and saved_rl_resume.get("no_signal_windows", 0) >= args.max_no_signal_windows):
+        raise RuntimeError("RL stopped at its final attempt with no learning signal")
 else:
     if args.init_source == "sft":
         source_sft_partition = verify_sft_validation_partition(meta, validation_partition)
@@ -496,15 +504,20 @@ from nanochat.training_routes.update_watch import watch_updates
 freeze_auxiliary_decoder(model, optimizer)
 watch_updates(optimizer)
 
-# Set the initial learning rate as a fraction of the base learning rate
-for group in optimizer.param_groups:
-    group["lr"] = scaled_lr(group["lr"], args.init_lr_frac)
-    group["initial_lr"] = group["lr"]
-if resuming:
-    optimizer_state = load_optimizer_checkpoint(
-        meta["checkpoint_dir"], args.resume_from_step, device, ddp_rank, required=True,
-    )
-    optimizer.load_state_dict(optimizer_state, require_initialized=successful_update_step > 0)
+# The model may add scalar groups or omit frozen groups. Check the effective
+# schedule, including the initial rates loaded from each optimizer shard.
+with optimizer_restore_guard("RL"):
+    initial_lrs = [scaled_lr(group["lr"], args.init_lr_frac) for group in optimizer.param_groups]
+    if resuming:
+        optimizer_state = load_optimizer_checkpoint(
+            meta["checkpoint_dir"], args.resume_from_step, device, ddp_rank, required=True,
+        )
+        optimizer.load_state_dict(optimizer_state, require_initialized=successful_update_step > 0)
+        del optimizer_state
+    else:
+        for group, rate in zip(optimizer.param_groups, initial_lrs, strict=True):
+            group["lr"] = group["initial_lr"] = rate
+    validate_optimizer_lrs(optimizer.param_groups, initial_lrs)
 
 # Learning rate scheduler: simple rampdown to zero over num_steps
 from nanochat.training_routes.continual import create as create_continual
@@ -513,6 +526,8 @@ continual = create_continual(args.continual_config, model, tokenizer, "chat_rl",
 
 def get_lr_multiplier(it):
     lrm = 1.0 - it / num_steps
+    if lrm <= 0:
+        raise ValueError("RL learning rate multiplier must stay positive for every scheduled update")
     return lrm
 
 # Calculate the number of examples each rank handles to achieve the desired examples_per_step
@@ -628,7 +643,8 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
         "chat_protocol": chat_protocol_record(),
         "precision_policy": precision.as_dict(),
         "model_init_seed": meta.get("model_init_seed"),
-        "source_checkpoint_id": meta.get("source_checkpoint_id", meta.get("checkpoint_id")),
+        "source_checkpoint_id": source_checkpoint_id,
+        "parent_checkpoint_id": meta["checkpoint_id"],
         "run_identity": run_identity,
         "user_config": user_config,
         "context_policy": {
@@ -665,10 +681,8 @@ def save_rl_boundary(completed_attempts, successful_updates, no_signal_windows):
         checkpoint_metadata, rank=ddp_rank, tokenizer=tokenizer,
         tokenizer_verified=meta["tokenizer_verified"],
     )
-    publish_checkpoint_labels(
-        checkpoint_dir, completed_attempts,
-        final=completed_attempts == num_steps and successful_updates > 0, require_optimizer=True,
-    )
+    # Even the last boundary precedes evaluation and may record a failed run.
+    publish_checkpoint_labels(checkpoint_dir, completed_attempts, require_optimizer=True)
     log_run_event("checkpoint", step=completed_attempts,
                   successful_update_step=successful_updates,
                   checkpoint_dir=checkpoint_dir)
@@ -775,6 +789,7 @@ while attempt_step <= num_steps:
                       evaluated_examples=int(num_records.item()), max_new_tokens=eval_settings.max_new_tokens)
 
     if attempt_step == num_steps:
+        stopped = stop_requested_across_ranks(stop_signals.requested, device=device, distributed=ddp)
         break
     if guard and stop_requested_across_ranks(
             not guard.can_start_step(args.budget_expected_step_seconds), device=device, distributed=ddp):
@@ -940,6 +955,8 @@ while attempt_step <= num_steps:
             try:
                 probe_before = capture_policy_logits(model, fixed_policy_probes, device)
                 parameter_before = capture_parameter_samples(model)
+                if audit_due:
+                    action_audit.capture_before(model, device)
             except Exception as error:
                 probe_error = f"{type(error).__name__}: {error}"
             raise_if_rank_failed("policy_probe_before", probe_error,
@@ -1000,6 +1017,9 @@ if not stopped and successful_update_step == 0:
     run_status = "no_learning_signal"
 log_run_event("finished", step=attempt_step, status=run_status,
               successful_update_step=successful_update_step)
+if run_status == "complete":
+    # Includes retrying just the final evaluation from an immutable boundary.
+    publish_checkpoint_labels(checkpoint_dir, attempt_step, final=True, require_optimizer=True)
 if run_recorder is not None:
     run_recorder.close()
 wandb_run.finish() # wandb run finish

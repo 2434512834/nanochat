@@ -11,6 +11,27 @@ class GateRejected(ValueError):
     """A valid candidate missed a configured threshold."""
 
 
+PREFERENCE_RULES = {
+    "preference_accuracy": "min",
+    "preference_win_rate": "min",
+    "preference_tie_rate": "max",
+    "preference_count": "min",
+    "preference_decisive_count": "min",
+}
+
+
+def preference_gates(gates=()):
+    """Keep stricter custom thresholds and apply the formal minimums to legacy plans."""
+    result = list(gates)
+    for metric, value in (("preference_win_rate", 0.6), ("preference_tie_rate", 0.2),
+                          ("preference_decisive_count", 3)):
+        op = PREFERENCE_RULES[metric]
+        if not any(g["split"] == "validation" and g["metric"] == metric and g["op"] == op
+                   and (g["value"] >= value if op == "min" else g["value"] <= value) for g in gates):
+            result.append(dict(split="validation", metric=metric, op=op, value=value))
+    return result
+
+
 # Only stages before instruction tuning may use a task-specific checkpoint metric
 # in place of the development accuracy thresholds. Native gates still run first.
 _PRETRAIN_METRICS = {
@@ -106,6 +127,15 @@ def improves(current, baseline, *, protect_first_answer=False):
 
 
 def enforce_gates(name, training, gates):
+    if any(g["metric"] in PREFERENCE_RULES for g in gates):
+        gates = preference_gates(gates)
+        scores = (training.get("after") or {}).get("validation", {})
+        total, decisive = (scores.get(k) for k in ("preference_count", "preference_decisive_count"))
+        wins, ties = (scores.get(k) for k in ("preference_win_rate", "preference_tie_rate"))
+        if (type(total) is not int or type(decisive) is not int or not 0 <= decisive <= total or total <= 0
+                or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in (wins, ties))
+                or not math.isclose(ties, (total - decisive) / total) or wins > decisive / total):
+            raise GateRejected(f"{name} missing or inconsistent strict preference measurements")
     for gate in gates:
         split, metric, op, limit = (gate[key] for key in ("split", "metric", "op", "value"))
         value = (training.get("after") or {}).get(split, {}).get(metric)

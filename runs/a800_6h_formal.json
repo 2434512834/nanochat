@@ -49,11 +49,19 @@
     },
     "preference": {
       "steps": 100, "args": ["--preference=ipo", "--train=data/preference/train.jsonl", "--validation=data/preference/dev.jsonl"],
-      "gates": [{"split": "validation", "metric": "preference_accuracy", "op": "min", "value": 0.5}]
+      "gates": [
+        {"split": "validation", "metric": "preference_win_rate", "op": "min", "value": 0.6},
+        {"split": "validation", "metric": "preference_tie_rate", "op": "max", "value": 0.2},
+        {"split": "validation", "metric": "preference_decisive_count", "op": "min", "value": 3}
+      ]
     },
     "dpo": {
       "steps": 100, "args": ["--train=data/dpo/train.jsonl", "--validation=data/dpo/dev.jsonl"],
-      "gates": [{"split": "validation", "metric": "preference_accuracy", "op": "min", "value": 0.5}]
+      "gates": [
+        {"split": "validation", "metric": "preference_win_rate", "op": "min", "value": 0.6},
+        {"split": "validation", "metric": "preference_tie_rate", "op": "max", "value": 0.2},
+        {"split": "validation", "metric": "preference_decisive_count", "op": "min", "value": 3}
+      ]
     },
     "rlvr": {
       "steps": 100, "args": ["--train=data/rlvr/train.jsonl", "--validation=data/rlvr/dev.jsonl", "--verifier=mixed"],

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from nanochat.checkpoint_manager import _verify_candidate_checkpoint
 from nanochat.fixed_eval import compare_reports
+from nanochat.training_routes.admission import parse_training_json
 from scripts.chat_rl_state import validate_resume_state
 from scripts.chat_sft_core import validate_training_rng_snapshot
 from tasks.gsm8k import GSM8K
@@ -55,10 +56,20 @@ def verify_resume(directory, step):
         eval_data_fingerprint=state["eval_data_fingerprint"], validation_partition=state["validation_partition"])
     for rank in state["rank_states"]:
         validate_training_rng_snapshot(rank["rng"], requires_cuda=state["device_type"] == "cuda")
+    # The final attempt can also be a recovery point written before an error.
+    labels_path = Path(directory) / "labels.json"
+    if labels_path.is_symlink():
+        raise ValueError("RL checkpoint labels must not be a symbolic link")
+    labels = parse_training_json(labels_path.read_bytes()) if labels_path.exists() else {"version": 1}
+    if not isinstance(labels, dict) or labels.get("version") != 1:
+        raise ValueError("Invalid RL checkpoint labels")
+    complete = (step == state["num_attempts"] and state["successful_update_step"] > 0
+                and state["no_signal_windows"] < state["config"]["max_no_signal_windows"]
+                and labels.get("final") == {"step": step, "checkpoint_id": meta["checkpoint_id"]})
     return {"checkpoint_id": meta["checkpoint_id"], "run_id": state["run_id"], "step": step,
             "successful_updates": state["successful_update_step"], "world_size": world,
             "probe_sha256": state["policy_probe_sha256"], "lineage_verified": verified,
-            "complete": step == state["num_attempts"]}
+            "complete": complete}
 
 
 def review(events, *, max_kl=None, max_logp_gap=None, max_update_ratio=None):

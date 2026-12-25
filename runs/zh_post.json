@@ -6,7 +6,11 @@
   "compute_dtype": "bfloat16",
   "gates": {
     "reasoning": [{"split":"validation", "metric":"loss", "op":"max_increase", "value":0}],
-    "preference": [{"split":"validation", "metric":"preference_accuracy", "op":"min", "value":0.6}],
+    "preference": [
+      {"split":"validation", "metric":"preference_win_rate", "op":"min", "value":0.6},
+      {"split":"validation", "metric":"preference_tie_rate", "op":"max", "value":0.2},
+      {"split":"validation", "metric":"preference_decisive_count", "op":"min", "value":3}
+    ],
     "rlvr": [{"split":"validation", "metric":"verified_accuracy", "op":"min", "value":0.35}],
     "agent": [{"split":"validation", "metric":"verified_accuracy", "op":"min", "value":0.25}]
   }

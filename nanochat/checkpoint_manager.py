@@ -317,7 +317,7 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
     if "checkpoint_policy" in metadata:
         _bind_training_state(metadata)
     _validate_chat_state(metadata)
-    _save_bytes(stage / meta_name, json.dumps(metadata, indent=2).encode("utf-8"))
+    _save_bytes(stage / meta_name, json.dumps(metadata, indent=2, allow_nan=False).encode("utf-8"))
     for filename in filenames:
         os.replace(stage / filename, directory / filename)
     _sync_directory(directory)
@@ -467,23 +467,46 @@ def _check_vocab_size(directory, step, meta_data, tokenizer):
         )
 
 
+def _parse_checkpoint_metadata(raw):
+    """Accept only the old BASE no-validation sentinel outside strict JSON."""
+    from nanochat.training_routes.admission import parse_training_json
+    try:
+        return parse_training_json(raw)
+    except ValueError:
+        if "Infinity" not in raw:
+            raise
+        # Preserve duplicate-key and finite-number checks. Only the original
+        # unquoted +Infinity at this precise location may be normalized.
+        marker = object()
+        def unique(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("duplicate metadata key")
+            return result
+        def constant(value):
+            if value == "Infinity":
+                return marker
+            raise ValueError("nonfinite checkpoint metadata")
+        metadata = json.loads(raw, object_pairs_hook=unique, parse_constant=constant)
+        loop = metadata.get("loop_state") if isinstance(metadata, dict) else None
+        if (not isinstance(loop, dict) or loop.get("min_val_bpb") is not marker
+                or metadata.get("val_bpb") is not None or "dataloader" not in metadata
+                or metadata.get("checkpoint_format_version") != CHECKPOINT_FORMAT_VERSION):
+            raise
+        loop["min_val_bpb"] = None
+        try:
+            json.dumps(metadata, allow_nan=False)
+        except TypeError as error:
+            raise ValueError("nonfinite checkpoint metadata") from error
+        return metadata
+
+
 def _read_metadata(directory, step):
     try:
         metadata_path = directory / f"meta_{step:06d}.json"
         if metadata_path.is_symlink():
             raise ValueError("checkpoint metadata symbolic link is not allowed")
-        def no_duplicate_keys(pairs):
-            obj = {}
-            for key, value in pairs:
-                if key in obj:
-                    raise ValueError(f"duplicate metadata key: {key}")
-                obj[key] = value
-            return obj
-
-        metadata = json.loads(
-            metadata_path.read_text(encoding="utf-8"),
-            object_pairs_hook=no_duplicate_keys,
-        )
+        metadata = _parse_checkpoint_metadata(metadata_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise _checkpoint_error(directory, step, f"cannot read checkpoint metadata: {error}") from error
     if not isinstance(metadata, dict):
@@ -962,7 +985,8 @@ def read_checkpoint_summary_data(checkpoint_dir, step):
 
 def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                              loop_updates, final_evaluation_complete, budget=None,
-                             finalized_by=None, terminal=True, best_validation_metric=None):
+                             finalized_by=None, terminal=True, best_validation_metric=None,
+                             monitor_state=None):
     """Finish interrupted Base quality work without replacing step files.
 
     Intermediate steps require explicit opt-in. The
@@ -989,9 +1013,6 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                                       "validation_protocol", "validation_details"}
                 if not isinstance(evaluation, dict) or set(evaluation) != allowed_evaluation:
                     raise ValueError("terminal completion has invalid evaluation fields")
-                # Existing disabled-validation checkpoints can contain an
-                # infinite minimum loss, but new evaluation annotations must
-                # still be ordinary finite JSON values.
                 json.dumps(evaluation, allow_nan=False)
                 json.dumps(budget, allow_nan=False)
                 json.dumps(finalized_by, allow_nan=False)
@@ -1008,10 +1029,16 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                 if final_evaluation_complete and val_bpb is None:
                     raise ValueError("completed final evaluation requires a finite val_bpb")
                 minimum = loop_updates["min_val_bpb"]
-                if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                        or math.isnan(minimum) or minimum == -math.inf
-                        or final_evaluation_complete and not math.isfinite(minimum)):
+                if ((minimum is None) != (val_bpb is None)
+                        or minimum is not None and (type(minimum) not in (int, float)
+                                                     or not math.isfinite(minimum) or minimum > val_bpb)):
                     raise ValueError("invalid minimum validation bpb")
+                if monitor_state is not None or "monitor_state" in metadata:
+                    from nanochat.training_ops.health import validate_monitor_state
+                    prior = metadata["monitor_state"]
+                    validate_monitor_state(monitor_state, step, config=prior["config"], protocol=prior["protocol"])
+                    if set(monitor_state) != set(prior):
+                        raise ValueError("unexpected monitor_state fields")
                 rng_states = loop_updates["torch_rng_states"]
                 if (not isinstance(rng_states, list)
                         or len(rng_states) != len(metadata["optimizer_ranks"])):
@@ -1044,6 +1071,8 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                         raise ValueError("terminal completion requires an interrupted checkpoint")
                     metadata = {**metadata, **evaluation, "best_validation_metric": best_validation_metric}
                     metadata["loop_state"] = {**metadata["loop_state"], **loop_updates}
+                    if monitor_state is not None:
+                        metadata["monitor_state"] = monitor_state
                     metadata["optimization_run"] = {
                         **optimization, "status": "complete" if terminal else "in_progress",
                         "quality_work_complete": True, "terminal_work_complete": terminal,
@@ -1053,7 +1082,7 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                     }
                     temporary = directory / f".meta-finalize-{step:06d}-{uuid4().hex}.tmp"
                     try:
-                        _save_bytes(temporary, json.dumps(metadata, indent=2).encode("utf-8"))
+                        _save_bytes(temporary, json.dumps(metadata, indent=2, allow_nan=False).encode("utf-8"))
                         os.replace(temporary, directory / f"meta_{step:06d}.json")
                         _sync_directory(directory)
                     finally:

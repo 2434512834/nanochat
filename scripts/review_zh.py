@@ -78,7 +78,7 @@ def admit(items, reviews, output):
     print(json.dumps(dict(approved_groups=len(rft), preference_pairs=len(pairs))))
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--source-dir", type=Path)
@@ -87,8 +87,16 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cpu")
     p.add_argument("--candidates")
     p.add_argument("--reviews")
-    a = p.parse_args()
-    if a.reviews and a.candidates and not a.source_dir:
+    p.add_argument("--revision-data", type=Path,
+                   help="Published Chinese curriculum. Review train rewrites, with optional --candidates drafts.")
+    a = p.parse_args(argv)
+    if a.revision_data:
+        if a.reviews or a.source_dir or a.source_step is not None:
+            p.error("--revision-data accepts only an output and optional candidate file")
+        from data.zh_skills.revision import publish_revisions
+        report = publish_revisions(a.revision_data, a.output, a.candidates)
+        print(json.dumps(report, ensure_ascii=False))
+    elif a.reviews and a.candidates and not a.source_dir:
         admit(read_rows(a.candidates, {}), read_rows(a.reviews, {}), a.output)
     elif a.source_dir and a.source_step is not None and not (a.reviews or a.candidates):
         rows = list(candidates(a.source_dir, a.source_step, a.device, a.attempts))
@@ -96,4 +104,8 @@ if __name__ == "__main__":
             p.error("No complete candidate responses")
         dump(a.output, rows)
     else:
-        p.error("Pass a source checkpoint or both candidates and reviews")
+        p.error("Pass --revision-data, a source checkpoint, or both candidates and reviews")
+
+
+if __name__ == "__main__":
+    main()

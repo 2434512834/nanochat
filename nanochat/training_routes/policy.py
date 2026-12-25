@@ -144,8 +144,17 @@ def scales(groups, group, device):
 
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
                   reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None,
-                  evidence=None):
+                  evidence=None, actor_critic=None):
     from .joint import InvalidReward, credit
+    ppo = args.advantage == "ppo"
+    gspo = args.advantage == "gspo"
+    if ppo != (actor_critic is not None):
+        raise ValueError("PPO requires an actor-critic training module")
+    if ppo:
+        from .advantages import terminal_gae
+        from .actor_critic import value_loss
+    trainable = actor_critic if ppo else model
+    temperature = getattr(args, "temperature", 1.) if gspo or ppo or args.advantage == "dapo" else 1.
     if joint:
         joint.begin()
 
@@ -184,23 +193,29 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 except InvalidReward:
                     invalid_rewards = True
                     continue
-                result = (name, [s[0] for s in samples], rewards, [s[2] for s in samples], verified)
+                domain, seqs, lengths = name, [s[0] for s in samples], [s[2] for s in samples]
             else:
                 seqs, raw = zip(*samples)
                 rewards = torch.tensor(raw, dtype=torch.float32)
-                result = (task[0], seqs, rewards, [(1,)]*len(seqs), int((rewards >= 1).sum()))
+                domain, lengths, verified = task[0], [(1,)]*len(seqs), int((rewards >= 1).sum())
             if observed is not None and attempt == 0:
                 observed.append((rewards >= 1).float().mean().item())
+            # Preserve the verification and scheduling counters before shaping.
+            if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
+                rewards = rewards - rewards.new_tensor([
+                    overlong_penalty(labels, args.reply_budget, args.overlong_buffer, args.overlong_penalty)
+                    for _, labels in seqs
+                ])
             if not torch.isfinite(rewards).all():
                 invalid_rewards = True
                 continue
             if evidence is not None:
-                tokens = sum(t != -100 for _, labels in result[1] for t in labels)
-                evidence.group(rewards, result[-1], tokens, slots[id(item)])
-            if rewards.max() == rewards.min():
+                tokens = sum(t != -100 for _, labels in seqs for t in labels)
+                evidence.group(rewards, verified, tokens, slots[id(item)])
+            if not ppo and rewards.max() == rewards.min():
                 retry.append(item)
             else:
-                groups.append(result)
+                groups.append((domain, seqs, rewards, lengths, verified))
         pending = retry
         if not pending:
             break
@@ -244,26 +259,40 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     hits = 0
     for task, seqs, rewards, lengths, verified in groups:
         hits += verified
-        method = "grpo" if args.advantage == "dapo" else args.advantage
-        if norms and method == "grpo":
-            method = "center"
-        advantages = group_advantages(rewards, method) / norms.get(task, 1.)
+        if ppo:
+            # No group centering. Compute token advantages from frozen values below.
+            advantages = rewards
+        else:
+            method = "grpo" if gspo or args.advantage == "dapo" else args.advantage
+            if norms and method == "grpo":
+                method = "center"
+            advantages = group_advantages(rewards, method) / norms.get(task, 1.)
         if evidence is not None:
             evidence.advantages.extend(advantages.tolist())
         for seq, adv, turns in zip(seqs, advantages.tolist(), lengths):
-            if joint:
+            if joint and not gspo:
                 adv = credit(turns, adv, args.turn_discount, device)
+            targets = None
             with torch.no_grad():
-                old = token_logps(model, seq, device) if args.policy_epochs > 1 else None
-                ref = token_logps(reference, seq, device) if beta else None
-            records.append((seq,adv,old,ref,task))
+                if ppo:
+                    old, values = token_logps(model, seq, device, actor_critic=actor_critic, temperature=temperature)
+                    adv, returns = terminal_gae(values, adv, args.gamma, args.gae_lambda)
+                    targets = (values, returns)
+                else:
+                    old = token_logps(model, seq, device, temperature=temperature) if args.policy_epochs > 1 else None
+                ref = token_logps(reference, seq, device, temperature=temperature) if beta else None
+            records.append((seq, adv, old, ref, task, targets))
+    if ppo:
+        signal = bool(records) and bool(torch.stack([adv.ne(0).any() for _, adv, *_ in records]).any())
+        if not group.total(signal):
+            raise ValueError("No PPO advantage signal, refusing a zero-signal update")
     if padding and args.policy_epochs > 1:
         with torch.no_grad():
             for _ in range(padding):
                 token_logps(model, ([0], [0]), device)
     local_tokens = sum(sum(t != -100 for t in seq[1]) for seq,*_ in records)
     tokens, verified_hits = group.totals((local_tokens, hits))
-    mode = "token" if args.advantage == "dapo" else args.length_mode
+    mode = "token" if ppo or args.advantage == "dapo" else "mean" if gspo else args.length_mode
     if not tokens:
         raise ValueError("No supervised policy tokens")
     denominator = tokens if mode == "token" else active*args.group_size
@@ -283,14 +312,20 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         # log probabilities already live on the device and stay outside the queue.
         source = ((index, pair_plan([record[0]])[0]) for index, record in enumerate(records))
         for index, seq in batches(source, device):
-            _, adv, old, ref, task = records[index]
-            logps = token_logps(model, seq, device)
+            _, adv, old, ref, task, targets = records[index]
+            output = token_logps(model, seq, device, actor_critic=actor_critic, temperature=temperature)
+            if ppo:
+                logps, prediction = output
+            else:
+                logps = output
             objective = clipped(logps, old if old is not None else logps.detach(), adv,
-                                args.clip_low, args.clip_high)
+                                args.clip_low, args.clip_high, sequence=gspo)
+            if ppo:
+                objective = objective + args.value_coef * value_loss(prediction, *targets, args.value_clip)
             if evidence is not None:
                 policy_sum += objective.detach().double().mean() if mode == "mean" else objective.detach().double().sum()
             if ref is not None:
-                delta = (ref-logps).clamp(-20,20)
+                delta = bounded_delta(ref-logps)
                 kl = delta.expm1()-delta
                 kl_sum += kl.detach().double().sum()
                 if joint:
@@ -319,7 +354,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if invalid_loss.item():
                 optimizer.zero_grad(set_to_none=True)
                 raise ValueError("Nonfinite policy loss or empty trajectory")
-            for p in model.parameters():
+            for p in trainable.parameters():
                 if p.requires_grad and p.grad is None:
                     p.grad = torch.zeros_like(p)
         observed = kl_sum.item()/tokens
@@ -334,12 +369,12 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         if epoch+1 < args.policy_epochs:
             if continual:
                 continual.mix(divisor=group.size)
-            group.sync_gradients(model)
+            group.sync_gradients(trainable)
             if ep:
                 from .parallel import clip_expert_gradients
                 clip_expert_gradients(model, 1.)
             else:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+                torch.nn.utils.clip_grad_norm_(trainable.parameters(), 1., error_if_nonfinite=True)
             if continual:
                 continual.step(optimizer)
             else:

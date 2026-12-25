@@ -200,6 +200,22 @@ def _protocol(protocol):
     return deepcopy(protocol)
 
 
+def validate_monitor_state(state, step, *, config, protocol):
+    """Check a committed snapshot without constructing a model or joining collectives."""
+    if not isinstance(state, dict):
+        raise ValueError("Expected a monitor_state object")
+    saved = dict(state)
+    checksum = saved.pop("sha256", None)
+    if (checksum != _digest(saved) or saved.get("version") != 1
+            or type(saved.get("step")) is not int or saved["step"] != step
+            or saved.get("config") != config or saved.get("protocol") != protocol
+            or not _finite(saved.get("lr_factor"))
+            or not config["min_lr_factor"] <= saved["lr_factor"] <= 1
+            or (not config["auto_lr"] and saved["lr_factor"] != 1)):
+        raise ValueError("Invalid or incompatible monitor_state")
+    return saved
+
+
 class TrainingHealth:
     def __init__(self, model, optimizer, config, *, state=None, step=0, protocol=None):
         self.model = model
@@ -230,16 +246,10 @@ class TrainingHealth:
                 raise ValueError("Missing monitor_state for a resumed training run")
             self._state = initial
         else:
-            if not isinstance(state, dict):
-                raise ValueError("Expected a monitor_state object")
-            saved = deepcopy(state)
-            checksum = saved.pop("sha256", None)
-            if (set(saved) != set(initial) or checksum != _digest(saved)
-                    or any(saved[k] != initial[k] for k in ("version", "step", "config", "protocol"))
-                    or not self.config.min_lr_factor <= saved["lr_factor"] <= 1
-                    or (not self.config.auto_lr and saved["lr_factor"] != 1)):
+            saved = validate_monitor_state(state, step, config=initial["config"], protocol=self.protocol)
+            if set(saved) != set(initial):
                 raise ValueError("Invalid or incompatible monitor_state")
-            self._state = saved
+            self._state = deepcopy(saved)
         return _digest(self._state)
 
     @property

@@ -53,7 +53,7 @@ def configuration(args):
     device = args.device or config["device"]
     if device not in template["devices"] or device not in DEVICES:
         raise ValueError(f"Unknown hardware template: {device}")
-    previous = read(Path(config["run_dir"]) / "window-plan.json") if args.resume else None
+    previous = read(Path(config["run_dir"]) / "window-plan.json") if getattr(args, "resume", False) else None
     # Window.locked hashes the entire template, including unused devices. Preserve
     # the original shape for older windows without copying any saved settings.
     if previous is not None and device != "a100" and "a100" not in previous["template"]["devices"]:
@@ -78,7 +78,8 @@ def configuration(args):
                   operations=read_config(operations) if isinstance(operations, str) else validate_config(operations),
                   budget=policy(read(config["budget"])),
                   source=approved_source(source) if source else None, rollback=bool(args.rollback))
-    configure_base(config, args.base_microbatch, args.full_sequence_backend, previous)
+    configure_base(config, getattr(args, "base_microbatch", None),
+                   getattr(args, "full_sequence_backend", None), previous)
     return config
 
 

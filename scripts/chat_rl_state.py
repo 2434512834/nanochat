@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -262,18 +263,27 @@ def parameter_sample_update_ratio(model, before_samples) -> dict:
             "sampled_parameter_names": [name for name, _ in before_samples]}
 
 
-def capture_policy_logits(model, probes: list[list[int]], device) -> torch.Tensor:
-    """Evaluate only the last position of each fixed prefix; preserve RNG/mode."""
-    original_mode = model.training
+@contextmanager
+def policy_probe_mode(model, device):
+    """Run a read-only probe without changing the next training forward."""
+    modes = [(module, module.training) for module in model.modules()]
     rng = capture_training_rng(device)
     try:
         model.eval()
-        outputs = []
         with torch.inference_mode():
-            for tokens in probes:
-                ids = torch.tensor(tokens, dtype=torch.long, device=device).unsqueeze(0)
-                outputs.append(model(ids, logits_mode="last")[0, -1].float().detach())
-        return torch.stack(outputs)
+            yield
     finally:
-        model.train(original_mode)
+        # model.train() would overwrite intentionally different child modes.
+        for module, training in modes:
+            module.training = training
         restore_training_rng(rng, device)
+
+
+def capture_policy_logits(model, probes: list[list[int]], device) -> torch.Tensor:
+    """Evaluate only the last position of each fixed prefix; preserve RNG/mode."""
+    outputs = []
+    with policy_probe_mode(model, device):
+        for tokens in probes:
+            ids = torch.tensor(tokens, dtype=torch.long, device=device).unsqueeze(0)
+            outputs.append(model(ids, logits_mode="last")[0, -1].float().detach())
+    return torch.stack(outputs)

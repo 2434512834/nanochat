@@ -112,9 +112,9 @@
       "steps": 100,
       "lr": 0.00001,
       "gate": {
-        "metric": "preference_accuracy",
+        "metric": "preference_win_rate",
         "op": "min",
-        "value": 0.51
+        "value": 0.6
       },
       "beta": 0.1
     },

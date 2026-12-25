@@ -58,6 +58,18 @@ def validate(spec):
             raise ValueError("Expected tokenizer, base, then ordered curriculum stages")
         if any(modes.count(m) > 1 for m in ORDER if m not in ("context", "cpt", "distill")):
             raise ValueError("Only context, distill and cpt stages may repeat")
+    if "post_training_loop" in spec:
+        loop = spec["post_training_loop"]
+        if "formal_window" in spec or "training_ops" in spec:
+            raise ValueError("A dynamic post-training loop needs the ordinary V2 launcher")
+        if (not isinstance(loop, dict) or set(loop) != {"rounds", "stages"}
+                or type(loop["rounds"]) is not int or loop["rounds"] < 1
+                or not isinstance(loop["stages"], list) or not loop["stages"]):
+            raise ValueError("Expected a positive round count and nonempty post-training stages")
+        allowed = {"sft", "distill", "dpo", "rlvr", "joint", "agent"}
+        if any(item.get("mode") not in allowed for item in loop["stages"]):
+            raise ValueError("Loop stages must be post-training stages")
+        stages = [*stages, *loop["stages"] * loop["rounds"]]
     if "cold_start" in modes and "sft" not in modes:
         raise ValueError("Cold start requires an SFT parent")
     for i, s in enumerate(stages):
@@ -69,7 +81,7 @@ def validate(spec):
             from scripts.sft_cycle import check_inputs
             check_inputs(args)
         if options & {"--model-tag", "--num-iterations", "--model-step", "--init-source", "--output-dir",
-                      "--resume-step", "--resume-from-step", "--load-optimizer"}:
+                      "--resume-step", "--resume-from-step", "--load-optimizer", "--init-model-tag"}:
             raise ValueError("The cycle manages checkpoint selection and steps")
         if "local_recipe" in s:
             from scripts import sft_cycle
@@ -113,6 +125,13 @@ def validate(spec):
             raise ValueError("Joint training requires extra --task datasets")
         if "generate" in s and ("--train" in options or s["mode"] != "distill"):
             raise ValueError("generate supplies --train for distill only")
+        if "mine" in s:
+            from scripts.general_improve import mining_options
+            if (s["mode"] not in ("distill", "dpo") or "generate" in s or "training_ops" in spec
+                    or options & {"--task", "--online-reward", "--teacher-dir", "--self-distill"}
+                    or "reward" in s or not {"--train", "--validation"} <= options):
+                raise ValueError("Mining requires separate train/validation prompts for response CE or offline DPO")
+            mining_options(s["mine"])
         if "processes" in s and (s["mode"] not in {*NATIVE, "indexer", "base", "sft"} or type(s["processes"]) is not int
                                  or s["processes"] < 1):
             raise ValueError("processes requires Base, SFT, indexer or a native post-training stage")
@@ -121,8 +140,8 @@ def validate(spec):
         if s.get("optional") and s["mode"] not in ("distill", "dpo", "joint", "rlvr", "agent"):
             raise ValueError("Only post-training stages may be skipped on regression")
         if "reward" in s:
-            if s["mode"] not in ("rlvr", "joint", "agent") or "--online-reward" in options:
-                raise ValueError("Automatic reward heads require RLVR without --online-reward")
+            if s["mode"] not in ("rlvr", "joint", "agent", "dpo") or "--online-reward" in options:
+                raise ValueError("Automatic reward heads require RLVR or DPO without --online-reward")
             if type(s["reward"]["min_accuracy"]) not in (int, float) or not 0 <= s["reward"]["min_accuracy"] <= 1:
                 raise ValueError("Invalid reward threshold")
     gates = spec["evaluations"]
@@ -208,6 +227,8 @@ def train_direct(stage, output, previous):
     elif mode == "sft":
         args.extend(["--init-source", previous["family"], "--model-step", str(previous["step"]),
                      "--load-optimizer", "0"])
+        if Path(previous["dir"]).name != output.name:
+            args.extend(["--init-model-tag", Path(previous["dir"]).name])
     module = "base_train" if mode == "base" else "chat_sft"
     workers = stage.get("processes", 1)
     if workers > 1:
@@ -286,17 +307,17 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         if isinstance(recipe, str):
             recipe = parse_training_row(Path(recipe).read_bytes())
         spec = dict(spec, mid_training=recipe)
-    validate(spec)
+    planned = validate(spec)
     if "training_ops" in spec:
         from nanochat.local_recipe import digest
         if (not admission or admission.get("status") not in ("READY", "READY_WITH_WARNINGS")
                 or admission.get("plan_sha256") != digest(spec)):
             raise ValueError("Managed training requires a fresh launch_text admission for this exact plan")
-    check_teacher_inputs(spec["stages"])
+    check_teacher_inputs(planned)
     view = spec.get("parquet_view")
     sessions = session_audit.enabled(spec)
     if sessions and view is None and any(s["mode"] == "base" or
-            (s["mode"] == "sft" and "local_recipe" not in s) for s in spec["stages"]):
+            (s["mode"] == "sft" and "local_recipe" not in s) for s in planned):
         raise ValueError("Session isolation requires a bound Parquet view for BASE or Parquet SFT")
     if view is not None:
         from scripts.text_inventory import verify_view
@@ -401,7 +422,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             if stage["mode"] != "tokenizer" and "continual_config" in spec and not any(
                     a.split("=",1)[0] == "--continual-config" for a in stage.get("args",[])):
                 stage["args"] = [*stage.get("args",[]),"--continual-config",spec["continual_config"]]
-        native = [dict(s, name=str(i), mode=NATIVE[s["mode"]]) for i, s in enumerate(stages)
+        native = [dict(s, name=str(i), mode="dpo" if "mine" in s else NATIVE[s["mode"]]) for i, s in enumerate(stages)
                   if s["mode"] in NATIVE]
         for i, stage in enumerate(stages):
             if "generate" in stage:
@@ -429,10 +450,19 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             extra.update(session_isolation=True, parquet_view=view, repair_train=repair_train)
         if imported:
             extra["reward_prompts"] = set().union(*(head[1] for head in imported.values()))
-        local = next((s for s in stages if "local_recipe" in s), None)
+        local_stages = [s for s in stages if "local_recipe" in s]
+        local = local_stages[0] if local_stages else None
         if local:
             from scripts import sft_cycle
-            extra["sft_rows"] = sft_cycle.audit_rows(local, session_isolation=sessions)
+
+            def local_rows():
+                combined = ([], [])
+                for item in local_stages:
+                    for target, rows in zip(combined, sft_cycle.audit_rows(item, session_isolation=sessions), strict=True):
+                        target.extend(rows)
+                return combined
+
+            extra["sft_rows"] = local_rows()
         session_digest = None
         if sessions and view is not None and "strict_policy" in spec:
             with session_audit.extended_inventory(root, view) as stream:
@@ -471,7 +501,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             raise ValueError("Tokenizer roundtrip failed")
         if local:
             from nanochat.local_recipe import replay
-            replay(sft_cycle.validate(local), tok, local["local_recipe"]["capacity"])
+            for item in local_stages:
+                replay(sft_cycle.validate(item), tok, item["local_recipe"]["capacity"])
         for stage in stages:
             if "qwen4_teacher" in stage:
                 from scripts.qwen4_teacher import check_student_inputs
@@ -599,7 +630,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     continue
                 window.begin(stage["window_slot"], stage["window_stage"])
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
-            tag = Path(previous["dir"]).name if mode == "sft" else f"stage{i}"
+            tag = (Path(previous["dir"]).name if mode == "sft" and "post_training_loop" not in spec
+                   else f"stage{i}")
             output = root / CHECKPOINT_FAMILIES[family] / tag
             step = stage["steps"]
             if mode == "indexer":
@@ -643,6 +675,15 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 elif mode == "joint":
                     args.insert(0, "--verifier=mixed")
                 source = {"dir": previous["dir"], "step": previous["step"]}
+                if "mine" in stage:
+                    from scripts.general_improve import prepare_stage
+                    source["checkpoint_id"] = previous["checkpoint_id"]
+                    args = prepare_stage(stage, source, bindings[str(i)], root / f"mined-{i}", i)
+                    if not args:
+                        publish(root / f"decision-{i}.json", dict(passed=False, reason="empty_mining", parent=previous))
+                        if stage.get("optional"):
+                            continue
+                        raise gate_rejected("No verified training candidates. Previous promotion retained.")
                 reward_digest = imported[i][0] if i in imported else None
                 if "reward" in stage:
                     import torch
@@ -697,12 +738,12 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
 
             def check(candidate, index):
                 return promote(f"{attempt}-{index}", dict(mode="self_improve", optional=True),
-                               Path(candidate["dir"]), candidate["step"], "distill",
+                               Path(candidate["dir"]), candidate["step"], candidate.get("family", "distill"),
                                candidate["checkpoint_id"])
 
             def audit(repair):
                 if local:
-                    extra["sft_rows"] = sft_cycle.audit_rows(local, session_isolation=sessions)
+                    extra["sft_rows"] = local_rows()
                 audit_stage_splits([*native, repair], cases, **extra)
                 extra.pop("sft_rows", None)
 

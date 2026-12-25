@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 from nanochat.common import COMPUTE_DTYPE
+from nanochat.training_routes.decay import safe_decay_product
 
 # -----------------------------------------------------------------------------
 """
@@ -333,6 +334,10 @@ def _coefficient_error(group):
     """Check the actual FP32 coefficients without allocating device scalars."""
     try:
         if group["kind"] == "adamw":
+            if group.get("state_dtype", "param") not in ("param", "float32"):
+                return "AdamW state_dtype must be 'param' or 'float32'"
+            if not isinstance(group["betas"], (tuple, list)):
+                return "Invalid AdamW betas"
             b1, b2 = (c_float(beta).value for beta in group["betas"])
             eps = c_float(group["eps"]).value
             if not (0 <= b1 < 1 and 0 <= b2 < 1 and 0 < eps < math.inf):
@@ -340,6 +345,8 @@ def _coefficient_error(group):
             if c_float(group["lr"]).value / (1 - b1) > torch.finfo(torch.float32).max:
                 return "AdamW bias-corrected learning rate overflows FP32"
         else:
+            if type(group.get("use_bf16")) is not bool:
+                return "Missing or invalid Muon precision policy"
             if not (0 <= group["momentum"] <= 1 and 0 <= group["beta2"] <= 1):
                 return "Invalid Muon momentum or beta2"
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -425,16 +432,15 @@ class MuonAdamW(torch.optim.Optimizer):
             - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
     """
     def __init__(self, param_groups: list[dict]):
-        for group in param_groups:
+        super().__init__(param_groups, defaults={})
+        for group in self.param_groups:
             if group["kind"] == "muon":
-                group.setdefault("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
                 if type(group["use_bf16"]) is not bool:
                     raise ValueError("Muon precision policy must be boolean")
                 if error := _ns_steps_error(group.get("ns_steps")):
                     raise ValueError(error)
             if group["kind"] == "adamw" and group.get("state_dtype", "param") not in ("param", "float32"):
                 raise ValueError("AdamW state_dtype must be 'param' or 'float32'")
-        super().__init__(param_groups, defaults={})
         self.muon_update_chunk = 0
         # 0-D CPU tensors to avoid torch.compile recompilation when values change
         self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -449,6 +455,13 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self.max_grad_norm: float | None = None
         self.last_step_stats: dict | None = None
+
+    def add_param_group(self, param_group: dict) -> None:
+        # Optimizer.__init__ also registers its groups here. Resolve the same
+        # default for later additions, before any step or checkpoint export.
+        if isinstance(param_group, dict) and param_group.get("kind") == "muon":
+            param_group.setdefault("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
+        super().add_param_group(param_group)
 
     def set_gradient_policy(self, max_grad_norm: float | None = None) -> None:
         """Monitor the global reduced gradient, optionally clipping its L2 norm.
@@ -470,6 +483,24 @@ class MuonAdamW(torch.optim.Optimizer):
     @staticmethod
     def _muon_effective_lr(lr, shape):
         return lr * max(1.0, shape[-2] / shape[-1]) ** 0.5
+
+    @classmethod
+    def _rate_error(cls, group, first):
+        muon = group["kind"] == "muon"
+        dtype = first.dtype if muon else torch.float32
+        try:
+            lr, decay = group["lr"], group["weight_decay"]
+            if muon:
+                lr = cls._muon_effective_lr(lr, first.shape)
+            limit = min(torch.finfo(torch.float32).max, torch.finfo(dtype).max)
+            tiny = max(torch.finfo(torch.float32).tiny, torch.finfo(dtype).tiny)
+            if ((lr == 0 or tiny <= lr <= limit) and 0 <= decay <= limit
+                    and safe_decay_product(lr, decay, bf16=dtype == torch.bfloat16)):
+                return None
+        except (KeyError, TypeError, ValueError, OverflowError, IndexError, ZeroDivisionError):
+            pass
+        return (f"invalid learning rate or weight decay for {dtype}; use zero or a normal "
+                "positive learning rate and effective lr * decay < 1 after rounding")
 
     def _validate_step_inputs(self, world_size: int) -> None:
         """Reject invalid step inputs on all ranks before reductions or state changes."""
@@ -496,23 +527,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 rows = group.get("block_rows", 0)
                 if type(rows) is not int or rows < 0 or (rows and first.shape[0] % rows):
                     local_error = local_error or "Muon block_rows must evenly divide each matrix"
-            dtype = first.dtype if kind == "muon" else torch.float32
-            # The fused kernels take FP32 scalars. Muon then converts those
-            # scalars to its parameter dtype after applying the matrix scaling.
-            try:
-                lr = group["lr"]
-                decay = group["weight_decay"]
-                if kind == "muon":
-                    lr = self._muon_effective_lr(lr, first.shape)
-                limit = min(torch.finfo(torch.float32).max, torch.finfo(dtype).max)
-                if not ((lr == 0 or torch.finfo(dtype).tiny <= lr <= limit)
-                        and 0 <= decay <= limit and lr * decay < 1):
-                    raise ValueError
-            except (KeyError, TypeError, ValueError, OverflowError):
-                local_error = local_error or (
-                    f"Optimizer group {index} ({kind}) has an invalid learning rate or weight decay "
-                    f"for {dtype}; use zero or a normal positive learning rate and effective lr * decay < 1"
-                )
+            if error := self._rate_error(group, first):
+                local_error = local_error or f"Optimizer group {index} ({kind}) has an {error}"
             local_error = local_error or _coefficient_error(group)
             for p in params:
                 if p in seen:
@@ -606,6 +622,10 @@ class MuonAdamW(torch.optim.Optimizer):
         coefficient = 1.0
         if self.max_grad_norm is not None and global_norm > self.max_grad_norm:
             coefficient = self.max_grad_norm / global_norm
+            # A positive Python float can become zero in the FP32 multiply
+            # (including flush-to-zero kernels). Fail before touching any slice.
+            if coefficient < torch.finfo(torch.float32).tiny:
+                raise ValueError("Gradient clip coefficient underflows normal FP32; increase max_grad_norm")
             for grad in update_grads:
                 grad.mul_(coefficient)
         return {
@@ -629,7 +649,8 @@ class MuonAdamW(torch.optim.Optimizer):
         A warm start may change Muon's compute precision while reusing its
         momentum. Exact resumes must keep the saved compute policy.
         Pass require_initialized=True after a successful update to require
-        complete state. Warm starts can select a subset of parameters.
+        complete state. AdamW step counts are local to each parameter: groups
+        added later and partial warm starts can have different moment ages.
         Set allow_muon_ns_steps_change=True to adopt a different valid
         iteration count from the checkpoint instead of rejecting the mismatch.
         """
@@ -638,6 +659,22 @@ class MuonAdamW(torch.optim.Optimizer):
             raise ValueError("Optimizer parameter group count does not match checkpoint")
         world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
         wrapped_state = dict(state_dict["state"])
+        # PyTorch maps IDs with dict(zip(...)), silently overwriting duplicate
+        # keys. Check every slot, including non-owner rows in Muon stacks.
+        seen_ids = set()
+        state_owners = set()
+        for group in saved_groups:
+            for offset, saved_id in enumerate(group["params"]):
+                if type(saved_id) is not int or saved_id < 0:
+                    raise ValueError("Invalid optimizer checkpoint parameter ID")
+                if saved_id in seen_ids:
+                    raise ValueError("Duplicate optimizer checkpoint parameter ID")
+                seen_ids.add(saved_id)
+                if group.get("kind") == "adamw" or offset == 0:
+                    state_owners.add(saved_id)
+        for saved_id, state in wrapped_state.items():
+            if type(saved_id) is not int or saved_id not in state_owners or not isinstance(state, dict):
+                raise ValueError("Invalid optimizer checkpoint state or parameter ID")
         preserved_params = []
         resolved_muon_policies = [
             group["use_bf16"] if group["kind"] == "muon" else None
@@ -678,6 +715,8 @@ class MuonAdamW(torch.optim.Optimizer):
             current_params, saved_ids = current_group["params"], saved_group["params"]
             if len(current_params) != len(saved_ids):
                 raise ValueError("Optimizer parameter group size does not match checkpoint")
+            if current_params and (error := self._rate_error(saved_group, current_params[0])):
+                raise ValueError(f"Optimizer checkpoint group {index} has an {error}")
             if current_group["kind"] == "muon":
                 if not current_params:
                     raise ValueError("Empty Muon checkpoint group")
@@ -719,7 +758,6 @@ class MuonAdamW(torch.optim.Optimizer):
 
         # Validate supplied moments before changing live state.
         if require_initialized or state_dict["state"]:
-            steps = set()
             for group in saved_groups:
                 muon = group["kind"] == "muon"
                 ids = group["params"][:1] if muon else group["params"]
@@ -729,9 +767,8 @@ class MuonAdamW(torch.optim.Optimizer):
                     state = state_dict["state"].get(index, {})
                     if not muon:
                         step = state.get("step")
-                        if type(step) is not int or step < 1:
+                        if type(step) is not int or not 1 <= step < torch.finfo(torch.float32).max:
                             raise ValueError("Invalid or missing AdamW checkpoint step")
-                        steps.add(step)
                     keys = (("momentum_buffer", "second_momentum_buffer") if muon
                             else ("exp_avg", "exp_avg_sq"))
                     for key in keys:
@@ -740,8 +777,6 @@ class MuonAdamW(torch.optim.Optimizer):
                                 or not torch.isfinite(moment).all()
                                 or (key == keys[1] and (moment < 0).any())):
                             raise ValueError(f"Invalid or missing checkpoint {key}")
-            if len(steps) > 1:
-                raise ValueError("Inconsistent AdamW checkpoint steps")
 
         # Give the standard loader its usual parameter/group mapping and hooks.
         # _PreservedStateTensor is deliberately neither a Tensor nor Iterable,

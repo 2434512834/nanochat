@@ -11,7 +11,7 @@ import sys
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import _verify_candidate_checkpoint, find_last_step
-from eval.promotion import GateRejected, enforce_gates, evaluate_dev
+from eval.promotion import GateRejected, PREFERENCE_RULES, enforce_gates, evaluate_dev, preference_gates
 from eval import capabilities
 from eval.fixed_scoring import sha256_file, load_suite
 from nanochat.training_routes.admission import parse_training_row
@@ -81,6 +81,8 @@ def read_manifest(path):
                     raise ValueError(f"{name} cannot disable formal data checks")
             else:
                 stage["args"] = [*args, "--data-guard=reject"]
+            if stage["mode"] == "dpo":
+                stage["gates"] = gates = preference_gates(gates)
         for gate in gates:
             metric = gate["metric"]
             domain = isinstance(metric,str) and metric.startswith("domain_accuracy_")
@@ -89,19 +91,23 @@ def read_manifest(path):
                            or gate["split"] != "validation" or gate["op"] != "min"
                            or not 0 < gate["value"] <= 1):
                 raise ValueError(f"{name} requires a positive joint validation domain floor")
+            if metric in PREFERENCE_RULES:
+                value = gate["value"]
+                valid = type(value) is int and value >= 1 if metric.endswith("_count") else 0 <= value <= 1
+                if (stage["mode"] != "dpo" or gate["split"] != "validation"
+                        or gate["op"] != PREFERENCE_RULES[metric] or not valid):
+                    raise ValueError(f"{name} has an invalid preference gate")
             if profile == "formal" and (
                     (gate["metric"] == "loss" and gate["op"] == "min")
                     or (gate["metric"] == "verified_accuracy" and
                         (stage["mode"] != "rlvr" or gate["op"] != "min" or not 0 <= gate["value"] <= 1))
-                    or (gate["metric"] == "preference_accuracy" and
-                        (stage["mode"] != "dpo" or gate["op"] != "min" or not 0 <= gate["value"] <= 1))
                     or (gate["split"] == "replay_validation" and stage["mode"] != "cpt")):
                 raise ValueError(f"{name} has an incompatible formal gate")
             if gate["split"] == "replay_validation" and not any(
                     arg.split("=", 1)[0] == "--replay-validation" for arg in args):
                 raise ValueError(f"{name} replay gate requires --replay-validation")
             if (gate["split"] not in ("validation", "replay_validation")
-                    or (not domain and metric not in ("loss", "preference_accuracy", "verified_accuracy"))
+                    or (not domain and metric not in ("loss", "verified_accuracy", *PREFERENCE_RULES))
                     or gate["op"] not in ("min", "max", "max_increase")
                     or type(gate["value"]) not in (int, float) or not math.isfinite(gate["value"])):
                 raise ValueError(f"{name} has an invalid evaluation gate")

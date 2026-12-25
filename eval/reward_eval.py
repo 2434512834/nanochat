@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import build_model
-from nanochat.training_routes.admission import prompt_key
+from nanochat.training_routes.admission import questions
 from scripts.daily_zh import dump
 from scripts.post_train import read_rows
 from scripts.reward_train import features, load_head
@@ -85,7 +85,8 @@ def main():
         _rank_documents(args.rank_output, rows, x @ w + head["bias"], sha)
     else:
         known = set(head["prompts"])
-        if any(prompt_key(r["text" if kind == "quality" else "prompt"]).hex() in known for r in rows):
+        if any(key.hex() in known for r in rows
+               for key in questions(r["text" if kind == "quality" else "prompt"])):
             raise ValueError("Reward evaluation overlaps training or validation")
         x, y = features(model, tok, rows, kind, batch_size=args.feature_batch_size)
         logits = x @ w + head["bias"]

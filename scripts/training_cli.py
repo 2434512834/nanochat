@@ -266,7 +266,8 @@ def sft_parser():
     parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
     parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
     parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
-    parser.add_argument("--init-source", choices=("base", "cpt", "distill", "dpo"), default="base",
+    parser.add_argument("--init-model-tag", help="Parent checkpoint tag when a new SFT stage has its own --model-tag")
+    parser.add_argument("--init-source", choices=("base", "cpt", "distill", "dpo", "rlvr", "sft"), default="base",
                         help="checkpoint family for a fresh SFT run")
     parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
     parser.add_argument("--save-every-seconds", type=float, default=0.0,

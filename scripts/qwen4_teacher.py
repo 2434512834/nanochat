@@ -141,11 +141,18 @@ def check_student_inputs(stage, tokenizer):
 def _questions(raw, offline):
     rows = list(read_jsonl_snapshot(raw, "prompts.jsonl"))
     validate(rows)
-    compact = {}
+    compact, problems = {}, {}
     for row in rows:
+        # Strict UTF-8 encoding also rejects escaped lone surrogates in JSON strings.
+        json.dumps(row, ensure_ascii=False).encode()
         validate_prompt(row, offline=offline)
         if compact.setdefault(compact_hash(row["prompt"]), row["split"]) != row["split"]:
             raise ValueError("Cross-split teacher prompt")
+        if row.get("match") == "steps":
+            goal = row["goal"]
+            problem = (goal["kind"], goal.get("operation"), tuple(sorted(row["facts"].items())))
+            if problems.setdefault(problem, row["split"]) != row["split"]:
+                raise ValueError("Cross-split teacher problem")
     if {row["split"] for row in rows} != set(SPLITS):
         raise ValueError("Need both training and validation prompts")
     return rows
