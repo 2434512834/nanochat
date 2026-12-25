@@ -665,15 +665,13 @@ if __name__ == "__main__":
     from nanochat.inference import add_inference_weight_arguments, load_inference_model
     parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
     add_inference_weight_arguments(parser)
-    parser.add_argument("--allow-unverified-tokenizer", action="store_true",
-                        help="Use the original global tokenizer for a legacy checkpoint without a fingerprint")
     args = parser.parse_args()
     # init compute
     device_type = autodetect_device_type()
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # load the model and tokenizer
     model, tokenizer, meta = load_inference_model(
-        "base", device, resident_weights=args.resident_weights, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+        "base", device, resident_weights=args.resident_weights,
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,
     )

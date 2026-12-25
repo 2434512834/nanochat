@@ -39,7 +39,7 @@ def test_capped_recipe_survives_process_restart(tmp_path):
         model = GPT(cfg)
         model.init_weights()
     save_checkpoint(root / "base_checkpoints/trajectory", 0, model.state_dict(), None,
-                    {**bind_model_config(cfg), "training_schedule": {"total_batch_size": 128}},
+                    {**bind_model_config(cfg), "base_lr_scale": 0.015625, "training_schedule": {"total_batch_size": 128}},
                     tokenizer=tokenizer)
     # SmolTalk's fixed seed gives training rows x,x,x,y and dev d.
     chats = [dict(messages=[dict(role="user", content=tag + "?"),

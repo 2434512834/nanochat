@@ -573,15 +573,6 @@ def log_run_event(event, *, step, **fields):
                      step=step, master_process=master_process, ddp=ddp, **fields)
 
 
-if resuming and not eval_fingerprint_lineage_verified:
-    print0("RL resume: earlier validation data fingerprint was not verified; "
-           "this attempt binds the current dev partition, but historical evaluation "
-           "results are not reproducible from the checkpoint alone.")
-    log_run_event("resume_eval_fingerprint_unverified", step=attempt_start,
-                  successful_update_step=successful_update_step,
-                  current_dev_fingerprint=dev_data_fingerprint)
-
-
 def raise_if_rank_failed(stage, local_error, *, attempt_step):
     errors = [local_error] if not ddp else [None] * ddp_world_size
     if ddp:

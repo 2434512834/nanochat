@@ -142,16 +142,7 @@ New checkpoints store the tokenizer snapshot in `tokenizers/<sha256>.json` withi
 
 For inference on another machine, copy the model-tag directory with its weights, metadata, and `tokenizers/` subdirectory. Keep it under the same stage directory (`base_checkpoints`, `chatsft_checkpoints`, or `chatrl_checkpoints`) and set `NANOCHAT_BASE_DIR` to the parent of the stage directory. Install the locked dependencies on the destination machine. Both supported tokenizer encoding behavior versions use `tiktoken==0.11.0` from `uv.lock`. Exact BASE resume also uses the optimizer shards for every rank and requires the matching training data and resume settings.
 
-Older BASE checkpoints with a tokenizer hash use the original tokenizer in the run directory and verify the saved hash. To evaluate or chat with an older checkpoint that has no tokenizer hash, supply its original tokenizer and pass `--allow-unverified-tokenizer`. The loader warns that the tokenizer is unverified. For historical evaluation and inference through the 4060 workflow, set `NANOCHAT_ALLOW_UNVERIFIED_TOKENIZER=1`. The workflow also verifies its saved run-level tokenizer checksums.
-
-To migrate a legacy step, use its original tokenizer and write the new Checkpoint to a different model-tag directory. When the old metadata has a tokenizer hash, the migration verifies it. For a checkpoint without a hash, add `--trust-legacy-tokenizer` only after confirming the supplied tokenizer was used to train that step. The migration carries over available optimizer shards. Use `--model-only` to migrate for inference without optimizer state.
-
-```bash
-python -m scripts.migrate_checkpoint_tokenizer \
-    --source-dir "${NANOCHAT_BASE_DIR}/base_checkpoints/legacy-d2" --step 20 \
-    --tokenizer-dir "${NANOCHAT_BASE_DIR}/tokenizer" \
-    --target-dir "${NANOCHAT_BASE_DIR}/base_checkpoints/bound-d2"
-```
+Only the current nanochat v2 checkpoint format is supported. Model weights must match the file manifest, model configuration digest and bundled tokenizer snapshot. Chat checkpoints also require the current chat protocol. Start a new run in a separate model-tag directory if the original checkpoint lacks these bindings.
 
 ### Training experiments
 

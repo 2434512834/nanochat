@@ -34,7 +34,7 @@ from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, 
                              resolve_precision_policy, apply_precision_policy, unscale_and_check_overflow)
 from nanochat.tokenizer import get_token_bytes
 from nanochat.chat_protocol import (
-    chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
+    SFT_RESUME_VERSION, chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
     require_training_chat_binding, validate_chat_fields,
 )
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
@@ -82,7 +82,7 @@ from scripts.chat_sft_core import (
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
 from scripts.sft_admission import (
-    ADMITTED_LR_POLICY, LEGACY_LR_POLICY, STEP_LR_POLICY,
+    ADMITTED_LR_POLICY, STEP_LR_POLICY,
     combine_admission_plans, prepare_examples,
 )
 from contextlib import nullcontext
@@ -251,7 +251,7 @@ model, tokenizer, meta = load_model(
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
 )
-sft_origin = meta.get("sft_parent_id") if resuming else meta.get("checkpoint_id")
+sft_origin = meta["sft_parent_id"] if resuming else meta["checkpoint_id"]
 print0(f"[SFT] {'Resume' if resuming else 'Base source'} | step {meta['step']} | "
        f"checkpoint ID {meta.get('checkpoint_id')} | {meta['checkpoint_dir']}")
 print0(f"[SFT] Model config: {asdict(model.config)}")
@@ -309,9 +309,7 @@ user_config.update(vars(args))
 mark_startup_phase("model_and_checkpoint")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
-pretrain_total_batch_size = meta.get("training_schedule", {}).get(
-    "total_batch_size", meta.get("total_batch_size", pretrain_user_config.get("total_batch_size")),
-)
+pretrain_total_batch_size = meta.get("training_schedule", {}).get("total_batch_size")
 saved_sft_state = meta.get("sft_resume") if resuming else None
 if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
@@ -320,53 +318,38 @@ saved_sft_config = saved_sft_state["config"] if resuming else {}
 chat_binding = chat_resume_binding(tokenizer_sha256(tokenizer))
 if resuming:
     require_training_chat_binding(meta, "sft_resume", chat_binding["tokenizer_sha256"])
-    saved_sft_config.setdefault("matrix_optimizer", "muon")
-    saved_sft_config.setdefault("sft_packing_policy", "best_fit")
-    saved_sft_config.setdefault("max_empty_windows_per_update", 64)
-    saved_grad_norm = saved_sft_config.setdefault("max_grad_norm", None)
+    saved_grad_norm = saved_sft_config["max_grad_norm"]
     if args.max_grad_norm is not None and args.max_grad_norm != saved_grad_norm:
         parser.error("--max-grad-norm conflicts with the SFT checkpoint training policy")
     args.max_grad_norm = saved_grad_norm
     user_config["max_grad_norm"] = args.max_grad_norm
 if args.sft_packing_policy is None:
     args.sft_packing_policy = (
-        saved_sft_config.get("sft_packing_policy", "best_fit") if resuming
+        saved_sft_config["sft_packing_policy"] if resuming
         else "epoch_first" if args.num_iterations > 0 else "best_fit"
     )
 if resuming:
-    # Checkpoints created before this optional leakage gate used False.
-    saved_sft_config.setdefault("reject_cross_split_duplicates", False)
-    for key, default in (("recompute", "off"), ("loss_chunk_size", 0)):
-        saved = meta.get("user_config", {}).get(key, default)
+    for key in ("recompute", "loss_chunk_size"):
+        saved = meta["user_config"][key]
         if cli_supplied(key) and getattr(args, key) != saved:
             parser.error(f"{key} conflicts with the SFT checkpoint")
         setattr(args, key, saved)
-    saved_chatcore_every = saved_sft_config.get("chatcore_every", 200)
+    saved_chatcore_every = saved_sft_config["chatcore_every"]
     if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
         parser.error("--chatcore-every conflicts with the SFT checkpoint training policy")
     args.chatcore_every = saved_chatcore_every
     for name in ("verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe"):
-        saved_value = saved_sft_config.setdefault(name, None)
+        saved_value = saved_sft_config[name]
         if cli_supplied(name) and getattr(args, name) != saved_value:
             parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint")
         setattr(args, name, saved_value)
-    saved_sft_config.setdefault("sampling_recipe_sha256", None)
-    saved_sft_config.setdefault("content_cluster_map_sha256", None)
-    for name, default in (
-        ("early_stop_patience", 0), ("early_stop_min_delta", 0.0),
-        ("chatcore_context_len", None), ("chatcore_max_new_tokens", 512),
-        ("chatcore_temperature", 0.0), ("chatcore_top_k", 50),
-        ("chatcore_seed", 42), ("chatcore_tools", "calculator"),
-        ("min_val_examples", 128), ("min_val_targets", 4096),
-        ("min_val_task_examples", 8),
-        ("adamw_weight_decay", None), ("sparse_lm_head_capacity", 0),
-        ("budget_reserve_seconds", 300.0),
-        ("budget_expected_step_seconds", 60.0),
-        ("strict_fp32", False), ("tf32_enabled", device_type == "cuda"),
+    for name in (
+        "early_stop_patience", "early_stop_min_delta", "chatcore_context_len", "chatcore_max_new_tokens",
+        "chatcore_temperature", "chatcore_top_k", "chatcore_seed", "chatcore_tools", "min_val_examples",
+        "min_val_targets", "min_val_task_examples", "adamw_weight_decay", "sparse_lm_head_capacity",
+        "budget_reserve_seconds", "budget_expected_step_seconds",
     ):
-        saved_value = saved_sft_config.setdefault(name, default)
-        if name in ("strict_fp32", "tf32_enabled"):
-            continue
+        saved_value = saved_sft_config[name]
         if cli_supplied(name) and getattr(args, name) != saved_value:
             parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint training policy")
         setattr(args, name, saved_value)
@@ -483,8 +466,7 @@ print0(f"Total batch size {args.total_batch_size:,} => gradient accumulation ste
 token_bytes = get_token_bytes(device=device, tokenizer=tokenizer)
 assistant_end_id = tokenizer.encode_special("<|assistant_end|>")
 
-# When using legacy Base checkpoints, reproduce the effective Base peak from the
-# saved batch size. Explicit SFT overrides continue to use the model-width policy.
+# Explicit SFT overrides use the model-width policy.
 base_lr_scale = 1.0 if resuming else inherited_base_lr_scale(lr_source)
 user_config["matrix_optimizer"] = matrix_optimizer
 user_config["muon_ns_steps"] = pretrain_user_config.get("muon_ns_steps", 5)
@@ -500,14 +482,6 @@ optimizer = model.setup_optimizer(
     weight_decay=0.0, adamw_weight_decay=args.adamw_weight_decay,
 )
 base_group_lrs = lr_source.get("optimizer_group_initial_lrs") if not resuming else None
-if (not resuming and base_group_lrs is None
-        and lr_source.get("optimizer_lr_policy", {}).get("version", 1) == 1):
-    # Historical Base used a fixed 0.2 for this group, including small batches.
-    # A new SFT run inherits that actual source peak, rather than pretending
-    # that the source had been trained with the corrected scalar-LR policy.
-    for group in optimizer.param_groups:
-        if any(param is orig_model.smear_lambda for param in group["params"]):
-            group["lr"] = 0.2
 if base_group_lrs is not None:
     if (not isinstance(base_group_lrs, list) or len(base_group_lrs) != len(optimizer.param_groups)
             or any(type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0 for lr in base_group_lrs)):
@@ -821,25 +795,22 @@ resume_config["compute_dtype"] = str(precision.dtype)
 resume_config["strict_fp32"] = precision.strict_fp32
 resume_config["tf32_enabled"] = precision.tf32_enabled
 lr_progress_policy = (
-    saved_sft_config.setdefault("lr_progress_policy", STEP_LR_POLICY if args.num_iterations > 0 else LEGACY_LR_POLICY)
+    saved_sft_config.get("lr_progress_policy")
     if resuming else STEP_LR_POLICY if args.num_iterations > 0 else ADMITTED_LR_POLICY
 )
-if lr_progress_policy not in (STEP_LR_POLICY, LEGACY_LR_POLICY, ADMITTED_LR_POLICY):
+if lr_progress_policy not in (STEP_LR_POLICY, ADMITTED_LR_POLICY):
     raise ValueError("Unsupported SFT learning-rate progress policy")
 if (lr_progress_policy == STEP_LR_POLICY) != (args.num_iterations > 0):
     raise ValueError("SFT learning-rate progress policy differs from its training horizon")
 resume_config["lr_progress_policy"] = lr_progress_policy
-# Older schedules agree everywhere they produced a valid in-range multiplier.
-if resuming and saved_sft_config.get("lr_warmup_policy", "legacy-epsilon-v1") == "legacy-epsilon-v1":
-    saved_sft_config["lr_warmup_policy"] = "bounded-epsilon-v2"
 resume_config["lr_warmup_policy"] = "bounded-epsilon-v2"
 if validation_partition is not None:
     resume_config["validation_partition"] = validation_partition
 resume_meta = meta.get("sft_resume") if resuming else None
-if not resuming or resume_meta.get("format_version") == 3:
-    # v2 checkpoints predate these fields; preserve their original resume contract.
-    resume_config["device_type"] = device_type
-    resume_config["actual_attention_backend"] = orig_model.attention_backend
+resume_config["device_type"] = device_type
+resume_config["actual_attention_backend"] = orig_model.attention_backend
+
+
 def effective_optimizer_groups():
     return [{
         "kind": group["kind"],
@@ -859,17 +830,7 @@ if resuming:
     if any(not isinstance(item["packer"], dict) or item["packer"].get("data_binding") != expected
            for item in rank_states):
         raise ValueError("SFT checkpoint contains an unbound or mismatched packed buffer")
-    if resume_meta["format_version"] == 2:
-        print0("WARNING: SFT v2 checkpoint has no saved RNG; exact resumed trajectory is unverified")
-        # A newly written v3 checkpoint must carry the complete current config.
-        resume_config["device_type"] = device_type
-        resume_config["actual_attention_backend"] = orig_model.attention_backend
-    elif not resume_meta["rng_lineage_verified"]:
-        print0("WARNING: SFT checkpoint descends from an RNG-unverified v2 resume")
-rng_lineage_verified = not resuming or (
-    resume_meta["format_version"] == 3 and resume_meta["rng_lineage_verified"]
-)
-resume_rng_pending = resuming and resume_meta["format_version"] == 3
+resume_rng_pending = resuming
 fresh_rng_pending = not resuming
 
 # A logical SFT epoch is the task mixture's index range [0, len(dataset)).
@@ -1298,7 +1259,7 @@ if master_process:
         if resuming:
             run_recorder.log(
                 "resumed", step=step, source_checkpoint=meta.get("checkpoint_id"),
-                rng_lineage_verified=rng_lineage_verified,
+                rng_lineage_verified=True,
             )
         run_identity_status[0] = ({"run_id": run_recorder.run_id,
                                    "attempt_id": run_recorder.attempt_id}, None)
@@ -1579,7 +1540,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "sft_tokens": token_summary,
             "sft_rejected_reasons": dict(rejected_reasons),
             "sft_resume": {
-                "format_version": 3,
+                "format_version": SFT_RESUME_VERSION,
                 "chat_binding": chat_binding,
                 "step": step,
                 "data_fingerprint": data_fingerprint,
@@ -1587,7 +1548,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "optimizer_groups": optimizer_group_policy,
                 "admission_plan": admission_plan,
                 "rank_states": rank_states,
-                "rng_lineage_verified": rng_lineage_verified,
+                "rng_lineage_verified": True,
                 "scaler_state": scaler.state_dict() if scaler is not None else None,
                 "committed_examples": committed_examples,
                 "committed_targets": committed_targets,
@@ -1609,9 +1570,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "hardware_peaks": gpu_peaks,
             "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
             "source_checkpoint_id": meta.get("checkpoint_id"),
-            # Keep the original stage boundary across process restarts. Older
-            # resumed checkpoints may need a verified local ancestry walk.
-            **({"sft_parent_id": sft_origin} if sft_origin else {}),
+            "sft_parent_id": sft_origin,
             "run_identity": run_identity,
             "context_policy": {
                 "train_context_len": model.config.sequence_len,
@@ -1758,8 +1717,7 @@ while True:
                 checkpoint_dir, step, best_metric=validation_label(previous_report["validation"]), final=True,
             )
             break
-        if resume_meta["format_version"] == 3:
-            restore_training_rng(rank_states[ddp_rank]["rng"], device)
+        restore_training_rng(rank_states[ddp_rank]["rng"], device)
 
     # once in a while: evaluate the val bpb (all ranks participate)
     early_stop_improved = False

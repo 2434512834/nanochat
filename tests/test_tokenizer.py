@@ -344,35 +344,27 @@ def test_render_conversation_masks(tokenizer):
     assert all(m == 0 for i, m in zip(ids, mask) if i == user_start)
 
 
-def test_v2_render_conversation_system_message_merged(tokenizer, monkeypatch):
+def test_v2_render_conversation_is_rejected(tokenizer, monkeypatch):
     monkeypatch.setattr(tokenizer, "chat_protocol_version", 2, raising=False)
-    without_system = {"messages": [
-        {"role": "user", "content": "sys prompt\n\nhi"},
-        {"role": "assistant", "content": "yo"},
-    ]}
     with_system = {"messages": [
         {"role": "system", "content": "sys prompt"},
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "yo"},
     ]}
-    assert tokenizer.render_conversation(with_system) == tokenizer.render_conversation(without_system)
+    with pytest.raises(ValueError, match="Unsupported chat protocol"):
+        tokenizer.render_conversation(with_system)
 
 
-@pytest.mark.parametrize("version", [2, 3])
-def test_leading_system_messages_are_preserved_in_order(tokenizer, version, monkeypatch):
-    monkeypatch.setattr(tokenizer, "chat_protocol_version", version, raising=False)
+def test_leading_system_messages_are_preserved_in_order(tokenizer):
     messages = [{"role": "system", "content": "甲"}, {"role": "system", "content": "乙"},
                 {"role": "user", "content": "丙"}, {"role": "assistant", "content": "丁"}]
     merged = [{"role": "user", "content": "甲\n\n乙\n\n丙"}, messages[-1]]
     rendered = tokenizer.render_conversation({"messages": messages})
-    if version == 2:
-        assert rendered == tokenizer.render_conversation({"messages": merged})
-    else:
-        start, end = (tokenizer.encode_special(f"<|user_{name}|>") for name in ("start", "end"))
-        expected = [tokenizer.get_bos_token_id(), start, start, *tokenizer.encode("甲"), end, end,
-                    start, start, *tokenizer.encode("乙"), end, end, start, *tokenizer.encode("丙"), end]
-        assert rendered[0][:len(expected)] == expected
-        assert rendered != tokenizer.render_conversation({"messages": merged})
+    start, end = (tokenizer.encode_special(f"<|user_{name}|>") for name in ("start", "end"))
+    expected = [tokenizer.get_bos_token_id(), start, start, *tokenizer.encode("甲"), end, end,
+                start, start, *tokenizer.encode("乙"), end, end, start, *tokenizer.encode("丙"), end]
+    assert rendered[0][:len(expected)] == expected
+    assert rendered != tokenizer.render_conversation({"messages": merged})
     assert messages[2]["content"] == "丙"
 
 

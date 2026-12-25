@@ -314,12 +314,9 @@ if resuming:
             checkpoint_dir, args.resume_from_step, device,
         )
     tokenizer_verified = meta_data["tokenizer_verified"]
-    # Historical checkpoints used periodic validation by default.
-    saved_user_options = {"matrix_optimizer": "muon", "lr_phases": None, "eval_final_only": False,
-                          "lr_decay": "linear", "recompute": "off", "muon_update_chunk": 0,
-                          "mtp_depth": 0, "mtp_weight": 0.1, "fim_rate": 0.,
-                          "router_balance": 0.0, "router_z_loss": 0.0,
-                          "loss_chunk_size": 0, **meta_data.get("user_config", {})}
+    saved_user_options = meta_data.get("user_config")
+    if not isinstance(saved_user_options, dict):
+        parser.error("BASE resume requires the saved training configuration")
     frozen_options = (
         "matrix_optimizer", "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
         "router_balance", "router_z_loss", "fim_rate",
@@ -342,18 +339,14 @@ if resuming:
     if meta_data.get("optimization_run", {}).get("budget") is not None:
         frozen_options += ("budget_reserve_seconds", "budget_expected_step_seconds")
     for option in frozen_options:
-        if option in saved_user_options:
-            saved_value = saved_user_options[option]
-            if cli_supplied(option) and getattr(args, option) != saved_value:
-                parser.error(f"--{option.replace('_', '-')} conflicts with the resumed training schedule")
-            setattr(args, option, saved_value)
-    if not cli_supplied("compute_dtype") and args.compute_dtype is None:
-        args.compute_dtype = (
-            meta_data.get("precision_policy", {}).get("compute_dtype")
-            or meta_data.get("model_config", {}).get("compute_dtype")
-        )
-    if not cli_supplied("strict_fp32") and "strict_fp32" not in saved_user_options:
-        args.strict_fp32 = bool(meta_data.get("precision_policy", {}).get("strict_fp32", False))
+        if option not in saved_user_options:
+            parser.error(f"BASE checkpoint is missing training option {option}")
+        saved_value = saved_user_options[option]
+        if cli_supplied(option) and getattr(args, option) != saved_value:
+            parser.error(f"--{option.replace('_', '-')} conflicts with the resumed training schedule")
+        setattr(args, option, saved_value)
+    if args.compute_dtype is None:
+        args.compute_dtype = meta_data["precision_policy"]["compute_dtype"]
     try:
         precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
         apply_precision_policy(precision)
@@ -368,14 +361,16 @@ if resuming:
     if args.fp8_recipe != "tensorwise":
         parser.error("the resumed FP8 recipe must be tensorwise; rowwise is not implemented")
     saved_schedule = meta_data.get("training_schedule")
-    if (saved_schedule or {}).get("matrix_optimizer", "muon") != args.matrix_optimizer:
+    if (not isinstance(saved_schedule, dict) or saved_schedule.get("lr_update_endpoint") is not True
+            or saved_schedule.get("weight_decay_scaled") is None):
+        parser.error("BASE resume requires the current learning rate and weight decay schedule")
+    if saved_schedule.get("matrix_optimizer") != args.matrix_optimizer:
         parser.error("Checkpoint matrix optimizer differs from the training schedule")
-    if saved_schedule is not None:
-        for option in ("num_iterations", "total_batch_size"):
-            saved_value = saved_schedule[option]
-            if cli_supplied(option) and getattr(args, option) != saved_value:
-                parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint's frozen schedule")
-            setattr(args, option, saved_value)
+    for option in ("num_iterations", "total_batch_size"):
+        saved_value = saved_schedule[option]
+        if cli_supplied(option) and getattr(args, option) != saved_value:
+            parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint's frozen schedule")
+        setattr(args, option, saved_value)
     saved_budget = meta_data.get("optimization_run", {}).get("budget")
     if saved_budget is not None:
         ledger_path = Path(checkpoint_dir) / "budget_ledger.json"
@@ -433,9 +428,8 @@ for name, default, minimum in (("shuffle_buffer_size", 4096, 0), ("shuffle_activ
                                ("shuffle_buffer_bytes", 256 * 1024**2, 1)):
     value = getattr(args, name)
     if resuming:
-        legacy = 0 if name == "shuffle_buffer_size" else default
-        saved = {state["config"].get(name, legacy) for state in saved_shuffle_states}
-        if len(saved) != 1 or (value is not None and value not in saved):
+        saved = {state["config"].get(name) for state in saved_shuffle_states}
+        if None in saved or len(saved) != 1 or (value is not None and value not in saved):
             parser.error(f"Inconsistent checkpoint or command line setting for {name}")
         value = saved.pop()
     if value is None:
@@ -446,10 +440,9 @@ for name, default, minimum in (("shuffle_buffer_size", 4096, 0), ("shuffle_activ
 
 if resuming:
     saved_user_config = meta_data.get("user_config", {})
-    if "ffn_width_version" in saved_user_config:
-        version = saved_user_config["ffn_width_version"]
-        if type(version) is not int or version != 2:
-            parser.error("Unsupported checkpoint FFN width policy")
+    version = saved_user_config.get("ffn_width_version")
+    if type(version) is not int or version != 2:
+        parser.error("Unsupported checkpoint FFN width policy")
     if args.dataset_path is None:
         args.dataset_path = saved_user_config.get("dataset_path")
     check_offline_resources()
@@ -519,11 +512,12 @@ for option in ("max_document_chars", "max_document_tokens"):
 # The packed-document objective is part of the training policy, not a property of
 # the model architecture. Never silently switch it when continuing a run.
 if resuming:
-    saved_policy = meta_data.get("training_policy", {})
-    saved_independent = bool(saved_policy.get(
-        "independent_documents",
-        meta_data.get("user_config", {}).get("independent_documents", False),
-    ))
+    saved_policy = meta_data.get("training_policy")
+    if (not isinstance(saved_policy, dict) or saved_policy.get("target_weighting") != "global_valid_token"
+            or type(saved_policy.get("independent_documents")) is not bool
+            or type(saved_policy.get("reset_document_positions")) is not bool):
+        parser.error("Missing or unsupported BASE document or target weighting policy")
+    saved_independent = saved_policy["independent_documents"]
     if args.independent_documents is not None and args.independent_documents != saved_independent:
         parser.error("--independent-documents conflicts with the checkpoint training policy.")
     args.independent_documents = saved_independent
@@ -531,9 +525,7 @@ else:
     if args.independent_documents is None:
         args.independent_documents = True
 if resuming:
-    saved_reset = bool(meta_data.get("training_policy", {}).get(
-        "reset_document_positions", meta_data.get("user_config", {}).get("reset_document_positions", False)
-    ))
+    saved_reset = saved_policy["reset_document_positions"]
     if args.reset_document_positions is not None and args.reset_document_positions != saved_reset:
         parser.error("--reset-document-positions conflicts with the checkpoint training policy.")
     args.reset_document_positions = saved_reset
@@ -563,8 +555,7 @@ print0(f"Vocab size: {vocab_size:,}")
 def build_model_meta(depth, attention, *, aspect_ratio=None):
     from scripts.model_scale import build_model_meta as build
     try:
-        return build(args, depth, attention, vocab_size, precision.dtype_name, aspect_ratio=aspect_ratio,
-                     legacy_reference=resuming and "ffn_width_version" not in saved_user_config)
+        return build(args, depth, attention, vocab_size, precision.dtype_name, aspect_ratio=aspect_ratio)
     except ValueError as error:
         parser.error(str(error))
 
@@ -864,8 +855,7 @@ if model.mtp_layer is not None and not args.mtp:
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
-if not resuming or "ffn_width_version" in saved_user_config:
-    user_config["ffn_width_version"] = 2
+user_config["ffn_width_version"] = 2
 if args.native_ablation is None:
     user_config.pop("native_ablation")
 use_dummy_wandb = args.run == "dummy" or not master_process
@@ -967,17 +957,11 @@ if batch_lr_scale != 1.0:
 # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
 # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
-legacy_schedule = resuming and not (saved_schedule or {}).get("lr_update_endpoint", False)
 planned_train_tokens = total_batch_size * num_iterations
-saved_weight_decay = (saved_schedule or {}).get("weight_decay_scaled")
-if saved_weight_decay is not None:
-    weight_decay_scaled = saved_weight_decay
+if resuming:
+    weight_decay_scaled = saved_schedule["weight_decay_scaled"]
 else:
-    # Older checkpoints without a stored coefficient used the ratio-derived horizon.
-    decay_tokens = target_tokens if legacy_schedule and target_tokens is not None else planned_train_tokens
-    if legacy_schedule and target_tokens is None:
-        decay_tokens = BASE_DEFAULT_DATA_RATIO * num_scaling_params
-    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / decay_tokens)
+    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / planned_train_tokens)
 if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
@@ -1021,15 +1005,14 @@ print0("Resolved BASE: " + json.dumps(dict(
     compile_graph_model=args.compile_graph_model, max_grad_norm=args.max_grad_norm, watch_updates=True,
 )))
 matrix_decay_key = f"effective_{args.matrix_optimizer}_decay"
-if resuming and args.matrix_optimizer == "adamw" and matrix_decay_key not in saved_schedule:
-    parser.error("Checkpoint is missing the AdamW matrix decay policy")
+if resuming and matrix_decay_key not in saved_schedule:
+    parser.error("Checkpoint is missing the matrix decay policy")
 peak_multiplier = (max(value for _, value in args.lr_phases) if args.lr_phases
                    else max(1., args.final_lr_frac))
 try:
     from scripts.training_cli import validate_base_lr
     validate_base_lr(args, num_iterations, [group["initial_lr"] for group in optimizer.param_groups
-                                            if any(p.requires_grad for p in group["params"])],
-                     legacy=legacy_schedule)
+                                            if any(p.requires_grad for p in group["params"])])
     effective_matrix_decay = safe_matrix_decay(
         optimizer.param_groups, (saved_schedule or {}).get(matrix_decay_key, weight_decay_scaled),
         args.weight_decay * batch_lr_scale,
@@ -1046,10 +1029,9 @@ if not resuming:
             group["weight_decay"] = effective_matrix_decay
 graph_step = GraphedTrainStep(model, mtp_options, scaler) if not graph_reason else None
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
-optimizer_lr_policy = (
-    meta_data.get("optimizer_lr_policy", {"version": 1, "smear_lr": 0.2}) if resuming
-    else {"version": 2, "smear_scalar_lr_ratio": 0.4}
-)
+optimizer_lr_policy = {"version": 2, "smear_scalar_lr_ratio": 0.4}
+if resuming and meta_data.get("optimizer_lr_policy") != optimizer_lr_policy:
+    parser.error("Unsupported BASE optimizer learning rate policy")
 print0("[BASE] Initial LR by optimizer group: " + ", ".join(
     f"{index}/{group['kind']}={group['initial_lr']:.8g}"
     for index, group in enumerate(optimizer.param_groups)
@@ -1155,7 +1137,7 @@ validation_data_fingerprint, validation_error = validation_status[0]
 if validation_error:
     raise ValueError(f"Cannot fingerprint Base validation data: {validation_error}")
 if resuming and meta_data.get("validation_data_fingerprint") is None:
-    print0("Resuming an older Base checkpoint without a validation-data fingerprint.")
+    raise ValueError("BASE resume requires a validation-data fingerprint.")
 
 exposure_audit = None
 if args.exposure_audit_dir:
@@ -1219,7 +1201,7 @@ def get_lr_multiplier(it):
         return phase_multiplier(args.lr_phases, it, num_iterations)
     return base_lr_multiplier(
         it, num_iterations, args.warmup_steps, args.warmdown_ratio,
-        args.final_lr_frac, args.lr_decay, legacy=legacy_schedule,
+        args.final_lr_frac, args.lr_decay,
     )
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
@@ -1244,14 +1226,10 @@ def get_weight_decay(it):
 
 # Loop state (variables updated by the training loop)
 validation_protocol = BASE_VALIDATION_PROTOCOL
-legacy_validation = resuming and meta_data.get("validation_protocol") != validation_protocol
-# Preserve the old metric's identity if interrupted before the first v2
-# validation. The first v2 score then replaces the old best protocol.
-checkpoint_validation_protocol = meta_data.get("validation_protocol") if legacy_validation else validation_protocol
-checkpoint_validation_fingerprint = (meta_data.get("validation_data_fingerprint") if legacy_validation
-                                     else validation_data_fingerprint)
+if resuming and meta_data.get("validation_protocol") != validation_protocol:
+    parser.error("Unsupported BASE validation protocol")
 validation_details = meta_data.get("validation_details") if resuming else None
-initial_validation = None if legacy_validation else (validation_details or {}).get("initial_validation")
+initial_validation = (validation_details or {}).get("initial_validation")
 if not resuming:
     step = 0
     val_bpb = None # will be set if eval_every > 0
@@ -1266,7 +1244,7 @@ else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
     val_bpb = meta_data["val_bpb"]
-    min_val_bpb = float("inf") if legacy_validation else loop_state["min_val_bpb"]
+    min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
     total_overflows = loop_state.get("total_overflows", 0)
@@ -1457,16 +1435,11 @@ report_timings(step, {**phase_seconds, "startup_wall": time.monotonic() - proces
 random.seed(args.model_seed + ddp_rank)
 np.random.seed((args.model_seed + ddp_rank) % 2**32)
 if resuming:
-    saved_rng_states = meta_data.get("loop_state", {}).get("torch_rng_states")
-    if saved_rng_states is not None:
-        if len(saved_rng_states) != ddp_world_size:
-            raise ValueError("Checkpoint RNG rank count differs from the current world size.")
-        with optimizer_restore_guard("Base RNG"):
-            if not restore_base_rng(saved_rng_states[ddp_rank], device, ddp_rank):
-                print0("Legacy Base checkpoint has no Python/NumPy RNG snapshot. "
-                       "Continuation is not an exact replay of those generators.")
-    else:
-        print0("Checkpoint has no global PyTorch RNG snapshot; continuation is not an exact RNG replay.")
+    saved_rng_states = loop_state["torch_rng_states"]
+    if len(saved_rng_states) != ddp_world_size:
+        raise ValueError("Checkpoint RNG rank count differs from the current world size.")
+    with optimizer_restore_guard("Base RNG"):
+        restore_base_rng(saved_rng_states[ddp_rank], device, ddp_rank)
 
 # Grid workers can yield after a fixed number of complete optimizer updates.
 grid_chunk = int(os.getenv("NANOCHAT_GRID_CHUNK", "0")) if os.getenv("NANOCHAT_TRIAL_RESULT") else 0
@@ -1549,8 +1522,6 @@ while True:
                                               fingerprint=validation_data_fingerprint)
                 if initial_validation is not None:
                     validation_details["initial_validation"] = initial_validation
-                checkpoint_validation_protocol = validation_protocol
-                checkpoint_validation_fingerprint = validation_data_fingerprint
             finally:
                 val_loader.close()
                 model.train()
@@ -1638,7 +1609,7 @@ while True:
             "reset_document_positions": args.reset_document_positions,
             "tokenizer_sha256": tokenizer_sha256(tokenizer),
         },
-    } if val_improved or (last_step and already_evaluated and final_evaluation_complete and not legacy_validation) else None
+    } if val_improved or (last_step and already_evaluated and final_evaluation_complete) else None
     if save_now:
         # Cache counters describe this process only and are not replay state.
         replay_state = dataloader_state_dict.copy()
@@ -1663,8 +1634,8 @@ while True:
                 **(continual.metadata() if continual else {}),
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
-                "validation_data_fingerprint": checkpoint_validation_fingerprint,
-                "validation_protocol": checkpoint_validation_protocol,
+                "validation_data_fingerprint": validation_data_fingerprint,
+                "validation_protocol": validation_protocol,
                 "validation_details": validation_details,
                 "best_validation_metric": best_validation_metric,
                 "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
@@ -1686,7 +1657,7 @@ while True:
                     "warmup_steps": args.warmup_steps,
                     "warmdown_ratio": args.warmdown_ratio,
                     "final_lr_frac": args.final_lr_frac,
-                    "lr_update_endpoint": not legacy_schedule,
+                    "lr_update_endpoint": True,
                     "weight_decay_scaled": weight_decay_scaled,
                     "matrix_optimizer": args.matrix_optimizer,
                     matrix_decay_key: effective_matrix_decay,
@@ -1747,7 +1718,6 @@ while True:
         publish_checkpoint_labels(
             checkpoint_dir, step,
             best_metric=best_validation_metric,
-            replace_best_protocol=legacy_validation,
             final=bool(last_step and not budget_stopped and not signal_stopped),
         )
         if args.train_profile_dir:
@@ -1768,8 +1738,8 @@ while True:
                 checkpoint_dir, step, checkpoint_id=meta_data["checkpoint_id"],
                 evaluation={
                     "val_bpb": val_bpb,
-                    "validation_data_fingerprint": checkpoint_validation_fingerprint,
-                    "validation_protocol": checkpoint_validation_protocol,
+                    "validation_data_fingerprint": validation_data_fingerprint,
+                    "validation_protocol": validation_protocol,
                     "validation_details": validation_details,
                 },
                 loop_updates={"min_val_bpb": min_val_bpb, "torch_rng_states": final_rng_states},
@@ -1780,7 +1750,7 @@ while True:
             )
         publish_checkpoint_labels(
             checkpoint_dir, step, best_metric=best_validation_metric,
-            replace_best_protocol=legacy_validation, final=last_step,
+            final=last_step,
         )
         if replay_quality:
             log_run_event("checkpoint_finalized" if last_step else "checkpoint_quality_completed",

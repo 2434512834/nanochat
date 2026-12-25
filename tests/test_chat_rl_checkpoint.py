@@ -7,6 +7,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
+from nanochat.checkpoint_manager import tokenizer_sha256
 from nanochat.checkpoint_manager import (
     find_last_step, load_checkpoint_with_tokenizer, save_checkpoint,
 )
@@ -31,7 +33,9 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
         dist.all_gather_object(rank_states, local_state)
         metadata = {
             "model_config": asdict(small_config(tokenizer)),
+            "chat_protocol": chat_protocol_record(),
             "rl_resume": {
+                "chat_binding": chat_resume_binding(tokenizer_sha256(tokenizer)),
                 "format_version": 3, "step": 1,
                 "attempt_step": 1, "successful_update_step": 1,
                 "num_attempts": 3, "base_seed": 42,

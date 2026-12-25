@@ -65,7 +65,6 @@ def main(argv=None):
     parser.add_argument("--accept-accuracy", type=float, default=0.8)
     parser.add_argument("--min-cases-per-position", type=int, default=8)
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"))
-    parser.add_argument("--allow-unverified-tokenizer", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
@@ -98,7 +97,6 @@ def main(argv=None):
             model, tokenizer, meta = load_model(
                 args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
                 attention_backend=args.attention_backend,
-                allow_unverified_tokenizer=args.allow_unverified_tokenizer,
             )
             policy = resolve_context_policy(model.config, meta)
             if args.candidate_max_len is not None:

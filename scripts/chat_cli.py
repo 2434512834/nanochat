@@ -152,8 +152,6 @@ def main(argv=None):
                         help="Auto: BF16 for speed, packed FP8 on SM89+ or INT8 for memory")
     parser.add_argument("--qwen-graph", action="store_true", help="Reusable CUDA greedy decoding (-t 0)")
     parser.add_argument("-s", "--step", type=int, help="Step to load")
-    parser.add_argument("--allow-unverified-tokenizer", action="store_true",
-                        help="Allow a legacy checkpoint with no verified tokenizer binding")
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
     parser.add_argument("--answer-mode", choices=ANSWER_MODES, default="chat")
@@ -232,7 +230,7 @@ def main(argv=None):
             args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag, step=args.step,
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
             context_validation_report=args.context_validation_report,
-            attention_backend=args.attention_backend, allow_unverified_tokenizer=args.allow_unverified_tokenizer,
+            attention_backend=args.attention_backend,
             **({"packed_mx": True} if args.packed_mx else {}),
             **({"moe_skip_empty": True} if args.moe_skip_empty else {}),
         )

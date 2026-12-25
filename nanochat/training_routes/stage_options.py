@@ -1,4 +1,4 @@
-"""Parse optional stage policies and preserve legacy checkpoint contracts."""
+"""Parse optional stage policies for training and exact resume."""
 import math
 from pathlib import Path
 

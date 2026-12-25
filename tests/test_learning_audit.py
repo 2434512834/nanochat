@@ -1,4 +1,4 @@
-"""DSA backward contracts for both legacy checkpoints and new training runs."""
+"""DSA backward contracts for explicit experiments and new training runs."""
 import pytest
 import torch
 
@@ -13,7 +13,11 @@ def test_dsa_backward_checkpoint_contract():
     assert current["model_config"]["dsa_backward"] == "visible"
     assert parse_model_config(current, require_digest=True).dsa_backward == "visible"
     old = bind_model_config(GPTConfig(dsa_top_k=128, dsa_backward="legacy"))
-    assert "dsa_backward" not in old["model_config"]
+    assert old["model_config"]["dsa_backward"] == "legacy"
+    incomplete = dict(current, model_config=current["model_config"].copy())
+    del incomplete["model_config"]["dsa_backward"]
+    with pytest.raises(ValueError, match="missing GPTConfig fields.*dsa_backward"):
+        parse_model_config(incomplete, require_digest=True)
     assert "dsa_backward" not in bind_model_config(GPTConfig())["model_config"]
     assert parse_model_config(old, require_digest=True).dsa_backward == "legacy"
     with pytest.raises(ValueError, match="SHA-256"):

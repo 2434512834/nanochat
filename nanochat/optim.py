@@ -427,6 +427,9 @@ class MuonAdamW(torch.optim.Optimizer):
     def __init__(self, param_groups: list[dict]):
         for group in param_groups:
             if group["kind"] == "muon":
+                group.setdefault("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
+                if type(group["use_bf16"]) is not bool:
+                    raise ValueError("Muon precision policy must be boolean")
                 if error := _ns_steps_error(group.get("ns_steps")):
                     raise ValueError(error)
             if group["kind"] == "adamw" and group.get("state_dtype", "param") not in ("param", "float32"):
@@ -626,7 +629,7 @@ class MuonAdamW(torch.optim.Optimizer):
         A warm start may change Muon's compute precision while reusing its
         momentum. Exact resumes must keep the saved compute policy.
         Pass require_initialized=True after a successful update to require
-        complete state. Legacy imports may contain only selected moments.
+        complete state. Warm starts can select a subset of parameters.
         Set allow_muon_ns_steps_change=True to adopt a different valid
         iteration count from the checkpoint instead of rejecting the mismatch.
         """
@@ -637,7 +640,7 @@ class MuonAdamW(torch.optim.Optimizer):
         wrapped_state = dict(state_dict["state"])
         preserved_params = []
         resolved_muon_policies = [
-            group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16) if group["kind"] == "muon" else None
+            group["use_bf16"] if group["kind"] == "muon" else None
             for group in self.param_groups
         ]
         for index, (current_group, saved_group) in enumerate(zip(self.param_groups, saved_groups)):
@@ -663,9 +666,10 @@ class MuonAdamW(torch.optim.Optimizer):
                         f"Muon group {index} ns_steps mismatch: checkpoint={saved_steps}, current={current_steps}. "
                         "Pass allow_muon_ns_steps_change=True to adopt the checkpoint value."
                     )
-                current_bf16 = current_group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
-                saved_bf16 = saved_group.get("use_bf16", current_bf16)
-                if current_bf16 != saved_bf16 and not allow_muon_precision_change:
+                saved_bf16 = saved_group.get("use_bf16")
+                if type(saved_bf16) is not bool:
+                    raise ValueError("Missing or invalid checkpoint Muon precision policy")
+                if current_group["use_bf16"] != saved_bf16 and not allow_muon_precision_change:
                     raise ValueError("Optimizer Muon precision policy does not match checkpoint")
             current_policy = current_group.get("state_dtype", "param")
             saved_policy = saved_group.get("state_dtype", "param")
@@ -683,8 +687,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 owners = 1 if current_group.get("expert_local") else world_size
                 chunk = (len(current_params) + owners - 1) // owners
                 buffers = wrapped_state.get(saved_ids[0], {})
-                # Older checkpoints can omit the second moment. Check every
-                # supplied buffer before the standard loader mutates state.
+                # Validate shapes before the standard loader mutates state.
                 for key, expected in (
                     ("momentum_buffer", (chunk, rows, cols)),
                     ("second_momentum_buffer", (chunk, rows, 1) if rows >= cols else (chunk, 1, cols)),
@@ -714,8 +717,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     }
                     preserved_params.append(param)
 
-        # Validate all supplied moments before changing live state. Partial
-        # imports (including legacy B embeddings) are independent of precision.
+        # Validate supplied moments before changing live state.
         if require_initialized or state_dict["state"]:
             steps = set()
             for group in saved_groups:
@@ -733,8 +735,6 @@ class MuonAdamW(torch.optim.Optimizer):
                     keys = (("momentum_buffer", "second_momentum_buffer") if muon
                             else ("exp_avg", "exp_avg_sq"))
                     for key in keys:
-                        if key == "second_momentum_buffer" and key not in state and not require_initialized:
-                            continue  # legacy warm start
                         moment = state.get(key)
                         if (not isinstance(moment, Tensor) or not moment.is_floating_point()
                                 or not torch.isfinite(moment).all()
@@ -749,8 +749,7 @@ class MuonAdamW(torch.optim.Optimizer):
         super().load_state_dict({**state_dict, "state": wrapped_state})
         for current_group, use_bf16 in zip(self.param_groups, resolved_muon_policies):
             if use_bf16 is not None:
-                # Keep the policy bound to the current model, including on a
-                # checkpoint written before this group option existed.
+                # Explicit warm starts retain the destination compute precision.
                 current_group["use_bf16"] = use_bf16
         for param in preserved_params:
             state = self.state[param]
@@ -878,7 +877,7 @@ class MuonAdamW(torch.optim.Optimizer):
             self._muon_beta2_t.fill_(group["beta2"])
             self._muon_lr_t.fill_(self._muon_effective_lr(group["lr"], shape))
             self._muon_wd_t.fill_(group["weight_decay"])
-            use_bf16 = group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
+            use_bf16 = group["use_bf16"]
             # Full and chunked FP32 must use identical reduction and fusion
             # boundaries. Distributed and expert-local updates retain the fused path.
             fp32_cuda = (device.type == "cuda" and dtype == torch.float32

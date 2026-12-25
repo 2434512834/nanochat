@@ -112,7 +112,7 @@ def test_final_validation_cannot_turn_a_completed_schedule_into_early_stop(tmp_p
         torch.manual_seed(142)
         model = _model(tokenizer)
     save_checkpoint(tmp_path / "base_checkpoints" / "trajectory", 0, model.state_dict(), None, {
-        "model_config": asdict(model.config), "training_schedule": {"total_batch_size": 512},
+        "model_config": asdict(model.config), "base_lr_scale": 0.03125, "training_schedule": {"total_batch_size": 512},
         "optimizer_lr_policy": {"version": 2, "smear_scalar_lr_ratio": .4},
     }, tokenizer=tokenizer)
     dataset = tmp_path / "data"

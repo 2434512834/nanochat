@@ -47,18 +47,11 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                 except (OSError, ValueError) as error:
                     issues.append(f"source checkpoint metadata: {error}")
             if metadata is not None:
-                if "checkpoint_format_version" in metadata:
-                    try:
-                        _verify_bound_tokenizer_snapshot(checkpoint_dir, chosen_step,
-                                                         metadata.get("tokenizer"))
-                    except (OSError, ValueError) as error:
-                        issues.append(f"tokenizer binding: {error}")
-                else:
-                    dataloader = metadata.get("dataloader")
-                    if not isinstance(dataloader, dict) or "tokenizer_sha256" not in dataloader:
-                        issues.append("legacy source checkpoint has no verified tokenizer binding for SFT training")
-                    else:
-                        issues.append("legacy source checkpoint has a historical tokenizer digest; migrate it before SFT training")
+                try:
+                    _verify_bound_tokenizer_snapshot(checkpoint_dir, chosen_step,
+                                                     metadata.get("tokenizer"))
+                except (OSError, ValueError) as error:
+                    issues.append(f"tokenizer binding: {error}")
 
                 if source == "sft":
                     state = metadata.get("sft_resume") or {}

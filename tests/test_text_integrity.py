@@ -92,7 +92,7 @@ def test_sampled_lr_grid():
         with pytest.raises(ValueError, match="actual update"):
             validate_base_lr(args, steps, rates)
     validate_base_lr(args, 2, [0., .1])
-    validate_base_lr(args, 1, [.1], legacy=True)
+    validate_base_lr(args, 3, [.1])
     with pytest.raises(ValueError, match="positive"):
         peak_learning_rates([{"initial_lr": 0.}])
 

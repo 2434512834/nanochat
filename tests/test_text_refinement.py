@@ -34,13 +34,15 @@ class TextRefinement(unittest.TestCase):
         doc = bind_model_config(cfg)
         self.assertEqual(parse_model_config(doc, require_digest=True), cfg)
         doc["model_config"].update(ffn_refine_dim=0, ffn_refine_steps=1, ffn_refine_activation="silu")
-        self.assertEqual(parse_model_config(doc, require_digest=True), cfg)
+        with self.assertRaisesRegex(ValueError, "unknown GPTConfig fields"):
+            parse_model_config(doc, require_digest=True)
         for key, value in (("ffn_refine_steps", 3), ("ffn_refine_dim", 16),
                            ("ffn_refine_activation", "identity"), ("ffn_refine_dim", False)):
             bad = deepcopy(doc)
             bad["model_config"][key] = value
-            with self.assertRaisesRegex(ValueError, "isolated FFN"):
+            with self.assertRaisesRegex(ValueError, "unknown GPTConfig fields"):
                 parse_model_config(bad, require_digest=True)
+        doc = bind_model_config(cfg)
         doc["model_config"]["depth_init"] = "legacy"
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             parse_model_config(doc, require_digest=True)

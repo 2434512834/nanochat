@@ -122,7 +122,7 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     save_checkpoint(
         base_dir, 0, model.state_dict(), None,
         {"model_config": asdict(config), "user_config": {"unembedding_lr": 0.004},
-         "training_schedule": {"total_batch_size": 512}}, tokenizer=tokenizer,
+         "base_lr_scale": 0.03125, "training_schedule": {"total_batch_size": 512}}, tokenizer=tokenizer,
     )
     shutil.copytree(base_dir, resumed_root / "base_checkpoints" / "trajectory")
     dataset = tmp_path / "data"

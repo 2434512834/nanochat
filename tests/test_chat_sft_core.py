@@ -20,8 +20,10 @@ from scripts.chat_sft_core import (
 from tasks.common import Task, TaskMixture
 
 
-def test_sft_legacy_base_batch_scale_and_validation_capacity():
-    assert inherited_base_lr_scale({"training_schedule": {"total_batch_size": 512}}) == 0.03125
+def test_sft_base_batch_scale_and_validation_capacity():
+    assert inherited_base_lr_scale({}) == 1.0
+    with pytest.raises(ValueError, match="base_lr_scale"):
+        inherited_base_lr_scale({"training_schedule": {"total_batch_size": 512}})
     assert inherited_base_lr_scale({"training_schedule": {"total_batch_size": 512}, "base_lr_scale": 0.125}) == 0.125
     with pytest.raises(ValueError, match="LR scale"):
         inherited_base_lr_scale({"base_lr_scale": float("nan")})
@@ -277,7 +279,8 @@ def test_epoch_first_changes_update_windows_and_resumes_with_buffer():
     legacy = make_packer(data, repeat=True, packing_policy="best_fit")
     legacy_state = legacy.state_dict()
     del legacy_state["packing_policy"]
-    make_packer(data, repeat=True, packing_policy="best_fit").load_state_dict(legacy_state)
+    with pytest.raises(ValueError, match="packing state"):
+        make_packer(data, repeat=True, packing_policy="best_fit").load_state_dict(legacy_state)
 
 
 def test_interrupted_resume_replays_identical_rank_windows():
@@ -308,10 +311,12 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
     config = {"world_size": 1, "max_seq_len": 7}
     optimizer_groups = [{"kind": "muon", "initial_lr": 0.01, "weight_decay": 0.0}]
     state = {
-        "format_version": 2, "step": 4, "data_fingerprint": "sha256",
+        "format_version": 3, "step": 4, "data_fingerprint": "sha256",
+        "rng_lineage_verified": True,
         "config": config, "optimizer_groups": optimizer_groups,
         "scaler_state": {"scale": 128.0},
         "rank_states": [{
+            "rank": 0, "rng": capture_training_rng("cpu"),
             "packer": packer.state_dict(),
             "backward_counts": {},
             "committed_counts": {},
@@ -319,7 +324,7 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
             "source_target_counts": {},
         }],
     }
-    assert validate_resume_metadata(state, 4, "sha256", config, 1, True, optimizer_groups)
+    assert validate_resume_metadata(state, 4, "sha256", config, 1, True, optimizer_groups, device="cpu")
     with pytest.raises(ValueError, match="configuration"):
         validate_resume_metadata(state, 4, "sha256", {"world_size": 2}, 1, True, optimizer_groups)
     with pytest.raises(ValueError, match="configuration"):
@@ -407,8 +412,11 @@ def test_sft_v3_resume_validates_every_rank_rng_and_preserves_v2_compatibility()
     legacy["format_version"] = 2
     del legacy["rng_lineage_verified"]
     del legacy["rank_states"][0]["rng"]
-    assert validate_resume_metadata(legacy, 4, "sha256", config, 1, False,
-                                    optimizer_groups, device="cpu")
+    with pytest.raises(ValueError, match="supported resumable"):
+        validate_resume_metadata(legacy, 4, "sha256", config, 1, False, optimizer_groups, device="cpu")
+    with pytest.raises(ValueError, match="verified RNG lineage"):
+        validate_resume_metadata(dict(state, rng_lineage_verified=False), 4, "sha256", config, 1,
+                                 False, optimizer_groups, device="cpu")
     malformed = copy.deepcopy(state)
     malformed["rank_states"][0]["rng"]["torch_cpu"] = [1]
     with pytest.raises(ValueError, match="rank 0 RNG"):

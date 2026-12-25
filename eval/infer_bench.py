@@ -296,7 +296,6 @@ def main():
     parser.add_argument("-i", "--source", type=str, default="base", help="Checkpoint source: base|mid|sft")
     parser.add_argument("-g", "--model-tag", type=str, default=None, help="Model tag to load")
     parser.add_argument("-s", "--step", type=int, default=None, help="Step to load (default = last)")
-    parser.add_argument("--allow-unverified-tokenizer", action="store_true", help="Allow a legacy checkpoint with no verified tokenizer binding")
     parser.add_argument("--prompt-tokens", type=int, default=2048, help="Prompt length for prefill")
     parser.add_argument("--decode-tokens", type=int, default=256, help="Tokens to generate per row")
     parser.add_argument("--batch-sizes", type=str, default="1,8,32,128", help="Comma-separated decode batch sizes")
@@ -331,7 +330,6 @@ def main():
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,
         attention_backend=args.attention_backend,
-        allow_unverified_tokenizer=args.allow_unverified_tokenizer,
     )
     config = model.config
     engine = Engine(model, tokenizer)

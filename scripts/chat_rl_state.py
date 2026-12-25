@@ -10,10 +10,10 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from nanochat.chat_protocol import RL_RESUME_VERSION, SFT_RESUME_VERSION
 from scripts.chat_sft_core import capture_training_rng, restore_training_rng
 
 
-RL_RESUME_VERSION = 3
 ROLLOUT_SEED_MODULUS = 2**31
 
 
@@ -90,7 +90,7 @@ def _matching_sft_validation_partition(record: dict, expected: dict) -> dict:
 def verify_sft_validation_partition(metadata: dict, expected: dict) -> dict:
     """Require a complete SFT v3 source with the matching held-out GSM8K rows."""
     sft_resume = metadata.get("sft_resume") if isinstance(metadata, dict) else None
-    if (not isinstance(sft_resume, dict) or sft_resume.get("format_version") != 3
+    if (not isinstance(sft_resume, dict) or sft_resume.get("format_version") != SFT_RESUME_VERSION
             or not isinstance(sft_resume.get("data_fingerprint"), str)
             or not sft_resume["data_fingerprint"].strip()):
         raise ValueError("SFT checkpoint lacks v3 resume data identity for RL dev provenance")
@@ -192,10 +192,9 @@ def validate_resume_state(state: dict, *, step: int, world_size: int,
         raise ValueError("RL checkpoint has no validation data fingerprint")
     if saved_eval != eval_data_fingerprint:
         raise ValueError("RL validation data fingerprint differs from checkpoint")
-    lineage_verified = state.get("eval_fingerprint_lineage_verified")
-    if type(lineage_verified) is not bool:
-        raise ValueError("RL checkpoint evaluation fingerprint lineage marker is invalid")
-    return lineage_verified
+    if state.get("eval_fingerprint_lineage_verified") is not True:
+        raise ValueError("RL checkpoint evaluation fingerprint lineage marker must be verified")
+    return True
 
 
 def policy_probe_hash(probes: list[list[int]]) -> str:

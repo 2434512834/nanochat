@@ -229,7 +229,7 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
     reference_root, resumed_root = tmp_path / "continuous", tmp_path / "resumed"
     source = reference_root / "base_checkpoints" / "trajectory"
     save_checkpoint(source, 0, model.state_dict(), None, {
-        "model_config": asdict(model.config), "training_schedule": {"total_batch_size": 512},
+        "model_config": asdict(model.config), "base_lr_scale": 0.03125, "training_schedule": {"total_batch_size": 512},
         "optimizer_lr_policy": {"version": 2, "smear_scalar_lr_ratio": .4},
     }, tokenizer=tokenizer)
     shutil.copytree(source, resumed_root / "base_checkpoints" / "trajectory")
@@ -291,16 +291,8 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
     for state in legacy_metadata["sft_resume"]["rank_states"]:
         state["packer"].pop("admission_fingerprint")
     legacy_metadata_path.write_text(json.dumps(legacy_metadata))
-    old_peak = legacy_metadata["sft_resume"]["optimizer_groups"]
     legacy = _run([*[arg for arg in args if not arg.startswith("--model-step=")],
                    "--resume-step=1"], legacy_root)
-    assert legacy.returncode == 0, legacy.stdout + legacy.stderr
-    assert "SFT admission:" not in legacy.stdout
-    for step in range(2, 5):
-        _, optimizer, metadata, _ = load_checkpoint_with_tokenizer(
-            legacy_checkpoint, step, torch.device("cpu"), load_optimizer=True,
-        )
-        assert metadata["sft_resume"]["config"]["lr_progress_policy"] == "legacy-examples-v1"
-        assert metadata["sft_resume"]["admission_plan"] is None
-        assert metadata["sft_resume"]["optimizer_groups"] == old_peak
-        assert all(group["lr"] == group["initial_lr"] for group in optimizer["param_groups"])
+    assert legacy.returncode != 0
+    assert "Unsupported SFT learning-rate progress policy" in legacy.stdout + legacy.stderr
+    assert not (legacy_checkpoint / "meta_000002.json").exists()

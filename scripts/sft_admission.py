@@ -20,7 +20,6 @@ from nanochat.supervised_loss import valid_region_ids
 
 ADMISSION_VERSION = 2
 ADMITTED_LR_POLICY = "admitted-examples-v1"
-LEGACY_LR_POLICY = "legacy-examples-v1"
 STEP_LR_POLICY = "optimizer-steps-v1"
 
 

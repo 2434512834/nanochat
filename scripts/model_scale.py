@@ -10,7 +10,7 @@ from nanochat.training_routes.architecture import profile_attention, DEFAULTS
 from scripts.training_cli import GQA_KV_HEADS, DEFAULT_TRAIN_ATTENTION
 
 
-def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None, legacy_reference=False):
+def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
@@ -35,15 +35,10 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
         args.head_dim, GQA_KV_HEADS.get(attention),
     )
     align = 128 if args.ffn_align is None else args.ffn_align
-    if legacy_reference and args.ffn_hidden_dim is None:
-        # Only the scaling reference on a historical BASE resume used float ceil.
-        import math
-        ffn_hidden_dim = math.ceil(model_dim * args.ffn_expansion / align) * align
-    else:
-        ffn_hidden_dim = resolve_ffn_width(model_dim, args.ffn_activation, expansion=args.ffn_expansion,
-                                          hidden=args.ffn_hidden_dim, align=align)
+    ffn_hidden_dim = resolve_ffn_width(model_dim, args.ffn_activation, expansion=args.ffn_expansion,
+                                      hidden=args.ffn_hidden_dim, align=align)
     if (extensions["expert_latent_dim"] and extensions["expert_hidden_dim"] is None
-            and args.ffn_activation == "swiglu" and not legacy_reference):
+            and args.ffn_activation == "swiglu"):
         extensions["expert_hidden_dim"] = resolve_ffn_width(
             extensions["expert_latent_dim"], args.ffn_activation, expansion=args.ffn_expansion, align=align)
     config = GPTConfig(

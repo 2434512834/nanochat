@@ -328,7 +328,7 @@ def _rank_faults(rank, directory, store_uri):
     tok = _tokenizer()
     try:
         for fault, message in (("rank", "unexpected saving rank"), ("step", "step differs"),
-                               ("tokenizer", "unverified legacy tokenizer"), ("shard", "optimizer state")):
+                               ("tokenizer", "unverified tokenizer"), ("shard", "optimizer state")):
             with pytest.raises(checkpoint_manager.CheckpointError, match=message):
                 checkpoint_manager.save_checkpoint(
                     root, 2 if rank and fault == "step" else 1, {"weight": torch.ones(1)},

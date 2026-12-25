@@ -18,9 +18,10 @@ import torch
 from filelock import FileLock, Timeout
 
 from data.parquet.quality import sha256_file
-from nanochat.chat_protocol import require_training_chat_binding
+from nanochat.base_rng import validate_base_rng
+from nanochat.chat_protocol import SFT_RESUME_VERSION, require_training_chat_binding
 from nanochat.checkpoint_manager import (
-    CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
+    CHECKPOINT_FORMAT_VERSION, CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
     load_optimizer_checkpoint, quarantine_rejected_checkpoint,
 )
 from nanochat.common import resolve_precision_policy
@@ -126,29 +127,21 @@ def _atomic_json(path, payload):
 
 def _has_exact_resume_state(metadata, phase):
     ranks = metadata.get("optimizer_ranks")
-    if (metadata.get("checkpoint_format_version") != 2 or not isinstance(ranks, list)
+    if (metadata.get("checkpoint_format_version") != CHECKPOINT_FORMAT_VERSION or not isinstance(ranks, list)
             or not ranks or ranks != list(range(len(ranks)))):
         return False
     requires_cuda = str((metadata.get("precision_policy") or {}).get("device", "cpu")).startswith("cuda")
     if phase == "base":
         states = (metadata.get("dataloader") or {}).get("states")
-        rng = (metadata.get("loop_state") or {}).get("torch_rng_states")
         if (not isinstance(states, list) or len(states) != len(ranks)
                 or any(not isinstance(item, dict) or not isinstance(item.get("config"), dict)
-                       for item in states)
-                or not isinstance(rng, list) or len(rng) != len(ranks)):
+                       for item in states)):
+            return False
+        loop = metadata.get("loop_state")
+        if not isinstance(loop, dict):
             return False
         try:
-            for item in rng:
-                cpu = item["cpu"]
-                if not isinstance(cpu, list) or not cpu:
-                    return False
-                torch.Generator(device="cpu").set_state(torch.tensor(cpu, dtype=torch.uint8))
-                cuda = item.get("cuda")
-                if requires_cuda and (not isinstance(cuda, list) or not cuda):
-                    return False
-                if not requires_cuda and cuda is not None:
-                    return False
+            validate_base_rng(loop, ranks, requires_cuda=requires_cuda)
         except (KeyError, TypeError, ValueError, RuntimeError):
             return False
         return True
@@ -156,7 +149,7 @@ def _has_exact_resume_state(metadata, phase):
     rows = state.get("rank_states")
     compute_dtype = str((metadata.get("precision_policy") or {}).get("compute_dtype", ""))
     is_fp16 = compute_dtype.lower().removeprefix("torch.") == "float16"
-    if (state.get("format_version") != 3 or state.get("rng_lineage_verified") is not True
+    if (state.get("format_version") != SFT_RESUME_VERSION or state.get("rng_lineage_verified") is not True
             or type(state.get("step")) is not int or state["step"] != metadata.get("step")
             or not isinstance(state.get("data_fingerprint"), str)
             or not state["data_fingerprint"]
@@ -773,12 +766,12 @@ class Campaign:
             return ("base_train", base["step"] if base else None)
         if stages["base_eval"]["status"] != "completed":
             return ("base_eval", base["step"])
+        if sft is not None:
+            try:
+                require_training_chat_binding(sft["metadata"], "sft_resume", self.manifest["tokenizer_sha256"])
+            except ValueError as error:
+                raise CampaignError(f"SFT step {sft['step']} has an invalid chat binding: {error}") from error
         if stages["sft"]["status"] != "completed":
-            if sft is not None:
-                try:
-                    require_training_chat_binding(sft["metadata"], "sft_resume", self.manifest["tokenizer_sha256"])
-                except ValueError as error:
-                    raise CampaignError(f"SFT step {sft['step']} cannot resume: {error}") from error
             return ("chat_sft", sft["step"] if sft else None)
         if stages["sft_eval"]["status"] != "completed":
             return ("sft_eval", sft["step"])

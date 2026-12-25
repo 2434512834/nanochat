@@ -63,6 +63,9 @@ def test_explicit_model_dtype_controls_cache_and_muon_policy():
     state["param_groups"][-1]["use_bf16"] = False
     with pytest.raises(ValueError, match="Muon precision policy"):
         optimizer.load_state_dict(state)
+    del state["param_groups"][-1]["use_bf16"]
+    with pytest.raises(ValueError, match="Muon precision policy"):
+        optimizer.load_state_dict(state, allow_muon_precision_change=True)
 
 
 def test_muon_bf16_momentum_can_warm_start_fp32_without_changing_precision_policy():
@@ -73,10 +76,17 @@ def test_muon_bf16_momentum_can_warm_start_fp32_without_changing_precision_polic
     source_param = source_group["params"][0]
     momentum = torch.ones(len(source_group["params"]), *source_param.shape)
     source.state[source_param]["momentum_buffer"] = momentum
+    with pytest.raises(ValueError, match="second_momentum_buffer"):
+        target.load_state_dict(source.state_dict(), allow_muon_precision_change=True)
+    assert not target.state
+    rows, cols = source_param.shape
+    second = torch.ones(len(momentum), *((rows, 1) if rows >= cols else (1, cols)))
+    source.state[source_param]["second_momentum_buffer"] = second
     target.load_state_dict(source.state_dict(), allow_muon_precision_change=True)
     target_group = target.param_groups[target_group_index]
     assert target_group["use_bf16"] is False
     torch.testing.assert_close(target.state[target_group["params"][0]]["momentum_buffer"], momentum)
+    torch.testing.assert_close(target.state[target_group["params"][0]]["second_momentum_buffer"], second)
 
 
 def test_fp8_preflight_reports_cpu_rejection_and_input_policy():

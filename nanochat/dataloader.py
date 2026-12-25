@@ -36,7 +36,6 @@ _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
 _PACKING_ALGORITHM = "fifo_bestfit_v1"
 _FAIR_PACKING = "round_robin_v1"
-_LEGACY_PACKING_ALGORITHM = "cropping_bestfit_v1"
 _PARQUET_STAT_SETTLE_NS = 1_000_000_000
 DEFAULT_DATA_SHUFFLE_SEED = 42
 _TRAIN_DATA_IDENTITY_FIELDS = (
@@ -482,7 +481,12 @@ def _document_batches(
             source.close()
         return
 
-    epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
+    if resume_state_dict is not None:
+        if not isinstance(resume_state_dict, dict) or any(
+                type(resume_state_dict.get(key)) is not int or resume_state_dict[key] < minimum
+                for key, minimum in (("pq_idx", 0), ("rg_idx", 0), ("epoch", 1), ("row_offset", 0))):
+            raise ValueError("Invalid sequential cursor: expected pq_idx, rg_idx, epoch and row_offset")
+    epoch = resume_state_dict["epoch"] if resume_state_dict is not None else 1
 
     while True:
         groups_seen = 0
@@ -495,13 +499,8 @@ def _document_batches(
                 if resume_state_dict is not None:
                     if pq_idx < resume_state_dict["pq_idx"]:
                         continue
-                    if pq_idx == resume_state_dict["pq_idx"] and resume_state_dict["rg_idx"] is not None:
-                        last_group = shard_offset + resume_state_dict["rg_idx"]
-                        if "row_offset" in resume_state_dict:
-                            resume_group = last_group
-                        else:
-                            # Older checkpoints store the last group read by rank 0.
-                            resume_group = (last_group // ddp_world_size + 1) * ddp_world_size
+                    if pq_idx == resume_state_dict["pq_idx"]:
+                        resume_group = shard_offset + resume_state_dict["rg_idx"]
                 # Continue round-robin rank assignment across shard boundaries.
                 start = max(shard_offset, resume_group)
                 for group_pos in _rank_group_positions(start, groups_seen, ddp_rank, ddp_world_size):
@@ -510,8 +509,11 @@ def _document_batches(
                     if resume_state_dict is not None and (pq_idx, rg_idx) == (
                         resume_state_dict["pq_idx"], resume_state_dict["rg_idx"]
                     ):
-                        row_offset = resume_state_dict.get("row_offset", 0)
-                        if row_offset == pf.metadata.row_group(rg_idx).num_rows:
+                        row_offset = resume_state_dict["row_offset"]
+                        row_count = pf.metadata.row_group(rg_idx).num_rows
+                        if row_offset > row_count:
+                            raise ValueError("Sequential cursor row_offset exceeds the row group size")
+                        if row_offset == row_count:
                             continue
                     try:
                         batch = _read_group(pq_idx, rg_idx, pf, row_group_cache)
@@ -822,21 +824,23 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     if shuffle_enabled and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
         raise ValueError("shuffle_seed must be an integer for the train split.")
     row_groups = _training_row_groups(parquet_paths) if shuffle_enabled else None
-    exact_resume = resume_state_dict is not None and "version" in resume_state_dict
-    if resume_state_dict is not None and not exact_resume:
-        raise ValueError("Unsupported dataloader state without a version.")
+    exact_resume = resume_state_dict is not None
     if exact_resume:
-        packing_algorithm = resume_state_dict.get("config", {}).get(
-            "packing_algorithm", _LEGACY_PACKING_ALGORITHM,
-        )
+        if not isinstance(resume_state_dict, dict) or "version" not in resume_state_dict:
+            raise ValueError("Unsupported dataloader state without a version.")
+        version = resume_state_dict["version"]
+        if type(version) is not int or version != _STATE_VERSION:
+            raise ValueError(f"Unsupported dataloader state version {version}.")
+        if not isinstance(resume_state_dict.get("config"), dict):
+            raise ValueError("Missing dataloader config in the checkpoint.")
+        packing_algorithm = resume_state_dict["config"].get("packing_algorithm")
         if fair_packing is not None and fair_packing != (packing_algorithm == _FAIR_PACKING):
             raise ValueError("fair_packing conflicts with checkpoint")
-        if packing_algorithm not in (_PACKING_ALGORITHM, _FAIR_PACKING, _LEGACY_PACKING_ALGORITHM):
+        if packing_algorithm not in (_PACKING_ALGORITHM, _FAIR_PACKING):
             raise ValueError(f"Unsupported dataloader packing algorithm: {packing_algorithm!r}.")
     else:
         packing_algorithm = _FAIR_PACKING if fair_packing else _PACKING_ALGORITHM
     fair = packing_algorithm == _FAIR_PACKING
-    lossless = packing_algorithm != _LEGACY_PACKING_ALGORITHM
     saved = resume_state_dict["config"] if exact_resume else {}
     if context_overlap is None:
         context_overlap = saved.get("context_overlap", 0)
@@ -851,8 +855,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     if exact_resume and (context_overlap != saved.get("context_overlap", 0)
                          or long_doc_fraction != saved.get("long_doc_fraction")):
         raise ValueError("Length policy conflicts with checkpoint")
-    if not lossless and (context_overlap or long_doc_fraction is not None):
-        raise ValueError("Length policy requires lossless packing")
     length_mix = long_doc_fraction is not None
     balance, rows_seen = 0.0, 0
     if length_mix and exact_resume:
@@ -907,18 +909,18 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "track_packed_refs": track_packed_refs,
             "reject_cross_split_duplicates": reject_cross_split_duplicates,
         }
-        # Preserve fingerprints for runs created without a cache setting.
         if fim:
             config["fim_rate"] = fim_rate
         if context_overlap:
             config["context_overlap"] = context_overlap
         if length_mix:
             config["long_doc_fraction"] = long_doc_fraction
-        if shuffle_enabled and shuffle_buffer_size:
-            config.update(shuffle_algorithm=f"window_v1:{shuffle_buffer_size}:{shuffle_active_groups}:{shuffle_buffer_bytes}",
-                          shuffle_buffer_size=shuffle_buffer_size, shuffle_active_groups=shuffle_active_groups,
+        if shuffle_enabled:
+            if shuffle_buffer_size:
+                config["shuffle_algorithm"] = f"window_v1:{shuffle_buffer_size}:{shuffle_active_groups}:{shuffle_buffer_bytes}"
+            config.update(shuffle_buffer_size=shuffle_buffer_size, shuffle_active_groups=shuffle_active_groups,
                           shuffle_buffer_bytes=shuffle_buffer_bytes)
-        if row_group_cache_bytes or (exact_resume and "row_group_cache_bytes" in resume_state_dict["config"]):
+        if row_group_cache_bytes:
             config["row_group_cache_bytes"] = row_group_cache_bytes
         if dataset_manifests:
             config["dataset_manifests"] = dataset_manifests
@@ -935,53 +937,33 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     bad_sample_stats = {"rejected_rows": 0, "by_reason": {}, "recent": []}
     epoch_progress = None
     if exact_resume:
-        if resume_state_dict["version"] != _STATE_VERSION:
-            raise ValueError(f"Unsupported dataloader state version {resume_state_dict['version']}.")
         saved_config = resume_state_dict["config"]
-        # Retain historical metadata for run/audit identity only. Replay uses
-        # the verified original Parquet shards and checkpoint tokenizer.
-        legacy = ("token_cache_fingerprint", "token_cache_bindings")
-        if any(saved_config.get(k) for k in legacy) and not (
-            all(saved_config.get(k) for k in legacy) and config.get("dataset_manifests")
-            and saved_config.get("dataset_manifests") == config["dataset_manifests"]
-        ):
-            raise ValueError("Cannot replay legacy offline Token IDs without bound source manifests.")
-        config.update({k: saved_config[k] for k in legacy if k in saved_config})
         for key, value in config.items():
-            # Older v2 checkpoints predate this opt-in mode and mean False.
-            legacy_defaults = {
-                "row_group_cache_bytes": 0,
-                "independent_documents": False,
-                "bad_sample_policy": "error", "max_document_chars": None,
-                "max_document_tokens": None, "track_packed_refs": False,
-                "reject_cross_split_duplicates": False,
-                "legacy_full_shard_sha256": False,
-                "packing_algorithm": _LEGACY_PACKING_ALGORITHM,
-                "finite": False,
-            }
-            saved_value = saved_config.get(key, legacy_defaults.get(key))
-            if saved_value != value:
+            saved_value = saved_config.get(key)
+            if key not in saved_config or saved_value != value:
                 raise ValueError(
                     f"Dataloader resume mismatch for {key}: checkpoint has {saved_value!r}, current value is {value!r}."
                 )
+        extra = saved_config.keys() - config.keys()
+        if extra:
+            raise ValueError(f"Unsupported dataloader resume settings: {sorted(extra)}")
+        required = {"cursor", "pq_idx", "rg_idx", "epoch", "buffer", "empty_rank", "bad_sample_stats"}
+        if missing := required - resume_state_dict.keys():
+            raise ValueError(f"Missing dataloader state fields: {sorted(missing)}")
         cursor = resume_state_dict["cursor"]
-        pq_idx = resume_state_dict.get("pq_idx", pq_idx)
-        rg_idx = resume_state_dict.get("rg_idx", rg_idx)
-        epoch = resume_state_dict.get("epoch", epoch)
+        pq_idx, rg_idx, epoch = (resume_state_dict[key] for key in ("pq_idx", "rg_idx", "epoch"))
         doc_refs = [tuple(ref) for ref in resume_state_dict["buffer"]]
-        empty_rank = bool(resume_state_dict.get("empty_rank", False))
+        empty_rank = resume_state_dict["empty_rank"]
         epoch_progress = resume_state_dict.get("read_epoch_progress")
-        if epoch_progress is not None:
-            if (not isinstance(epoch_progress, dict)
-                    or set(epoch_progress) != {"epoch", "accepted", "complete_from_start"}
-                    or (epoch_progress["epoch"] is not None
-                        and (type(epoch_progress["epoch"]) is not int or epoch_progress["epoch"] < 1))
-                    or type(epoch_progress["accepted"]) is not int or epoch_progress["accepted"] < 0
-                    or type(epoch_progress["complete_from_start"]) is not bool
-                    or (epoch_progress["epoch"] is None and epoch_progress["accepted"] != 0)):
-                raise ValueError("Invalid dataloader read epoch progress in the checkpoint.")
-        if "bad_sample_stats" in resume_state_dict:
-            bad_sample_stats = json.loads(json.dumps(resume_state_dict["bad_sample_stats"]))
+        if (not isinstance(epoch_progress, dict)
+                or set(epoch_progress) != {"epoch", "accepted", "complete_from_start"}
+                or (epoch_progress["epoch"] is not None
+                    and (type(epoch_progress["epoch"]) is not int or epoch_progress["epoch"] < 1))
+                or type(epoch_progress["accepted"]) is not int or epoch_progress["accepted"] < 0
+                or epoch_progress["complete_from_start"] is not True
+                or (epoch_progress["epoch"] is None and epoch_progress["accepted"] != 0)):
+            raise ValueError("Invalid dataloader read epoch progress in the checkpoint.")
+        bad_sample_stats = json.loads(json.dumps(resume_state_dict["bad_sample_stats"]))
         texts = _restore_buffer_texts(parquet_paths, doc_refs)
         for i in range(0, len(texts), tokenizer_batch_size):
             doc_buffer.extend(tokenizer.encode(
@@ -990,13 +972,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         del texts
         if fim:
             doc_buffer = [prepare_document(doc, ref) for doc, ref in zip(doc_buffer, doc_refs)]
-        if lossless:
-            doc_offsets = resume_state_dict.get("buffer_offsets")
-            if (not isinstance(doc_offsets, list) or len(doc_offsets) != len(doc_buffer)
-                    or any(type(offset) is not int or not 1 <= offset <= max(1, len(doc) - 1)
-                           for doc, offset in zip(doc_buffer, doc_offsets))):
-                raise ValueError("Invalid lossless packing buffer offsets in the checkpoint.")
-            doc_offsets = doc_offsets.copy()
+        doc_offsets = resume_state_dict.get("buffer_offsets")
+        if (not isinstance(doc_offsets, list) or len(doc_offsets) != len(doc_buffer)
+                or any(type(offset) is not int or not 1 <= offset <= max(1, len(doc) - 1)
+                       for doc, offset in zip(doc_buffer, doc_offsets))):
+            raise ValueError("Invalid lossless packing buffer offsets in the checkpoint.")
+        doc_offsets = doc_offsets.copy()
     batches = _document_batches(
         split, cursor, tokenizer_batch_size, parquet_paths=parquet_paths, include_row_offset=True,
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
@@ -1062,18 +1043,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             return None
         return result[0] if validate_tokens(result[0], ref) else None
 
-    # Legacy v2 states lack the accepted count for their partial first epoch.
-    # Keep their previous resume behavior until the next complete read epoch.
     read_epoch = epoch_progress["epoch"] if epoch_progress is not None else None
     accepted_in_epoch = epoch_progress["accepted"] if epoch_progress is not None else 0
-    cursor_at_start = cursor is None or cursor == {"epoch": 1, "group_pos": rank, "row_pos": 0}
-    epoch_check_armed = (epoch_progress["complete_from_start"] if epoch_progress is not None
-                         else not exact_resume or cursor_at_start)
     pending_batch = None
     source_exhausted = False
 
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, epoch_check_armed, empty_rank, pending_batch
+        nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, empty_rank, pending_batch
         nonlocal source_exhausted
         if pending_batch is None:
             item = next(batches, None)
@@ -1107,7 +1083,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         elif epoch != read_epoch:
             if epoch < read_epoch:
                 raise ValueError("Dataloader read epoch moved backwards.")
-            if epoch_check_armed and accepted_in_epoch == 0:
+            if accepted_in_epoch == 0:
                 if bad_sample_policy == "skip" and world_size > 1:
                     empty_rank = True
                     pending_batch = (doc_batch, position)
@@ -1125,7 +1101,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 )
             read_epoch = epoch
             accepted_in_epoch = 0
-            epoch_check_armed = True
 
         if isinstance(position, dict) and "rejection" in position:
             rejected = position["rejection"]
@@ -1168,8 +1143,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             for tokens, ref in zip(token_lists, valid_refs):
                 if tokens is not None:
                     doc_buffer.append(prepare_document(tokens, ref))
-                    if lossless:
-                        doc_offsets.append(1)
+                    doc_offsets.append(1)
                     if _track_state:
                         doc_refs.append(ref)
                     accepted_in_epoch += 1
@@ -1204,7 +1178,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
     turn, arrivals = 0, []
     pending_tail = sum(len(doc) - offset for doc, offset in zip(doc_buffer, doc_offsets)
-                       if offset > 1) if lossless else 0
+                       if offset > 1)
     if fair and resume_state_dict:
         turn = resume_state_dict["packing_turn"]
         arrivals = list(resume_state_dict["packing_arrivals"])
@@ -1228,10 +1202,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 "bad_sample_stats": json.loads(json.dumps(bad_sample_stats)),
                 "empty_rank": empty_rank,
                 "read_epoch_progress": {"epoch": read_epoch, "accepted": accepted_in_epoch,
-                                        "complete_from_start": epoch_check_armed},
+                                        "complete_from_start": True},
             }
-            if lossless:
-                state_dict["buffer_offsets"] = doc_offsets.copy()
+            state_dict["buffer_offsets"] = doc_offsets.copy()
             if length_mix:
                 state_dict["length_mix_state"] = [balance, rows_seen]
             if fair:
@@ -1258,8 +1231,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             document_index = 0
             while pos < row_capacity:
                 remaining = row_capacity - pos
-                if (empty_rank or (source_exhausted and not doc_buffer)
-                        or (lossless and remaining < 2)):
+                if empty_rank or (source_exhausted and not doc_buffer) or remaining < 2:
                     break
                 # Ensure buffer has documents
                 while len(doc_buffer) < buffer_size and not source_exhausted:
@@ -1271,7 +1243,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if empty_rank or not doc_buffer:
                     continue
 
-                best_idx = 0 if lossless and pos == 0 else -1
+                best_idx = 0 if pos == 0 else -1
                 if length_mix and pos == 0:
                     # Two logical length buckets. Periodically serve the oldest entry
                     # even if its bucket is over quota, so neither bucket can starve.
@@ -1283,7 +1255,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if best_idx < 0:
                     best_len = 0
                     for i, doc in enumerate(doc_buffer):
-                        doc_len = len(doc) - doc_offsets[i] + 1 if lossless else len(doc)
+                        doc_len = len(doc) - doc_offsets[i] + 1
                         if context_overlap and doc_offsets[i] > 1:
                             doc_len += min(context_overlap, doc_offsets[i] - 1)
                         if doc_len <= remaining and doc_len > best_len:
@@ -1291,15 +1263,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                             best_len = doc_len
                             if fair or doc_len == remaining:
                                 break  # oldest fit, or first maximal fit
-                    if best_idx < 0 and not lossless:
-                        best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                 if best_idx < 0:
                     # No complete document fits. Keep the buffer for the next row.
                     break
                 doc = doc_buffer[best_idx]
                 ref = doc_refs[best_idx] if _track_state else None
                 original_length = len(doc)
-                offset = doc_offsets[best_idx] if lossless else 1
+                offset = doc_offsets[best_idx]
                 overlap = min(context_overlap, offset - 1)
                 next_offset = min(original_length, offset + remaining - 1 - overlap)
                 if fair:
@@ -1307,11 +1277,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     turn += 1
                 is_long = original_length > row_capacity
                 batch_metrics["long_chunks" if is_long else "short_chunks"] += 1
-                if lossless:
-                    # Sum only committed deltas across steps and ranks, including resumed tails.
-                    batch_metrics["pending_tail_delta"] += (original_length - next_offset if offset == 1
-                                                            else offset - next_offset)
-                if lossless and next_offset < original_length:
+                # Sum only committed deltas across steps and ranks, including resumed tails.
+                batch_metrics["pending_tail_delta"] += (original_length - next_offset if offset == 1
+                                                        else offset - next_offset)
+                if next_offset < original_length:
                     doc_offsets[best_idx] = next_offset
                     if fair:
                         # Give other documents a turn before resuming this tail.
@@ -1322,8 +1291,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         arrivals.append(turn)
                 else:
                     doc_buffer.pop(best_idx)
-                    if lossless:
-                        doc_offsets.pop(best_idx)
+                    doc_offsets.pop(best_idx)
                     if _track_state:
                         doc_refs.pop(best_idx)
                 batch_metrics["documents_packed"] += 1
@@ -1335,19 +1303,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         same_group_pairs += group == previous_group
                     previous_group = group
                 batch_metrics["continuation_chunks"] += offset > 1
-                if lossless:
-                    if offset != 1 or next_offset < original_length:
-                        doc = [bos_token, *doc[offset - overlap:next_offset]]
-                    cropped_tokens = 0
-                elif len(doc) > remaining:
-                    cropped_tokens = len(doc) - remaining
-                    batch_metrics["documents_cropped"] += 1
-                    batch_metrics["cropped_tokens"] += cropped_tokens
-                    if is_long:
-                        batch_metrics["long_cropped_tokens"] += cropped_tokens
-                    doc = doc[:remaining]
-                else:
-                    cropped_tokens = 0
+                if offset != 1 or next_offset < original_length:
+                    doc = [bos_token, *doc[offset - overlap:next_offset]]
                 if not doc:
                     raise ValueError("Tokenizer produced an empty document; packing cannot advance.")
                 fresh = len(doc) - 1 - overlap
@@ -1378,7 +1335,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         "original_tokens": original_length,
                         "placed_tokens": len(doc), "input_tokens": input_count,
                         "supervised_tokens": fresh,
-                        "cropped_tokens": cropped_tokens, "document_offset": offset,
+                        "cropped_tokens": 0, "document_offset": offset,
                     }
                     packed_entry.update(provenance_by_ref(ref))
                     if overlap:

@@ -47,7 +47,7 @@ def phase_multiplier(points, step, steps):
     raise ValueError("Invalid schedule")
 
 
-def validate_base_lr(args, steps, rates, *, legacy=False):
+def validate_base_lr(args, steps, rates):
     """Validate the discrete updates, including peaks between two optimizer steps."""
     import math
     from nanochat.training_routes.decay import base_lr_multiplier
@@ -63,7 +63,7 @@ def validate_base_lr(args, steps, rates, *, legacy=False):
         start = steps - round(args.warmdown_ratio * steps)
         indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
         scales = [base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
-                                     args.final_lr_frac, args.lr_decay, legacy=legacy)
+                                     args.final_lr_frac, args.lr_decay)
                   for i in indices if 0 <= i < steps]
     from nanochat.training_routes.decay import check_stage_lr
     active = [x for x in scales if x != 0]

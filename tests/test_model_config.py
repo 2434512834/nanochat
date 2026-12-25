@@ -30,17 +30,14 @@ def _save(directory, *, optimizer=None):
     return config, tokenizer
 
 
-def test_legacy_normalization_is_explicit_and_nonmutating():
+def test_legacy_config_rejection_is_nonmutating():
     metadata = {"model_config": {
         "sequence_len": 16, "vocab_size": 13000, "n_layer": 2, "n_head": 2, "n_embd": 32,
     }}
     before = json.dumps(metadata)
-    config = checkpoint_manager.model_config_from_checkpoint(metadata)
+    with pytest.raises(ValueError, match="incomplete model config binding"):
+        checkpoint_manager.model_config_from_checkpoint(metadata)
     assert json.dumps(metadata) == before
-    assert (config.window_pattern, config.n_kv_head, config.ffn_activation,
-            config.embedding_precision, config.compute_dtype, config.backout_mode) == (
-                "L", 2, "relu2", "A", None, "legacy",
-            )
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [
@@ -112,21 +109,31 @@ def test_envelope_detects_mismatches_during_selection_and_restore(tmp_path, tamp
         torch.save(envelope, model_path)
         metadata["checkpoint_manifest"]["files"][0] = checkpoint_manager._file_record(model_path)
     meta_path.write_text(json.dumps(metadata), encoding="utf-8")
-    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="binding differs"):
+    reason = "incomplete model config binding" if tamper == "no_metadata_binding" else "binding differs"
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=reason):
         checkpoint_manager.find_last_step(tmp_path)
-    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="binding differs"):
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=reason):
         checkpoint_manager.load_checkpoint_with_tokenizer(tmp_path, 1, "cpu")
-    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="binding differs"):
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=reason):
         checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu")
 
 
-def test_historical_v2_reconstructs_the_same_logits_and_reports_no_binding(tmp_path):
+def test_current_logits_roundtrip_and_unbound_v2_rejection(tmp_path):
     tokenizer = make_tokenizer()
     config = _config(tokenizer, n_kv_head=2, backout_mode="legacy")
     reference = GPT(config).eval()
     checkpoint_manager.save_checkpoint(
         tmp_path, 1, reference.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tokenizer,
     )
+    loaded, _, loaded_meta = checkpoint_manager.build_model(
+        tmp_path, 1, torch.device("cpu"), phase="eval", attention_backend="sdpa",
+        precision_policy=resolve_precision_policy("cpu", "float32"),
+    )
+    assert loaded_meta["model_config_verified"]
+    assert loaded.config == reference.config
+    reference.configure_attention_backend(torch.device("cpu"), "sdpa")
+    inputs = torch.tensor([[1, 3, 7, 12]])
+    torch.testing.assert_close(loaded(inputs), reference(inputs), rtol=0, atol=0)
     meta_path = tmp_path / "meta_000001.json"
     model_path = tmp_path / "model_000001.pt"
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -139,15 +146,8 @@ def test_historical_v2_reconstructs_the_same_logits_and_reports_no_binding(tmp_p
     torch.save(envelope, model_path)
     metadata["checkpoint_manifest"]["files"][0] = checkpoint_manager._file_record(model_path)
     meta_path.write_text(json.dumps(metadata), encoding="utf-8")
-    loaded, _, loaded_meta = checkpoint_manager.build_model(
-        tmp_path, 1, torch.device("cpu"), phase="eval", attention_backend="sdpa",
-        precision_policy=resolve_precision_policy("cpu", "float32"),
-    )
-    assert not loaded_meta["model_config_verified"]
-    assert loaded.config == reference.config
-    reference.configure_attention_backend(torch.device("cpu"), "sdpa")
-    inputs = torch.tensor([[1, 3, 7, 12]])
-    torch.testing.assert_close(loaded(inputs), reference(inputs), rtol=0, atol=0)
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="incomplete model config binding"):
+        checkpoint_manager.build_model(tmp_path, 1, torch.device("cpu"), phase="eval")
 
 
 def test_new_config_requires_all_fields_and_duplicate_json_keys_are_rejected(tmp_path):

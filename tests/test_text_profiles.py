@@ -23,12 +23,12 @@ def test_text_profile(profile, gated_streams, device):
                     compute_dtype="float32", experts=4, expert_top_k=2, shared_expert=True,
                     text_profile=profile, qwen_gated_streams=gated_streams, **({"n_layer": 4} | options))
     binding = bind_model_config(cfg)
-    if gated_streams:
-        assert "qwen_gated_streams" not in binding["model_config"]
-        legacy = {key: value for key, value in vars(cfg).items() if key != "qwen_gated_streams"}
-        assert parse_model_config({"model_config": legacy}, require_digest=True) == cfg
-    elif profile == "qwen4":
-        assert binding["model_config"]["qwen_gated_streams"] is False
+    if profile == "qwen4":
+        assert binding["model_config"]["qwen_gated_streams"] is gated_streams
+        incomplete = {**binding, "model_config": binding["model_config"].copy()}
+        del incomplete["model_config"]["qwen_gated_streams"]
+        with pytest.raises(ValueError, match="explicit qwen_gated_streams"):
+            parse_model_config(incomplete, require_digest=True)
     assert parse_model_config(binding, require_digest=True) == cfg
     with torch.device("meta"):
         model = GPT(cfg)

@@ -1,0 +1,248 @@
+{
+  "baseline": "658e86f",
+  "device": "NVIDIA A800 80GB PCIe",
+  "storage": {
+    "path": "/hy-tmp",
+    "initial_available_bytes": 35154255872,
+    "final_available_bytes": 35039031296,
+    "extra_required_gb": 0
+  },
+  "source": {
+    "url": "https://modelscope.cn/datasets/ZhipuAI/LongBench/summary",
+    "file": "/hy-tmp/datasets/LongBench/5afff9c4ce0cc52104d7eb8c5ea4888846931041/data.zip",
+    "bytes": 113932529,
+    "sha256": "cb45b11a4133c6bc1d6a44b0f8e701335ff1e543195db1103472e575857f7f64",
+    "use": "Evaluation backgrounds only, not an official LongBench score"
+  },
+  "regression": [
+    {"name":"probe_reg","passed":61},
+    {"name":"cvextra","passed":49}
+  ],
+  "diagnostics": {
+    "shortcut": {
+      "original": {
+        "memory_current": 1000,
+        "memory_previous": 1000,
+        "memory_other": 1000,
+        "grounding_original": 1000,
+        "grounding_revised": 1000,
+        "grounding_missing": 1000
+      },
+      "shuffled": {
+        "memory_current": 355,
+        "memory_previous": 331,
+        "memory_other": 335,
+        "grounding_original": 653,
+        "grounding_revised": 682,
+        "grounding_missing": 335
+      },
+      "total": {
+        "memory_current": 1000,
+        "memory_previous": 1000,
+        "memory_other": 1000,
+        "grounding_original": 1000,
+        "grounding_revised": 1000,
+        "grounding_missing": 1000
+      },
+      "sums": [
+        6000,
+        2691
+      ]
+    },
+    "boundary": {
+      "63": [
+        0,
+        0
+      ],
+      "64": [
+        0,
+        1
+      ],
+      "65": [
+        1,
+        1
+      ],
+      "127": [
+        1,
+        1
+      ],
+      "128": [
+        1,
+        2
+      ],
+      "129": [
+        2,
+        2
+      ],
+      "192": [
+        2,
+        3
+      ]
+    },
+    "data": {
+      "vocab": 32768,
+      "train": {
+        "n": 10000,
+        "repeats": 0,
+        "replacement_or_control": 0,
+        "empty_turn": 0,
+        "adjacent_equal": 16,
+        "odd_turns": 6750,
+        "long4096": 0,
+        "max_tokens": 290
+      },
+      "targets": {
+        "lccc": 10331,
+        "composition": 8793,
+        "composition_atomic": 7897,
+        "memory": 44000,
+        "grounding_original": 11000,
+        "grounding_revised": 11000,
+        "grounding_missing": 3000
+      },
+      "val": {
+        "n": 10000,
+        "repeats": 0,
+        "replacement_or_control": 0,
+        "empty_turn": 0,
+        "adjacent_equal": 2,
+        "odd_turns": 2887,
+        "long4096": 0,
+        "max_tokens": 316
+      },
+      "train_val_overlap": 0,
+      "passage_retrieval_zh": {
+        "n": 200,
+        "median": 5863,
+        "maximum": 8087,
+        "coverage": {
+          "2048": 200,
+          "4096": 200,
+          "8192": 0,
+          "12288": 0,
+          "32768": 0
+        }
+      },
+      "multifieldqa_zh": {
+        "n": 200,
+        "median": 5672,
+        "maximum": 13315,
+        "coverage": {
+          "2048": 189,
+          "4096": 128,
+          "8192": 54,
+          "12288": 5,
+          "32768": 0
+        }
+      },
+      "dureader": {
+        "n": 200,
+        "median": 12639,
+        "maximum": 22568,
+        "coverage": {
+          "2048": 200,
+          "4096": 200,
+          "8192": 187,
+          "12288": 111,
+          "32768": 0
+        }
+      },
+      "vcsum": {
+        "n": 200,
+        "median": 9731,
+        "maximum": 31140,
+        "coverage": {
+          "2048": 195,
+          "4096": 176,
+          "8192": 126,
+          "12288": 68,
+          "32768": 0
+        }
+      },
+      "lsht": {
+        "n": 200,
+        "median": 18482,
+        "maximum": 39415,
+        "coverage": {
+          "2048": 200,
+          "4096": 200,
+          "8192": 192,
+          "12288": 161,
+          "32768": 9
+        }
+      }
+    },
+    "cli": [
+      [
+        [
+          "--sft-dataset-path=a",
+          "--verifiable-task-dir=b"
+        ],
+        "chat_sft.py: error: --sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive"
+      ],
+      [
+        [
+          "--verifiable-task-dir=b",
+          "--reasoning-corpus=c"
+        ],
+        "chat_sft.py: error: --sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive"
+      ],
+      [
+        [
+          "--sft-dataset-path=a",
+          "--reasoning-corpus=c"
+        ],
+        "chat_sft.py: error: --sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive"
+      ],
+      [
+        [
+          "--sft-dataset-path=a",
+          "--verifiable-task-dir=b",
+          "--reasoning-corpus=c"
+        ],
+        "chat_sft.py: error: --sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive"
+      ],
+      [
+        [
+          "--sft-dataset-path=a",
+          "--loss-mode=token_weighted"
+        ],
+        "- rank 0: dataset: missing directory a"
+      ]
+    ]
+  },
+  "real_sft_guard": {
+    "command": "export CUDA_VISIBLE_DEVICES=\"\" NANOCHAT_DTYPE=float32 TORCHDYNAMO_DISABLE=1 NANOCHAT_BASE_DIR=$PWD/../wire3/run; python -m scripts.chat_sft --device-type=cpu --attention-backend=sdpa --model-tag=stage1 --model-step=1 --load-optimizer=0 --mmlu-epochs=0 --gsm8k-epochs=0 --chatcore-every=-1 --sft-dataset-path=$PWD/../wire3/data --loss-mode=token_weighted --num-iterations=1 --max-seq-len=64 --total-batch-size=64 --device-batch-size=1",
+    "exit": 2,
+    "error": "--loss-mode token_weighted requires --reasoning-corpus with explicit supervision regions"
+  },
+  "calibration": [
+    {"counts":{"composition":1001,"grounding_original":1408,"grounding_revised":1408,"lccc":1243,"composition_atomic":918,"grounding_missing":384,"memory":5632},"exposures":{"composition":128,"grounding_original":128,"grounding_revised":128,"lccc":128,"composition_atomic":128,"grounding_missing":128,"memory":128},"steps":112,"unique":896,"max_repetition":1,"max_share_error":0.3267109745348865},
+    {"counts":{"memory":1716,"grounding_missing":1536,"composition_atomic":1724,"grounding_original":1716,"composition":1734,"grounding_revised":1716,"lccc":1749},"exposures":{"memory":39,"grounding_missing":512,"composition_atomic":239,"grounding_original":156,"composition":219,"grounding_revised":156,"lccc":176},"steps":188,"unique":807,"max_repetition":4,"max_share_error":0.013683818494179267}
+  ],
+  "ablation": [
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"seed":41,"condition":"fixed","steps":300,"loss":[10.396369934082031,1.4902842044830322],"seconds":5.39,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":9600,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"answer":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"rewrite":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":0,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":1,"different_labels":48}},
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"seed":41,"condition":"shuffled","steps":300,"loss":[10.396369934082031,1.4823932647705078],"seconds":5.05,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":9600,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":25,"both":0,"changed":4,"different_labels":48},"answer":{"n":96,"correct":25,"both":0,"changed":4,"different_labels":48},"rewrite":{"n":96,"correct":26,"both":0,"changed":5,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":5,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":5,"different_labels":48}},
+    {"2048":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"seed":41,"condition":"uniform","steps":300,"loss":[10.399139404296875,1.4977964162826538],"seconds":5.05,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":2400,"verification":2400,"answer":4800,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":23,"both":0,"changed":3,"different_labels":48},"answer":{"n":96,"correct":24,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":24,"both":0,"changed":2,"different_labels":48},"reasoning":{"n":96,"correct":26,"both":13,"changed":0,"different_labels":0},"verification":{"n":96,"correct":48,"both":0,"changed":0,"different_labels":48}},
+    {"2048":[{"n":24,"correct":2,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"seed":41,"condition":"weighted","steps":300,"loss":[10.398361206054688,1.71702241897583],"seconds":4.99,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":2400,"verification":2400,"answer":4800,"format":0,"end":0,"tool_call":0},"mass":5520,"fixed":{"n":96,"correct":28,"both":1,"changed":2,"different_labels":48},"answer":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"rewrite":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"reasoning":{"n":96,"correct":26,"both":13,"changed":1,"different_labels":0},"verification":{"n":96,"correct":48,"both":0,"changed":0,"different_labels":48}},
+    {"2048":[{"n":24,"correct":1,"both":0,"changed":2,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":42,"condition":"fixed","steps":300,"loss":[10.3928804397583,1.627825379371643],"seconds":4.98,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":9600,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":21,"both":0,"changed":2,"different_labels":48},"answer":{"n":96,"correct":21,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":21,"both":0,"changed":2,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":2,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":1,"different_labels":48}},
+    {"2048":[{"n":24,"correct":0,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":2,"both":1,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":1,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":0,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":42,"condition":"shuffled","steps":300,"loss":[10.3928804397583,1.6876003742218018],"seconds":4.97,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":9600,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":20,"both":0,"changed":2,"different_labels":48},"answer":{"n":96,"correct":19,"both":0,"changed":3,"different_labels":48},"rewrite":{"n":96,"correct":19,"both":0,"changed":3,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":3,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":2,"different_labels":48}},
+    {"2048":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":42,"condition":"uniform","steps":300,"loss":[10.398965835571289,1.3902329206466675],"seconds":4.99,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":2400,"verification":2400,"answer":4800,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":24,"both":0,"changed":1,"different_labels":48},"answer":{"n":96,"correct":25,"both":0,"changed":0,"different_labels":48},"rewrite":{"n":96,"correct":25,"both":0,"changed":0,"different_labels":48},"reasoning":{"n":96,"correct":26,"both":13,"changed":0,"different_labels":0},"verification":{"n":96,"correct":48,"both":0,"changed":0,"different_labels":48}},
+    {"2048":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":2,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":42,"condition":"weighted","steps":300,"loss":[10.394514083862305,1.7146010398864746],"seconds":4.95,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":2400,"verification":2400,"answer":4800,"format":0,"end":0,"tool_call":0},"mass":5520,"fixed":{"n":96,"correct":24,"both":0,"changed":2,"different_labels":48},"answer":{"n":96,"correct":26,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":26,"both":0,"changed":1,"different_labels":48},"reasoning":{"n":96,"correct":25,"both":12,"changed":3,"different_labels":0},"verification":{"n":96,"correct":48,"both":0,"changed":0,"different_labels":48}},
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"fixed","steps":300,"loss":[10.399933815002441,2.013339042663574],"seconds":4.99,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":9600,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"answer":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"rewrite":{"n":96,"correct":27,"both":0,"changed":0,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":0,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":1,"different_labels":48}},
+    {"2048":[{"n":24,"correct":5,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":6,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"shuffled","steps":300,"loss":[10.399933815002441,1.607971429824829],"seconds":4.98,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":9600,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":19,"both":0,"changed":1,"different_labels":48},"answer":{"n":96,"correct":18,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":18,"both":0,"changed":2,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":1,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":0,"different_labels":48}},
+    {"2048":[{"n":24,"correct":4,"both":0,"changed":2,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"uniform","steps":300,"loss":[10.392240524291992,1.4352997541427612],"seconds":5.01,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":2400,"verification":2400,"answer":4800,"format":0,"end":0,"tool_call":0},"mass":9600,"fixed":{"n":96,"correct":21,"both":0,"changed":3,"different_labels":48},"answer":{"n":96,"correct":21,"both":0,"changed":3,"different_labels":48},"rewrite":{"n":96,"correct":21,"both":0,"changed":3,"different_labels":48},"reasoning":{"n":96,"correct":38,"both":19,"changed":0,"different_labels":0},"verification":{"n":96,"correct":48,"both":0,"changed":0,"different_labels":48}},
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":2,"different_labels":12},{"n":24,"correct":7,"both":2,"changed":2,"different_labels":12},{"n":24,"correct":6,"both":1,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":5,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"weighted","steps":300,"loss":[10.396638870239258,1.6089913845062256],"seconds":5.01,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":2400,"verification":2400,"answer":4800,"format":0,"end":0,"tool_call":0},"mass":5520,"fixed":{"n":96,"correct":21,"both":1,"changed":2,"different_labels":48},"answer":{"n":96,"correct":21,"both":1,"changed":4,"different_labels":48},"rewrite":{"n":96,"correct":22,"both":1,"changed":4,"different_labels":48},"reasoning":{"n":96,"correct":33,"both":14,"changed":7,"different_labels":0},"verification":{"n":96,"correct":48,"both":0,"changed":0,"different_labels":48}}
+  ],
+  "distance": [
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":2,"different_labels":12}],"12288":[{"n":24,"correct":5,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"seed":41,"condition":"shuffled","steps":900,"loss":[10.396369934082031,1.1144979000091553],"seconds":16.05,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":28800,"format":0,"end":0,"tool_call":0},"mass":28800,"answer":{"n":96,"correct":32,"both":1,"changed":7,"different_labels":48},"rewrite":{"n":96,"correct":32,"both":1,"changed":7,"different_labels":48},"fixed":{"n":96,"correct":32,"both":2,"changed":7,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":7,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":1,"different_labels":48}},
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":3,"different_labels":12},{"n":24,"correct":6,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":7,"both":1,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12}],"12288":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"seed":41,"condition":"local","steps":100,"targets":800,"input_tokens":1638400,"answer":{"n":96,"correct":34,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":34,"both":0,"changed":2,"different_labels":48}},
+    {"2048":[{"n":24,"correct":5,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":8,"both":1,"changed":2,"different_labels":12},{"n":24,"correct":5,"both":0,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12}],"seed":41,"condition":"distant","steps":100,"targets":800,"input_tokens":1638400,"answer":{"n":96,"correct":35,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":35,"both":0,"changed":2,"different_labels":48}},
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":2,"different_labels":12},{"n":24,"correct":5,"both":1,"changed":2,"different_labels":12},{"n":24,"correct":5,"both":1,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":2,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":42,"condition":"shuffled","steps":900,"loss":[10.3928804397583,1.1849470138549805],"seconds":14.93,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":28800,"format":0,"end":0,"tool_call":0},"mass":28800,"answer":{"n":96,"correct":27,"both":0,"changed":7,"different_labels":48},"rewrite":{"n":96,"correct":27,"both":0,"changed":6,"different_labels":48},"fixed":{"n":96,"correct":32,"both":0,"changed":6,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":5,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":4,"different_labels":48}},
+    {"2048":[{"n":24,"correct":2,"both":0,"changed":7,"different_labels":12},{"n":24,"correct":6,"both":0,"changed":5,"different_labels":12},{"n":24,"correct":14,"both":4,"changed":6,"different_labels":12}],"8192":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12}],"12288":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"seed":42,"condition":"local","steps":100,"targets":800,"input_tokens":1638400,"answer":{"n":96,"correct":28,"both":0,"changed":3,"different_labels":48},"rewrite":{"n":96,"correct":28,"both":0,"changed":3,"different_labels":48}},
+    {"2048":[{"n":24,"correct":1,"both":0,"changed":6,"different_labels":12},{"n":24,"correct":6,"both":0,"changed":4,"different_labels":12},{"n":24,"correct":9,"both":2,"changed":3,"different_labels":12}],"8192":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":1,"different_labels":12}],"seed":42,"condition":"distant","steps":100,"targets":800,"input_tokens":1638400,"answer":{"n":96,"correct":26,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":26,"both":0,"changed":2,"different_labels":48}},
+    {"2048":[{"n":24,"correct":4,"both":0,"changed":2,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12}],"8192":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"shuffled","steps":900,"loss":[10.399933815002441,1.4500367641448975],"seconds":15.01,"counts":{"ignore":0,"general":0,"plan":0,"reasoning":0,"verification":0,"answer":28800,"format":0,"end":0,"tool_call":0},"mass":28800,"answer":{"n":96,"correct":26,"both":0,"changed":5,"different_labels":48},"rewrite":{"n":96,"correct":26,"both":0,"changed":4,"different_labels":48},"fixed":{"n":96,"correct":26,"both":0,"changed":4,"different_labels":48},"reasoning":{"n":96,"correct":0,"both":0,"changed":5,"different_labels":0},"verification":{"n":96,"correct":0,"both":0,"changed":1,"different_labels":48}},
+    {"2048":[{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":1,"different_labels":12},{"n":24,"correct":4,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":1,"different_labels":12}],"12288":[{"n":24,"correct":0,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":0,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":0,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"local","steps":100,"targets":800,"input_tokens":1638400,"answer":{"n":96,"correct":24,"both":0,"changed":4,"different_labels":48},"rewrite":{"n":96,"correct":25,"both":0,"changed":4,"different_labels":48}},
+    {"2048":[{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":3,"both":0,"changed":0,"different_labels":12}],"8192":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"12288":[{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12},{"n":24,"correct":1,"both":0,"changed":0,"different_labels":12}],"seed":43,"condition":"distant","steps":100,"targets":800,"input_tokens":1638400,"answer":{"n":96,"correct":25,"both":0,"changed":2,"different_labels":48},"rewrite":{"n":96,"correct":25,"both":0,"changed":2,"different_labels":48}}
+  ]
+}

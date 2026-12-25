@@ -99,7 +99,6 @@ def main(argv=None):
     parser.add_argument("--overwrite", action="store_true",
                         help="Explicitly replace an existing evaluation report")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"), default=None)
-    parser.add_argument("--allow-unverified-tokenizer", action="store_true")
     parser.add_argument("--history", choices=("self", "gold"), default="self")
     parser.add_argument("--compare-with", type=Path,
                         help="Earlier item-level report under the identical protocol")
@@ -175,8 +174,7 @@ def main(argv=None):
         model = tokenizer = meta = context_policy = None
         local_error = None
         try:
-            options = dict(attention_backend=args.attention_backend,
-                           allow_unverified_tokenizer=args.allow_unverified_tokenizer)
+            options = dict(attention_backend=args.attention_backend)
             if args.checkpoint_dir:
                 model, tokenizer, meta = build_model(args.checkpoint_dir, args.step, device, "eval", **options)
             else:

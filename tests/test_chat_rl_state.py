@@ -59,6 +59,7 @@ def test_resume_state_rejects_counter_cursor_and_rank_mismatch():
     for change, message in (
         ({"attempt_step": 1}, "counters"),
         ({"successful_update_step": 4}, "counters"),
+        ({"eval_fingerprint_lineage_verified": False}, "lineage"),
         ({"data_fingerprint": "changed"}, "fingerprint"),
     ):
         with pytest.raises(ValueError, match=message):

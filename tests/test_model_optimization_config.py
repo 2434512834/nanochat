@@ -29,25 +29,14 @@ def test_meta_single_init_overwrites_every_storage(activation):
         assert torch.isfinite(value).all(), name
 
 
-def test_legacy_b_roundtrip_preserves_fp32_moments():
+def test_legacy_b_rejected_on_import_and_export():
     from nanochat.model_config import parse_model_config, bind_model_config
     cfg = GPTConfig(sequence_len=8, vocab_size=64, n_layer=2, n_head=1, n_kv_head=1,
                     n_embd=32, embedding_precision="B", compute_dtype="bfloat16")
-    old = parse_model_config({"model_config": asdict(cfg)})
-    document = bind_model_config(old)
-    restored = parse_model_config(document, require_digest=True)
-    assert bind_model_config(restored) == document
-    model = GPT(restored)
-    model.init_weights()
-    weight = model.transformer.wte.weight
-    assert weight.dtype == torch.bfloat16
-    opt = model.setup_optimizer()
-    assert opt.param_groups[1]["state_dtype"] == "float32"
-    opt.state[weight].update(step=1, exp_avg=torch.ones_like(weight, dtype=torch.float32),
-                             exp_avg_sq=torch.ones_like(weight, dtype=torch.float32))
-    resumed = model.setup_optimizer()
-    resumed.load_state_dict(opt.state_dict())
-    assert resumed.state[weight]["exp_avg"].dtype == torch.float32
+    with pytest.raises(ValueError, match="embedding_precision"):
+        parse_model_config({"model_config": asdict(cfg)})
+    with pytest.raises(ValueError, match="embedding_precision"):
+        bind_model_config(cfg)
 
 
 def test_embedding_precision_defaults_to_a_and_rejects_b():
@@ -126,7 +115,7 @@ def test_single_layer_disables_backout_and_zero_adamw_decay_is_explicit():
         assert group["weight_decay"] == (0.0 if group["kind"] == "adamw" else 0.1)
 
 
-@pytest.mark.parametrize("activation", ["legacy-relu2", "swiglu"])
+@pytest.mark.parametrize("activation", ["relu2", "swiglu"])
 def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch, activation):
     monkeypatch.setattr(gpt_module, "COMPUTE_DTYPE", torch.float32)
     tokenizer = make_tokenizer()
@@ -147,8 +136,6 @@ def test_ffn_window_and_precision_roundtrip_across_stages(tmp_path, monkeypatch,
     for stage in ("base", "sft", "rl"):
         directory = tmp_path / stage
         model_config = asdict(model.config)
-        if activation == "legacy-relu2":
-            del model_config["ffn_activation"]
         save_checkpoint(directory, 1, model.state_dict(), None, {
             "model_config": model_config,
             "context_policy": {"train_context_len": 8, "validated_context_len": None},

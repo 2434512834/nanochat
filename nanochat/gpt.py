@@ -219,8 +219,7 @@ class GPT(ModelStats, nn.Module):
             self.backout_layer = (config.n_layer - 1) // 2 if config.n_layer > 1 else None
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1), requires_grad=self.backout_layer is not None)
         if config.text_profile == "qwen4":
-            # These nanochat-only parameters remain in older checkpoint layouts,
-            # but must not participate in the Qwen4 text computation graph.
+            # Qwen4 excludes the native residual and smear parameters from the graph.
             self.resid_lambdas.requires_grad_(False)
             self.x0_lambdas.requires_grad_(False)
             self.smear_gate.requires_grad_(False)
@@ -535,7 +534,7 @@ class GPT(ModelStats, nn.Module):
             # AdamW groups (embeddings, lm_head, scalars)
             dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.001,
-                 state_dtype='float32' if self.config.embedding_precision == 'B' else 'param'),
+                 state_dtype='param'),
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             # Preserve the reference peak (scalar_lr=0.5 -> 0.2), while

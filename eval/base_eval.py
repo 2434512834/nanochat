@@ -209,7 +209,6 @@ def main():
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
     parser.add_argument('--source', choices=('base', 'cpt'), default='base')
     parser.add_argument('--step', type=int, default=None, help='Model step to load (default = last)')
-    parser.add_argument('--allow-unverified-tokenizer', action='store_true', help='Allow a legacy checkpoint with no verified tokenizer binding')
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
@@ -267,7 +266,6 @@ def main():
     model, tokenizer, meta = load_model(
         args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
         attention_backend=args.attention_backend,
-        allow_unverified_tokenizer=args.allow_unverified_tokenizer,
     )
     sequence_len = meta["model_config"]["sequence_len"]
     if args.independent_documents is None:

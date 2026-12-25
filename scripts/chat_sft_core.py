@@ -16,11 +16,10 @@ import random
 import numpy as np
 import torch
 
-from nanochat.chat_protocol import UnsupportedChatFieldError
+from nanochat.chat_protocol import SFT_RESUME_VERSION, UnsupportedChatFieldError
 from nanochat.reasoning.protocol import REGION_IDS, REGION_SCHEMA_VERSION
 from nanochat.run_identity import record_run_event
 from nanochat.supervised_loss import valid_region_ids
-from nanochat.training_config import base_batch_lr_scale
 
 
 def capture_training_rng(device):
@@ -130,13 +129,10 @@ def resolve_sft_value(explicit_value, fallback, source, saved_resume_config=None
 
 
 def inherited_base_lr_scale(metadata):
-    """Find the effective Base batch correction, including pre-metadata checkpoints."""
-    scale = metadata.get("base_lr_scale")
-    if scale is None:
-        batch_size = metadata.get("training_schedule", {}).get("total_batch_size")
-        if batch_size is None:
-            batch_size = metadata.get("total_batch_size", metadata.get("user_config", {}).get("total_batch_size"))
-        scale = base_batch_lr_scale(batch_size) if type(batch_size) is int and batch_size > 0 else 1.0
+    """Use the recorded scale, or unit scale for a model-only source."""
+    if ("training_schedule" in metadata or "optimizer_group_initial_lrs" in metadata) and "base_lr_scale" not in metadata:
+        raise ValueError("Base checkpoint is missing base_lr_scale")
+    scale = metadata.get("base_lr_scale", 1.0)
     if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
         raise ValueError("Base checkpoint LR scale must be positive and finite")
     return scale
@@ -208,7 +204,7 @@ def split_task_holdout(task, *, max_holdout, fraction=0.05):
 
 
 def update_objective_ema(state, loss, beta):
-    """Count only observed objectives, including after a legacy checkpoint."""
+    """Count only observed objectives."""
     count = state.get("updates", 0) + 1
     value = beta * state.get("value", 0.0) + (1 - beta) * loss
     return {"updates": count, "value": value}, value / (1 - beta ** count)
@@ -320,7 +316,8 @@ def supervision_labels(source_info):
 def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
                              fp16, optimizer_groups, device=None):
     """Reject a resume that would replay a different stream or optimizer policy."""
-    if not isinstance(state, dict) or state.get("format_version") not in (2, 3):
+    if (not isinstance(state, dict) or type(state.get("format_version")) is not int
+            or state["format_version"] != SFT_RESUME_VERSION):
         raise ValueError("SFT checkpoint has no supported resumable training state")
     if state.get("step") != step:
         raise ValueError("SFT checkpoint step and loader state disagree")
@@ -342,18 +339,17 @@ def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
         )
     ) for item in rank_states):
         raise ValueError("SFT checkpoint has malformed per-rank loader states")
-    if state["format_version"] == 3:
-        if device is None:
-            raise ValueError("SFT v3 resume requires the current device for RNG validation")
-        if type(state.get("rng_lineage_verified")) is not bool:
-            raise ValueError("SFT v3 checkpoint is missing RNG lineage status")
-        for rank, item in enumerate(rank_states):
-            if item.get("rank") != rank:
-                raise ValueError(f"SFT v3 checkpoint has an invalid rank state at rank {rank}")
-            try:
-                _decode_training_rng(item.get("rng"), device)
-            except ValueError as error:
-                raise ValueError(f"SFT v3 checkpoint has invalid rank {rank} RNG state: {error}") from error
+    if device is None:
+        raise ValueError("SFT v3 resume requires the current device for RNG validation")
+    if state.get("rng_lineage_verified") is not True:
+        raise ValueError("SFT v3 checkpoint requires verified RNG lineage")
+    for rank, item in enumerate(rank_states):
+        if item.get("rank") != rank:
+            raise ValueError(f"SFT v3 checkpoint has an invalid rank state at rank {rank}")
+        try:
+            _decode_training_rng(item.get("rng"), device)
+        except ValueError as error:
+            raise ValueError(f"SFT v3 checkpoint has invalid rank {rank} RNG state: {error}") from error
     return rank_states
 
 
@@ -698,8 +694,6 @@ class ConversationPacker:
         }
 
     def load_state_dict(self, state):
-        if "packing_policy" not in state and self.packing_policy == "best_fit":
-            state = {**state, "packing_policy": "best_fit"}
         expected = self._packing_layout()
         if any(state.get(key) != value for key, value in expected.items()):
             raise ValueError("SFT packing state does not match this dataset or distributed layout")

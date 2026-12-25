@@ -292,9 +292,8 @@ def test_resume_replays_zero_target_batch_before_next_shuffled_epoch(tmp_path, m
     assert any(y == [[-1]] for _, y, _ in uninterrupted[2:])
     legacy_first = {key: value for key, value in uninterrupted[0][2].items()
                     if key != "read_epoch_progress"}
-    assert [batch[:2] for batch in read_batches(loader(legacy_first), 4)] == [
-        batch[:2] for batch in uninterrupted[:4]
-    ]
+    with pytest.raises(ValueError, match="read epoch progress"):
+        next(loader(legacy_first))
     for index, (_, _, state) in enumerate(uninterrupted[:8]):
         resumed = read_batches(loader(json.loads(json.dumps(state))), 4)
         assert [batch[:2] for batch in resumed] == [

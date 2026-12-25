@@ -166,7 +166,10 @@ def test_cold_real_update(tmp_path, monkeypatch):
     m = GPT(cfg)
     m.init_weights()
     src = tmp_path/"sft"
-    meta = dict(bind_model_config(cfg), sft_resume={"format_version":1})
+    from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
+    from nanochat.checkpoint_manager import tokenizer_sha256
+    meta = dict(bind_model_config(cfg), chat_protocol=chat_protocol_record(),
+                sft_resume={"format_version": 3, "chat_binding": chat_resume_binding(tokenizer_sha256(tok))})
     save_checkpoint(src,0,m.state_dict(),None,meta,tokenizer=tok)
     a,b = tmp_path/"a",tmp_path/"b"
     for p in (a,b):

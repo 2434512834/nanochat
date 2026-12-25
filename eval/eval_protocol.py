@@ -13,8 +13,7 @@ def renderer_record(*, tokenizer=None, plain_renderer=None):
                 "prompt_renderer_sha256": hashlib.sha256(inspect.getsource(plain_renderer).encode()).hexdigest()}
     return {"prompt_template": "nanochat.render_for_completion",
             "prompt_renderer_sha256": hashlib.sha256(Path(chat_protocol.__file__).read_bytes()).hexdigest(),
-            "chat_protocol": chat_protocol.chat_protocol_record(
-                getattr(tokenizer, "chat_protocol_version", chat_protocol.CHAT_PROTOCOL_VERSION))}
+            "chat_protocol": chat_protocol.chat_protocol_record()}
 
 
 def context_band(policy, request_tokens):

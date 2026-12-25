@@ -9,7 +9,8 @@ from nanochat.reasoning.protocol import (
 )
 
 CHAT_PROTOCOL_VERSION = 3
-_V2_SHA256 = "1fdcb4e6173ef820c8f8dc7cab488d6cba5d46a154fabb983e8945049064d7f3"
+SFT_RESUME_VERSION = 3
+RL_RESUME_VERSION = 3
 CHAT_ADMISSION_VERSION = 2
 _DESCRIPTOR = {
     "version": CHAT_PROTOCOL_VERSION,
@@ -40,56 +41,48 @@ UNSUPPORTED_CONVERSATION_FIELDS = ("reasoning_content", "reasoning", "thinking",
 UNSUPPORTED_CHAT_ROLES = frozenset(("tool", "developer", "function"))
 
 
-def chat_protocol_record(version=CHAT_PROTOCOL_VERSION):
-    if type(version) is not int or version not in (2, CHAT_PROTOCOL_VERSION):
-        raise ValueError("Unsupported chat protocol version")
-    if version == 2:
-        return {"version": 2, "protocol_sha256": _V2_SHA256}
+def chat_protocol_record():
     return {"version": CHAT_PROTOCOL_VERSION, "protocol_sha256": _PROTOCOL_SHA256}
 
 
-def chat_resume_binding(tokenizer_sha256, *, version=CHAT_PROTOCOL_VERSION):
-    return {"protocol": chat_protocol_record(version), "admission_version": CHAT_ADMISSION_VERSION,
+def chat_resume_binding(tokenizer_sha256):
+    return {"protocol": chat_protocol_record(), "admission_version": CHAT_ADMISSION_VERSION,
             "tokenizer_sha256": tokenizer_sha256}
 
 
 def checkpoint_chat_protocol(metadata):
-    """Return the verified recorded protocol, or None for a historical checkpoint."""
+    """Return the verified protocol when the checkpoint contains chat data."""
     present = "chat_protocol" in metadata
     record = metadata.get("chat_protocol")
     if present and (not isinstance(record, dict) or type(record.get("version")) is not int
-                    or record["version"] not in (2, CHAT_PROTOCOL_VERSION)
-                    or record != chat_protocol_record(record["version"])):
+                    or record != chat_protocol_record()):
         raise ValueError("Checkpoint chat protocol does not match the active chat protocol")
     for name in ("sft_resume", "rl_resume"):
         state = metadata.get(name)
         if not isinstance(state, dict):
-            if present and name in metadata:
+            if name in metadata:
                 raise ValueError(f"Checkpoint {name} has a malformed chat training state")
             continue
-        has_binding = "chat_binding" in state
-        if present != has_binding:
+        if not present or "chat_binding" not in state:
             raise ValueError(f"Checkpoint {name} has an incomplete chat protocol binding")
-        if has_binding:
-            tokenizer = metadata.get("tokenizer")
-            if not isinstance(tokenizer, dict) or not isinstance(tokenizer.get("sha256"), str):
-                raise ValueError(f"Checkpoint {name} has no bound tokenizer for its chat protocol")
-            verify_training_chat_binding(state.get("chat_binding"), tokenizer["sha256"], version=record["version"])
-    return record if present else None
+        tokenizer = metadata.get("tokenizer")
+        if not isinstance(tokenizer, dict) or not isinstance(tokenizer.get("sha256"), str):
+            raise ValueError(f"Checkpoint {name} has no bound tokenizer for its chat protocol")
+        verify_training_chat_binding(state["chat_binding"], tokenizer["sha256"])
+    return record
 
 
-def verify_training_chat_binding(binding, tokenizer_sha256, *, version=CHAT_PROTOCOL_VERSION):
+def verify_training_chat_binding(binding, tokenizer_sha256):
     nested = binding.get("protocol") if isinstance(binding, dict) else None
     if (not isinstance(nested, dict) or type(nested.get("version")) is not int
             or type(binding.get("admission_version")) is not int
-            or binding != chat_resume_binding(tokenizer_sha256, version=version)):
+            or binding != chat_resume_binding(tokenizer_sha256)):
         raise ValueError("Checkpoint chat encoder, message admission policy or tokenizer differs from this run")
 
 
 def require_training_chat_binding(metadata, resume_key, tokenizer_sha256):
     if checkpoint_chat_protocol(metadata) is None:
-        raise ValueError("Checkpoint has no historical chat protocol binding for exact resume. "
-                         "Resume with the original training code and environment.")
+        raise ValueError("Checkpoint has no chat protocol binding for exact resume.")
     state = metadata.get(resume_key)
     if not isinstance(state, dict):
         raise ValueError(f"Checkpoint is missing {resume_key} chat training state")
@@ -199,14 +192,13 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
     # now we can tokenize the conversation
     add_tokens(bos)
     version = getattr(tokenizer, "chat_protocol_version", CHAT_PROTOCOL_VERSION)
-    if version not in (2, CHAT_PROTOCOL_VERSION):
+    if version != CHAT_PROTOCOL_VERSION:
         raise ValueError("Unsupported chat protocol version")
-    if version == CHAT_PROTOCOL_VERSION:
-        # Ordinary BPE text cannot emit control IDs, even for literal marker strings.
-        for text in system_parts:
-            add_tokens([user_start, user_start])
-            add_tokens(tokenizer.encode(text))
-            add_tokens([user_end, user_end])
+    # Ordinary BPE text cannot emit control IDs, even for literal marker strings.
+    for text in system_parts:
+        add_tokens([user_start, user_start])
+        add_tokens(tokenizer.encode(text))
+        add_tokens([user_end, user_end])
     for i, message in enumerate(messages):
 
         # some sanity checking here around assumptions, to prevent footguns
@@ -220,8 +212,6 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
         if message["role"] == "user":
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("User messages must contain nonempty text")
-            if version == 2 and i == 0 and system_parts:
-                content = "\n\n".join([*system_parts, content])
             value_ids = tokenizer.encode(content)
             add_tokens(user_start)
             add_tokens(value_ids)

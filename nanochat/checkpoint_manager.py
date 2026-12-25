@@ -22,13 +22,12 @@ import torch.distributed as dist
 from filelock import FileLock
 
 from nanochat.common import apply_precision_policy, get_base_dir, resolve_precision_policy
-from nanochat.dataset import BASE_VALIDATION_PROTOCOL, LEGACY_BASE_VALIDATION_PROTOCOLS
 from nanochat.disk_preflight import check_free_space
 from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
-    RustBPETokenizer, UnapprovedTokenizerPattern, get_tokenizer, read_tokenizer_snapshot,
+    RustBPETokenizer, SPLIT_PATTERN, read_tokenizer_snapshot,
 )
 from nanochat.common import setup_default_logging
 
@@ -43,8 +42,6 @@ CHECKPOINT_FAMILIES = {
     "rlvr": "rlvr_checkpoints",
 }
 _CHECKPOINT_FAMILIES = set(CHECKPOINT_FAMILIES.values())
-_FORMAT_FIELDS = {"checkpoint_format_version", "checkpoint_id", "tokenizer", "optimizer_ranks", "checkpoint_manifest"}
-_MODEL_ENVELOPE_FIELDS = {"checkpoint_format_version", "tokenizer_sha256", "model_state_dict", "model_config_sha256"}
 
 
 class CheckpointError(ValueError):
@@ -59,23 +56,21 @@ def log0(message):
     if int(os.environ.get('RANK', 0)) == 0:
         logger.info(message)
 
+
 def model_config_from_checkpoint(meta_data):
-    """Restore the saved architecture, including defaults for older checkpoints."""
+    """Require the exact architecture and digest emitted by the writer."""
     return parse_model_config(meta_data, require_digest=True)
 
-def _patch_missing_keys(model_data, model_config, device):
-    """Add default values for new parameters that may be missing in old checkpoints."""
-    if model_config.text_profile == "plain":
-        return
-    n_layer = model_config.n_layer
-    # resid_lambdas defaults to 1.0 (identity scaling)
-    if "resid_lambdas" not in model_data:
-        model_data["resid_lambdas"] = torch.ones(n_layer, device=device)
-        log0(f"Patching missing resid_lambdas in model data to 1.0")
-    # x0_lambdas defaults to 0.0 (disabled)
-    if "x0_lambdas" not in model_data:
-        model_data["x0_lambdas"] = torch.zeros(n_layer, device=device)
-        log0(f"Patching missing x0_lambdas in model data to 0.0")
+
+def _validate_chat_state(metadata):
+    from nanochat.chat_protocol import checkpoint_chat_protocol, SFT_RESUME_VERSION, RL_RESUME_VERSION
+    checkpoint_chat_protocol(metadata)
+    for key, expected in (("sft_resume", SFT_RESUME_VERSION), ("rl_resume", RL_RESUME_VERSION)):
+        if key in metadata:
+            version = metadata[key].get("format_version")
+            if type(version) is not int or version != expected:
+                raise ValueError(f"Unsupported {key} format version {version!r}, expected {expected}")
+
 
 @lru_cache(maxsize=8)
 def tokenizer_sha256(tokenizer):
@@ -136,8 +131,6 @@ def _manifest_schema(directory, step, metadata):
 
 def _verify_manifest_files(directory, step, metadata, *, optimizer_ranks=()):
     """Verify the files needed for model use or exact training resume."""
-    if metadata.get("checkpoint_format_version") != 2:
-        return
     records = _manifest_schema(directory, step, metadata)
     names = _checkpoint_filenames(step, optimizer_ranks)
     for name in names:
@@ -244,6 +237,8 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
     tokenizer_dir.mkdir(exist_ok=True)
     _check_tokenizer_directory(directory, step)
     snapshot_path = tokenizer_dir / f"{digest}.json"
+    if tokenizer.enc._pat_str != SPLIT_PATTERN:
+        raise ValueError("Unapproved tokenizer split pattern for checkpoint")
     snapshot = tokenizer.to_snapshot_bytes()
     if snapshot_path.is_symlink():
         raise _checkpoint_error(directory, step, f"tokenizer snapshot symbolic link is not allowed: {snapshot_path}")
@@ -279,6 +274,7 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
         "checkpoint_manifest": manifest,
         "checkpoint_saved_wall_time": time.time(),
     }
+    _validate_chat_state(metadata)
     _save_bytes(stage / meta_name, json.dumps(metadata, indent=2).encode("utf-8"))
     for filename in filenames:
         os.replace(stage / filename, directory / filename)
@@ -330,7 +326,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
             if type(step) is not int or step != primary_step:
                 raise ValueError("checkpoint step differs across ranks")
             if not tokenizer_verified:
-                raise ValueError("cannot save a verified binding with an unverified legacy tokenizer")
+                raise ValueError("cannot save a verified binding with an unverified tokenizer")
             if actual_rank == 0 and not isinstance(model_data, dict):
                 raise ValueError("model state must be a dictionary")
             if optimizer_data is not None and not isinstance(optimizer_data, dict):
@@ -364,7 +360,9 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
 
         shard_error = None
         try:
-            model_binding = bind_model_config(model_config_from_checkpoint(meta_data))
+            model_binding = bind_model_config(parse_model_config(
+                meta_data, require_digest=bool(MODEL_CONFIG_BINDING_FIELDS.intersection(meta_data)),
+            ))
             _check_vocab_size(directory, step, meta_data, tokenizer)
             digest = tokenizer_sha256(tokenizer)
             if optimizer_data is not None:
@@ -435,40 +433,29 @@ def _read_metadata(directory, step):
         raise _checkpoint_error(directory, step, f"cannot read checkpoint metadata: {error}") from error
     if not isinstance(metadata, dict):
         raise _checkpoint_error(directory, step, "metadata must be a JSON object")
-    from nanochat.chat_protocol import checkpoint_chat_protocol
+    version = metadata.get("checkpoint_format_version")
+    if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint {directory} step {step}: unsupported checkpoint metadata version {version!r}. "
+            f"Expected version {CHECKPOINT_FORMAT_VERSION}."
+        )
     try:
-        checkpoint_chat_protocol(metadata)
+        _validate_chat_state(metadata)
     except ValueError as error:
-        raise _checkpoint_error(directory, step, str(error)) from error
-    if _FORMAT_FIELDS.intersection(metadata):
-        version = metadata.get("checkpoint_format_version")
-        if type(version) is int and version not in {1, 2}:
-            raise CheckpointCompatibilityError(
-                f"Checkpoint {directory} step {step}: unsupported checkpoint metadata version {version!r}"
-            )
-        if type(version) is not int:
-            raise _checkpoint_error(directory, step, f"missing or invalid checkpoint metadata version {version!r}")
-        checkpoint_id = metadata.get("checkpoint_id")
-        if not isinstance(checkpoint_id, str) or not re.fullmatch(r"[0-9a-f]{32}", checkpoint_id):
-            raise _checkpoint_error(directory, step, "invalid checkpoint ID")
-        if type(metadata.get("step")) is not int or metadata["step"] != step:
-            raise _checkpoint_error(directory, step, "metadata step does not match the requested step")
-        ranks = metadata.get("optimizer_ranks")
-        if not isinstance(ranks, list) or any(type(rank) is not int for rank in ranks) or ranks != list(range(len(ranks))):
-            raise _checkpoint_error(directory, step, "invalid optimizer rank list")
-        if version == 2:
-            _manifest_schema(directory, step, metadata)
-        elif "checkpoint_manifest" in metadata:
-            raise _checkpoint_error(directory, step, "v1 checkpoint cannot contain a v2 manifest")
-    if MODEL_CONFIG_BINDING_FIELDS.intersection(metadata):
-        try:
-            if "checkpoint_format_version" not in metadata:
-                raise ValueError("model config binding requires versioned weights")
-            model_config_from_checkpoint(metadata)
-        except ValueError as error:
-            raise CheckpointCompatibilityError(
-                f"Checkpoint {directory} step {step}: {error}"
-            ) from error
+        raise CheckpointCompatibilityError(f"Checkpoint {directory} step {step}: {error}") from error
+    checkpoint_id = metadata.get("checkpoint_id")
+    if not isinstance(checkpoint_id, str) or not re.fullmatch(r"[0-9a-f]{32}", checkpoint_id):
+        raise _checkpoint_error(directory, step, "invalid checkpoint ID")
+    if type(metadata.get("step")) is not int or metadata["step"] != step:
+        raise _checkpoint_error(directory, step, "metadata step does not match the requested step")
+    ranks = metadata.get("optimizer_ranks")
+    if not isinstance(ranks, list) or any(type(rank) is not int for rank in ranks) or ranks != list(range(len(ranks))):
+        raise _checkpoint_error(directory, step, "invalid optimizer rank list")
+    _manifest_schema(directory, step, metadata)
+    try:
+        model_config_from_checkpoint(metadata)
+    except ValueError as error:
+        raise CheckpointCompatibilityError(f"Checkpoint {directory} step {step}: {error}") from error
     return metadata
 
 
@@ -480,32 +467,26 @@ def _read_torch(path, device, directory, step, *, mmap=False):
         raise _checkpoint_error(directory, step, f"cannot load {path.name}: {error}") from error
 
 
-def _verify_model_config_envelope(directory, step, metadata, model_data):
+def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True):
+    """Map the archive for selection, or materialize the same verified weights for loading."""
+    model_data = _read_torch(directory / f"model_{step:06d}.pt", device, directory, step, mmap=mmap)
+    if not isinstance(model_data, dict):
+        raise _checkpoint_error(directory, step, "model file must contain a state dict")
     field = "model_config_sha256"
-    if field not in model_data and field not in metadata:
-        return False
     actual = model_data.get(field)
     if not isinstance(actual, str) or actual != metadata.get(field):
         raise CheckpointCompatibilityError(
             f"Checkpoint {directory} step {step}: model config SHA-256 binding differs between weights and metadata"
         )
-    return True
-
-
-def _verify_v2_model_config_envelope(directory, step, metadata):
-    # Only the envelope is needed during candidate selection and separate
-    # optimizer loads. Map its archive without materializing model tensors.
-    model_data = _read_torch(directory / f"model_{step:06d}.pt", "cpu", directory, step, mmap=True)
-    if not isinstance(model_data, dict):
-        raise _checkpoint_error(directory, step, "model file must contain a state dict")
-    _verify_model_config_envelope(directory, step, metadata, model_data)
-    if (model_data.get("checkpoint_format_version") != 2
+    if (type(model_data.get("checkpoint_format_version")) is not int
+            or model_data["checkpoint_format_version"] != CHECKPOINT_FORMAT_VERSION
             or model_data.get("checkpoint_id") != metadata["checkpoint_id"]
             or not isinstance(model_data.get("model_state_dict"), dict)):
         raise _checkpoint_error(directory, step, "model weights do not match the checkpoint metadata")
     binding = metadata.get("tokenizer")
     if not isinstance(binding, dict) or model_data.get("tokenizer_sha256") != binding.get("sha256"):
-        raise _checkpoint_error(directory, step, "model tokenizer SHA-256 binding differs between weights and metadata")
+        raise _checkpoint_error(directory, step, "model tokenizer SHA-256 mismatch between weights and metadata")
+    return model_data["model_state_dict"]
 
 
 def _verify_bound_tokenizer_snapshot(directory, step, binding):
@@ -528,72 +509,28 @@ def _verify_bound_tokenizer_snapshot(directory, step, binding):
     return snapshot, versions
 
 
-def _load_bound_tokenizer(directory, step, snapshot, versions, *, expected_vocab_size,
-                          allow_legacy_pattern=False):
+def _load_bound_tokenizer(directory, step, snapshot, versions, *, expected_vocab_size):
     try:
         return RustBPETokenizer.from_snapshot_bytes(
             snapshot, versions=versions, expected_vocab_size=expected_vocab_size,
-            allow_legacy_pattern=allow_legacy_pattern,
         )
-    except UnapprovedTokenizerPattern:
-        raise
     except (TypeError, ValueError) as error:
         raise _checkpoint_error(directory, step, f"invalid tokenizer snapshot: {error}") from error
 
 
-def _load_legacy_tokenizer(directory, step, meta_data, allow_unverified_tokenizer, *, tokenizer_dir=None,
-                           trust_local_pickle=False, tokenizer_sha=None):
-    dataloader = meta_data.get("dataloader")
-    has_digest = isinstance(dataloader, dict) and "tokenizer_sha256" in dataloader
-    if not has_digest and not allow_unverified_tokenizer:
-        raise _checkpoint_error(
-            directory, step,
-            "legacy checkpoint has no tokenizer fingerprint. For inference or evaluation with the original "
-            "tokenizer, explicitly pass --allow-unverified-tokenizer",
-        )
-    if has_digest and not trust_local_pickle:
-        raise _checkpoint_error(
-            directory, step, "legacy tokenizer fingerprint requires the original trusted tokenizer.pkl. "
-            "Migrate with scripts.migrate_checkpoint_tokenizer --tokenizer-dir --trust-local-pickle",
-        )
-    try:
-        if trust_local_pickle:
-            tokenizer = RustBPETokenizer.from_trusted_legacy_directory(tokenizer_dir)
-        else:
-            tokenizer = (get_tokenizer() if tokenizer_dir is None else
-                         RustBPETokenizer.from_directory(tokenizer_dir, expected_sha256=tokenizer_sha))
-    except (OSError, ValueError, EOFError, pickle.UnpicklingError) as error:
-        raise _checkpoint_error(directory, step, f"cannot load legacy tokenizer: {error}") from error
-    if has_digest:
-        expected = dataloader["tokenizer_sha256"]
-        actual = hashlib.sha256(pickle.dumps(tokenizer.enc, protocol=4)).hexdigest()
-        if actual != expected:
-            raise _checkpoint_error(directory, step, f"legacy tokenizer SHA-256 mismatch: expected {expected}, got {actual}")
-    elif int(os.environ.get("RANK", 0)) == 0:
-        logger.warning("Using an unverified legacy tokenizer for checkpoint %s step %s", directory, step)
-    return tokenizer, has_digest
-
-
 def _load_optimizer_checkpoint(directory, step, device, rank, required, meta_data, *, mmap=False):
     optimizer_path = directory / _optimizer_filename(step, rank)
-    if "checkpoint_id" in meta_data:
-        if rank not in meta_data["optimizer_ranks"]:
-            if required:
-                raise _checkpoint_error(directory, step, f"no optimizer shard was saved for rank {rank}")
-            return None
-        data = _read_torch(optimizer_path, device, directory, step, mmap=mmap)
-        if (not isinstance(data, dict) or data.get("checkpoint_format_version") != meta_data["checkpoint_format_version"]
-                or data.get("checkpoint_id") != meta_data["checkpoint_id"] or data.get("rank") != rank
-                or not isinstance(data.get("optimizer_state_dict"), dict)):
-            raise _checkpoint_error(directory, step, f"optimizer shard for rank {rank} does not match the checkpoint")
-        optimizer_data = data["optimizer_state_dict"]
-    else:
-        if not required and not optimizer_path.exists():
-            log0(f"Optimizer checkpoint not found: {optimizer_path}")
-            return None
-        optimizer_data = _read_torch(optimizer_path, device, directory, step)
-        if isinstance(optimizer_data, dict) and "checkpoint_format_version" in optimizer_data:
-            raise _checkpoint_error(directory, step, "optimizer shard requires versioned checkpoint metadata")
+    if rank not in meta_data["optimizer_ranks"]:
+        if required:
+            raise _checkpoint_error(directory, step, f"no optimizer shard was saved for rank {rank}")
+        return None
+    data = _read_torch(optimizer_path, device, directory, step, mmap=mmap)
+    if (not isinstance(data, dict) or type(data.get("checkpoint_format_version")) is not int
+            or data["checkpoint_format_version"] != CHECKPOINT_FORMAT_VERSION
+            or data.get("checkpoint_id") != meta_data["checkpoint_id"] or data.get("rank") != rank
+            or not isinstance(data.get("optimizer_state_dict"), dict)):
+        raise _checkpoint_error(directory, step, f"optimizer shard for rank {rank} does not match the checkpoint")
+    optimizer_data = data["optimizer_state_dict"]
     log0(f"Loaded optimizer state from: {optimizer_path}")
     return optimizer_data
 
@@ -619,179 +556,48 @@ def load_optimizer_checkpoint(checkpoint_dir, step, device, rank=0, *, required=
     """Load the optimizer shard once the selected checkpoint has been validated."""
     directory = Path(checkpoint_dir).resolve()
     meta_data = _read_metadata(directory, step)
-    ranks = meta_data.get("optimizer_ranks", [])
+    ranks = meta_data["optimizer_ranks"]
     _check_state_rank_alignment(directory, step, meta_data, ranks)
     verify_ranks = ranks if required else ([rank] if rank in ranks else [])
     _verify_manifest_files(directory, step, meta_data, optimizer_ranks=verify_ranks)
-    if meta_data.get("checkpoint_format_version") == 2:
-        _verify_v2_model_config_envelope(directory, step, meta_data)
-    else:
-        if meta_data.get("checkpoint_format_version") == 1:
-            _verify_v1_or_legacy_files(directory, step, meta_data, require_optimizer=False)
-        logger.warning("Checkpoint %s step %d has no file-content SHA-256 manifest", directory, step)
+    _read_model_state(directory, step, meta_data)
+    _verify_bound_tokenizer_snapshot(directory, step, meta_data.get("tokenizer"))
     return _load_optimizer_checkpoint(directory, step, device, rank, required, meta_data)
 
 
-def migrate_legacy_checkpoint(source_dir, step, target_dir, *, tokenizer_dir=None,
-                              trust_legacy_tokenizer=False, trust_local_pickle=False,
-                              tokenizer_sha=None, model_only=False):
-    """Bind a legacy checkpoint to its original tokenizer in another directory."""
-    source = Path(source_dir).resolve()
-    target = Path(target_dir).resolve()
-    if source == target:
-        raise _checkpoint_error(target, step, "migration requires a different target directory")
-
-    metadata = _read_metadata(source, step)
-    if "checkpoint_format_version" in metadata:
-        raise _checkpoint_error(source, step, "checkpoint already has a tokenizer binding")
-    if "step" in metadata and metadata["step"] != step:
-        raise _checkpoint_error(source, step, "metadata step does not match the requested step")
-    dataloader = metadata.get("dataloader")
-    has_digest = isinstance(dataloader, dict) and "tokenizer_sha256" in dataloader
-    if trust_local_pickle and (tokenizer_dir is None or tokenizer_sha is not None):
-        raise _checkpoint_error(source, step, "--trust-local-pickle requires --tokenizer-dir and cannot verify a JSON snapshot SHA")
-    if not has_digest and (not trust_legacy_tokenizer or tokenizer_dir is None):
-        raise _checkpoint_error(
-            source, step, "migration without a saved tokenizer fingerprint requires "
-            "--tokenizer-dir and --trust-legacy-tokenizer",
-        )
-    tokenizer, _ = _load_legacy_tokenizer(
-        source, step, metadata, trust_legacy_tokenizer, tokenizer_dir=tokenizer_dir,
-        trust_local_pickle=trust_local_pickle, tokenizer_sha=tokenizer_sha,
-    )
-    _check_vocab_size(source, step, metadata, tokenizer)
-    if trust_local_pickle:
-        tokenizer = RustBPETokenizer.from_snapshot_bytes(
-            tokenizer.to_snapshot_bytes(), versions=tokenizer.get_encoding_versions(),
-            expected_vocab_size=tokenizer.get_vocab_size(), allow_legacy_pattern=True,
-        )
-    digest = tokenizer_sha256(tokenizer)
-
-    model_name = f"model_{step:06d}.pt"
-    weights = _read_torch(source / model_name, "cpu", source, step)
-    if not isinstance(weights, dict) or _MODEL_ENVELOPE_FIELDS.intersection(weights):
-        raise _checkpoint_error(source, step, "migration requires a legacy model state dict")
-    model_binding = bind_model_config(model_config_from_checkpoint(metadata))
-
-    ranks = []
-    if not model_only:
-        for shard in source.glob(f"optim_{step:06d}_rank*.pt"):
-            match = re.fullmatch(rf"optim_{step:06d}_rank(0|[1-9]\d*)\.pt", shard.name)
-            if match:
-                ranks.append(int(match[1]))
-        ranks.sort()
-        dataloader_states = dataloader.get("states") if isinstance(dataloader, dict) else None
-        expected_count = len(dataloader_states) if isinstance(dataloader_states, list) else len(ranks)
-        if ranks != list(range(expected_count)):
-            raise _checkpoint_error(source, step, "legacy optimizer shards are incomplete. Use --model-only for inference.")
-
-    target.mkdir(parents=True, exist_ok=True)
-    metadata["tokenizer_migration"] = "legacy_sha256" if has_digest else "operator_confirmed_original"
-    with FileLock(str(target / f".step_{step:06d}.lock")):
-        step_files = (target / f"meta_{step:06d}.json", target / model_name)
-        if any(map(os.path.lexists, step_files)) or any(target.glob(f"optim_{step:06d}_rank*.pt")):
-            raise _checkpoint_error(target, step, "target step already exists")
-        with TemporaryDirectory(prefix=f".step_{step:06d}-", dir=target) as stage_path:
-            stage = Path(stage_path)
-            checkpoint_id = uuid4().hex
-            for rank in ranks:
-                optimizer = _load_optimizer_checkpoint(source, step, "cpu", rank, True, metadata)
-                if not isinstance(optimizer, dict):
-                    raise _checkpoint_error(source, step, f"invalid legacy optimizer state for rank {rank}")
-                _save_torch(stage / _optimizer_filename(step, rank), {
-                    "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
-                    "checkpoint_id": checkpoint_id,
-                    "rank": rank,
-                    "optimizer_state_dict": optimizer,
-                })
-                del optimizer
-            _publish_checkpoint(target, stage, step, checkpoint_id, weights, metadata,
-                                tokenizer, digest, ranks, model_binding)
-
-
-def load_checkpoint_with_tokenizer(checkpoint_dir, step, device, load_optimizer=False, rank=0, *,
-                                   allow_unverified_tokenizer=False):
+def load_checkpoint_with_tokenizer(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     directory = Path(checkpoint_dir).resolve()
     meta_data = _read_metadata(directory, step)
     if load_optimizer:
-        _check_state_rank_alignment(directory, step, meta_data, meta_data.get("optimizer_ranks", []))
+        _check_state_rank_alignment(directory, step, meta_data, meta_data["optimizer_ranks"])
     _verify_manifest_files(directory, step, meta_data,
-                           optimizer_ranks=meta_data.get("optimizer_ranks", []) if load_optimizer else [])
-    is_bound = "checkpoint_format_version" in meta_data
-    if is_bound:
-        config = meta_data.get("model_config")
-        expected_vocab_size = config.get("vocab_size") if isinstance(config, dict) else None
-        if type(expected_vocab_size) is not int or expected_vocab_size <= 0:
-            raise _checkpoint_error(directory, step, "missing or invalid model vocabulary size")
-        snapshot, versions = _verify_bound_tokenizer_snapshot(directory, step, meta_data.get("tokenizer"))
-        try:
-            tokenizer = _load_bound_tokenizer(directory, step, snapshot, versions,
-                                              expected_vocab_size=expected_vocab_size)
-        except UnapprovedTokenizerPattern:
-            # Compatibility patterns may only be constructed once the actual
-            # model envelope independently confirms the same tokenizer SHA.
-            tokenizer = None
-        verified = True
-    else:
-        tokenizer, verified = _load_legacy_tokenizer(directory, step, meta_data, allow_unverified_tokenizer)
-    if tokenizer is not None:
-        _check_vocab_size(directory, step, meta_data, tokenizer)
-
-    model_data = _read_torch(directory / f"model_{step:06d}.pt", device, directory, step)
-    if not isinstance(model_data, dict):
-        raise _checkpoint_error(directory, step, "model file must contain a state dict")
-    model_config_verified = _verify_model_config_envelope(directory, step, meta_data, model_data)
-    if is_bound:
-        if (model_data.get("checkpoint_format_version") != meta_data["checkpoint_format_version"]
-                or model_data.get("checkpoint_id") != meta_data["checkpoint_id"]):
-            raise _checkpoint_error(directory, step, "model weights do not match the checkpoint metadata")
-        expected = meta_data["tokenizer"]["sha256"]
-        actual = model_data.get("tokenizer_sha256")
-        if actual != expected:
-            raise _checkpoint_error(directory, step, f"model tokenizer SHA-256 mismatch: expected {expected}, got {actual}")
-        model_data = model_data.get("model_state_dict")
-        if not isinstance(model_data, dict):
-            raise _checkpoint_error(directory, step, "invalid model state dict")
-        if tokenizer is None:
-            tokenizer = _load_bound_tokenizer(directory, step, snapshot, versions,
-                                              expected_vocab_size=expected_vocab_size, allow_legacy_pattern=True)
-            _check_vocab_size(directory, step, meta_data, tokenizer)
-    elif _MODEL_ENVELOPE_FIELDS.intersection(model_data):
-        raise _checkpoint_error(directory, step, "model weights require versioned checkpoint metadata")
-
-    if not model_config_verified:
-        try:
-            model_config_from_checkpoint(meta_data)
-        except ValueError as error:
-            raise CheckpointCompatibilityError(f"Checkpoint {directory} step {step}: {error}") from error
-        logger.warning("Checkpoint %s step %d has no verified model config binding", directory, step)
-
+                           optimizer_ranks=meta_data["optimizer_ranks"] if load_optimizer else [])
+    snapshot, versions = _verify_bound_tokenizer_snapshot(directory, step, meta_data.get("tokenizer"))
+    tokenizer = _load_bound_tokenizer(
+        directory, step, snapshot, versions, expected_vocab_size=meta_data["model_config"]["vocab_size"],
+    )
+    _check_vocab_size(directory, step, meta_data, tokenizer)
+    model_data = _read_model_state(directory, step, meta_data, device, mmap=False)
     optimizer_data = None
     if load_optimizer:
-        if not verified:
-            raise _checkpoint_error(directory, step, "cannot restore optimizer with an unverified legacy tokenizer")
         optimizer_data = _load_optimizer_checkpoint(directory, step, device, rank, True, meta_data)
-    version = meta_data.get("checkpoint_format_version")
-    integrity = ("sha256_model_and_optimizer" if load_optimizer else "sha256_model") if version == 2 else "no_file_content_hash"
-    if version != 2:
-        logger.warning("Checkpoint %s step %d has no file-content SHA-256 manifest", directory, step)
-    meta_data.update(step=step, checkpoint_dir=str(directory), tokenizer_verified=verified,
-                     model_config_verified=model_config_verified, checkpoint_file_integrity=integrity)
+    integrity = "sha256_model_and_optimizer" if load_optimizer else "sha256_model"
+    meta_data.update(checkpoint_dir=str(directory), tokenizer_verified=True,
+                     model_config_verified=True, checkpoint_file_integrity=integrity)
     if "chat_protocol" in meta_data:
         tokenizer.chat_protocol_version = meta_data["chat_protocol"]["version"]
     return model_data, optimizer_data, meta_data, tokenizer
 
 
-def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, *,
-                    allow_unverified_tokenizer=False):
+def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     model_data, optimizer_data, meta_data, _ = load_checkpoint_with_tokenizer(
-        checkpoint_dir, step, device, load_optimizer, rank, allow_unverified_tokenizer=allow_unverified_tokenizer,
+        checkpoint_dir, step, device, load_optimizer, rank,
     )
     return model_data, optimizer_data, meta_data
 
 
 def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
-                allow_unverified_tokenizer=False, precision_policy=None,
+                precision_policy=None,
                 allow_precision_change=False, expert_group=None):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
@@ -809,10 +615,7 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         return load_qwen(hf_path, step, device, phase, attention_backend)
     model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
-        allow_unverified_tokenizer=allow_unverified_tokenizer and phase == "eval",
     )
-    if phase == "train" and getattr(tokenizer, "chat_protocol_version", None) == 2:
-        raise CheckpointCompatibilityError("Chat protocol v2 is inference-only. Use the original code for v2 training.")
     model_config = model_config_from_checkpoint(meta_data)
     saved_dtype = model_config.compute_dtype
     saved_policy = meta_data.get("precision_policy")
@@ -841,10 +644,7 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
             k: v.float() if v.dtype in {torch.bfloat16, torch.float16} else v
             for k, v in model_data.items()
         }
-    # Hack: fix torch compile issue, which prepends all keys with _orig_mod.
-    model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
     log0(f"Building model with config: {meta_data['model_config']}")
-    _patch_missing_keys(model_data, model_config, device)
     with torch.device("meta"):
         model = GPT(model_config)
     if expert_group is not None:
@@ -895,10 +695,7 @@ def find_largest_model(checkpoints_dir):
 
 
 def _verify_resume_metadata(directory, step, metadata):
-    ranks = metadata.get("optimizer_ranks")
-    if ranks is None:
-        legacy_states = metadata.get("dataloader", {}).get("states") if isinstance(metadata.get("dataloader"), dict) else None
-        ranks = list(range(len(legacy_states))) if isinstance(legacy_states, list) else []
+    ranks = metadata["optimizer_ranks"]
     if not ranks:
         raise _checkpoint_error(directory, step, "checkpoint has no optimizer shards for exact resume")
     data_states = metadata.get("dataloader", {}).get("states") if isinstance(metadata.get("dataloader"), dict) else None
@@ -969,48 +766,17 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
         raise _checkpoint_error(directory, step, "stage resume state belongs to a different step")
 
 
-def _verify_v1_or_legacy_files(directory, step, metadata, *, require_optimizer):
-    model_path = directory / f"model_{step:06d}.pt"
-    if model_path.is_symlink():
-        raise _checkpoint_error(directory, step, "model weights symbolic link is not allowed")
-    model_data = _read_torch(model_path, "cpu", directory, step)
-    if not isinstance(model_data, dict):
-        raise _checkpoint_error(directory, step, "model file must contain a state dict")
-    _verify_model_config_envelope(directory, step, metadata, model_data)
-    if "checkpoint_id" in metadata:
-        binding = metadata.get("tokenizer")
-        tokenizer_digest = binding.get("sha256") if isinstance(binding, dict) else None
-        if (model_data.get("checkpoint_format_version") != 1
-                or model_data.get("checkpoint_id") != metadata["checkpoint_id"]
-                or model_data.get("tokenizer_sha256") != tokenizer_digest
-                or not isinstance(model_data.get("model_state_dict"), dict)):
-            raise _checkpoint_error(directory, step, "v1 model weights do not match checkpoint metadata")
-    elif _MODEL_ENVELOPE_FIELDS.intersection(model_data):
-        raise _checkpoint_error(directory, step, "model weights require versioned checkpoint metadata")
-    del model_data
-    if require_optimizer:
-        for rank in _verify_resume_metadata(directory, step, metadata):
-            optimizer_path = directory / _optimizer_filename(step, rank)
-            if optimizer_path.is_symlink():
-                raise _checkpoint_error(directory, step, f"optimizer shard for rank {rank} symbolic link is not allowed")
-            _load_optimizer_checkpoint(directory, step, "cpu", rank, True, metadata)
-
-
 def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=False):
     metadata = _read_metadata(directory, step)
     resume = purpose == "resume"
     if resume:
         _verify_resume_metadata(directory, step, metadata)
-    if metadata.get("checkpoint_format_version") == 2:
-        ranks = metadata["optimizer_ranks"]
-        if not resume:
-            ranks = [0] if inspect_optimizer and 0 in ranks else []
-        _verify_manifest_files(directory, step, metadata, optimizer_ranks=ranks)
-        _verify_v2_model_config_envelope(directory, step, metadata)
-    else:
-        _verify_v1_or_legacy_files(directory, step, metadata, require_optimizer=resume)
-    if "checkpoint_format_version" in metadata:
-        _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
+    ranks = metadata["optimizer_ranks"]
+    if not resume:
+        ranks = [0] if inspect_optimizer and 0 in ranks else []
+    _verify_manifest_files(directory, step, metadata, optimizer_ranks=ranks)
+    _read_model_state(directory, step, metadata)
+    _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
     return metadata
 
 
@@ -1125,7 +891,7 @@ def read_checkpoint_summary_data(checkpoint_dir, step):
     directory = Path(checkpoint_dir).resolve()
     metadata = _verify_candidate_checkpoint(directory, step, purpose="model", inspect_optimizer=True)
     groups = None
-    if metadata.get("checkpoint_format_version") == 2 and 0 in metadata["optimizer_ranks"]:
+    if 0 in metadata["optimizer_ranks"]:
         state = _load_optimizer_checkpoint(directory, step, "cpu", 0, True, metadata, mmap=True)
         groups = state.get("param_groups")
     return metadata, groups
@@ -1149,8 +915,7 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
         try:
             with FileLock(str(directory / f".step_{step:06d}.lock")):
                 metadata = _verify_candidate_checkpoint(directory, step, purpose="resume")
-                if (metadata.get("checkpoint_format_version") != 2
-                        or metadata.get("checkpoint_id") != checkpoint_id):
+                if metadata["checkpoint_id"] != checkpoint_id:
                     raise ValueError("terminal completion checkpoint identity differs")
                 total = metadata.get("training_schedule", {}).get("num_iterations")
                 if (type(total) is not int or step > total or terminal is not (step == total)
@@ -1239,24 +1004,8 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
     return metadata
 
 
-def _upgrades_base_validation_label(directory, metadata, old_best, best_metric):
-    """Recover if a checkpoint migrated the validation protocol before its label."""
-    if (best_metric["protocol"].get("validation_protocol") != BASE_VALIDATION_PROTOCOL
-            or metadata.get("validation_protocol") != BASE_VALIDATION_PROTOCOL
-            or best_metric["name"] != "val_bpb" or old_best.get("name") != "val_bpb"
-            or best_metric["direction"] != "min" or old_best.get("direction") != "min"
-            or old_best["step"] >= metadata["step"]):
-        return False
-    previous = _read_metadata(directory, old_best["step"])
-    previous_run = (previous.get("run_identity") or {}).get("run_id")
-    current_run = (metadata.get("run_identity") or {}).get("run_id")
-    return (previous.get("checkpoint_id") == old_best["checkpoint_id"]
-            and previous.get("validation_protocol") in LEGACY_BASE_VALIDATION_PROTOCOLS
-            and (previous_run is None or previous_run == current_run))
-
-
 def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=False,
-                              require_optimizer=True, replace_best_protocol=False):
+                              require_optimizer=True):
     """Atomically index verified immutable steps without deleting checkpoint files."""
     directory = Path(checkpoint_dir).resolve()
     distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
@@ -1310,10 +1059,7 @@ def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=F
                         or old_best.get("direction") != proposed["direction"]
                         or old_best.get("protocol_sha256") != protocol_sha
                     ):
-                        if not (replace_best_protocol or _upgrades_base_validation_label(
-                                directory, metadata, old_best, best_metric)):
-                            raise ValueError("best-checkpoint metric protocol differs from existing label")
-                        old_best = None
+                        raise ValueError("best-checkpoint metric protocol differs from existing label")
                     if (old_best is None or
                             (proposed["value"] < old_best["value"] if proposed["direction"] == "min"
                              else proposed["value"] > old_best["value"])):
@@ -1376,7 +1122,7 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
 # convenience functions that take into account nanochat's directory structure
 
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, *, attention_backend=None,
-                        allow_unverified_tokenizer=False, precision_policy=None,
+                        precision_policy=None,
                         allow_precision_change=False):
     from nanochat.qwen_runtime import resolve_qwen, load_qwen
     hf_path = resolve_qwen(Path(checkpoints_dir) / (model_tag or ""), step)
@@ -1399,7 +1145,6 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     log0(f"Loading model from {checkpoint_dir} with step {step}")
     model, tokenizer, meta_data = build_model(
         checkpoint_dir, step, device, phase, attention_backend=attention_backend,
-        allow_unverified_tokenizer=allow_unverified_tokenizer,
         precision_policy=precision_policy, allow_precision_change=allow_precision_change,
     )
     if automatic:

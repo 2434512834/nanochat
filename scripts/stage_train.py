@@ -303,8 +303,6 @@ def train_stage(mode, parser, args, group, resources):
         reference, reference_tokenizer, reference_meta = build_model(
             directory, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision,
         )
-        if getattr(reference_tokenizer, "chat_protocol_version", None) == 2:
-            raise ValueError("Cannot mix a v2 chat teacher with the current training protocol")
         if tokenizer_sha256(reference_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Teacher/reference and policy tokenizer fingerprints differ")
         reference.requires_grad_(False)
@@ -533,11 +531,10 @@ def train_stage(mode, parser, args, group, resources):
     from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
     if graph_enabled(args, device, group.size):
         enable_training_graphs(model)
-    optimizer = make_optimizer(model, args)
     if getattr(model, "mtp_layer", None) is not None:
-        # Preserve the original AdamW group layout for older checkpoints.
         # These objectives do not call the auxiliary decoder.
         model.mtp_layer.requires_grad_(False)
+    optimizer = make_optimizer(model, args)
     for block in model.transformer.h:
         if hasattr(block.mlp, 'monitor'):
             block.mlp.monitor = True

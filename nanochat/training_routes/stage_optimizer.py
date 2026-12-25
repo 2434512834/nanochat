@@ -44,11 +44,10 @@ class CPUAdamW:
 
 
 def make_optimizer(model, args):
-    if args.optimizer == "adamw" and getattr(args, "resume_step", None) is None:
+    if args.optimizer == "adamw":
         # Base's embedding mode A stores BF16 tables. At post-training LRs,
         # rounding each update back to BF16 can discard almost every change.
-        # The model casts embeddings to compute dtype after the lookup. Keep
-        # legacy resume tensors as saved to preserve that run's update policy.
+        # Keep trainable tables in FP32 on both fresh starts and resume.
         for table in model.modules():
             if isinstance(table, torch.nn.Embedding) and table.weight.requires_grad:
                 table.float()

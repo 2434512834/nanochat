@@ -97,7 +97,7 @@ def _write_split_shard(dataset, split, texts, shard=0):
     return str(path)
 
 
-def test_base_validation_fingerprint_checks_order_and_reads_legacy_checkpoints(tmp_path):
+def test_base_validation_fingerprint_checks_order_and_rejects_legacy_checkpoints(tmp_path):
     directories = [tmp_path / "z-first", tmp_path / "a-second"]
     paths = [_write_split_shard(root, "val", [root.name]) for root in directories]
     ordered = fingerprint_base_validation(directories)
@@ -107,19 +107,12 @@ def test_base_validation_fingerprint_checks_order_and_reads_legacy_checkpoints(t
     with pytest.raises(ValueError, match="shard bytes differ"):
         fingerprint_base_validation(directories[::-1], checkpoint_metadata=checkpoint)
 
-    old_digest = fingerprint_parquet_files(paths, legacy_sorted=True)
-    assert old_digest == fingerprint_parquet_files(paths[::-1], legacy_sorted=True)
-    legacy = {"validation_data_fingerprint": old_digest, "validation_protocol": "finite-one-pass-v1",
-              "user_config": {"dataset_path": [str(path) for path in directories]}}
-    assert fingerprint_base_validation(directories, checkpoint_metadata=legacy) == ordered
-    with pytest.raises(ValueError, match="dataset order differs"):
-        fingerprint_base_validation(directories[::-1], checkpoint_metadata=legacy)
-
-    legacy.pop("user_config")
-    with pytest.raises(ValueError, match="does not record the order"):
-        fingerprint_base_validation(directories, checkpoint_metadata=legacy)
-    legacy["validation_data_fingerprint"] = fingerprint_parquet_files(paths[:1], legacy_sorted=True)
-    assert fingerprint_base_validation(directories[0], checkpoint_metadata=legacy) == legacy["validation_data_fingerprint"]
+    assert fingerprint_parquet_files(paths) == ordered
+    for protocol in (None, "finite-one-pass-v1"):
+        legacy = dict(checkpoint, validation_protocol=protocol)
+        for dirs in (directories, directories[::-1], directories[:1]):
+            with pytest.raises(ValueError, match="Unsupported Base validation protocol"):
+                fingerprint_base_validation(dirs, checkpoint_metadata=legacy)
 
 
 def test_repeated_dataset_arguments_read_only_the_requested_split(tmp_path):
@@ -203,7 +196,11 @@ def test_distributed_batches_rotate_across_shards_and_resume(tmp_path, monkeypat
     assert next(batches) == (["test-1"], (1, 0, 1))
     assert next(batches) == (["test-3"], (3, 0, 1))
 
-    checkpoint = {"pq_idx": 0, "rg_idx": 0, "epoch": 2}
+    with pytest.raises(ValueError, match="row_offset"):
+        next(dataloader._document_batches("test", {"pq_idx": 0, "rg_idx": 0, "epoch": 2}, 1, data_dir=tmp_path))
+    checkpoint = {"pq_idx": 1, "rg_idx": 0, "epoch": 2, "row_offset": 1}
+    with pytest.raises(ValueError, match="row_offset"):
+        next(dataloader._document_batches("test", dict(checkpoint, row_offset=2), 1, data_dir=tmp_path))
     resumed = dataloader._document_batches("test", checkpoint, 1, data_dir=tmp_path)
     assert next(resumed) == (["test-3"], (3, 0, 2))
     assert next(resumed) == (["test-1"], (1, 0, 3))
@@ -215,7 +212,7 @@ def test_distributed_batches_fail_if_a_rank_has_no_rows(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dataloader, "get_dist_info", lambda: (True, 1, 1, 2))
     _write_split_shard(tmp_path, "test", ["only row group"])
-    checkpoint = {"pq_idx": 0, "rg_idx": 0, "epoch": 2}
+    checkpoint = {"pq_idx": 0, "rg_idx": 0, "epoch": 2, "row_offset": 1}
     batches = dataloader._document_batches("test", checkpoint, 1, data_dir=tmp_path)
     with pytest.raises(ValueError, match="no rows for rank 1 of 2"):
         next(batches)

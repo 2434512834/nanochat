@@ -192,7 +192,7 @@ def test_real_local_sft_rl_holdout(tmp_path):
     model.init_weights()
     root = tmp_path / "run"
     save_checkpoint(root / "base_checkpoints" / "trajectory", 0, model.state_dict(), None,
-                    {**bind_model_config(cfg), "training_schedule": {"total_batch_size": 64}},
+                    {**bind_model_config(cfg), "base_lr_scale": (64 / 524288) ** 0.5, "training_schedule": {"total_batch_size": 64}},
                     tokenizer=tok)
     gsm = root / "task_data" / "openai--gsm8k" / "main" / "train"
     gsm.mkdir(parents=True)

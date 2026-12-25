@@ -1,4 +1,4 @@
-import hashlib
+from test_checkpoint_manager import make_tokenizer, save
 import json
 import os
 from pathlib import Path
@@ -37,18 +37,8 @@ def test_sft_offline_preflight_aggregates_model_and_data_missing(monkeypatch, tm
 def test_sft_offline_preflight_checks_bound_tokenizer_and_active_eval_tasks(monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
     checkpoint = tmp_path / "base_checkpoints" / "d1"
-    checkpoint.mkdir(parents=True)
-    digest = hashlib.sha256(b"expected tokenizer").hexdigest()
-    (checkpoint / "meta_000001.json").write_text(json.dumps({
-        "checkpoint_format_version": 1,
-        "checkpoint_id": "0" * 32,
-        "step": 1,
-        "optimizer_ranks": [],
-        "tokenizer": {"sha256": digest, "versions": {}},
-    }), encoding="utf-8")
-    (checkpoint / "model_000001.pt").write_bytes(b"model exists")
-    snapshot = checkpoint / "tokenizers" / f"{digest}.json"
-    snapshot.parent.mkdir()
+    save(checkpoint, 1, make_tokenizer())
+    snapshot, = (checkpoint / "tokenizers").glob("*.json")
     snapshot.write_bytes(b"wrong tokenizer")
     issues = sft_offline_issues(**options(
         tmp_path, dataset_path=None, chatcore_enabled=True,
@@ -73,14 +63,15 @@ def test_builtin_sft_dev_preflight_does_not_require_public_test_data(monkeypatch
 def test_sft_offline_requires_warm_start_shards_only_at_matching_world_size(monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
     checkpoint = tmp_path / "base_checkpoints" / "d1"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "meta_000001.json").write_text(json.dumps({
-        "checkpoint_format_version": 1,
-        "checkpoint_id": "0" * 32,
-        "step": 1,
-        "optimizer_ranks": [0, 1],
-    }), encoding="utf-8")
-    (checkpoint / "model_000001.pt").write_bytes(b"model exists")
+    save(checkpoint, 1, make_tokenizer())
+    path = checkpoint / "meta_000001.json"
+    meta = json.loads(path.read_text())
+    meta["optimizer_ranks"] = [0, 1]
+    for rank in meta["optimizer_ranks"]:
+        meta["checkpoint_manifest"]["files"].append(dict(
+            meta["checkpoint_manifest"]["files"][0], path=f"optim_000001_rank{rank}.pt",
+        ))
+    path.write_text(json.dumps(meta))
     changed = sft_offline_issues(**options(tmp_path, world_size=1, load_optimizer=True))
     matching = sft_offline_issues(**options(tmp_path, world_size=2, load_optimizer=True))
     assert not any("optim_000001_rank" in issue for issue in changed)

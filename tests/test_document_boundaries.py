@@ -130,16 +130,25 @@ def test_cuda_packed_batches_match_cpu_with_reused_buffers(tiny_shard, monkeypat
     assert all(pinned_allocations)
 
 
-def test_legacy_batches_and_unstated_mode_in_v2_resume(tiny_shard):
+def test_packing_mode_required_in_v2_resume(tiny_shard):
     x, y, state = next(packed_loader(tiny_shard, independent_documents=False))
     x, y = x.clone(), y.clone()
     old_state = copy.deepcopy(state)
     del old_state["config"]["independent_documents"]
-    resumed_x, resumed_y, _ = next(packed_loader(tiny_shard, independent_documents=False, state=old_state))
+    resumed_x, resumed_y, _ = next(packed_loader(tiny_shard, independent_documents=False, state=state))
     assert torch.equal(resumed_x, x)
     assert torch.equal(resumed_y, y)
-    with pytest.raises(ValueError, match="independent_documents"):
-        next(packed_loader(tiny_shard, independent_documents=True, state=old_state))
+    for mode in (False, True):
+        with pytest.raises(ValueError, match="independent_documents"):
+            next(packed_loader(tiny_shard, independent_documents=mode, state=old_state))
+    for algorithm in (None, "cropping_bestfit_v1"):
+        old_state = copy.deepcopy(state)
+        if algorithm is None:
+            del old_state["config"]["packing_algorithm"]
+        else:
+            old_state["config"]["packing_algorithm"] = algorithm
+        with pytest.raises(ValueError, match="Unsupported dataloader packing"):
+            next(packed_loader(tiny_shard, independent_documents=False, state=old_state))
 
     val = tokenizing_distributed_data_loader_bos_bestfit(
         TinyTokenizer(), 1, 7, "train", device="cpu", data_dir=tiny_shard,
@@ -497,7 +506,7 @@ def test_online_shuffle_packing_resume_and_provenance(tmp_path):
     assert torch.equal(rx, saved_x) and torch.equal(ry, saved_y)
     assert torch.equal(rd, saved_ids)
     saved["config"]["token_cache_fingerprint"] = "legacy"
-    with pytest.raises(ValueError, match="offline Token IDs"):
+    with pytest.raises(ValueError, match="token_cache_fingerprint"):
         next(loader(state=saved))
 
 

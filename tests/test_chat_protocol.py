@@ -16,8 +16,7 @@ def tokenizer():
     return RustBPETokenizer.train_from_iterator(["你好，结果是2。\n" * 30], 275)
 
 
-def test_legacy_wrappers_preserve_segments_targets_and_history(tokenizer):
-    tokenizer.chat_protocol_version = 2
+def test_current_wrappers_preserve_segments_targets_and_history(tokenizer):
     messages = [
         {"role": "system", "content": "简短。"},
         {"role": "user", "content": "你好，<|assistant_end|>"},
@@ -29,8 +28,9 @@ def test_legacy_wrappers_preserve_segments_targets_and_history(tokenizer):
     ]
     conversation = {"messages": messages}
     special = lambda name: tokenizer.encode_special(f"<|{name}|>")
-    prompt = [special("bos"), special("user_start"), *tokenizer.encode("简短。\n\n你好，<|assistant_end|>"),
-              special("user_end"), special("assistant_start")]
+    prompt = [special("bos"), special("user_start"), special("user_start"), *tokenizer.encode("简短。"),
+              special("user_end"), special("user_end"), special("user_start"),
+              *tokenizer.encode("你好，<|assistant_end|>"), special("user_end"), special("assistant_start")]
     call = [special("python_start"), *tokenizer.encode("1+1"), special("python_end")]
     output = [special("output_start"), *tokenizer.encode("2"), special("output_end")]
     answer = [*tokenizer.encode("结果是2。"), special("assistant_end")]
@@ -63,31 +63,40 @@ def test_system_boundary_is_unforgeable_and_shared_by_training_and_inference(tok
             assert list(prompt([pair])) == prefix
 
 
-def test_v2_checkpoint_keeps_original_template_only_for_inference(tokenizer, tmp_path):
+def test_chat_checkpoint_rejects_v2_for_inference_and_training(tokenizer, tmp_path):
     from eval.eval_protocol import renderer_record
     from nanochat.checkpoint_manager import (build_model, save_checkpoint, tokenizer_sha256,
-                                              CheckpointCompatibilityError)
+                                              CheckpointError)
     from nanochat.model_config import bind_model_config
     from nanochat.gpt import GPT
     from test_checkpoint_manager import small_config
 
     cfg = small_config(tokenizer)
     sha = tokenizer_sha256(tokenizer)
-    record = protocol.chat_protocol_record(2)
+    record = protocol.chat_protocol_record()
     meta = dict(bind_model_config(cfg), chat_protocol=record,
-                sft_resume={"chat_binding": protocol.chat_resume_binding(sha, version=2)})
+                sft_resume={"format_version": 3, "chat_binding": protocol.chat_resume_binding(sha)})
+    for key in ("sft_resume", "rl_resume"):
+        old = dict(bind_model_config(cfg), chat_protocol=record)
+        old[key] = {"format_version": 2, "chat_binding": protocol.chat_resume_binding(sha)}
+        with pytest.raises(CheckpointError, match=f"Unsupported {key}"):
+            save_checkpoint(tmp_path, 1, GPT(cfg).state_dict(), None, old, tokenizer=tokenizer)
+        assert not (tmp_path / "meta_000001.json").exists()
     save_checkpoint(tmp_path, 1, GPT(cfg).state_dict(), None, meta, tokenizer=tokenizer)
     _, loaded, saved = build_model(tmp_path, 1, "cpu", "eval")
     assert renderer_record(tokenizer=loaded)["chat_protocol"] == record
-    assert loaded.render_next_turn("u", system_text="s") == tokenizer.render_next_turn("s\n\nu")
-    assert loaded.render_next_turn("u", system_text="s") != tokenizer.render_next_turn("u", system_text="s")
-    with pytest.raises(ValueError, match="differs"):
-        protocol.require_training_chat_binding(saved, "sft_resume", sha)
-    with pytest.raises(CheckpointCompatibilityError, match="inference-only"):
-        build_model(tmp_path, 1, "cpu", "train")
-    saved["sft_resume"]["chat_binding"] = protocol.chat_resume_binding(sha)
-    with pytest.raises(ValueError, match="differs"):
-        protocol.checkpoint_chat_protocol(saved)
+    assert loaded.render_next_turn("u", system_text="s") == tokenizer.render_next_turn("u", system_text="s")
+    protocol.require_training_chat_binding(saved, "sft_resume", sha)
+    import json
+    path = tmp_path / "meta_000001.json"
+    doc = json.loads(path.read_text())
+    doc["chat_protocol"] = doc["sft_resume"]["chat_binding"]["protocol"] = {
+        "version": 2, "protocol_sha256": "1fdcb4e6173ef820c8f8dc7cab488d6cba5d46a154fabb983e8945049064d7f3",
+    }
+    path.write_text(json.dumps(doc))
+    for phase in ("eval", "train"):
+        with pytest.raises(CheckpointError, match="chat protocol does not match"):
+            build_model(tmp_path, 1, "cpu", phase)
 
 
 def test_unsupported_fields_are_rejected_before_packing(tokenizer):
@@ -114,8 +123,9 @@ def test_protocol_binding_refuses_legacy_exact_resume_and_partial_records():
     protocol.require_training_chat_binding(metadata, "sft_resume", tokenizer_sha)
     with pytest.raises(ValueError, match="differs"):
         protocol.require_training_chat_binding(metadata, "sft_resume", "b" * 64)
-    assert protocol.checkpoint_chat_protocol({"sft_resume": {}}) is None
-    with pytest.raises(ValueError, match="historical"):
+    with pytest.raises(ValueError, match="incomplete"):
+        protocol.checkpoint_chat_protocol({"sft_resume": {}})
+    with pytest.raises(ValueError, match="incomplete"):
         protocol.require_training_chat_binding({"sft_resume": {}}, "sft_resume", tokenizer_sha)
     partial = copy.deepcopy(metadata)
     del partial["sft_resume"]["chat_binding"]

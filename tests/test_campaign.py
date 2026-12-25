@@ -8,6 +8,7 @@ import pytest
 
 import nanochat.campaign as campaign_module
 from nanochat.campaign import Campaign, CampaignError, choose_resumable
+from nanochat.base_rng import capture_base_rng
 from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 from scripts.chat_sft_core import capture_training_rng
 
@@ -117,8 +118,7 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
             "checkpoint_file_integrity": "sha256_model_and_optimizer",
             "checkpoint_format_version": 2, "optimizer_ranks": [0],
             "dataloader": {"states": [{"config": {}}]},
-            "loop_state": {"torch_rng_states": [{"cpu": torch.get_rng_state().tolist(),
-                                                  "cuda": None}]},
+            "loop_state": {"rng_version": 2, "torch_rng_states": [capture_base_rng("cpu", 0)]},
             "sft_resume": {
                 "format_version": 3, "rng_lineage_verified": True,
                 "step": step, "data_fingerprint": HASH,
@@ -257,7 +257,7 @@ def test_ambiguous_resume_requires_an_explicit_run(tmp_path):
     assert choose_resumable(tmp_path) == first.root
 
 
-def test_legacy_sft_route_rejects_resume_but_can_evaluate_completed_checkpoint(tmp_path, monkeypatch):
+def test_unbound_sft_route_rejects_both_resume_and_evaluation(tmp_path, monkeypatch):
     campaign = make_campaign(tmp_path / "run")
     stages = campaign.manifest["stages"]
     stages["base"]["status"] = stages["base_eval"]["status"] = "completed"
@@ -265,17 +265,21 @@ def test_legacy_sft_route_rejects_resume_but_can_evaluate_completed_checkpoint(t
     sft = {"step": 1, "metadata": {"tokenizer": {"sha256": TOKENIZER}, "sft_resume": {}}}
     monkeypatch.setattr(campaign, "reconcile", lambda: ({"step": 2}, sft))
 
-    with pytest.raises(CampaignError, match="step 1 cannot resume.*historical chat protocol"):
+    with pytest.raises(CampaignError, match="step 1.*incomplete chat protocol"):
         campaign.next_action()
     sft["metadata"]["chat_protocol"] = chat_protocol_record()
     sft["metadata"]["sft_resume"]["chat_binding"] = chat_resume_binding(HASH)
-    with pytest.raises(CampaignError, match="step 1 cannot resume.*chat encoder"):
+    with pytest.raises(CampaignError, match="step 1.*chat encoder"):
         campaign.next_action()
 
     del sft["metadata"]["chat_protocol"]
     del sft["metadata"]["sft_resume"]["chat_binding"]
     stages["sft"]["status"] = "completed"
     sft["step"] = 2
+    with pytest.raises(CampaignError, match="step 2.*incomplete chat protocol"):
+        campaign.next_action()
+    sft["metadata"]["chat_protocol"] = chat_protocol_record()
+    sft["metadata"]["sft_resume"]["chat_binding"] = chat_resume_binding(TOKENIZER)
     assert campaign.next_action() == ("sft_eval", 2)
     second = make_campaign(tmp_path / "two")
     with pytest.raises(CampaignError, match="found 2"):

@@ -125,8 +125,8 @@ def test_mrope_checkpoint_compatibility_and_rejection(tmp_path):
 
 
 @pytest.mark.parametrize("decay", ["linear", "cosine", "sqrt"])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_schedule_inactive_groups_and_retries(decay, legacy):
+@pytest.mark.parametrize("steps", [20, 21])
+def test_schedule_inactive_groups_and_retries(decay, steps):
     args = SimpleNamespace(
         lr_phases=None,
         warmup_steps=5,
@@ -135,9 +135,9 @@ def test_schedule_inactive_groups_and_retries(decay, legacy):
         lr_decay=decay,
     )
     rates = [0.0, 1e-3, 0.01]
-    validate_base_lr(args, 20, rates, legacy=legacy)
+    validate_base_lr(args, steps, rates)
     with pytest.raises(ValueError, match="learning rate"):
-        validate_base_lr(args, 20, [*rates, 2e-38], legacy=legacy)
+        validate_base_lr(args, steps, [*rates, 2e-38])
     with pytest.raises(ValueError, match="learning rate"):
         peak_learning_rates([{"initial_lr": x} for x in [*rates, 1e-44]])
     with pytest.raises(ValueError, match="learning rate"):

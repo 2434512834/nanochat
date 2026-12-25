@@ -422,7 +422,10 @@ def test_acceptance_rechecks_budget_and_rejects_live_attempts(tmp_path, monkeypa
         for name, report in reports.items():
             campaign.manifest["stages"][name]["report"] = report
         monkeypatch.setattr(campaign, "reconcile", lambda: (
-            {"checkpoint_id": "base2"}, {"checkpoint_id": "sft2"},
+            {"checkpoint_id": "base2"}, {"checkpoint_id": "sft2", "step": 2, "metadata": {
+                "tokenizer": {"sha256": TOKENIZER}, "chat_protocol": chat_protocol_record(),
+                "sft_resume": {"format_version": 3, "chat_binding": chat_resume_binding(TOKENIZER)},
+            }},
         ))
         spent = [50.0]
         monkeypatch.setattr(campaign, "_evaluation_budget", lambda *_args: (100.0, spent[0]))

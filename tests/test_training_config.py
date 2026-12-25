@@ -29,8 +29,8 @@ def test_base_lr_reaches_final_fraction_on_last_update(decay, steps, warmup_step
         assert max(curve) == 1.0
 
 
-def test_base_lr_legacy_and_no_warmdown():
-    assert base_lr_multiplier(9, 10, 0, 0.65, 0.05, "linear", legacy=True) == pytest.approx(0.2083333333)
+def test_base_lr_endpoint_and_no_warmdown():
+    assert base_lr_multiplier(9, 10, 0, 0.65, 0.05, "linear") == pytest.approx(0.05)
     assert base_lr_multiplier(9, 10, 40, 0, 0.05, "linear") == 1.0
 
 

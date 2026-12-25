@@ -101,18 +101,7 @@ class GPTConfig:
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))
-_REQUIRED_LEGACY_FIELDS = frozenset(("sequence_len", "vocab_size", "n_layer", "n_head", "n_embd"))
-_LEGACY_DEFAULTS = {
-    "window_pattern": "L",
-    "ffn_hidden_dim": None,
-    "ffn_activation": "relu2",
-    "long_window": None,
-    "short_window": None,
-    "embedding_precision": "A",
-    # Older checkpoints delegated execution dtype to the runtime policy.
-    "compute_dtype": None,
-    "backout_mode": "legacy",
-}
+_DIMENSIONS = ("sequence_len", "vocab_size", "n_layer", "n_head", "n_kv_head", "n_embd")
 
 
 def attention_window_lengths(config):
@@ -128,7 +117,7 @@ def ffn_width(config):
 
 def validate_model_config(config):
     """Validate dimensions and policies before allocating any model tensors."""
-    for key in (*sorted(_REQUIRED_LEGACY_FIELDS), "n_kv_head"):
+    for key in _DIMENSIONS:
         value = getattr(config, key)
         if type(value) is not int or value < 1:
             raise ValueError(f"{key} must be a positive integer")
@@ -180,8 +169,7 @@ def validate_model_config(config):
     if long_window < config.sequence_len or not 1 <= short_window <= long_window:
         raise ValueError("window sizes must satisfy 1 <= short_window <= long_window and long_window >= sequence_len")
     get_ffn_activation(config.ffn_activation)
-    if config.embedding_precision not in ("A", "C") and not (
-            config.embedding_precision == "B" and getattr(config, "_legacy_embedding_b", False)):
+    if config.embedding_precision not in ("A", "C"):
         raise ValueError("embedding_precision must be A or C")
     if config.compute_dtype not in (None, "float32", "bfloat16", "float16"):
         raise ValueError(f"Unknown compute dtype {config.compute_dtype!r}")
@@ -201,8 +189,7 @@ def model_config_document(config):
         del values["qsa_budget"]
     if config.dsa_top_k is None:
         del values["dsa_top_k"]
-    # Preserve all historical digests. Only new DSA runs bind the row-wise rule.
-    if config.dsa_backward == "legacy" or (config.dsa_top_k is None and config.attention_variant not in _DSA_VARIANTS):
+    if config.dsa_top_k is None and config.attention_variant not in _DSA_VARIANTS:
         del values["dsa_backward"]
     if not config.use_mla:
         del values["use_mla"]
@@ -210,11 +197,7 @@ def model_config_document(config):
         if values[key] == default:
             del values[key]
     if config.text_profile == "qwen4":
-        # Existing Qwen4 bindings imply four streams when the field is absent.
-        if config.qwen_gated_streams:
-            del values["qwen_gated_streams"]
-        else:
-            values["qwen_gated_streams"] = False
+        values["qwen_gated_streams"] = config.qwen_gated_streams
     return {
         "model_config_schema_version": MODEL_CONFIG_SCHEMA_VERSION,
         "architecture": "nanochat_moe_gpt" if config.experts else MODEL_ARCHITECTURE,
@@ -231,20 +214,15 @@ def bind_model_config(config):
 
 
 def parse_model_config(document, *, require_digest=False):
-    """Normalize legacy or versioned model configuration without mutating input."""
+    """Read a current model configuration. Checkpoint readers always require its digest."""
     if not isinstance(document, dict) or not isinstance(document.get("model_config"), dict):
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
-    # Older raw configurations can spell out disabled experiment defaults.
-    for key, default in (("ffn_refine_dim", 0), ("ffn_refine_steps", 1), ("ffn_refine_activation", "silu")):
-        value = values.pop(key, default)
-        if type(value) is not type(default) or value != default:
-            raise ValueError(f"{key} requires the isolated FFN experiment")
     unknown = values.keys() - _CONFIG_FIELDS
     if unknown:
         raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")
     binding = MODEL_CONFIG_BINDING_FIELDS.intersection(document)
-    if binding:
+    if binding or require_digest:
         required = MODEL_CONFIG_BINDING_FIELDS if require_digest else MODEL_CONFIG_BINDING_FIELDS - {"model_config_sha256"}
         if not required <= binding:
             raise ValueError("incomplete model config binding")
@@ -253,27 +231,19 @@ def parse_model_config(document, *, require_digest=False):
             raise ValueError(f"unsupported model config schema version {version!r}")
         if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
-        missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
-            "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget"}
-    else:
-        missing = _REQUIRED_LEGACY_FIELDS - values.keys()
-        if not missing:
-            values = _LEGACY_DEFAULTS | {"n_kv_head": values["n_head"]} | values
+    missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
+        "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget"}
+    if values.get("dsa_top_k") is not None or values.get("attention_variant") in _DSA_VARIANTS:
+        if "dsa_backward" not in values:
+            missing.add("dsa_backward")
     if missing:
         raise ValueError(f"missing GPTConfig fields: {sorted(missing)}")
-    if (binding or require_digest) and values.get("text_profile") == "qwen4":
-        values.setdefault("qwen_gated_streams", True)
-    # A missing latent expert width used the historical 4 * latent_dim.
-    values.setdefault("expert_hidden_dim", None)
+    if values.get("text_profile") == "qwen4" and "qwen_gated_streams" not in values:
+        raise ValueError("Qwen4 requires explicit qwen_gated_streams")
+    values.setdefault("expert_hidden_dim", DEFAULTS["expert_hidden_dim"])
     if any(values.get(k) == "auto" for k in ("ffn_hidden_dim", "expert_hidden_dim")):
-        raise ValueError("Stored FFN widths must be concrete or legacy null")
-    if values.get("dsa_top_k") is not None or values.get("attention_variant") in _DSA_VARIANTS:
-        values.setdefault("dsa_backward", "legacy")
+        raise ValueError("Stored FFN widths must be concrete or null")
     config = GPTConfig(**values)
-    # Keep the on-disk identity unchanged. Only restored configurations may
-    # request BF16 embeddings with FP32 AdamW moments (historical policy B).
-    if config.embedding_precision == "B":
-        config._legacy_embedding_b = True
     validate_model_config(config)
     config.window_pattern = config.window_pattern.upper()
     if "model_config_sha256" in document:

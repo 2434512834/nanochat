@@ -9,13 +9,12 @@ import pyarrow.parquet as pq
 
 DATASET_SPLITS = ("train", "val", "test")
 BASE_VALIDATION_PROTOCOL = "finite-one-pass-v2"
-LEGACY_BASE_VALIDATION_PROTOCOLS = (None, "finite-one-pass-v1")
 
 
-def fingerprint_parquet_files(paths, *, legacy_sorted=False):
+def fingerprint_parquet_files(paths):
     """Bind an ordered validation split to file paths and complete file bytes."""
     digest = hashlib.sha256()
-    for path in (sorted(paths) if legacy_sorted else paths):
+    for path in paths:
         name = os.path.abspath(path).encode("utf-8")
         digest.update(len(name).to_bytes(4, "big"))
         digest.update(name)
@@ -36,20 +35,12 @@ def fingerprint_base_validation(data_dir, *, checkpoint_metadata=None):
         return fingerprint_parquet_files(paths)
 
     protocol = metadata.get("validation_protocol")
-    legacy = protocol in LEGACY_BASE_VALIDATION_PROTOCOLS
-    if not legacy and protocol != BASE_VALIDATION_PROTOCOL:
+    if protocol != BASE_VALIDATION_PROTOCOL:
         raise ValueError(f"Unsupported Base validation protocol: {protocol!r}.")
-    if legacy and len(directories) > 1:
-        saved_data_dir = metadata.get("user_config", {}).get("dataset_path")
-        if not saved_data_dir:
-            raise ValueError("Legacy checkpoint does not record the order of multiple validation datasets.")
-        saved_order = [path.resolve() for path in _dataset_directories(saved_data_dir)]
-        if [path.resolve() for path in directories] != saved_order:
-            raise ValueError("Validation dataset order differs from the checkpoint protocol.")
-    actual = fingerprint_parquet_files(paths, legacy_sorted=legacy)
+    actual = fingerprint_parquet_files(paths)
     if actual != expected:
         raise ValueError("Validation shard bytes differ from the checkpoint protocol.")
-    return fingerprint_parquet_files(paths) if legacy and paths != sorted(paths) else actual
+    return actual
 
 
 def add_dataset_path_argument(parser):
