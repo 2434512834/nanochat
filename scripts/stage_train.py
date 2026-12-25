@@ -541,6 +541,9 @@ def train_stage(mode, parser, args, group, resources):
     if getattr(model, "mtp_layer", None) is not None:
         # These objectives do not call the auxiliary decoder.
         model.mtp_layer.requires_grad_(False)
+    if getattr(model, "control_embedding", None) is not None:
+        # These objectives have no per-document compression controls.
+        model.control_embedding.requires_grad_(False)
     optimizer = make_optimizer(model, args)
     for block in model.transformer.h:
         if hasattr(block.mlp, 'monitor'):

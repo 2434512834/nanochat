@@ -480,6 +480,9 @@ from eval.gsm8k import run_gsm8k_eval
 from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
 if graph_enabled(args, device, ddp_world_size):
     enable_training_graphs(model)
+if getattr(model, "control_embedding", None) is not None:
+    # The rollout and replay policy both use unconditioned GSM8K prompts.
+    model.control_embedding.requires_grad_(False)
 optimizer = model.setup_optimizer(
     unembedding_lr=args.unembedding_lr,
     embedding_lr=args.embedding_lr,

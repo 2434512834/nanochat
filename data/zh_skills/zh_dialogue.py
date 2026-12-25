@@ -55,14 +55,16 @@ def memory(c):
     user, friend, other = c.names(3, similar=c.level >= 4)
     initial, latest, choice = c.rng.sample(("绿茶", "豆浆", "咖啡", "牛奶", "果汁", "白水", "花茶"), 3)
     place = c.site()
-    suffix = c.rng.choice(("。", "！", "～", "。谢谢"))
+    suffix = c.rng.choice(("。", "！", "～", "。谢谢！"))
     intro = c.phrasing("我叫", "我的姓名是", "大家叫我", "请记住我的名字，叫")
     start = (f"{intro}{user}，我通常喝{initial}。接下来答问题只写答案，所有回复末尾加“{suffix}”。"
-             "登记信息时只回“已记”再加约定的结尾。")
+             "登记时回“已记”，资料不足时用“请补充”加缺少的字段名提问，都要加约定的结尾。")
     registered = f"我朋友{friend}喜欢喝{choice}。"
-    correction = c.rng.choice((f"更新一下，我现在改喝{latest}，旧记录只作历史。",
-                               f"上次的偏好已经过时，我现在最喜欢的是{latest}。"))
-    register = [registered, (f"{other}周末准备去{place}。")]
+    correction = (f"更新一下，我现在改喝{latest}，旧记录只作历史。",
+                  f"上次的偏好已经过时，我现在最喜欢的是{latest}。",
+                  f"更新我的饮品记录，现在请记成{latest}。",
+                  f"原先那种我不喝了，改为{latest}。")[c.partition]
+    register = [registered, f"{other}周末准备去{place}。"]
     if c.level >= 4:
         register.append(f"{friend}下周也会去{place}。")
     c.rng.shuffle(register)
@@ -70,6 +72,9 @@ def memory(c):
     # Distinct user turns matter here: SplitGuard checks even a short follow-up
     # without its context. Do not include the user's name in the recall query.
     turns = [(start, "已记"), *((q, "已记") for q in register)]
+    missing = c.rng.choice(("饮品", "座位号", "餐食", "出发时间"))
+    followup = ("刚才那位的{}是什么？", "这位选了什么{}？", "那个人的{}怎么填？",
+                "刚提到的人对{}有何要求？")[c.partition].format(missing)
     turns.extend([
         (f"换个话题，{other}周末准备去哪儿？", place),
         (f"再说回饮料。{friend}喜欢喝什么？", choice),
@@ -77,10 +82,8 @@ def memory(c):
           "回顾一下，更新之前我的饮品偏好是什么？")[c.partition], initial),
         (("我现在喝什么？", "我的最新偏好是什么？", "我改喝哪一种了？", "如今我更喜欢哪种饮料？")[c.partition], latest),
         (("我叫什么名字？", "请写出我的姓名。", "我在最初自报的名字是什么？", "你记得怎么称呼我吗？")[c.partition], user),
-        (f"请记住，{other}还没选饮料。", "已记"),
-        (("那这位想喝什么？不确定就问“想喝什么？”", "那位打算喝哪种？不知道请问“想喝什么？”",
-          "这位的饮品是什么？尚未确定就问“想喝什么？”", "刚提到的人想喝什么？没有资料就问“想喝什么？”")[c.partition],
-         "想喝什么？"),
+        (f"请记住，{other}也会参加聚餐。", "已记"),
+        (followup, "请补充" + missing),
     ])
     parts = [x for question, answer in turns for x in (question, answer + suffix)]
     return [c.row("preference_update", *parts[-2:], history=parts[:-2], holdout=["entity"])]
@@ -163,7 +166,7 @@ def code(c):
         ("bug", f"定位错误。\nxs = [{a}, {b}]\nprint(xs[len(xs)])",
          "列表从0开始编号，len(xs)超出了最后一个索引。取末项应写xs[-1]。"),
         ("repair", f"应先乘{a}再加{b}，修复下列函数，只写完整Python函数。\n"
-         f"def {name}(x):\n    return (x + {b}) * {a}", body),
+         f"def {name}(x):\n    return x * ({a} + {b})", body),
         ("test", f"为这个函数写两条Python断言，分别覆盖0和{sample}。\n{body}",
          f"assert {name}(0) == {b}\nassert {name}({sample}) == {expected}"),
         ("cross_file", f"calc.py中有\n{body}\nmain.py中有\nfrom calc import {name}\n"

@@ -528,7 +528,7 @@ class GPT(ModelStats, nn.Module):
         if self.mtp_layer is not None:
             matrix_params.extend(self.mtp_layer.parameters())
         embedding_params = list(self.transformer.wte.parameters()) + layer_tables
-        if self.control_embedding is not None:
+        if self.control_embedding is not None and self.control_embedding.requires_grad:
             embedding_params.append(self.control_embedding)
         if self.vision is not None:
             matrix_params.extend(self.vision.projection_parameters())
