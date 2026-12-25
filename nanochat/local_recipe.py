@@ -44,7 +44,7 @@ def _source(source, split):
     raise ValueError(f"unknown source kind {kind}")
 
 
-def _records(spec, split, tok, capacity):
+def _records(spec, split, tok, capacity, rendered, aliases):
     records = []
     for src in spec["sources"]:
         data = _source(src, split)
@@ -53,21 +53,26 @@ def _records(spec, split, tok, capacity):
             raise ValueError(f"invalid {split} limit for {src['id']}")
         for i in range(limit):
             row = data[i]
-            if row is None or row.get("split", split) != split:
+            if not isinstance(row, dict) or row.get("split", split) != split:
                 raise ValueError(f"invalid {split} sample {src['id']}:{i}")
             ids, mask, _ = render_supervised_conversation(tok, row)
             if len(ids) > capacity or not any(mask) or row["messages"][-1]["role"] != "assistant":
                 raise ValueError(f"incomplete or overlong {split} sample {src['id']}:{i}")
             content = normalized_content_hash(row)
+            # Message metadata and multipart text may encode the same training
+            # sequence. Share the first content key without changing source rows.
+            key = digest(ids)
+            canonical = rendered.setdefault(key, aliases.get(content, content))
+            if aliases.setdefault(content, canonical) != canonical:
+                raise ValueError(f"ambiguous normalized and rendered content at {src['id']}:{i}")
             label = row.get("task", src.get("task", "conversation"))
             domain = row.get("domain", src.get("domain", src["id"]))
             identity = [src["id"], str(row.get("sample_id", i))]
-            cluster = spec.get("clusters", {}).get(content, content)
-            if not all(isinstance(x, str) and x for x in (label, domain, cluster)):
+            if not all(isinstance(x, str) and x for x in (label, domain)):
                 raise ValueError("empty or invalid local mixture label")
             records.append(dict(row, task=label, domain=domain, source_id=src["id"], source_index=i,
-                                sample_id=json.dumps(identity, ensure_ascii=False), content=content,
-                                cluster=cluster, inputs=len(ids)-1, supervised=sum(mask)))
+                                sample_id=json.dumps(identity, ensure_ascii=False), content=canonical,
+                                inputs=len(ids)-1, supervised=sum(mask)))
     return records
 
 
@@ -176,15 +181,75 @@ def committed_distribution(train, indices, capacity, world_size, expected_inputs
     return distribution(committed)
 
 
+def check_coverage(pool, selected, spec):
+    """Check realized integer quotas, not continuous calibration estimates."""
+    limits = spec["coverage"]
+    if not isinstance(limits, dict) or not limits or set(limits) - {
+            "min_sample_fraction", "min_document_fraction", "supervised_shares", "max_share_error"}:
+        raise ValueError("invalid coverage constraints")
+
+    def fraction(value):
+        if type(value) not in (int, float) or not 0 <= value <= 1:
+            raise ValueError("coverage fractions must be in [0,1]")
+        return Fraction(str(value))
+
+    report = {}
+    for field in ("sample", "document"):
+        option = f"min_{field}_fraction"
+        if option not in limits:
+            continue
+        key = field + "_id"
+        if any(type(row.get(key)) not in (str, int) or not str(row[key]).strip() for row in pool):
+            raise ValueError(f"coverage requires explicit {key} for all training rows")
+        def count(rows):
+            return len({(row["source_id"], str(row[key])) for row in rows})
+        available, used = count(pool), count(selected)
+        if Fraction(used, available) < fraction(limits[option]):
+            raise ValueError(f"{field} coverage {used}/{available} below {limits[option]}")
+        report[field] = dict(available=available, used=used, fraction=used/available)
+    if "supervised_shares" in limits or "max_share_error" in limits:
+        targets = limits.get("supervised_shares")
+        if not isinstance(targets, dict) or set(targets) != set(spec["weights"]):
+            raise ValueError("supervised_shares must cover all mixture labels")
+        shares = {k: fraction(v) for k, v in targets.items()}
+        total = sum(shares.values())
+        if not total:
+            raise ValueError("empty supervision target")
+        tolerance = fraction(limits.get("max_share_error"))
+        counts = Counter()
+        for row in selected:
+            counts[row[spec["field"]]] += row["supervised"]
+        for name, target in shares.items():
+            error = abs(Fraction(counts[name], counts.total()) - target/total)
+            if error > tolerance:
+                raise ValueError(f"supervised share error for {name}: {float(error)} exceeds {float(tolerance)}")
+        report["supervised"] = dict(counts)
+    return report
+
+
 def build(spec, tokenizer, capacity):
     ids = [s["id"] for s in spec["sources"]]
     if not ids or len(ids) != len(set(ids)) or not all(isinstance(i, str) and i for i in ids):
         raise ValueError("expected unique local source IDs")
     if type(spec["seed"]) is not int:
         raise ValueError("expected an integer seed")
-    train, dev = (_records(spec, split, tokenizer, capacity) for split in ("train", "dev"))
+    rendered, aliases = {}, {}
+    train, dev = (_records(spec, split, tokenizer, capacity, rendered, aliases)
+                  for split in ("train", "dev"))
     if len({r["sample_id"] for r in train}) != len(train):
         raise ValueError("duplicate training sample identity")
+    # A cluster annotation may be attached to any spelling of the same input.
+    clusters = {}
+    for raw, cluster in spec.get("clusters", {}).items():
+        if raw not in aliases:
+            continue
+        if not isinstance(cluster, str) or not cluster:
+            raise ValueError("empty or invalid local mixture cluster")
+        if clusters.setdefault(aliases[raw], cluster) != cluster:
+            raise ValueError("conflicting clusters for identical rendered content")
+    for split in (train, dev):
+        for row in split:
+            row["cluster"] = clusters.get(row["content"], row["content"])
     for key in ("content", "cluster"):
         if {r[key] for r in train}.intersection(r[key] for r in dev):
             raise ValueError(f"train/dev {key} overlap")
@@ -193,6 +258,8 @@ def build(spec, tokenizer, capacity):
     plan = dict(format=FORMAT, spec=spec, capacity=capacity, tokenizer=tokenizer_sha256(tokenizer),
                 data_sha256=digest([train, dev]), indices=order,
                 distribution=distribution(selected, spec.get("repeat_limits")))
+    if "coverage" in spec:
+        plan["coverage"] = check_coverage(train, selected, spec)
     plan["recipe_sha256"] = digest(plan)
     return plan, selected, dev
 

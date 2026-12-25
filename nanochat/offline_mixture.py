@@ -53,7 +53,11 @@ def compare(reference, proxy, rows, tokenizer):
             tokens = torch.tensor([ids], device=model.get_device())
             keep = torch.tensor(mask[1:], device=tokens.device, dtype=torch.bool)
             loss = model(tokens[:, :-1], tokens[:, 1:], loss_reduction="none")
-            losses.append(loss.flatten()[keep].double().cpu())
+            supervised = loss.flatten()[keep].double().cpu()
+            # A positive-part difference would hide an infinite reference loss.
+            if not torch.isfinite(supervised).all() or (supervised < 0).any():
+                raise ValueError(f"invalid supervised loss in domain {row['domain']}")
+            losses.append(supervised)
         if not losses[0].numel():
             raise ValueError("empty comparison")
         domain = row["domain"]

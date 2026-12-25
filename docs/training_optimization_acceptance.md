@@ -1,5 +1,99 @@
 # 训练优化验收
 
+## 3d4f8b6 复核结果
+
+**PASS WITH LIMITATIONS**。通过本轮数据正确性、离线评测、差值计算与定向恢复验证。保留原训练默认值。没有证据表明此次修复能降低生产 Loss、提升中文正确率、提高吞吐或降低训练显存。历史实验结果与本轮分开记录。
+
+### 修改与影响
+
+新旧源码差异、调用链、参数及单项回滚见[审计](training_optimization_audit.md)和[实现](training_optimization_implementation.md)。受影响的路径为本地 SFT 配方生成及重放、独立监督审计、开发集矩阵、离线参考差值。对照复核见[基准](training_optimization_benchmark.md)。没有更改训练流、注意力、模型前向、分词器、采样器、优化器或检查点结构。
+
+|编号|级别|原实现复现|修复验收|
+|---|---|---|---|
+|01|P2|合法 JSON 数组进入 audit 时在行级异常处理前抛 AttributeError|非对象、无监督、提示过长、回答不全分类。真实命令两条坏记录之后仍输出好记录，进程返回 1|
+|02|P1|同一问答的字符串与文本分段表示有不同消息摘要，能混入 train 和 dev|模型输入相同的会话共用内容键，跨划分拒绝，限额与比例均受检。一个别名上的簇标注适用于全组，冲突拒绝|
+|03|P1|改变 metadata 的两个提示经真实分词器渲染相同，旧 select 仍接收开发题|矩阵入口按实际提示 ID 拒绝重复，异题同答案不受影响|
+|04|P1|参考交叉熵为正无穷时，差值取正部可能得到 0。旧 compare 也能返回非法值给下游|对参考和代理各自的监督位检查正负无穷、NaN 和负值。忽略位置注入 NaN 不改变有效结果|
+
+### 测试与数值
+
+Ubuntu 22.04，Python 3.11.10，PyTorch 2.9.1+cu128，CUDA 12.8 构建，单 A800 PCIe 80 GB。云端独立目录 `~/nanochat-positive.Ew0dz6`，最终代码在其 reviewed 子目录。新回归位于 `tests/test_training_optimization.py`。各测试集重叠，不累加。
+
+|执行范围|通过|失败|跳过|说明|
+|---|---:|---:|---:|---|
+|原提交的两个现有套件|12|0|13|CPU 基线|
+|旧提交运行新增反例|0|7|0|预期失败。矩阵用例旧接口不接收 tokenizer，另以原接口实证同提示跨划分被接收|
+|CPU 扩展回归|186|0|24|含 CPU Gloo、隔离 A/B/C、BASE 与 SFT 进程恢复。随后补强了别名簇一致性和相应测试|
+|最终版 CPU 定向复测|31|0|13|本地配方、区域监督、曝光、实验与 SFT 恢复。13 项 CUDA 用例由下一组覆盖|
+|最终版 GPU 定向复测|20|0|0|FA2 文档隔离和投影 CE，含 BF16、FP16、加权与全掩码|
+|真实 LCCC、BF16、确定性 FA2 长度切换|1|0|0|4 步与 2 步后新进程恢复 2 步，逐步严格一致|
+
+四步有效目标 23663、23725、23524、23586，对应平均 Loss 10.397185、10.352722、10.199293、10.073786。末次 BPB 3.901585。2048、4096、8192、12288 对应输入槽数 24576、32768、16384、24576，合计 98304，第三阶段保留 4096 尾段。测试比较输入、每步 Loss、LR、梯度张量、模型、优化器、调度、加载器、随机数、长度和 GAP 历史。沿用现有测试进程的编译替身，未验证生产编译图。SFT 配方测试独立核验消费批次、Mask、文档和区域 ID、提交计数、分秩状态、权重及优化器。未独立记录每个参数的梯度范数。
+
+### 执行命令
+
+在对应代码目录使用 Bash。先设置基础环境，CPU 与 GPU 在不同子进程执行。
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 WANDB_MODE=disabled NANOCHAT_RUN_SFT_TRAJECTORY=1
+export NANOCHAT_OFFLINE=1 HF_HUB_OFFLINE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+L=/hy-tmp/datasets/LCCC-Base/parquet/lccc_base
+T=/hy-tmp/lccc-bpe/tokenizer
+TH=23ce12c79ba79270665513d6f9511faee88a4f5db9ef38522d8d08acc2d8a389
+(
+  export CUDA_VISIBLE_DEVICES="" NANOCHAT_DTYPE=float32
+  python -m pytest -q --tb=short tests/test_{training_optimization,regional_sft,sft_recipe_resume,sft_trajectory,base_four_step_resume,chat_sft_core,chat_sft_offline,document_boundaries,training_stability,reasoning_weighted_distributed,sparse_lm_head,update_diagnostics,dsa,gdn_qsa,ngram_extension,loss_eval,eval_buckets,chat_protocol,mix_calibration,exposure_audit,experimental_training}.py
+  python -m pytest -q --tb=short -rs tests/test_{training_optimization,regional_sft,sft_recipe_resume,exposure_audit,experimental_training}.py
+  export NANOCHAT_BASE_DIR=/hy-tmp/lccc-bpe NANOCHAT_TOKENIZER_SHA256=$TH
+  python -m scripts.audit_supervision lccc "$L" audit.jsonl --limit 128
+  python -m nanochat.local_recipe ../spec.json current.json --max-seq-len 256
+  export NANOCHAT_BASE_DIR=/hy-tmp/lifecycle.9UW8xW/longreal4/test_real_context_resume0/full TORCH_COMPILE_DISABLE=1
+  python -m eval.training_matrix ../zh.jsonl matrix --device cpu --attention-backend sdpa --run base trajectory 0 --run base trajectory 4 --run sft trajectory 7 --budget 16
+)
+python -m pytest -q --tb=short -rs tests/test_experimental_training.py tests/test_fa2_train.py tests/test_training_optimization.py::test_packed_fa2_no_cross_document_gradients
+NANOCHAT_WARMUP_DATA="$L" NANOCHAT_WARMUP_TOKENIZER="$T" NANOCHAT_TOKENIZER_SHA256="$TH" NANOCHAT_WARMUP_BACKEND=fa2 NANOCHAT_STRICT_REPLAY=1 python -m pytest -qs --tb=short tests/test_long_warmup_resume.py
+```
+
+配方用实现文档 D2 示例，题库由 `python -m experiments.zh_matrix_suite ../zh.jsonl` 生成。复跑请为新增文件和目录指定空闲路径。未使用封存测试题。
+
+### 九类风险与结论
+
+|历史风险|本轮证据和边界|
+|---|---|
+|CUDA 生命周期|FA2 变长文档和恢复实测。未修改流及预取，未跑多流压力|
+|梯度与数值|有效位置 CE 非有限拒绝，GPU 低精度投影 CE 回归。未测完整 FP16 长训|
+|训练监督|逐 Token、曝光、空微批、累积与实际 SFT 进程通过|
+|采样与上下文|固定配方别名、配额、重复上限、隔离和位置重置。未改随机解码|
+|KV 与注意力|FA2 边界、CPU DSA、GDN、QSA 关联回归。未改 KV 路径，未跑并发生成|
+|恢复与身份|CPU BASE、SFT 和 GPU 跨阶段 4 对 2+2。违规历史配方可能被拒绝，不更改历史文件|
+|分词与数据|实际 LCCC 及三阶段开发集对照。没有正式 13K 重验或全语料泄漏证明|
+|分布式和优化器|CPU Gloo、单卡优化器状态。多卡 NCCL 未验证|
+|性能与代码质量|逐字节对照及 diff 检查。未重测训练性能，Windows、4060 Ti、3090、A100 未验证|
+
+### 本轮 13 项决策
+
+下表中的训练吞吐和显存为本轮端到端口径。历史微基准不能代替本轮整训测试。非训练工具记为不适用。[本轮归档](../outputs/positive-3d4f8b6-verification.tgz)包括日志、开发集矩阵及最终受测代码摘要。
+
+|项目|原有状态|修改状态|正确性验证|训练质量|吞吐变化|显存变化|风险|默认启用|
+|---|---|---|---|---|---|---|---|---|
+|P0-01 隔离|双开关|原有功能已满足要求|CPU A/B/C，FA2 跨文档梯度|独立对话建议 C|未测|未测|关闭存在干扰|不变|
+|P0-02 监督审计|可核对合法会话|已实现并验证|异常行和真实 LCCC|诊断改进|不适用|不适用|坏行最终非零退出|审计时生效|
+|P0-03 配方|按消息去重|已实现并验证|拆分、防泄漏、重放|防污染|未测|未测|冻结时增加主机索引|配方入口生效|
+|P0-04 曝光|已有上限|已实现并验证|别名、冲突簇、比例|阻止绕过上限|未测|未测|不合规计划拒绝|配方入口生效|
+|P0-05 矩阵|按原始提示|已实现并验证|三个快照报告一致|均 0/21|不适用|不适用|只查所给题库|矩阵入口生效|
+|P0-06 归一化|有效目标归约|原有功能已满足要求|微批、空批、CPU Gloo|公式不变|未测|未测|多卡未测|不变|
+|P1-01 GAP|可选探针|实验功能，默认关闭|监控历史严格恢复|无直接证据|未测|未测|抽样开销|否|
+|P1-02 Spike|只告警|实验功能，默认关闭|异常输入与历史状态|无直接证据|未测|未测|阈值误报|否|
+|P1-03 调权|一次离线更新|防错已实现并验证|负值和非有限拒绝，真实差值一致|无优于校准的证据|不适用|不适用|双模型成本|校验开启，调权关闭|
+|P1-04 变长|已有调度|实验功能，默认关闭|12K 严格恢复|未对照固定长度长训|未测|未测|非整除禁图|否|
+|P1-05 宽度|已有候选|实测无收益，保留原方案|复核历史网格|未胜现方案|未测|未测|KV 分组影响|否|
+|P2-01 投影 CE|有实验实现|实验功能，默认关闭|GPU 半精度数值|整训未验|未测|未测|动态缩放|否|
+|P2-02 分词|整文编码|原有功能已满足要求|复核历史长文输入|维持分词边界|未测|未测|分块可能改 ID|不分块|
+
+正式训练推广仍受硬件、中文质量与整训性能证据限制。
+
+## 前次验收记录
+
 ## 1. 修改摘要
 
 以 42f6db6 为基线，补齐本地冻结采样、普通会话区域权重、监督对齐、曝光分段统计、跨权重评分、低频监控及长度调度。宽度、配比和投影 CE 是隔离实验。未改正式超参数、词表、架构、推理策略或默认优化器。未启动正式训练。

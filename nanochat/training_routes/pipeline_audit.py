@@ -70,11 +70,13 @@ def stage_sources(stage):
 
 def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=()):
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
+    check_rewards = any(stage.get("kind") in ("outcome", "process") for stage in stages)
     held_out = set()
-    guard = SplitGuard("dpo", held_out=held_out)
+    guard = SplitGuard("dpo", held_out=held_out, reward=check_rewards)
     for case in dev_cases:
         guard.check({"prompt": case["messages"], "group_id": case.get("family_id"),
-                     "sample_id": case.get("sample_id"), "parent_id": case.get("parent_id")}, True)
+                     "sample_id": case.get("sample_id"), "parent_id": case.get("parent_id"),
+                     "semantic_cluster": case.get("semantic_cluster")}, True)
     dev_keys = held_out.copy()
     bindings = {}
     parser = argparse.ArgumentParser(add_help=False,allow_abbrev=False)
@@ -98,7 +100,9 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
             if validation != held:
                 continue
             path = Path(path).resolve()
-            guard = SplitGuard(stage["mode"], held_out=held_out, include_documents=True)
+            reward = stage.get("kind") in ("outcome", "process")
+            guard = SplitGuard(stage["mode"], held_out=held_out, include_documents=True,
+                               reward=reward or (validation and check_rewards))
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 for number, line in enumerate(stream, 1):
@@ -107,9 +111,9 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                         continue
                     try:
                         row = parse_training_row(line)
-                        if held and stage.get("kind") in ("outcome", "process"):
+                        if held and reward:
                             # Head selection must not use the promotion suite.
-                            SplitGuard("dpo", held_out=dev_keys).check(row, False)
+                            SplitGuard("dpo", held_out=dev_keys, reward=True).check(row, False)
                         guard.check(row, held)
                     except (KeyError, ValueError, TypeError) as exc:
                         raise ValueError(f"{stage['name']} {path}:{number}: {exc}") from exc

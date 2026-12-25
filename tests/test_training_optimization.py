@@ -71,6 +71,93 @@ def test_worker_alignment(tok):
     assert all("tokens" not in r for r in audit(data, tok, 60, weights))
 
 
+def test_audit_rejections_are_local_and_distinguishable(tok):
+    from nanochat.chat_protocol import render_supervised_conversation
+    good = pair("问", "答")
+    capacity = len(render_supervised_conversation(tok, good)[0])
+    data = [["bad"], good["messages"][0], {"messages": good["messages"][:1]},
+            pair("问"*30, "答"), pair("问", "答"*30), pair("问", ""), good]
+    rows = list(audit(data, tok, capacity, resolve_region_weights("uniform")))
+    assert len(rows) == len(data)
+    errors = {r["sample_id"]: r["rejection_reason"] for r in rows if "error" in r}
+    assert errors == {0: "invalid_record", 1: "invalid_record", 2: "zero_supervision",
+                      3: "prompt_too_long", 4: "incomplete_reply", 5: "invalid_record"}
+    assert rows[-1]["supervised_tokens"] > 0 and not rows[-1]["cropped_tokens"]
+    assert all("tokens" not in r and "messages" not in r for r in rows)
+
+
+def test_matrix_rejects_equivalent_rendered_prompts(tok):
+    from eval.training_matrix import select
+    case = dict(id="v", split="dev", messages=pair("问题", "甲")["messages"][:1])
+    other = dict(id="t", split="train", messages=[dict(case["messages"][0], metadata={"source": "x"})])
+    with pytest.raises(ValueError, match="duplicate"):
+        select([case, other], "dev", tokenizer=tok)
+    other["messages"][0]["content"] += "二"
+    assert select([case, other], "dev", tokenizer=tok) == [case]
+
+
+def test_recipe_rendered_identity(tok, tmp_path):
+    from nanochat.mix_calibration import normalized_content_hash
+
+    cfg = spec(tmp_path)
+    cfg.update(field="source_id", weights={"a": 1}, samples=2)
+    first = pair("问题", "回答")
+    variant = pair("问题", [{"type": "text", "text": "回答"}])
+    variant["messages"][0]["metadata"] = {"origin": 1}
+
+    def save(split, rows):
+        (tmp_path/f"{split}.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+
+    save("train", [first, pair("问题二", "回答")])
+    save("dev", [variant])
+    with pytest.raises(ValueError, match="overlap"):
+        build(cfg, tok, 65)
+    save("dev", [pair("问题三", "回答")])
+    save("train", [first, variant])
+    with pytest.raises(ValueError, match="exposure conflict"):
+        build(cfg, tok, 65)
+    cfg["caps"] = dict(content=2, cluster=2)
+    plan, train, dev = build(cfg, tok, 65)
+    assert plan["distribution"]["source_id"]["a"]["repeated"] == 1
+    assert replay(plan, tok, 65) == (train, dev)
+    cfg["repeat_limits"] = {"source_id": {"a": .49}}
+    with pytest.raises(ValueError, match="repeat conflict"):
+        build(cfg, tok, 65)
+    cfg.pop("repeat_limits")
+    cfg["clusters"] = {normalized_content_hash(variant): "reviewed"}
+    assert {row["cluster"] for row in build(cfg, tok, 65)[1]} == {"reviewed"}
+    cfg["clusters"][normalized_content_hash(first)] = "other"
+    with pytest.raises(ValueError, match="conflicting clusters"):
+        build(cfg, tok, 65)
+
+
+@pytest.mark.parametrize("bad", [float("inf"), -float("inf"), float("nan"), -1.])
+def test_mixture_checks_individual_supervised_losses(tok, bad):
+    from types import SimpleNamespace
+    from nanochat.offline_mixture import compare
+
+    class Fixed:
+        training = False
+        config = SimpleNamespace(vocab_size=tok.get_vocab_size())
+
+        def __init__(self, value):
+            self.value = value
+
+        def get_device(self):
+            return "cpu"
+
+        def __call__(self, x, y, loss_reduction):
+            loss = torch.full_like(y, self.value, dtype=torch.float)
+            loss[0, 0] = float("nan")  # ignored user token
+            return loss
+
+    rows = [dict(pair("问", "答"), domain="zh")]
+    assert compare(Fixed(1.), Fixed(3.), rows, tok) == {"zh": 2.}
+    for models in ((Fixed(bad), Fixed(3.)), (Fixed(1.), Fixed(bad))):
+        with pytest.raises(ValueError, match="supervised loss"):
+            compare(*models, rows, tok)
+
+
 def spec(root):
     for split in ("train", "dev"):
         rows = [dict(pair(split+str(i)+"x"*24, "response"+str(i)), domain=str(i % 2), task="copy")

@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import unicodedata
 
 
@@ -90,9 +91,17 @@ def prompt_key(text):
     return hashlib.sha256(" ".join(normalized.split()).encode()).digest()
 
 
-def questions(messages):
+def reward_question_key(text):
+    """Conservative wording variants. Preserve numbers, operators, negation and case."""
+    text = unicodedata.normalize("NFKC", required_text(text, "reward prompt")).strip()
+    core = re.sub(r"^(?:请问|麻烦问一下|请告诉我)[,、: ]*", "", text)
+    core = core.rstrip("。?! ")
+    return prompt_key(core or text)
+
+
+def questions(messages, *, key=prompt_key):
     if isinstance(messages, str):
-        yield prompt_key(messages)
+        yield key(messages)
         return
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise ValueError("Invalid prompt messages")
@@ -101,15 +110,16 @@ def questions(messages):
             content = message["content"]
             if isinstance(content, list):
                 content = "".join(required_text(part["text"], "prompt part") for part in content)
-            yield prompt_key(content)
+            yield key(content)
 
 
 class SplitGuard:
     """Register all validation identities before admitting any training source."""
-    def __init__(self, mode, *, held_out=None, include_documents=False):
+    def __init__(self, mode, *, held_out=None, include_documents=False, reward=False):
         self.mode = mode
         self.held_out = set() if held_out is None else held_out
         self.include_documents = include_documents
+        self.reward = reward
 
     def check(self, row, validation):
         keys = set()
@@ -120,6 +130,8 @@ class SplitGuard:
             keys.add(("order", str(order).strip()))
         if self.mode == "cpt" and self.include_documents:
             keys.add(("prompt", prompt_key(row["text"])))
+            if self.reward:
+                keys.add(("reward_question", reward_question_key(row["text"])))
         if self.mode != "cpt":
             if self.mode == "rlvr":
                 if row.get("split") == "test" or (not validation and row.get("split", "train") != "train"):
@@ -132,13 +144,17 @@ class SplitGuard:
                 raise ValueError("Missing user prompt")
             # DPO scores only the last answer. KD supervises all assistant turns.
             keys.update(("prompt", item) for item in (users[-1:] if self.mode == "dpo" else users))
-        for field in ("group_id", "parent_id", "sample_id"):
+            if self.reward:
+                variants = list(questions(messages, key=reward_question_key))
+                keys.update(("reward_question", item) for item in (variants[-1:] if self.mode == "dpo" else variants))
+        for field in ("group_id", "parent_id", "sample_id", "semantic_cluster"):
             value = row.get(field)
             if value is not None:
                 if type(value) not in (str, int) or not str(value).strip():
                     raise ValueError(f"Invalid {field}")
-                keys.add(("group" if field == "group_id" else "sample", str(value).strip()))
+                namespace = {"group_id": "group", "semantic_cluster": "semantic_cluster"}.get(field, "sample")
+                keys.add((namespace, str(value).strip()))
         if validation:
             self.held_out.update(keys)
         elif keys & self.held_out:
-            raise ValueError("Validation leakage: shared prompt, group or parent sample")
+            raise ValueError("Validation leakage: shared prompt, group or parent sample, or semantic cluster")

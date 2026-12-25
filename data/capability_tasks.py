@@ -10,7 +10,9 @@ import random
 import tempfile
 
 
-VERSION = "capability-tasks-v1"
+VERSION = "capability-tasks-v2"
+# Keep unrelated composition and binding inputs paired with the v1 baseline.
+_INPUT_STREAM = "capability-tasks-v1"
 SPLITS = ("train", "dev", "test")
 COMPOSITIONS = {
     "train": (("extract", "reverse", "add"), ("extract", "add"), ("reverse", "add")),
@@ -58,36 +60,50 @@ def composition_group(split, prefix, digits, increment, operations):
                      operation_result(value, operations, increment))])]
 
 
-def memory_group(split, entity, old, new, distractor):
+def memory_group(split, entity, other, old, new, distractor, rng):
     intro = {
         "train": f"请登记：{entity} 的当前代号为 {old}。只回复已登记。",
         "dev": f"录入资料，{entity} 目前使用 {old}。请回答已登记。",
         "test": f"建一条档案：{entity} 现在的代号是 {old}。确认语只写已登记。",
     }[split]
-    return [("memory", [
-        (intro, "已登记"),
-        (f"另一个对象 {entity}V 使用代号 {distractor}。只回复已登记。", "已登记"),
-        (f"更新 {entity} 的代号为 {new}。原代号保留为历史。只回复已更新。", "已更新"),
-        (f"{entity} 当前的代号是什么？只写代号。", new),
-        (f"{entity} 更新前的代号是什么？只写代号。", old),
-        (f"{entity}V 的代号是什么？只写代号。", distractor),
-    ])]
+    turns = {
+        "register": (intro, "已登记"),
+        "distractor": (f"登记 {other} 使用代号 {distractor}。只回复已登记。", "已登记"),
+        "update": (f"更新 {entity} 的代号为 {new}。原代号保留为历史。只回复已更新。", "已更新"),
+        "current": (f"{entity} 当前的代号是什么？只写代号。", new),
+        "previous": (f"{entity} 更新前的代号是什么？只写代号。", old),
+        "other": (f"{other} 的代号是什么？只写代号。", distractor),
+    }
+    # Preserve chronology while removing the fixed position of unrelated facts.
+    order = ["register", "update"]
+    order.insert(rng.randrange(3), "distractor")
+    order.extend(rng.sample(MEMORY_TURNS[3:], 3))
+    return [("memory", [turns[name] for name in order])], order
 
 
-def grounding_group(split, entity, original, revised, distractor):
+def grounding_group(split, entity, other, absent, original, revised, distractor, rng):
     templates = {
         "train": "依据记录回答。记录：{record}。{question}",
         "dev": "只采用本题给出的资料，不沿用旧答案。资料：{record}。{question}",
         "test": "档案摘录：{record}。请以这份摘录为准。{question}",
     }
     question = f"{entity} 当前使用什么代号？有记录只写代号，无记录只写{UNKNOWN}。"
-    alternatives = (
-        ("grounding_original", f"{entity} 的代号为 {original}", original),
-        ("grounding_revised", f"{entity} 的代号为 {revised}", revised),
-        ("grounding_missing", f"{entity}V 的代号为 {distractor}", UNKNOWN),
-    )
-    return [(task, [(templates[split].format(record=record, question=question), answer)])
-            for task, record, answer in alternatives]
+    # Same slots, counts and distractor in a contrast. Missing changes only the
+    # subject of one fact, never the number or alphabet of candidate codes.
+    slots = [0, 1]
+    if rng.randrange(2):
+        slots.append(rng.randrange(2))
+    rng.shuffle(slots)
+    rows = []
+    for task, name, code, answer in (
+        ("grounding_original", entity, original, original),
+        ("grounding_revised", entity, revised, revised),
+        ("grounding_missing", absent, original, UNKNOWN),
+    ):
+        facts = [f"{name} 的代号为 {code}", f"{other} 的代号为 {distractor}"]
+        record = "；".join(facts[i] for i in slots)
+        rows.append((task, [(templates[split].format(record=record, question=question), answer)]))
+    return rows
 
 
 def everyday_groups(split, index, rng):
@@ -174,13 +190,16 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
         raise ValueError("Expected a valid split, positive count and integer seed")
     if type(binding) is not bool or type(varied_queries) is not bool or (varied_queries and not binding):
         raise ValueError("Expected boolean flags; varied queries require --binding")
-    rng = random.Random(digest([VERSION, split, seed]))
+    rng = random.Random(digest([_INPUT_STREAM, split, seed]))
     prefix = {"train": "A", "dev": "G", "test": "N"}[split]
     rows, cases = [], []
     for index in range(count):
         entity = f"{prefix}{index:06d}"
-        # Distinct code classes avoid collisions between original, revised and distractor.
-        old, new, distractor = [f"{entity}{label}{rng.randrange(100):02d}" for label in "UVZ"]
+        codes = [f"{entity}{label}{rng.randrange(100):02d}" for label in "UVZ"]
+        facts = random.Random(digest([VERSION, "facts", split, seed, index]))
+        facts.shuffle(codes)
+        names = [f"{prefix}{index:06d}{suffix}" for suffix in facts.sample("ABCDEFGHJKLMNPQRST", 3)]
+        memory, turn_names = memory_group(split, *names[:2], *codes, facts)
         # Use a split-distinct numeric residue and unique index for numeric-only prompts.
         digits = f"{index + 1}{SPLITS.index(split) + 1}{rng.randrange(10)}"
         increment = rng.randint(2, 31)
@@ -189,13 +208,13 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
                                              COMPOSITIONS[split][index % len(COMPOSITIONS[split])]),
             "composition_atomic": composition_group(split, entity, digits, increment,
                                                     ATOMICS[index % len(ATOMICS)]),
-            "memory": memory_group(split, entity, old, new, distractor),
-            "grounding": grounding_group(split, entity, old, new, distractor),
+            "memory": memory,
+            "grounding": grounding_group(split, *names, *codes, facts),
         }
         if everyday:
             groups.update(everyday_groups(split, index, random.Random(digest([seed, split, index]))))
         if binding:
-            binding_rng = random.Random(digest([VERSION, "binding", seed, split, index]))
+            binding_rng = random.Random(digest([_INPUT_STREAM, "binding", seed, split, index]))
             groups.update(binding_groups(split, binding_rng, varied_queries=varied_queries))
         for task_family, transcripts in groups.items():
             group_id = digest([VERSION, split, seed, task_family, index])
@@ -215,7 +234,7 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
                         case["scoring_rule"] = "json_object_v1"
                     if task_family == "memory":
                         case.update(episode_id=group_id, turn_index=turn_index)
-                        case["domain"] = f"memory_{MEMORY_TURNS[turn_index]}"
+                        case["domain"] = f"memory_{turn_names[turn_index]}"
                     if task_family == "grounding":
                         case["contrast_id"] = group_id
                     if task_family in ("binding_direct", "binding_two_hop"):

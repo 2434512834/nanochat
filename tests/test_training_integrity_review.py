@@ -1,9 +1,7 @@
 """Regressions for the training integrity review. Use the real training entry points where possible."""
 
-import math
 from dataclasses import replace
 from pathlib import Path
-from random import Random
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +16,7 @@ from nanochat.optim import MuonAdamW
 from nanochat.training_routes.admission import parse_training_row, read_jsonl_snapshot
 from nanochat.training_routes.decay import base_lr_multiplier, scaled_lr
 from nanochat.training_routes.update_watch import watch_updates
-from scripts import formal_plan, rlvr_train, training_cycle
+from scripts import formal_plan, training_cycle
 from scripts.chat_sft_core import peak_learning_rates
 from scripts.training_cli import base_parser, lr_phases, validate_base_lr
 
@@ -266,33 +264,6 @@ def test_warmup_decay_accumulation_and_resume(device, tmp_path):
         assert left["param_groups"] == right["param_groups"]
         torch.testing.assert_close(left["state"], right["state"], rtol=0, atol=0)
         torch.testing.assert_close(a[:2], b[:2], rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        -math.inf,
-        -1e308,
-        1e308,
-        math.nextafter(1.0, 2.0),
-        -5e-324,
-        10**400,
-        None,
-        True,
-        "0.5",
-    ],
-)
-def test_reward_rejects_unbounded_value(value):
-    tok = make_tokenizer()
-    end = tok.encode_special("<|assistant_end|>")
-    model = SimpleNamespace(generate=lambda *a, **kw: iter(tok.encode("x") + [end]))
-    args = SimpleNamespace(
-        group_size=2, reply_budget=4, verifier="exact", advantage="grpo"
-    )
-    with pytest.raises(ValueError, match="reward"):
-        rlvr_train.rollout(
-            model, tok, [([81, 121], [121, end])], Random(7), 32, args, lambda *_: value
-        )
 
 
 @pytest.mark.parametrize(

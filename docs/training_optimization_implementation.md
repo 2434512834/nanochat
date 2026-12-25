@@ -1,5 +1,22 @@
 # 训练优化实现与操作
 
+## 3d4f8b6 复核后的增量
+
+以下变更不新增训练开关。只在相应离线命令和本地冻结配方入口生效。原有参数、权重、模型与优化器保持不变。新增测试均在 `tests/test_training_optimization.py`。
+
+|项目|已证实的缺口和改动|回归及回退|
+|---|---|---|
+|P0-02 监督审计|`scripts/audit_supervision.py` 的 audit 先判断记录类型，每行检查 ID、Mask 与区域对齐。保留 rejected 标记，增加 rejection_reason。拒绝样本才额外检查完整监督位置，合法样本维持原有路径|test_audit_rejections_are_local_and_distinguishable。旧消费者可忽略新字段。需恢复旧输出时仅回退该文件的本轮差异|
+|P0-03/04 本地采样与曝光|`nanochat/local_recipe.py` 在 _records 以完整会话 Token ID 的 SHA256 联结等价表示。仍保留规范化消息哈希的等价关系。build 汇集所有别名的人工簇标注，冲突时拒绝。相同输入共用首个内容键，划分、上限、重复比例及提交分布按同一键计算|test_recipe_rendered_identity。无别名配方继续原样重放。有冲突的历史计划会拒绝，须查清来源并以新计划另开训练。仅为复核历史运行可使用原提交，禁止改写检查点|
+|P0-05 评测矩阵|`eval/training_matrix.py` 用首个检查点的分词器检查整个题库的渲染提示。select 和 measure 共用 _prompt，答案不参与提示身份。后续检查点仍校验同一分词器|test_matrix_rejects_equivalent_rendered_prompts。回退该文件可重现原评分协议。单独调用 select 未传 tokenizer 时只检查原始消息及 ID|
+|P1-03 离线调权|`nanochat/offline_mixture.py` 的 compare 在差值截断之前分别检查两侧有效位置的交叉熵。拒绝非有限值或负数，忽略位不影响统计|test_mixture_checks_individual_supervised_losses。停用差值实验改用核准的静态配方，无需修改训练器|
+
+监督审计的 invalid_record 表示类型、角色、空回答或协议错误。zero_supervision 表示完整样本没有任何有效目标。prompt_too_long 表示给定容量内尚未出现监督位置。incomplete_reply 表示已出现监督位置，但首个完整回答未能放下。仍有完整前缀时沿用 complete_reply_prefix。坏记录会写入 JSONL，命令最终返回非零。此处处理的是可解析的 JSON 记录，文件语法损坏仍在读取时失败。
+
+校验只覆盖传入的样本、划分及分词器。冻结配方检查整段会话，评测检查不含答案的完整提示。不同 Token 序列的近义改写仍需人工簇或外部去重。代码不会自动删除样本、纠正冲突答案或读取未传入的封存语料。相同归一化内容指向多个不一致的已登记内容键时会报告冲突并停止冻结。
+
+## 原有入口与历史实验
+
 [审计基线](training_optimization_audit.md) · [原始数值与复现命令](training_optimization_benchmark.md) · [验收、风险和默认值](training_optimization_acceptance.md)
 
 各项按编号关联四份文档。下表列出现有能力、缺口、变更文件、机制、参数、测试及回滚。验收文档按同一编号给出正确性、质量、速度、显存、恢复、建议和局限。所有候选均需主动选择。对已经开始的任务，恢复时应保持原运行策略与数据不变。切换方案请使用独立运行目录。

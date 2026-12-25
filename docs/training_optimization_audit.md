@@ -1,5 +1,14 @@
 # 训练优化审计
 
+## main 3d4f8b6 正向收益复核前记录
+
+本轮 GitHub main 与本地 HEAD 同为 3d4f8b605137a8d5b94e017465a5d41ee3aaaa11。保护已有的 D32 验收文档改动、未跟踪的审计资料及实验产物。WSL 无发行版，在已运行的云端 Ubuntu 22.04 独立目录验证，Python 3.11、PyTorch 2.9.1+cu128。A800 有其他任务，先屏蔽 CUDA。以下旧记录及后续三份文档的旧数据均属于历史批次。
+
+- P0 先重跑隔离和归一化。scripts/audit_supervision.audit 在异常处理前读取行属性，非对象可能中断全批。检查 chat_protocol → packer → worker，区分未监督、提示超限与回答被截，验证角色、掩码、shift、无明细默认值及异常退出。
+- P0 检查 scripts/chat_sft → nanochat/local_recipe.build/replay → 采样、曝光和恢复。原始消息包含不影响模型的 metadata，怀疑能绕过重复与划分检查。eval/training_matrix.select → measure 有类似风险。先构造同 Token 异结构、同答异题及独立划分，验证不改变有效配方的内容摘要、索引、续训和评分。防止错误合并近似文本、丢失簇限制或误读封存集。
+- P1 检查 nanochat/offline_mixture.compare → bounded_weights 的非有限参考损失能否被正部截断掩盖。验证忽略位、有效位、领域质量门禁和极值。复测 GAP、长度尾段和四步对二加二。只纳入能用反例证明的修复，测试置于 tests/test_training_optimization.py 及相关原套件。
+- P2 复核既有基准及数值测试。无独占 GPU 和完整端到端证据时，不升级算子、分词和正式默认值。不修改模型或优化器、CUDA 流、KV、生成与分布式协议。九类风险、命令、未验证范围及回滚见本轮验收与实现记录。
+
 ## 修改前记录
 
 本地 main 与 origin/main 均为 42f6db638d0d551a99802503c2481aeb4a4b0a45。开始时跟踪文件干净，保留未跟踪的既有实验、备份、日志和密钥指纹。对照 docs/regression-audit-policy.md 和 docs/checkpoint_current_only.md。上轮 GPU MHA 重启存在微小浮点差异，不作为放宽本次容差的理由。Windows 主机没有 WSL 发行版，按授权在云端 Linux 独立副本验证，单 A800 80GB，数据盘余 33 GiB。禁止改变正式默认值或启动正式训练。

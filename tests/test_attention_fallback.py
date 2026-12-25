@@ -207,79 +207,26 @@ class TestFlashAttentionVsSDPA:
     DEVICE = "cuda"
     DTYPE = torch.bfloat16
 
-    def test_basic_causal(self, compare_flash_with_sdpa):
-        """Basic causal attention."""
-        B, T, H, D = 2, 64, 4, 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+    @pytest.mark.parametrize("case, batch, length, q_heads, kv_heads, head_dim, window", [
+        ("basic_causal", 2, 64, 4, 4, 32, (64, 0)),
+        ("full_context", 2, 128, 4, 4, 32, (-1, -1)),
+        ("sliding_window", 2, 128, 4, 4, 32, (32, 0)),
+        ("gqa", 2, 64, 8, 2, 32, (64, 0)),
+        ("larger_model", 4, 256, 12, 12, 64, (-1, -1)),
+    ])
+    def test_causal_attention(
+        self, compare_flash_with_sdpa, case, batch, length, q_heads, kv_heads, head_dim, window,
+    ):
+        q = torch.randn(batch, length, q_heads, head_dim, device=self.DEVICE, dtype=self.DTYPE)
+        k = torch.randn(batch, length, kv_heads, head_dim, device=self.DEVICE, dtype=self.DTYPE)
+        v = torch.randn(batch, length, kv_heads, head_dim, device=self.DEVICE, dtype=self.DTYPE)
 
         def run(backend):
-            return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0), backend=backend)
+            return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window, backend=backend)
 
-        y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "basic_causal")
-        print(f"basic_causal: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
-
-    def test_full_context(self, compare_flash_with_sdpa):
-        """Full context (window_size=-1)."""
-        B, T, H, D = 2, 128, 4, 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-
-        def run(backend):
-            return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1), backend=backend)
-
-        y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "full_context")
-        print(f"full_context: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
-
-    def test_sliding_window(self, compare_flash_with_sdpa):
-        """Sliding window attention."""
-        B, T, H, D = 2, 128, 4, 32
-        window = 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-
-        def run(backend):
-            return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(window, 0), backend=backend)
-
-        y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "sliding_window")
-        print(f"sliding_window: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
-
-    def test_gqa(self, compare_flash_with_sdpa):
-        """Group Query Attention (fewer KV heads than Q heads)."""
-        B, T, D = 2, 64, 32
-        n_heads = 8
-        n_kv_heads = 2
-
-        q = torch.randn(B, T, n_heads, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
-
-        def run(backend):
-            return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0), backend=backend)
-
-        y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "gqa")
-        print(f"gqa: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
-
-    def test_larger_model(self, compare_flash_with_sdpa):
-        """Larger dimensions closer to real model."""
-        B, T, H, D = 4, 256, 12, 64
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-
-        def run(backend):
-            return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1), backend=backend)
-
-        y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "larger_model")
-        print(f"larger_model: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
+        y_flash, y_sdpa = compare_flash_with_sdpa(run, head_dim)
+        max_diff, mean_diff = assert_close(y_flash, y_sdpa, case)
+        print(f"{case}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
     def test_kvcache_prefill(self, compare_flash_with_sdpa):
         """Test prefill (inserting multiple tokens into empty cache)."""
@@ -304,10 +251,13 @@ class TestFlashAttentionVsSDPA:
         max_diff, mean_diff = assert_close(y_flash, y_sdpa, "prefill")
         print(f"prefill: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_kvcache_single_token(self, compare_flash_with_sdpa):
-        """Test single token generation (cache already has content)."""
+    @pytest.mark.parametrize("case, T_prefill, window", [
+        ("single_token", 16, 64),
+        # With 32 cached tokens, ignoring the left window during Tq=1 decode changes the result.
+        ("single_token_sliding_window", 32, 8),
+    ])
+    def test_kvcache_single_token(self, compare_flash_with_sdpa, case, T_prefill, window):
         B, T_max, H, D = 2, 64, 4, 32
-        T_prefill = 16
 
         k_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -324,45 +274,12 @@ class TestFlashAttentionVsSDPA:
             return flash_attn.flash_attn_with_kvcache(
                 q_single, k_cache, v_cache, k=k_single, v=v_single,
                 cache_seqlens=cache_seqlens,
-                causal=True, window_size=(T_max, 0), backend=backend
+                causal=True, window_size=(window, 0), backend=backend
             )
 
         y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "single_token")
-        print(f"single_token: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
-
-    def test_kvcache_single_token_sliding_window(self, compare_flash_with_sdpa):
-        """Test single token decode with sliding window smaller than cache size.
-
-        This catches the bug where SDPA ignores window_size during Tq=1 decode.
-        When window < Tk, FA3 only attends to the last (window+1) tokens,
-        but SDPA was attending to all cached tokens.
-        """
-        B, T_max, H, D = 2, 64, 4, 32
-        T_prefill = 32  # Enough tokens to exceed window
-        window = 8      # Window SMALLER than cache size
-
-        k_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        q_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-
-        def run(backend):
-            k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
-            v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
-            k_cache[:, :T_prefill, :, :] = k_init
-            v_cache[:, :T_prefill, :, :] = v_init
-            cache_seqlens = torch.full((B,), T_prefill, dtype=torch.int32, device=self.DEVICE)
-            return flash_attn.flash_attn_with_kvcache(
-                q_single, k_cache, v_cache, k=k_single, v=v_single,
-                cache_seqlens=cache_seqlens,
-                causal=True, window_size=(window, 0), backend=backend  # window=8 < Tk=33
-            )
-
-        y_flash, y_sdpa = compare_flash_with_sdpa(run, D)
-        max_diff, mean_diff = assert_close(y_flash, y_sdpa, "single_token_sliding_window")
-        print(f"single_token_sliding_window: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
+        max_diff, mean_diff = assert_close(y_flash, y_sdpa, case)
+        print(f"{case}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
     @pytest.mark.parametrize(
         "kv_heads, head_dim, dtype",

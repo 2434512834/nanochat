@@ -1,6 +1,7 @@
 """Input failures must stop stage training before the first update or publication."""
 import hashlib
 import json
+import math
 import sys
 from random import Random
 from types import SimpleNamespace
@@ -26,6 +27,10 @@ def test_jsonl_physical_lines_and_hash(tmp_path, separator):
     hashes = {}
     assert post_train.read_rows(path, hashes) == rows
     assert hashes[path] == hashlib.sha256(data).hexdigest()
+
+
+def test_jsonl_rejects_duplicate_keys(tmp_path):
+    path = tmp_path / "train.jsonl"
     path.write_bytes(b'{"text":"x"}\n{"text":"a","text":"b"}')
     with pytest.raises(ValueError, match="Duplicate JSON key"):
         post_train.read_rows(path, {})
@@ -75,7 +80,12 @@ def test_bad_head_rejected_before_device_transfer(tmp_path, override):
         reward_train.load_head(path, "id", "cpu")
 
 
-@pytest.mark.parametrize("score", [float("nan"), float("inf"), -0.1, 1.1])
+@pytest.mark.parametrize("score", [
+    math.nan, math.inf, -math.inf,
+    -0.1, 1.1, -1e308, 1e308,
+    math.nextafter(1.0, 2.0), -5e-324,
+    10**400, None, True, "0.5",
+])
 def test_invalid_score_not_clipped_into_reward(score):
     tok = make_tokenizer()
     end = tok.encode_special("<|assistant_end|>")

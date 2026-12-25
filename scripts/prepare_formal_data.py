@@ -51,8 +51,9 @@ def mid_rows(kd, dev, seen):
     docs = list(dialogues())
     for text in docs:
         yield "knowledge",text
-    for j in range(0,len(docs)-64,64):
-        yield "long","\n\n".join(docs[j:j+64])
+    group_size = 64
+    for end in range(group_size, len(docs) + 1, group_size):
+        yield "long", "\n\n".join(docs[end-group_size:end])
     for j in range(128 if dev else 2048):
         i = j + (7000000 if dev else 6000000)
         math,science,logic,evidence = tasks(i)

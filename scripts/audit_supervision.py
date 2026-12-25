@@ -3,10 +3,10 @@ import argparse
 import json
 from pathlib import Path
 
-from nanochat.chat_protocol import render_complete_supervised_prefix
+from nanochat.chat_protocol import render_complete_supervised_prefix, render_supervised_conversation
 from nanochat.local_recipe import _source
 from nanochat.prefetch_worker import Supervised, arrays
-from nanochat.supervised_loss import REGION_NAMES, resolve_region_weights
+from nanochat.supervised_loss import REGION_NAMES, resolve_region_weights, valid_region_ids
 from nanochat.tokenizer import get_tokenizer
 from scripts.chat_sft_core import ConversationPacker
 
@@ -37,19 +37,36 @@ def roles(tok, ids, regions):
 
 
 def audit(data, tok, capacity, weights, detail=False):
+    if type(capacity) is not int or capacity < 2:
+        raise ValueError("audit capacity must include an input and a target")
     end = tok.encode_special("<|assistant_end|>")
     valid, metadata = [], []
     for i in range(len(data)):
-        row = data[i] or {}
-        info = dict(sample_id=row.get("sample_id", i), source_id=row.get("source_id", "local"))
+        row = data[i]
+        info = dict(sample_id=i, source_id="local")
+        reason = "invalid_record"
         try:
+            if not isinstance(row, dict):
+                raise ValueError("expected a conversation object")
+            info.update(sample_id=row.get("sample_id", i), source_id=row.get("source_id", "local"))
             rendered = render_complete_supervised_prefix(tok, row, capacity, end)
             if rendered is None:
-                raise ValueError("zero supervision or no complete assistant reply")
+                # Diagnose only rejected records. Keep the SFT admission decision unchanged.
+                _, full_mask, _ = render_supervised_conversation(tok, row)
+                if not any(full_mask):
+                    reason = "zero_supervision"
+                elif not any(full_mask[:capacity]):
+                    reason = "prompt_too_long"
+                else:
+                    reason = "incomplete_reply"
+                raise ValueError(f"{reason} at capacity {capacity}")
             ids, mask, regions, cut = rendered
+            if len(ids) != len(mask) or not valid_region_ids(mask, regions):
+                raise ValueError("inconsistent token, mask or region alignment")
             token_roles = roles(tok, ids, regions)
         except (KeyError, TypeError, ValueError) as exc:
-            yield dict(info, error=str(exc), supervised_tokens=0, truncation_reason="rejected")
+            yield dict(info, error=str(exc), supervised_tokens=0, truncation_reason="rejected",
+                       rejection_reason=reason)
             continue
         valid.append(rendered)
         metadata.append((info, token_roles, row["messages"]))

@@ -14,14 +14,19 @@ from nanochat.checkpoint_manager import load_model, tokenizer_sha256
 from nanochat.local_recipe import digest
 
 
-def select(rows, split):
+def _prompt(tok, case):
+    messages = case["messages"] + [dict(role="assistant", content="")]
+    return tok.render_for_completion({"messages": messages})
+
+
+def select(rows, split, *, tokenizer=None):
     if split not in ("dev", "test"):
         raise ValueError("only held-out partitions can be scored")
     seen, ids, selected = set(), set(), []
     for r in rows:
         if r["split"] not in ("train", "dev", "test"):
             raise ValueError("unknown partition")
-        key = digest(r["messages"])
+        key = digest(_prompt(tokenizer, r) if tokenizer is not None else r["messages"])
         if key in seen or r["id"] in ids:
             raise ValueError("duplicate prompt or sample identity across suite")
         ids.add(r["id"])
@@ -35,8 +40,7 @@ def select(rows, split):
 
 @torch.inference_mode()
 def measure(model, tok, case, budget):
-    messages = case["messages"] + [dict(role="assistant", content=case["answer"])]
-    prompt = tok.render_for_completion({"messages": messages})
+    prompt = _prompt(tok, case)
     answer = tok.encode(case["answer"])
     eos = tok.encode_special("<|assistant_end|>")
     size = len(case["answer"].encode())
@@ -123,7 +127,7 @@ if __name__ == "__main__":
     parser.add_argument("--attention-backend", choices=("sdpa", "fa2", "fa2-torch", "fa3"))
     args = parser.parse_args()
     rows = [json.loads(line) for line in args.suite.read_text(encoding="utf-8").splitlines()]
-    suite = select(rows, args.split)
+    suite = None
     protocol = dict(split=args.split, sha256=digest(rows), budget=args.budget, backend=args.attention_backend, checkpoints=[])
     runs = []
     for stage, tag, step in args.run:
@@ -132,6 +136,8 @@ if __name__ == "__main__":
         protocol["checkpoints"].append(dict(stage=stage, tag=tag, step=int(step), id=meta.get("checkpoint_id")))
         if protocol.setdefault("tokenizer", tokenizer_sha256(tok)) != tokenizer_sha256(tok):
             raise ValueError("tokenizer mismatch")
+        if suite is None:
+            suite = select(rows, args.split, tokenizer=tok)
         runs.append((stage, f"{tag}/{step}", [measure(model, tok, r, args.budget) for r in suite]))
         del model
     write(args.output, matrix(runs), protocol)

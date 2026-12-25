@@ -187,7 +187,7 @@ def main():
     hashes = {}
     validation = read_rows(a.validation, hashes)
     train = read_rows(a.train, hashes)
-    guard = SplitGuard("cpt", include_documents=True) if a.kind == "quality" else SplitGuard("dpo")
+    guard = SplitGuard("cpt" if a.kind == "quality" else "dpo", include_documents=True, reward=True)
     for rows, held in ((validation, True), (train, False)):
         for row in rows:
             guard.check(row, held)
