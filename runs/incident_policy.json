@@ -1,0 +1,22 @@
+{
+  "recovery": {
+    "incidents": {
+      "enabled": false,
+      "rules": {
+        "loss_spike": {"action": "record"},
+        "nan": {"action": "stop"},
+        "inf": {"action": "stop"},
+        "gradient": {"action": "stop", "consecutive": 2},
+        "flat_reward": {"action": "stop", "consecutive": 20},
+        "zero_supervision": {"action": "stop"},
+        "oom": {"action": "stop"},
+        "disk_full": {"action": "stop"},
+        "checkpoint_write": {"action": "stop"},
+        "checkpoint_read": {"action": "stop"},
+        "data_read": {"action": "stop"},
+        "environment": {"action": "stop"},
+        "unknown": {"action": "stop"}
+      }
+    }
+  }
+}

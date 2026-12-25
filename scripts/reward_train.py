@@ -198,8 +198,11 @@ def main():
                  features(model, tok, validation, a.kind, batch_size=a.feature_batch_size), a.kind, a.epochs)
     result["feature_batch_size"] = a.feature_batch_size
     print(json.dumps({k: v for k, v in result.items() if k != "weight"}))
+    from data.session_identity import SESSION_VERSION, compact_hash
+    prompts = [r["text" if a.kind == "quality" else "prompt"] for r in train + validation]
     result.update(source=meta["checkpoint_id"], inputs=hashes, kind=a.kind,
-                  prompts=[prompt_key(r["text" if a.kind == "quality" else "prompt"]).hex() for r in train+validation])
+                  prompts=[prompt_key(text).hex() for text in prompts],
+                  session_isolation=SESSION_VERSION, compact_prompts=[compact_hash(text) for text in prompts])
     _save_head(Path(a.output), result)
 
 

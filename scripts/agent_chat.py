@@ -62,7 +62,7 @@ def _plain(question, policy):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("question", help="Chinese task or chat message")
     parser.add_argument("--mode", choices=("chat", "auto", "readonly", "business"), default="auto")
     parser.add_argument("--tools", nargs="*", help="Explicit tool names; empty list switches to plain chat")

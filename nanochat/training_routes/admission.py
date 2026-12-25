@@ -6,6 +6,8 @@ import math
 import re
 import unicodedata
 
+from data.session_identity import SESSION_FIELDS, compact_hash, session_keys
+
 
 def _unique_object(pairs):
     values = dict(pairs)
@@ -113,16 +115,58 @@ def questions(messages, *, key=prompt_key):
             yield key(content)
 
 
+def _session_keys(row, messages):
+    """Account for the actual transcript, including both sides of a preference."""
+    if messages is None:
+        return session_keys(required_text(row.get("text"), "document"), [])
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+    keys, pairs, parts = set(), [], []
+    pending = None
+    for message in messages:
+        value = message["content"]
+        if isinstance(value, list):
+            value = "".join(part["text"] for part in value)
+        role = message["role"]
+        parts.append(required_text(value, "turn"))
+        if role == "user":
+            pending = value
+            # Observations such as tool timeouts are shared by unrelated Agent tasks.
+            if "agent_metadata" not in row or not pairs:
+                keys.add(("compact_prompt", compact_hash(value)))
+        elif role == "assistant" and pending is not None:
+            pairs.append((pending, value))
+            pending = None
+    if "agent_metadata" in row:
+        keys.add(("compact", compact_hash("\n".join(parts))))
+        return keys
+    if pending is None:
+        keys.update(session_keys("\n".join(parts), pairs))
+    else:
+        # Development prompts and online preference rows may have no labelled reply.
+        keys.add(("compact", compact_hash("\n".join(parts))))
+        if pairs:
+            keys.update(session_keys("\n".join(parts[:-1]), pairs))
+        for field in ("chosen", "rejected", "response", "answer"):
+            answer = row.get(field)
+            if isinstance(answer, str) and answer.strip():
+                keys.update(session_keys("\n".join([*parts, answer]), [*pairs, (pending, answer)]))
+    return keys
+
+
 class SplitGuard:
     """Register all validation identities before admitting any training source."""
-    def __init__(self, mode, *, held_out=None, include_documents=False, reward=False):
+    def __init__(self, mode, *, held_out=None, include_documents=False, reward=False,
+                 session_isolation=False):
         self.mode = mode
         self.held_out = set() if held_out is None else held_out
         self.include_documents = include_documents
         self.reward = reward
+        self.session_isolation = session_isolation
 
     def check(self, row, validation):
         keys = set()
+        messages = None
         agent = row.get("agent_metadata")
         if agent is not None:
             expected = "dev" if validation else "train"
@@ -167,14 +211,24 @@ class SplitGuard:
                 if agent is not None:
                     variants = variants[:1]
                 keys.update(("reward_question", item) for item in (variants[-1:] if self.mode == "dpo" else variants))
-        for field in ("group_id", "parent_id", "sample_id", "semantic_cluster"):
+        fields = {"group_id": "group", "parent_id": "sample", "sample_id": "sample",
+                  "semantic_cluster": "semantic_cluster"}
+        if self.session_isolation:
+            keys.update(_session_keys(row, messages))
+            fields.update(dict.fromkeys(SESSION_FIELDS, "conversation"))
+            fields.update(family_id="group", counterfactual_group="group", counterfactual_group_id="group",
+                          document_id="document", source_document_id="document", source_document="document",
+                          problem_id="problem_id")
+        for field, namespace in fields.items():
             value = row.get(field)
             if value is not None:
                 if type(value) not in (str, int) or not str(value).strip():
                     raise ValueError(f"Invalid {field}")
-                namespace = {"group_id": "group", "semantic_cluster": "semantic_cluster"}.get(field, "sample")
                 keys.add((namespace, str(value).strip()))
         if validation:
             self.held_out.update(keys)
-        elif keys & self.held_out:
-            raise ValueError("Validation leakage: shared prompt, group or parent sample, or semantic cluster")
+        elif overlap := keys & self.held_out:
+            kinds = ", ".join(sorted({kind for kind, _ in overlap}))
+            raise ValueError(f"Validation leakage: shared prompt, group or parent sample, or semantic cluster ({kinds})")
+        if self.session_isolation:
+            return keys

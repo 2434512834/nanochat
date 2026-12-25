@@ -67,7 +67,8 @@ def deadline(config, started, group, spent, now):
     if group != "checkpoint":
         limit -= config["checkpoint_time_budget"]
     if group not in ("checkpoint", "evaluation"):
-        limit -= config["evaluation_time_budget"]
+        measured = config.get("measurements", {}).get("evaluation", {}).get("evaluation_latency", 0)
+        limit -= max(config["evaluation_time_budget"], measured)
     return min(limit, now + max(0, config[group + "_time_budget"] - spent.get(group, 0)))
 
 
@@ -95,6 +96,9 @@ class WorkerWindow:
     def __init__(self, path, device):
         self.path = Path(path)
         assignment = parse_training_row(self.path.read_bytes())
+        from nanochat.local_recipe import digest
+        if digest(assignment) != os.environ["NANOCHAT_WINDOW_SHA256"]:
+            raise ValueError("Formal window assignment changed")
         self.deadline = assignment["deadline"]
         self.directory = self.path.parent
         self.config = assignment["budget"]
@@ -103,6 +107,8 @@ class WorkerWindow:
         self.elapsed = self.inputs = self.targets = self.updates = 0
         self.last = 0
         self.checkpoint_used = assignment["checkpoint_used"]
+        self.pending_save = False
+        self.free_vram = None
 
     def complete(self, seconds, tokens, targets):
         self.elapsed += seconds
@@ -116,8 +122,16 @@ class WorkerWindow:
             if self.targets > 0:
                 self.measurements["effective_tokens_per_second"] = self.targets / self.elapsed
 
-    def stop_reason(self, budget):
+    def stop_reason(self, budget, root):
         now = time.time()
+        if self.pending_save:
+            self.after_save(root)
+        minimum = self.config.get("reserve_vram_bytes")
+        if minimum and self.device.type == "cuda" and self.updates % budget.config["window_size"] == 0:
+            import torch
+            self.free_vram, _ = torch.cuda.mem_get_info(self.device)
+            if self.free_vram < minimum:
+                return "formal_window_vram"
         rate = self.measurements.get("steps_per_second")
         margin = max(self.config["update_margin"], self.last, 1 / rate if rate else 0,
                      budget._forecast()["expected_step_seconds"])
@@ -131,6 +145,7 @@ class WorkerWindow:
     def after_save(self, root):
         if self.config.get("checkpoint_bytes") is not None:
             self.checkpoint_used = checkpoint_usage(root)
+        self.pending_save = False
 
     def report(self, budget, reason):
         now = time.time()
@@ -139,6 +154,7 @@ class WorkerWindow:
         _write_json_atomic(self.directory / "progress.json",
                            dict(values, reason=reason, updated_at=now, updates=self.updates,
                                 stage=budget.state["stage"], checkpoint_bytes=self.checkpoint_used,
+                                free_vram_bytes=self.free_vram if self.free_vram is not None else UNKNOWN,
                                 used=budget.state["used"]))
 
 

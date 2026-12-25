@@ -13,6 +13,7 @@
   ],
   "resources": {
     "3090": {
+      "delta_samples": 4096,
       "device": "cuda",
       "batch_size": 1,
       "gradient_accumulation": 8,
@@ -45,6 +46,7 @@
       "gradient_checkpointing": "off"
     },
     "4060ti": {
+      "delta_samples": 4096,
       "device": "cuda",
       "batch_size": 1,
       "gradient_accumulation": 4,
@@ -61,6 +63,7 @@
       "gradient_checkpointing": "block"
     },
     "a800": {
+      "delta_samples": 4096,
       "device": "cuda",
       "batch_size": 1,
       "gradient_accumulation": 8,

@@ -8,6 +8,7 @@ from collections import Counter
 from decimal import Decimal
 
 from data.parquet.quality import evaluate_quality, validate_quality_rules
+from data.session_identity import SESSION_FIELDS
 from nanochat.chat_protocol import validate_chat_fields
 from nanochat.training_routes.admission import required_text
 
@@ -18,8 +19,8 @@ LONG_TYPES = {"native_document", "continuous_dialogue", "related_documents",
 GROUPS = {
     "id": "sample_id", "sample_id": "sample_id", "parent_id": "sample_id",
     "group_id": "group", "counterfactual_group": "group", "counterfactual_group_id": "group",
-    "conversation_id": "conversation", "session_id": "conversation", "episode_id": "conversation",
-    "message_tree_id": "conversation", "document_id": "document", "source_document": "document",
+    **dict.fromkeys(SESSION_FIELDS, "conversation"),
+    "document_id": "document", "source_document": "document",
     "source_document_id": "document", "code_source": "code_source", "problem_id": "problem_id",
     "semantic_cluster": "semantic_cluster", "template": "template", "template_id": "template",
     "template_family": "template", "operations": "operations", "task_combination": "operations",
@@ -29,6 +30,7 @@ GROUPS = {
 STRICT = {"sample_id", "document", "raw", "normalized", "sample", "dialogue", "prompt",
           "normalized_prompt", "qa", "group", "conversation", "task_group",
           "semantic_cluster", "file", "problem_id", "code_source", "copy"}
+SESSION_KEYS = {"compact", "session", "compact_prompt"}
 STRUCTURAL = {"invalid_format", "invalid_encoding", "invalid_unicode", "invalid_number",
               "invalid_messages", "invalid_role", "invalid_order", "empty_text", "empty_answer",
               "invalid_metadata", "invalid_split", "missing_group", "invalid_counts", "zero_supervision"}
@@ -44,6 +46,7 @@ SIGNALS = {
 def configuration(options):
     defaults = {
         "policy": "report_only", "reject": [], "block_cross": [], "task_groups": {},
+        "session_isolation": False,
         "rules": {"min_chars": 2, "max_chars": 100_000, "max_control_ratio": 0,
                   "max_replacement_ratio": 0},
         "max_digit_ratio": .8, "max_punctuation_ratio": .6, "min_han_ratio": 0.,
@@ -56,6 +59,8 @@ def configuration(options):
     if not isinstance(options, dict) or set(options) - defaults.keys():
         raise ValueError(f"Unknown quality options, allowed names are {sorted(defaults)}")
     c = defaults | options
+    if type(c["session_isolation"]) is not bool:
+        raise ValueError("session_isolation must be a boolean")
     c["rules"] = validate_quality_rules(c["rules"])
     for key in ("repeat_chars", "fragment_chars", "answer_min_chars", "examples", "max_candidates"):
         if type(c[key]) is not int or c[key] <= 0:
@@ -72,6 +77,8 @@ def configuration(options):
         raise ValueError("Unknown output policy")
     names = set(GROUPS.values()) | STRICT | {"paragraph", "fragment", "near", "semantic",
                                             "gold_in_prompt", "reward_prompt"}
+    if c["session_isolation"]:
+        names.update(SESSION_KEYS)
     flags = set(SIGNALS) | STRUCTURAL | {
         "empty_answer", "repeated_chars", "repeated_paragraph", "identical_qa", "digit_ratio",
         "punctuation_ratio", "language_ratio", "python_syntax", "max_chars", "min_chars",

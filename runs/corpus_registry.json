@@ -1,0 +1,11 @@
+{
+  "inventory": {
+    "path": "outputs/corpus-bdzPfZ/inventory.csv",
+    "sha256": "ab1639bb9f9f300da9a56fcea48737afbab584597e0a4f00dab8d6106683442d",
+    "dataset_version": "bdzPfZ-v3",
+    "prefix": "v3",
+    "root": null
+  },
+  "sources": [],
+  "views": []
+}

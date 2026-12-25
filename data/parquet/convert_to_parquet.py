@@ -5,7 +5,8 @@ import json
 import math
 import re
 import sqlite3
-from collections import Counter
+import unicodedata
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -20,6 +21,7 @@ from filelock import FileLock
 from nanochat.disk_preflight import check_free_space
 
 from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
+from data.session_identity import SESSION_FIELDS, SESSION_VERSION, compact_hash, session_hash
 from data.parquet.quality import (
     NORMALIZATION_VERSION, RULESET_VERSION, evaluate_quality, normalized_hash,
     raw_hash, sample_identity, sha256_file, source_identity, validate_quality_rules, verify_manifest,
@@ -28,6 +30,7 @@ from data.parquet.quality import (
 
 
 SPLITS = ("train", "val", "test")
+HOLDOUT_FIRST = ("val", "test", "train")
 DEFAULT_SPLIT_RATIOS = {"train": 0.90, "val": 0.05, "test": 0.05}
 TEXT_SCHEMA = pa.schema([
     ("text", pa.string()),
@@ -41,6 +44,16 @@ TEXT_SCHEMA = pa.schema([
     ("normalized_sha256", pa.string()),
 ])
 DIALOGUE_SCHEMA = TEXT_SCHEMA.append(pa.field("turns", pa.list_(pa.string())))
+
+
+def _session_policy():
+    return {
+        "version": SESSION_VERSION, "unicode_version": unicodedata.unidata_version,
+        "priority": list(HOLDOUT_FIRST), "group_id": "source_or_complete_pairs",
+        "group_fields": ["group_id", *SESSION_FIELDS],
+        "within_split": ["normalized_text", "complete_pairs"],
+        "cross_split": ["normalized_text", "complete_pairs", "compact_text", "source_group"],
+    }
 
 
 class DatasetFormatError(ValueError):
@@ -61,6 +74,7 @@ class _DatasetPlan:
     quality_rules: dict
     duplicate_policy: str
     cleaning_fingerprint: str
+    session_isolation: bool
 
 
 @dataclass
@@ -78,6 +92,7 @@ class _FileJob:
     source_id: str
     domain: str
     quality_rules: dict
+    session_isolation: bool
 
 
 def _resolve_path(root, value):
@@ -233,14 +248,22 @@ def _plan_datasets(config, dataset_path):
         duplicate_policy = options.get("duplicate_policy", config.get("duplicate_policy", "audit"))
         if duplicate_policy not in ("audit", "drop", "error_cross_split"):
             raise ValueError(f"{name}: duplicate_policy must be audit, drop, or error_cross_split")
+        switches = (config.get("session_isolation", False), options.get("session_isolation", False))
+        if not all(isinstance(switch, bool) for switch in switches):
+            raise ValueError(f"{name}: session_isolation must be a boolean")
+        session_isolation = any(switches)
+        if session_isolation and (options.get("record_type") != "dialogue_turns" or duplicate_policy != "drop"):
+            raise ValueError(f"{name}: session_isolation requires dialogue_turns and duplicate_policy: drop")
         cleaning_fingerprint = sha256_bytes(json.dumps({
             "normalization_version": NORMALIZATION_VERSION,
             "ruleset_version": RULESET_VERSION,
             "domain": domain,
             "quality_rules": quality_rules,
             "duplicate_policy": duplicate_policy,
+            **({"session_isolation": _session_policy()} if session_isolation else {}),
         }, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         reader_options = dict(options)
+        reader_options.pop("session_isolation", None)
         for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size", "domain", "quality_rules", "duplicate_policy"):
             reader_options.pop(key, None)
         group_field = reader_options.get("group_field")
@@ -249,7 +272,7 @@ def _plan_datasets(config, dataset_path):
             raise ValueError(f"{name}: group_field must be a nonempty source field name")
         yield _DatasetPlan(
             name, path, reader_options, files, seed, boundaries, rows_per_shard,
-            row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint,
+            row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint, session_isolation,
         )
 
 
@@ -349,6 +372,11 @@ def _choose_split(text, seed_key, boundaries):
     return "test"
 
 
+def _complete_pairs_hash(turns):
+    # LCCC SFT excludes an unanswered final user message. BASE still sees all turns.
+    return session_hash(list(turns[:-1] if len(turns) % 2 else turns))
+
+
 def _convert_file(job):
     source_sha256 = sha256_file(job.path)
     seed_key = hashlib.sha256(str(job.seed).encode("ascii")).digest()
@@ -370,18 +398,30 @@ def _convert_file(job):
         for record in iter_records(job.path, job.options):
             read += 1
             sample_id = sample_identity(job.source_id, record.position if record.position is not None else read)
-            if record.fatal:
+            if record.fatal or (job.session_isolation and record.error):
                 raise ValueError(f"{job.path}:{record.position or '?'}: {record.error}")
             raw_sha256 = raw_hash(record.raw)
             group_field = job.options.get("group_field")
+            if job.session_isolation:
+                if not record.turns or len(record.turns) < 2 or not all(t.strip() for t in record.turns):
+                    raise ValueError(f"{job.path}:{record.position}: invalid session turns")
+                if group_field is None and isinstance(record.raw, Mapping):
+                    present = [key for key in ("group_id", *SESSION_FIELDS) if key in record.raw]
+                    if len(present) > 1:
+                        raise ValueError(f"{job.path}:{record.position}: specify group_field for multiple session IDs")
+                    group_field = present[0] if present else None
             if group_field is not None:
                 raw_group = record.raw.get(group_field) if isinstance(record.raw, Mapping) else None
+                if job.session_isolation and type(raw_group) not in (str, int):
+                    raise ValueError(f"{job.path}:{record.position}: invalid group_field {group_field!r}")
                 if raw_group is None or not str(raw_group).strip():
                     if not record.error and record.text:
                         raise ValueError(f"{job.path}:{record.position}: missing group_field {group_field!r}")
                     group_id = None
                 else:
                     group_id = normalized_hash(str(raw_group))
+            elif job.session_isolation:
+                group_id = _complete_pairs_hash(record.turns)
             else:
                 group_id = None
             assigned_split = job.split or (
@@ -453,6 +493,7 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, r
             writer = None
             kept = 0
             with pq.ParquetFile(path) as parquet, ExitStack() as shard_output:
+                original = parquet.metadata.num_rows
                 for batch in parquet.iter_batches(batch_size=row_group_size):
                     rows = [
                         row for row in batch.to_pylist()
@@ -467,6 +508,8 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, r
                         writer.write_table(pa.Table.from_pylist(rows, schema=parquet.schema_arrow),
                                            row_group_size=row_group_size)
                         kept += len(rows)
+            if original != kept + drop_count:
+                raise ValueError(f"Duplicate filtering row count mismatch for {shard}")
             info["rows"] -= drop_count
             if kept:
                 temporary.replace(path)
@@ -477,7 +520,70 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, r
                 shard_integrity.pop(shard)
 
 
-def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_group_size):
+def _session_duplicate(connection, row, split):
+    """Index accepted representatives only. Never include dialogue text in the audit log."""
+    text, turns = row.pop("text"), row.pop("turns")
+    if (not row["group_id"] or text != "\n".join(turns)
+            or normalized_hash(text) != row["normalized_sha256"]):
+        raise ValueError(f"Inconsistent session metadata for {row['sample_id']}")
+    digest = bytes.fromhex(row["normalized_sha256"])
+    complete = bytes.fromhex(_complete_pairs_hash(turns))
+    compact = bytes.fromhex(compact_hash(text))
+    group = bytes.fromhex(row["group_id"])
+    row.update(compact_sha256=compact.hex(), complete_pairs_sha256=complete.hex())
+
+    # Distinct role boundaries can flatten to the same string. This coarser
+    # key is for protecting other splits, never for merging two training rows.
+    protected = [(b"t" + compact, "compact_text_overlap")]
+    if group != complete:
+        protected.append((b"g" + group, "source_group_overlap"))
+    if split != HOLDOUT_FIRST[0]:
+        for key, reason in protected:
+            first = connection.execute(
+                "SELECT sample_id, split, raw_digest, seen.digest, complete FROM held "
+                "JOIN seen ON seen.digest = held.digest WHERE held.key = ? AND split != ?",
+                (key, split),
+            ).fetchone()
+            if first:
+                if first[3] == digest:
+                    reason = "normalized_exact_duplicate"
+                elif first[4] == complete:
+                    reason = "complete_session_duplicate"
+                return (*first[:3], reason)
+
+    inserted = connection.execute(
+        "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, ?)",
+        (digest, row["sample_id"], split, row["raw_sha256"], complete),
+    ).rowcount
+    if not inserted:
+        first = connection.execute(
+            "SELECT sample_id, split, raw_digest, digest FROM seen "
+            "WHERE digest = ? OR complete = ? ORDER BY rowid LIMIT 1", (digest, complete),
+        ).fetchone()
+        if first is None:
+            raise ValueError("Session duplicate has no representative")
+        reason = "normalized_exact_duplicate" if first[3] == digest else "complete_session_duplicate"
+        return (*first[:3], reason)
+    if split != "train":
+        for key, _ in protected:
+            connection.execute("INSERT OR IGNORE INTO held VALUES (?, ?)", (key, digest))
+    return None
+
+
+def _normalized_duplicate(connection, row, split):
+    digest = row["normalized_sha256"]
+    if connection.execute(
+        "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)",
+        (digest, row["sample_id"], split, row["raw_sha256"]),
+    ).rowcount:
+        return None
+    first = connection.execute(
+        "SELECT sample_id, split, raw_digest FROM seen WHERE digest = ?", (digest,),
+    ).fetchone()
+    return (*first, "normalized_exact_duplicate")
+
+
+def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_group_size, *, session_isolation):
     """Audit normalized repeats and optionally exclude all but one sample.
 
     Drop mode keeps validation before test before training, protecting held-out
@@ -488,31 +594,35 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
     duplicates_path = directory / "exact_duplicates.jsonl"
     connection = sqlite3.connect(index_path)
     duplicates = Counter()
-    dropped_by_source = Counter()
+    dropped_by_source = defaultdict(Counter)
     dropped_by_source_split = Counter()
+    match_counts = Counter()
     try:
         connection.execute("PRAGMA journal_mode=OFF")
         connection.execute("PRAGMA synchronous=OFF")
-        connection.execute("CREATE TABLE seen (digest TEXT PRIMARY KEY, sample_id TEXT, split TEXT, raw_digest TEXT)")
+        if session_isolation:
+            connection.execute("CREATE TABLE seen (digest BLOB PRIMARY KEY, sample_id TEXT, split TEXT, "
+                               "raw_digest TEXT, complete BLOB UNIQUE)")
+            connection.execute("CREATE TABLE held (key BLOB PRIMARY KEY, digest BLOB) WITHOUT ROWID")
+        else:
+            connection.execute("CREATE TABLE seen (digest TEXT PRIMARY KEY, sample_id TEXT, split TEXT, raw_digest TEXT)")
         connection.execute("CREATE TABLE drops (sample_id TEXT PRIMARY KEY, shard TEXT)")
-        order = ("val", "test", "train") if policy == "drop" else SPLITS
+        order = HOLDOUT_FIRST if policy == "drop" else SPLITS
+        find_duplicate = _session_duplicate if session_isolation else _normalized_duplicate
         with duplicates_path.open("w", encoding="utf-8") as stream, (directory / "rejections.jsonl").open("a", encoding="utf-8") as rejected, connection:
             for split in order:
                 for shard in split_info[split]["shards"]:
                     with pq.ParquetFile(directory / shard) as parquet:
                         fields = ["sample_id", "source_id", "source_file", "source_position", "domain", "raw_sha256", "normalized_sha256"]
+                        if session_isolation:
+                            fields += ["text", "turns", "group_id"]
                         for batch in parquet.iter_batches(batch_size=4096, columns=fields):
                             for row in batch.to_pylist():
-                                digest = row["normalized_sha256"]
-                                cursor = connection.execute(
-                                    "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)",
-                                    (digest, row["sample_id"], split, row["raw_sha256"]),
-                                )
-                                if cursor.rowcount:
+                                first = find_duplicate(connection, row, split)
+                                if first is None:
                                     continue
-                                first_id, first_split, first_raw = connection.execute(
-                                    "SELECT sample_id, split, raw_digest FROM seen WHERE digest = ?", (digest,),
-                                ).fetchone()
+                                first_id, first_split, first_raw, reason = first
+                                match_counts[reason] += 1
                                 cross_split = first_split != split
                                 duplicates["total"] += 1
                                 duplicates["cross_split" if cross_split else "within_split"] += 1
@@ -522,32 +632,42 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                                     "first_split": first_split, "cross_split": cross_split,
                                     "raw_exact": row["raw_sha256"] == first_raw,
                                     "dropped": policy == "drop",
+                                    **({"match": reason} if session_isolation else {}),
                                 }
                                 stream.write(json.dumps(duplicate, ensure_ascii=False) + "\n")
                                 if policy == "drop":
                                     connection.execute("INSERT INTO drops VALUES (?, ?)", (row["sample_id"], shard))
-                                    dropped_by_source[row["source_file"]] += 1
+                                    dropped_by_source[row["source_file"]][reason] += 1
                                     dropped_by_source_split[(row["source_file"], split)] += 1
                                     rejected.write(json.dumps({
                                         **row, "split": split, "kept_sample_id": first_id,
                                         "kept_split": first_split,
-                                        "reason_codes": ["normalized_exact_duplicate"],
-                                        "reasons": [{"rule_id": "normalized_exact_duplicate", "detail": "Repeated normalized SHA256"}],
+                                        "reason_codes": [reason],
+                                        "reasons": [{"rule_id": reason, "detail": "Repeated normalized SHA256"
+                                                     if reason == "normalized_exact_duplicate" else "Protected session identity"}],
                                     }, ensure_ascii=False) + "\n")
         if policy == "error_cross_split" and duplicates["cross_split"]:
             raise ValueError(f"{duplicates['cross_split']} normalized exact duplicates cross dataset splits")
         if policy == "drop":
+            if session_isolation:
+                total = sum(info["rows"] for info in split_info.values())
+                kept = connection.execute("SELECT count(*) FROM seen").fetchone()[0]
+                removed = connection.execute("SELECT count(*) FROM drops").fetchone()[0]
+                if (kept + removed != total or removed != duplicates["total"]
+                        or connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]):
+                    raise ValueError("Session isolation index failed integrity or row accounting")
             connection.execute("CREATE INDEX drops_by_shard ON drops(shard)")
             _drop_exact_duplicates(directory, split_info, shard_integrity, connection, row_group_size)
     finally:
         connection.close()
         index_path.unlink(missing_ok=True)
     return {
-        "policy": policy, "dropped": sum(dropped_by_source.values()),
+        "policy": policy, "dropped": sum(dropped_by_source_split.values()),
         "total": duplicates["total"], "cross_split": duplicates["cross_split"],
         "within_split": duplicates["within_split"],
         "by_split": {split: duplicates[f"split:{split}"] for split in SPLITS},
         "records_file": duplicates_path.name,
+        **({"session_isolation": _session_policy(), "by_match": dict(match_counts)} if session_isolation else {}),
     }, dropped_by_source, dropped_by_source_split
 
 
@@ -586,14 +706,16 @@ def _finalize_dataset(plan, results, directory, *, preserve_turns=False):
     rows_by_split_after_quality = {split: split_info[split]["rows"] for split in SPLITS}
     duplicate_report, dropped_by_source, dropped_by_source_split = _audit_exact_duplicates(
         directory, split_info, shard_integrity, plan.duplicate_policy, plan.row_group_size,
+        session_isolation=plan.session_isolation,
     )
     for result in results:
-        dropped = dropped_by_source[result["source_file"]]
+        reasons = dropped_by_source[result["source_file"]]
+        dropped = sum(reasons.values())
         result["duplicates_dropped"] = dropped
         result["rows_skipped"] += dropped
         if dropped:
-            result["rejection_counts"]["normalized_exact_duplicate"] = dropped
-            rejection_counts["normalized_exact_duplicate"] += dropped
+            result["rejection_counts"].update(reasons)
+            rejection_counts.update(reasons)
             for split in SPLITS:
                 count = dropped_by_source_split[(result["source_file"], split)]
                 if count:
@@ -698,6 +820,8 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
     plans = list(_plan_datasets(config, dataset_path))
+    if any(plan.session_isolation for plan in plans) and not preserve_turns:
+        raise ValueError("session_isolation requires --preserve-turns")
     output = Path(output_dir).expanduser().resolve()
     for plan in plans:
         if plan.path.is_dir() and output.is_relative_to(plan.path):
@@ -706,11 +830,16 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
     if reuse_existing and all(destination.is_dir() for destination in destinations):
         manifests = []
         for plan, destination in zip(plans, destinations):
-            verify_manifest(destination)
+            verify_manifest(destination, reject_cross_split=plan.session_isolation)
             manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
             if (manifest.get("source_fingerprint") != _source_fingerprint_for_plan(plan)
                     or manifest.get("conversion_fingerprint") != _conversion_fingerprint(plan, preserve_turns)):
                 raise ValueError(f"Existing converted dataset source or settings changed: {destination}")
+            if plan.session_isolation and (
+                manifest["quality_report"]["exact_duplicates"].get("session_isolation") != _session_policy()
+                or manifest["quality_report"]["cleaning_fingerprint"] != plan.cleaning_fingerprint
+            ):
+                raise ValueError(f"Existing dataset lacks matching session isolation evidence: {destination}")
             if plan.duplicate_policy == "drop":
                 # Previous deduplication could publish intact files with an
                 # oversized row group. Keep compatible outputs reusable.
@@ -744,7 +873,7 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
                     plan.name,
                     path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name,
                 ),
-                plan.domain, plan.quality_rules,
+                plan.domain, plan.quality_rules, plan.session_isolation,
             )
             for index, plan in enumerate(plans)
             for file_index, (split, path) in enumerate(plan.files)
@@ -766,6 +895,11 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
             offset = end
         with FileLock(output / ".nanochat-convert.lock"):
             _check_destinations(plans, output)
+            for plan, manifest in zip(plans, manifests):
+                if plan.session_isolation:
+                    verify_manifest(stage / "datasets" / plan.name, reject_cross_split=True)
+                    if manifest["source_fingerprint"] != _source_fingerprint_for_plan(plan):
+                        raise ValueError(f"Source file changed during conversion: {plan.name}")
             for plan in plans:
                 (stage / "datasets" / plan.name).rename(output / plan.name)
 

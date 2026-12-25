@@ -9,23 +9,18 @@ from experiments.text_lab.benchmark import bench
 
 
 def public_suite(directory):
-    contract = bench.parse((directory/"contract.json").read_bytes())
-    digest = contract.pop("contract_id")
-    raw = (directory/"prompts.jsonl").read_bytes()
-    if (bench.sha(bench.canonical(contract)) != digest or bench.sha(raw) != contract["prompts_sha256"]
-            or contract["version"] != bench.VERSION or contract["system"] != bench.SYSTEM
-            or contract["mode"] != "model_only" or contract["max_tool_calls"] != 0
-            or contract["tool_spec_sha256"] is not None or contract["attempts"] != 1
-            or contract["fresh_session_per_question"] is not True
-            or type(contract["max_output_tokens"]) is not int or contract["max_output_tokens"] < 1):
+    contract, items = bench.load_public(directory)
+    if contract["mode"] != "model_only":
         raise ValueError("Invalid or unsupported benchmark contract")
-    items = bench.rows(raw)
-    if not items or len({x["id"] for x in items}) != len(items) or len(items) != contract["n"]:
-        raise ValueError("Invalid question count or duplicate IDs")
-    for row in items:
-        if set(row) != {"id", "prompt"} or row["id"] != bench.sha(row["prompt"].encode("utf8"))[:24]:
-            raise ValueError("Unexpected public prompt content or ID")
-    return dict(contract, contract_id=digest), items
+    return contract, items
+
+
+def render_question(tokenizer, row, system):
+    if "prompt" in row:
+        return tokenizer.render_next_turn(row["prompt"], system_text=system)
+    messages = [{"role": "system", "content": system}, *row["messages"],
+                {"role": "assistant", "content": ""}]
+    return tokenizer.render_for_completion({"messages": messages}, max_tokens=None)
 
 
 def collect(args):
@@ -39,7 +34,7 @@ def collect(args):
                                    attention_backend=args.backend)
     engine = Engine(model, tok)
     budget = c["max_output_tokens"]
-    prompts = [tok.render_next_turn(row["prompt"], system_text=c["system"]) for row in items]
+    prompts = [render_question(tok, row, c["system"]) for row in items]
     engine.context_policy.check_request(max(map(len, prompts)), budget, model=model)
     reasons = Counter()
     if args.output.exists():
@@ -48,10 +43,13 @@ def collect(args):
         for row, prompt in zip(items, prompts, strict=True):
             r = collect_generation(engine, prompt, tok, max_tokens=budget, enable_tools=False)
             reasons[r["finish_reason"]] += 1
-            tmp.write(bench.canonical(dict(id=row["id"], role="nanochat", model=meta["checkpoint_id"],
-                                           contract_id=c["contract_id"], mode=c["mode"],
-                                           answer=r["completion"], finish_reason=r["finish_reason"],
-                                           tool_calls=0)) + b"\n")
+            record = dict(id=row["id"], role="nanochat", model=meta["checkpoint_id"],
+                          contract_id=c["contract_id"], mode=c["mode"], answer=r["completion"],
+                          finish_reason=r["finish_reason"], tool_calls=0)
+            if c["version"] == bench.STRICT_VERSION:
+                record["output_tokens"] = r["generated_tokens"]
+            bench.termination(record, "nanochat", c, row["id"])
+            tmp.write(bench.canonical(record) + b"\n")
         tmp.flush()
         Path(args.output).hardlink_to(tmp.name)
     print(json.dumps(dict(contract=c["contract_id"], model=meta["checkpoint_id"], finishes=reasons)))
@@ -59,16 +57,17 @@ def collect(args):
 
 def score(suite, path, baseline=None):
     c, ids, families = bench.load_suite(suite)
-    finishes = {}
-    model, answers = bench.check_answers(path, "nanochat", c, ids, finishes=finishes)
-    report = dict(contract=c["contract_id"], model=model, finishes=dict(Counter(finishes.values())),
+    diagnostics = {}
+    model, answers = bench.check_answers(path, "nanochat", c, ids, diagnostics=diagnostics)
+    finishes = diagnostics["finishes"]
+    report = dict(contract=c["contract_id"], model=model, finishes=finishes, diagnostics=diagnostics,
                   scoring="exact_eos" if finishes else "legacy_exact")
     if baseline is not None:
-        old_stops = {}
-        reference, old = bench.check_answers(baseline, "nanochat", c, ids, finishes=old_stops)
-        if bool(old_stops) != bool(finishes):
+        prior_diagnostics = {}
+        reference, old = bench.check_answers(baseline, "nanochat", c, ids, diagnostics=prior_diagnostics)
+        if bool(prior_diagnostics["finishes"]) != bool(finishes):
             raise ValueError("Collect both models under the same termination protocol")
-        report.update(baseline=reference, regressions=[])
+        report.update(baseline=reference, baseline_diagnostics=prior_diagnostics, regressions=[])
     result = {}
     for name, groups in families.items():
         def outcomes(predictions):

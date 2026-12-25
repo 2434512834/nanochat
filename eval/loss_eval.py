@@ -1,6 +1,7 @@
 """
 A number of functions that help with evaluating a base model.
 """
+from collections import Counter, defaultdict
 import math
 import torch
 import torch.distributed as dist
@@ -175,7 +176,8 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
                          reset_document_positions=False, task_for_index=None, should_stop=None,
-                         region_weights=None, content_accuracy=False, control_codes=None):
+                         region_weights=None, content_accuracy=False, control_codes=None,
+                         task_diagnostics=False, short_answer_tokens=16):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
     A local rank may have no examples. Input and scoring failures are shared
@@ -192,7 +194,9 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         batch_iter = iter(batches)
     except Exception as error:
         setup_error = error
-    _synchronize_eval_error(setup_error, "SFT evaluation setup failed", steps=steps)
+    _synchronize_eval_error(setup_error, "SFT evaluation setup failed",
+                            steps=(steps, task_diagnostics, short_answer_tokens if task_diagnostics else None))
+    task_stats = defaultdict(Counter) if task_diagnostics else None
     nats = torch.zeros(3, dtype=torch.float64, device=device)
     counts = torch.zeros(9 if content_accuracy else 5, dtype=torch.int64, device=device)
     if region_weights is not None:
@@ -212,7 +216,9 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             exhausted = batch is end_of_batches
             if not exhausted:
                 regions = None
-                if len(batch) == 6 and region_weights is not None:
+                if task_diagnostics:
+                    x, y, exposures, document_ids, answer_mask, regions, profile = batch
+                elif len(batch) == 6 and region_weights is not None:
                     x, y, exposures, document_ids, answer_mask, regions = batch
                 elif len(batch) == 5:
                     x, y, exposures, document_ids, answer_mask = batch
@@ -295,10 +301,15 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 counts[0] += byte_lengths.sum()
                 counts[1] += valid.sum()
                 counts[2] += stop_targets.sum()
-                if content_accuracy:
+                if content_accuracy or task_diagnostics:
                     # Reuse the same predictions for EOS without copying selected vocabulary rows.
                     correct = logits.argmax(dim=-1).eq(y)
                     content = text_targets & ~stop_targets
+                if task_diagnostics:
+                    from eval.task_supervision import collect
+                    collect(task_stats, profile, exposures, y, losses, content, stop_targets, correct,
+                            answer_mask, short_answer_tokens)
+                if content_accuracy:
                     first = content.clone()
                     first[:, 1:] &= ~content[:, :-1]
                     if document_ids is not None:
@@ -308,6 +319,8 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                     counts[6] += (correct & content).sum()
                     counts[7] += first.sum()
                     counts[8] += (correct & first).sum()
+                elif task_diagnostics:
+                    counts[3] += (correct & stop_targets).sum()
                 else:
                     counts[3] += (logits[stop_targets].argmax(dim=-1) == assistant_end_id).sum()
                 if answer_mask is not None:
@@ -326,16 +339,15 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             dist.all_reduce(region_counts, op=dist.ReduceOp.SUM)
         per_rank = [None] * dist.get_world_size()
         dist.all_gather_object(per_rank, (local_example_ids, local_exposure_verified,
-                                          local_answer_mask_verified))
+                                          local_answer_mask_verified, task_stats))
     else:
         per_rank = [(local_example_ids, local_exposure_verified,
-                     local_answer_mask_verified)]
+                     local_answer_mask_verified, task_stats)]
     example_ids = set().union(*(entry[0] for entry in per_rank))
     coverage_verified = all(entry[1] for entry in per_rank)
     answer_mask_verified = all(entry[2] for entry in per_rank)
     task_counts = {}
     if task_for_index is not None and coverage_verified:
-        from collections import Counter
         task_counts = dict(sorted(Counter(task_for_index(index) for index in example_ids).items()))
     bytes_total, targets_total, stop_total, stop_correct, answer_total, *extra = (
         int(value) for value in counts.tolist())
@@ -363,6 +375,10 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         tokens, hits, starts, first_hits = extra
         metrics.update(content_token_count=tokens, content_token_accuracy=hits / tokens if tokens else None,
                        content_span_count=starts, content_first_token_accuracy=first_hits / starts if starts else None)
+    if task_diagnostics:
+        from eval.task_supervision import summarize
+        metrics["teacher_forcing_by_task"] = summarize(entry[3] for entry in per_rank)
+        metrics["short_answer_tokens"] = short_answer_tokens
     if region_weights is not None:
         metrics.update(regional_metrics(region_counts.tolist(), region_sums.tolist(), region_weights))
     return metrics

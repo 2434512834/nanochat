@@ -137,6 +137,44 @@ def test_recovery_mask_and_direct_valid_alternative():
     assert example.info["stats"]["valid_episode_count"] == 1
 
 
+@pytest.mark.parametrize("family", ["revise", "withdraw", "amend"])
+def test_user_update_arrives_only_after_action(tmp_path, family):
+    config = dict(task_family=family, sample_count=3, counterfactual_rate=0)
+    root = tmp_path / "changes"
+    publish(config, root)
+    row, = _read(root / "agent/train.jsonl")
+    demo, = _read(root / "sft/train.jsonl")
+    kd, = _read(root / "kd/train.jsonl")
+    pairs = _read(root / "dpo/train.jsonl")
+    env = row["environment"]
+    messages = reference(row)
+    assert messages == demo["messages"] == kd["messages"]
+    assert len(env["user_updates"]) == (2 if family == "amend" else 1)
+    by_turn = {p["agent_metadata"]["fork"]: p for p in pairs}
+    for key, update in env["user_updates"].items():
+        turn = int(key)
+        assert all(update not in m["content"] for m in messages[:2 * turn])
+        assert json.loads(messages[2 * turn]["content"])["user_update"] == update
+        pair = by_turn[turn]
+        assert pair["prompt"] == messages[:2 * turn + 1]
+        assert update in pair["prompt"][-1]["content"]
+        assert pair["agent_metadata"]["preference_type"] in ("ignore_user_change", "continue_original_plan")
+        assert json.loads(pair["rejected"])["tool"] == ("finish" if family == "revise" else "submit")
+    actions = json.loads(row["answer"])
+    if family == "revise":
+        assert actions[0]["warehouse"] != actions[1]["warehouse"]
+        assert actions[0]["product"] == actions[1]["product"]
+        assert not verify_actions([actions[0], json.loads(by_turn[1]["rejected"])], env)
+    else:
+        session = Session(env)
+        for action in actions[:len(env["user_updates"])]:
+            session.step(json.dumps(action))
+        denied = json.loads(session.step(by_turn[len(env["user_updates"])]["rejected"]))
+        assert denied["error_type"] == "PERMISSION_DENIED"
+        assert session.state[actions[0]["id"]]["status"] == "draft"
+        assert not verify_actions([*actions[:-1], json.loads(by_turn[1]["rejected"]), actions[-1]], env)
+
+
 def test_published_views(tmp_path):
     root = tmp_path / "data"
     config = dict(sample_count=24, seed=84)

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "tasks": [
+    "dialogue", "reading", "knowledge", "multi_turn", "copy", "extract", "rewrite",
+    "summary", "style", "instruction", "structured", "math", "logic", "code",
+    "grounding", "refusal", "uncertainty", "tool", "multi_tool", "recovery",
+    "agent", "long_context", "no_tool", "composition", "format", "grammar",
+    "edit", "constraints", "compose", "evidence"
+  ],
+  "stages": ["base", "cpt", "mid", "sft", "specialist_sft", "agent_sft", "kd", "dpo", "rlvr", "agent_rlvr", "final"],
+  "generation": {"seed": 42, "temperature": 0, "reply_budget": 256, "episode_budget": 2048}
+}

@@ -12,6 +12,7 @@ from nanochat.gpu_profiles import detect
 from nanochat.training_config import accumulation_plan
 from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
+from nanochat.training_routes import session_audit
 from scripts import training_cycle
 from scripts.formal_plan import compile_recipe
 from scripts.mid_train import compile_plan
@@ -241,6 +242,7 @@ def check_inputs(spec, *, check_parquet=True):
     from nanochat.training_routes.continual import files
     from nanochat.reasoning.tasks import read_tasks, isolated
 
+    sessions = session_audit.enabled(spec)
     cases = [case for gate in spec["evaluations"]
              for case in load_suite(gate["suite"], expected_sha256=gate["sha256"])[0]]
     if "capabilities" in spec:
@@ -287,7 +289,7 @@ def check_inputs(spec, *, check_parquet=True):
         from nanochat.training_routes.pipeline_audit import imported_reward, reward_sources
         reward_prompts = set()
         for stage in stages:
-            if head := imported_reward(stage):
+            if head := imported_reward(stage, session_isolation=sessions):
                 reward_prompts.update(head[1])
         stages.extend(reward_sources(spec.get("stages", [])))
         for s in stages:
@@ -330,16 +332,17 @@ def check_inputs(spec, *, check_parquet=True):
             isolated(*tasks.values())
         for split in ("validation", "dev", "test"):
             for row in tasks.get(split, []):
-                cases.append(dict(messages=row["prompt"], family_id=row.get("group_id", row.get("family_id")),
-                                  sample_id=row.get("sample_id"), parent_id=row.get("parent_id")))
+                cases.append(dict(row, messages=row["prompt"], family_id=row.get("group_id", row.get("family_id"))))
         local = next((s for s in spec.get("stages", []) if "local_recipe" in s), None)
         sft_rows = None
         if local:
             from scripts import sft_cycle
-            sft_rows = sft_cycle.audit_rows(local)
+            sft_rows = sft_cycle.audit_rows(local, session_isolation=sessions)
             validation_cases.extend(dict(messages=row["messages"]) for row in sft_rows[1])
         audit_stage_splits(stages, cases, continual_paths=policies, reward_prompts=reward_prompts,
-                           sft_rows=sft_rows)
+                           sft_rows=sft_rows, session_isolation=sessions,
+                           parquet_view=spec.get("parquet_view") if sessions else None,
+                           repair_train=tasks.get("train", ()) if sessions else ())
     return cases + validation_cases
 
 
@@ -398,6 +401,8 @@ def main(argv=None):
     parser.add_argument("--dpo", nargs=3, metavar=("TRAIN", "VALIDATION", "STEPS"))
     parser.add_argument("--exact-view", action="store_true",
                         help="With --stage-data or --run, deduplicate training rows in a resumable offline view")
+    parser.add_argument("--session-isolation", action="store_true",
+                        help="Guard compact prompts, full sessions and source IDs across all bound stages")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--plan", action="store_true", help="Print resolved plan without loading data or using CUDA")
     action.add_argument("--dry-run", action="store_true", help="Resolve budgets and admission without loading data or training")
@@ -449,6 +454,7 @@ def main(argv=None):
             spec["training_ops"] = config
             from nanochat.training_ops.admission import bind_mid_sources
             bind_mid_sources(spec["mid_training"], config.get("data_sources", {}))
+        session_audit.configure(spec, options.session_isolation)
         root = Path(spec["run_dir"]).resolve()
         if options.resume and not (root / "plan.json").is_file():
             raise ValueError(f"No frozen cycle to resume in {root}")
@@ -487,6 +493,8 @@ def main(argv=None):
             else:
                 view, manifest = prepare_view(Path("data"), Path("outputs/text_data"), cases, **view_options)
             bind_view(spec, view, manifest)
+            if session_audit.enabled(spec):
+                check_inputs(spec, check_parquet=False)
             if not admission:
                 print(f"Verified {view} | {json.dumps(manifest['stats'])}", flush=True)
         if admission:

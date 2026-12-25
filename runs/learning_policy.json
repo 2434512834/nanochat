@@ -1,0 +1,16 @@
+{
+  "diagnostics": {"gap": 0.15, "min_change": 0.01, "dominant_share": 0.8, "min_inputs": 4},
+  "curriculum": {
+    "mode": "tokens", "initial_level": 0, "basic_level": 0,
+    "thresholds": [10000, 30000, 60000, 100000, 150000, 210000],
+    "basic_ratio": 0.1, "hard_ratio": 0.2
+  },
+  "stages": {
+    "sft": {
+      "enabled": false, "replay_ratio": 0.15,
+      "protected_tasks": ["dialogue", "instruction", "copy", "extract", "rewrite", "reading", "math", "logic", "code", "tool", "no_tool", "multi_turn", "style"],
+      "improvement_tasks": ["math", "logic", "reading"],
+      "max_regression": 0.03, "min_improvement": 0.01, "promotion_rule": "any", "rollback_rule": "stop"
+    }
+  }
+}

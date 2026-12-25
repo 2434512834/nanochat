@@ -93,7 +93,7 @@ def _records(spec, split, tok, capacity, rendered, aliases):
             if "allocation" in spec:
                 row = dict(row, quality_bucket=row.get("quality_bucket", src.get("quality_bucket", "UNKNOWN")),
                            training_stage=src.get("training_stage", "sft"),
-                           assistant_tokens=sum(mask) - mask[0])
+                           assistant_tokens=stats["assistant_tokens"] if src["kind"] == "agent" else sum(mask[1:]))
                 if not all(isinstance(row[k], str) and row[k] for k in ("quality_bucket", "training_stage")):
                     raise ValueError("Invalid allocation label")
             if not all(isinstance(x, str) and x for x in (label, domain)):

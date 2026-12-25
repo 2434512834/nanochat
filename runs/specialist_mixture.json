@@ -1,0 +1,33 @@
+{
+  "seed": 42,
+  "language": "zh",
+  "length_range": [5, 32],
+  "splits": {
+    "train": {"sample_count": 128, "template_family": "direct", "number_range": [1, 999]},
+    "dev": {"sample_count": 32, "template_family": "question", "number_range": [1, 999]},
+    "test": {"sample_count": 32, "template_family": "work_order", "number_range": [1, 999]},
+    "ood": {"sample_count": 32, "template_family": "exercise", "number_range": [1000, 9999], "difficulty": 5}
+  },
+  "tasks": {
+    "copy": {},
+    "edit": {},
+    "extract": {},
+    "format": {},
+    "grammar": {},
+    "instruction": {},
+    "constraints": {},
+    "compose": {},
+    "math": {"output_format": "mixed"},
+    "logic": {},
+    "evidence": {},
+    "style": {
+      "language_control": {
+        "style_id": "notice",
+        "verbosity_level": null,
+        "conditional_embedding": false,
+        "prompt_control": true
+      }
+    },
+    "code": {}
+  }
+}

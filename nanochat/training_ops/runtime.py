@@ -8,15 +8,23 @@ from nanochat.training_routes.admission import parse_training_row
 
 
 def read_config(path):
-    config = parse_training_row(Path(path).read_bytes())
+    return validate_config(parse_training_row(Path(path).read_bytes()))
+
+
+def validate_config(config):
+    """Validate standalone files and the same sections nested in a formal profile."""
+    if not isinstance(config, dict):
+        raise ValueError("Training operations must be an object")
     sections = {"training_budget", "resource_limit", "checkpoint", "monitor", "experiment", "data_sources",
-                "report", "offline", "evaluation", "tokenizer", "data_quality", "recovery", "sft"}
+                "report", "offline", "evaluation", "tokenizer", "data_quality", "recovery", "sft",
+                "regression_guard"}
     if set(config) - sections or any(not isinstance(v, dict) for v in config.values()):
         raise ValueError(f"Expected training operations sections {sorted(sections)}")
     if not config:
         raise ValueError("Empty training operations configuration")
     supported = {"offline": {"enabled"}, "sft": {"recipe"}, "tokenizer": {"directory", "sha256"},
-                 "recovery": {"max_retries", "no_progress_seconds"}, "experiment": {"fixture", "id", "parent_run_id", "index"},
+                 "recovery": {"max_retries", "no_progress_seconds", "incidents"},
+                 "experiment": {"fixture", "id", "parent_run_id", "index"},
                  "report": {"enabled"}, "evaluation": {"max_domain_drop"}}
     for section, keys in supported.items():
         if unknown := set(config.get(section, {})) - keys:
@@ -32,6 +40,9 @@ def read_config(path):
         value = config.get("recovery", {}).get(key, floor)
         if type(value) is not int or value < floor:
             raise ValueError(f"Invalid recovery.{key}")
+    if "incidents" in config.get("recovery", {}):
+        from nanochat.training_ops.incidents import validate_policy
+        validate_policy(config["recovery"]["incidents"])
     if config.get("checkpoint", {}).get("check_finite", True) is not True:
         raise ValueError("Training cannot publish unchecked checkpoints")
     if config.get("checkpoint", {}).get("persistent", True) is not True:
@@ -81,6 +92,7 @@ def install_failure_recorder(root, stage, rank, *, micro_batch=None, sequence_le
     from uuid import uuid4
     from nanochat.run_identity import _write_json_atomic
     previous = sys.excepthook
+    incidents = operations().get("recovery", {}).get("incidents", {})
 
     def failure(kind, exc, trace):
         try:
@@ -89,9 +101,16 @@ def install_failure_recorder(root, stage, rank, *, micro_batch=None, sequence_le
             report = dict(stage=stage, rank=rank, time=time.time(), error=kind.__name__,
                           summary=str(exc)[:4096], frames=traceback.format_tb(trace, limit=12),
                           recovery="recheck_last_published_checkpoint", retry_started=False)
-            if "out of memory" in str(exc).lower() and micro_batch and sequence_len and global_batch_tokens:
+            if incidents.get("enabled"):
+                from nanochat.training_ops.incidents import failure_context
+                report["incident"] = failure_context(exc, incidents)
+            oom = "out of memory" in str(exc).lower() or report.get("incident", {}).get("category") == "oom"
+            if oom and micro_batch and sequence_len and global_batch_tokens:
                 from nanochat.training_ops.resources import oom_advice
-                report["oom"] = oom_advice(micro_batch, sequence_len, global_batch_tokens, world_size)
+                try:
+                    report["oom"] = oom_advice(micro_batch, sequence_len, global_batch_tokens, world_size)
+                except (ValueError, ArithmeticError) as advice_error:
+                    report["oom_advice_error"] = str(advice_error)[:1024]
             _write_json_atomic(directory / (uuid4().hex + ".json"), report)
         except Exception as error:
             print(f"Could not write worker failure record: {error}", file=sys.stderr)
@@ -175,7 +194,7 @@ class Controls:
         if self.timed:
             def attempt():
                 if self.window:
-                    reason = self.window.stop_reason(self.budget)
+                    reason = self.window.stop_reason(self.budget, self.window_root)
                     if reason:
                         self.window.report(self.budget, reason)
                         return reason
@@ -224,6 +243,8 @@ class Controls:
                                          **self.config.get("checkpoint", {})})
         if self.timed:
             result["budget_state"] = self._primary(lambda: self.budget.snapshot())
+            if self.window:
+                self.window.pending_save = True
         if self.health is not None:
             result["monitor_state"] = self.health.state_dict()
         return result

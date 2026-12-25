@@ -50,6 +50,17 @@ def test_counterfactual_both_correct_and_insensitive_to_irrelevant_change():
     assert evaluate(rows, "replay")["passed"] == 0
 
 
+def test_five_worlds_do_not_inflate_pair_metrics():
+    from data.agent_zh.generation import groups
+    rows = next(groups(dict(sample_count=12)))
+    result = evaluate(rows, "replay")
+    assert result["metrics"]["stock_five_accuracy"]["value"] == 1
+    assert result["metrics"]["counterfactual_pair_accuracy"]["value"] is None
+    assert result["stock_five"][0]["successful_worlds"] == 5
+    with pytest.raises(ValueError, match="five distinct"):
+        evaluate(rows[:-1], "replay")
+
+
 def test_failed_actions_count_towards_precision_and_attempts():
     rows = [_side(23), _side(71)]
     program = [dict(tool="read", path=123), *json.loads(rows[0]["answer"])]
@@ -138,8 +149,10 @@ def test_real_dense_generation_counts_incomplete_outputs_and_context(tmp_path):
 
 def test_update_audit_rejects_weight_decay_only_and_duplicate_resume():
     valid = dict(mode="rlvr", update=1, optimizer_steps=1, gradient_norm=2., parameter_delta=1.,
-                 supervised_tokens=12, loss=1., reward_std=.25, advantage_std=1.,
-                 effective_trajectories=3, nonconstant_reward_groups=1, policy_loss=.2, kl_loss=0.)
+                 supervised_tokens=12, loss=1., reward_std=.5, advantage_std=1.,
+                 successful_rollouts=1, failed_rollouts=1, total_rollouts=2, reward_sequence=[1., 0.],
+                 rollouts=[{"raw_reward": 1.}, {"raw_reward": 0.}],
+                 effective_trajectories=2, nonconstant_reward_groups=1, policy_loss=.2, kl_loss=0.)
     rows = [valid, dict(valid, update=2, nonconstant_reward_groups=0),
             dict(valid, update=3, optimizer_steps=0, reason="no signal")]
     report = update_report(rows)

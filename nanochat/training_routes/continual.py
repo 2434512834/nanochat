@@ -34,11 +34,9 @@ def _domain_files(path, cfg):
             yield name, split, (path.parent / policy[split]).resolve()
 
 
-def register(guard, row, held):
-    if "text" in row:
-        SplitGuard("cpt",held_out=guard,include_documents=True).check(row,held)
-    else:
-        SplitGuard("dpo",held_out=guard).check(row,held)
+def register(guard, row, held, *, session_isolation=False):
+    mode = "cpt" if "text" in row else "dpo"
+    SplitGuard(mode, held_out=guard, include_documents=True, session_isolation=session_isolation).check(row, held)
 
 
 def digest(raw):

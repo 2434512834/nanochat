@@ -20,6 +20,18 @@ def recipe(args):
     if args.command == "freeze":
         spec = _read(args.file)
         capacity = args.max_seq_len + 1
+        if getattr(args, "prepare_supplement", None):
+            from scripts.zh_specialists import publish as publish_specialists
+            source_id, config_path = args.prepare_supplement
+            sources = [s for s in spec["sources"] if s["id"] == source_id]
+            if len(sources) != 1 or source_id not in spec.get("allocation", {}).get("supplements", []):
+                raise ValueError("Declare a unique approved supplement ID")
+            source = sources[0]
+            target = Path(source["path"])
+            if (source["kind"] != "jsonl" or source.get("origin") != "SYNTHETIC" or target.name != "sft"
+                    or target.parent.exists() or args.output.exists()):
+                raise ValueError("Expected a new synthetic bundle directory ending in /sft and a new recipe")
+            publish_specialists(_read(Path(config_path)), target.parent)
     else:
         frozen, _ = _load(args.file)
         capacity = frozen["capacity"]
@@ -29,6 +41,9 @@ def recipe(args):
         if args.command == "coverage":
             result = dict(expected=frozen["distribution"], source_audit=frozen.get("source_audit"),
                           committed="NOT VERIFIED", recipe_sha256=frozen["recipe_sha256"])
+            if "allocation" in frozen:
+                from nanochat.training_ops.allocation import exposure_report
+                result.update(allocation=frozen["allocation"], exposure=exposure_report(frozen))
             if args.checkpoint:
                 from nanochat.checkpoint_manager import _verify_candidate_checkpoint
                 path = args.checkpoint
@@ -39,6 +54,8 @@ def recipe(args):
                     raise ValueError("Checkpoint belongs to another recipe")
                 actual = meta["sft_exposures"]["local_distribution"]
                 result.update(committed=actual, tokens=meta["sft_tokens"], coverage=meta["sft_coverage"])
+                if "allocation" in frozen:
+                    result["exposure"] = exposure_report(frozen, actual)
                 if meta["sft_coverage"]["committed_examples"] == len(frozen["indices"]):
                     result["realized_shares"] = compare_committed(frozen, actual)
             return result
@@ -48,6 +65,7 @@ def recipe(args):
     plan, _, _ = local_recipe.build(spec, tok, capacity)
     publish(args.output, plan)
     return dict(output=str(args.output), sha256=plan["recipe_sha256"], distribution=plan["distribution"],
+                **({"allocation": plan["allocation"]} if "allocation" in plan else {}),
                 source_audit=plan.get("source_audit"))
 
 
@@ -126,6 +144,8 @@ def main(argv=None):
         sub.add_argument("--tokenizer-dir", required=True, type=Path)
         if action == "freeze":
             sub.add_argument("--max-seq-len", required=True, type=int)
+            sub.add_argument("--prepare-supplement", nargs=2, metavar=("SOURCE_ID", "ZH_CONFIG"),
+                             help="Explicitly materialize an approved specialist source before freezing")
         if action == "coverage":
             sub.add_argument("--checkpoint", type=Path)
         else:
@@ -133,7 +153,7 @@ def main(argv=None):
         if action == "adapt":
             sub.add_argument("--observation", required=True, type=Path)
             sub.add_argument("--policy", required=True, type=Path)
-    for action in ("index", "list", "compare", "lineage", "archive"):
+    for action in ("index", "list", "compare", "lineage", "archive", "export"):
         sub = commands.add_parser(action)
         sub.add_argument("index", type=Path)
         if action == "index":
@@ -148,7 +168,7 @@ def main(argv=None):
             sub.add_argument("--stage")
             sub.add_argument("--status")
             sub.add_argument("--archived", action="store_true")
-            sub.add_argument("--export", type=Path)
+            sub.add_argument("--export", type=Path, required=action == "export")
     commands.add_parser("status").add_argument("root", type=Path)
     external = commands.add_parser("import-eval")
     external.add_argument("root", type=Path)
@@ -174,13 +194,17 @@ def main(argv=None):
     elif args.command == "archive":
         experiments.archive(args.index, args.run_id, not args.restore)
         result = dict(run_id=args.run_id, archived=not args.restore)
-    elif args.command in ("list", "compare"):
+    elif args.command in ("list", "compare", "export"):
         result = experiments.query(args.index, run_ids=args.run_id, stage=args.stage,
                                    status=args.status, archived=args.archived)
         if args.command == "compare":
             from nanochat.training_ops.comparison import compare
             result = compare(result)
-        if args.export:
+        if args.command == "export":
+            from nanochat.training_ops.registry_export import export_table
+            export_table(result, args.export)
+            result = dict(rows=len(result), output=str(args.export))
+        elif args.export:
             publish(args.export, result)
     elif args.command == "report":
         from nanochat.training_ops.report import build_report

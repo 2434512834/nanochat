@@ -139,6 +139,7 @@ def compile_plan(options):
         train = folder/view/"train.jsonl" if view else options.general_train.resolve()
         val = folder/view/"dev.jsonl" if view else options.general_dev.resolve()
         args = [f"--train={train}", f"--validation={val}", "--agent-audit", "--data-guard=reject",
+                f"--agent-delta-samples={resource.get('delta_samples', 0)}",
                 "--cuda-graph=off", "--attention-backend=sdpa", f"--device={device}",
                 f"--compute-dtype={resource['precision']}", f"--max-seq-len={limit}",
                 f"--accumulation-steps={accumulation}", f"--seed={seed}", f"--lr={settings['lr']}",
@@ -230,9 +231,13 @@ def compile_plan(options):
     if "general_evaluation" in order:
         if not options.general_suite:
             raise ValueError("Ordinary Chinese evaluation needs --general-suite")
-        evaluations.append([sys.executable, "-m", "scripts.zh_eval", "--suite", str(options.general_suite.resolve()),
-                            "--suite-sha256", fingerprint(options.general_suite), "--device-type", device,
-                            "--checkpoint-dir", previous["dir"], "--step", str(previous["step"]),
+        general = [sys.executable, "-m", "scripts.zh_eval", "--suite", str(options.general_suite.resolve()),
+                   "--suite-sha256", fingerprint(options.general_suite), "--device-type", device, "--seed", str(seed),
+                   "--attention-backend", "sdpa"]
+        if stages:
+            evaluations.append([*general, "--checkpoint-dir", source["dir"], "--step", str(source["step"]),
+                                "--output", str(root/"general_before.json")])
+        evaluations.append([*general, "--checkpoint-dir", previous["dir"], "--step", str(previous["step"]),
                             "--output", str(root/"general.json")])
     if needs_agent and fingerprint(dataset/"manifest.json") != manifest_sha:
         raise ValueError("Dataset manifest changed during planning")

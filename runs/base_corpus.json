@@ -1,0 +1,12 @@
+{
+  "domains": [
+    "encyclopedia", "knowledge", "popular_science", "expository", "news",
+    "technical", "textbook", "qa", "story", "daily_life",
+    "math", "code_explanation", "factual", "bilingual", "long_document"
+  ],
+  "fields": {},
+  "window_tokens": null,
+  "overlap_tokens": 0,
+  "eos": "document",
+  "tokenizer": null
+}

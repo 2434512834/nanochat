@@ -10,7 +10,7 @@ from nanochat.training_routes.admission import parse_training_json, read_jsonl_s
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("suite", type=Path, help="Agent JSONL or the training update JSONL for updates mode")
     parser.add_argument("--mode", required=True, choices=(*SUITE_MODES, "updates"))
     parser.add_argument("--report", required=True, type=Path)

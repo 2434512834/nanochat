@@ -20,6 +20,8 @@ def add_arguments(parser, mode):
     from argparse import SUPPRESS
     from pathlib import Path
     parser.add_argument("--agent-audit", action="store_true", default=SUPPRESS)
+    parser.add_argument("--agent-delta-samples", type=int, default=SUPPRESS,
+                        help="Coordinates per parameter, 0 for full CPU snapshots")
     parser.add_argument("--agent-curriculum", type=Path, default=SUPPRESS)
     parser.add_argument("--agent-input-hashes", default=SUPPRESS, help="JSON object keyed by stage input name")
     if mode == "distill":
@@ -32,6 +34,8 @@ def add_arguments(parser, mode):
 
 
 def configure(args, mode, parser):
+    if hasattr(args, "agent_delta_samples") and (args.agent_delta_samples < 0 or not getattr(args, "agent_audit", False)):
+        parser.error("--agent-delta-samples needs a nonnegative size and --agent-audit")
     if hasattr(args, "agent_input_hashes"):
         args.agent_input_hashes = parse_training_row(args.agent_input_hashes)
         if not args.agent_input_hashes:
@@ -75,9 +79,10 @@ def rollout_limits(row, args):
     # The launcher may only tighten the task's own limits. The reference
     # must still pass under this policy; never silently train impossible tasks.
     env = dict(env)
+    defaults = dict(max_steps=64, max_tool_calls=env.get("max_steps", 64)*4, max_retries=1)
     for key in keys:
         if hasattr(args, key):
-            env[key] = min(env.get(key, getattr(args, key)), getattr(args, key))
+            env[key] = min(env.get(key, defaults[key]), getattr(args, key))
     return dict(row, environment=env)
 
 
@@ -89,8 +94,48 @@ class AgentAudit:
     def __init__(self, args, mode, device):
         self.path = args.output_dir / "agent_updates.jsonl"
         self.mode, self.device = mode, device
+        self.delta_samples = getattr(args, "agent_delta_samples", 0)
         self.state = dict(updates=0, split_tokens={}, family_totals={}, history_sha256="")
         self.lock = Lock()
+
+    def open_log(self, completed):
+        """Preserve an interrupted log. Never append a second attempt to its suffix."""
+        if self.path.is_symlink():
+            raise ValueError("Refusing a symlink as Agent update log")
+        if self.path.exists():
+            count, last = 0, None
+            with self.path.open("rb") as stream:
+                for raw in stream:
+                    if count >= completed:
+                        break
+                    row = parse_training_row(raw)
+                    if row.get("update") != count + 1 or row.get("optimizer_steps") != 1:
+                        raise ValueError("Agent log disagrees with the committed update history")
+                    count += 1
+                    last = row.get("history_sha256")
+                else:
+                    if count == completed and (not count or last == self.state["history_sha256"]):
+                        return
+            if completed and (count != completed or last != self.state["history_sha256"]):
+                raise ValueError("Agent update log has a different committed history")
+            from uuid import uuid4
+            archive = self.path.with_name(f"agent_attempt_{uuid4().hex}.jsonl")
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory(dir=self.path.parent) as tmp:
+                from pathlib import Path
+                restored = Path(tmp)/"committed"
+                with self.path.open("rb") as src, restored.open("xb") as dest:
+                    for _ in range(completed):
+                        dest.write(next(src))
+                os.link(self.path, archive)
+                os.replace(restored, self.path)
+            print(json.dumps({"archived_uncommitted_attempt": str(archive)}), flush=True)
+        elif completed:
+            # Optimizer checkpoints are sufficient for exact resume, even
+            # when diagnostic logs were stored separately.
+            self.path = self.path.with_name(f"agent_updates_after_{completed:06d}.jsonl")
+            if self.path.exists():
+                raise FileExistsError(self.path)
 
     def begin(self, update):
         self.started = time.monotonic()
@@ -101,6 +146,13 @@ class AgentAudit:
         self.costs, self.failures, self.losses = [], [], []
         self.report = dict(mode=self.mode, update=update, optimizer_steps=0,
                            gradient_norm=None, parameter_delta=None, loss=None, supervised_tokens=0)
+        self.provisional = self.state["split_tokens"].copy()
+
+    def reserve(self, split, example):
+        # Keep draws in the same accumulation window balanced as well.
+        count = sum(t != -100 for _, labels in example for t in labels)
+        self.provisional[split] = self.provisional.get(split, 0) + count
+        return example
 
     def episode(self, record):
         with self.lock:
@@ -176,20 +228,33 @@ class AgentAudit:
             sequence.append(dict(split=split, family=family, sample_id=info.get("sample_id"), identity=seq))
             self.pending[split] = self.pending.get(split, 0) + cost
         self.report.update(samples=sequence, families=families)
-        # Full CPU snapshots keep evidence exact without another persistent
-        # model copy on the GPU. This opt-in audit trades throughput for evidence.
-        self.snapshot = [(p, p.detach().to(device="cpu", copy=True))
-                         for p in model.parameters() if p.requires_grad and p.grad is not None]
+        self.snapshot = []
+        for p in model.parameters():
+            if not p.requires_grad or p.grad is None or not p.numel():
+                continue
+            if self.delta_samples:
+                if not p.is_contiguous():
+                    raise ValueError("Parameter probes require contiguous model parameters")
+                probe = p.detach().view(-1)[::math.ceil(p.numel()/self.delta_samples)]
+                self.snapshot.append((probe, probe.clone()))
+            else:
+                self.snapshot.append((p, p.detach().to(device="cpu", copy=True)))
+        self.report.update(parameter_delta_scope="sample" if self.delta_samples else "full",
+                           parameter_coordinates=sum(p.numel() for p, _ in self.snapshot))
 
     @torch.no_grad()
     def commit(self):
-        total = 0.
-        for p, previous in self.snapshot:
-            flat = p.detach().reshape(-1)
-            for offset in range(0, flat.numel(), 1 << 20):
-                chunk = slice(offset, offset+(1 << 20))
-                diff = flat[chunk].cpu().double() - previous.reshape(-1)[chunk].double()
-                total += diff.square().sum().item()
+        if self.delta_samples:
+            deltas = [(p.double() - old.double()).square().sum() for p, old in self.snapshot]
+            total = torch.stack(deltas).sum().item()
+        else:
+            total = 0.
+            for p, previous in self.snapshot:
+                flat = p.detach().reshape(-1)
+                for offset in range(0, flat.numel(), 1 << 20):
+                    chunk = slice(offset, offset+(1 << 20))
+                    diff = flat[chunk].cpu().double() - previous.reshape(-1)[chunk].double()
+                    total += diff.square().sum().item()
         del self.snapshot
         change = math.sqrt(total)
         if not math.isfinite(change) or change <= 0:

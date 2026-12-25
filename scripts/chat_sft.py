@@ -1187,7 +1187,17 @@ def empty_batch():
 def evaluation_batches(split):
     for packed in build_packer(split, repeat=False):
         x, y, exposures, docs, regions = packed_to_tensors(packed)
-        if regions is not None:
+        if args.sft_task_diagnostics:
+            from eval.task_supervision import describe
+            dataset = datasets[split]
+            def label(index):
+                if split == "val":
+                    return val_task_for_index(index)
+                return dataset[index].get("task", type(dataset).__name__)
+            profile = describe(packed, dataset, label, tokenizer)
+            answers = regions.eq(REGION_IDS["answer"]) if regions is not None else packed_answer_mask(split, packed)
+            yield x, y, exposures, docs, answers, regions, profile
+        elif regions is not None:
             yield x, y, exposures, docs, regions.eq(REGION_IDS["answer"]), regions
         else:
             yield x, y, exposures, docs, packed_answer_mask(split, packed)
@@ -1313,6 +1323,9 @@ if master_process:
             effective_config={
                 "fixture": ops_config.get("experiment", {}).get("fixture", False),
                 "sft_shuffle_seed": args.sft_shuffle_seed, "matrix_optimizer": matrix_optimizer,
+                "model_config": asdict(orig_model.config),
+                "model_parameters": sum(p.numel() for p in orig_model.parameters()),
+                "experiment_name": ops_config.get("experiment", {}).get("id") or args.run,
                 "device_type": device_type, "world_size": ddp_world_size,
                 "device_batch_size": args.device_batch_size,
                 "total_batch_size": args.total_batch_size, "max_seq_len": args.max_seq_len,
@@ -1608,12 +1621,17 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         budget_snapshot["remaining_gpu_seconds"] = max(
             0.0, budget_snapshot["total_gpu_seconds"] - budget_snapshot["used_gpu_seconds"],
         )
+    curriculum_meta = {}
+    if local_mix and "curriculum" in recipe["spec"].get("allocation", {}):
+        from nanochat.training_ops.curriculum import checkpoint_curriculum
+        curriculum_meta = {"next_curriculum": checkpoint_curriculum(recipe, step, committed_targets)}
     save_checkpoint(
         checkpoint_dir,
         step,
         checkpoint_weights(orig_model),
         optimizer.state_dict(),
         {
+            **curriculum_meta,
             **(continual.metadata() if continual else {}),
             **controls.metadata(),
             **({"sampling_state": {"recipe_sha256": recipe["recipe_sha256"],
@@ -1763,6 +1781,7 @@ def run_final_test():
     test_sft_metrics = evaluate_sft_metrics(
         model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
         control_codes=control_by_split.get("test"),
+        task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
         region_weights=region_weights if track_regions else None,
         content_accuracy=args.sft_content_accuracy,
         reset_document_positions=bool(args.reset_conversation_positions),
@@ -1851,6 +1870,7 @@ while True:
         val_metrics = evaluate_sft_metrics(
             model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
             control_codes=control_by_split.get("val"),
+            task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
             content_accuracy=args.sft_content_accuracy,
             reset_document_positions=bool(args.reset_conversation_positions),
             task_for_index=val_task_for_index,
@@ -2469,6 +2489,7 @@ record_run_event(
     "finished", step=step, status=stop_status or (
         "early_stopped" if early_stop_state["stopped"] else "complete"),
     nominal_tokens=processed_input_tokens - launch_input_tokens,
+    peak_memory_bytes=int(peak_memory[0].item()) if device_type == "cuda" else None,
     attempt_wall_seconds=time.monotonic() - launch_started,
     committed_examples=committed_examples,
     committed_targets=committed_targets, processed_input_tokens=processed_input_tokens,

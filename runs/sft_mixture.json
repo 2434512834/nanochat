@@ -1,0 +1,25 @@
+{
+  "field": "source_id",
+  "weight_unit": "supervised",
+  "seed": 42,
+  "samples": 512,
+  "max_weight_error": 0.05,
+  "sources": [
+    {"id": "dialogue", "kind": "lccc", "path": "data/dialogue", "task": "dialogue", "origin": "REAL", "train_limit": 2048, "dev_limit": 128},
+    {"id": "specialist", "kind": "jsonl", "path": "artifacts/specialists/sft", "training_stage": "specialist_sft", "origin": "SYNTHETIC"}
+  ],
+  "weights": {"dialogue": 0.4, "specialist": 0.6},
+  "caps": {"sample_id": 1, "content": 1, "cluster": 1},
+  "allocation": {
+    "temperature": 1,
+    "min_ratio": {"dialogue": 0.25, "specialist": 0.45},
+    "max_ratio": {"dialogue": 0.55, "specialist": 0.75},
+    "max_repeats": 0,
+    "global_budget": {"inputs": 524288},
+    "source_budgets": {"dialogue": {"supervised": 32768}},
+    "task_budgets": {"math": {"supervised": 16384}},
+    "shortfall": "stop"
+  },
+  "min_task_supervised": {"math": 1, "logic": 1, "evidence": 1},
+  "data_quality": {"policy": "report_only", "near_method": "prefix", "near_threshold": 0.85}
+}

@@ -669,7 +669,7 @@ def train_stage(mode, parser, args, group, resources):
                 checked_weight_total(weights)
             if getattr(args, "agent_token_mixture", False):
                 from nanochat.training_routes.agent_curriculum import least_served
-                split = least_served(active_tasks, weights, evidence.state["split_tokens"])
+                split = least_served(active_tasks, weights, evidence.provisional)
             else:
                 split = queue.choose(active_tasks, weights) if queue else rng.choices(active_tasks, weights=weights, k=1)[0]
         elif queue:
@@ -683,7 +683,7 @@ def train_stage(mode, parser, args, group, resources):
         if curriculum:
             example, draw_info = curriculum.draw(split, dataset, rng, update)
             agent_draws.append(draw_info)
-            return example
+            return evidence.reserve(split, example) if getattr(args, "agent_token_mixture", False) else example
         if joint:
             cap = args.difficulty_start + (1-args.difficulty_start)*(update-1)/max(1,args.steps-1)
             return joint.draw(split, dataset, tasks, rng, cap)
@@ -691,6 +691,8 @@ def train_stage(mode, parser, args, group, resources):
             return choose_difficulty(dataset, rng, tasks, update, args, difficulty_cache)
         example = (dataset[queue.index(split, len(dataset), group.rank, group.size)] if queue
                    else draw(dataset, rng, args, update, objective))
+        if getattr(args, "agent_token_mixture", False):
+            return evidence.reserve(split, example)
         if online:
             return sample_reply(model, tokenizer, list(example[0][0]), limit, rng, reference, ranking_weight,
                                 max_tokens=args.online_max_tokens, attempts=args.online_attempts)
@@ -791,6 +793,8 @@ def train_stage(mode, parser, args, group, resources):
                  if path.stem[5:].isdigit()]
         if max(steps, default=0) != completed or (not completed and steps):
             raise ValueError("Resume the latest published update or choose a new output directory")
+        if evidence:
+            evidence.open_log(completed)
         signals = StopSignals()
         signals.install()
         try:

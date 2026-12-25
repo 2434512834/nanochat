@@ -1,0 +1,41 @@
+{
+  "format": "d32-window-v1",
+  "cycle": "runs/formal_cycle.json",
+  "vocab_size": 13000,
+  "indexer": true,
+  "base_input_tokens": 34359738368,
+  "base_options": {
+    "max-seq-len": 2048,
+    "total-batch-size": 262144,
+    "matrix-optimizer": "muon",
+    "matrix-lr": 0.02,
+    "embedding-lr": 0.3,
+    "unembedding-lr": 0.008,
+    "scalar-lr": 0.5,
+    "weight-decay": 0.28,
+    "lr-phases": "[[0,0.05],[0.05,1],[0.7,1],[1,0.1]]",
+    "eval-every": 500,
+    "eval-tokens": 1048576,
+    "save-every": 500,
+    "embedding-precision": "C",
+    "compile-projection": "off",
+    "compile-rmsnorm": "off",
+    "fused-ce": "off"
+  },
+  "sft_options": {
+    "total-batch-size": 262144,
+    "init-lr-frac": 0.8,
+    "warmup-ratio": 0,
+    "warmdown-ratio": 0.5,
+    "final-lr-frac": 0,
+    "eval-tokens": 262144,
+    "eval-every": 200,
+    "save-every": 200
+  },
+  "devices": {
+    "cpu": {"device": "cpu", "precision": "float32", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
+    "4060_ti": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
+    "3090": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
+    "a800": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128}
+  }
+}

@@ -154,7 +154,9 @@ def _run(directory, timeout):
 
 
 def _markdown(report, checks):
-    lines = ["# Agent 离线轻量验证", "", f"整体状态 **{report['status']}**。"
+    lines = ["# Agent 离线轻量验证", "", f"工程测试 **{report['test_status']}**，"
+             f"自由生成策略更新 **{report['training']['evidence_free.jsonl']}**，"
+             f"综合验收 **{report['status']}**。"
              f"运行 {report['seconds']:.2f} 秒，统计单位为 pytest 用例，含参数化实例。",
              "", "| 项目 | 总数 | 通过 | 失败 | 跳过 | 阻塞 | 秒 | 方法 | 仍需正式验证 |",
              "|---|---:|---:|---:|---:|---:|---:|---|---|"]
@@ -182,7 +184,7 @@ def _markdown(report, checks):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args(argv)
@@ -204,9 +206,14 @@ def main(argv=None):
         issue = f"pytest 未正常完成，退出码 {code}"
     checks = _evidence(out / "evidence")
     counts = Counter(r["status"] for r in results)
-    statuses = set(counts) | {item["status"] for item in checks.values()}
-    status = "FAIL" if "FAIL" in statuses else "BLOCKED" if issue or statuses != {"PASS"} else "PASS"
-    report = dict(status=status, seconds=time.perf_counter() - started, python=sys.version,
+    # A free-generation run may have no reward variation. Correct refusal to
+    # update passes the engineering assertion without providing update evidence.
+    statuses = set(counts) | {item["status"] for name, item in checks.items()
+                              if name != "evidence_free.jsonl" or item["status"] != "SKIPPED"}
+    test_status = "FAIL" if "FAIL" in statuses else "BLOCKED" if issue or statuses != {"PASS"} else "PASS"
+    status = ("BLOCKED" if test_status == "PASS" and checks["evidence_free.jsonl"]["status"] != "PASS"
+              else test_status)
+    report = dict(status=status, test_status=test_status, seconds=time.perf_counter() - started, python=sys.version,
                   tests=results, total=len(results), counts={s: counts[s] for s in ("PASS", "FAIL", "SKIPPED", "BLOCKED")},
                   worker_issue=issue, exit_code=code, timeout=args.timeout, selectors=CASES,
                   needs_formal_validation=True, training={k: v["status"] for k, v in checks.items()})
@@ -224,9 +231,10 @@ def main(argv=None):
     (out / "agent_smoke_report.md").write_text(_markdown(report, checks), encoding="utf-8")
     with report_file(out / "agent_smoke_report.json") as save:
         save(report)
-    print(json.dumps(dict(status=status, counts=report["counts"], output=str(out)), ensure_ascii=False))
-    if status != "PASS":
-        raise SystemExit(1 if status == "FAIL" else 2)
+    print(json.dumps(dict(status=status, test_status=test_status, counts=report["counts"], output=str(out)),
+                     ensure_ascii=False))
+    if test_status != "PASS":
+        raise SystemExit(1 if test_status == "FAIL" else 2)
 
 
 if __name__ == "__main__":

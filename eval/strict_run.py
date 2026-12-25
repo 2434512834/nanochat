@@ -133,6 +133,7 @@ def run(root, folder, output, split, device, check=False, receipts=False):
     if not check and (output.exists() or output.is_symlink()):
         raise FileExistsError(output)
     pool = strict.read(root / ("selection.json" if final else "training_candidates.json"))
+    session = strict.session_binding(pool)
     rules = strict.validate_policy(pool["policy"])
     defaults = strict.read(Path(__file__).with_name("strict_policy.json"))["metrics"]
     if any(r["protocol"] != defaults[k]["protocol"] for k, r in rules.items()):
@@ -144,6 +145,7 @@ def run(root, folder, output, split, device, check=False, receipts=False):
         winner = max((d for d in decisions if d["passed"]), key=lambda d: d["composite"])
         if (strict.digest(decisions) != pool["development_digest"]
                 or winner["checkpoint_id"] != pool["selected"]["checkpoint_id"]
+                or strict.session_binding(winner) != session
                 or winner.get("receipt_protocols") != pool.get("receipt_protocols")):
             raise ValueError("Development selection changed")
     entries = [pool["selected"]] if final else pool["candidates"]
@@ -152,17 +154,21 @@ def run(root, folder, output, split, device, check=False, receipts=False):
         raise ValueError("Expected a complete split-specific dataset manifest")
     if manifest["sha256"]["bpb"] != manifest["sha256"]["validation_loss"]:
         raise ValueError("Loss and BPB must share the same corpus")
-    samples, evidence = {}, {}
+    samples, evidence, extra = {}, {}, {}
+    identities = set()
     for name, rule in rules.items():
         sha = manifest["sha256"][name]
         path, ids, cases = dataset(folder, name, sha, rule["min_samples"])
+        identities.update(ids)
+        if session:
+            extra[name] = strict.session_fields(name, path, "raw", sha, ids)
+            identities.update(extra[name]["compact_hashes"])
         if cases:
             with TemporaryDirectory() as temp:
                 write_suite(temp, cases)
         samples[name] = path, ids, cases
     inventory = Path(pool["inventory"]) if final else root/"training.sha256"
-    strict.check_split(root, pool, inventory, {key for _, ids, _ in samples.values() for key in ids},
-                       final=final)
+    strict.check_split(root, pool, inventory, identities, final=final)
     for entry in entries:
         uid = entry["checkpoint_id"]
         if not re.fullmatch("[a-zA-Z0-9_-]+", uid):
@@ -214,7 +220,7 @@ def run(root, folder, output, split, device, check=False, receipts=False):
                 scores[name] = fixed(name, cases, entry, device, None if final else detail/(name+".json"))
                 durations[name] = time.perf_counter() - started
             rows[name] = dict(protocol=rule["protocol"], sample_hashes=ids, total=len(ids),
-                              score=scores[name], dataset_sha256=sha)
+                              score=scores[name], dataset_sha256=sha, **extra.get(name, {}))
             if name not in strict.LOWER:
                 rows[name]["interval"] = strict_evidence.interval(scores[name], len(ids),
                                                                   fractional=name == "longbench")
@@ -224,12 +230,12 @@ def run(root, folder, output, split, device, check=False, receipts=False):
                 if not final:
                     rows[name]["archive_digest"] = strict.digest(records[name])
                     strict.publish(detail/(name+".receipts.json"), records[name])
-        report = dict(binding, results=rows)
+        report = dict(binding, results=rows, **session)
         if receipts:
             report["receipt_schema"] = strict_evidence.SCHEMA
         if strict.verify(entry) != tokenizer:
             raise ValueError("Tokenizer changed during evaluation")
-        strict.inspect_report(report, rules, uid, split)
+        strict.inspect_report(report, rules, uid, split, **session)
         target = output/(uid+".json")
         if final:
             with TemporaryDirectory() as tmp:

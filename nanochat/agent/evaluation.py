@@ -45,6 +45,8 @@ def run_episode(prompt, env, respond, *, expected_steps=None):
     if not failure and (not session.events or session.events[-1]["tool_name"] != "finish"
                         or not session.events[-1]["valid_format"]):
         failure = "BUDGET_EXCEEDED"
+    if not failure and "goal" not in env and "answer" not in session.events[-1]["arguments"]:
+        failure = "MISSING_ANSWER"
     generation = [step["generation"] for step in trace if step["generation"] is not None]
     result = dict(answer=answer, trace=trace, steps=len(trace), failure=failure,
                   elapsed_seconds=time.perf_counter() - started,
@@ -86,6 +88,7 @@ def _case(row, result):
         sample_id=meta["sample_id"], kind=meta["kind"], evaluation_slice=meta["evaluation_slice"],
         task_family=meta["task_family"], difficulty=meta["difficulty"],
         counterfactual_group=meta.get("counterfactual_group"),
+        intervention_group=meta.get("intervention_group"), intervention=meta.get("intervention"),
         passed=result["passed"], failure=result["failure"], diagnostics=diag,
         no_tools=bool(constraints.get("no_tools")), evidence=bool(env["goal"].get("evidence")),
         multi_tool=len(required) >= 2, steps=result["steps"], attempts=attempts,
@@ -134,13 +137,24 @@ def _pair_result(group, sides):
                 answer_change_expected=a["reference"] != b["reference"])
 
 
+def _worlds_result(group, worlds):
+    if (len(worlds) != 5 or len({item["visible"] for item in worlds}) != 1
+            or len({item["environment"] for item in worlds}) != 5):
+        raise ValueError(f"Expected five distinct worlds with identical input for {group}")
+    return dict(group=group, passed=all(item["passed"] for item in worlds),
+                sample_ids=[item["sample_id"] for item in worlds],
+                successful_worlds=sum(item["passed"] for item in worlds),
+                distinct_observations=len({item["observations"] for item in worlds}),
+                distinct_answers=len({item["answer"] for item in worlds}))
+
+
 def _measure(numerator, denominator, sample_count, failures, scope):
     return dict(value=numerator / denominator if denominator else None,
                 numerator=numerator, denominator=denominator, sample_count=sample_count,
                 failures=failures, scope=scope)
 
 
-def metrics(cases, pairs, *, generated):
+def metrics(cases, pairs, *, generated, worlds=()):
     """Micro-average events, macro-average tasks. No undefined ratio becomes zero."""
     result = {}
     n = len(cases)
@@ -203,6 +217,9 @@ def metrics(cases, pairs, *, generated):
     pair_passed = sum(p["passed"] for p in pairs)
     result["counterfactual_pair_accuracy"] = _measure(
         pair_passed, len(pairs), len(pairs), len(pairs) - pair_passed, "两侧都满足各自终态和行为约束的任务对")
+    world_passed = sum(group["passed"] for group in worlds)
+    result["stock_five_accuracy"] = _measure(world_passed, len(worlds), len(worlds),
+        len(worlds) - world_passed, "同题库存五种环境全部完成，单列统计")
     for name, key in (("average_steps", "steps"), ("average_tool_calls", "calls"), ("latency", "latency")):
         result[name] = _measure(sum(c[key] for c in cases), n, n, n - passed, "全部任务，耗时单位秒")
     tokens = sum(c["generated_tokens"] for c in cases)
@@ -222,6 +239,7 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
         raise ValueError("Scripts are only allowed in scripted mode")
     policy = _actions(script) if script is not None else _probe
     seen, cases, groups, slices = set(), [], defaultdict(list), defaultdict(list)
+    stock = defaultdict(list)
     split = None
     for row in rows:
         meta, env = row["agent_metadata"], row["environment"]
@@ -248,29 +266,38 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
         case = _case(row, result)
         cases.append(case)
         slices[case["evaluation_slice"]].append(case)
-        if case["counterfactual_group"]:
+        if case["intervention"] == "stock_five":
+            if not case["intervention_group"] or case["counterfactual_group"]:
+                raise ValueError("Five-way interventions require a separate group")
+            stock[case["intervention_group"]].append(_pair_item(row, result))
+        elif case["counterfactual_group"]:
             groups[case["counterfactual_group"]].append(_pair_item(row, result))
         if save:
             save(dict(mode=mode, sample_id=sample, split=split, prompt=row["prompt"], **result))
     if not cases:
         raise ValueError("Empty evaluation suite")
     pairs = [_pair_result(group, sides) for group, sides in groups.items()]
+    worlds = [_worlds_result(group, items) for group, items in stock.items()]
     by_slice = {}
     for name, subset in slices.items():
         keys = {c["counterfactual_group"] for c in subset}
         local = [pair for pair in pairs if pair["group"] in keys]
         if 2 * len(local) != sum(bool(c["counterfactual_group"]) for c in subset):
             raise ValueError("Counterfactual group spans evaluation slices")
-        by_slice[name] = metrics(subset, local, generated=generated)
+        world_keys = {c["intervention_group"] for c in subset if c["intervention"] == "stock_five"}
+        local_worlds = [group for group in worlds if group["group"] in world_keys]
+        if 5 * len(local_worlds) != sum(c["intervention"] == "stock_five" for c in subset):
+            raise ValueError("Five-way intervention spans evaluation slices")
+        by_slice[name] = metrics(subset, local, generated=generated, worlds=local_worlds)
     return dict(mode=mode, split=split, checkpoint_id=responder.checkpoint_id if generated else None,
                 total=len(cases), passed=sum(c["passed"] for c in cases), cases=cases,
-                metrics=metrics(cases, pairs, generated=generated), pairs=pairs, by_slice=by_slice)
+                metrics=metrics(cases, pairs, generated=generated, worlds=worlds),
+                pairs=pairs, stock_five=worlds, by_slice=by_slice)
 
 
 def update_report(rows):
     """Read evidence emitted *after* training steps. Never run or infer an update."""
-    cases, stage, previous = [], None, None
-    seen = set()
+    cases, stage = [], None
 
     def finite(value):
         return type(value) in (int, float) and math.isfinite(value)
@@ -282,10 +309,8 @@ def update_report(rows):
         stage = mode
         if (type(update) is not int or update < 1 or type(steps) is not int or steps not in (0, 1)):
             raise ValueError("Invalid training update identity")
-        if update in seen or (previous is not None and update != previous + 1):
+        if update != len(cases) + 1:
             raise ValueError("Repeated or nonconsecutive update in training log")
-        seen.add(update)
-        previous = update
         issues = []
         if steps == 0:
             issues.append(row.get("reason") or "NO_OPTIMIZER_STEP")
@@ -296,6 +321,15 @@ def update_report(rows):
                 if not finite(row.get(field)) or row[field] <= 0:
                     issues.append(f"INVALID_{field.upper()}")
             if stage == "rlvr":
+                total = row.get("total_rollouts")
+                counts = (row.get("successful_rollouts"), row.get("failed_rollouts"))
+                sequence = row.get("reward_sequence")
+                if (type(total) is not int or total < 2
+                        or not all(type(n) is int and n >= 0 for n in counts) or sum(counts) != total
+                        or not isinstance(sequence, list) or len(sequence) != total
+                        or not all(map(finite, sequence)) or min(sequence) == max(sequence)
+                        or not isinstance(row.get("rollouts"), list) or len(row["rollouts"]) != total):
+                    issues.append("INVALID_ROLLOUT_EVIDENCE")
                 for field in ("nonconstant_reward_groups", "effective_trajectories", "advantage_std",
                               "reward_std"):
                     if not finite(row.get(field)) or row[field] <= 0:

@@ -1,0 +1,20 @@
+{
+  "field": "task",
+  "weight_unit": "supervised",
+  "seed": 42,
+  "samples": 2048,
+  "max_weight_error": 0.02,
+  "sources": [
+    {"id": "agent-zh", "kind": "agent", "view": "sft", "path": "artifacts/agent-zh", "origin": "SYNTHETIC", "training_stage": "agent_sft"}
+  ],
+  "weights": {
+    "direct": 4, "file": 2, "order": 2, "knowledge": 2, "inventory": 2, "convert": 1,
+    "math": 1, "statistics": 1, "table": 1, "directory": 2, "index": 2, "product": 2,
+    "restock": 2, "calendar": 1, "clarification": 3, "refusal": 3, "memory": 2,
+    "fallback": 2, "retry": 2, "correct": 2, "paged": 1, "budget": 1, "evidence": 3,
+    "crosscheck": 2, "parallel": 2, "plan": 3, "workflow": 3, "cancel": 2,
+    "idempotency": 2, "permission": 3, "chain": 2, "stock_version": 2
+  },
+  "caps": {"sample_id": 1, "content": 1, "cluster": 1},
+  "allocation": {"shortfall": "stop", "temperature": 1, "max_repeats": 0}
+}

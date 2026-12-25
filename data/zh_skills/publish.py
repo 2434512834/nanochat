@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from filelock import FileLock
 
 from nanochat.training_routes.admission import parse_training_row, prompt_key, required_text, reward_question_key
-from .curriculum import SPLITS, TASKS, VERSION, generate_group
+from .curriculum import GENERATOR_REVISIONS, SPLITS, TASKS, VERSION, generate_group
 
 FORMAT = "zh-grouped-jsonl-v1"
 
@@ -144,6 +144,10 @@ def publish(config, output):
                     counts[name] += 1
         manifest = dict(format=FORMAT, version=VERSION, config=config, stats=stats, counts=counts,
                         files={name: d.hexdigest() for name, d in digests.items()})
+        revisions = {task: GENERATOR_REVISIONS[task] for task in config.get("tasks", TASKS)
+                     if task in GENERATOR_REVISIONS}
+        if revisions:
+            manifest["generator_revisions"] = revisions
         (staging / "manifest.json").write_bytes(encode(manifest))
         staging.rename(output)
     return manifest

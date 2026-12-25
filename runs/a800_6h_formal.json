@@ -1,0 +1,63 @@
+{
+  "format": "formal-window-v1",
+  "template": "runs/d32_formal.json",
+  "budget": "runs/training_budget.json",
+  "device": "a800",
+  "run_dir": "outputs/formal-a800-window",
+  "data_root": "data",
+  "operations": {
+    "offline": {"enabled": true},
+    "tokenizer": {"directory": "artifacts/tokenizer"},
+    "sft": {"recipe": "artifacts/sft-v1.json"},
+    "checkpoint": {"persistent": true, "kind": "latest", "check_finite": true, "future_versions": 2},
+    "monitor": {"enabled": false},
+    "experiment": {"id": "d32-window"},
+    "recovery": {"max_retries": 2}
+  },
+  "mid_budget": "artifacts/mid-budget.json",
+  "candidate_selection": "best",
+  "enabled": ["tokenizer", "base", "mid", "sft", "candidate"],
+  "actions": {
+    "register": {"args": ["--config", "runs/corpus_registry.json", "--output", "{output}"]},
+    "audit": {"args": ["--config", "runs/training_quality.json", "--output", "{output}"]},
+    "clean": {"args": ["data/dialogue", "{output}"]},
+    "classify": {"args": ["--root", ".", "--output", "{output}"]},
+    "dedup": {"args": ["--config", "runs/corpus_registry.json", "--quality", "runs/corpus_quality.json", "--output", "{output}"]},
+    "quality": {"args": ["--config", "runs/training_quality.json", "--output", "{output}"]},
+    "split": {"args": ["--config", "runs/corpus_registry.json", "--review-dir", "{dedup}", "--train", "base-train", "--validation", "base-val", "--test", "base-test", "--output", "{output}"]},
+    "mixture": {"args": ["runs/training_mixture.json", "{output}", "--tokenizer-dir", "{tokenizer}", "--max-seq-len", "4096"]},
+    "pack": {"batch_size": 1, "buffer_size": 100},
+    "evaluate": {"config": "runs/capability_evaluation.json", "cases": "artifacts/dev-cases.jsonl", "cases_sha256": null, "stage": "final"},
+    "infer": {"prompt": "请简要说明植物生长需要哪些条件。"}
+  },
+  "native": {
+    "cpt": {
+      "steps": 100, "args": ["--train=data/cpt/train.jsonl", "--validation=data/cpt/validation.jsonl"],
+      "gates": [{"split": "validation", "metric": "loss", "op": "max_increase", "value": 0}]
+    },
+    "specialist_sft": {
+      "steps": 100, "args": ["--train=data/specialists/train.jsonl", "--validation=data/specialists/dev.jsonl"],
+      "gates": [{"split": "validation", "metric": "loss", "op": "max_increase", "value": 0}]
+    },
+    "agent_sft": {
+      "steps": 100, "args": ["--train=data/agent/episodes-train.jsonl", "--validation=data/agent/episodes-dev.jsonl", "--agent-audit"],
+      "gates": [{"split": "validation", "metric": "loss", "op": "max_increase", "value": 0}]
+    },
+    "distill": {
+      "steps": 100, "args": ["--train=data/teacher/train.jsonl", "--validation=data/teacher/dev.jsonl"],
+      "gates": [{"split": "validation", "metric": "loss", "op": "max_increase", "value": 0}]
+    },
+    "preference": {
+      "steps": 100, "args": ["--preference=ipo", "--train=data/preference/train.jsonl", "--validation=data/preference/dev.jsonl"],
+      "gates": [{"split": "validation", "metric": "preference_accuracy", "op": "min", "value": 0.5}]
+    },
+    "dpo": {
+      "steps": 100, "args": ["--train=data/dpo/train.jsonl", "--validation=data/dpo/dev.jsonl"],
+      "gates": [{"split": "validation", "metric": "preference_accuracy", "op": "min", "value": 0.5}]
+    },
+    "rlvr": {
+      "steps": 100, "args": ["--train=data/rlvr/train.jsonl", "--validation=data/rlvr/dev.jsonl", "--verifier=mixed"],
+      "gates": [{"split": "validation", "metric": "verified_accuracy", "op": "min", "value": 0.25}]
+    }
+  }
+}

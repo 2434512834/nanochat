@@ -1,0 +1,35 @@
+{
+  "scoring": {
+    "ngram": 5,
+    "rules": {
+      "rules": {"min_chars": 2, "max_chars": 100000, "max_control_ratio": 0, "max_replacement_ratio": 0},
+      "max_digit_ratio": 0.8,
+      "max_punctuation_ratio": 0.6,
+      "min_han_ratio": 0,
+      "repeat_chars": 12
+    },
+    "weights": {
+      "text_integrity": 2,
+      "content_ratio": 1,
+      "repeat_chars": 1,
+      "repeat_sentences": 1,
+      "repeat_ngrams": 1,
+      "garbled_ratio": 2,
+      "advertising": 2,
+      "repeat_answers": 1,
+      "punctuation_anomaly": 1,
+      "short_filler": 1
+    },
+    "buckets": {"A": 0.9, "B": 0.75, "C": 0.55, "D": 0.35, "E": 0}
+  },
+  "leakage": {
+    "near_method": "lsh",
+    "near_threshold": 0.85,
+    "min_chars": 16,
+    "max_candidates": 10000000,
+    "retention": "quality",
+    "quarantine_near": false,
+    "semantic_model": null,
+    "semantic_threshold": 0.95
+  }
+}

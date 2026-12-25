@@ -151,6 +151,10 @@ def main(argv=None):
     )
     convert_parser.add_argument("--workers", type=_positive_int, default=1, help="Number of conversion processes")
     convert_parser.add_argument("--reuse-existing", action="store_true", help="Verify source bytes, settings and output before reusing")
+    convert_parser.add_argument(
+        "--session-isolation", action="store_true",
+        help="Isolate LCCC sessions, including compact text and complete pairs (requires drop and --preserve-turns)",
+    )
     convert_parser.add_argument("--rebuild", action="store_true", help="Force a new explicitly named --output-dir; never overwrite an existing version")
     convert_parser.add_argument(
         "--preserve-turns", action="store_true",
@@ -240,6 +244,8 @@ def main(argv=None):
         config = _input_config(args.config, args.dataset_path)
         dataset_path = args.dataset_path or DEFAULT_DATASET_PATH
         if args.command == "convert":
+            if args.session_isolation:
+                config = {**config, "session_isolation": True}
             if args.rebuild and (args.output_dir is None or args.reuse_existing):
                 raise ValueError("--rebuild requires a new explicit --output-dir and cannot combine with --reuse-existing")
             output_dir = args.output_dir

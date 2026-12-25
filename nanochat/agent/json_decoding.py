@@ -58,13 +58,18 @@ class ObjectDecoder:
                 # Stable sort matches greedy tie-breaking. Usually the top
                 # candidate is already a legal continuation.
                 order = logits[0].float().argsort(descending=True, stable=True).tolist()
-                allowed = [next(i for i in order if i in self.pieces and json_prefix(raw + self.pieces[i]))]
+                allowed = []
+                for i in order:
+                    if i in self.pieces and json_prefix(raw + self.pieces[i]):
+                        allowed.append(i)
+                        break
             else:
                 allowed = [i for i, piece in self.pieces.items() if json_prefix(raw + piece)]
+            if not allowed:
+                raise ValueError("Tokenizer cannot continue the current JSON prefix")
             keep = torch.tensor(allowed, device=device, dtype=torch.long)
-            masked = torch.full_like(logits, -torch.inf)
-            masked.index_copy_(1, keep, logits.index_select(1, keep))
-            choice = sample_next_token(masked, rng, temperature=temperature)
+            local = sample_next_token(logits.index_select(1, keep), rng, temperature=temperature)
+            choice = keep[local]
             token = choice.item()
             yield token
             if token == self.stop:

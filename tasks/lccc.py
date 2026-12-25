@@ -6,6 +6,7 @@ from collections import OrderedDict
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from data.session_identity import SESSION_FIELDS
 from nanochat.dataset import get_parquet_paths
 from nanochat.tokenizer import render_complete_assistant_prefix
 from tasks.common import Task
@@ -14,8 +15,9 @@ ROW_GROUP_CACHE_BYTES = 64 * 1024 * 1024
 
 
 class LCCC(Task):
-    def __init__(self, dataset_path, split, **kwargs):
+    def __init__(self, dataset_path, split, *, include_identity=False, **kwargs):
         super().__init__(**kwargs)
+        self._identity_fields = (*SESSION_FIELDS, "group_id", "parent_id", "semantic_cluster") if include_identity else ()
         self._groups = []
         self._group_columns = []
         self._group_ends = []
@@ -29,7 +31,7 @@ class LCCC(Task):
                 for group_index in range(parquet.num_row_groups):
                     num_rows += parquet.metadata.row_group(group_index).num_rows
                     columns = [name for name in ("turns", "sample_id", "source_file", "source_position",
-                                                 "expected_behavior")
+                                                 "expected_behavior", *self._identity_fields)
                                if name in schema.names]
                     self._groups.append((path, group_index))
                     self._group_columns.append(columns)
@@ -51,6 +53,8 @@ class LCCC(Task):
         if decision["status"] != "accepted":
             return None
         result = {"messages": decision["messages"]}
+        if self._identity_fields:
+            result.update(decision["source_identity"])
         if "expected_behavior" in decision:
             result["expected_behavior"] = decision["expected_behavior"]
         return result
@@ -83,6 +87,9 @@ class LCCC(Task):
         local_row = index - start
         row = table.slice(local_row, 1).to_pylist()[0]
         decision = classify_lccc_turns(row["turns"])
+        if self._identity_fields:
+            decision["source_identity"] = {field: row[field] for field in (*self._identity_fields, "sample_id")
+                                           if row.get(field) is not None}
         if row.get("expected_behavior") in ("answer", "clarify", "refuse"):
             decision["expected_behavior"] = row["expected_behavior"]
         decision.update(

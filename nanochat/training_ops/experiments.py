@@ -62,8 +62,10 @@ def experiment(root, spec, admission, args):
         raise ValueError("Retry limit reached. Inspect the error and the last healthy checkpoint.")
     repo = Path(__file__).resolve().parents[2]
     commit = _git_revision(repo)
-    config = dict(stages=spec["stages"], mid_training=spec["mid_training"])
-    data = dict(view=spec["parquet_view"]["inventory_digest"], sources=digest(spec["training_inputs"]))
+    config = dict(stages=spec["stages"], mid_training=spec.get("mid_training"))
+    if "formal_window" in spec:
+        config["formal_window"] = spec["formal_window"]
+    data = dict(view=(spec.get("parquet_view") or {}).get("inventory_digest"), sources=digest(spec["training_inputs"]))
     resources = admission.get("resources", [])
     start = time.monotonic()
     record = dict(version=1, run_id=run_id, attempt_id=attempt, experiment_id=options.get("id", run_id),
@@ -76,6 +78,9 @@ def experiment(root, spec, admission, args):
                   environment={name: os.environ.get(name) for name in
                                ("NANOCHAT_OFFLINE", "HF_HUB_OFFLINE", "WANDB_MODE")},
                   protocol=digest(spec["evaluations"]), metrics={}, artifacts=[str(root / "plan.json")])
+    if "formal_window" in spec:
+        flags = [a for a in args if a not in ("--run", "--resume")]
+        record["resume_command"] = shlex.join(["python", "-m", "scripts.formal_stages", *flags, "--run", "--resume"])
     env = {"NANOCHAT_RUN_ID": run_id, "NANOCHAT_OPS_COMMIT": commit or ""}
     prior = {key: os.environ.get(key) for key in env}
     _write_json_atomic(root / "preflight.json", admission)
@@ -119,6 +124,9 @@ def experiment(root, spec, admission, args):
 
 def integer_seed(spec):
     from nanochat.training_routes.budgets import integer
+    if "formal_window" in spec:
+        base = next((stage for stage in spec["stages"] if stage["mode"] == "base"), None)
+        return integer(base or spec["formal_window"]["base_template"], "model-seed", 42)
     return integer(spec["stages"][1], "model-seed", 42)
 
 
@@ -141,6 +149,9 @@ def _attempt(manifest):
     status = "incomplete"
     end = duration = None
     updates = targets = inputs = 0
+    rates = failure = None
+    seconds = 0.
+    timed = 0
     with (folder / "events.jsonl").open("rb") as stream:
         for sequence, line in enumerate(stream):
             if not line.endswith(b"\n"):
@@ -152,6 +163,11 @@ def _attempt(manifest):
                 raise ValueError(f"Event identity or sequence mismatch: {folder}")
             if event["event"] == "update":
                 updates += 1
+                rates = event.get("learning_rates", rates)
+                dt = event.get("step_seconds")
+                if type(dt) in (float, int) and dt > 0:
+                    seconds += dt
+                    timed += 1
                 targets += event.get("valid_targets", 0)
                 inputs += event.get("nominal_tokens", 0)
                 metrics.update({name: event[name] for name in (
@@ -160,6 +176,8 @@ def _attempt(manifest):
             elif event["event"] in {"health", "health_validation", "steady_training"}:
                 metrics.update({name: x for name, x in event.get("metrics", {}).items()
                                 if type(x) in (int, float)})
+            elif event["event"] in ("error", "failed", "exception", "oom"):
+                failure = event.get("reason") or event.get("error") or event["event"]
             elif event["event"] == "finished":
                 status = event["status"]
                 end = event["at_utc"]
@@ -167,7 +185,10 @@ def _attempt(manifest):
                 metrics.update({k: v for k, v in event.items() if type(v) in (int, float)
                                 and k not in {"sequence", "schema_version"}})
     binding = info.get("source_checkpoint") or {}
+    if timed == updates and seconds > 0:
+        metrics.update(input_tokens_per_second=inputs/seconds, supervised_tokens_per_second=targets/seconds)
     return dict(run_id=info["run_id"], attempt_id=info["attempt_id"], stage=info["phase"],
+                learning_rate=rates, failure_reason=failure,
                 experiment_id=info["run_id"], status=status, start_time=info["started_at_utc"], end_time=end,
                 fixture=bool(info.get("fixture")),
                 duration=duration, configuration=config, dataset_version=info.get("data_fingerprints"),
@@ -175,7 +196,8 @@ def _attempt(manifest):
                 hardware=info.get("topology"), random_seed=config.get("model_seed", config.get("sft_shuffle_seed")),
                 metrics=dict(metrics, updates=updates), input_tokens=inputs, supervised_tokens=targets,
                 artifacts=[str(manifest), str(folder / "events.jsonl")],
-                **{k: info.get(k) for k in ("branch", "dirty_state", "git_commit", "source_fingerprint", "environment")})
+                **{k: info.get(k) for k in ("branch", "dirty_state", "git_commit", "source_fingerprint",
+                                             "environment", "working_tree_changes")})
 
 
 def records(root):
@@ -215,6 +237,7 @@ def records(root):
             row = _attempt(path)
             meta = indexed.get(row["attempt_id"], {})
             row.update(fixture=fixture or row["fixture"] or bool(meta.get("fixture")), checkpoint_id=meta.get("checkpoint_id"),
+                       model_config=meta.get("model_config") or row["configuration"].get("model_config"),
                        sampling=meta.get("sft_resume", {}).get("config", {}).get("sampling_recipe_sha256")
                        or meta.get("user_config", {}).get("shuffle_seed"),
                        budget=meta.get("training_schedule") or meta.get("budget_state", {}).get("state", {}).get("config"),

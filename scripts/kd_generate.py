@@ -107,6 +107,10 @@ def main(*, rejection_only=False):
         raise ValueError("Missing teacher checkpoint identity")
     lines = []
     for index, row in enumerate(read_rows(args.prompts, {})):
+        if "agent_metadata" in row or (isinstance(row.get("environment"), dict)
+                                      and row["environment"].get("protocol_version") == 2):
+            raise ValueError("For v2 agent tasks use scripts.agent_data distill to bind splits, "
+                             "tool observations and recovery masks to the source manifest")
         prompt = field(row, "prompt")
         if args.reject_samples:
             from nanochat.rollout import specification, verify

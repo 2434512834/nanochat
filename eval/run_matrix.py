@@ -108,6 +108,7 @@ def run(root, config, split):
     if (root/"final.json").exists() or (not final and (root/"selection.json").exists()):
         raise ValueError("Evaluation is frozen")
     pool = strict.read(root/("selection.json" if final else "training_candidates.json"))
+    session = strict.session_binding(pool)
     rules = strict.validate_policy(pool["policy"])
     if not final and not pool["candidates"]:
         raise ValueError("No verified training candidates")
@@ -118,18 +119,23 @@ def run(root, config, split):
         decisions = strict.read(root/"development.json")
         winner = max((d for d in decisions if d["passed"]),key=lambda d:d["composite"])
         if (strict.digest(decisions) != pool["development_digest"]
+                or strict.session_binding(winner) != session
                 or winner["checkpoint_id"] != pool["selected"]["checkpoint_id"]):
             raise ValueError("Selection changed before final execution")
-    planned = {}
+    planned, extra, identities = {}, {}, set()
     for name, rule in rules.items():
         cfg = config["metrics"][name]
         planned[name] = prepare(name,cfg,rule)
-    inventory_digest = strict.check_split(root, pool, inventory,
-                                          {key for ids in planned.values() for key in ids}, final=final)
+        identities.update(planned[name])
+        if session:
+            field = {"runner": "dataset", "fixed": "suite", "language": "corpus"}[cfg["type"]]
+            extra[name] = strict.session_fields(name, cfg[field], cfg["type"], cfg["sha256"], planned[name])
+            identities.update(extra[name]["compact_hashes"])
+    inventory_digest = strict.check_split(root, pool, inventory, identities, final=final)
     output = root/("matrix-"+split)
     output.mkdir(exist_ok=True)
     binding = dict(config=config,inventory=inventory_digest,policy=pool["policy"],
-                   selection_id=pool.get("selection_id"))
+                   selection_id=pool.get("selection_id"), **session)
     lock = output/"binding.json"
     if lock.exists() and strict.read(lock)!=binding:
         raise ValueError("Matrix changed while resuming")
@@ -151,16 +157,17 @@ def run(root, config, split):
             else:
                 score = measure(name,cfg,entry,split,ids,cache)
                 row = dict(score=score,total=len(ids),protocol=rule["protocol"],
-                           dataset_sha256=cfg["sha256"],sample_hashes=ids)
-                part = dict(checkpoint_id=uid,split=split,results={name:row})
-            strict.inspect_report(part,{name:rule},uid,split)
+                           dataset_sha256=cfg["sha256"],sample_hashes=ids, **extra.get(name, {}))
+                part = dict(checkpoint_id=uid,split=split,results={name:row}, **session)
+            strict.inspect_report(part,{name:rule},uid,split, **session)
             row = part["results"][name]
-            if row["dataset_sha256"] != cfg["sha256"] or row["sample_hashes"] != ids:
+            if (row["dataset_sha256"] != cfg["sha256"] or row["sample_hashes"] != ids
+                    or any(row[k] != v for k, v in extra.get(name, {}).items())):
                 raise ValueError("Cached result does not match suite")
             if not path.exists():
                 strict.publish(path,part)
             results[name] = row
-        report = dict(checkpoint_id=uid,split=split,results=results)
+        report = dict(checkpoint_id=uid,split=split,results=results, **session)
         if final:
             report["selection_id"] = pool["selection_id"]
         path = output/(uid+".json")

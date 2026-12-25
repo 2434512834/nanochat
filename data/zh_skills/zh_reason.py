@@ -7,13 +7,15 @@ from .language import LESSONS
 from .prompt_io import dump
 
 
-# category, superclass, typical use, one independent instance per partition
+# The hierarchy probes an unseen category -> superclass edge as well as
+# an unseen instance. Use the same partition for the distractor's edge.
+# category, superclasses, typical use, instances (train, dev, test, ood)
 _KNOWLEDGE = (
-    ("水果", "食物", "食用", "苹果", "橙子", "葡萄", "荔枝"),
-    ("乐器", "器具", "演奏", "钢琴", "古筝", "小提琴", "长笛"),
-    ("鸟类", "动物", "筑巢", "喜鹊", "麻雀", "燕子", "画眉鸟"),
-    ("文具", "用品", "书写", "钢笔", "铅笔", "圆珠笔", "毛笔"),
-    ("花卉", "植物", "观赏", "月季", "牡丹", "菊花", "兰花"),
+    ("水果", ("食物", "农产品", "植物性食品", "生鲜食品"), "食用", "苹果", "橙子", "葡萄", "荔枝"),
+    ("乐器", ("器具", "文化用品", "演奏工具", "音乐器材"), "演奏", "钢琴", "古筝", "小提琴", "长笛"),
+    ("鸟类", ("动物", "脊椎动物", "恒温动物", "生物"), "筑巢", "喜鹊", "麻雀", "燕子", "画眉鸟"),
+    ("文具", ("用品", "文教用品", "学习用品", "办公用品"), "书写", "钢笔", "铅笔", "圆珠笔", "毛笔"),
+    ("花卉", ("植物", "观赏植物", "园艺植物", "园艺作物"), "观赏", "月季", "牡丹", "菊花", "兰花"),
 )
 _SENSE = (
     ("开", "开门", "打开", "开车", "驾驶"),
@@ -26,7 +28,8 @@ _SENSE = (
 def concept(c):
     person, = c.names(1)
     source, decoy = c.rng.sample(_KNOWLEDGE, 2)
-    category, parent, use = source[:3]
+    category, parents, use = source[:3]
+    parent = parents[c.partition]
     item = source[3 + c.partition]
     # One query probes a familiar type edge. A second requires combining two
     # edges, with a fresh instance and a distractor from another class.
@@ -34,7 +37,7 @@ def concept(c):
     choices = "、".join(c.rng.sample([category, decoy[0]], 2))
     rows = [c.row("category", header + f"{item}属于{choices}中的哪一类？只写类别。",
                   category, holdout=["entity"], concept_axis="direct")]
-    facts = [f"{item}属于{category}", f"{category}属于{parent}", f"{decoy[0]}属于{decoy[1]}"]
+    facts = [f"{item}属于{category}", f"{category}属于{parent}", f"{decoy[0]}属于{decoy[1][c.partition]}"]
     if c.level >= 3:
         facts.append(f"{decoy[3+c.partition]}属于{decoy[0]}")
     c.rng.shuffle(facts)
@@ -164,7 +167,9 @@ def reasoning(c):
         question = "依照实际情况，"
         if counterfactual:
             dry = not dry
-            question = f"如果只把天气改为{'晴天' if dry else '雨天'}，"
+            # The observed weather is required evidence. Giving the new
+            # weather directly would make its citation unnecessary.
+            question = "如果只把现场天气反转（晴天变雨天，雨天变晴天），"
         question += "活动怎样安排？steps依次回答供电正常、无雨是否成立（是或否），answer写开场或延期。"
         extra = ("counterfactual" if counterfactual else "conditions", facts, question,
                  ["是" if power else "否", "是" if dry else "否"], "开场" if power and dry else "延期")
@@ -186,7 +191,7 @@ def reliability(c):
         ("false_premise", [known, unrelated], f"既然{key}是{m}，翻倍后是多少？", "前提错误", [0]),
         ("conflict", [known, f"{key}为{m}。", unrelated], query, "资料冲突", [0, 1]),
         ("speculation", [f"有人猜测{key}为{n}。", unrelated], query, "仅属推测", [0]),
-        ("correction", [known, unrelated], f"草稿写的是{m}。请核对后只给出正确总数。{query}", str(n), [0]),
+        ("correction", [known, unrelated], f"草稿写的是{m}，不作为前提。{query}请核对资料，在answer中写正确总数。", str(n), [0]),
     )
     skill, facts, question, answer, citations = c.variant(situations)
     source, evidence = _evidence(c, facts, citations)

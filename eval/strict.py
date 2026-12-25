@@ -8,6 +8,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from data.session_identity import SESSION_VERSION, compact_hash
 from .capabilities import CATALOG, LOWER, decide, digest, number
 from .training_text import training_texts
 
@@ -43,24 +44,34 @@ def hashes(values):
     return set(values)
 
 
-def _row_keys(row):
+def session_binding(pool):
+    if "session_isolation" not in pool:
+        return {}
+    if pool["session_isolation"] != SESSION_VERSION:
+        raise ValueError("Unsupported session isolation version")
+    return {"session_isolation": SESSION_VERSION}
+
+
+def _row_keys(row, *, session_isolation=False):
     from nanochat.training_routes.admission import prompt_key
     for text in training_texts(row):
         yield prompt_key(text).hex()
+        if session_isolation:
+            yield compact_hash(text)
 
 
-def _jsonl_keys(path):
+def _jsonl_keys(path, *, session_isolation=False):
     from nanochat.training_routes.admission import parse_training_row
     with path.open("rb") as stream:
         for number, raw in enumerate(stream, 1):
             if raw.strip():
                 try:
-                    yield from _row_keys(parse_training_row(raw.decode("utf8")))
+                    yield from _row_keys(parse_training_row(raw.decode("utf8")), session_isolation=session_isolation)
                 except ValueError as exc:
                     raise ValueError(f"{path}:{number}: {exc}") from exc
 
 
-def training_hashes(stages, cases, repair, continual):
+def training_hashes(stages, cases, repair, continual, *, session_isolation=False):
     """Include validation, replay and repair, since all can affect model selection."""
     from nanochat.training_routes.admission import questions
     from nanochat.training_routes.pipeline_audit import stage_sources
@@ -70,13 +81,17 @@ def training_hashes(stages, cases, repair, continual):
     if continual:
         from nanochat.training_routes.continual import files
         paths.update(path for cfg in continual for _, _, path in files(cfg))
-    used = {key.hex() for case in cases for key in questions(case["messages"])}
+    used = set()
+    for case in cases:
+        used.update(key.hex() for key in questions(case["messages"]))
+        if session_isolation:
+            used.update(questions(case["messages"], key=compact_hash))
     for path in paths:
-        used.update(_jsonl_keys(path))
+        used.update(_jsonl_keys(path, session_isolation=session_isolation))
     return sorted(used)
 
 
-def inventory_keys(paths):
+def inventory_keys(paths, *, session_isolation=False):
     import pyarrow.parquet as pq
 
     for source in paths:
@@ -85,7 +100,7 @@ def inventory_keys(paths):
             raise ValueError(f"No Parquet shards in {source}")
         for path in files:
             if path.suffix == ".jsonl":
-                yield from _jsonl_keys(path)
+                yield from _jsonl_keys(path, session_isolation=session_isolation)
                 continue
             with pq.ParquetFile(path) as file:
                 cols = [k for k in ("text", "messages", "prompt", "turns") if k in file.schema_arrow.names]
@@ -96,7 +111,7 @@ def inventory_keys(paths):
                     for row in batch.to_pylist():
                         number += 1
                         try:
-                            yield from _row_keys(row)
+                            yield from _row_keys(row, session_isolation=session_isolation)
                         except ValueError as exc:
                             raise ValueError(f"{path}:{number}: {exc}") from exc
 
@@ -119,6 +134,7 @@ def check_inventory(path, *, samples=()):
 
 def check_split(root, pool, inventory, samples, *, final):
     """Compare across splits, allowing shared corpora between metrics in one split."""
+    binding = session_binding(pool)
     fingerprint = check_inventory(inventory, samples=samples)
     if final:
         if fingerprint != pool["inventory_digest"]:
@@ -128,6 +144,10 @@ def check_split(root, pool, inventory, samples, *, final):
         excluded = read(root / "selection_exclusions.json")
         if digest(excluded) != pool["exclusions_digest"]:
             raise ValueError("Evaluation exclusions changed after selection")
+        if binding:
+            if not isinstance(excluded, dict) or session_binding(excluded) != binding:
+                raise ValueError("Frozen session isolation mismatch")
+            excluded = excluded["hashes"]
         if not samples.isdisjoint(hashes(excluded)):
             raise ValueError("Final samples overlap training probes or development samples")
     else:
@@ -141,11 +161,50 @@ def check_split(root, pool, inventory, samples, *, final):
     return fingerprint
 
 
+def session_fields(name, path, kind, sha, ids):
+    """Recompute both per-question keys from the same pinned bytes, including on import."""
+    from nanochat.training_routes.admission import parse_training_row, prompt_key, questions
+    from .strict_run import question
+
+    path = Path(path).resolve()
+    if not path.is_file() or kind not in ("raw", "language", "runner", "fixed"):
+        raise ValueError(f"Missing session source for {name}")
+    if kind != "raw" and (kind == "language") != (name in LOWER):
+        raise ValueError(f"Wrong session source type for {name}")
+    fingerprint = hashlib.sha256()
+    compact = []
+    with path.open("rb") as stream:
+        for line in stream:
+            fingerprint.update(line)
+            if not line.strip() and kind in ("language", "fixed"):
+                continue
+            row = parse_training_row(line.decode("utf8"))
+            if kind == "raw":
+                text = question(name, row)
+            elif kind == "language":
+                text = row.get("text")
+            else:
+                field = "messages" if kind == "fixed" else "prompt"
+                texts = list(questions(row.get(field), key=lambda value: value))
+                if len(texts) != 1:
+                    raise ValueError(f"Expected one canonical prompt for {name}")
+                text = texts[0]
+            if len(compact) >= len(ids) or prompt_key(text).hex() != ids[len(compact)]:
+                raise ValueError(f"Session source prompt mismatch for {name}")
+            compact.append(compact_hash(text))
+    if fingerprint.hexdigest() != sha or len(compact) != len(ids) or len(set(compact)) != len(ids):
+        raise ValueError(f"Changed, duplicate or incomplete session source for {name}")
+    return dict(compact_hashes=compact, session_source=dict(kind=kind, path=str(path)))
+
+
 def report_samples(report):
-    return {key for row in report["results"].values() for key in row["sample_hashes"]}
+    fields = ("sample_hashes", "compact_hashes") if session_binding(report) else ("sample_hashes",)
+    return {key for row in report["results"].values() for field in fields for key in row[field]}
 
 
-def inspect_report(report, metrics, uid, split, previous=None):
+def inspect_report(report, metrics, uid, split, previous=None, *, session_isolation=None):
+    if session_binding(report).get("session_isolation") != session_isolation:
+        raise ValueError("Missing or inconsistent report session isolation")
     if report["split"] != split or report["checkpoint_id"] != uid or set(report["results"]) != set(metrics):
         raise ValueError("Wrong split, checkpoint or incomplete matrix")
     readings = {}
@@ -159,8 +218,20 @@ def inspect_report(report, metrics, uid, split, previous=None):
             raise ValueError(f"Unexpected protocol for {name}")
         if name in LOWER and row["score"] == 0:
             raise ValueError(f"Zero loss measurement in {name}")
-        readings[name] = dict(score=row["score"], total=row["total"],
-                              protocol=digest([cfg["protocol"], row["dataset_sha256"], sorted(ids)]))
+        protocol = [cfg["protocol"], row["dataset_sha256"], sorted(ids)]
+        if session_isolation:
+            source = row.get("session_source")
+            if (not isinstance(source, dict) or not isinstance(source.get("path"), str)
+                    or not Path(source["path"]).is_absolute()
+                    or len(hashes(row.get("compact_hashes"))) != len(ids)):
+                raise ValueError(f"Missing or incomplete session evidence for {name}")
+            fields = session_fields(name, source["path"], source.get("kind"),
+                                    row["dataset_sha256"], row["sample_hashes"])
+            if row["compact_hashes"] != fields["compact_hashes"]:
+                raise ValueError(f"Incorrect compact hashes for {name}")
+            protocol.extend([session_isolation, source["kind"],
+                             sorted(zip(row["sample_hashes"], row["compact_hashes"], strict=True))])
+        readings[name] = dict(score=row["score"], total=row["total"], protocol=digest(protocol))
     if split == "final":
         # The holdout has no thresholds, regression history or promotion decision.
         for name, row in readings.items():
@@ -190,6 +261,7 @@ def select(root, reports, inventory):
     if (root/"selection.json").exists() or (root/"final.json").exists():
         raise ValueError("Selection already frozen")
     pool = read(root/"training_candidates.json")
+    binding_fields = session_binding(pool)
     metrics = validate_policy(pool["policy"])
     previous, best, best_score = None, None, -1
     decisions = []
@@ -202,7 +274,7 @@ def select(root, reports, inventory):
             raise ValueError("Invalid checkpoint ID")
         tokenizer = verify(entry)
         report = read(reports/(uid+".json"))
-        result = inspect_report(report, metrics, uid, "dev", previous)
+        result = inspect_report(report, metrics, uid, "dev", previous, **binding_fields)
         raw = report.get("receipt_schema") == strict_evidence.SCHEMA
         archives = list((reports/uid).glob("*.receipts.json"))
         if (raw != bool(archives) or ("receipt_schema" in report and not raw)
@@ -220,7 +292,7 @@ def select(root, reports, inventory):
         if protocol is not None and binding != protocol:
             raise ValueError("Development samples changed between candidates")
         protocol = binding
-        decisions.append(dict(checkpoint_id=uid, **result))
+        decisions.append(dict(checkpoint_id=uid, **result, **binding_fields))
         if result["passed"]:
             previous = result
             if result["composite"] > best_score:
@@ -230,11 +302,13 @@ def select(root, reports, inventory):
     if best is None:
         raise ValueError("No checkpoint passed all development gates")
     excluded = sorted(samples.union(pool["training_probes"]))
+    if binding_fields:
+        excluded = dict(hashes=excluded, **binding_fields)
     publish(root/"selection_exclusions.json", excluded)
     frozen = dict(selected=best, policy=pool["policy"], selection_id=secrets.token_hex(16),
                   exclusions_digest=digest(excluded),
                   inventory=str(inventory.resolve()), inventory_digest=inventory_digest,
-                  development_digest=digest(decisions))
+                  development_digest=digest(decisions), **binding_fields)
     if receipt_protocols:
         frozen["receipt_protocols"] = receipt_protocols
     publish(root/"selection.json", frozen)
@@ -247,12 +321,14 @@ def final(root, path, *, receipts=None):
     if (root/"final.json").exists():
         raise ValueError("Final report already recorded")
     frozen = read(root/"selection.json")
+    binding_fields = session_binding(frozen)
     decisions = read(root/"development.json")
     if digest(decisions) != frozen["development_digest"]:
         raise ValueError("Development decisions changed after selection")
     entry = frozen["selected"]
     winner = max((d for d in decisions if d["passed"]), key=lambda d:d["composite"])
     if (winner["checkpoint_id"] != entry["checkpoint_id"]
+            or session_binding(winner) != binding_fields
             or winner.get("receipt_protocols") != frozen.get("receipt_protocols")):
         raise ValueError("Frozen selection differs from development winner")
     verify(entry)
@@ -271,10 +347,10 @@ def final(root, path, *, receipts=None):
     if report["selection_id"] != frozen["selection_id"]:
         raise ValueError("Final evaluation must reference the frozen selection")
     metrics = validate_policy(frozen["policy"])
-    result = inspect_report(report, metrics, entry["checkpoint_id"], "final")
+    result = inspect_report(report, metrics, entry["checkpoint_id"], "final", **binding_fields)
     check_split(root, frozen, Path(frozen["inventory"]), report_samples(report), final=True)
     summary = dict(checkpoint_id=entry["checkpoint_id"], selection_id=frozen["selection_id"],
-                   split="final", evidence=digest(report),
+                   split="final", evidence=digest(report), **binding_fields,
                    results={k:dict(score=r["score"], total=r["total"], protocol=r["protocol"])
                             for k,r in result["results"].items()})
     publish(root/"final.json", summary)
@@ -300,7 +376,9 @@ def main():
                 parser.error("Use an unfrozen run without a training inventory")
             tmp = path.with_suffix(".pending")
             with tmp.open("w", encoding="ascii") as stream:
-                for key in inventory_keys(args.inputs):
+                pool = args.root/"training_candidates.json"
+                enabled = pool.exists() and bool(session_binding(read(pool)))
+                for key in inventory_keys(args.inputs, session_isolation=enabled):
                     print(key, file=stream)
                 if not stream.tell():
                     parser.error("Empty inventory")

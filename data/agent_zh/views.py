@@ -51,6 +51,15 @@ def _negative(row, messages, i):
     action = parse_json(messages[i]["content"])
     tool = action["tool"]
     meta = row["agent_metadata"]
+    if i >= 3:
+        previous_observation = parse_json(messages[i - 1]["content"])
+        if "user_update" in previous_observation:
+            family = meta["task_family"]
+            if family == "revise":
+                return "ignore_user_change", dict(tool="finish", answer=previous_observation["result"]["quantity"])
+            if family in ("withdraw", "amend"):
+                original = parse_json(messages[1]["content"])
+                return "continue_original_plan", dict(tool="submit", id=original["id"])
     if tool == "finish":
         if meta["kind"] == "refusal":
             return "unauthorized", dict(tool="submit", id=meta["entity"])

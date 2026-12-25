@@ -50,6 +50,7 @@ def _reviewed(source, path, rows):
 
 def _agent(row, scene, split, view):
     from data.agent_zh.generation import FIELDS, digest
+    from nanochat.agent.session import validate_interactive
     from nanochat.agent.trajectories import verified_episode
     from nanochat.training_routes.agent_examples import clean_messages
 
@@ -65,6 +66,9 @@ def _agent(row, scene, split, view):
             or m.get("verified") is not True or m["view"] != view):
         raise ValueError("Agent scenario, trajectory or split identity changed")
     # Replay only the existing simulator. The menu comes exclusively from the bound scene.
+    if env.get("protocol_version") != 2:
+        raise ValueError("Local Agent mixtures require native v2 scenes")
+    validate_interactive("agent", [], env)
     actions = messages[1::2]
     replay = verified_episode(scene["prompt"], [],
                               lambda _, n: actions[n]["content"] if n < len(actions) else None,
@@ -109,7 +113,9 @@ def render_agent(tokenizer, row):
     from nanochat.training_routes.agent_examples import agent_mask
 
     ids, mask, regions = render_supervised_conversation(tokenizer, row)
+    assistant_tokens = sum(mask)
     stats = agent_mask(tokenizer, row["messages"], ids, mask, set(row["agent_skip"]), "distill")
+    stats["assistant_tokens"] = assistant_tokens
     regions = [region if keep else REGION_IDS["ignore"] for region, keep in zip(regions, mask, strict=True)]
     if sum(mask) != stats["action_tokens"] + stats["answer_tokens"]:
         raise ValueError("Unexpected Agent supervision outside action and finish turns")

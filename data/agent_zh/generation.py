@@ -1,11 +1,11 @@
 """Split original scenarios first. Derive interventions, prompts and private goals afterwards."""
 from collections import defaultdict
-from hashlib import sha256
 import random
 
 from data.zh_skills.publish import encode
 from nanochat.agent.protocol import PROTOCOL_VERSION, public_prompt, serialize
 from nanochat.training_routes.admission import parse_training_row, reward_question_key
+from nanochat.training_routes.agent_examples import digest
 from .scenes import FAMILIES, HOLDOUTS, Scene, build, menu
 
 
@@ -43,10 +43,6 @@ RATE_FAMILIES = {
 }
 
 
-def digest(value):
-    return sha256(encode(value)).hexdigest()
-
-
 def parameters(config):
     if not isinstance(config, dict) or set(config) - DEFAULTS.keys():
         raise ValueError("Unknown Agent data option")
@@ -59,7 +55,8 @@ def parameters(config):
             raise ValueError(f"Expected integer {key}")
     if settings["sample_count"] < 3 or not 1 <= settings["max_steps"] <= 256:
         raise ValueError("Expected at least 3 samples and 1..256 steps")
-    if settings["task_family"] is not None and settings["task_family"] not in FAMILIES:
+    if settings["task_family"] is not None and (not isinstance(settings["task_family"], str)
+                                               or settings["task_family"] not in FAMILIES):
         raise ValueError("Unknown task_family")
     for key, low, high in (("difficulty", 0, 6), ("tool_count", 1, 12), ("distractor_count", 0, 10)):
         value = settings[key]
@@ -207,11 +204,13 @@ class Isolation:
 
 def groups(config):
     settings = parameters(config)
-    rng = random.Random(settings["seed"])
+    schedule = random.Random(settings["seed"])
+    # Changing a requested split size must not promote the next dev scene into train.
+    streams = {split: random.Random(digest([settings["seed"], split])) for split in SPLITS}
     guard = Isolation()
-    for split, label, family, effect in _plan(settings, rng):
+    for split, label, family, effect in _plan(settings, schedule):
         for _ in range(100):
-            scene = Scene.sample(rng, unseen=label == "OOD_ENTITY")
+            scene = Scene.sample(streams[split], unseen=label == "OOD_ENTITY")
             rows = _group(scene, settings, split, label, family, effect)
             if guard.admit(rows):
                 yield rows

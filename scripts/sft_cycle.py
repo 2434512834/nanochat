@@ -125,14 +125,18 @@ def prepare_zh_tokenizer(stage, tokenizer_stage, root):
     return True
 
 
-def audit_rows(stage):
+def audit_rows(stage, *, session_isolation=False):
     """Stage-data can check raw prompts before the new BASE tokenizer exists."""
     plan = validate(stage)
     splits = []
     for split in ("train", "dev"):
         rows = []
         for source in plan["spec"]["sources"]:
-            data = local_recipe._source(source, split)
+            if session_isolation and source["kind"] == "lccc" and "review" not in source:
+                from tasks.lccc import LCCC
+                data = LCCC(source["path"], "val" if split == "dev" else split, include_identity=True)
+            else:
+                data = local_recipe._source(source, split)
             limit = source.get(split + "_limit", len(data))
             if type(limit) is not int or not 0 < limit <= len(data):
                 raise ValueError(f"Invalid {split} limit for {source['id']}")

@@ -2,14 +2,15 @@
 
 import csv
 import io
-import os
+from array import array
 from pathlib import Path, PurePosixPath
+import sys
 
 from data.dataset_reader import detect_format, iter_records
 from data.parquet.quality import raw_hash, sha256_bytes, sha256_file
 from nanochat.training_ops.quality import _version
 from nanochat.training_ops.quality_rules import invalid_value, split_name
-from nanochat.training_routes.admission import required_text
+from nanochat.training_routes.admission import parse_training_row, required_text
 
 
 TRAIN_STAGES = frozenset({
@@ -114,6 +115,21 @@ class Registry:
         self._inventories = {}
 
     @classmethod
+    def from_manifest(cls, path):
+        """Rebind local files to the exact snapshot in a registration/review manifest."""
+        manifest = parse_training_row(Path(path).read_bytes())
+        if (manifest.get("version") != VERSION or manifest.get("operation") not in {"register", "review"}
+                or invalid_value(manifest) or not manifest.get("datasets")):
+            raise ValueError("Expected a corpus asset manifest")
+        registry = cls()
+        for name in manifest["dataset_order"]:
+            row = manifest["datasets"][name]
+            registry._add({k: v for k, v in row.items() if k != "files"}, row["source_type"] == "inventory")
+        if registry.datasets != manifest["datasets"]:
+            raise ValueError("Registration snapshot mismatch")
+        return registry
+
+    @classmethod
     def from_config(cls, config):
         if not isinstance(config, dict) or set(config) - {"sources", "views", "inventory"}:
             raise ValueError("Expected corpus sources, inventory and/or views")
@@ -140,6 +156,7 @@ class Registry:
 
     def _add(self, source, deferred=False):
         source = dict(source)
+        declared = source.pop("source_type", None)
         for key, value in ALIASES.items():
             if key in source:
                 if value in source and source[key] != source[value]:
@@ -199,6 +216,8 @@ class Registry:
                 if row["token_count"] not in (None, count):
                     raise ValueError("Binary token count mismatch")
                 row["token_count"] = count
+        if declared is not None and declared != row["source_type"]:
+            raise ValueError(f"Wrong source_type for {name}")
         self.datasets[name] = row
 
     def check_snapshot(self):
@@ -225,6 +244,31 @@ class Registry:
         for name, row in self.datasets.items():
             if row["training_stage"] == stage and row["split"] == "train":
                 yield from self.sources(name)
+
+    def token_blocks(self, dataset_id, *, block_tokens=65536):
+        """Yield CPU arrays for explicitly typed, headerless local token shards."""
+        if type(block_tokens) is not int or block_tokens < 1:
+            raise ValueError("Expected a positive block size")
+        for source in self.sources(dataset_id):
+            if source["format"] != "bin":
+                raise ValueError("Expected binary tokens")
+            reader = source["reader"]
+            order = reader.get("byteorder", "little")
+            if order not in ("little", "big"):
+                raise ValueError("Unsupported byte order")
+            code = {"uint16": "H", "uint32": "I", "int32": "i"}[reader["dtype"]]
+            with Path(source["path"]).open("rb") as stream:
+                width = array(code).itemsize
+                if width != (2 if code == "H" else 4):
+                    raise ValueError("Unsupported native token width")
+                while raw := stream.read(width * block_tokens):
+                    block = array(code)
+                    block.frombytes(raw)
+                    if order != sys.byteorder:
+                        block.byteswap()
+                    if min(block) < 0 or ("vocab_size" in reader and max(block) >= reader["vocab_size"]):
+                        raise ValueError("Token out of vocabulary")
+                    yield source, block
 
     def records(self, dataset_id, *, reader_options=None):
         row = self.datasets[dataset_id]

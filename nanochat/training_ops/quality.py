@@ -15,9 +15,10 @@ from filelock import FileLock
 
 from data.dataset_reader import DatasetRecord, iter_records
 from data.parquet.quality import NORMALIZATION_VERSION, normalized_hash, raw_hash, sha256_file
+from data.session_identity import SESSION_VERSION, session_keys
 from nanochat.training_routes.admission import required_text, reward_question_key
 from .quality_index import QualityIndex
-from .quality_rules import (GROUPS, LONG_TYPES, ORIGINS, STRICT, STRUCTURAL, configuration,
+from .quality_rules import (GROUPS, LONG_TYPES, ORIGINS, SESSION_KEYS, STRICT, STRUCTURAL, configuration,
                             content, invalid_value, python_stats, signals, split_name)
 
 VERSION = "training-quality-v1"
@@ -63,6 +64,8 @@ def _identities(row, text, pairs, paragraphs, cfg, task, issues):
     }
     if pairs:
         keys.add(("dialogue", raw_hash(pairs)))
+    if cfg["session_isolation"]:
+        keys.update(session_keys(text, pairs))
     for prompt, answer in pairs:
         keys.update({("prompt", raw_hash(prompt)), ("normalized_prompt", normalized_hash(prompt)),
                      ("reward_prompt", reward_question_key(prompt).hex()), ("qa", raw_hash([prompt, answer]))})
@@ -84,7 +87,7 @@ def _identities(row, text, pairs, paragraphs, cfg, task, issues):
         if isinstance(value, (list, dict)) and kind in ("operations", "entities", "operands", "logic"):
             encoded = value
         elif type(value) in (str, int) and str(value).strip():
-            encoded = str(value)
+            encoded = str(value).strip() if cfg["session_isolation"] else str(value)
         else:
             issues.add("invalid_metadata")
             continue
@@ -98,9 +101,11 @@ def _identities(row, text, pairs, paragraphs, cfg, task, issues):
     return sorted(keys)
 
 
-def _extract(item, source, issues):
+def _extract(item, source, issues, session_isolation):
     raw = item.raw
     row = raw if isinstance(raw, dict) else {"text": raw}
+    if session_isolation and item.turns is not None:
+        row = dict(row, turns=list(item.turns))
     if item.error:
         # JSON dialogue rows have no generic "text" column. Only handle that
         # normalization error when an alternate, explicitly recognized schema exists.
@@ -135,11 +140,23 @@ class _Audit:
         self.cfg, self.output = cfg, output
         self.index = QualityIndex(db, cfg)
         self.block_cross = STRICT | set(cfg["block_cross"])
+        if cfg["session_isolation"]:
+            self.block_cross.update(SESSION_KEYS)
         self.rejected = STRUCTURAL | set(cfg["reject"])
         self.sources, self.blockers, self.warnings = [], [], []
         self.examples, self.leaks, self.duplicates = [], Counter(), Counter()
         self.origins = defaultdict(Counter)
+        self.stage_matches = defaultdict(Counter)
         self.expected = {}
+
+    def _register(self, kind, digest, ref, source):
+        stage = (source.get("stage") or source["source_id"]) if self.cfg["session_isolation"] else ""
+        for prior in self.index.register(kind, digest, ref, stage):
+            if self.cfg["session_isolation"]:
+                first = self.sources[prior[1]]
+                key = (first["stage"] or first["source_id"], prior[0], stage, ref[0])
+                self.stage_matches[key][kind] += 1
+            yield prior
 
     def _match(self, kind, prior, ref, issues, score=None):
         cross = prior[0] != ref[0]
@@ -200,7 +217,7 @@ class _Audit:
             if kind in ("normalized", "template", "document"):
                 bucket["unique_" + kind] += self.index.distinct(bucket_id, kind, digest)
                 stats["distinct"][kind] += self.index.distinct(str(ref[1]), kind, digest)
-            for prior in self.index.register(kind, digest, ref):
+            for prior in self._register(kind, digest, ref, source):
                 blocked |= self._match(kind, prior, ref, issues)
         if ref[0] == "train":
             prompts = [p for p, _ in pairs] or [text]
@@ -222,7 +239,7 @@ class _Audit:
         stats["rows"] += 1
         issues = set()
         ref = (source["split"], stats["index"], item.position)
-        row, text, pairs = _extract(item, source, issues)
+        row, text, pairs = _extract(item, source, issues, self.cfg["session_isolation"])
         blocked = False
         if not issues & STRUCTURAL:
             stats["parsed"] += 1
@@ -255,6 +272,8 @@ class _Audit:
         idx = len(self.sources)
         name = required_text(source["source_id"], "source_id")
         split = source["split"]
+        if self.cfg["session_isolation"] and "stage" in source:
+            required_text(source["stage"], "stage")
         provenance = {key: source.get(key) for key in PROVENANCE}
         provenance.update(split=split, processing_version=VERSION, filter_policy=self.cfg["policy"],
                           split_policy=self.cfg["task_groups"], reader=source.get("reader", {}))
@@ -269,7 +288,7 @@ class _Audit:
                 raise ValueError(f"Source changed during audit: {path}")
             self.expected[path] = (version, digest)
             provenance.update(source_path=str(path), sha256=digest)
-            for prior in self.index.register("file", digest, (split, idx, 0)):
+            for prior in self._register("file", digest, (split, idx, 0), source):
                 self._match("file", prior, (split, idx, 0), set())
         elif "path" in source:
             provenance["source_path"] = str(source["path"])
@@ -352,10 +371,26 @@ class _Audit:
             origins.append(dict(split=split, origin=origin, counts=counts, shares=shares,
                                 unique_ratio=_divide(counts["unique_normalized"], counts["rows"])))
         status = "BLOCKED" if self.blockers else "READY_WITH_WARNINGS" if self.warnings else "READY"
-        return dict(version=VERSION, normalization=NORMALIZATION_VERSION, status=status, options=self.cfg,
-                    blockers=self.blockers, warnings=self.warnings, sources=self.sources, origins=origins,
-                    leakage=self.leaks, duplicates=self.duplicates, matches=self.examples,
-                    near=self.index.near, semantic=self.index.semantic)
+        result = dict(version=VERSION, normalization=NORMALIZATION_VERSION, status=status, options=self.cfg,
+                      blockers=self.blockers, warnings=self.warnings, sources=self.sources, origins=origins,
+                      leakage=self.leaks, duplicates=self.duplicates, matches=self.examples,
+                      near=self.index.near, semantic=self.index.semantic)
+        if self.cfg["session_isolation"]:
+            exposed = self.index.exposure_counts()
+            comparisons = [
+                dict(first_stage=a, first_split=b, second_stage=c, second_split=d, identities=counts)
+                for (a, b, c, d), counts in sorted(self.stage_matches.items())
+            ]
+            coverage = []
+            for s in self.sources:
+                if s["split"] == "train":
+                    continue
+                hits = exposed.get(s["index"], 0)
+                coverage.append(dict(source=s["index"], rows=s["rows"], matched_rows=hits,
+                                     fraction=_divide(hits, s["rows"])))
+            result["session_isolation"] = dict(version=SESSION_VERSION, stage_matches=comparisons,
+                                               held_out_vs_train=coverage)
+        return result
 
 
 def _audit(sources, cfg, files, output):

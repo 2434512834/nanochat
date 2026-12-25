@@ -1,7 +1,18 @@
 """Exercise reporting with synthetic event records, without starting another worker."""
 import json
+from importlib import import_module
+
+import pytest
 
 from scripts.agent_smoke import _evidence, _outcomes
+
+
+@pytest.mark.parametrize("command", ["agent_eval", "agent_chat", "agent_smoke", "agent_data", "agent_pipeline"])
+def test_new_agent_cli_help_does_not_start_work(command, capsys):
+    with pytest.raises(SystemExit) as result:
+        import_module("scripts." + command).main(["--help"])
+    assert result.value.code == 0
+    assert "--help" in capsys.readouterr().out
 
 
 def test_partial_execution_and_teardown_are_never_passed():

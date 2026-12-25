@@ -23,7 +23,8 @@ import torch
 import torch.distributed as dist
 
 
-SOURCE_DIRS = ("eval", "nanochat", "scripts", "experiments/arithmetic", "tasks", "data/parquet", "data/data_auditor/data_reader")
+SOURCE_DIRS = ("eval", "nanochat", "scripts", "experiments/arithmetic", "tasks", "data/parquet",
+               "data/data_auditor/data_reader", "data/zh_skills", "data/agent_zh")
 SOURCE_SUFFIXES = {".py"}
 SOURCE_ROOT_FILES = ("pyproject.toml",)
 SOURCE_ADDITIONAL_FILES = (
@@ -44,6 +45,7 @@ ACTUAL_CONFIG_KEYS = (
     "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
     "validation_partition", "model_seed", "sft_shuffle_seed", "matrix_optimizer", "lr_phases",
+    "model_config", "model_parameters", "experiment_name",
 )
 
 
@@ -151,8 +153,12 @@ def git_context(root):
     branch = subprocess.run(["git", "branch", "--show-current"], cwd=root, capture_output=True, text=True)
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=root,
                            capture_output=True)
+    from collections import Counter
+    # Record status counts only. Untracked filenames may contain sensitive information.
+    changes = Counter(line[:2].decode("ascii", errors="replace") for line in dirty.stdout.splitlines())
     return dict(branch=branch.stdout.strip() if not branch.returncode else None,
-                dirty_state=bool(dirty.stdout) if not dirty.returncode else None)
+                dirty_state=bool(dirty.stdout) if not dirty.returncode else None,
+                working_tree_changes=dict(changes) if not dirty.returncode else None)
 
 
 def local_device_topology(rank: int, local_rank: int, device: torch.device) -> dict:

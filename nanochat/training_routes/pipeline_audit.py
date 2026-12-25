@@ -3,10 +3,11 @@ import argparse
 import hashlib
 from pathlib import Path
 
+from data.session_identity import SESSION_VERSION
 from .admission import SplitGuard, parse_training_row
 
 
-def imported_reward(stage):
+def imported_reward(stage, *, session_isolation=False):
     """Read the exact inventory of a pre-fitted head, including selection data."""
     args = stage.get("args", [])
     flags = [a for a in args if a.split("=", 1)[0] == "--online-reward"]
@@ -21,7 +22,14 @@ def imported_reward(stage):
     parser.add_argument("--online-reward", type=Path, required=True)
     raw = parser.parse_known_args(args)[0].online_reward.read_bytes()
     state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
-    return hashlib.sha256(raw).hexdigest(), hashes(state.get("prompts"))
+    prompts = hashes(state.get("prompts"))
+    if session_isolation:
+        if (state.get("session_isolation") != SESSION_VERSION or
+                not isinstance(state.get("compact_prompts"), list) or
+                len(state["compact_prompts"]) != len(state["prompts"])):
+            raise ValueError("Imported reward head lacks a matching session inventory")
+        prompts.update(hashes(state["compact_prompts"]))
+    return hashlib.sha256(raw).hexdigest(), prompts
 
 
 def reward_sources(stages):
@@ -68,15 +76,22 @@ def stage_sources(stage):
         yield "replay_validation", args.replay_validation, True
 
 
-def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=(), sft_rows=None):
+def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=(), sft_rows=None,
+                       session_isolation=False, parquet_view=None, repair_train=(), inventory=None):
+    from .session_audit import scan_view
+    if type(session_isolation) is not bool or (parquet_view is not None and not session_isolation):
+        raise ValueError("Parquet session checks require session_isolation")
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
     check_rewards = any(stage.get("kind") in ("outcome", "process") for stage, *_ in sources)
     held_out = set()
-    guard = SplitGuard("dpo", held_out=held_out, reward=check_rewards)
+    guard = SplitGuard("dpo", held_out=held_out, reward=check_rewards, session_isolation=session_isolation)
     for case in dev_cases:
-        guard.check({"prompt": case["messages"], "group_id": case.get("family_id"),
-                     "sample_id": case.get("sample_id"), "parent_id": case.get("parent_id"),
-                     "semantic_cluster": case.get("semantic_cluster")}, True)
+        entry = dict(prompt=case["messages"], group_id=case.get("family_id"),
+                     sample_id=case.get("sample_id"), parent_id=case.get("parent_id"),
+                     semantic_cluster=case.get("semantic_cluster"))
+        if session_isolation:
+            entry = dict(case, prompt=case["messages"], group_id=case.get("group_id", case.get("family_id")))
+        guard.check(entry, True)
     dev_keys = held_out.copy()
     bindings = {}
     parser = argparse.ArgumentParser(add_help=False,allow_abbrev=False)
@@ -87,14 +102,25 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
         if cfg:
             plans.add(cfg)
     for validation in (True, False):
+        if parquet_view is not None:
+            scan_view(parquet_view, held_out, validation, inventory)
+        if not validation:
+            repair = SplitGuard("dpo", held_out=held_out, reward=check_rewards, session_isolation=session_isolation)
+            for row in repair_train:
+                repair.check(row, False)
         if sft_rows is not None:
             # Every user turn can condition a supervised answer. Never
             # admit a training turn shared with any native or local held-out set.
-            local = SplitGuard("distill", held_out=held_out, reward=check_rewards)
+            local = SplitGuard("distill", held_out=held_out, reward=check_rewards, session_isolation=session_isolation)
             for row in sft_rows[int(validation)]:
-                local.check({k: row[k] for k in ("messages", "group_id", "parent_id",
-                                                 "sample_id", "semantic_cluster") if k in row}, validation)
-        if not validation and any(("prompt", bytes.fromhex(k)) in held_out for k in reward_prompts):
+                fields = ("messages", "group_id", "parent_id", "sample_id", "semantic_cluster")
+                entry = {k: row[k] for k in fields if k in row}
+                if session_isolation:
+                    entry.update({k: v for k, v in row.items() if k not in ("prompt", "response")})
+                local.check(entry, validation)
+        if not validation and any(("prompt", bytes.fromhex(k)) in held_out or
+                                  (session_isolation and ("compact_prompt", k) in held_out)
+                                  for k in reward_prompts):
             raise ValueError("Imported reward head overlaps held-out prompts")
         for cfg in plans:
             from .continual import files, register
@@ -102,15 +128,17 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                 if (split == "validation") == validation:
                     for line in file.read_bytes().splitlines():
                         if line.strip():
-                            register(held_out, parse_training_row(line), validation)
+                            register(held_out, parse_training_row(line), validation, session_isolation=session_isolation)
         for stage, name, path, held in sources:
             if validation != held:
                 continue
             path = Path(path).resolve()
             reward = stage.get("kind") in ("outcome", "process")
             guard = SplitGuard(stage["mode"], held_out=held_out, include_documents=True,
+                               session_isolation=session_isolation,
                                reward=reward or (validation and check_rewards))
             digest = hashlib.sha256()
+            records = 0
             with path.open("rb") as stream:
                 for number, line in enumerate(stream, 1):
                     digest.update(line)
@@ -118,11 +146,19 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                         continue
                     try:
                         row = parse_training_row(line)
+                        records += 1
+                        if session_isolation and not held and row.get("split", "train") != "train":
+                            raise ValueError("Forbidden non-training split")
+                        if session_isolation and held and row.get("split") in ("train", "test", "sealed_test", "ood"):
+                            raise ValueError("Forbidden validation split")
                         if held and reward:
                             # Head selection must not use the promotion suite.
-                            SplitGuard("dpo", held_out=dev_keys, reward=True).check(row, False)
+                            SplitGuard("dpo", held_out=dev_keys, reward=True,
+                                       session_isolation=session_isolation).check(row, False)
                         guard.check(row, held)
                     except (KeyError, ValueError, TypeError) as exc:
                         raise ValueError(f"{stage['name']} {path}:{number}: {exc}") from exc
+            if session_isolation and not records:
+                raise ValueError(f"Empty stage source: {path}")
             bindings.setdefault(stage["name"], {})[name] = (str(path), digest.hexdigest())
     return bindings

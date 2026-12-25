@@ -45,7 +45,8 @@ class SplitAudit:
             "OOD_TOOL": list(aliases),
             "OOD_COMPOSITION": [combo],
             "OOD_ARGUMENT": [tuple(sorted(row["environment"].get("argument_aliases", {}).get("query_table", {})))],
-            "OOD_ENVIRONMENT": [bool(row["environment"].get("permission_changes"))],
+            "OOD_ENVIRONMENT": [(bool(row["environment"].get("permission_changes")),
+                                 bool(row["environment"].get("timeout_after_submit")))],
         }
         for label, keys in features.items():
             if split != "test":

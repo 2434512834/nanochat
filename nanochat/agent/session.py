@@ -98,7 +98,12 @@ class Session:
         if self.runtime is None:
             raise ValueError("Behavior diagnostics require agent protocol v2")
         from .behavior import diagnostics
-        return diagnostics(self)
+        report = diagnostics(self)
+        if self.done and self.runtime.pending_updates:
+            # Even a lucky answer may not bypass an unseen user correction or withdrawal.
+            report.update(task_success=False, early_stop=True, recovery_success=False,
+                          observation_grounded=False, required_steps_completed=False)
+        return report
 
     def reward(self, config=None):
         if self.runtime is None:
@@ -106,7 +111,8 @@ class Session:
                 raise ValueError("Configurable agent rewards require protocol v2")
             return float(self.passed)
         from .behavior import reward
-        return reward(self, config)
+        value = reward(self, config)
+        return 0. if self.runtime.pending_updates else value
 
     def verify(self, action):
         from nanochat.rewards import same

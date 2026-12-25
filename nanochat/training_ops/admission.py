@@ -58,7 +58,10 @@ def missing_assets(spec):
                 files = plan.get("source_audit", {}).get("files", {}).get(source["id"]) or source.get("files")
                 if files:
                     for path, sha in files.items():
-                        require(name, directory / path, sha)
+                        if path.startswith("review/") and "review" in source:
+                            require(name, Path(source["review"]) / path.removeprefix("review/"), sha)
+                        else:
+                            require(name, directory / path, sha)
                 elif source["kind"] == "lccc":
                     for split in ("train", "val"):
                         require(name, directory / split, parquet=True)
@@ -280,7 +283,8 @@ def _sft(stage, tok, recipe, options):
     if recipe:
         train, dev = local_recipe.replay(recipe, tok, recipe["capacity"])
         sources = recipe["spec"]["sources"]
-        if {r["source_id"] for r in train} != {src["id"] for src in sources}:
+        optional = set(recipe["spec"].get("allocation", {}).get("supplements", []))
+        if {src["id"] for src in sources} - {r["source_id"] for r in train} - optional:
             raise ValueError("A configured SFT source has no selected supervision")
         audit = recipe.get("source_audit", {})
         files = audit.get("files") or _file_identity(recipe["spec"])

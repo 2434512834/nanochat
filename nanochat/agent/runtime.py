@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from nanochat.rewards import schema_validator
 
-from .behavior import diagnostics, validate_goal
+from .behavior import validate_goal
 from .protocol import (
     ActionError, ERRORS, FINISH, RETRYABLE, parse_json, serialize, tool_definitions,
     validate_arguments,
@@ -41,6 +41,15 @@ def validate_environment(env: dict, *, require_goal: bool) -> list[dict]:
         if not isinstance(turn, str) or not turn.isdecimal() or str(int(turn)) != turn or int(turn) < 1:
             raise ValueError("Expected a positive permission change turn")
         _permissions(values)
+    updates = env.get("user_updates", {})
+    if not isinstance(updates, dict):
+        raise ValueError("Expected a schedule of user messages")
+    for turn, message in updates.items():
+        if (not isinstance(turn, str) or not turn.isdecimal() or str(int(turn)) != turn
+                or not 1 <= int(turn) < env.get("max_steps", 64)):
+            raise ValueError("User updates need a nonterminal turn and room for the next reply")
+        if not isinstance(message, str) or not message.strip() or len(serialize(message)) > 512:
+            raise ValueError("Expected a nonempty user update of at most 512 JSON characters")
     for key in ("confirmed", "timeout_after_submit"):
         if type(env.get(key, False)) is not bool:
             raise ValueError(f"Invalid {key}")
@@ -57,8 +66,10 @@ def validate_environment(env: dict, *, require_goal: bool) -> list[dict]:
     return definitions
 
 
-def _output(result):
+def _output(result, user_update=None):
     observation = {"ok": True, "result": result}
+    if user_update is not None:
+        observation["user_update"] = user_update
     if len(serialize(observation)) > 4096:
         raise ActionError("RESULT_TOO_LARGE", "Narrow the request")
     return observation
@@ -79,6 +90,7 @@ class ToolRuntime:
         self.episode_id = episode_id if episode_id is not None else uuid4().hex
         self.rollout_id = rollout_id if rollout_id is not None else uuid4().hex
         self.permissions = _permissions(env.get("permissions", ["read"]))
+        self.pending_updates = dict(env.get("user_updates", {}))
         self.remaining_calls = env.get("max_tool_calls", env.get("max_steps", 64) * 4)
         self.attempts = Counter()
         self.seen = {}
@@ -129,7 +141,7 @@ class ToolRuntime:
             raise ActionError(faults[index])
         return key
 
-    def _execute(self, call):
+    def _execute(self, call, user_update=None):
         name, canonical, args = call
         start = perf_counter()
         simulation = self.simulation
@@ -143,7 +155,8 @@ class ToolRuntime:
             result = simulation.handle(canonical, args)
             if not schema_validator(serialize(self.definitions[name]["result_schema"])).is_valid(result):
                 raise ActionError("TYPE_ERROR", "Invalid simulated result type")
-            observation = _output(result)
+            # Reserve the full envelope before acknowledging a write or recording evidence.
+            observation = _output(result, user_update)
             if perf_counter() - start > self.definitions[name]["timeout"]:
                 raise ActionError("TIMEOUT")
         except (ValueError, KeyError, TypeError, ArithmeticError, RecursionError, csv.Error) as exc:
@@ -161,7 +174,7 @@ class ToolRuntime:
             raise ActionError("NOT_FOUND" if isinstance(exc, KeyError) else "INVALID_ARGUMENT") from exc
         return observation["result"]
 
-    def _batch(self, args, event):
+    def _batch(self, args, event, user_update):
         calls = []
         for action in args["calls"]:
             try:
@@ -181,9 +194,9 @@ class ToolRuntime:
             results = list(pool.map(self._execute, calls))
         if perf_counter() - start > self.definitions[event["tool_name"]]["timeout"]:
             raise ActionError("TIMEOUT")
-        return _output(results), list(zip(calls, results))
+        return _output(results, user_update), list(zip(calls, results))
 
-    def _run(self, session, text, event):
+    def _run(self, session, text, event, user_update):
         action = parse_json(text)
         event["valid_json"] = True
         name, canonical, args = self._arguments(action, event)
@@ -197,9 +210,9 @@ class ToolRuntime:
         key = self._admit(name, canonical, args, event)
         try:
             if canonical == "batch":
-                observation, outcomes = self._batch(args, event)
+                observation, outcomes = self._batch(args, event, user_update)
             else:
-                result = self._execute((name, canonical, args))
+                result = self._execute((name, canonical, args), user_update)
                 if canonical in {"read", "document", "query_table"} and result["total"] and not result["data"]:
                     event["empty_page"] = True
                 observation, outcomes = {"ok": True, "result": result}, [((name, canonical, args), result)]
@@ -228,15 +241,19 @@ class ToolRuntime:
             permission_state=sorted(self.permissions), remaining_budget=session.remaining,
             valid_json=False, known_tool=False, valid_format=False, execution_status="ok", error_type=None,
         )
+        scheduled = self.pending_updates.get(str(turn))
         try:
-            observation = self._run(session, text, event)
+            observation = self._run(session, text, event, scheduled)
         except (ActionError, RecursionError) as exc:
             code = exc.code if isinstance(exc, ActionError) else "INVALID_ARGUMENT"
             event.update(execution_status="error", error_type=code)
             observation = {"ok": False, "error": str(exc)[:180] or code, "error_type": code}
+        if not session.done and scheduled is not None:
+            # Never promote a similarly named field nested in an untrusted tool result.
+            observation["user_update"] = self.pending_updates.pop(str(turn))
         event.update(observation=observation, terminal_state=session.done,
                      remaining_tool_calls=self.remaining_calls, elapsed_seconds=perf_counter() - start)
         session.events.append(event)
         if session.done:
-            session.passed = diagnostics(session)["task_success"]
+            session.passed = session.diagnostics()["task_success"]
         return serialize(observation)

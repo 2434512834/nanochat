@@ -26,8 +26,16 @@ class QualityIndex:
         self.options = options
         self.db.executescript("""
             CREATE TABLE identities (
-                kind TEXT, digest TEXT, split TEXT, source INTEGER, pos INTEGER,
-                PRIMARY KEY(kind, digest, split)
+                kind TEXT, digest TEXT, split TEXT, source INTEGER, pos INTEGER, stage TEXT,
+                PRIMARY KEY(kind, digest, split, stage)
+            ) WITHOUT ROWID;
+            CREATE TABLE held_sessions (
+                kind TEXT, digest TEXT, source INTEGER, pos INTEGER,
+                PRIMARY KEY(kind, digest, source, pos)
+            ) WITHOUT ROWID;
+            CREATE TABLE exposed (
+                source INTEGER, pos INTEGER,
+                PRIMARY KEY(source, pos)
             ) WITHOUT ROWID;
             CREATE TABLE counts (
                 bucket TEXT, kind TEXT, digest TEXT,
@@ -58,14 +66,23 @@ class QualityIndex:
         return self.db.execute("INSERT OR IGNORE INTO counts VALUES (?,?,?)",
                                (bucket, kind, digest)).rowcount
 
-    def register(self, kind, digest, ref):
-        """Retain one witness per split, even after finding a same-split duplicate."""
+    def register(self, kind, digest, ref, stage=""):
+        """Keep one witness per split and, when requested, per stage."""
         matches = self.db.execute(
-            "SELECT split,source,pos FROM identities WHERE kind=? AND digest=? ORDER BY split",
+            "SELECT split,source,pos FROM identities WHERE kind=? AND digest=? ORDER BY split,stage",
             (kind, digest),
         ).fetchall()
-        self.db.execute("INSERT OR IGNORE INTO identities VALUES (?,?,?,?,?)", (kind, digest, *ref))
+        self.db.execute("INSERT OR IGNORE INTO identities VALUES (?,?,?,?,?,?)", (kind, digest, *ref, stage))
+        if self.options["session_isolation"] and kind in ("compact", "session", "compact_prompt", "conversation"):
+            if ref[0] != "train":
+                self.db.execute("INSERT INTO held_sessions VALUES (?,?,?,?)", (kind, digest, *ref[1:]))
+            elif any(split != "train" for split, _, _ in matches):
+                self.db.execute("INSERT OR IGNORE INTO exposed SELECT source,pos FROM held_sessions "
+                                "WHERE kind=? AND digest=?", (kind, digest))
         return matches
+
+    def exposure_counts(self):
+        return dict(self.db.execute("SELECT source,count(*) FROM exposed GROUP BY source"))
 
     def add_answer(self, answer, ref):
         width = self.options["answer_min_chars"]

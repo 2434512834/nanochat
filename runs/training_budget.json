@@ -1,0 +1,20 @@
+{
+  "total_time_budget": 21600,
+  "data_time_budget": 2400,
+  "base_time_budget": 9000,
+  "sft_time_budget": 3600,
+  "dpo_time_budget": 1200,
+  "rlvr_time_budget": 1200,
+  "agent_time_budget": 1200,
+  "evaluation_time_budget": 1500,
+  "checkpoint_time_budget": 1200,
+  "shutdown_reserve": 300,
+  "update_margin": 30,
+  "max_input_tokens": null,
+  "max_supervised_tokens": null,
+  "max_steps": null,
+  "reserve_vram_bytes": 2147483648,
+  "reserve_disk_bytes": 4294967296,
+  "checkpoint_bytes": null,
+  "measurements": {}
+}

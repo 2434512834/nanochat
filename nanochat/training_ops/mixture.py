@@ -101,17 +101,18 @@ def audit(plan, train, selected, dev, frozen):
         if set(bounds) - {"min_coverage", "min_documents", "max_exposures", "min_supervised"}:
             raise ValueError(f"{key}: invalid source limits")
         n = len({row["sample_id"] for row in taken})
-        _minimum(f"{key} coverage", n, max(1, math.ceil(len(pool) * _fraction(
+        optional = key in spec.get("allocation", {}).get("supplements", [])
+        _minimum(f"{key} coverage", n, max(int(not optional), math.ceil(len(pool) * _fraction(
             bounds.get("min_coverage", 0), "min_coverage"))))
         counts = Counter(r["sample_id"] for r in taken)
         cap = bounds.get("max_exposures", spec.get("caps", {}).get("sample_id", 1))
-        if type(cap) is not int or cap < 1 or max(counts.values()) > cap:
+        if type(cap) is not int or cap < 1 or max(counts.values(), default=0) > cap:
             raise ValueError(f"{key}: max_exposures={cap}, observed={max(counts.values())}")
         docs = {str(r["document_id"]) for r in taken if type(r.get("document_id")) in (str, int)
                 and str(r["document_id"]).strip()}
         _minimum(f"{key} independent documents", len(docs), bounds.get("min_documents", 0))
         supervised = sum(r["supervised"] for r in taken)
-        _minimum(f"{key} supervised", supervised, bounds.get("min_supervised", 1))
+        _minimum(f"{key} supervised", supervised, bounds.get("min_supervised", int(not optional)))
         coverage[key] = dict(available=len(pool), unique=n, fraction=n/len(pool),
                              documents=len(docs) if docs else None, draws=len(taken),
                              repeats=len(taken)-n, task_counts=dict(Counter(r["task"] for r in taken)),

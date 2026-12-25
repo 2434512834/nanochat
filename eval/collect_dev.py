@@ -12,6 +12,7 @@ def collect(root, source, destination):
     if (root/"selection.json").exists() or (root/"final.json").exists():
         raise ValueError("Development evaluation is frozen")
     pool = strict.read(root/"training_candidates.json")
+    session = strict.session_binding(pool)
     metrics = strict.validate_policy(pool["policy"])
     pending = {}
     inventory = root/"training.sha256"
@@ -27,13 +28,13 @@ def collect(root, source, destination):
             if not path.is_file():
                 continue
             part = strict.read(path)
-            strict.inspect_report(part,{name:rule},uid,"dev")
+            strict.inspect_report(part,{name:rule},uid,"dev", **session)
             rows[name] = part["results"][name]
         if set(metrics) != set(rows):
             pending[uid] = sorted(set(metrics)-set(rows))
             continue
-        report = dict(checkpoint_id=uid, split="dev", results=rows)
-        strict.inspect_report(report,metrics,uid,"dev")
+        report = dict(checkpoint_id=uid, split="dev", results=rows, **session)
+        strict.inspect_report(report,metrics,uid,"dev", **session)
         strict.check_split(root, pool, inventory, strict.report_samples(report), final=False)
         output = destination/(uid+".json")
         if output.exists():

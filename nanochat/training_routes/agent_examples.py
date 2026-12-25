@@ -37,9 +37,9 @@ def bind_task(example, row, task, tasks, domains, declared):
     domain = row.get("domain", task[0])
     if not isinstance(domain, str) or not domain.strip():
         raise ValueError("Expected a nonempty task domain")
-    identity = digest([prompt(example), task, row.get("answer"), row.get("response"),
-                       example[0][1], domain, row.get("agent_metadata")])
     sample = row.get("sample_id", row.get("agent_metadata", {}).get("sample_id"))
+    identity = digest([sample, prompt(example), task, row.get("answer"), row.get("response"),
+                       example[0][1], domain, row.get("agent_metadata")])
     if sample is not None:
         if type(sample) not in (int, str) or not str(sample).strip():
             raise ValueError("Invalid task sample_id")

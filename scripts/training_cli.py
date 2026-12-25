@@ -331,6 +331,10 @@ def sft_parser():
     parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
     parser.add_argument("--sft-content-accuracy", action="store_true",
                         help="Report teacher-forced text token and span-initial accuracy on validation and test")
+    parser.add_argument("--sft-task-diagnostics", action="store_true",
+                        help="Report per-task teacher-forced losses, answer boundaries and supervision")
+    parser.add_argument("--sft-short-answer-tokens", type=int, default=16,
+                        help="Inclusive short answer threshold in task diagnostics")
     parser.add_argument("--chatcore-every", type=int, default=-1,
                         help="optional public-test ChatCORE diagnostic every N steps (-1 = disable)")
     parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")

@@ -17,6 +17,7 @@ from eval.promotion import assess, assess_stage, track_domains, validate_stage_p
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.admission import parse_training_row
+from nanochat.training_routes import session_audit
 from nanochat.training_routes.pipeline_audit import audit_stage_splits, imported_reward, reward_sources
 
 ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "cold_start", "distill", "rlvr", "joint", "agent", "dpo")
@@ -49,10 +50,14 @@ def validate(spec):
         if "mid_training" in spec:
             available.add("cpt")
         validate_stage_promotion(spec["stage_promotion"], available)
-    if modes[:2] != ["tokenizer", "base"] or modes != sorted(modes, key=ORDER.index):
-        raise ValueError("Expected tokenizer, base, then ordered curriculum stages")
-    if any(modes.count(m) > 1 for m in ORDER if m not in ("context", "cpt", "distill")):
-        raise ValueError("Only context, distill and cpt stages may repeat")
+    if "formal_window" in spec:
+        from nanochat.training_ops.formal_recipe import validate_order
+        validate_order(spec)
+    else:
+        if modes[:2] != ["tokenizer", "base"] or modes != sorted(modes, key=ORDER.index):
+            raise ValueError("Expected tokenizer, base, then ordered curriculum stages")
+        if any(modes.count(m) > 1 for m in ORDER if m not in ("context", "cpt", "distill")):
+            raise ValueError("Only context, distill and cpt stages may repeat")
     if "cold_start" in modes and "sft" not in modes:
         raise ValueError("Cold start requires an SFT parent")
     for i, s in enumerate(stages):
@@ -269,8 +274,10 @@ def verify_reward_inputs(metrics, proxy, binding, source_id):
         raise ValueError("Reward inputs, checkpoint or validation metrics changed")
 
 
-def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, launch_args=()):
+def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, launch_args=(), window=None):
     root = Path(spec["run_dir"]).resolve()
+    if ("formal_window" in spec) != (window is not None):
+        raise ValueError("Formal stage selection requires the matching window launcher")
     if isinstance(spec.get("strict_policy"), str):
         spec = dict(spec, strict_policy=parse_training_row(Path(spec["strict_policy"]).read_bytes()))
     if "mid_training" in spec:
@@ -287,6 +294,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             raise ValueError("Managed training requires a fresh launch_text admission for this exact plan")
     check_teacher_inputs(spec["stages"])
     view = spec.get("parquet_view")
+    sessions = session_audit.enabled(spec)
+    if sessions and view is None and any(s["mode"] == "base" or
+            (s["mode"] == "sft" and "local_recipe" not in s) for s in spec["stages"]):
+        raise ValueError("Session isolation requires a bound Parquet view for BASE or Parquet SFT")
     if view is not None:
         from scripts.text_inventory import verify_view
         verify_view(Path(view["directory"]), view)
@@ -299,7 +310,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         if not plan.exists():
             if "strict_policy" in spec and "mid_training" in spec:
                 from scripts.mid_train import require_budget
-                require_budget(spec)
+                if window is None:
+                    require_budget(spec)
+                else:
+                    require_budget(dict(spec, stages=[spec["formal_window"]["base_template"]]))
             if any(p.name != ".cycle.lock" for p in root.iterdir()):
                 raise ValueError("New curriculum requires a fresh run_dir")
             publish(plan, spec)
@@ -323,8 +337,11 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     or best != _best_candidate(entries)
                     or read(root / "promoted.json") != entries[-1]):
                 raise ValueError("Completed cycle candidate list changed")
-            if view is not None and (pool.get("inventory_digest") != view["inventory_digest"]
-                                     or check_inventory(root / "training.sha256") != view["inventory_digest"]):
+            if pool.get("session_isolation") != spec.get("session_isolation"):
+                raise ValueError("Completed cycle session isolation changed")
+            if (view is not None or sessions) and (
+                    (not sessions and pool.get("inventory_digest") != view["inventory_digest"])
+                    or check_inventory(root / "training.sha256") != pool.get("inventory_digest")):
                 raise ValueError("Completed cycle inventory changed")
             for entry in entries:
                 meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
@@ -346,10 +363,17 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             from scripts.mid_train import compile_plan
             from nanochat.training_routes.budgets import integer
             recipe = spec["mid_training"]
-            if any(s["mode"] in ("context", "cpt") for s in expanded):
+            if window is None and any(s["mode"] in ("context", "cpt") for s in expanded):
                 raise ValueError("Do not combine mid_training with explicit CPT stages")
-            mid = compile_plan(recipe, root, source_context=integer(expanded[1], "max-seq-len"))["stages"]
-            insertion = 3 if len(expanded) > 2 and expanded[2]["mode"] == "indexer" else 2
+            if window is None:
+                mid = compile_plan(recipe, root, source_context=integer(expanded[1], "max-seq-len"))["stages"]
+                insertion = 3 if len(expanded) > 2 and expanded[2]["mode"] == "indexer" else 2
+            else:
+                mid = compile_plan(recipe, root, source_context=spec["formal_window"]["context"])["stages"]
+                for item in mid:
+                    item.update(window_stage="mid", window_slot="mid-" + item["name"])
+                insertion = next((i for i, s in enumerate(expanded)
+                                  if s["mode"] not in ("tokenizer", "base", "indexer", "cpt")), len(expanded))
             expanded[insertion:insertion] = mid
         stages = validate(dict(spec, stages=expanded))
         gates = spec["evaluations"]
@@ -357,19 +381,20 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         matrix = spec.get("capabilities")
         if "capabilities" in spec:
             cases.extend(capabilities.validate(matrix))
+        repair_train = ()
         if "self_improve" in spec:
             from nanochat.reasoning.tasks import read_tasks
             repair = spec["self_improve"]
             if "train" in repair:
                 from nanochat.reasoning.tasks import isolated
-                isolated(*(read_tasks(repair[k], k) for k in ("train", "validation", "dev", "test")
-                           if k in repair))
+                repair_train = read_tasks(repair["train"], "train")
+                isolated(repair_train, *(read_tasks(repair[k], k) for k in ("validation", "dev", "test")
+                                         if k in repair))
             for split in ("validation", "dev", "test"):
                 if split in repair:
                     for row in read_tasks(repair[split], split):
-                        cases.append(dict(messages=[dict(role="user", content=row["prompt"])],
-                                          family_id=row.get("group_id", row.get("family_id")), sample_id=row.get("sample_id"),
-                                          parent_id=row.get("parent_id")))
+                        cases.append(dict(row, messages=[dict(role="user", content=row["prompt"])],
+                                          family_id=row.get("group_id", row.get("family_id"))))
         anchor = None
         stages = [dict(s) for s in stages]
         for stage in stages:
@@ -397,24 +422,38 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             for pos,arg in enumerate(args):
                 if arg.split("=",1)[0] == "--continual-config":
                     policies.add(arg.split("=",1)[1] if "=" in arg else args[pos+1])
-        imported = {i: head for i, stage in enumerate(stages) if (head := imported_reward(stage))}
+        imported = {i: head for i, stage in enumerate(stages)
+                    if (head := imported_reward(stage, session_isolation=sessions))}
         extra = {"continual_paths": policies} if policies else {}
+        if sessions:
+            extra.update(session_isolation=True, parquet_view=view, repair_train=repair_train)
         if imported:
             extra["reward_prompts"] = set().union(*(head[1] for head in imported.values()))
         local = next((s for s in stages if "local_recipe" in s), None)
         if local:
             from scripts import sft_cycle
-            extra["sft_rows"] = sft_cycle.audit_rows(local)
-        bindings = audit_stage_splits(native, cases, **extra)
+            extra["sft_rows"] = sft_cycle.audit_rows(local, session_isolation=sessions)
+        session_digest = None
+        if sessions and view is not None and "strict_policy" in spec:
+            with session_audit.extended_inventory(root, view) as stream:
+                bindings = audit_stage_splits(native, cases, inventory=stream, **extra)
+            session_digest = sha256_file(root / "training.sha256")
+        else:
+            bindings = audit_stage_splits(native, cases, **extra)
         if "strict_policy" in spec:
             from eval.strict import training_hashes
-            probes = training_hashes(native, cases, spec.get("self_improve"), policies)
+            probes = training_hashes(native, cases, spec.get("self_improve"), policies,
+                                     session_isolation=sessions)
             if imported:
                 probes = set(probes).union(extra["reward_prompts"])
             if local:
                 from nanochat.training_routes.admission import questions
                 probes = set(probes).union(key.hex() for split in extra["sft_rows"]
                                            for row in split for key in questions(row["messages"]))
+                if sessions:
+                    from data.session_identity import compact_hash
+                    probes.update(key for split in extra["sft_rows"] for row in split
+                                  for key in questions(row["messages"], key=compact_hash))
         extra.pop("sft_rows", None)
         # Managed cycles installed the pinned tokenizer before resolving the stages.
         # The legacy zh bootstrap expects a single-source curriculum. A mixed
@@ -443,6 +482,13 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         previous = None
         accepted = []
         baseline = {}
+        if window is not None:
+            from nanochat.training_ops.formal_window import candidate, bind_sft_parent
+            previous = spec["formal_window"]["source"]
+            if previous:
+                candidate(previous)
+                if stages[1]["mode"] == "sft":
+                    previous = bind_sft_parent(root, previous)
 
         def promote(i, stage, output, step, family, expected_id=None):
             nonlocal previous, anchor
@@ -472,6 +518,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 record["name"] = stage["name"]
             rule = spec.get("stage_promotion", {}).get(mode)
             chat_parent = next((item for item in reversed(accepted) if "best_scores" in item), None)
+            if window is not None and chat_parent is None:
+                source = spec["formal_window"]["source"]
+                if source and "best_scores" in source:
+                    chat_parent = source
             passed = assess(gates, scores, chat_parent)
             if rule:
                 record["chat_thresholds_passed"] = passed
@@ -484,6 +534,11 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     passed = passed and not failures
                 record["best_scores"] = ([max(a, b) for a, b in zip(chat_parent["best_scores"], scores)]
                                          if chat_parent else scores)
+            policies = spec.get("training_ops", {}).get("regression_guard", {})
+            if policies:
+                from nanochat.training_ops.curriculum import stage_guard
+                protected = stage_guard(policies, gates, domains, record, previous)
+                passed = passed and protected
             if matrix:
                 result_path = root / f"capabilities-{i}.json"
                 candidate = capabilities.evaluate(matrix, output, step, uid, result_path, anchor)
@@ -504,7 +559,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                                                            for k, v in level["scores"].items()})
             publish(root / f"decision-{i}.json", dict(candidate=record, passed=passed, parent=previous))
             if not passed:
-                if stage.get("optional"):
+                if stage.get("optional") and not record.get("regression_guard", {}).get("stop"):
                     return False
                 details = ", ".join(
                     f"{Path(g['suite']).name} {score:.2%} (minimum {g['min_accuracy']:.2%})"
@@ -532,6 +587,17 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             if "training_ops" in spec:
                 from nanochat.training_ops.admission import check_stage_identity
                 check_stage_identity(spec, stage)
+            if window is not None:
+                restored = window.completed(stage["window_slot"])
+                if restored is not None:
+                    decision = parse_training_row((root / f"decision-{i}.json").read_bytes())
+                    if decision != dict(candidate=restored, passed=True, parent=previous):
+                        raise ValueError("Formal promotion record or parent changed")
+                    candidate(restored)
+                    previous = restored
+                    accepted.append(restored)
+                    continue
+                window.begin(stage["window_slot"], stage["window_stage"])
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
             tag = Path(previous["dir"]).name if mode == "sft" else f"stage{i}"
             output = root / CHECKPOINT_FAMILIES[family] / tag
@@ -615,6 +681,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 if "local_recipe" in stage:
                     step = actual_step
             promote(i, stage, output, step, family)
+            if window is not None:
+                window.finish(previous)
 
         if "self_improve" in spec:
             from scripts.self_improve import run
@@ -634,7 +702,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
 
             def audit(repair):
                 if local:
-                    extra["sft_rows"] = sft_cycle.audit_rows(local)
+                    extra["sft_rows"] = sft_cycle.audit_rows(local, session_isolation=sessions)
                 audit_stage_splits([*native, repair], cases, **extra)
                 extra.pop("sft_rows", None)
 
@@ -643,6 +711,22 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         publish(root / "best.json", best)
         if "strict_policy" in spec:
             pool = dict(policy=spec["strict_policy"], candidates=accepted, training_probes=sorted(probes))
+            if sessions:
+                pool["session_isolation"] = spec["session_isolation"]
+            inherited = spec.get("formal_window", {}).get("parent_inputs")
+            if inherited:
+                import shutil
+                from eval.strict import check_inventory
+                target = root / "training.sha256"
+                if not target.exists():
+                    with TemporaryDirectory(dir=root) as temp:
+                        copy = Path(temp) / target.name
+                        shutil.copyfile(inherited["path"], copy)
+                        copy.rename(target)
+                if check_inventory(target) != inherited["sha256"]:
+                    raise ValueError("Inherited pretraining inventory changed")
+                pool["inventory_digest"] = inherited["sha256"]
+                pool["training_probes"] = sorted(set(probes).union(inherited["probes"]))
             if view is not None:
                 import shutil
                 verify_view(Path(view["directory"]), view)
@@ -652,9 +736,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                         copy = Path(temp) / target.name
                         shutil.copyfile(Path(view["directory"]) / target.name, copy)
                         copy.rename(target)
-                if sha256_file(target) != view["inventory_digest"]:
+                expected_digest = session_digest if sessions else view["inventory_digest"]
+                if sha256_file(target) != expected_digest:
                     raise ValueError("Training inventory changed")
-                pool["inventory_digest"] = view["inventory_digest"]
+                pool["inventory_digest"] = expected_digest
             publish(root/"training_candidates.json", pool)
         print(json.dumps(best))
         return best
