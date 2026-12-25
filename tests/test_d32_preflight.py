@@ -1,4 +1,5 @@
 import copy
+import json
 
 import pytest
 import torch
@@ -103,6 +104,7 @@ def _compare_trajectories(device, matched, dtype, chunk_size):
         # Group metadata includes strings. Compare it exactly, and compare the
         # tensor-valued state and full forward/backward with the FP32 thresholds.
         assert runs[0][-1].pop("param_groups") == runs[1][-1].pop("param_groups")
+        _report_errors(runs, list(dict(model.named_parameters())), device, dtype, matched, i + 1)
         torch.testing.assert_close(*runs, rtol=1e-5, atol=1e-6)
         if i == 1:
             saved = copy.deepcopy(optimizers[1].state_dict())
@@ -110,8 +112,32 @@ def _compare_trajectories(device, matched, dtype, chunk_size):
             optimizers[1].load_state_dict(saved, require_initialized=True)
 
 
+def _report_errors(runs, names, device, dtype, matched, step):
+    """Print absolute max and global relative L2 without changing the acceptance test."""
+    def summarize(pairs):
+        worst, location, numerator, denominator = -1., None, 0., 0.
+        for name, a, b in pairs:
+            diff = b.double() - a.double()
+            peak = diff.abs().max().item()
+            if peak > worst:
+                worst, location = peak, name
+            numerator += diff.square().sum().item()
+            denominator += a.double().square().sum().item()
+        return dict(max_abs=worst, tensor=location, relative_l2=(numerator / max(denominator, 1e-30)) ** .5)
+
+    report = dict(device=device, dtype=dtype, matched=matched, step=step)
+    for i, field in enumerate(("logits", "loss", "gradient", "update")):
+        a, b = runs[0][i], runs[1][i]
+        report[field] = summarize([(field, a, b)] if i < 2 else zip(names, a, b, strict=True))
+    a, b = (r[-1]["state"] for r in runs)
+    report["optimizer"] = summarize((f"{k}.{key}", value, b[k][key]) for k, state in a.items()
+                                    for key, value in state.items() if torch.is_tensor(value))
+    report["backout"] = summarize((n, a, b) for n, a, b in zip(names, runs[0][3], runs[1][3], strict=True)
+                                  if "backout_lambda" in n)
+    print("muon_error", json.dumps(report))
+
+
 def test_update_report_includes_backout_and_rejects_broadcast(monkeypatch, capsys):
-    import json
     from scripts import d32_numeric
 
     states = {i: {"backout_lambda": torch.tensor([0.25 * i]), "matrix": torch.eye(2) * i,

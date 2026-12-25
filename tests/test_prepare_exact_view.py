@@ -228,10 +228,13 @@ def test_invalid_data_cannot_be_published(inputs, bad, expected):
     assert not list(cache.glob("*/manifest.json"))
 
 
-def test_cli_plan_gates_and_unchanged_data(inputs):
+def test_cli_plan_gates_and_unchanged_data(inputs, tmp_path):
+    from mid_fixture import isolated_mid_plan
     source, cache, _ = inputs
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(isolated_mid_plan(tmp_path)))
     result = subprocess.run([sys.executable, "-m", "scripts.prepare_exact_view", "--source", str(source),
-                             "--cache", str(cache)], cwd=Path(__file__).resolve().parents[1],
+                             "--cache", str(cache), "--plan", str(plan)], cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stderr
     root = Path(json.loads(result.stdout)["directory"])

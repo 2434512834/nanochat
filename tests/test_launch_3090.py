@@ -124,22 +124,9 @@ def test_held_out_includes_repair_teacher_and_mid(tmp_path, monkeypatch):
     import pyarrow.parquet as pq
 
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
-    spec = json.loads(Path("runs/formal_cycle.json").read_bytes())
-    # The seven-stage schedule ships without the private MID corpus. Keep all
-    # replay/task aliases and exercise the actual split audit with isolated files.
-    mid = json.loads(Path(spec["mid_training"]).read_bytes())
-    def fixture(path):
-        target = tmp_path / Path(path).name
-        target.write_text(json.dumps({"text": f"unique MID document {target.stem}"}) + "\n")
-        return str(target)
-
-    for key in ("replay", "replay_validation"):
-        mid[key] = fixture(mid[key])
-    for stage in mid["stages"]:
-        for key in ("train", "validation"):
-            stage[key] = fixture(stage[key])
-        stage["tasks"] = {name: fixture(path) for name, path in stage["tasks"].items()}
-    spec["mid_training"] = mid
+    from mid_fixture import isolated_mid_plan
+    spec = isolated_mid_plan(tmp_path)
+    mid = spec["mid_training"]
     spec["stages"].append({"mode": "distill", "args": [
         "--train=data/teachers/qwen4_35b_a3b/train.jsonl",
         "--validation=data/teachers/qwen4_35b_a3b/validation.jsonl"]})

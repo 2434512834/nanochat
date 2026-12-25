@@ -28,6 +28,17 @@ def trace_inputs(self, *args, **kwargs):
         consumed.append([args[0].tolist(), args[1].tolist(), kwargs["document_ids"].tolist()])
     return original_forward(self, *args, **kwargs)
 GPT.forward = trace_inputs
+from nanochat.optim import MuonAdamW
+original_step = MuonAdamW.step
+def trace_gradients(self, *args, **kwargs):
+    # Capture before the optimizer can clip AdamW gradients in place.
+    gradients = [[p.grad.detach().cpu().clone() if p.grad is not None else None
+                  for p in group["params"]] for group in self.param_groups]
+    result = original_step(self, *args, **kwargs)
+    pending.append(gradients)
+    return result
+pending = []
+MuonAdamW.step = trace_gradients
 original_log = identity.RunRecorder.log
 def traced_log(self, event, *, step=None, **fields):
     original_log(self, event, step=step, **fields)
@@ -36,6 +47,8 @@ def traced_log(self, event, *, step=None, **fields):
         row.update(step=step, consumed=consumed,
                    rng=[random.random(), np.random.random(), torch.rand(()).item()])
         path = Path(os.environ["NANOCHAT_BASE_DIR"])/f"observed-{step}.json"
+        assert len(pending) == 1
+        torch.save(pending.pop(), path.with_suffix(".pt"))
         with path.open("x") as f:
             json.dump(row, f, allow_nan=False)
         consumed.clear()
@@ -124,6 +137,9 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa):
         print("trajectory", step, a["loss_nats_sum"] / a["valid_targets"], a["valid_targets"],
               a["lr_multiplier"], a["learning_rates"], a["rng"], b["rng"])
         _exact(a, b)
+        gradients = [torch.load(root / f"observed-{step}.pt", weights_only=True) for root in (full, part)]
+        assert any(g is not None and g.count_nonzero() for group in gradients[0] for g in group)
+        _exact(*gradients)
         left, right = [checkpoints.load_checkpoint_with_tokenizer(
             directory(root), step, torch.device("cpu"), load_optimizer=True) for root in (full, part)]
         _exact(left[:2], right[:2])

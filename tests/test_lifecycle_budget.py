@@ -61,6 +61,8 @@ def test_reward_sources_participate_in_split_and_identity_checks(tmp_path):
     proxy, = reward_sources([stage])
     with pytest.raises(ValueError, match="leakage"):
         audit_stage_splits([proxy], [dict(messages="secret")])
+    with pytest.raises(ValueError, match="leakage"):
+        audit_stage_splits([proxy], [dict(messages="dev")])
     binding = audit_stage_splits([proxy])[proxy["name"]]
     assert len(training_hashes([proxy], [], None, [])) == 2
     head = dict(source="uid", kind="outcome", inputs=dict(binding.values()), accuracy=.75)
@@ -71,6 +73,22 @@ def test_reward_sources_participate_in_split_and_identity_checks(tmp_path):
     train.write_text('{"prompt":"changed"}')
     with pytest.raises(ValueError):
         training_cycle.verify_reward_inputs(head, proxy, binding, "uid")
+
+
+def test_imported_reward_inventory(tmp_path):
+    from nanochat.training_routes.admission import prompt_key
+    from nanochat.training_routes.pipeline_audit import imported_reward
+    path = tmp_path / "head.pt"
+    stage = dict(args=["--online-reward", str(path)])
+    torch.save(dict(prompts=[prompt_key("dev").hex()]), path)
+    digest, prompts = imported_reward(stage)
+    assert len(digest) == 64
+    audit_stage_splits([], [dict(messages="other")], reward_prompts=prompts)
+    with pytest.raises(ValueError, match="overlaps"):
+        audit_stage_splits([], [dict(messages="dev")], reward_prompts=prompts)
+    torch.save(dict(prompts=[]), path)
+    with pytest.raises(ValueError):
+        imported_reward(stage)
 
 
 def test_process_empty_and_exact_calibration():

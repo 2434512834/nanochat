@@ -6,6 +6,24 @@ from pathlib import Path
 from .admission import SplitGuard, parse_training_row
 
 
+def imported_reward(stage):
+    """Read the exact inventory of a pre-fitted head, including selection data."""
+    args = stage.get("args", [])
+    flags = [a for a in args if a.split("=", 1)[0] == "--online-reward"]
+    if not flags:
+        return None
+    if len(flags) != 1:
+        raise ValueError("Ambiguous online reward head")
+    import io
+    import torch
+    from eval.strict import hashes
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--online-reward", type=Path, required=True)
+    raw = parser.parse_known_args(args)[0].online_reward.read_bytes()
+    state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    return hashlib.sha256(raw).hexdigest(), hashes(state.get("prompts"))
+
+
 def reward_sources(stages):
     """Expose automatic reward fitting and model selection to the same split guard.
 
@@ -50,13 +68,14 @@ def stage_sources(stage):
         yield "replay_validation", args.replay_validation, True
 
 
-def audit_stage_splits(stages, dev_cases=(), *, continual_paths=()):
+def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=()):
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
     held_out = set()
     guard = SplitGuard("dpo", held_out=held_out)
     for case in dev_cases:
         guard.check({"prompt": case["messages"], "group_id": case.get("family_id"),
                      "sample_id": case.get("sample_id"), "parent_id": case.get("parent_id")}, True)
+    dev_keys = held_out.copy()
     bindings = {}
     parser = argparse.ArgumentParser(add_help=False,allow_abbrev=False)
     parser.add_argument("--continual-config")
@@ -66,6 +85,8 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=()):
         if cfg:
             plans.add(cfg)
     for validation in (True, False):
+        if not validation and any(("prompt", bytes.fromhex(k)) in held_out for k in reward_prompts):
+            raise ValueError("Imported reward head overlaps held-out prompts")
         for cfg in plans:
             from .continual import files, register
             for _,split,file in files(cfg):
@@ -86,6 +107,9 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=()):
                         continue
                     try:
                         row = parse_training_row(line)
+                        if held and stage.get("kind") in ("outcome", "process"):
+                            # Head selection must not use the promotion suite.
+                            SplitGuard("dpo", held_out=dev_keys).check(row, False)
                         guard.check(row, held)
                     except (KeyError, ValueError, TypeError) as exc:
                         raise ValueError(f"{stage['name']} {path}:{number}: {exc}") from exc

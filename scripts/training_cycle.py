@@ -1,4 +1,6 @@
 """Version 2 curriculum. Only promoted model IDs may feed the next stage."""
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,7 @@ from eval.promotion import assess, assess_stage, track_domains, validate_stage_p
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.admission import parse_training_row
-from nanochat.training_routes.pipeline_audit import audit_stage_splits, reward_sources
+from nanochat.training_routes.pipeline_audit import audit_stage_splits, imported_reward, reward_sources
 
 ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "cold_start", "distill", "rlvr", "joint", "agent", "dpo")
 NATIVE = {"cold_start": "distill", "agent": "rlvr", "context": "cpt", "joint": "rlvr", "cpt": "cpt", "distill": "distill",
@@ -336,13 +338,16 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             for pos,arg in enumerate(args):
                 if arg.split("=",1)[0] == "--continual-config":
                     policies.add(arg.split("=",1)[1] if "=" in arg else args[pos+1])
-        if policies:
-            bindings = audit_stage_splits(native,cases,continual_paths=policies)
-        else:
-            bindings = audit_stage_splits(native, cases)
+        imported = {i: head for i, stage in enumerate(stages) if (head := imported_reward(stage))}
+        extra = {"continual_paths": policies} if policies else {}
+        if imported:
+            extra["reward_prompts"] = set().union(*(head[1] for head in imported.values()))
+        bindings = audit_stage_splits(native, cases, **extra)
         if "strict_policy" in spec:
             from eval.strict import training_hashes
             probes = training_hashes(native, cases, spec.get("self_improve"), policies)
+            if imported:
+                probes = set(probes).union(extra["reward_prompts"])
         if not (root / "tokenizer").exists():
             execute("tok_train", stages[0].get("args", []))
         from nanochat.tokenizer import get_tokenizer
@@ -491,13 +496,16 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 elif mode == "joint":
                     args.insert(0, "--verifier=mixed")
                 source = {"dir": previous["dir"], "step": previous["step"]}
+                reward_digest = imported[i][0] if i in imported else None
                 if "reward" in stage:
                     import torch
                     head = root / f"reward-{i}.pt"
                     if not head.exists():
                         execute("reward_train", [*stage["reward"]["args"], "--source-dir", source["dir"],
                                                 "--source-step", str(source["step"]), "--output", str(head)])
-                    metrics = torch.load(head, map_location="cpu", weights_only=True)
+                    raw = head.read_bytes()
+                    metrics = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+                    reward_digest = hashlib.sha256(raw).hexdigest()
                     key = f"reward-{i}"
                     verify_reward_inputs(metrics, rewards[key], bindings[key], previous["checkpoint_id"])
                     if not metrics["accuracy"] >= stage["reward"]["min_accuracy"]:
@@ -512,6 +520,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 publish(manifest, dict(version=1, source=source, profile="formal", stages=[item]))
                 try:
                     run_native(manifest)
+                    if reward_digest:
+                        trained = _verify_candidate_checkpoint(output, step, purpose="model")["stage_training"]
+                        if trained["settings"].get("reward_sha256") != reward_digest:
+                            raise ValueError("Trained checkpoint used a different reward head")
                 except gate_rejected as error:
                     publish(root / f"decision-{i}.json", dict(passed=False, reason=str(error), parent=previous))
                     if stage.get("optional"):

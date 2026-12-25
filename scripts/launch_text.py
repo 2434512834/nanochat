@@ -262,7 +262,11 @@ def check_inputs(spec, *, check_parquet=True):
                                    args=["--train", s["train"], "--validation", s["validation"]]))
             elif s["mode"] in training_cycle.NATIVE:
                 stages.append(dict(name=s["mode"], mode=training_cycle.NATIVE[s["mode"]], args=s["args"]))
-        from nanochat.training_routes.pipeline_audit import reward_sources
+        from nanochat.training_routes.pipeline_audit import imported_reward, reward_sources
+        reward_prompts = set()
+        for stage in stages:
+            if head := imported_reward(stage):
+                reward_prompts.update(head[1])
         stages.extend(reward_sources(spec.get("stages", [])))
         for s in stages:
             for _, p, validation in stage_sources(s):
@@ -306,7 +310,7 @@ def check_inputs(spec, *, check_parquet=True):
             for row in tasks.get(split, []):
                 cases.append(dict(messages=row["prompt"], family_id=row.get("group_id", row.get("family_id")),
                                   sample_id=row.get("sample_id"), parent_id=row.get("parent_id")))
-        audit_stage_splits(stages, cases, continual_paths=policies)
+        audit_stage_splits(stages, cases, continual_paths=policies, reward_prompts=reward_prompts)
     return cases + validation_cases
 
 
@@ -390,7 +394,7 @@ def main(argv=None):
         if options.plan:
             print(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False))
             return
-        if options.run and not (Path(spec["run_dir"]) / "plan.json").exists():
+        if options.run and options.family not in EXPERIMENTS and not (Path(spec["run_dir"]) / "plan.json").exists():
             from scripts.mid_train import require_budget
             require_budget(spec)
         if options.prepare:

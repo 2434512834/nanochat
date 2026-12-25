@@ -13,7 +13,7 @@ ORDER = ("knowledge", "math", "code", "logic", "instructions", "long", "fusion")
 
 def require_budget(spec):
     """New formal cycles only. Frozen plans are checked separately on resume."""
-    base = spec["stages"][1]
+    base, = [stage for stage in spec["stages"] if stage["mode"] == "base"]
     if _integer(base, "depth") in (2, 6):  # launch_text RTX smoke profiles
         return
     mid = spec["mid_training"]

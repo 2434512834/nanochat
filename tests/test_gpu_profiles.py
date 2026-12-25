@@ -107,7 +107,10 @@ def test_profile_graph_and_gradients():
     from nanochat.attention.fa2_train import GraphedTrainStep
     from nanochat.training_routes.experts import finish_routing
     parser = base_parser()
-    args = parser.parse_args(["--device-batch-size=2"])
+    # This exercises the graph kernels, including on SM80 where the production
+    # profile intentionally keeps graph capture and compilation disabled.
+    args = parser.parse_args(["--device-batch-size=2", "--cuda-graph=on",
+                              "--compile-projection=on", "--compile-rmsnorm=on"])
     device = torch.device("cuda")
     profile = detect.select(args, device, parser)
     if profile is None:
