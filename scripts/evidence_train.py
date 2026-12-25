@@ -15,7 +15,7 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config, parse_model_config
 from nanochat.tokenizer import get_tokenizer
 from nanochat.training_routes.evidence import evidence_loss
-from nanochat.training_routes.evidence_data import batch, load_splits
+from nanochat.training_routes.evidence_data import batch, load_splits, selected_link
 
 
 @torch.inference_mode()
@@ -48,7 +48,7 @@ def options(argv):
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--source-dir", type=Path)
     p.add_argument("--source-step", type=int)
-    p.add_argument("--mode", choices=("plain", "target", "links", "copy"), required=True)
+    p.add_argument("--mode", choices=("plain", "target", "entity", "links", "copy"), required=True)
     p.add_argument("--weight", type=float)
     # Legacy reproduction and resume only. New recipes use a constant weight.
     p.add_argument("--decay", choices=("constant", "cosine"), default="constant", help=argparse.SUPPRESS)
@@ -101,8 +101,11 @@ def run(a):
     splits, hashes = load_splits(a.data, tok, cfg.n_layer, cfg.sequence_len, copy=a.mode == "copy")
     if any(len(ex.answer) > a.max_new_tokens for k in ("dev", "test") for ex in splits[k]):
         raise ValueError("Evaluation requires more generation tokens")
-    if a.mode != "plain" and not any(e.layer > 0 for x in splits["train"] for e in x.links):
-        raise ValueError("Training split contains no answer-source links")
+    if a.mode != "plain":
+        required = "entity" if a.mode == "entity" else "target"
+        if not any(selected_link(e, required) for x in splits["train"] for e in x.links):
+            raise ValueError("Training split contains no " + (
+                "entity links" if required == "entity" else "answer-source links"))
     binding = bind_model_config(cfg)
     contract = dict(version=1, data=hashes, tokenizer=tokenizer_sha256(tok), source=source_id,
                     model=binding["model_config_sha256"], torch=str(torch.__version__),

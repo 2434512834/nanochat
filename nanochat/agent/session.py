@@ -6,6 +6,13 @@ from .sandbox import check_runtime, passes
 from .tools import TOOLS, Workspace, check_files, path
 
 
+def _protocol_version(env):
+    version = env.get("protocol_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unsupported agent protocol version")
+    return version
+
+
 def transition(env, state, action):
     dest = env["transitions"].get(state, {}).get(action.strip())
     new_state = state if dest is None else dest
@@ -18,6 +25,10 @@ def validate_interactive(verifier, steps, env):
         raise ValueError("Interactive agents cannot mix scripted steps with free actions")
     if type(env.get("max_steps", 64)) is not int or not 1 <= env.get("max_steps", 64) <= 256:
         raise ValueError("Invalid interactive step budget")
+    if _protocol_version(env) == 2:
+        from .runtime import validate_environment
+        validate_environment(env, require_goal=True)
+        return
     if "tools" in env:
         tools, goal = env["tools"], env["goal"]
         if not isinstance(tools, list) or not tools or set(tools) - TOOLS or "transitions" in env:
@@ -66,7 +77,7 @@ def validate_interactive(verifier, steps, env):
 
 
 class Session:
-    def __init__(self, env):
+    def __init__(self, env, *, episode_id=None, rollout_id=None):
         self.env = env
         self.workspace = Workspace(env) if "tools" in env else None
         self.state = env.get("initial")
@@ -76,9 +87,32 @@ class Session:
         self.evidence = set()
         self.remaining = env.get("max_steps",64)
         self.done = self.passed = False
+        self.runtime = None
+        self.events = []
+        if _protocol_version(env) == 2:
+            from .runtime import ToolRuntime
+            self.runtime = ToolRuntime(env, self.workspace, episode_id, rollout_id)
+            self.state = self.runtime.simulation.records
+
+    def diagnostics(self):
+        if self.runtime is None:
+            raise ValueError("Behavior diagnostics require agent protocol v2")
+        from .behavior import diagnostics
+        return diagnostics(self)
+
+    def reward(self, config=None):
+        if self.runtime is None:
+            if config:
+                raise ValueError("Configurable agent rewards require protocol v2")
+            return float(self.passed)
+        from .behavior import reward
+        return reward(self, config)
 
     def verify(self, action):
         from nanochat.rewards import same
+        if self.runtime is not None:
+            return (self.done and self.passed
+                    and same(action, dict(tool="finish", **self.events[-1]["arguments"])))
         goal, space = self.env["goal"], self.workspace
         if "answer" in goal and ("answer" not in action or not same(action["answer"],goal["answer"])):
             return False
@@ -113,6 +147,8 @@ class Session:
             raise ValueError("Episode already finished")
         self.remaining -= 1
         self.done = self.remaining == 0
+        if self.runtime is not None:
+            return self.runtime.step(self, text)
         if self.workspace is None:
             self.state, observation = transition(self.env, self.state, text)
             self.passed = self.state == self.env["goal"]
@@ -155,7 +191,7 @@ class Session:
 def verify_actions(actions, env):
     if not isinstance(actions, list) or not 0 < len(actions) <= env.get("max_steps",64):
         return False
-    if "tools" in env:
+    if _protocol_version(env) == 2 or "tools" in env:
         if env.get("interactive") is not True:
             return False
         validate_interactive("agent", [], env)

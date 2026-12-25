@@ -10,7 +10,8 @@ from .disk_examples import DiskExamples
 def prepare_datasets(datasets, validation, args):
     if args.data_guard != "off":
         def key(example):
-            return hashlib.sha256(json.dumps(example, separators=(",", ":")).encode()).digest()
+            identity = getattr(example, "info", {}).get("identity")
+            return hashlib.sha256(json.dumps([identity, example], separators=(",", ":")).encode()).digest()
 
         held_out = {key(e) for group in validation if group for e in group}
         seen = set()

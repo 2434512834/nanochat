@@ -7,7 +7,8 @@ import torch.nn.functional as F
 
 from nanochat.rewards import NAMES
 from .advantages import group_advantages
-from .episodes import prompt, sample_group, stream_groups
+from .episodes import sample_group, stream_groups
+from .agent_examples import task_key
 
 DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.2, clip_high=.28, kl_coef=0., kl_target=0.,
                 dynamic_retries=0, length_mode="sequence", normalize_tasks=False,
@@ -60,7 +61,7 @@ def check_options(parser, args):
 def choose_difficulty(dataset, rng, tasks, update, args, cache):
     limit = args.difficulty_start + (1-args.difficulty_start) * (update-1)/max(1,args.steps-1)
     if id(dataset) not in cache:
-        cache[id(dataset)] = sorted((tasks[prompt(ex)][4], i) for i, ex in enumerate(dataset))
+        cache[id(dataset)] = sorted((tasks[task_key(ex)][4], i) for i, ex in enumerate(dataset))
     ordered = cache[id(dataset)]
     count = bisect_right(ordered, (limit, len(dataset)))
     if not count:
@@ -103,7 +104,8 @@ def scales(groups, group, device):
 
 
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
-                  reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None):
+                  reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None,
+                  evidence=None):
     from .joint import InvalidReward, credit
     if joint:
         joint.begin()
@@ -113,6 +115,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         values = (sampler if sampler is not None else model, tokenizer, example, generator,
                   limit, args, scorer, False, tasks)
         try:
+            if evidence is not None:
+                return sample_group(*values, audit=bool(joint), evidence=evidence)
             if joint:
                 return sample_group(*values, audit=True)
             return sample_group(*values)
@@ -121,6 +125,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             return None
 
     pending = list(zip(splits if joint else [None]*len(examples), examples, strict=True))
+    if evidence is not None:
+        slots = {id(item): i for i, item in enumerate(pending)}
     groups = []
     invalid_rewards = False
     attempts = 0
@@ -132,7 +138,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 invalid_rewards = True
                 continue
             name, ex = item
-            task = tasks[prompt(ex)]
+            task = tasks[task_key(ex)]
             if joint:
                 try:
                     rewards, verified = joint.shape(name, samples, args.reply_budget, task[4])
@@ -149,6 +155,9 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if not torch.isfinite(rewards).all():
                 invalid_rewards = True
                 continue
+            if evidence is not None:
+                tokens = sum(t != -100 for _, labels in result[1] for t in labels)
+                evidence.group(rewards, result[-1], tokens, slots[id(item)])
             if rewards.max() == rewards.min():
                 retry.append(item)
             else:
@@ -161,6 +170,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     if invalid:
         raise ValueError("Nonfinite rewards or invalid verifier score")
     if not active:
+        if evidence is not None:
+            evidence.policy()
         if joint:
             _, report = joint.finish(group, device)
             raise ValueError(f"No reward variation, refusing a zero-signal RLVR update: {report}")
@@ -198,6 +209,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         if norms and method == "grpo":
             method = "center"
         advantages = group_advantages(rewards, method) / norms.get(task, 1.)
+        if evidence is not None:
+            evidence.advantages.extend(advantages.tolist())
         for seq, adv, turns in zip(seqs, advantages.tolist(), lengths):
             if joint:
                 adv = credit(turns, adv, args.turn_discount, device)
@@ -221,6 +234,9 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         # shared epoch boundary, never inside the variable-length loop.
         diagnostics = torch.zeros(2, device=device, dtype=torch.float64)
         kl_sum, invalid_loss = diagnostics.unbind()
+        if evidence is not None:
+            policy_sum = torch.zeros_like(kl_sum)
+            loss_sum = torch.zeros_like(kl_sum)
         if joint and beta:
             by_task = {n:[torch.zeros_like(kl_sum),0] for n in joint.names}
         from nanochat.stage_prefetch import batches, pair_plan
@@ -232,6 +248,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             logps = token_logps(model, seq, device)
             objective = clipped(logps, old if old is not None else logps.detach(), adv,
                                 args.clip_low, args.clip_high)
+            if evidence is not None:
+                policy_sum += objective.detach().double().mean() if mode == "mean" else objective.detach().double().sum()
             if ref is not None:
                 delta = (ref-logps).clamp(-20,20)
                 kl = delta.expm1()-delta
@@ -241,6 +259,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                     by_task[task][1] += kl.numel()
                 objective = objective + (joint.state[task]["beta"] if joint else beta)*kl
             loss = objective.mean() if mode == "mean" else objective.sum()
+            if evidence is not None:
+                loss_sum += loss.detach().double()
             if group.size == 1:
                 if not objective.numel() or not torch.isfinite(loss):
                     raise ValueError("Nonfinite policy loss or empty trajectory")
@@ -264,6 +284,9 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 if p.requires_grad and p.grad is None:
                     p.grad = torch.zeros_like(p)
         observed = kl_sum.item()/tokens
+        if evidence is not None:
+            evidence.report["loss"] = loss_sum.item() / denominator
+            evidence.policy(policy_sum.item() / denominator, observed, tokens)
         if joint:
             if beta:
                 joint.adjust_kl(by_task, group, device, summary)

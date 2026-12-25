@@ -11,6 +11,34 @@ from pathlib import Path, PurePosixPath
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"", "0", "false", "no", "off"}
+_guard_installed = False
+
+
+def _deny_external(event, args):
+    """Enforce the managed launcher policy for Python sockets. Local IPC remains available."""
+    if event not in {"socket.connect", "socket.sendto", "socket.getaddrinfo",
+                     "socket.gethostbyname", "socket.gethostbyaddr"}:
+        return
+    if os.environ.get("NANOCHAT_DENY_EXTERNAL") != "1" or not offline_enabled():
+        return
+    import ipaddress
+    if event in {"socket.connect", "socket.sendto"}:
+        address = args[1]
+        if not isinstance(address, tuple):  # Unix-domain socket
+            return
+        host = address[0]
+    else:
+        host = args[0]
+    if host in (None, "localhost", b"localhost"):
+        return
+    if isinstance(host, bytes):
+        host = host.decode("ascii", errors="replace")
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    raise PermissionError(f"NANOCHAT_OFFLINE blocked {event} for external destination {host!r}")
 TOKENIZER_SNAPSHOT_FILENAME = "tokenizer.json"
 TOKENIZER_BYTES_FILENAME = "token_bytes.pt"
 
@@ -29,10 +57,17 @@ def configure_offline_environment() -> bool:
     """Tell libraries that support local-only loading to avoid network calls."""
     if not offline_enabled():
         return False
+    global _guard_installed
+    if os.environ.get("NANOCHAT_DENY_EXTERNAL") == "1" and not _guard_installed:
+        import sys
+        sys.addaudithook(_deny_external)
+        _guard_installed = True
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_DATASETS_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    os.environ["WANDB_MODE"] = "offline"
+    if os.environ.get("WANDB_MODE") != "disabled":
+        os.environ["WANDB_MODE"] = "offline"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     return True
 
 

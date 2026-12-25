@@ -1,19 +1,22 @@
 """Publish data, then freeze one deterministic native local-sft-v1 epoch."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from data.zh_skills.publish import encode, publish, source, training_rows
+from data.zh_skills.publish import FORMAT, SPLITS, VERSION, encode, publish, source, training_rows
 from nanochat.training_routes.admission import parse_training_row, SplitGuard
 
 
-def freeze(config, root, tokenizer):
+def freeze(config, root, tokenizer, *, tokenizer_dir=None):
     from nanochat.local_recipe import build
 
     src = source(root)
+    if tokenizer_dir is not None:
+        src["tokenizer_dir"] = str(Path(tokenizer_dir).resolve())
     data = parse_training_row((Path(root) / "manifest.json").read_bytes())
     if data["config"] != config["data"]:
         raise ValueError("Data options differ from the published manifest")
@@ -42,14 +45,52 @@ def publish_file(output, value):
         os.link(path, output)
 
 
+def near_overlap(root, paths=()):
+    """Separate offline audit. Training and freezing never read sealed tasks."""
+    from eval.near_overlap import scan_near_overlap
+    from eval.zh_scoring import load_rows
+
+    raw = (root / "manifest.json").read_bytes()
+    manifest = parse_training_row(raw)
+    if manifest["format"] != FORMAT or manifest["version"] != VERSION:
+        raise ValueError("Unknown Chinese data version")
+    reports = {}
+    earlier = [root / "train.jsonl"]
+    for split in SPLITS[1:]:
+        path = root / f"{split}.jsonl"
+        cases = load_rows(path, manifest["files"][path.name])
+        report = scan_near_overlap(cases, [*earlier, *paths], min_contained_chars=32)
+        for item, file in zip(report["sources"], earlier):
+            if item["sha256"] != manifest["files"][file.name]:
+                raise ValueError(f"Changed audit source {file}")
+        reports[split] = report
+        earlier.append(path)
+    if (root / "manifest.json").read_bytes() != raw:
+        raise ValueError("Manifest changed during near-duplicate audit")
+    return dict(manifest_sha256=sha256(raw).hexdigest(), reports=reports,
+                review_required=any(x["matches"] for x in reports.values()))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=("data", "freeze"))
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("action", choices=("data", "freeze", "near"))
+    parser.add_argument("--config", type=Path)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--recipe", type=Path)
     parser.add_argument("--tokenizer-dir", type=Path)
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--other-train", type=Path, action="append", default=[])
     a = parser.parse_args(argv)
+    if a.action == "near":
+        if not a.report or a.recipe or a.config or a.tokenizer_dir:
+            parser.error("near requires --data and --report, with optional --other-train JSONL")
+        audit = near_overlap(a.data, a.other_train)
+        publish_file(a.report, audit)
+        if audit["review_required"]:
+            raise SystemExit("Review candidate near-duplicates before use: " + str(a.report))
+        return
+    if not a.config or a.report or a.other_train:
+        parser.error("data and freeze require --config and do not accept audit flags")
     cfg = parse_training_row(a.config.read_bytes())
     if a.action == "data":
         if a.recipe or a.tokenizer_dir:
@@ -58,11 +99,11 @@ def main(argv=None):
     else:
         if not a.recipe:
             parser.error("freeze requires --recipe")
-        from nanochat.tokenizer import RustBPETokenizer, get_tokenizer
-        tok = (RustBPETokenizer.from_directory(a.tokenizer_dir,
-                                               expected_sha256=os.getenv("NANOCHAT_TOKENIZER_SHA256"))
-               if a.tokenizer_dir else get_tokenizer())
-        plan = freeze(cfg, a.data, tok)
+        from nanochat.common import get_base_dir
+        from nanochat.tokenizer import RustBPETokenizer
+        directory = a.tokenizer_dir or Path(get_base_dir()) / "tokenizer"
+        tok = RustBPETokenizer.from_directory(directory, expected_sha256=os.getenv("NANOCHAT_TOKENIZER_SHA256"))
+        plan = freeze(cfg, a.data, tok, tokenizer_dir=directory)
         publish_file(a.recipe, plan)
         report = {k: v for k, v in plan.items() if k not in ("indices", "spec")}
     print(json.dumps(report, ensure_ascii=False, indent=2))

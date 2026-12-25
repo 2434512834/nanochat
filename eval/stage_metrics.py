@@ -10,7 +10,7 @@ import torch.nn.functional as F
 def evaluate_stage(
     examples, *, model, mode, validation_objective, example_weight, tokenizer, limit, args, rollout, tasks, domains=None
 ):
-    from nanochat.training_routes.episodes import prompt
+    from nanochat.training_routes.agent_examples import task_key
     from nanochat.training_routes.continual import evaluating
 
     with evaluating(model):
@@ -25,11 +25,11 @@ def evaluate_stage(
             if mode == "rlvr":
                 hit = rollout(policy, tokenizer, example, None, limit, args, evaluate=True)
                 correct += hit
-                totals = by_verifier.setdefault(tasks[prompt(example)][0], [0, 0])
+                totals = by_verifier.setdefault(tasks[task_key(example)][0], [0, 0])
                 totals[0] += hit
                 totals[1] += 1
                 if domains is not None:
-                    bucket = by_domain.setdefault(domains[prompt(example)], [0,0])
+                    bucket = by_domain.setdefault(domains[task_key(example)], [0,0])
                     bucket[0] += hit
                     bucket[1] += 1
             loss, margin = validation_objective(example)

@@ -20,7 +20,7 @@ def binding(c):
         "item": ("处理的是什么？只写宾语中心词。", "经手的是什么材料？仅答物品名。"),
         "name": ("谁在值班？只给主语人名。", "的工作人员是谁？请只答姓名。"),
     }
-    attribute = tuple(variants)[c.index % len(variants)]
+    attribute = c.variant(tuple(variants))
     key = "time" if attribute == "name" else "name"
     target = c.rng.randrange(2)
     anchor = fields[key][target]
@@ -66,7 +66,8 @@ def memory(c):
                   f"原先那种我不喝了，改为{latest}。")[c.partition]
     register = [registered, f"{other}周末准备去{place}。"]
     if c.level >= 4:
-        register.append(f"{friend}下周也会去{place}。")
+        distraction = c.rng.choice(("城北车站", "山间茶馆", "区图书馆", "美术馆"))
+        register.append(f"{friend}周末准备去{distraction}。")
     c.rng.shuffle(register)
     register.insert(c.rng.randrange(len(register) + 1), correction)
     # Distinct user turns matter here: SplitGuard checks even a short follow-up
@@ -76,15 +77,20 @@ def memory(c):
     followup = ("刚才那位的{}是什么？", "这位选了什么{}？", "那个人的{}怎么填？",
                 "刚提到的人对{}有何要求？")[c.partition].format(missing)
     turns.extend([
-        (f"换个话题，{other}周末准备去哪儿？", place),
+        (f"换个话题，请记住{other}也会参加聚餐。", "已记"),
+        (("这位周末准备去哪儿？", "刚才那位周末要去哪里？",
+          "那个人周末的目的地是什么？", "刚说的这位周末准备去什么地方？")[c.partition], place),
+        (followup, "请补充" + missing),
         (f"再说回饮料。{friend}喜欢喝什么？", choice),
+    ])
+    recall = [
         (("那我之前通常喝什么？", "我原先常喝哪种饮料？", "我最早说自己平时喝什么？",
           "回顾一下，更新之前我的饮品偏好是什么？")[c.partition], initial),
         (("我现在喝什么？", "我的最新偏好是什么？", "我改喝哪一种了？", "如今我更喜欢哪种饮料？")[c.partition], latest),
         (("我叫什么名字？", "请写出我的姓名。", "我在最初自报的名字是什么？", "你记得怎么称呼我吗？")[c.partition], user),
-        (f"请记住，{other}也会参加聚餐。", "已记"),
-        (followup, "请补充" + missing),
-    ])
+    ]
+    c.rng.shuffle(recall)
+    turns.extend(recall)
     parts = [x for question, answer in turns for x in (question, answer + suffix)]
     return [c.row("preference_update", *parts[-2:], history=parts[:-2], holdout=["entity"])]
 
@@ -97,7 +103,7 @@ def tool(c):
     n, m = c.values()
     subject = c.rng.choice(("库存", "人数", "票数", "余量"))
     variants = ("directory", "lookup", "document", "fallback", "missing", "permission")
-    kind = variants[c.index % len(variants)]
+    kind = c.variant(variants)
     if kind == "missing":
         question = (f"通过只读工具查{owner}的{subject}。同名者有两人，必须用姓名和部门查，"
                     "缺参数时只输出 JSON 对象，键clarify的值为缺少的字段名。")
@@ -172,7 +178,7 @@ def code(c):
         ("cross_file", f"calc.py中有\n{body}\nmain.py中有\nfrom calc import {name}\n"
          f"print({name}({sample}))\n运行main.py打印什么？只写整数。", str(expected)),
     )
-    skill, question, reply = tasks[c.index % len(tasks)]
+    skill, question, reply = c.variant(tasks)
     private = {}
     if skill in ("function", "repair"):
         private["code_suite"] = {

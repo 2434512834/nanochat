@@ -149,6 +149,8 @@ def main(mode):
         parser.add_argument("--prefetch-groups", type=int, default=0)
         parser.add_argument("--online-reward", type=Path)
     from scripts.optimization_profile import add_stage_budget
+    from nanochat.training_routes import agent_audit
+    agent_audit.add_arguments(parser, mode)
     add_stage_budget(parser)
     add_attention_backend_argument(parser, training=True)
     from nanochat.gpu_profiles import cli
@@ -174,6 +176,7 @@ def main(mode):
         if args.verified_bonus_only and (not args.online_reward or args.joint_policy):
             parser.error("--verified-bonus-only requires ordinary RLVR with --online-reward")
     args.attention_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
+    agent_audit.configure(args, mode, parser)
     if mode == "rlvr" and (args.group_size < 2 or args.reply_budget < 2 or args.rollout_workers < 1 or
                            args.prefetch_groups < 0 or args.sampler == "hard"):
         parser.error("RLVR needs positive workers, nonnegative prefetch, group and budget >= 2, uniform or length sampling")
@@ -234,6 +237,11 @@ def main(mode):
 
 
 def train_stage(mode, parser, args, group, resources):
+    ops_started = time.monotonic()
+    from nanochat.training_ops.runtime import operations, Controls, install_failure_recorder
+    ops_config = operations()
+    if ops_config:
+        install_failure_recorder(os.environ.get("NANOCHAT_BASE_DIR", args.output_dir), mode, group.rank)
     from scripts.optimization_profile import stage_budget
     warmup = max(1, math.ceil(args.steps * 0.05))
 
@@ -334,17 +342,31 @@ def train_stage(mode, parser, args, group, resources):
     student_fraction = getattr(args, "on_policy_fraction", 0.)
     guard = (SplitGuard(mode, include_documents=True)
              if args.continual_config or args.data_guard != "off" or reward_path or student_fraction or mode == "rlvr" else None)
+    from nanochat.training_routes.agent_audit import AgentAudit, rollout_limits
+    from nanochat.training_routes.agent_examples import bind_task
+    evidence = AgentAudit(args, mode, device) if getattr(args, "agent_audit", False) else None
+    agent_guard = SplitGuard(mode)
+    agent_versions = set()
+
+    def register_agent(row, validation):
+        if "agent_metadata" in row:
+            if not guard:
+                agent_guard.check(row, validation)
+            metadata = row["agent_metadata"]
+            agent_versions.add(tuple(str(metadata.get(k, "")) for k in
+                                     ("protocol_version", "environment_version", "template_version")))
 
     online = mode == "dpo" and reward_path
     scorer = None
     if mode == "rlvr":
         from scripts.rlvr_train import rollout, backward_group, learned_score
-        from nanochat.rollout import InvalidReward, specification, prompt, stream_groups
+        from nanochat.rollout import InvalidReward, specification, stream_groups
         from nanochat.training_routes.policy import choose_difficulty, policy_update
-        advanced = (ep or args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
+        advanced = (evidence is not None or ep or args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
                     or args.normalize_tasks or args.length_mode != "sequence")
         tasks = {}
         domains = {}
+        declared_tasks = {}
         difficulty_cache = {}
         rollout = partial(rollout, tasks=tasks)
     if online or student_fraction:
@@ -377,6 +399,7 @@ def train_stage(mode, parser, args, group, resources):
     def encode(row, split="train"):
         if guard:
             guard.check(row, False)
+        register_agent(row, False)
         if mode == "cpt":
             return windows.encode(row, split, tokenizer, overlap, False)
         if mode == "rlvr":
@@ -391,19 +414,13 @@ def train_stage(mode, parser, args, group, resources):
         return encode_row(row, mode, tokenizer, limit, overlap=overlap)
 
     def encode_verified(row):
+        row = rollout_limits(row, args)
         gold = rlvr_messages(row)[-1]["content"]
         task = specification(row, args.verifier, gold)
         if args.require_agent_steps and not task[1] and not task[3].get("interactive"):
             raise ValueError("Agent training requires agent_steps or an interactive environment")
         example = next(encode_row(row, mode, tokenizer, limit))
-        key = prompt(example)
-        if args.joint_policy:
-            domain = row.get("domain", task[0])
-            if not isinstance(domain, str) or not domain.strip() or domains.setdefault(key, domain) != domain:
-                raise ValueError("Expected one nonempty domain per prompt")
-        if tasks.setdefault(key, task) != task:
-            raise ValueError("Conflicting task definitions for the same prompt")
-        return [example]
+        return [bind_task(example, row, task, tasks, domains, declared_tasks)]
 
     def encode_validation(row, split="validation"):
         if reward_path:
@@ -412,6 +429,7 @@ def train_stage(mode, parser, args, group, resources):
                 raise ValueError("Online validation requires prompts unseen by the reward model")
         if guard:
             guard.check(row, True)
+        register_agent(row, True)
         if mode == "cpt":
             return windows.encode(row, split, tokenizer, overlap, True)
         if mode == "rlvr":
@@ -447,10 +465,19 @@ def train_stage(mode, parser, args, group, resources):
         if set(datasets) - active:
             parser.error(f"Sampling schedule never selects: {sorted(set(datasets) - active)}")
     training_hashes = {inputs[name]["sha256"] for name in datasets}
+    if hasattr(args, "agent_input_hashes") and args.agent_input_hashes != {
+            name: info["sha256"] for name, info in inputs.items()}:
+        raise ValueError("Stage inputs differ from the reviewed agent pipeline manifest")
     if any(inputs[name]["sha256"] in training_hashes for name in ("validation", "replay_validation") if name in inputs):
         raise ValueError("A validation file is identical to a training file")
 
     prepare_datasets(datasets, (val, replay_val), args)
+    curriculum = None
+    if hasattr(args, "agent_curriculum"):
+        from nanochat.training_routes.agent_curriculum import AgentCurriculum
+        if any("level" not in getattr(ex, "info", {}) for ex in val):
+            raise ValueError("Agent promotion requires labeled dev examples")
+        curriculum = AgentCurriculum(args.agent_curriculum, datasets)
     if extend or getattr(args, "require_full_length", False):
         check_extension_data(datasets, val, original_length, limit)
     if fim and not any(len(e[0][1]) >= 3 for dataset in datasets.values() for e in dataset):
@@ -473,7 +500,7 @@ def train_stage(mode, parser, args, group, resources):
     evaluate = partial(evaluate_stage, model=model, mode=mode, validation_objective=validation_objective,
                        example_weight=example_weight, tokenizer=tokenizer, limit=limit, args=args,
                        rollout=rollout if mode == "rlvr" else None, tasks=tasks if mode == "rlvr" else None,
-                       domains=domains if mode == "rlvr" and args.joint_policy else None)
+                       domains=domains if mode == "rlvr" and (args.joint_policy or evidence) else None)
 
     def checkpoint_identity(meta):
         directory = Path(meta["checkpoint_dir"])
@@ -488,6 +515,9 @@ def train_stage(mode, parser, args, group, resources):
         return identity
 
     settings = stage_settings(args)
+    if agent_versions or evidence:
+        settings["agent_versions"] = dict(data=[list(v) for v in sorted(agent_versions)],
+                                          identity=1, tools=2, reward=2, sampler=1)
     if continual:
         settings["continual_contract"] = continual.contract
     if reward_path:
@@ -557,6 +587,12 @@ def train_stage(mode, parser, args, group, resources):
     success = {name: 0.5 for name in datasets}
     fair = FairSampler(args.seed) if args.sampler == "fair" else None
     completed = args.resume_step or 0
+    controls = Controls(ops_config, mode, os.environ.get("NANOCHAT_BASE_DIR", args.output_dir),
+                        group.rank, group.size, device, ops_started, resume_meta, checkpoint_dir=args.output_dir)
+    if controls.timed:
+        ops_flops = model.estimate_flops(sequence_len=limit)
+        ops_samples = args.accumulation_steps * group.size * (args.group_size if mode == "rlvr" else 1)
+        ops_tokens = ops_samples * limit * (2 if mode == "dpo" else getattr(args, "policy_epochs", 1))
     policy_budget = None
     if hasattr(args, "min_active_trajectories"):
         policy_budget = dict(planned_active_trajectories=args.min_active_trajectories,
@@ -579,6 +615,12 @@ def train_stage(mode, parser, args, group, resources):
             raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
         state = load_optimizer_checkpoint(args.output_dir, completed, torch.device("cpu"), rank=group.rank)
         rng_state = state.pop("stage_rng")
+        if evidence:
+            evidence.state = state.pop("agent_audit")
+            if evidence.state["updates"] != completed:
+                raise ValueError("Inconsistent Agent update counter on resume")
+        if curriculum:
+            curriculum.state = state.pop("agent_curriculum")
         if joint:
             joint.state = state.pop("joint_control")
         if args.retention_every:
@@ -614,6 +656,7 @@ def train_stage(mode, parser, args, group, resources):
     if exposure is not None:
         exposure.register(datasets)
     sampled_splits = []
+    agent_draws = []
 
     def sample(update, rng=rng, sampled_splits=sampled_splits, queue=fair):
         if schedule:
@@ -624,15 +667,23 @@ def train_stage(mode, parser, args, group, resources):
                 weights = [w * (1.5 - success[name]) for name, w in zip(active_tasks, weights)]
             if not queue:
                 checked_weight_total(weights)
-            split = queue.choose(active_tasks, weights) if queue else rng.choices(active_tasks, weights=weights, k=1)[0]
+            if getattr(args, "agent_token_mixture", False):
+                from nanochat.training_routes.agent_curriculum import least_served
+                split = least_served(active_tasks, weights, evidence.state["split_tokens"])
+            else:
+                split = queue.choose(active_tasks, weights) if queue else rng.choices(active_tasks, weights=weights, k=1)[0]
         elif queue:
             fraction = args.replay_fraction if replay is not None else 0.
             split = queue.choose(("train", "replay"), (1 - fraction, fraction))
         else:
             split = "replay" if replay is not None and rng.random() < args.replay_fraction else "train"
         dataset = datasets[split]
-        if mode == "cpt" or adaptive or joint:
+        if mode == "cpt" or adaptive or joint or evidence:
             sampled_splits.append(split)
+        if curriculum:
+            example, draw_info = curriculum.draw(split, dataset, rng, update)
+            agent_draws.append(draw_info)
+            return example
         if joint:
             cap = args.difficulty_start + (1-args.difficulty_start)*(update-1)/max(1,args.steps-1)
             return joint.draw(split, dataset, tasks, rng, cap)
@@ -670,13 +721,15 @@ def train_stage(mode, parser, args, group, resources):
             yield (items, splits, producer_rng.getstate(), queue.snapshot() if queue else None), tuple(map(pair_plan, items))
 
     future_batches = None
-    if mode != "rlvr" and not (online or student_fraction or adaptive or joint or args.sampler == "hard"):
+    if mode != "rlvr" and not (online or student_fraction or adaptive or joint or curriculum
+                               or getattr(args, "agent_token_mixture", False) or args.sampler == "hard"):
         future_batches = batches(offline_batches(), device)
         resources.callback(future_batches.close)
 
     def publish(update, metrics):
         from nanochat.training_routes.decay import base_optimizer_lineage
         metadata = {
+            **controls.metadata(),
             **bind_model_config(model.config),
             **(base_optimizer_lineage(source) if mode == "cpt" else {}),
             **(continual.metadata() if continual else {}),
@@ -693,6 +746,12 @@ def train_stage(mode, parser, args, group, resources):
             if provenance:
                 metadata["stage_training"]["rl_provenance"] = provenance
         state = optimizer.state_dict()
+        if evidence:
+            state["agent_audit"] = evidence.state
+            metadata["stage_training"]["agent_audit"] = evidence.state
+        if curriculum:
+            state["agent_curriculum"] = curriculum.state
+            metadata["stage_training"]["agent_curriculum"] = curriculum.state
         if policy_budget is not None:
             if update == args.steps and policy_budget["active_trajectories"] < args.min_active_trajectories:
                 raise ValueError("Active RLVR trajectories below budget")
@@ -745,14 +804,21 @@ def train_stage(mode, parser, args, group, resources):
                     budget_guard is not None and not budget_guard.can_start_step(args.budget_expected_step_seconds),
                     device=device, distributed=group.size > 1,
                 )
+                ops_step_start = time.monotonic() if controls.timed else None
+                if not (stopping or budget_stopped) and controls.timed:
+                    budget_stopped = not controls.reserve(ops_tokens, ops_samples, ops_flops)
                 if stopping or budget_stopped:
                     if step > last_saved_step:
                         publish(step, None)
+                    controls.close()
                     print(json.dumps({"interrupted_at" if stopping else "budget_stopped_at": step}), flush=True)
                     raise SystemExit(130)
                 optimizer.param_groups[0]["lr"] = step_lr(update)
                 optimizer.zero_grad(set_to_none=True)
                 sampled_splits.clear()
+                agent_draws.clear()
+                if evidence:
+                    evidence.begin(update)
                 if fair:
                     started_draw = time.monotonic()
                 if future_batches is None:
@@ -772,7 +838,8 @@ def train_stage(mode, parser, args, group, resources):
                         beta, metrics = policy_update(
                             model, tokenizer, examples, rng, limit, args, scorer, tasks,
                             group, device, reference, beta, optimizer, observed if adaptive else None,
-                            joint=joint, splits=sampled_splits, sampler=sampler if sampler is not None else (policy if ep else None), continual=continual)
+                            joint=joint, splits=sampled_splits, sampler=sampler if sampler is not None else (policy if ep else None),
+                            continual=continual, evidence=evidence)
                         if args.joint_rollout_audit:
                             metrics["policy_version"] = getattr(sampler, "version", f"{source['checkpoint_id']}:before-{update}")
                             metrics["rollout_rank"] = group.rank
@@ -790,7 +857,7 @@ def train_stage(mode, parser, args, group, resources):
                                 observed.append(correct / args.group_size)
                             if any(adv for _, adv in batch):
                                 active += 1
-                                if policy_budget is not None:
+                                if policy_budget is not None or controls.timed:
                                     policy_tokens += sum(t != -100 for (_, labels), adv in batch if adv for t in labels)
                                 backward_group(model, batch, device, 1 / (group.size * len(examples)))
                     except InvalidReward:
@@ -801,7 +868,7 @@ def train_stage(mode, parser, args, group, resources):
                         raise ValueError("Invalid reward on at least one rank")
                     if not active:
                         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
-                    if policy_budget is not None:
+                    if policy_budget is not None or controls.timed:
                         metrics = dict(active_groups=active, sampled_groups=group.size * len(examples),
                                        policy_tokens=group.total(policy_tokens))
                     if group.size > 1:
@@ -826,6 +893,8 @@ def train_stage(mode, parser, args, group, resources):
                         loss, _ = objective(examples[i], tensors)
                         if group.total(not torch.isfinite(loss)):
                             raise ValueError(f"Nonfinite training loss on update {update}")
+                        if evidence:
+                            evidence.supervised(loss, weight / total_weight, examples[i])
                         (loss * (weight / total_weight)).backward()
                 if adaptive:
                     for name in sorted(success):
@@ -849,7 +918,9 @@ def train_stage(mode, parser, args, group, resources):
                     from nanochat.training_routes.parallel import clip_expert_gradients
                     clip_expert_gradients(model, 1.)
                 else:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                    gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                    if evidence:
+                        evidence.before_step(model, gradient_norm, step_lr(update), examples, sampled_splits)
                 candidate = {}
                 if continual:
                     def additional_gate():
@@ -866,6 +937,11 @@ def train_stage(mode, parser, args, group, resources):
                         retention = candidate["best"]
                 else:
                     optimizer.step()
+                if evidence:
+                    evidence.commit()
+                if curriculum:
+                    curriculum.record(agent_draws, evidence.costs, evidence.failures)
+                    curriculum.promote(update, validation_metrics)
                 if model.config.experts and not continual:
                     from nanochat.training_routes.experts import finish_routing
                     routing = finish_routing(model, report=update == 1 or update % 100 == 0)
@@ -873,6 +949,19 @@ def train_stage(mode, parser, args, group, resources):
                         print(json.dumps(dict(update=update, routing=routing)))
                 if exposure is not None:
                     exposure.record(examples, fim=fim is not None, splits=sampled_splits)
+                if controls.timed:
+                    if mode == "rlvr":
+                        # Sampled completion work has no fixed teacher-forced length.
+                        consumed = ops_tokens
+                        targets = metrics["policy_tokens"] * getattr(args, "policy_epochs", 1)
+                    else:
+                        consumed, targets = group.totals((
+                            sum(len(ids) for ex in examples for ids, _ in ex),
+                            sum(y != -100 for ex in examples for _, labels in ex for y in labels),
+                        ))
+                    controls.complete(time.monotonic()-ops_step_start, consumed, targets, ops_samples, ops_flops)
+                elif ops_config:
+                    controls.progress()
                 if policy_budget is not None:
                     # policy_update has already reduced the counters across ranks.
                     # Reuse of a rollout increases update work, never sample count.
@@ -914,7 +1003,9 @@ def train_stage(mode, parser, args, group, resources):
                     last_saved_step = update
                     last_saved_at = time.monotonic()
                 if stopping and update < args.steps:
+                    controls.close()
                     print(json.dumps({"interrupted_at": update}), flush=True)
                     raise SystemExit(130)
+            controls.close()
         finally:
             signals.restore()

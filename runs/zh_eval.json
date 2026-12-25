@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "splits": ["test", "ood"],
+  "seeds": [42, 43, 44],
+  "max_new_tokens": 256,
+  "max_tool_calls": 8,
+  "candidates": 3,
+  "refinements": 1,
+  "jobs": [
+    {"mode": "free", "history": "self"},
+    {"mode": "free", "history": "gold", "tasks": ["memory"]},
+    {"mode": "constrained", "history": "self"},
+    {"mode": "rerank", "history": "self", "tasks": ["reasoning", "reliability"]},
+    {"mode": "verified", "history": "self", "tasks": ["reasoning", "reliability"]},
+    {"mode": "tool", "history": "self", "tasks": ["tool"]}
+  ]
+}

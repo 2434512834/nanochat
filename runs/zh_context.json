@@ -1,0 +1,20 @@
+{
+  "lengths": [2048, 4096, 8192, 12288, 32768, 65536, 131072, 1048576],
+  "devices_gib": {"4060ti": 16, "3090": 24, "a800": 80},
+  "reserve_fraction": 0.15,
+  "extension_rope": "auto",
+  "checks": {
+    "seed": 42,
+    "repeats": 8,
+    "budget": 32,
+    "min_retrieval": 0.75,
+    "min_binding": 0.625,
+    "min_understanding": 0.625,
+    "max_drop": 0.02,
+    "min_full_fraction": 0.25,
+    "extra_tasks": ["multi", "dialogue", "update", "documents", "research"]
+  },
+  "summary_budget": 192,
+  "extension_steps": 100,
+  "replay_fraction": 0.2
+}

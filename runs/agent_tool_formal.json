@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "profile": "a800",
+  "seed": 42,
+  "storage": "disk",
+  "save_every": 20,
+  "stages": [
+    "agent_sft",
+    "agent_kd",
+    "agent_dpo",
+    "agent_rlvr",
+    "agent_evaluation"
+  ],
+  "resources": {
+    "3090": {
+      "device": "cuda",
+      "batch_size": 1,
+      "gradient_accumulation": 8,
+      "sequence_length": 2048,
+      "group_size": 4,
+      "max_steps": 8,
+      "reply_budget": 192,
+      "episode_budget": 1024,
+      "rollout_workers": 1,
+      "prefetch_groups": 0,
+      "max_tool_calls": 8,
+      "max_retries": 1,
+      "precision": "bfloat16",
+      "gradient_checkpointing": "alternate"
+    },
+    "cpu": {
+      "device": "cpu",
+      "batch_size": 1,
+      "gradient_accumulation": 1,
+      "sequence_length": 2048,
+      "group_size": 2,
+      "max_steps": 8,
+      "reply_budget": 64,
+      "episode_budget": 256,
+      "rollout_workers": 1,
+      "prefetch_groups": 0,
+      "max_tool_calls": 8,
+      "max_retries": 1,
+      "precision": "float32",
+      "gradient_checkpointing": "off"
+    },
+    "4060ti": {
+      "device": "cuda",
+      "batch_size": 1,
+      "gradient_accumulation": 4,
+      "sequence_length": 2048,
+      "group_size": 2,
+      "max_steps": 8,
+      "reply_budget": 192,
+      "episode_budget": 1024,
+      "rollout_workers": 1,
+      "prefetch_groups": 0,
+      "max_tool_calls": 8,
+      "max_retries": 1,
+      "precision": "bfloat16",
+      "gradient_checkpointing": "block"
+    },
+    "a800": {
+      "device": "cuda",
+      "batch_size": 1,
+      "gradient_accumulation": 8,
+      "sequence_length": 2048,
+      "group_size": 8,
+      "max_steps": 8,
+      "reply_budget": 192,
+      "episode_budget": 1024,
+      "rollout_workers": 1,
+      "prefetch_groups": 0,
+      "max_tool_calls": 8,
+      "max_retries": 1,
+      "precision": "bfloat16",
+      "gradient_checkpointing": "off"
+    }
+  },
+  "training": {
+    "general_sft": {
+      "steps": 400,
+      "lr": 0.00001,
+      "gate": {
+        "metric": "loss",
+        "op": "max_increase",
+        "value": 0.1
+      }
+    },
+    "agent_sft": {
+      "steps": 300,
+      "lr": 0.00001,
+      "gate": {
+        "metric": "loss",
+        "op": "max_increase",
+        "value": 0.1
+      }
+    },
+    "agent_kd": {
+      "steps": 120,
+      "lr": 0.00001,
+      "gate": {
+        "metric": "loss",
+        "op": "max_increase",
+        "value": 0.1
+      }
+    },
+    "agent_dpo": {
+      "steps": 100,
+      "lr": 0.00001,
+      "gate": {
+        "metric": "preference_accuracy",
+        "op": "min",
+        "value": 0.51
+      },
+      "beta": 0.1
+    },
+    "agent_rlvr": {
+      "steps": 64,
+      "lr": 0.000001,
+      "gate": {
+        "metric": "verified_accuracy",
+        "op": "min",
+        "value": 0.25
+      },
+      "temperature": 0.8,
+      "kl_coef": 0.02,
+      "kl_target": 0.05,
+      "dynamic_retries": 2,
+      "reward_config": {
+        "progress_weight": 0
+      },
+      "curriculum": "runs/agent_curriculum.json"
+    },
+    "mixed_alignment": {
+      "steps": 120,
+      "lr": 0.00001,
+      "gate": {
+        "metric": "loss",
+        "op": "max_increase",
+        "value": 0.1
+      },
+      "token_weights": {
+        "train": 20,
+        "general": 80
+      }
+    }
+  }
+}

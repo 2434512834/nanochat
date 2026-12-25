@@ -246,6 +246,8 @@ def check_inputs(spec, *, check_parquet=True):
     if "capabilities" in spec:
         cases.extend(training_cycle.capabilities.validate(spec["capabilities"]))
     columns = (("base", "text"), ("dialogue", "turns")) if check_parquet else ()
+    if any("local_recipe" in stage for stage in spec.get("stages", [])):
+        columns = columns[:1]
     for name, column in columns:
         for split in ("train", "val"):
             directory = Path("data") / name / split
@@ -365,7 +367,10 @@ def main(argv=None):
                         help="A100/A800 architecture. plain uses GQA-4, SwiGLU and standard residuals")
     parser.add_argument("--base-microbatch", type=int, help="BASE sequences per device at fixed global tokens")
     parser.add_argument("--base-context", type=int, help="BASE training window, requires an exactly divisible batch")
-    parser.add_argument("--sft-local-recipe", type=Path, help="Frozen local-sft-v1 file for exactly one SFT epoch")
+    parser.add_argument("--sft-local-recipe", "--sft-sampling-recipe", type=Path,
+                        help="Frozen local-sft-v1 file for exactly one SFT epoch")
+    parser.add_argument("--training-ops", type=Path, help="Offline admission, monitoring and budget JSON")
+    parser.add_argument("--resume", action="store_true", help="Require the existing frozen plan with --run")
     parser.add_argument("--conditional-embedding", action="store_true",
                         help="Enable four-level compression embeddings in the local SFT epoch")
     parser.add_argument("--sft-microbatch", type=int, help="SFT sequences per device at fixed global tokens")
@@ -397,6 +402,7 @@ def main(argv=None):
     action.add_argument("--plan", action="store_true", help="Print resolved plan without loading data or using CUDA")
     action.add_argument("--dry-run", action="store_true", help="Resolve budgets and admission without loading data or training")
     action.add_argument("--check", action="store_true", help="Check plan and local data only (default)")
+    action.add_argument("--preflight", action="store_true", help="Stage or reuse data, check formal admission and exit")
     action.add_argument("--stage-data", action="store_true",
                         help="Build or verify the disjoint Parquet view without training")
     action.add_argument("--run", action="store_true", help="Check GPU and inputs, then run the training cycle")
@@ -408,16 +414,46 @@ def main(argv=None):
         parser.error("Shared plans, backbone and microbatch overrides require A100 or A800")
     if options.teacher_steps is not None and (options.teacher_steps < 1 or options.distill or options.no_teacher):
         parser.error("--teacher-steps requires a Qwen4 teacher and a positive count")
-    if options.exact_view and not (options.stage_data or options.run):
-        parser.error("--exact-view requires --stage-data or --run")
+    if options.exact_view and not (options.stage_data or options.run or options.preflight):
+        parser.error("--exact-view requires --stage-data, --preflight or --run")
+    if options.resume and not options.run:
+        parser.error("--resume requires --run")
     if options.prepare and not options.run:
         parser.error("--prepare writes staged data and requires --run")
     for steps in (options.base_steps, options.mid_steps, options.sft_steps):
         if steps is not None and (options.family not in EXPERIMENTS or steps < 1):
             parser.error("Step overrides require an RTX experiment and positive values")
+    admission = options.preflight or (options.run and options.training_ops is not None)
+    missing = []
     try:
-        gpu = choose_device(options.family, options.gpu_model, live=options.run)
+        config = None
+        if options.training_ops or options.preflight:
+            from nanochat.training_ops.runtime import read_config
+            from nanochat.training_ops.admission import offline
+            config = read_config(options.training_ops) if options.training_ops else {}
+            offline(config)
+            if config.get("experiment", {}).get("fixture", False):
+                raise ValueError("Test fixtures cannot enter a formal training cycle")
+            if "max_domain_drop" in config.get("evaluation", {}):
+                if options.max_domain_drop is not None:
+                    raise ValueError("Duplicate max_domain_drop")
+                options.max_domain_drop = config["evaluation"]["max_domain_drop"]
+            configured = config.get("sft", {}).get("recipe")
+            if configured:
+                if options.sft_local_recipe is not None:
+                    raise ValueError("Supply the SFT recipe once, in the JSON or on the command line")
+                options.sft_local_recipe = Path(configured)
+        gpu = choose_device(options.family, options.gpu_model, live=options.run and not admission)
         spec = build_plan(options, gpu)
+        if config is not None:
+            spec["training_ops"] = config
+            from nanochat.training_ops.admission import bind_mid_sources
+            bind_mid_sources(spec["mid_training"], config.get("data_sources", {}))
+        root = Path(spec["run_dir"]).resolve()
+        if options.resume and not (root / "plan.json").is_file():
+            raise ValueError(f"No frozen cycle to resume in {root}")
+        if admission and options.run and not options.resume and (root / "plan.json").exists():
+            raise ValueError("Existing run. Supply --resume to continue the same plan")
         if options.dry_run:
             from scripts.mid_train import budget_summary
             print(json.dumps(budget_summary(spec), indent=2, allow_nan=False))
@@ -425,23 +461,56 @@ def main(argv=None):
         if options.plan:
             print(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False))
             return
-        if options.run and options.family not in EXPERIMENTS and not (Path(spec["run_dir"]) / "plan.json").exists():
+        if options.run and not admission and options.family not in EXPERIMENTS and not (root / "plan.json").exists():
             from scripts.mid_train import require_budget
             require_budget(spec)
         if options.prepare:
             from scripts.prepare_formal_data import prepare
             prepare(Path("data"), *options.prepare)
+        if admission:
+            from nanochat.training_ops.admission import missing_assets
+            missing = missing_assets(spec)
+            if missing:
+                raise ValueError(f"Missing {len(missing)} local training assets")
         cases = check_inputs(spec)
-        if options.run or options.stage_data:
+        if options.run or options.stage_data or options.preflight:
             from scripts.text_inventory import bind_view, prepare_view
+            view_options = {}
+            if any("local_recipe" in s for s in spec["stages"]):
+                old = root / "plan.json"
+                if not old.exists() or parse_training_row(old.read_bytes()).get("parquet_view", {}).get(
+                        "identity", {}).get("base_only"):
+                    view_options["base_only"] = True
             if options.exact_view:
                 from scripts.prepare_exact_view import prepare_exact_view
-                view, manifest = prepare_exact_view(Path("data"), Path("outputs/text_data_exact"), cases)
+                view, manifest = prepare_exact_view(Path("data"), Path("outputs/text_data_exact"), cases, **view_options)
             else:
-                view, manifest = prepare_view(Path("data"), Path("outputs/text_data"), cases)
+                view, manifest = prepare_view(Path("data"), Path("outputs/text_data"), cases, **view_options)
             bind_view(spec, view, manifest)
-            print(f"Verified {view} | {json.dumps(manifest['stats'])}", flush=True)
-    except (ValueError, OSError, KeyError) as exc:
+            if not admission:
+                print(f"Verified {view} | {json.dumps(manifest['stats'])}", flush=True)
+        if admission:
+            from nanochat.training_ops.admission import preflight
+            report = preflight(spec, device_check=lambda: choose_device(options.family, options.gpu_model, live=True))
+            print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), flush=True)
+            if report["status"] not in ("READY", "READY_WITH_WARNINGS"):
+                raise SystemExit(2)
+            if options.preflight:
+                return
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError, ImportError, OverflowError) as exc:
+        if admission:
+            reasons = [f"{type(exc).__name__}: {exc}"]
+            if "spec" in locals() and "mid_training" in spec:
+                from scripts.mid_train import budget_summary
+                try:
+                    if error := budget_summary(spec).get("mid_budget_error"):
+                        reasons.append(error)
+                except (ValueError, KeyError, TypeError) as problem:
+                    reasons.append(str(problem))
+            reasons.extend(f"{r['stage']}: {r['path']}" for r in missing)
+            print(json.dumps(dict(status="BLOCKED", blockers=reasons, training_executed=False,
+                                  missing_assets=missing), ensure_ascii=False))
+            raise SystemExit(2) from exc
         parser.error(str(exc))
     chain = []
     for s in spec["stages"]:
@@ -460,7 +529,13 @@ def main(argv=None):
     previous = {key: os.environ.get(key) for key in keys}
     try:
         os.environ.update(dict.fromkeys(keys, "sdpa"))
-        training_cycle.run_cycle(spec, run_pipeline, evaluate_dev, GateRejected)
+        if admission:
+            from nanochat.training_ops.experiments import finish_reports
+            training_cycle.run_cycle(spec, run_pipeline, evaluate_dev, GateRejected, admission=report,
+                                     launch_args=argv)
+            finish_reports(root, config)
+        else:
+            training_cycle.run_cycle(spec, run_pipeline, evaluate_dev, GateRejected)
     finally:
         for key, value in previous.items():
             if value is None:

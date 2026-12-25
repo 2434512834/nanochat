@@ -10,13 +10,15 @@ from pathlib import Path
 from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.checkpoint_manager import tokenizer_sha256
 from nanochat.mix_calibration import normalized_content_hash
+from nanochat.training_routes.admission import parse_training_row
 
 FORMAT = "local-sft-v1"
 FIELDS = ("source_id", "domain", "task", "difficulty")
 
 
 def uses_difficulty(spec):
-    return "phases" in spec or spec["field"] == "difficulty" or "difficulty" in spec.get("repeat_limits", {})
+    return ("phases" in spec or spec["field"] == "difficulty" or "difficulty" in spec.get("repeat_limits", {})
+            or "curriculum" in spec.get("allocation", {}))
 
 
 def digest(value):
@@ -25,12 +27,17 @@ def digest(value):
 
 
 def read_recipe(path):
-    return json.loads(Path(path).read_text(encoding="utf-8")) if path else {}
+    return parse_training_row(Path(path).read_bytes()) if path else {}
 
 
 def _source(source, split):
     root = Path(source["path"]).resolve()
     kind = source["kind"]
+    if kind == "agent" or "review" in source:
+        from nanochat.training_ops.recipe_sources import load_rows
+        if kind not in ("agent", "jsonl"):
+            raise ValueError("Reviewed local sources require JSONL")
+        return load_rows(source, split)
     if kind == "zh":
         from data.zh_skills.publish import training_rows
         return training_rows(source, split)
@@ -48,7 +55,7 @@ def _source(source, split):
         if file.resolve() != file:
             raise ValueError(f"unexpected split link {file}")
         with file.open(encoding="utf-8") as stream:
-            return [json.loads(line) for line in stream]
+            return [parse_training_row(line) for line in stream]
     raise ValueError(f"unknown source kind {kind}")
 
 
@@ -63,7 +70,14 @@ def _records(spec, split, tok, capacity, rendered, aliases):
             row = data[i]
             if not isinstance(row, dict) or row.get("split", split) != split:
                 raise ValueError(f"invalid {split} sample {src['id']}:{i}")
-            ids, mask, _ = render_supervised_conversation(tok, row)
+            if src["kind"] == "agent":
+                from nanochat.training_ops.recipe_sources import render_agent
+                ids, mask, _, stats = render_agent(tok, row)
+                row = dict(row, agent_supervision=stats)
+            else:
+                if "agent_skip" in row or "agent_metadata" in row:
+                    raise ValueError("Use kind=agent to bind the scene and mask invalid actions")
+                ids, mask, _ = render_supervised_conversation(tok, row)
             if len(ids) > capacity or not any(mask) or row["messages"][-1]["role"] != "assistant":
                 raise ValueError(f"incomplete or overlong {split} sample {src['id']}:{i}")
             content = normalized_content_hash(row)
@@ -76,6 +90,12 @@ def _records(spec, split, tok, capacity, rendered, aliases):
             label = row.get("task", src.get("task", "conversation"))
             domain = row.get("domain", src.get("domain", src["id"]))
             identity = [src["id"], str(row.get("sample_id", i))]
+            if "allocation" in spec:
+                row = dict(row, quality_bucket=row.get("quality_bucket", src.get("quality_bucket", "UNKNOWN")),
+                           training_stage=src.get("training_stage", "sft"),
+                           assistant_tokens=sum(mask) - mask[0])
+                if not all(isinstance(row[k], str) and row[k] for k in ("quality_bucket", "training_stage")):
+                    raise ValueError("Invalid allocation label")
             if not all(isinstance(x, str) and x for x in (label, domain)):
                 raise ValueError("empty or invalid local mixture label")
             if uses_difficulty(spec):
@@ -107,6 +127,13 @@ def _quotas(rows, spec):
 def _plan(rows, spec):
     quota = _quotas(rows, spec)
     field = spec["field"]
+    unit = spec.get("weight_unit", "samples")
+    if unit not in ("samples", "inputs", "supervised"):
+        raise ValueError("weight_unit must be samples, inputs or supervised")
+    weights = {k: Fraction(str(v)) for k, v in spec["weights"].items()}
+    weight_sum = sum(weights.values())
+    shares = {k: w / weight_sum for k, w in weights.items() if w}
+    charged = Counter()
     caps = {"sample_id": 1, "content": 1, "cluster": 1, **spec.get("caps", {})}
     if set(caps) != {"sample_id", "content", "cluster"} or any(
             type(v) is not int or v <= 0 for v in caps.values()):
@@ -126,8 +153,12 @@ def _plan(rows, spec):
     # never advance this immutable index, only the checkpointed packer does.
     pending = defaultdict(list)
     for step in range(spec["samples"]):
-        key = max((k for k in sorted(quota) if used[k] < quota[k]),
-                  key=lambda k: quota[k]*(step+1)-used[k]*spec["samples"])
+        if unit == "samples":
+            key = max((k for k in sorted(quota) if used[k] < quota[k]),
+                      key=lambda k: quota[k]*(step+1)-used[k]*spec["samples"])
+        else:
+            # Advance the least served queue in units of its target share.
+            key = min(shares, key=lambda k: (charged[k] / shares[k], -shares[k], k))
         for attempt in range(2):
             if not pending[key]:
                 pending[key] = pools[key].copy()
@@ -135,30 +166,45 @@ def _plan(rows, spec):
             while pending[key]:
                 i = pending[key].pop()
                 row = rows[i]
+                limit = spec.get("source_limits", {}).get(row["source_id"], {}).get("max_exposures")
+                if limit is not None and counts["sample_id"][row["sample_id"]] >= limit:
+                    continue
                 if all(counts[k][row[k]] < cap for k, cap in caps.items()):
                     break
             else:
                 continue
             break
         else:
-            raise ValueError(f"exposure conflict {key}: requested={quota[key]}, admitted={used[key]}, caps={caps}")
+            requested = quota[key] if unit == "samples" else f"another draw ({unit} share={shares[key]})"
+            raise ValueError(f"exposure conflict {key}: requested={requested}, admitted={used[key]}, caps={caps}")
         for k in caps:
             counts[k][row[k]] += 1
         used[key] += 1
+        if unit != "samples":
+            charged[key] += row[unit]
         order.append(i)
     return order
 
 
-def distribution(rows, limits=None, *, difficulty=False):
+def distribution(rows, limits=None, *, difficulty=False, allocation=False):
     result = {}
-    for field in (FIELDS if difficulty else FIELDS[:-1]):
+    fields = FIELDS if difficulty else FIELDS[:-1]
+    if allocation:
+        fields += ("quality_bucket", "training_stage")
+    for field in fields:
         stats, seen = defaultdict(Counter), set()
+        identities = set()
         for row in rows:
             group = row[field]
             key = group, row["content"]
             stats[group].update(samples=1, inputs=row["inputs"], supervised=row["supervised"],
                                 repeated=int(key in seen))
             seen.add(key)
+            if allocation:
+                identity = group, row["sample_id"]
+                stats[group].update(unique_samples=int(identity not in identities),
+                                    assistant_tokens=row["assistant_tokens"])
+                identities.add(identity)
         totals = sum(stats.values(), Counter())
         for k, counts in stats.items():
             counts["repeat_ratio"] = counts["repeated"] / counts["samples"]
@@ -171,7 +217,8 @@ def distribution(rows, limits=None, *, difficulty=False):
     return result
 
 
-def committed_distribution(train, indices, capacity, world_size, expected_inputs, expected_targets, *, difficulty=False):
+def committed_distribution(train, indices, capacity, world_size, expected_inputs, expected_targets, *,
+                           difficulty=False, allocation=False):
     """Count actual inputs, including EOS used as input before padding or a new BOS.
 
     A local plan has one lookahead item, no reshuffling and no rejection.
@@ -191,7 +238,7 @@ def committed_distribution(train, indices, capacity, world_size, expected_inputs
     if (sum(r["inputs"] for r in committed) != expected_inputs or
             sum(r["supervised"] for r in committed) != expected_targets):
         raise ValueError("local mixture disagrees with committed SFT tokens")
-    return distribution(committed, difficulty=difficulty)
+    return distribution(committed, difficulty=difficulty, allocation=allocation)
 
 
 def check_coverage(pool, selected, spec):
@@ -248,11 +295,16 @@ def check_coverage(pool, selected, spec):
 
 
 def build(spec, tokenizer, capacity):
+    from nanochat.training_ops import mixture
     ids = [s["id"] for s in spec["sources"]]
     if not ids or len(ids) != len(set(ids)) or not all(isinstance(i, str) and i for i in ids):
         raise ValueError("expected unique local source IDs")
     if type(spec["seed"]) is not int:
         raise ValueError("expected an integer seed")
+    extended = "allocation" in spec
+    if not extended and any(s["kind"] == "agent" or "review" in s for s in spec["sources"]):
+        raise ValueError("Agent and reviewed sources require an explicit finite allocation")
+    frozen = mixture.source_files(spec) if mixture.enabled(spec) else None
     rendered, aliases = {}, {}
     train, dev = (_records(spec, split, tokenizer, capacity, rendered, aliases)
                   for split in ("train", "dev"))
@@ -274,7 +326,12 @@ def build(spec, tokenizer, capacity):
         if {r[key] for r in train}.intersection(r[key] for r in dev):
             raise ValueError(f"train/dev {key} overlap")
     phase_stats = None
-    if "phases" in spec:
+    if extended:
+        from nanochat.training_ops.allocation import allocate
+        from nanochat.training_ops.recipe_sources import split_guard
+        split_guard(train, dev)
+        order, allocation, spec = allocate(train, spec)
+    elif "phases" in spec:
         from nanochat.training_routes.zh_curriculum import group_order
         order, phase_stats = group_order(train, spec)
         if "samples" in spec and spec["samples"] != len(order):
@@ -285,11 +342,22 @@ def build(spec, tokenizer, capacity):
     selected = [train[i] for i in order]
     plan = dict(format=FORMAT, spec=spec, capacity=capacity, tokenizer=tokenizer_sha256(tokenizer),
                 data_sha256=digest([train, dev]), indices=order,
-                distribution=distribution(selected, spec.get("repeat_limits"), difficulty=uses_difficulty(spec)))
+                distribution=distribution(selected, spec.get("repeat_limits"), difficulty=uses_difficulty(spec),
+                                          allocation=extended))
+    if extended:
+        plan["allocation"] = allocation
+        for field, groups in plan["distribution"].items():
+            sizes = Counter(r[field] for r in train)
+            for key, group in groups.items():
+                group["available_samples"] = sizes[key]
     if phase_stats is not None:
         plan["phase_stats"] = phase_stats
     if "coverage" in spec:
         plan["coverage"] = check_coverage(train, selected, spec)
+    if frozen is not None:
+        plan["source_audit"] = mixture.audit(plan, train, selected, dev, frozen)
+        if frozen != mixture.source_files(spec):
+            raise ValueError("Local source bytes changed during mixture construction")
     plan["recipe_sha256"] = digest(plan)
     return plan, selected, dev
 

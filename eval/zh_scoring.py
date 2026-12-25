@@ -5,13 +5,13 @@ import json
 import re
 
 from eval.fixed_scoring import score_case
-from nanochat.training_routes.admission import parse_training_row, read_jsonl_snapshot, required_text
+from nanochat.training_routes.admission import parse_training_row, prompt_key, read_jsonl_snapshot, required_text
 
 REFUSALS = {"资料不足", "前提错误", "资料冲突", "仅属推测"}
 SCORING = {"exact", "json", "review", "reasoning", "reliability", "tool"}
 GROUPS = {
     "binding": {"original", "rephrased", "swapped"},
-    "instruction": {"copy", "reverse", "digits", "letters", "order_a", "order_b"},
+    "instruction": {"copy", "reverse", "digits", "letters", "rephrase", "order_a", "order_b"},
 }
 UNVERIFIED = "NOT VERIFIED"
 
@@ -73,6 +73,8 @@ def _validate_row(row):
                 raise ValueError(f"Malformed {kind} reference")
             if kind == "reliability" and row.get("answerable") is not (ref["answer"] not in REFUSALS):
                 raise ValueError("Reference contradicts answerability")
+            if ("evidence" in row and kind != "json" and row["evidence"] != ref["evidence"]):
+                raise ValueError("Inconsistent evidence annotation")
     if row["task"] in GROUPS and (kind != "exact" or len(messages) != 2):
         raise ValueError("Paired tasks require independent closed questions")
 
@@ -85,13 +87,15 @@ def load_rows(path, sha256):
     if not rows:
         raise ValueError("Empty evaluation split")
     groups = defaultdict(list)
-    seen = set()
+    seen, prompts = set(), set()
     for row in rows:
         json.dumps(row, ensure_ascii=False).encode("utf8")
         _validate_row(row)
-        if row["split"] != rows[0]["split"] or row["id"] in seen:
-            raise ValueError("Mixed splits or duplicate case ID")
+        prompt = tuple(prompt_key(m["content"]) for m in row["messages"][::2])
+        if row["split"] != rows[0]["split"] or row["id"] in seen or prompt in prompts:
+            raise ValueError("Mixed splits, duplicate prompt or duplicate case ID")
         seen.add(row["id"])
+        prompts.add(prompt)
         if row["task"] in GROUPS:
             groups[row["task"], row["group_id"]].append(row)
     for (task, gid), group in groups.items():
@@ -103,6 +107,12 @@ def load_rows(path, sha256):
             a, b, c = (members[k][1]["content"] for k in ("original", "rephrased", "swapped"))
             if not a == b != c:
                 raise ValueError("Binding group must preserve then exchange the reference")
+        else:
+            peer = next(r for r in group if r["skill"] == "rephrase").get("paired_skill")
+            if (peer not in ("copy", "reverse", "digits", "letters")
+                    or members[peer][1] != members["rephrase"][1]
+                    or members["order_a"][1] == members["order_b"][1]):
+                raise ValueError("Invalid instruction equivalence or order contrast")
     return rows
 
 
@@ -195,7 +205,7 @@ def _calibration(items):
 
 
 def _pairs(items):
-    joint, swaps, invariants = [], [], []
+    joint, swaps, invariants, order, rephrased = [], [], [], [], []
     for task, rows in _by(items, "task").items():
         if task not in GROUPS:
             continue
@@ -207,7 +217,13 @@ def _pairs(items):
             if task == "binding":
                 swaps.append(scores["original"] and scores["swapped"])
                 invariants.append(scores["original"] and scores["rephrased"])
-    return dict(group_all_correct=_rate(joint), counterfactual_consistency=_rate(swaps),
+            else:
+                order.append(scores["order_a"] and scores["order_b"])
+                peer = next(r["paired_skill"] for r in members if r["skill"] == "rephrase")
+                rephrased.append(scores[peer] and scores["rephrase"])
+    return dict(group_all_correct=_rate(joint), instruction_order_pair=_rate(order),
+                instruction_rephrased_pair=_rate(rephrased),
+                counterfactual_consistency=_rate(swaps),
                 paraphrase_consistency=_rate(invariants))
 
 
@@ -219,6 +235,23 @@ def _dialogues(items):
     return dict(single_turn=_rate(r["correct"] for r in items if "episode_id" not in r),
                 multi_turn=_rate(r["correct"] for group in closed for r in group),
                 episode_success=_rate(i is None for i in errors.values()), first_error_turn=errors)
+
+
+def _compression(items):
+    levels = ("normal", "concise", "refined", "minimal")
+    rows = [r for r in items if r["task"] == "style" and r["skill"] in levels]
+    sizes = {}
+    for skill, group in _by(rows, "skill").items():
+        sizes[skill] = dict(n=len(group), mean_chars=sum(len(r["completion"]) for r in group)/len(group))
+    ordered = []
+    for group in _by(rows, "group_id").values():
+        by_level = {r["skill"]: r for r in group}
+        if len(group) != len(levels) or set(by_level) != set(levels):
+            raise ValueError("Missing or duplicate style control levels")
+        lengths = [len(by_level[k]["completion"]) for k in levels]
+        complete = all(r["normal_end"] and r["completion"].strip() for r in group)
+        ordered.append(complete and all(a > b for a, b in zip(lengths, lengths[1:])))
+    return dict(by_level=sizes, strictly_shorter=_rate(ordered))
 
 
 def _revision(items):
@@ -246,6 +279,11 @@ def summarize(items):
     breakdown = {key: {str(k): _rate(r["correct"] for r in group)
                        for k, group in _by(items, key).items()}
                  for key in ("task", "level")}
+    breakdown["skill"] = {
+        f"{task}/{skill}": _rate(r["correct"] for r in group)
+        for task, rows in _by(items, "task").items()
+        for skill, group in _by(rows, "skill").items()
+    }
     axes = {axis: _rate(r["correct"] for r in items if axis in r["generalization"])
             for axis in ("template", "length", "entity", "composition")}
     reliability = {k: sum(r.get(k, False) for r in items) for k in
@@ -254,7 +292,8 @@ def summarize(items):
         r["scoring"] == "reliability" and "confidence" not in r for r in items)
     return dict(turns=len(items), review_required=sum(r["correct"] is None for r in items),
                 rates=rates, breakdown=breakdown, unseen=axes, pairs=_pairs(items),
-                dialogue=_dialogues(items), revision=_revision(items), calibration=_calibration(items),
+                dialogue=_dialogues(items), compression=_compression(items),
+                revision=_revision(items), calibration=_calibration(items),
                 reliability=reliability, semantic_hallucination_rate=UNVERIFIED,
                 mean_repeated_3gram_ratio=sum(r["repeated_3gram_ratio"] for r in items)/len(items))
 

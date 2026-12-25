@@ -46,10 +46,10 @@
 |10 专家并行|native 的 expert_parallel 可等于 data_parallel，沿用既有全组专家路由、私有矩阵和权重合并。该维复用数据组，不能相乘。需配置可整除的专家数，关闭采样和 CORE。|
 |11 激活重算|recompute 映射既有 off、block、alternate、mlp。FSDP2 只接入 off。|
 |12 通信重叠|DDP 在最后微批反向按 bucket_cap_mb 发起归约，native 复用异步分片归约与收集，FSDP2 的矩阵换组采用同步 All-to-All。实际重叠比例待 profiler 测量。|
-|13 分布式检查点|distributed_checkpoint 必须为 true。沿用现有原子发布、模型和优化器摘要、各 rank RNG 与游标，保存并行契约及启动 ID。FSDP2 逐张量还原权重，兼容原模型读取格式。没有迁移到 PyTorch DCP。|
+|13 分布式检查点|distributed_checkpoint 必须为 true。在线沿用现有原子发布、模型和优化器摘要、各 rank RNG 与游标，保存并行契约及启动 ID。FSDP2 逐张量还原权重。新增独立 PyTorch DCP 全状态归档和还原入口，见下文。|
 |14 多节点|scripts.distributed_train 使用固定节点 torchrun，校验 LOCAL_WORLD_SIZE、参数摘要和所有节点读写同一目录的能力。仅限相互信任的节点与共享文件系统。|
-|15 弹性故障恢复|默认重启次数为零。可指定固定拓扑有限次重启，需周期存档和唯一 rendezvous ID。只选择已发布、完整、同一次启动的状态。无完整存档或已存在预算上限时拒绝自动重启。|
-|16 跨世界大小恢复|拒绝更改拓扑。尚未实现跨 world size 的完整优化器、packer 和 RNG 重排，不能承诺精确恢复。|
+|15 弹性故障恢复|默认重启次数为零。可指定固定拓扑有限次重启，需周期存档和唯一 rendezvous ID。只选择已发布、完整、同一次启动的状态。无完整存档、命令行或恢复的训练活动已存在预算上限时拒绝自动重启。并行契约额外绑定 NANOCHAT_STRICT_REPLAY，防止重启时静默更换确定性模式。|
+|16 跨世界大小恢复|DCP 允许归档与还原的 I/O 进程数变化。训练拓扑保持原状，尚未实现跨训练 world size 的完整优化器、packer 和 RNG 重排。|
 |17 数据顺序|沿用按 rank 的装包游标、种子、数据指纹和监督计数。校验启动参数和检查点身份。缺少独立的跨拓扑顺序协调器。|
 |18 监控|记录 parallel_admission、parallel_memory、启动次数、逐 rank 可用及峰值显存。FSDP2 采样监控读取本地真实存储，全张量审计按需恢复完整矩阵。|
 |19 异常传播|复用已有加载器和优化器集体检查。DDP/FSDP2 通信中异常直接上抛，由 torchrun 结束同组进程，避免错误路径另入不同 collective。仍须注错验收超时行为。|
@@ -97,3 +97,28 @@ NANOCHAT_STRICT_REPLAY=1 python -m scripts.distributed_train --parallel-config p
 ```
 
 真实恢复需保持原定 4 步日程，在另一独立实验的第 2 步完整发布后协作停止，再以相同配置和 --resume-from-step=2 重启。逐 rank 对照模型、梯度、优化器、学习率、训练计数、RNG、全局数据指纹和 packer。复现缺片、坏摘要、共享目录不可见、错误启动 ID、错误拓扑及中途进程退出，检查失败是否有界、原检查点能否继续使用。不得从探针、脚本存在或单卡数据推断任何多卡验收结论。
+
+## 独立 DCP 归档开发前记录
+
+沿用本页基线与九类风险清单，追加范围仅限分布式专用模块、独立命令与本页。原 BASE 的 save_checkpoint 发布模型、逐 rank 优化器、meta 及 tokenizers 快照。恢复由 _verify_candidate_checkpoint 检查清单、内容及恢复字段，再由 BASE 加载各 rank 状态与外部数据。新增入口计划在已完整发布且停止写入的目录之外使用 PyTorch [DCP save](https://github.com/pytorch/pytorch/blob/v2.9.1/torch/distributed/checkpoint/state_dict_saver.py)、[DCP load](https://github.com/pytorch/pytorch/blob/v2.9.1/torch/distributed/checkpoint/state_dict_loader.py) 和 [DTensor.from_local](https://github.com/pytorch/pytorch/blob/v2.9.1/torch/distributed/tensor/_api.py) 分片归档原始文件，保持完整矩阵 owner 和各 rank 的随机数与数据顺序。新风险包括归档时发生并发修改、混淆 I/O 组和训练组、错误分片拼接、预算账本回退及不可信反序列化。未来验收需覆盖不同归档并发度、逐文件字节校验、破损或缺片、目录冲突、中断发布及同训练拓扑的真实恢复。本轮仍禁止运行任何分布式验证。
+
+### DCP 交付边界与运行方式
+
+[scripts.distributed_checkpoint](../../scripts/distributed_checkpoint.py) 以 CPU/Gloo 工作者调用 [archive.transfer](../../nanochat/distributed/archive.py)。该命令独立运行，不改变 BASE 在线写入格式，不自动启动训练，也不依赖训练时的设备数量。
+
+- pack 校验一个指定步的已发布 BASE 恢复边界。模型文件、原始优化器分片、元数据、分词器快照及存在预算时的账本按文件逐段归档。原始元数据完整保留学习率日程、训练状态、逐 rank RNG 和装包游标，FP16 要求已有 GradScaler。源目录必须停止写入。
+- 每个文件按最多 128 MiB 的全局窗口划分。各 rank 只读本地范围，按一维字节 DTensor 组织 DCP 的存储和重新分片。小尾段补零只发生在归档内部，恢复时按原始长度写回。归档在发布前逐段读回，分别保存原始文件和 DCP 对象的大小与 SHA-256。由于有读回、重复摘要和多次同步，不能将其当作降低在线存档时延的证据。
+- restore 先核对独立保存的清单摘要、PyTorch 版本、文件集合和所有 DCP 内容摘要，再由 DCP 加载并分段写入新文件。后续重新进入原生恢复检查并比较所有文件摘要。DCP 元数据可能使用 pickle，务必使用受信任且不可并发修改的共享存储。清单摘要须来自可信记录，不能用不可信目录中现场算出的值代替。
+- 两种操作都要求目标的父目录已存在、目标目录尚不存在，且输出在输入树外。以源文件总量加上 512 MiB 和 5% 两者中的较大者作剩余空间预检。实际还受 DCP 元数据、并发写入和配额影响。原件、归档和还原副本共存需要分别预留空间。只支持提供 renameat2 且可原子拒绝覆盖的 Linux 文件系统。失败暂存目录保留排障，不会自动替换、清理已有检查点。
+- 原始恢复文件携带完整 Muon 动量和 AdamW 状态，I/O 组只重排字节。禁止通过修改训练 rank 数来解释原优化器文件。当前不导出独立曝光数据库、continual 外部状态，遇到相应配置会拒绝。不会打包训练数据、仓库依赖、其他历史步、跨步标签或整套运行日志。必须另行保留相同数据与环境。恢复旧预算快照前需对账归档以来的额外用量，不能利用历史账本重置消费。
+
+以下命令留待批准后运行，尚未执行。示例用两个 I/O 进程打包、三个进程还原。将 pack 输出的 inventory_sha256 单独保存后填入 SHA。目标路径必须是全新的隔离目录。
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m scripts.distributed_checkpoint pack \
+  --source "$SOURCE" --step "$STEP" --output "$ARCHIVE"
+torchrun --standalone --nproc-per-node=3 -m scripts.distributed_checkpoint restore \
+  --source "$ARCHIVE" --inventory-sha256 "$SHA" --output "$RESTORED"
+```
+
+继续训练必须另行授权。恢复时将 RESTORED 指向隔离 BASE 根目录下与原标签对应的 base_checkpoints 子目录，匹配原训练数据、启动参数和训练拓扑，通过 --resume-from-step 读取指定步。未来验收应分别覆盖普通 DP、DDP、稠密 FSDP2、EP 的原生恢复，测试 1→2、2→3、3→1 的 I/O 数量变化、文件尾部不足分片、目标已存在、缺少优化器、版本不符和伪造摘要。即使所有字节一致，仍需独立进程完成相同拓扑的 4 步与 2+2 逐位对照。

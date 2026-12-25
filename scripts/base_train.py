@@ -108,6 +108,8 @@ print_banner()
 parser = base_parser()
 parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
 args = parser.parse_args()
+from nanochat.training_ops.runtime import Controls, operations, activation_sampling
+ops_config = operations()
 parallel_path = vars(args).pop("parallel_config")
 parallel_config = None
 if parallel_path is not None:
@@ -318,6 +320,11 @@ on_compile_end(compile_timer.stop)
 # -----------------------------------------------------------------------------
 # Resolve the tokenizer before constructing the model or restoring training state.
 base_dir = get_base_dir()
+if ops_config:
+    from nanochat.training_ops.runtime import install_failure_recorder
+    install_failure_recorder(base_dir, "base", ddp_rank, micro_batch=args.device_batch_size,
+                             sequence_len=args.max_seq_len, global_batch_tokens=max(args.total_batch_size, 0),
+                             world_size=ddp_world_size)
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 if parallel_config is not None:
@@ -970,6 +977,10 @@ except ValueError as error:
 user_config["gpu_optimization"] = gpu_report
 print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
 graph_reason = gpu_report["graph_blocker"]
+if parallel_config is not None and ops_config.get("monitor", {}).get("enabled"):
+    parser.error("Training health sampling is not supported with --parallel-config")
+if activation_sampling(ops_config) and (not graph_reason or parallel_config is not None):
+    parser.error("Activation sampling requires eager execution with --cuda-graph=off")
 if parallel_config is not None and not graph_reason:
     parser.error("parallel-config requires CUDA Graph to remain disabled")
 print0(f"CUDA Graph: {graph_reason or 'required forward/backward replay after 3 warmups'}")
@@ -983,7 +994,8 @@ if args.compile_graph_model:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
     model = torch.compile(model, dynamic=False, options={"triton.cudagraphs": False})
-elif parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel and not orig_model.config.mx_qat:
+elif (parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
+      and not orig_model.config.mx_qat and not activation_sampling(ops_config)):
     model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
@@ -1391,7 +1403,9 @@ if master_process:
             checkpoint_dir, "base", source_root=Path(__file__).resolve().parents[1],
             run_id=prior_run_id,
             effective_config={
+                "fixture": ops_config.get("experiment", {}).get("fixture", False),
                 **({"parallel": parallel_config.contract()} if parallel_config is not None else {}),
+                "model_seed": args.model_seed, "matrix_optimizer": args.matrix_optimizer, "lr_phases": args.lr_phases,
                 "device_type": device_type, "world_size": ddp_world_size,
                 "device_batch_size": args.device_batch_size,
                 "total_batch_size": total_batch_size, "max_seq_len": args.max_seq_len,
@@ -1529,6 +1543,10 @@ if audit_tensors:
 if measure_cuda:
     event_start, event_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     fetch_index = DATA_METRIC_NAMES.index("fetch_ns")
+controls = Controls(ops_config, "base", base_dir, ddp_rank, ddp_world_size, device,
+                    process_started, meta_data if resuming else None,
+                    model=orig_model, optimizer=optimizer, step=step, checkpoint_dir=checkpoint_dir)
+health = controls.health
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     signal_stopped, budget_stopped = stop_flags(
@@ -1536,6 +1554,8 @@ while True:
         and not budget_guard.can_start_step(0.0 if last_step else max_observed_step_seconds),
         device=device, distributed=distributed,
     )
+    budget_stopped = budget_stopped or controls.reason is not None
+    signal_stopped = signal_stopped or bool(health and health.stop_requested)
     grid_pause = bool(grid_chunk and not last_step and step - first_step >= grid_chunk)
     save_now = step != last_checkpoint_saved_step and not (signal_stopped and step == first_step) and (
         last_step or grid_pause or budget_stopped or signal_stopped
@@ -1579,6 +1599,7 @@ while True:
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if eval_now:
+        ops_eval_started = time.monotonic() if controls.timed else None
         if args.train_profile_dir:
             synchronize()
             validation_started = time.perf_counter()
@@ -1615,6 +1636,12 @@ while True:
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f} | "
                f"Unique documents: {validation_details['unique_documents']} | "
                f"Scored bytes: {validation_details['scored_bytes']}")
+        controls.timing("validation", ops_eval_started)
+        if health:
+            log_run_event("health_validation", step=step, **health.validation(step, validation_details, final=last_step))
+            if health.stop_requested:
+                signal_stopped, run_status = True, "signal_stopped"
+                save_now = step != last_checkpoint_saved_step
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
             val_improved = True
@@ -1701,6 +1728,7 @@ while True:
             dataloader_states = [replay_state]
         torch_rng_states = gather_checkpoint_rng()
         persist_budget_ledger(run_status, reserve_save=True)
+        ops_save_started = time.monotonic() if controls.timed else None
         if args.train_profile_dir:
             synchronize()
             checkpoint_save_started = time.perf_counter()
@@ -1712,6 +1740,7 @@ while True:
             checkpoint_weights(orig_model), # model parameters
             optimizer.state_dict(), # optimizer state
             { # metadata saved as json
+                **controls.metadata(),
                 **(continual.metadata() if continual else {}),
                 **({"parallel": parallel_config.contract(), "parallel_run_id": os.getenv("TORCHELASTIC_RUN_ID")}
                    if parallel_config is not None else {}),
@@ -1810,6 +1839,7 @@ while True:
             synchronize()
             report_timings(step, {"checkpoint_save": time.perf_counter() - checkpoint_save_started})
         last_checkpoint_saved_step = step
+        controls.timing("checkpoint", ops_save_started)
         last_checkpoint_saved_at = time.monotonic()
         log_run_event("checkpoint", step=step, checkpoint_dir=checkpoint_dir,
                       status=run_status)
@@ -1860,6 +1890,9 @@ while True:
         continue
 
     # -------------------------------------------------------------------------
+    if controls.timed and not controls.reserve(total_batch_size, total_batch_size + ddp_world_size * grad_accum_steps * args.device_batch_size,
+                                               num_flops_per_token, epoch=dataloader_state_dict.get("epoch")):
+        continue
     # single training step
     # evaluate the gradient
     first_step_of_run = step == first_step
@@ -1889,6 +1922,8 @@ while True:
     # every valid target even when document boundaries make counts unequal.
     nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
     lrm = get_lr_multiplier(step)
+    if health:
+        lrm *= health.lr_factor
     muon_momentum = get_muon_momentum(step)
     matrix_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
@@ -1906,6 +1941,8 @@ while True:
     probe_due = args.residual_gate_probe_every and (step + 1) % args.residual_gate_probe_every == 0
     gate_stats = None
     for attempt in range(max_window_retries + 1):
+        if health:
+            health.begin(step + 1)
         if attempt:
             # The state replays the first unconsumed batch of this window. This
             # also reconstructs its prefetched successor in the same order.
@@ -1972,7 +2009,8 @@ while True:
                         continue
                     sample = sample_layers and not micro_step and not part
                     with (torch.profiler.record_function("nanochat.train.forward")
-                          if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()):
+                          if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()), (
+                              health.forward() if health else nullcontext()):
                         if graph_step is not None:
                             loss_sum = graph_step(bx, by, nominal_local_targets, docs,
                                                   args.reset_document_positions)
@@ -2075,6 +2113,8 @@ while True:
         update_probe = capture_update_probe(diagnostic_optimizer) if sample_update else None
         if sample_layers:
             layer_monitor.before_step()
+        if health:
+            health.before_step()
         if probe_due:
             gate_updates = (capture_learned_gate_updates(orig_model)
                             if orig_model.config.residual_mode == "learned" else None)
@@ -2200,6 +2240,14 @@ while True:
     if isolate_step:
         synchronize()
     dt = time.perf_counter() - t0
+    if ops_config:
+        controls.complete(dt, total_batch_size, int(valid_targets),
+                          int(reduced_metrics[DATA_METRIC_NAMES.index("documents_packed")]), num_flops_per_token)
+    if health:
+        health_report = health.commit(step + 1, train_loss_f, step_seconds=dt, valid_targets=int(valid_targets),
+                                      fetch_seconds=window_data_metrics.get("fetch_ns", 0) / 1e9)
+        if health_report is not None:
+            log_run_event("health", step=step + 1, **health_report)
     step_compile_seconds = compile_timer.seconds - compile_before_step
     if training_window.record_step(dt, compiled=step_compile_seconds > 0,
                                    input_tokens=total_batch_size, supervised_tokens=valid_targets):
@@ -2460,8 +2508,11 @@ if master_process and os.getenv("NANOCHAT_TRIAL_RESULT") and not grid_pause:
                        checkpoint_saved=bool(save_now or (resuming and step == first_step))), stream, allow_nan=False)
 
 # cleanup
+controls.close()
 wandb_run.finish() # wandb run finish
 if run_recorder is not None:
     run_recorder.close()
 stop_signals.restore()
 compute_cleanup()
+if ops_config and run_status in ("budget_stopped", "signal_stopped"):
+    raise SystemExit(130)

@@ -37,8 +37,8 @@ def _read(path):
     return record
 
 
-def _sources(source):
-    shards = files(source)
+def _sources(source, *, base_only=False):
+    shards = files(source, base_only=base_only)
     for name, split, path in shards:
         if not path.is_relative_to(source / name / split) or path.resolve() != path:
             raise ValueError(f"Require explicit split directories without links: {path}")
@@ -243,7 +243,7 @@ def _build(source, work, temp, shards, excluded, identity):
     return stage, manifest
 
 
-def prepare_exact_view(source, cache, cases):
+def prepare_exact_view(source, cache, cases, *, base_only=False):
     """Return a directory and manifest compatible with scripts.text_inventory.bind_view."""
     source, cache = Path(source).resolve(), Path(cache).resolve()
     if cache.is_relative_to(source) or source.is_relative_to(cache):
@@ -254,10 +254,12 @@ def prepare_exact_view(source, cache, cases):
         if not keys:
             raise ValueError("Missing development prompt")
         excluded.update(keys)
-    shards = _sources(source)
+    shards = _sources(source, base_only=base_only)
     raw = {p.relative_to(source).as_posix(): sha256_file(p) for _, _, p in shards}
     identity = dict(version="exact-pairs-v2", arrow=pa.__version__, unicode=unicodedata.unidata_version,
                     raw=raw, dev=sorted(k.hex() for k in excluded))
+    if base_only:
+        identity["base_only"] = True
     key = _digest(identity)
     cache.mkdir(parents=True, exist_ok=True)
     root, work = cache / key, cache / f".parts-{key}"
@@ -279,7 +281,7 @@ def prepare_exact_view(source, cache, cases):
             else:
                 work.mkdir(exist_ok=True)
                 stage, manifest = _build(source, work, Path(temp), shards, excluded, identity)
-            if _sources(source) != shards or fingerprints(source) != raw:
+            if _sources(source, base_only=base_only) != shards or fingerprints(source, base_only=base_only) != raw:
                 raise ValueError("Parquet sources changed during staging")
             if stage is not None:
                 stage.rename(root)

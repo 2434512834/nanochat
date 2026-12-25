@@ -1,4 +1,4 @@
-"""Single-device DSA query blocking. No model download or global settings."""
+"""Single-device query blocking. Run explicitly in a sandbox with candidate.patch."""
 from unittest.mock import patch
 
 import pytest

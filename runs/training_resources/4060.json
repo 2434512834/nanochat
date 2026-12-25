@@ -1,0 +1,54 @@
+{
+  "device": "cuda",
+  "gpu_profile": "4060",
+  "dtype": "bfloat16",
+  "attention_backend": "sdpa",
+  "model_config": {
+    "n_layer": 2,
+    "n_embd": 256,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "sequence_len": 2048,
+    "vocab_size": 32768,
+    "window_pattern": "L",
+    "embedding_precision": "C",
+    "ffn_activation": "relu2"
+  },
+  "micro_batch": 1,
+  "sequence_len": 2048,
+  "world_size": 1,
+  "global_batch_tokens": 2048,
+  "schedule": {
+    "seed": 42,
+    "save_every": 5,
+    "eval_every": 10,
+    "accumulation_steps": 1
+  },
+  "resource_limit": {
+    "matrix_optimizer": "muon",
+    "vram_bytes": 17179869184,
+    "reserve_vram_bytes": 2147483648,
+    "min_cpu_free_bytes": 1073741824
+  },
+  "checkpoint": {
+    "kind": "latest",
+    "persistent": true,
+    "check_finite": true,
+    "reserve_bytes": 268435456,
+    "future_versions": 5
+  },
+  "training_budget": {
+    "planned_steps": 20,
+    "planned_input_tokens": 40960,
+    "max_steps": 20,
+    "max_input_tokens": 40960,
+    "max_supervised_tokens": 40960,
+    "max_hours": 3,
+    "max_gpu_hours": 3,
+    "expected_step_seconds": 10,
+    "save_reserve_seconds": 60,
+    "validation_reserve_seconds": 60,
+    "warmup_steps": 3,
+    "window_size": 64
+  }
+}

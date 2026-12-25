@@ -123,6 +123,20 @@ class SplitGuard:
 
     def check(self, row, validation):
         keys = set()
+        agent = row.get("agent_metadata")
+        if agent is not None:
+            expected = "dev" if validation else "train"
+            if (not isinstance(agent, dict) or agent.get("split") != expected
+                    or row.get("split", expected) != expected):
+                raise ValueError(f"Agent examples must belong to {expected}, never test")
+            for field in ("sample_id", "group_id", "parent_id", "semantic_cluster", "counterfactual_group"):
+                value = agent.get(field)
+                if value is not None:
+                    if type(value) not in (str, int) or not str(value).strip() or row.get(field, value) != value:
+                        raise ValueError(f"Inconsistent agent {field}")
+                    namespace = {"group_id": "group", "semantic_cluster": "semantic_cluster",
+                                 "counterfactual_group": "counterfactual"}.get(field, "sample")
+                    keys.add((namespace, str(value).strip()))
         if self.mode == "cpt" and "order_id" in row:
             order = row["order_id"]
             if type(order) not in (str, int) or not str(order).strip():
@@ -142,10 +156,16 @@ class SplitGuard:
             users = list(questions(messages))
             if not users:
                 raise ValueError("Missing user prompt")
+            if agent is not None:
+                # Only the initial request identifies the task. Later user turns
+                # carry observations, including generic timeouts shared by many tasks.
+                users = users[:1]
             # DPO scores only the last answer. KD supervises all assistant turns.
             keys.update(("prompt", item) for item in (users[-1:] if self.mode == "dpo" else users))
             if self.reward:
                 variants = list(questions(messages, key=reward_question_key))
+                if agent is not None:
+                    variants = variants[:1]
                 keys.update(("reward_question", item) for item in (variants[-1:] if self.mode == "dpo" else variants))
         for field in ("group_id", "parent_id", "sample_id", "semantic_cluster"):
             value = row.get(field)

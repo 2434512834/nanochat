@@ -7,6 +7,7 @@ also strip the reference replies, including tool observations in self-play.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import lcm
 import random
 
 from data.capability_tasks import digest
@@ -67,6 +68,12 @@ class Scenario:
 
     def phrasing(self, *choices):
         return self.rng.choice(choices[:self.templates])
+
+    def variant(self, choices):
+        """Rotate even-sized task banks against the 4-level course schedule."""
+        size = len(choices)
+        rotation = self.index // lcm(4, size) if size % 2 == 0 else 0
+        return choices[(self.index + rotation) % size]
 
     def row(self, skill, question, answer, scoring="exact", *, history=(), holdout=(), **private):
         parts = [*history, question, answer]

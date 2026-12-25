@@ -1,6 +1,5 @@
 """Read-only retention and capacity planning."""
 
-import json
 import re
 import shutil
 from pathlib import Path
@@ -10,6 +9,7 @@ from nanochat.checkpoint_manager import (
     _read_metadata, _verify_candidate_checkpoint,
 )
 from nanochat.disk_preflight import target_filesystem
+from nanochat.training_routes.admission import parse_training_json
 
 
 def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
@@ -37,11 +37,13 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
     def reference_ids(value, *, sources_only=False):
         if isinstance(value, dict):
             for key, item in value.items():
-                if ((key == "source_checkpoint_id" or
+                if ((key in {"source_checkpoint_id", "parent_checkpoint_id", "sft_parent_id"} or
                      (key == "checkpoint_id" and not sources_only))
                         and isinstance(item, str)):
                     yield item
-                yield from reference_ids(item, sources_only=sources_only)
+                # Only a manifest's root checkpoint_id is its own identity.
+                # Nested stage source, reference model and teacher IDs are dependencies.
+                yield from reference_ids(item)
         elif isinstance(value, list):
             for item in value:
                 yield from reference_ids(item, sources_only=sources_only)
@@ -60,7 +62,7 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         if path.parent == directory and re.fullmatch(r"meta_\d+\.json", path.name):
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = parse_training_json(path.read_bytes())
         except (OSError, ValueError) as error:
             raise CheckpointError(f"cannot inspect retention reference {path}: {error}") from error
         referenced.update(reference_ids(data, sources_only=bool(re.fullmatch(r"meta_\d+\.json", path.name))))
@@ -70,7 +72,7 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         if labels_path.is_symlink():
             raise CheckpointError("checkpoint labels are a symbolic link")
         try:
-            labels = json.loads(labels_path.read_text(encoding="utf-8"))
+            labels = parse_training_json(labels_path.read_bytes())
         except (OSError, ValueError) as error:
             raise CheckpointError(f"cannot read checkpoint labels: {error}") from error
         if not isinstance(labels, dict) or labels.get("version") != 1:
@@ -78,15 +80,18 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         referenced.update(reference_ids(labels))
 
     entries = []
+    published = set()
     for path in directory.glob("meta_*.json"):
         match = re.fullmatch(r"meta_(\d+)\.json", path.name)
         if not match:
             raise CheckpointError(f"unexpected checkpoint metadata filename: {path.name}")
         step = int(match[1])
         metadata = _read_metadata(directory, step)
+        referenced.update(reference_ids(metadata, sources_only=True))
         if metadata.get("checkpoint_format_version") != 2:
             raise CheckpointError("retention planning requires v2 checkpoint manifests")
         names = [path.name, *(_checkpoint_filenames(step, metadata["optimizer_ranks"]))]
+        published.update(names)
         size = 0
         for name in names:
             member = directory / name
@@ -99,12 +104,18 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         except CheckpointError:
             valid = False
         entries.append({"step": step, "checkpoint_id": metadata["checkpoint_id"],
+                        "kind": metadata.get("checkpoint_kind"),
                         "bytes": size, "valid_resume": valid})
     if not entries:
         raise FileNotFoundError(f"no published checkpoints in {directory}")
 
     entries.sort(key=lambda row: row["step"])
     newest = {row["step"] for row in entries[-max(keep_recent, 1):]}
+    healthy = [row["step"] for row in entries if row["valid_resume"]]
+    rollback = set(healthy[-max(keep_recent, 1):])
+    incomplete = sorted(path.name for path in directory.iterdir()
+                        if path.name not in published and
+                        re.fullmatch(r"(?:model_\d+\.pt|optim_\d+_rank\d+\.pt|\.step_\d+-.+)", path.name))
     # The campaign reads the first SFT metadata to verify which Base checkpoint
     # started the run. Later SFT saves can name an SFT checkpoint as their source.
     campaign_sft = (directory.parent.name == "chatsft_checkpoints"
@@ -114,6 +125,12 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         reasons = []
         if row["step"] in newest:
             reasons.append("recent")
+        if row["step"] in rollback and row["step"] not in newest:
+            reasons.append("healthy_rollback")
+        if row["kind"] in {"best", "final", "milestone", "recovery"}:
+            reasons.append(row["kind"])
+        if incomplete or not entries[-1]["valid_resume"]:
+            reasons.append("pending_or_unverified_publication")
         if row["step"] == source_step:
             reasons.append("sft_base_source")
         if row["checkpoint_id"] in referenced:
@@ -143,5 +160,7 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         "filesystem_free_bytes": free_bytes,
         "fits_without_cleanup": free_bytes >= future_bytes + reserve_bytes,
         "fits_after_manual_cleanup": free_bytes + eligible_bytes >= future_bytes + reserve_bytes,
+        "incomplete_or_in_progress": incomplete,
+        "last_healthy_step": healthy[-1] if healthy else None,
         "dry_run": True,
     }

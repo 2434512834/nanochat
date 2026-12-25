@@ -104,9 +104,14 @@ def load_splits(directory, tokenizer, layers, limit, *, copy=False):
     return splits, hashes
 
 
+def selected_link(link, mode):
+    return (mode == "links" or mode == "target" and link.layer > 0
+            or mode == "entity" and link.layer == 0)
+
+
 def batch(examples, device, mode):
     import torch
-    if mode not in ("plain", "target", "links"):
+    if mode not in ("plain", "target", "entity", "links"):
         raise ValueError("Unknown evidence mode")
     length = max(len(x.prefix)+len(x.answer)-1 for x in examples)
     ids, labels, links = [], [], []
@@ -115,6 +120,5 @@ def batch(examples, device, mode):
         pad = length - len(seq)
         ids.append(seq + [0]*pad)
         labels.append([-1]*(len(x.prefix)-1) + x.answer + [-1]*pad)
-        links.extend(replace(e, row=i) for e in x.links
-                     if mode == "links" or mode == "target" and e.layer > 0)
+        links.extend(replace(e, row=i) for e in x.links if selected_link(e, mode))
     return torch.tensor(ids, device=device), torch.tensor(labels, device=device), links

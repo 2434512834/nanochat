@@ -1,0 +1,30 @@
+{
+  "hardware": {
+    "cpu": {"device": "cpu", "name": null, "vram_gib": 0, "limit_gib": 0, "dtype": "fp32"},
+    "4060ti": {"device": "cuda", "name": "4060 Ti", "vram_gib": 16, "limit_gib": 14, "dtype": "bf16"},
+    "3090": {"device": "cuda", "name": "3090", "vram_gib": 24, "limit_gib": 22, "dtype": "bf16"},
+    "a800": {"device": "cuda", "name": "A800", "vram_gib": 80, "limit_gib": 76, "dtype": "bf16"}
+  },
+  "context_lengths": [2048, 4096, 8192, 12288, 32768, 65536, 131072, 262144, 524288, 1048576],
+  "levels": {
+    "0": ["static"],
+    "1": ["unit"],
+    "2": ["architecture", "numerics", "inference"],
+    "3": ["resume", "lifecycle", "history"],
+    "4": ["capability", "attention", "context"],
+    "5": ["stability"],
+    "6": ["acceptance"]
+  },
+  "extra": ["preflight", "regression", "native-context"],
+  "history": {
+    "cuda": ["positive_cuda", "optimization_audit_regressions"],
+    "numeric": ["optimizer_numeric_audit", "gqa_fp64_reference", "fp8_numerics", "loss_eval"],
+    "training": ["training_stability", "mid_budget", "optimizer_gradient_policy", "sft_early_stopping"],
+    "sampling": ["engine", "nucleus_sampling", "rope_cache"],
+    "cache": ["continuous_batch", "kv_cache_gpt", "attention_fallback", "gdn_qsa"],
+    "checkpoint": ["base_four_step_resume", "checkpoint_faults", "checkpoint_manager"],
+    "data": ["dataloader_resume", "tokenizer", "fixed_eval"],
+    "distributed": ["distributed_dataloader_config", "muon_a800_audit", "reasoning_weighted_distributed"],
+    "performance": ["optimization_profile", "benchmark_extensions"]
+  }
+}

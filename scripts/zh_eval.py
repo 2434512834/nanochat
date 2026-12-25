@@ -54,13 +54,23 @@ def options(argv):
 
 def suite_for(args):
     digest = args.suite_sha256
+    manifest_sha256 = None
     if digest is None:
-        manifest = parse_training_row(args.suite.with_name("manifest.json").read_bytes())
+        from data.zh_skills.publish import FORMAT, VERSION
+        path = args.suite.with_name("manifest.json")
+        if args.suite.is_symlink() or path.is_symlink():
+            raise ValueError("Expected regular suite and manifest files")
+        raw = path.read_bytes()
+        manifest = parse_training_row(raw)
+        if manifest["format"] != FORMAT or manifest["version"] != VERSION:
+            raise ValueError("Incompatible evaluation data version")
+        manifest_sha256 = hashlib.sha256(raw).hexdigest()
         digest = manifest["files"][args.suite.name]
     suite = load_rows(args.suite, digest)
     split = suite[0]["split"]
-    if args.suite_sha256 is None and args.suite.name != f"{split}.jsonl":
-        raise ValueError("Split does not match the manifested filename")
+    if args.suite_sha256 is None and (args.suite.name != f"{split}.jsonl" or
+                                     manifest["counts"][args.suite.name] != len(suite)):
+        raise ValueError("Split or size does not match the manifest")
     selected = [r for r in suite if args.tasks is None or r["task"] in args.tasks]
     rows = [r for r in selected if (r["scoring"] == "tool") == (args.mode == "tool")]
     if not rows or (args.tasks and {r["task"] for r in rows} != set(args.tasks)):
@@ -74,7 +84,7 @@ def suite_for(args):
         for row in rows:
             if "code_suite" in row and not passes(row["messages"][-1]["content"], row["code_suite"]):
                 raise ValueError(f"Invalid reference code or tests in {row['id']}")
-    return rows, dict(split=split, suite_rows=len(suite), selected_rows=len(rows),
+    return rows, dict(split=split, manifest_sha256=manifest_sha256, suite_rows=len(suite), selected_rows=len(rows),
                       excluded_by_mode=len(selected)-len(rows), sha256=digest)
 
 
@@ -142,6 +152,10 @@ def run_job(args, runtime, rows, suite):
     if baseline is not None:
         report["comparison"] = compare_reports(baseline, report)
         report["comparison"]["baseline_sha256"] = hashlib.sha256(snapshot).hexdigest()
+    if suite["manifest_sha256"] is not None:
+        raw = args.suite.with_name("manifest.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != suite["manifest_sha256"]:
+            raise ValueError("Evaluation manifest changed during generation")
     if (source_fingerprint(ROOT)["sha256"] != runtime.source
             or hashlib.sha256(args.suite.read_bytes()).hexdigest() != suite["sha256"]):
         raise ValueError("Evaluation source or input changed during generation")

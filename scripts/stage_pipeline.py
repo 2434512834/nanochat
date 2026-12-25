@@ -162,10 +162,17 @@ def run_pipeline(path, *, on_promotion=None):
     if "capabilities" in spec:
         cases.extend(capabilities.validate(matrix))
     checked = audit_stage_splits(stages, cases) if stages[0].get("_formal") else {}
+    for stage in stages:
+        if "expected_data_sha256" in stage:
+            actual = {name: value[1] for name, value in checked.get(stage["name"], {}).items()}
+            if not actual or actual != stage["expected_data_sha256"]:
+                raise ValueError(f"{stage['name']} data differs from the pinned training views")
     source_dir, source_step = Path(source["dir"]).resolve(), source["step"]
     source_meta = _verify_candidate_checkpoint(source_dir, source_step, purpose="model")
     if not source_meta.get("checkpoint_id"):
         raise ValueError("Pipeline requires a versioned source checkpoint with a checkpoint ID")
+    if "checkpoint_id" in source and source["checkpoint_id"] != source_meta["checkpoint_id"]:
+        raise ValueError("Pipeline source checkpoint changed")
     if gate or matrix:
         from tempfile import mkdtemp
         reports = Path(mkdtemp(prefix="dev-eval-", dir=path.parent))

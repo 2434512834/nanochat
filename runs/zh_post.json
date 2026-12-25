@@ -1,0 +1,13 @@
+{
+  "steps": {"reasoning": 100, "preference": 100, "rlvr": 100, "agent": 20},
+  "save_every": 10,
+  "seed": 42,
+  "device": "cuda",
+  "compute_dtype": "bfloat16",
+  "gates": {
+    "reasoning": [{"split":"validation", "metric":"loss", "op":"max_increase", "value":0}],
+    "preference": [{"split":"validation", "metric":"preference_accuracy", "op":"min", "value":0.6}],
+    "rlvr": [{"split":"validation", "metric":"verified_accuracy", "op":"min", "value":0.35}],
+    "agent": [{"split":"validation", "metric":"verified_accuracy", "op":"min", "value":0.25}]
+  }
+}

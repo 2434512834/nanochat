@@ -18,7 +18,7 @@ _FRAME = (
 )
 
 
-def _payload(c, alphabet="mixed"):
+def _payload(c, alphabet="mixed", *, duplicate=False):
     rng = c.rng
     chars = _HAN[c.partition]
     n = (rng.randint(c.max_length + 1, c.max_length * 2) if c.split == "ood"
@@ -26,18 +26,29 @@ def _payload(c, alphabet="mixed"):
     if alphabet == "mixed":
         pools = (ascii_lowercase, ascii_uppercase, digits, chars)
         values = [rng.choice(s) for s in pools] + rng.choices("".join(pools), k=n-4)
+        if duplicate:
+            values[1] = values[0]
         rng.shuffle(values)
         return "".join(values)
     if alphabet == "english":
         letters = ("abcdefghi", "jklmn", "opqrs", "tuvwxyz")[c.partition]
-        return "".join(rng.choices(letters + letters.upper(), k=n))
+        pool = letters + letters.upper()
+    else:
+        pool = chars
     if alphabet == "number":
         # Partition the whole string, never prepend an identifier to an answer.
         values = rng.choices(range(10), k=n)
-        pos = rng.randrange(n)
-        values[pos] = (c.partition - sum(values) + values[pos]) % 4
+        first, second, pos = rng.sample(range(n), 3)
+        if duplicate:
+            values[first] = values[second]
+        residue = (c.partition - sum(values) + values[pos]) % 4
+        values[pos] = rng.choice(range(residue, 10, 4))
         return "".join(map(str, values))
-    return "".join(rng.choices(chars, k=n))
+    values = rng.choices(pool, k=n)
+    if duplicate:
+        i, j = rng.sample(range(n), 2)
+        values[i] = values[j]
+    return "".join(values)
 
 
 def _literal(c, source, skill, command, answer, *, scoring="exact", composition=False):
@@ -76,6 +87,22 @@ def instruction(c):
     source = _payload(c)
     rows = [_literal(c, source, op, _command(c, op), _answer(op, source))
             for op in ("copy", "reverse", "digits", "letters")]
+    # Select the operation independently of the changed input format.
+    peer = c.rng.choice(rows)
+    op = peer["skill"]
+    alternative = {
+        "copy": "不要改动内容或顺序，完整给出原串",
+        "reverse": "不要按原顺序，从最后一个字符写到第一个",
+        "digits": "删掉所有非数字字符，不要重排",
+        "letters": "不要汉字和数字，英文大小写保持不变并依次输出",
+    }[op]
+    frames = ("处理下列对象中的正文值", "请查看这份 JSON 的正文内容",
+              "操作范围仅限正文键对应的字符串", "以对象里的正文值作为输入")
+    data = dump({"正文": source})
+    instructions = f"{frames[c.partition]}，{alternative}。仅写结果，不加引号。"
+    query = "\n".join(c.rng.sample([data, instructions], 2))
+    rows.append(c.row("rephrase", query, _answer(op, source), source=source, source_length=len(source),
+                      paired_skill=op, holdout=["template", "length"] if c.split == "ood" else ["template"]))
     # Reversal and slicing do not commute. Exclude cuts where the two answers
     # happen to coincide, including periodic strings with a matching border.
     n = c.rng.randrange(1, len(source))
@@ -100,14 +127,13 @@ def text(c):
     op = _EDIT[c.index % len(_EDIT)]
     modes = ("mixed", "english", "number", "chinese")
     mixed = op in {"digits", "letters", "han", "upper", "lower", "filter", "json"}
-    s = _payload(c, "mixed" if mixed else modes[(c.index // len(_EDIT) + _EDIT.index(op)) % 4])
+    mode = "mixed" if mixed else modes[(c.index // len(_EDIT) + _EDIT.index(op)) % 4]
+    s = _payload(c, mode, duplicate=op == "unique")
     if op in WORDS or op == "letters":
         return [_literal(c, s, op, _command(c, op), _answer(op, s))]
     i, j = sorted(c.rng.sample(range(len(s)), 2))
     ch = c.rng.choice(s)
     extra = c.rng.choice("光潮星峰" if ch not in "光潮星峰" else "书")
-    if op == "unique":
-        s = s[:j] + s[i] + s[j+1:]
     if op == "filter":
         # Include an even digit so the response is never empty.
         k = next(i for i, x in enumerate(s) if x.isdigit())
@@ -152,24 +178,25 @@ def style(c):
     )
     labels = ("正常", "简洁", "精炼", "极简")
     rows = []
+    instruction = c.phrasing("改写这段话", "整理下面的记录", "请编辑这段文字", "请按要求润色原文")
     for i, skill in enumerate(("normal", "concise", "refined", "minimal")):
-        instruction = c.phrasing("改写这段话", "整理下面的记录", "请编辑这段文字", "请按要求润色原文")
-        bound = len(targets[i]) + c.rng.randrange(3)
-        prompt = (f"精简等级 {i}，{labels[i]}。{instruction}，含标点不超过{bound}字。"
+        prompt = (f"精简等级 {i}，{labels[i]}。{instruction}。"
                   f"保留人物、时间、地点、原因、行动及其结果和数量比较，原样保留“{item}”。\n{targets[0]}")
         rows.append(c.row(skill, prompt, targets[i], "review", holdout=["entity"], subject=person,
-                          control_level=i, max_chars=bound, numbers=[str(n), str(m)],
+                          control_level=i, numbers=[str(n), str(m)],
                           negations=[negative] if negative else [],
                           protected=[person, time, cause, site, "发放", f"{n}份{item}", tail]))
+    time = c.rng.choice(("周四", "周六", "明天", "下周三"))
     tone, reply = c.rng.choice((
         ("正式、克制的通知", f"请{person}于{time}前往{site}领取{n}份{item}。"),
         ("热情、口语化的提醒", f"{person}，{time}记得来{site}领{n}份{item}呀！"),
         ("关心对方、礼貌询问的短信", f"{person}，{time}方便来{site}领{n}份{item}吗？辛苦了。"),
         ("轻快、押节奏的短句", f"{person}，{time}见！{site}领{item}，{n}份别忘啦！"),
     ))
-    prompt = f"写一条{tone}。{person}要在{time}到{site}领取{n}份{item}。"
+    bound = c.rng.choice((40, 45, 50))
+    prompt = f"写一条{tone}，含标点不超过{bound}字。{person}要在{time}到{site}领取{n}份{item}。"
     rows.append(c.row("tone", prompt, reply, "review", holdout=["entity"], subject=person,
-                      numbers=[str(n)], protected=[person, time, site, item], style=tone))
+                      max_chars=bound, numbers=[str(n)], protected=[person, time, site, item], style=tone))
     return rows
 
 
@@ -204,6 +231,6 @@ def language(c):
         ("translation", f"把{a}说的“我有{goods}。”译成英文，只给译文。",
          f"I have {n} {english}{'s' if n != 1 else ''}."),
     )
-    skill, question, reply = tasks[c.index % len(tasks)]
+    skill, question, reply = c.variant(tasks)
     closed = skill in {"typo", "semantics", "emotion", "intent", "qa"}
     return [c.row(skill, question, reply, "exact" if closed else "review", holdout=["entity"])]

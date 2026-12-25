@@ -1,0 +1,50 @@
+{
+  "device": "cpu",
+  "dtype": "float32",
+  "attention_backend": "sdpa",
+  "model_config": {
+    "n_layer": 2,
+    "n_embd": 64,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "sequence_len": 128,
+    "vocab_size": 13000,
+    "window_pattern": "L",
+    "embedding_precision": "C",
+    "ffn_activation": "relu2"
+  },
+  "micro_batch": 2,
+  "sequence_len": 128,
+  "world_size": 1,
+  "global_batch_tokens": 512,
+  "schedule": {
+    "seed": 42,
+    "save_every": 2,
+    "eval_every": 2,
+    "accumulation_steps": 2
+  },
+  "resource_limit": {
+    "matrix_optimizer": "muon",
+    "min_cpu_free_bytes": 1073741824
+  },
+  "checkpoint": {
+    "kind": "latest",
+    "persistent": false,
+    "check_finite": true,
+    "reserve_bytes": 268435456,
+    "future_versions": 3
+  },
+  "training_budget": {
+    "planned_steps": 4,
+    "planned_input_tokens": 2048,
+    "max_steps": 4,
+    "max_input_tokens": 2048,
+    "max_supervised_tokens": 2048,
+    "max_hours": 1,
+    "expected_step_seconds": 10,
+    "save_reserve_seconds": 60,
+    "validation_reserve_seconds": 60,
+    "warmup_steps": 1,
+    "window_size": 64
+  }
+}

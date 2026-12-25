@@ -155,6 +155,8 @@ def _search(engine, messages, history, prefix, args, level, reserve):
 
 def _item(row, turn, messages, answer, generation):
     fields = {k: row[k] for k in ("group_id", "skill", "task", "level", "scoring")}
+    if row["task"] == "instruction" and row["skill"] == "rephrase":
+        fields["paired_skill"] = row["paired_skill"]
     return dict(**fields, id=f"{row['id']}#{turn}", turn=turn, prompt_messages=messages,
                 answer=answer, generalization=row.get("generalization", []), **_diagnostics(generation))
 

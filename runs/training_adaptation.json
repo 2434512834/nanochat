@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "period": 1,
+  "cooldown": 1,
+  "low": 0.05,
+  "high": 0.6,
+  "max_change": 0.03,
+  "smoothing": 0.25,
+  "rate": 0.25,
+  "protected": {"dialogue": 0.25},
+  "max_repeat": 0.1
+}

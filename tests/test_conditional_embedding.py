@@ -1,6 +1,7 @@
 """Native compression-control regression cases. No remote data or model required."""
 
 from dataclasses import asdict
+import json
 import os
 
 import pytest
@@ -21,7 +22,7 @@ def _model(*, enabled=True):
                        n_head=2, n_kv_head=1, n_embd=32, compute_dtype="float32",
                        conditional_embedding=enabled)
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(42)
+        torch.random.default_generator.manual_seed(42)
         model = GPT(config)
         model.init_weights()
         # Exercise actual inter-token attention and Smear, even before training.
@@ -150,6 +151,47 @@ def test_engine_prefix_cache_separates_controls_and_candidate_replication():
     assert engine.prefix_cache.misses == 3
     with pytest.raises(ValueError, match="standard text"):
         engine.generate_batch(prompt, control_level=0, speculative=True)
+
+
+def test_frozen_table_is_excluded_from_unconditioned_rl_optimizer():
+    model, _ = _model()
+    model.train()
+    model.control_embedding.requires_grad_(False)
+    optimizer = model.setup_optimizer()
+    assert all(p is not model.control_embedding for group in optimizer.param_groups for p in group["params"])
+    assert "control_embedding" in model.state_dict()
+
+
+def test_formal_sft_requires_bound_epoch_and_matching_checkpoint(tmp_path, capsys):
+    from nanochat import local_recipe
+    from scripts import launch_text, sft_cycle
+
+    args = ["a800", "--plan", "--no-teacher", "--conditional-embedding"]
+    with pytest.raises(SystemExit):
+        launch_text.main(args)
+    assert "requires --sft-local-recipe" in capsys.readouterr().err
+    for split in ("train", "dev"):
+        rows = [{"task": "style", "messages": [
+            {"role": "user", "content": f"精简等级 {i}。{split} text {i}"},
+            {"role": "assistant", "content": f"{split} reply {i}"}]} for i in range(4)]
+        (tmp_path / f"{split}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    spec = dict(seed=42, samples=4, field="task", weights={"style": 1},
+                sources=[dict(id="control", path=str(tmp_path), kind="jsonl")])
+    frozen, _, _ = local_recipe.build(spec, make_tokenizer(), 4097)
+    path = tmp_path / "frozen.json"
+    path.write_text(json.dumps(frozen))
+    launch_text.main([*args, "--sft-local-recipe", str(path)])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["run_dir"].endswith("-conditional")
+    stage = next(s for s in plan["stages"] if s["mode"] == "sft")
+    assert "--conditional-embedding" in stage["args"]
+    assert "--isolate-conversations=1" in stage["args"]
+    assert all("--conditional-embedding" not in s.get("args", []) for s in plan["stages"] if s is not stage)
+    train, _ = sft_cycle.audit_rows(stage)
+    assert sorted(control_codes(train)) == [1, 2, 3, 4]
+    coverage = {"committed_examples": 4, "effective_targets": stage["local_recipe"]["supervised_tokens"]}
+    with pytest.raises(ValueError, match="conditional embedding differs"):
+        sft_cycle.complete(stage, {"sft_resume": {}, "sft_coverage": coverage}, 2)
 
 
 @pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",

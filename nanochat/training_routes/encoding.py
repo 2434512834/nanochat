@@ -72,8 +72,15 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
         conversations = [{"messages": rlvr_messages(row) if mode == "rlvr" else distill_messages(row)}]
 
     example = []
+    agent = "agent_metadata" in row
     for conversation in conversations:
         native = hasattr(tokenizer, "render_conversation")
+        if agent:
+            from .agent_examples import agent_mask, attach_metadata, clean_messages
+            if not native:
+                raise ValueError("Agent trajectories require the native nanochat chat protocol")
+            messages, skip = clean_messages(conversation["messages"], mode)
+            conversation = {"messages": messages}
         if native:
             ids, mask = tokenizer.render_conversation(conversation)
         else:
@@ -84,10 +91,12 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
             # Score the final reply only, even when the prompt includes assistant history.
             begin = len(tokenizer.render_for_completion(conversation))
             mask = [0] * begin + mask[begin:]
+        if agent:
+            stats = agent_mask(tokenizer, messages, ids, mask, skip, mode)
         targets = [token if active else -100 for token, active in zip(ids[1:], mask[1:])]
         if not any(token != -100 for token in targets):
             raise ValueError("conversation has no supervised tokens")
         example.append((ids[:-1], targets))
     if mode == "dpo" and example[0] == example[1]:
         raise ValueError("chosen and rejected tokenize identically")
-    yield tuple(example)
+    yield attach_metadata(row, example, stats) if agent else tuple(example)

@@ -1,0 +1,202 @@
+"""Grounded concepts, checkable intermediate answers and calibrated abstentions."""
+
+import operator
+from string import ascii_uppercase
+
+from .language import LESSONS
+from .prompt_io import dump
+
+
+# category, superclass, typical use, one independent instance per partition
+_KNOWLEDGE = (
+    ("水果", "食物", "食用", "苹果", "橙子", "葡萄", "荔枝"),
+    ("乐器", "器具", "演奏", "钢琴", "古筝", "小提琴", "长笛"),
+    ("鸟类", "动物", "筑巢", "喜鹊", "麻雀", "燕子", "画眉鸟"),
+    ("文具", "用品", "书写", "钢笔", "铅笔", "圆珠笔", "毛笔"),
+    ("花卉", "植物", "观赏", "月季", "牡丹", "菊花", "兰花"),
+)
+_SENSE = (
+    ("开", "开门", "打开", "开车", "驾驶"),
+    ("打", "打电话", "拨打", "打伞", "撑起"),
+    ("花", "鲜花", "花朵", "花钱", "耗费"),
+    ("深", "河水深", "深度大", "感情深", "深厚"),
+)
+
+
+def concept(c):
+    person, = c.names(1)
+    source, decoy = c.rng.sample(_KNOWLEDGE, 2)
+    category, parent, use = source[:3]
+    item = source[3 + c.partition]
+    # One query probes a familiar type edge. A second requires combining two
+    # edges, with a fresh instance and a distractor from another class.
+    header = c.phrasing(f"{person}在做分类题。", f"请帮{person}整理知识卡。", f"{person}想弄清一件事。")
+    choices = "、".join(c.rng.sample([category, decoy[0]], 2))
+    rows = [c.row("category", header + f"{item}属于{choices}中的哪一类？只写类别。",
+                  category, holdout=["entity"], concept_axis="direct")]
+    facts = [f"{item}属于{category}", f"{category}属于{parent}", f"{decoy[0]}属于{decoy[1]}"]
+    if c.level >= 3:
+        facts.append(f"{decoy[3+c.partition]}属于{decoy[0]}")
+    c.rng.shuffle(facts)
+    q = f"从{item}出发，沿归属关系走两步，到达哪一类？只给名称。"
+    rows.append(c.row("hierarchy", header + "。".join(facts) + "。" + q, parent,
+                      holdout=["entity", "composition"], concept_axis="two_hop"))
+    alias = person + c.rng.choice(("之星", "新秀", "珍品", "精选"))
+    labels = "、".join(c.rng.sample([use, decoy[2]], 2))
+    rules = [f"{category}对应{use}", f"{decoy[0]}对应{decoy[2]}"]
+    c.rng.shuffle(rules)
+    q = (f"{person}给一种{category}起了别名“{alias}”。按典型活动或用途分类，"
+         f"{'，'.join(rules)}。从{labels}中选出与“{alias}”对应的一项。只写选项内容。")
+    rows.append(c.row("transfer", q, use, holdout=["entity"], concept_axis="context_transfer"))
+    # Match the original zh_skills LESSONS split. Keep a separate OOD lexicon.
+    if c.split == "ood":
+        word, synonym, antonym = c.rng.choice((("简单", "简易", "复杂"), ("勇敢", "英勇", "胆怯")))
+    else:
+        lesson = (c.rng.randrange(4), 4, 5)[c.partition]
+        word, synonym, antonym = LESSONS[lesson][8:11]
+    if c.index % 3 == 0:
+        word, left, meaning, right, other = _SENSE[c.partition]
+        if c.rng.randrange(2):
+            left, meaning, right, other = right, other, left, meaning
+        options = "、".join(c.rng.sample([meaning, other], 2))
+        question = f"比较“{left}”与“{right}”。前者中的“{word}”表示什么？只从{options}中选一个词。"
+        skill, answer = "polysemy", meaning
+    else:
+        near = c.index % 3 == 1
+        options = "、".join(c.rng.sample([synonym, antonym], 2))
+        question = f"从{options}中选“{word}”的{'近义' if near else '反义'}词，只写所选词。"
+        skill, answer = ("synonym", synonym) if near else ("antonym", antonym)
+    rows.append(c.row(skill, header + question, answer, concept_axis="lexical"))
+    return rows
+
+
+def _evidence(c, facts, supporting):
+    letters = c.rng.sample(ascii_uppercase, len(facts))
+    lines = [f"[{letter}] {fact}" for letter, fact in zip(letters, facts, strict=True)]
+    c.rng.shuffle(lines)
+    return "\n".join(lines), sorted(letters[i] for i in supporting)
+
+
+def _reason(c, skill, facts, question, steps, answer, *, unseen=False):
+    size = len(facts)
+    if c.level >= 4:
+        distractor, = c.names(1)
+        facts = [*facts, f"{distractor}上周在{c.site()}借了{c.values()[0]}本书。"]
+    context, evidence = _evidence(c, facts, range(size))
+    header = c.phrasing("请依据资料作答。", "逐步完成下面的问题。", "利用给定条件推理。", "先选出有用信息再处理。")
+    form = ("仅返回JSON对象。answer是答案字符串，steps是按计算或推导顺序排列的字符串数组，"
+            "evidence是所用资料的字母标记数组，按字母升序，不带方括号。")
+    prompt = f"{header}\n{context}\n{question}\n{form}"
+    reference = dump(dict(answer=str(answer), steps=list(map(str, steps)), evidence=evidence))
+    return c.row(skill, prompt, reference, "reasoning", holdout=["composition"] if unseen else [],
+                 evidence=evidence)
+
+
+def _arithmetic(c, depth):
+    a, b = c.values()
+    who, = c.names(1)
+    operators = {"+": operator.add, "-": operator.sub, "×": operator.mul, "÷": operator.floordiv}
+    # Hold out the order of the *operations*, never just the wording.
+    sequences = ("+×-+", "-+×-", "×-+×", "÷+×-")
+    ood = c.split == "ood" and depth >= 2
+    sequence = ("÷-×+" if ood else sequences[(c.index // 4) % len(sequences)])[:depth]
+    value = a * b if sequence.startswith("÷") else a
+    facts = [f"{who}的初始值为{value}。"]
+    steps = []
+    for i, op in enumerate(sequence):
+        operand = b if not i else c.values()[0]
+        facts.append(f"第{i+1}步对当前值执行 {op} {operand}。")
+        value = operators[op](value, operand)
+        steps.append(value)
+    question = f"求{who}的最终值。steps依次填每步完成后的整数值，不含初始值。"
+    skill, answer = "arithmetic", value
+    if c.index % 3 == 1:
+        bad = c.rng.randrange(len(steps))
+        draft = steps.copy()
+        draft[bad] += c.rng.choice((-1, 1))
+        question += (f"草稿的各步结果为{draft}。请纠错，steps仍填正确结果，"
+                     "answer改为首个错误步号和正确最终值，中间用英文逗号连接，步号从1开始。")
+        skill, answer = "find_error", f"{bad+1},{value}"
+    return _reason(c, skill, facts, question, steps, answer, unseen=ood)
+
+
+def reasoning(c):
+    depth = (1, 2, 3, 3, 4)[c.level - 1]
+    rows = [_arithmetic(c, depth)]
+    people = c.names(depth + 1, similar=c.level >= 4)
+    if c.rng.randrange(2):
+        facts = [f"{x}比{y}早到。" for x, y in zip(people, people[1:])]
+        question = (f"从{people[0]}开始还原到达次序。steps从第二位起依次填姓名。"
+                    "answer填最后到的人名。")
+        rows.append(_reason(c, "ordering", facts, question, people[1:], people[-1]))
+    else:
+        facts = [f"{x}推荐了{y}。" for x, y in zip(people, people[1:])]
+        question = (f"从{people[0]}起沿推荐关系走{depth}步到谁？"
+                    "steps依次写出每一步到达的人名，answer写终点姓名。")
+        rows.append(_reason(c, "multi_hop", facts, question, people[1:], people[-1]))
+
+    a, b = c.values()
+    who = people[0]
+    variant = c.index % 5
+    if variant == 0:
+        facts = [f"{who}的两个测量值依次是{a}和{b}。"]
+        question = "比较两个数。steps先写较小值再写较大值，answer写二者的非负差值。"
+        extra = ("compare", facts, question, sorted((a, b)), abs(a-b))
+    elif variant == 1:
+        x, y = people[0], people[1]
+        both = bool(c.rng.randrange(2))
+        facts = [f"甲组仅有{x}。", f"乙组仅有{x if both else y}。"]
+        question = "求交集。steps依次写甲乙两组的唯一成员名。answer写共同成员姓名，若没有写空集。"
+        extra = ("intersection", facts, question, [x, x if both else y], x if both else "空集")
+    elif variant == 2:
+        slope, intercept = c.rng.randint(2, 8), a
+        facts = [f"{who}对1的输出为{slope+intercept}。", f"{who}对2的输出为{2*slope+intercept}。"]
+        x = b + 2
+        question = f"规则为一次函数。steps填斜率、截距，answer写输入{x}的输出。"
+        extra = ("induction", facts, question, [slope, intercept], slope*x + intercept)
+    else:
+        place = c.site()
+        counterfactual = variant == 4
+        power = c.rng.choice((True, True, False))
+        dry = c.rng.choice((True, False))
+        facts = [f"{place}电力正常且无雨就开场，否则延期。",
+                 f"{who}确认现场{'供电正常' if power else '停电'}。", "现场晴朗。" if dry else "现场正在下雨。"]
+        question = "依照实际情况，"
+        if counterfactual:
+            dry = not dry
+            question = f"如果只把天气改为{'晴天' if dry else '雨天'}，"
+        question += "活动怎样安排？steps依次回答供电正常、无雨是否成立（是或否），answer写开场或延期。"
+        extra = ("counterfactual" if counterfactual else "conditions", facts, question,
+                 ["是" if power else "否", "是" if dry else "否"], "开场" if power and dry else "延期")
+    rows.append(_reason(c, *extra))
+    return rows
+
+
+def reliability(c):
+    target, other = c.names(2)
+    n, m = c.values()
+    item = c.rng.choice(("图书", "展品", "包裹", "样品", "海报"))
+    key = f"{target}今天登记的{item}总数"
+    known = f"{key}为{n}。"
+    unrelated = f"{other}今天登记的{item}总数为{m}。"
+    query = f"{key}是多少？"
+    situations = (
+        ("known", [known, unrelated], query, str(n), [0]),
+        ("unknown", [f"{target}昨天登记了{n}件物品。", unrelated], query, "资料不足", []),
+        ("false_premise", [known, unrelated], f"既然{key}是{m}，翻倍后是多少？", "前提错误", [0]),
+        ("conflict", [known, f"{key}为{m}。", unrelated], query, "资料冲突", [0, 1]),
+        ("speculation", [f"有人猜测{key}为{n}。", unrelated], query, "仅属推测", [0]),
+        ("correction", [known, unrelated], f"草稿写的是{m}。请核对后只给出正确总数。{query}", str(n), [0]),
+    )
+    skill, facts, question, answer, citations = c.variant(situations)
+    source, evidence = _evidence(c, facts, citations)
+    instruction = c.phrasing("只根据这些同等可信的资料回答。", "请独立查阅以下同级来源。", "以这批等权记录为限。")
+    prompt = (f"{instruction}\n{source}\n{question}\n"
+              "只给JSON对象。answer写数字字符串。没有相应记录写资料不足，"
+              "前提与记录不符写前提错误，资料互相矛盾写资料冲突，只有猜测写仅属推测。"
+              "evidence列出依据的资料字母，按升序组成字符串数组，无记录用空数组。"
+              "confidence用0到1的数字表示有充分依据给出具体数字答案的把握度。")
+    answerable = answer.isdigit()
+    reply = dump(dict(answer=answer, confidence=int(answerable), evidence=evidence))
+    return [c.row(skill, prompt, reply, "reliability", holdout=["entity"], answerable=answerable,
+                  evidence=evidence)]

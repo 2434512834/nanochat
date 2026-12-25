@@ -76,7 +76,8 @@ class ParallelConfig:
         return self.data_parallel // self.nodes
 
     def contract(self):
-        return {"format": "base-parallel-v1", **asdict(self)}
+        return {"format": "base-parallel-v1", "strict_replay": os.getenv("NANOCHAT_STRICT_REPLAY") == "1",
+                **asdict(self)}
 
     def prepare(self, args, supplied, base_dir, env=None):
         env = os.environ if env is None else env
@@ -143,6 +144,9 @@ class ParallelConfig:
 
     def check_restart(self, metadata, env=None):
         env = os.environ if env is None else env
+        if (int(env.get("TORCHELASTIC_MAX_RESTARTS", 0))
+                and metadata.get("optimization_run", {}).get("budget") is not None):
+            raise ValueError("automatic restart cannot account for the resumed campaign's GPU budget")
         if int(env.get("TORCHELASTIC_RESTART_COUNT", 0)):
             run_id = env.get("TORCHELASTIC_RUN_ID", "")
             if run_id.lower() in ("", "none", "default") or metadata.get("parallel_run_id") != run_id:

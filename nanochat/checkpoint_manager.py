@@ -22,7 +22,10 @@ import torch.distributed as dist
 from filelock import FileLock
 
 from nanochat.common import apply_precision_policy, get_base_dir, resolve_precision_policy
-from nanochat.disk_preflight import check_free_space
+from nanochat.disk_preflight import (
+    DEFAULT_RESERVE_BYTES, check_free_space, checkpoint_policy, filesystem_report,
+    require_persistent_storage,
+)
 from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
@@ -229,6 +232,43 @@ def _check_tokenizer_directory(directory, step):
     return tokenizer_dir
 
 
+def _bind_training_state(metadata):
+    """Index canonical v2 fields without duplicating per-rank RNG or sampler state."""
+    step = metadata["step"]
+    ranks = metadata["optimizer_ranks"]
+    stage = metadata.get("stage_training") or {}
+    sft, rl = metadata.get("sft_resume") or {}, metadata.get("rl_resume") or {}
+    metadata["checkpoint_kind"] = checkpoint_policy(metadata["checkpoint_policy"])["kind"]
+    metadata.setdefault("parent_checkpoint_id", metadata.get("source_checkpoint_id")
+                        or (stage.get("source") or {}).get("checkpoint_id"))
+    metadata.setdefault("global_step", step)
+    metadata.setdefault("optimizer_step", step if ranks else None)
+    metadata["tokenizer_hash"] = metadata["tokenizer"]["sha256"]
+    identity = sft.get("data_fingerprint") or rl.get("data_fingerprint")
+    if not identity and stage.get("inputs"):
+        records = json.dumps(stage["inputs"], sort_keys=True, allow_nan=False, separators=(",", ":"))
+        identity = hashlib.sha256(records.encode()).hexdigest()
+    if not identity:
+        data = (metadata.get("dataloader") or {}).get("states") or []
+        if data:
+            identity = (data[0].get("config") or {}).get("dataset_signature")
+    metadata.setdefault("dataset_hash", identity or metadata.get("campaign_dataset_sha256"))
+    fields = {"optimizer_state": [_optimizer_filename(step, rank) for rank in ranks]}
+    if "sft_resume" in metadata:
+        fields.update(scheduler_state="sft_resume.config", rng_state="sft_resume.rank_states[].rng",
+                      data_cursor="sft_resume.rank_states[].packer", scaler_state="sft_resume.scaler_state")
+    elif "stage_resume" in metadata:
+        fields.update(scheduler_state="stage_resume.contract", rng_state="optimizer_state[].stage_rng",
+                      data_cursor="stage_resume.completed", sampling_state="optimizer_state[].stage_rng.sampler")
+    elif "loop_state" in metadata and "dataloader" in metadata:
+        fields.update(scheduler_state="training_schedule", rng_state="loop_state.torch_rng_states",
+                      data_cursor="dataloader.states", scaler_state="amp_scaler")
+    for key in ("sampling_state", "monitor_state", "budget_state"):
+        if key in metadata:
+            fields[key] = key
+    metadata["training_state_locations"] = fields
+
+
 def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_data,
                         tokenizer, digest, ranks, model_binding):
     model_name = f"model_{step:06d}.pt"
@@ -274,6 +314,8 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
         "checkpoint_manifest": manifest,
         "checkpoint_saved_wall_time": time.time(),
     }
+    if "checkpoint_policy" in metadata:
+        _bind_training_state(metadata)
     _validate_chat_state(metadata)
     _save_bytes(stage / meta_name, json.dumps(metadata, indent=2).encode("utf-8"))
     for filename in filenames:
@@ -303,18 +345,22 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
             try:
                 if type(step) is not int or step < 0:
                     raise ValueError("checkpoint step must be a nonnegative integer")
+                policy = (checkpoint_policy(meta_data["checkpoint_policy"])
+                          if "checkpoint_policy" in meta_data else None)
+                if policy and policy["persistent"]:
+                    require_persistent_storage(filesystem_report(directory))
                 directory.mkdir(parents=True, exist_ok=True)
                 resources.enter_context(FileLock(str(directory / f".step_{step:06d}.lock")))
                 if (directory / f"meta_{step:06d}.json").exists():
                     raise ValueError("already published")
                 stage = resources.enter_context(TemporaryDirectory(prefix=f".step_{step:06d}-", dir=directory))
-                preparation[0] = (stage, uuid4().hex, step, None)
+                preparation[0] = (stage, uuid4().hex, step, policy, None)
             except Exception as error:
                 preparation_error = error
-                preparation[0] = (None, None, None, str(error))
+                preparation[0] = (None, None, None, None, str(error))
         if distributed:
             dist.broadcast_object_list(preparation, src=0)
-        stage_path, checkpoint_id, primary_step, problem = preparation[0]
+        stage_path, checkpoint_id, primary_step, policy, problem = preparation[0]
         if problem is not None:
             raise _checkpoint_error(directory, step, problem) from preparation_error
         stage = Path(stage_path)
@@ -331,6 +377,13 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
                 raise ValueError("model state must be a dictionary")
             if optimizer_data is not None and not isinstance(optimizer_data, dict):
                 raise ValueError("optimizer state must be a dictionary")
+            local_policy = (checkpoint_policy(meta_data["checkpoint_policy"])
+                            if "checkpoint_policy" in meta_data else None)
+            if local_policy != policy:
+                raise ValueError("checkpoint policy differs across ranks")
+            if policy and policy["check_finite"]:
+                from nanochat.training_ops.health import require_finite_state
+                require_finite_state(model_data, optimizer_data)
             local_estimate = _estimate_checkpoint_write_bytes(
                 model_data, optimizer_data, meta_data, tokenizer, rank, directory,
             )
@@ -348,7 +401,9 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         preflight_error = None
         if rank == 0:
             try:
-                check_free_space(directory, sum(size for size, _ in estimates),
+                estimate = sum(size for size, _ in estimates)
+                check_free_space(directory, max(estimate, policy["estimated_version_bytes"] if policy else 0),
+                                 reserve_bytes=policy["reserve_bytes"] if policy else DEFAULT_RESERVE_BYTES,
                                  label=f"checkpoint step {step}")
             except Exception as error:
                 preflight_error = error
@@ -441,6 +496,12 @@ def _read_metadata(directory, step):
         )
     try:
         _validate_chat_state(metadata)
+        if "checkpoint_policy" in metadata:
+            policy = checkpoint_policy(metadata["checkpoint_policy"])
+            if metadata.get("checkpoint_kind") != policy["kind"]:
+                raise ValueError("checkpoint kind differs from publication policy")
+            if metadata.get("tokenizer_hash") != metadata.get("tokenizer", {}).get("sha256"):
+                raise ValueError("checkpoint tokenizer_hash conflicts with tokenizer binding")
     except ValueError as error:
         raise CheckpointCompatibilityError(f"Checkpoint {directory} step {step}: {error}") from error
     checkpoint_id = metadata.get("checkpoint_id")
@@ -768,6 +829,8 @@ def _check_state_rank_alignment(directory, step, metadata, ranks):
 
 def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=False):
     metadata = _read_metadata(directory, step)
+    if metadata.get("checkpoint_kind") == "diagnostic":
+        raise _checkpoint_error(directory, step, "diagnostic checkpoint excluded from automatic selection")
     resume = purpose == "resume"
     if resume:
         _verify_resume_metadata(directory, step, metadata)

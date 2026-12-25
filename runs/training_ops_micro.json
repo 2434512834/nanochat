@@ -1,0 +1,7 @@
+{
+  "monitor": {"enabled": true, "monitor_interval": 1, "sample_layers": [0], "sample_values": 128, "sample_tokens": 8, "sample_heads": 1, "activation_monitor": true},
+  "training_budget": {"max_steps": 4, "max_hours": 1, "expected_step_seconds": 5, "save_reserve_seconds": 30, "validation_reserve_seconds": 30},
+  "checkpoint": {"persistent": true, "check_finite": true, "reserve_bytes": 1048576, "future_versions": 4},
+  "experiment": {"id": "fixture-only", "fixture": true},
+  "offline": {"enabled": true}
+}

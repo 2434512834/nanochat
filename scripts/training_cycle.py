@@ -60,6 +60,9 @@ def validate(spec):
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             raise ValueError("Stage arguments must be strings")
         options = {a.split("=")[0] for a in args}
+        if s["mode"] == "sft":
+            from scripts.sft_cycle import check_inputs
+            check_inputs(args)
         if options & {"--model-tag", "--num-iterations", "--model-step", "--init-source", "--output-dir",
                       "--resume-step", "--resume-from-step", "--load-optimizer"}:
             raise ValueError("The cycle manages checkpoint selection and steps")
@@ -266,7 +269,7 @@ def verify_reward_inputs(metrics, proxy, binding, source_id):
         raise ValueError("Reward inputs, checkpoint or validation metrics changed")
 
 
-def run_cycle(spec, run_native, evaluate, gate_rejected):
+def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, launch_args=()):
     root = Path(spec["run_dir"]).resolve()
     if isinstance(spec.get("strict_policy"), str):
         spec = dict(spec, strict_policy=parse_training_row(Path(spec["strict_policy"]).read_bytes()))
@@ -277,13 +280,19 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             recipe = parse_training_row(Path(recipe).read_bytes())
         spec = dict(spec, mid_training=recipe)
     validate(spec)
+    if "training_ops" in spec:
+        from nanochat.local_recipe import digest
+        if (not admission or admission.get("status") not in ("READY", "READY_WITH_WARNINGS")
+                or admission.get("plan_sha256") != digest(spec)):
+            raise ValueError("Managed training requires a fresh launch_text admission for this exact plan")
     check_teacher_inputs(spec["stages"])
     view = spec.get("parquet_view")
     if view is not None:
         from scripts.text_inventory import verify_view
         verify_view(Path(view["directory"]), view)
     root.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(root / ".cycle.lock"), timeout=0), base_directory(root):
+    from contextlib import ExitStack
+    with FileLock(str(root / ".cycle.lock"), timeout=0), base_directory(root), ExitStack() as lifecycle:
         if (root/"selection.json").exists() or (root/"final.json").exists():
             raise ValueError("Selection frozen. This run cannot resume training")
         plan = root / "plan.json"
@@ -296,6 +305,13 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             publish(plan, spec)
         if parse_training_row(plan.read_bytes()) != spec:
             raise ValueError("Plan changed. Use a fresh run_dir")
+        if "training_ops" in spec:
+            from nanochat.training_ops.admission import install_tokenizer
+            from nanochat.training_ops.experiments import experiment
+            from nanochat.training_ops.runtime import cycle_environment
+            lifecycle.enter_context(cycle_environment(spec, root))
+            lifecycle.enter_context(experiment(root, spec, admission, launch_args))
+            install_tokenizer(root, spec["training_ops"]["tokenizer"])
         if "strict_policy" in spec and (root/"training_candidates.json").exists():
             from eval.strict import read, check_inventory
             pool = read(root / "training_candidates.json")
@@ -400,7 +416,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 probes = set(probes).union(key.hex() for split in extra["sft_rows"]
                                            for row in split for key in questions(row["messages"]))
         extra.pop("sft_rows", None)
+        # Managed cycles installed the pinned tokenizer before resolving the stages.
+        # The legacy zh bootstrap expects a single-source curriculum. A mixed
+        # recipe still has its source manifests checked and is replayed below.
+        if "training_ops" not in spec and local:
+            sft_cycle.prepare_zh_tokenizer(local, stages[0], root)
         if not (root / "tokenizer").exists():
+            if "training_ops" in spec:
+                raise ValueError("Pinned tokenizer disappeared after admission")
             execute("tok_train", stages[0].get("args", []))
         from nanochat.tokenizer import get_tokenizer
         tok = get_tokenizer()
@@ -506,6 +529,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
 
         for i, stage in enumerate(stages[1:], 1):
             mode = stage["mode"]
+            if "training_ops" in spec:
+                from nanochat.training_ops.admission import check_stage_identity
+                check_stage_identity(spec, stage)
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
             tag = Path(previous["dir"]).name if mode == "sft" else f"stage{i}"
             output = root / CHECKPOINT_FAMILIES[family] / tag
@@ -592,6 +618,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
 
         if "self_improve" in spec:
             from scripts.self_improve import run
+            if "training_ops" in spec:
+                check_stage_identity(spec, {"mode": "self_improve"})
             from uuid import uuid4
             attempt = "repair-" + uuid4().hex
             config = dict(spec["self_improve"], run_dir=str(root / attempt),

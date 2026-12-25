@@ -43,7 +43,7 @@ ACTUAL_CONFIG_KEYS = (
     "audit_logp", "audit_logp_update", "audit_trajectories", "policy_probe_every",
     "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
-    "validation_partition",
+    "validation_partition", "model_seed", "sft_shuffle_seed", "matrix_optimizer", "lr_phases",
 )
 
 
@@ -147,6 +147,14 @@ def _git_revision(root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def git_context(root):
+    branch = subprocess.run(["git", "branch", "--show-current"], cwd=root, capture_output=True, text=True)
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=root,
+                           capture_output=True)
+    return dict(branch=branch.stdout.strip() if not branch.returncode else None,
+                dirty_state=bool(dirty.stdout) if not dirty.returncode else None)
+
+
 def local_device_topology(rank: int, local_rank: int, device: torch.device) -> dict:
     """Describe one rank's actual device for a gathered run manifest."""
     entry = {"rank": rank, "local_rank": local_rank, "host": socket.gethostname(),
@@ -217,6 +225,7 @@ class RunRecorder:
             "phase": self.phase,
             "started_at_utc": _utc_now(),
             "git_commit": _git_revision(source_root),
+            **git_context(source_root),
             "source_fingerprint": source["sha256"],
             "source_files": source["files"],
             "source_snapshot": "source.tar.gz",
@@ -232,6 +241,7 @@ class RunRecorder:
                 "cuda_device": device,
                 "variables": {key: os.environ[key] for key in ENVIRONMENT_KEYS if key in os.environ},
             },
+            **({"fixture": True} if effective.get("fixture") else {}),
             "effective_config": {key: effective[key] for key in ACTUAL_CONFIG_KEYS if key in effective},
             "data_fingerprints": data_fingerprints or {},
             "tokenizer_sha256": tokenizer_sha256,

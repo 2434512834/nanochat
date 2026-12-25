@@ -1,0 +1,22 @@
+{
+  "schema": "zh-paired-v1",
+  "seeds": [42, 43, 44],
+  "generation": {"temperature": 0.0, "max_new_tokens": 128, "enable_tools": false},
+  "controls": [
+    "initial_weights_sha256", "split_sha256", "seed", "supervised_tokens",
+    "training_steps", "suite_sha256", "generation", "context_length"
+  ],
+  "arms": {
+    "baseline": {"changes": []},
+    "multitask": {"changes": ["task_mixture"]},
+    "curriculum": {"changes": ["sample_order"]},
+    "entity_binding": {"changes": ["entity_binding_supervision"]},
+    "evidence": {"changes": ["evidence_supervision"]},
+    "conditional_embedding": {"changes": ["conditioning_parameters"]},
+    "replay": {"changes": ["replayed_examples"]},
+    "distillation": {"changes": ["teacher_targets"]},
+    "dpo": {"changes": ["preference_pairs", "objective"]},
+    "rlvr": {"changes": ["verifiable_reward", "rollouts", "objective"]},
+    "self_correction": {"changes": ["revision_passes"]}
+  }
+}

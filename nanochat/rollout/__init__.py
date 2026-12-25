@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 import random
+import time
 from collections import deque
 
 import torch
@@ -64,9 +65,11 @@ def stream_groups(examples, sample, rng, prefetch):
             yield pending.popleft().result()
 
 
-def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks, *, audit=False):
+def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks, *, audit=False, evidence=None):
+    from nanochat.training_routes.agent_examples import task_key
     key = prompt(example)
-    verifier, steps, history_messages, env, _ = tasks[key] if tasks is not None else (args.verifier, [], [], {}, 0)
+    identity = task_key(example)
+    verifier, steps, history_messages, env, _ = tasks[identity] if tasks is not None else (args.verifier, [], [], {}, 0)
     answer = tok.decode(list(example[0][1][len(key)-1:-1]))
     stop = tok.encode_special("<|assistant_end|>")
     special = {tok.encode_special(s) for s in tok.get_special_tokens()}
@@ -75,6 +78,8 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
     def episode(seed):
         lengths = []
         actions = set()
+        replies = []
+        seconds = dict(generation=0., tools=0., verification=0.)
 
         def finish(seq, raw, issue="", learned=0.):
             # Check before multiplying. Tiny negatives can round to -0.0,
@@ -83,6 +88,15 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
                     or type(learned) not in (int, float) or not 0 <= learned <= 1):
                 raise InvalidReward("Invalid verifier or learned reward")
             bonus = .25 * learned
+            if evidence is not None:
+                events = getattr(session, "events", [])
+                errors = [event["error_type"] for event in events if event.get("error_type")]
+                if issue:
+                    errors.append(issue)
+                diagnostics = session.diagnostics() if interactive and env.get("protocol_version") == 2 else {}
+                evidence.episode(dict(identity=identity, seed=seed, length=sum(lengths), turns=lengths,
+                                      replies=replies, events=events, errors=errors, diagnostics=diagnostics,
+                                      seconds=seconds, verified=raw == 1, raw_reward=raw, learned_bonus=bonus))
             if audit:
                 return seq, raw, tuple(lengths), issue, bonus
             # In strict mode only independently verified successes may
@@ -99,13 +113,19 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
         remaining = getattr(args, "episode_budget", 0) or limit
         for turn in range(turns):
             reply = []
+            if evidence is not None:
+                started = time.monotonic()
             for token in model.generate(prefix, min(remaining, args.reply_budget, limit-len(prefix)),
-                                        temperature=0. if evaluate else 1., seed=(seed+turn) % 2**31):
+                                        temperature=0. if evaluate else getattr(args, "temperature", 1.),
+                                        seed=(seed+turn) % 2**31):
                 reply.append(token)
                 if token in special:
                     break
             if not reply:
                 raise ValueError("Empty rollout")
+            if evidence is not None:
+                seconds["generation"] += time.monotonic() - started
+                replies.append(dict(ids=reply, text=tok.decode(reply), stopped=reply[-1] == stop))
             remaining -= len(reply)
             lengths.append(len(reply))
             labels.extend(reply)
@@ -121,9 +141,20 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
                     if (audit or getattr(args, "joint_policy", False)) and (session.state, text) in actions:
                         return finish(seq, 0., "loop")
                     actions.add((session.state, text))
+                if evidence is not None:
+                    started = time.monotonic()
                 observation = session.step(text)
+                if evidence is not None:
+                    seconds["verification" if session.done else "tools"] += time.monotonic() - started
                 if session.done:
-                    return finish(seq, float(session.passed))
+                    reward = float(session.passed)
+                    learned = 0.
+                    if env.get("protocol_version") == 2 and not evaluate:
+                        reward = session.reward(getattr(args, "agent_reward_config", None))
+                        # Never give a learned bonus to an unverified trajectory.
+                        if session.passed and scorer:
+                            learned = scorer(prefix, text)
+                    return finish(seq, reward, learned=learned)
             elif turn == len(steps):
                 reward = score(verifier, history_messages, text, answer, env) if valid else 0.
                 learned = scorer(prefix, text) if scorer and valid else 0.

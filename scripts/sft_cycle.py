@@ -24,10 +24,44 @@ def _load(path):
     return plan, binding
 
 
+SOURCE_OPTIONS = {"--sft-dataset-path", "--verifiable-task-dir", "--reasoning-corpus", "--sft-sampling-recipe"}
+
+
+def replace_input(args, option, expected, replacement):
+    """Rewrite exactly one declared input, accepting either argparse spelling."""
+    positions = [i for i, a in enumerate(args) if a.partition("=")[0] == option]
+    if len(positions) != 1:
+        raise ValueError(f"Expected exactly one {option}")
+    i, = positions
+    _, sep, value = args[i].partition("=")
+    end = i + (1 if sep else 2)
+    if end > len(args) or (value if sep else args[i+1]) != expected:
+        raise ValueError(f"Unexpected {option} path, expected {expected}")
+    return [*args[:i], *replacement, *args[end:]]
+
+
+def check_inputs(args):
+    options = [a.partition("=")[0] for a in args if a.partition("=")[0] in SOURCE_OPTIONS]
+    if len(options) > 1:
+        raise ValueError(f"Duplicate or mutually exclusive SFT inputs: {options}")
+    return options[0] if options else None
+
+
 def bind(stage, path, *, conditional_embedding=False):
     """Replace only the formal dialogue input, preserving all validation controls."""
     _, binding = _load(path)
-    args = [a for a in stage["args"] if not a.startswith("--sft-dataset-path=")]
+    args = list(stage["args"])
+    option = check_inputs(args)
+    if option:
+        if option != "--sft-dataset-path":
+            raise ValueError(f"Cannot override explicit {option} with a local recipe")
+        index = next(i for i, a in enumerate(args) if a.partition("=")[0] == option)
+        _, sep, value = args[index].partition("=")
+        if not sep:
+            value = next(iter(args[index+1:]), "")
+        if not value or value.startswith("--"):
+            raise ValueError(f"Missing value for {option}")
+        args = replace_input(args, option, value, [])
     if integer(stage, "max-seq-len") is None:
         args.append(f"--max-seq-len={binding['capacity'] - 1}")
     if conditional_embedding:
@@ -35,8 +69,9 @@ def bind(stage, path, *, conditional_embedding=False):
             args.append("--isolate-conversations=1")
         args.append("--conditional-embedding")
     args.append(f"--sft-sampling-recipe={binding['path']}")
-    stage.update(steps=-1, local_recipe=binding, args=args)
-    validate(stage)
+    candidate = dict(stage, steps=-1, local_recipe=binding, args=args)
+    validate(candidate)
+    stage.update(candidate)
 
 
 def validate(stage):
@@ -49,7 +84,9 @@ def validate(stage):
             raise ValueError("Conditional SFT requires one explicit flag and isolated conversations")
     paths = [a for a in args if a.split("=", 1)[0] == "--sft-sampling-recipe"]
     if (stage["mode"] != "sft" or type(stage["steps"]) is not int or stage["steps"] != -1
-            or flags & {"--sft-dataset-path", "--verifiable-task-dir", "--reasoning-corpus", "--verify-rl-holdout"}
+            or flags & {"--sft-dataset-path", "--verifiable-task-dir", "--reasoning-corpus", "--verify-rl-holdout",
+                        "--reject-cross-split-duplicates"}
+            or integer(stage, "sft-test-tokens", 0) != 0
             or integer(stage, "chatcore-every", -1) != -1
             or paths != [f"--sft-sampling-recipe={binding['path']}"]
             or integer(stage, "max-seq-len") != binding["capacity"] - 1):
@@ -58,6 +95,34 @@ def validate(stage):
     if expected != binding:
         raise ValueError("Frozen local SFT recipe changed")
     return plan
+
+
+def prepare_zh_tokenizer(stage, tokenizer_stage, root):
+    """Bootstrap a new cycle from the tokenizer that encoded the frozen Chinese epoch."""
+    from tempfile import TemporaryDirectory
+    from nanochat.tokenizer import RustBPETokenizer
+
+    recipe = validate(stage)
+    sources = recipe["spec"]["sources"]
+    if not any(s["kind"] == "zh" for s in sources):
+        return False
+    if len(sources) != 1 or not sources[0].get("tokenizer_dir"):
+        raise ValueError("Chinese SFT needs a frozen tokenizer directory for the full cycle")
+    target = root / "tokenizer"
+    if target.is_symlink():
+        raise ValueError("Unexpected tokenizer link in run directory")
+    directory = target if target.exists() else Path(sources[0]["tokenizer_dir"])
+    tok = RustBPETokenizer.from_directory(directory, expected_sha256=recipe["tokenizer"])
+    requested = integer(tokenizer_stage, "vocab-size")
+    if requested is not None and tok.get_vocab_size() != requested:
+        raise ValueError("Frozen tokenizer vocabulary differs from the requested cycle")
+    if not target.exists():
+        with TemporaryDirectory(dir=root) as temp:
+            staged = Path(temp) / "tokenizer"
+            tok.save(staged)
+            RustBPETokenizer.from_directory(staged, expected_sha256=recipe["tokenizer"])
+            staged.rename(target)
+    return True
 
 
 def audit_rows(stage):
@@ -114,4 +179,8 @@ def complete(stage, meta, step):
         return False
     if targets != binding["supervised_tokens"]:
         raise ValueError("Local SFT effective targets disagree with the frozen epoch")
+    plan = validate(stage)
+    if "source_audit" in plan:
+        from nanochat.training_ops.mixture import compare_committed
+        compare_committed(plan, meta["sft_exposures"]["local_distribution"])
     return True

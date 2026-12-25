@@ -108,7 +108,8 @@ if __name__ == "__main__":
                         help="Set compute precision for every training stage in the generated recipe")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--mid-budget", type=Path)
-    parser.add_argument("--sft-local-recipe", type=Path, help="Frozen local-sft-v1 file for exactly one SFT epoch")
+    parser.add_argument("--sft-local-recipe", "--sft-sampling-recipe", type=Path,
+                        help="Frozen local-sft-v1 file for exactly one SFT epoch")
     parser.add_argument("--conditional-embedding", action="store_true",
                         help="Enable four-level compression embeddings in the local SFT epoch")
     residual_options(parser)

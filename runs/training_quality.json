@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {"source_id": "math", "path": "data/mid/math.jsonl", "task": "math", "split": "train", "origin": "TEMPLATE"},
+    {"source_id": "math", "path": "data/mid/math_val.jsonl", "task": "math", "split": "validation", "origin": "TEMPLATE"},
+    {"source_id": "code", "path": "data/mid/code.jsonl", "task": "code", "split": "train", "origin": "TEMPLATE", "code_language": "python"},
+    {"source_id": "code", "path": "data/mid/code_val.jsonl", "task": "code", "split": "validation", "origin": "TEMPLATE", "code_language": "python"},
+    {"source_id": "long", "path": "data/mid/long.jsonl", "task": "long", "split": "train", "origin": "MIXED", "long_type": "concatenated"},
+    {"source_id": "long", "path": "data/mid/long_val.jsonl", "task": "long", "split": "validation", "origin": "MIXED", "long_type": "concatenated"}
+  ],
+  "options": {"policy": "report_only", "near_method": "lsh", "near_threshold": 0.85}
+}

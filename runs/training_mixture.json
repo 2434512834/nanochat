@@ -1,0 +1,24 @@
+{
+  "field": "source_id",
+  "weight_unit": "supervised",
+  "max_weight_error": 0.03,
+  "seed": 42,
+  "samples": 3000,
+  "sources": [
+    {"id": "dialogue", "kind": "lccc", "path": "data/dialogue", "task": "conversation", "origin": "REAL", "train_limit": 4096, "dev_limit": 512},
+    {"id": "verified", "kind": "verifiable", "path": "data/verifiable", "origin": "SYNTHETIC"},
+    {"id": "reasoning", "kind": "reasoning", "path": "data/reasoning", "origin": "MIXED"},
+    {"id": "binding", "kind": "jsonl", "path": "data/local_binding", "task": "binding", "origin": "UNKNOWN"}
+  ],
+  "weights": {"dialogue": 0.4, "verified": 0.2, "reasoning": 0.25, "binding": 0.15},
+  "caps": {"sample_id": 1, "cluster": 1, "content": 1},
+  "source_limits": {
+    "dialogue": {"min_coverage": 0.05, "max_exposures": 1},
+    "verified": {"min_supervised": 1},
+    "reasoning": {"min_supervised": 1},
+    "binding": {"min_documents": 20, "max_exposures": 1}
+  },
+  "min_task_supervised": {"binding": 20},
+  "coverage": {"min_supervised_tokens": 3000},
+  "data_quality": {"policy": "report_only", "near_method": "prefix", "near_threshold": 0.85}
+}

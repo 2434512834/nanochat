@@ -1,0 +1,23 @@
+{
+  "phases": [
+    {
+      "start_step": 1,
+      "levels": {
+        "0": 10,
+        "1": 15,
+        "2": 20,
+        "3": 25,
+        "4": 15,
+        "5": 10,
+        "6": 5
+      }
+    }
+  ],
+  "dev": {
+    "initial_level": 2,
+    "every": 8,
+    "threshold": 0.6
+  },
+  "basic_replay": 0.1,
+  "hard_replay": 0.2
+}

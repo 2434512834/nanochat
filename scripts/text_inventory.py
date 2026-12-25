@@ -18,13 +18,13 @@ from tasks.lccc import classify_lccc_turns
 COLUMNS = {"base": "text", "dialogue": "turns"}
 
 
-def files(root):
-    return [(name, split, Path(file)) for name in COLUMNS for split in ("train", "val")
+def files(root, *, base_only=False):
+    return [(name, split, Path(file)) for name in (("base",) if base_only else COLUMNS) for split in ("train", "val")
             for file in get_parquet_paths(split, root / name)]
 
 
-def fingerprints(root):
-    return {p.relative_to(root).as_posix(): sha256_file(p) for _, _, p in files(root)}
+def fingerprints(root, *, base_only=False):
+    return {p.relative_to(root).as_posix(): sha256_file(p) for _, _, p in files(root, base_only=base_only)}
 
 
 def identities(path, name, stats):
@@ -42,9 +42,9 @@ def identities(path, name, stats):
                     yield tuple(questions(decision["messages"]))
 
 
-def stage_inputs(source, dest, excluded):
+def stage_inputs(source, dest, excluded, *, base_only=False):
     """Keep validation keys only in RAM. Stream training keys to the exclusion inventory."""
-    shards = files(source)
+    shards = files(source, base_only=base_only)
     stats = {f"{name}/{split}": Counter() for name, split, _ in shards}
     validation, held = {}, set()
     for name, split, path in shards:
@@ -84,25 +84,28 @@ def stage_inputs(source, dest, excluded):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with pq.ParquetFile(path) as shard:
                     pq.write_table(shard.read().filter(pa.array(keep)), target)
-    for name in COLUMNS:
+    for name in (("base",) if base_only else COLUMNS):
         if not stats[f"{name}/val"]["kept"] or not stats[f"{name}/train"]["rows"]:
             raise ValueError(f"No independent training/validation rows remain for {name}")
     return stats
 
 
 def verify_view(root, manifest):
-    if (fingerprints(root) != manifest["shards"] or
+    base_only = manifest.get("identity", {}).get("base_only", False)
+    if (fingerprints(root, base_only=base_only) != manifest["shards"] or
             sha256_file(root / "training.sha256") != manifest["inventory_digest"]):
         raise ValueError("Staged Parquet data or exclusion inventory changed")
 
 
-def prepare_view(source, cache, cases):
+def prepare_view(source, cache, cases, *, base_only=False):
     source = source.resolve()
     cache = cache.resolve()
     if any(cache.is_relative_to(source / name) for name in COLUMNS):
         raise ValueError("Do not stage into an input directory")
     excluded = {k for case in cases for k in questions(case["messages"])}
-    identity = dict(version=1, raw=fingerprints(source), dev=sorted(k.hex() for k in excluded))
+    identity = dict(version=1, raw=fingerprints(source, base_only=base_only), dev=sorted(k.hex() for k in excluded))
+    if base_only:
+        identity["base_only"] = True
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache.mkdir(parents=True, exist_ok=True)
     root = cache / key
@@ -116,10 +119,10 @@ def prepare_view(source, cache, cases):
             with TemporaryDirectory(dir=cache) as temp:
                 stage = Path(temp) / "view"
                 stage.mkdir()
-                stats = stage_inputs(source, stage, excluded)
-                manifest = dict(identity=identity, stats=stats, shards=fingerprints(stage),
+                stats = stage_inputs(source, stage, excluded, base_only=base_only)
+                manifest = dict(identity=identity, stats=stats, shards=fingerprints(stage, base_only=base_only),
                                 inventory_digest=sha256_file(stage / "training.sha256"))
-                if fingerprints(source) != identity["raw"]:
+                if fingerprints(source, base_only=base_only) != identity["raw"]:
                     raise ValueError("Parquet sources changed during staging")
                 (stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
                 stage.rename(root)
@@ -127,11 +130,26 @@ def prepare_view(source, cache, cases):
 
 
 def bind_view(spec, root, manifest):
+    from scripts.sft_cycle import check_inputs, replace_input, validate
+    replacements = []
     for stage in spec["stages"]:
-        if stage["mode"] == "sft" and "local_recipe" in stage:
-            continue
+        if stage["mode"] == "sft":
+            check_inputs(stage["args"])
+            if "local_recipe" in stage:
+                validate(stage)
+                if manifest.get("identity", {}).get("base_only"):
+                    from scripts.sft_cycle import audit_rows
+                    train, _ = audit_rows(stage)
+                    prompts = {key for row in train for key in questions(row["messages"])}
+                    for name, split, path in files(root, base_only=True):
+                        if split == "val" and any(not prompts.isdisjoint(keys)
+                                                  for keys in identities(path, name, Counter())):
+                            raise ValueError(f"SFT train prompt in BASE validation: {path}")
+                continue
         if stage["mode"] in ("tokenizer", "base", "sft"):
             name, option = ("dialogue", "--sft-dataset-path") if stage["mode"] == "sft" else ("base", "--dataset-path")
-            args = stage["args"]
-            args[args.index(f"{option}=data/{name}")] = f"{option}={root / name}"
+            args = replace_input(stage["args"], option, f"data/{name}", [f"{option}={root / name}"])
+            replacements.append((stage, args))
+    for stage, args in replacements:
+        stage["args"] = args
     spec["parquet_view"] = dict(directory=str(root), **manifest)

@@ -1,0 +1,56 @@
+{
+  "tokenizer": {"directory": "artifacts/tokenizer"},
+  "sft": {"recipe": "artifacts/sft-v1.json"},
+  "data_sources": {
+    "math": {"origin": "TEMPLATE"},
+    "code": {"origin": "TEMPLATE"},
+    "long": {"origin": "MIXED", "long_type": "concatenated"}
+  },
+  "data_quality": {
+    "policy": "report_only",
+    "near_method": "prefix",
+    "near_threshold": 0.85,
+    "block_cross": ["near", "gold_in_prompt"],
+    "reject": ["max_replacement_ratio", "max_control_ratio"]
+  },
+  "training_budget": {
+    "max_hours": 12,
+    "max_gpu_hours": 12,
+    "save_reserve_seconds": 300,
+    "validation_reserve_seconds": 300,
+    "expected_step_seconds": 90,
+    "warmup_steps": 5,
+    "window_size": 64
+  },
+  "checkpoint": {
+    "persistent": true,
+    "kind": "latest",
+    "check_finite": true,
+    "future_versions": 264,
+    "reserve_bytes": 4294967296
+  },
+  "resource_limit": {
+    "vram_bytes": 85899345920,
+    "reserve_vram_bytes": 6442450944,
+    "min_cpu_free_bytes": 12884901888,
+    "min_temp_bytes": 1073741824,
+    "matrix_optimizer": "muon"
+  },
+  "monitor": {
+    "enabled": true,
+    "monitor_interval": 100,
+    "sample_tokens": 16,
+    "sample_heads": 2,
+    "activation_monitor": false,
+    "diagnostic_mode": false,
+    "record_histogram": false,
+    "auto_lr": false,
+    "stop_on_regression": false,
+    "plateau_patience": 4,
+    "limits": {"stalled_sample": {"max": 0, "action": "diagnose", "level": "WARNING"}}
+  },
+  "experiment": {"id": "zh-d32-managed", "index": "outputs/training-catalog.sqlite"},
+  "report": {"enabled": true},
+  "offline": {"enabled": true},
+  "recovery": {"max_retries": 2}
+}

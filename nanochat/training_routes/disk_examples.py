@@ -14,7 +14,8 @@ class DiskExamples(Sequence):
         self.file.seek(0, 2)
         for example in examples:
             self.offsets.append(self.file.tell())
-            self.file.write(json.dumps(example, separators=(",", ":")).encode("ascii") + b"\n")
+            record = {"pairs": example, "info": example.info} if hasattr(example, "info") else example
+            self.file.write(json.dumps(record, separators=(",", ":")).encode("ascii") + b"\n")
 
     def __len__(self):
         return len(self.offsets)
@@ -23,7 +24,11 @@ class DiskExamples(Sequence):
         if isinstance(index, slice):
             return [self[i] for i in range(*index.indices(len(self)))]
         self.file.seek(self.offsets[index])
-        return tuple((ids, targets) for ids, targets in json.loads(self.file.readline()))
+        record = json.loads(self.file.readline())
+        if isinstance(record, dict):
+            from .agent_examples import StageExample
+            return StageExample(map(tuple, record["pairs"]), record["info"])
+        return tuple(map(tuple, record))
 
     def retain(self, indices):
         self.offsets = array("Q", (self.offsets[i] for i in indices))

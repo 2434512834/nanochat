@@ -4,7 +4,8 @@ import math
 import torch
 import torch.distributed as dist
 
-from nanochat.rollout import InvalidReward, prompt
+from nanochat.rollout import InvalidReward
+from .agent_examples import task_key
 from .admission import parse_training_json
 
 
@@ -57,7 +58,7 @@ class JointControl:
         if name not in self.bins:
             bins = [[],[],[]]
             for i, ex in enumerate(dataset):
-                d = tasks[prompt(ex)][4]
+                d = tasks[task_key(ex)][4]
                 bins[min(2, int(d*3))].append((d,i))
             self.bins[name] = [sorted(b) for b in bins]
         from bisect import bisect_right

@@ -66,6 +66,7 @@ def run(evaluate=False):
 
 
 def _execute(a, p, group, evaluate):
+    ops_started = time.monotonic()
     options = {"expert_group": group} if a.expert_parallel else {}
     device = torch.device(a.device)
     if not evaluate and a.compute_dtype is not None:
@@ -163,8 +164,20 @@ def _execute(a, p, group, evaluate):
 
         started = time.monotonic()
         total_targets = 0
+        if not evaluate:
+            import os
+            from nanochat.training_ops.runtime import operations, Controls
+            controls = Controls(operations(), "indexer", os.environ.get("NANOCHAT_BASE_DIR", a.output_dir),
+                                group.rank, group.size, device, ops_started, None, checkpoint_dir=a.output_dir)
+            if controls.timed:
+                per_token = model.estimate_flops(sequence_len=capacity)
         for (step, cropped), tokens in batches(documents(), a.device):
             if not evaluate:
+                if controls.timed:
+                    step_start = time.monotonic()
+                    if not controls.reserve(tokens.shape[1] * group.size, group.size, per_token):
+                        controls.close()
+                        raise SystemExit(130)
                 opt.zero_grad(set_to_none=True)
                 for layer in layers:
                     layer.top_k = final + ((a.initial_k or final)-final)*(count-step)//max(count-1, 1)
@@ -223,6 +236,11 @@ def _execute(a, p, group, evaluate):
                             layer.observer = observer
                 else:
                     opt.step()
+                if controls.timed:
+                    controls.complete(time.monotonic() - step_start, tokens.shape[1] * group.size,
+                                      (tokens.shape[1] - 1) * group.size, group.size, per_token)
+                elif controls.config:
+                    controls.progress()
             total_targets += tokens.shape[1] - 1
             metrics.update(cropped_tokens=cropped, targets_per_second=total_targets / max(time.monotonic() - started, 1e-9))
             print(json.dumps(dict(step=step, budget=layers[0].top_k, **metrics), allow_nan=False))
@@ -259,8 +277,12 @@ def _execute(a, p, group, evaluate):
             if quality["sparse_mass"] is None or quality["sparse_mass"] < a.min_mass:
                 raise ValueError("Indexer validation coverage below min-mass")
         weights = checkpoint_weights(model)
-        if group.rank == 0:
-            save_checkpoint(a.output_dir, count, weights, None, fields, tokenizer=tok)
+        fields.update(controls.metadata())
+        try:
+            if group.rank == 0:
+                save_checkpoint(a.output_dir, count, weights, None, fields, tokenizer=tok)
+        finally:
+            controls.close()
 
 
 if __name__ == "__main__":

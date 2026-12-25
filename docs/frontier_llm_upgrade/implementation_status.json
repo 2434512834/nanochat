@@ -1,0 +1,1053 @@
+{
+  "overall": "BLOCKED",
+  "single_card": "PASS WITH LIMITATIONS",
+  "date": "2026-12-25",
+  "baseline_git": "ce3656fa8eedbbd4c56006c91279eadbd35d64ea",
+  "later_shared_worktree_head": "cd653c842443d208b06b96d3e91307753fcd1327",
+  "reproducibility": "Separate LF SHA-256 manifests. Concurrent worktree changes are not covered.",
+  "project_runtime": "Linux cloud. WSL unavailable.",
+  "authorized_steps": 4,
+  "A800": {
+    "maximum_minutes": 30,
+    "started": "2026-12-25T16:49:56+08:00",
+    "last_job_exited": "2026-12-25T17:17:32+08:00",
+    "elapsed_window_seconds": 1656,
+    "billed_price": null,
+    "after": {
+      "gpu_free_mib": 81046,
+      "utilization_pct": 0
+    }
+  },
+  "formal_training": false,
+  "quality_trial": false,
+  "distributed_tests": false,
+  "additional_gpu_after_cutoff": false,
+  "exclusions": [
+    "100 vs 50+50",
+    "compiled throughput",
+    "multi-process distributed validation",
+    "full-model D32 retraining",
+    "model quality claims"
+  ],
+  "sha256": {
+    "evidence.tgz": "4cf6bbeefeff8c4f6c0a489296e7cf1a48ac58d2ed9a2559a0f8fc342747a770",
+    "latestresult.tgz": "e24c73f18f526955eacd8da72d40c282ceaef70468a39b930c45e5f77b3903d1",
+    "cpuoverlay.tgz": "3457849e8ed95b3cdc0fde5ce11d2a2ced90c6d683bd80975eb3c52e7f847f5a"
+  },
+  "checks": {
+    "cpu_final": {
+      "passed": 134,
+      "skipped": 4
+    },
+    "capacity": {
+      "passed": 9,
+      "shapes": 36
+    },
+    "faults": {
+      "passed": 16
+    },
+    "recipe": {
+      "passed": 1
+    },
+    "gpu_mid_sft": {
+      "passed": 3,
+      "includes_cpu": true
+    },
+    "kv_cache": {
+      "passed": 38
+    },
+    "attention": {
+      "passed": 13
+    },
+    "moe_swiglu": {
+      "passed": 47
+    },
+    "full_sequence": {
+      "passed_unique": 15,
+      "complete_single_run": false
+    },
+    "extended_cpu": {
+      "passed": 252,
+      "skipped": 23,
+      "failed": 3,
+      "rerun_pass": 1,
+      "unresolved": [
+        "test_all_rewards",
+        "test_code_isolation"
+      ]
+    }
+  },
+  "features": [
+    {
+      "name": "complete_64_row_groups",
+      "status": "PASS",
+      "limits": "No source fix required"
+    },
+    {
+      "name": "mid_budget",
+      "status": "PASS WITH LIMITATIONS",
+      "limits": "One short stage updated"
+    },
+    {
+      "name": "one_epoch_mixture",
+      "status": "PASS WITH LIMITATIONS",
+      "limits": "Opt-in"
+    },
+    {
+      "name": "diverse_facts",
+      "status": "PASS WITH LIMITATIONS",
+      "limits": "312/2000 rule matches, not model performance"
+    },
+    {
+      "name": "external_receipts",
+      "status": "PARTIAL",
+      "limits": "Two limited local rescorings, seven external decisions"
+    },
+    {
+      "name": "base_4_vs_2plus2",
+      "status": "PASS",
+      "limits": "Same-path byte checks for short fixtures"
+    },
+    {
+      "name": "long_dsa_query_blocks",
+      "status": "FAIL",
+      "limits": "Removed from production dispatch"
+    },
+    {
+      "name": "capacity",
+      "status": "PASS WITH LIMITATIONS",
+      "limits": "Meta only"
+    },
+    {
+      "name": "DP_DDP_FSdp2_EP_DCP",
+      "status": "NOT VERIFIED",
+      "limits": "Restricted development routes only"
+    },
+    {
+      "name": "TP_PP_SP_CP_changed_training_world_size",
+      "status": "PARTIAL",
+      "limits": "No end-to-end cross-process execution"
+    },
+    {
+      "name": "reasoning_RL_reward_blind_evaluation",
+      "status": "BLOCKED",
+      "limits": "No independent gains"
+    },
+    {
+      "name": "sandbox",
+      "status": "BLOCKED",
+      "limits": "Missing bwrap"
+    },
+    {
+      "name": "multimodal",
+      "status": "NOT VERIFIED",
+      "limits": "Text route prioritized"
+    },
+    {
+      "name": "pilot_and_release",
+      "status": "BLOCKED",
+      "limits": "Data, durability, quality gates and authorization"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "001",
+      "name": "中文理解",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "002",
+      "name": "英文理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "003",
+      "name": "多语言理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "004",
+      "name": "语法学习",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "005",
+      "name": "语义理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "006",
+      "name": "上下文理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "007",
+      "name": "指代消解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "008",
+      "name": "实体关系理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "009",
+      "name": "常识理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "010",
+      "name": "自然语言生成",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "011",
+      "name": "单轮对话",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "012",
+      "name": "多轮对话",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "013",
+      "name": "复杂指令遵循",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "014",
+      "name": "多约束指令遵循",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "015",
+      "name": "指令优先级理解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "016",
+      "name": "主体保持",
+      "priority": "P0",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "017",
+      "name": "上下文事实保持",
+      "priority": "P0",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "018",
+      "name": "用户意图识别",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "019",
+      "name": "主动澄清",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "020",
+      "name": "语言风格与精简程度控制",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "021",
+      "name": "未见实体泛化",
+      "priority": "P0",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "022",
+      "name": "未见句式泛化",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "023",
+      "name": "未见数值泛化",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "024",
+      "name": "未见任务泛化",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "025",
+      "name": "组合泛化",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "026",
+      "name": "跨领域迁移",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "027",
+      "name": "少样本学习",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "028",
+      "name": "上下文学习",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "029",
+      "name": "类比学习",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "030",
+      "name": "规则归纳",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "031",
+      "name": "数学推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "032",
+      "name": "逻辑推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "033",
+      "name": "因果推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "034",
+      "name": "科学推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "035",
+      "name": "多步推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "036",
+      "name": "抽象推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "037",
+      "name": "反事实推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "038",
+      "name": "约束求解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "039",
+      "name": "任务分解",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "040",
+      "name": "长程规划",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "041",
+      "name": "自适应思考",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "042",
+      "name": "自我检查",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "043",
+      "name": "自我纠错",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "044",
+      "name": "回溯与重新规划",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "045",
+      "name": "多候选答案选择",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "046",
+      "name": "知识学习与提取",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "047",
+      "name": "知识迁移",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "048",
+      "name": "事实一致性",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "049",
+      "name": "信息不足识别",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "050",
+      "name": "不确定性表达",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "051",
+      "name": "错误前提识别",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "052",
+      "name": "幻觉抑制",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "053",
+      "name": "证据检索",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "054",
+      "name": "多文档综合",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "055",
+      "name": "引用准确性",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "056",
+      "name": "代码生成",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "057",
+      "name": "代码理解",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "058",
+      "name": "代码补全",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "059",
+      "name": "代码调试",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "060",
+      "name": "代码重构",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "061",
+      "name": "单元测试生成",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "062",
+      "name": "多文件工程理解",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "063",
+      "name": "仓库级任务",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "064",
+      "name": "执行结果反馈学习",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "065",
+      "name": "完整工程交付",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "066",
+      "name": "Function Calling",
+      "priority": "P1",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "067",
+      "name": "JSON Schema 结构化输出",
+      "priority": "P1",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "068",
+      "name": "多工具选择",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "069",
+      "name": "工具参数生成",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "070",
+      "name": "多步工具调用",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "071",
+      "name": "工具失败恢复",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "072",
+      "name": "搜索与研究",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "073",
+      "name": "文件操作",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "074",
+      "name": "数据分析",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "075",
+      "name": "自主任务执行",
+      "priority": "P1",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "076",
+      "name": "长时间任务保持",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "077",
+      "name": "多 Agent 协作",
+      "priority": "P2",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "078",
+      "name": "权限判断",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "079",
+      "name": "工具调用结果验证",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "080",
+      "name": "任务完成状态判断",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "081",
+      "name": "长文本理解",
+      "priority": "P1",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "082",
+      "name": "长距离依赖",
+      "priority": "P1",
+      "status": "PARTIAL"
+    },
+    {
+      "id": "083",
+      "name": "多针检索",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "084",
+      "name": "跨文档推理",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "085",
+      "name": "长对话状态维护",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "086",
+      "name": "信息更新与覆盖",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "087",
+      "name": "长文本生成",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "088",
+      "name": "持续学习",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "089",
+      "name": "灾难性遗忘控制",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "090",
+      "name": "授权范围内的跨会话记忆",
+      "priority": "P0",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "091",
+      "name": "图片理解",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "092",
+      "name": "OCR",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "093",
+      "name": "表格理解",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "094",
+      "name": "图表理解",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "095",
+      "name": "PDF 文档理解",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "096",
+      "name": "多图片联合推理",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "097",
+      "name": "视频帧理解",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "098",
+      "name": "视觉空间定位",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "099",
+      "name": "电脑界面理解",
+      "priority": "P2",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "100",
+      "name": "电脑操作与任务执行",
+      "priority": "P2",
+      "status": "BLOCKED"
+    },
+    {
+      "id": "101",
+      "name": "人类偏好学习",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "102",
+      "name": "回答真实性",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "103",
+      "name": "回答完整性",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "104",
+      "name": "回答相关性",
+      "priority": "P1",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "105",
+      "name": "安全对齐",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "106",
+      "name": "合理拒绝",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "107",
+      "name": "减少错误拒绝",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "108",
+      "name": "隐私保护",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "109",
+      "name": "不可信工具内容识别",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    },
+    {
+      "id": "110",
+      "name": "授权边界遵循",
+      "priority": "P0",
+      "status": "NOT VERIFIED"
+    }
+  ],
+  "changes": {
+    "数据及评测": [
+      "data/capability_audit.py",
+      "data/capability_tasks.py",
+      "eval/strict.py",
+      "eval/strict_evidence.py",
+      "eval/strict_run.py",
+      "tests/test_diverse_facts.py",
+      "tests/test_strict_evidence.py"
+    ],
+    "正式训练链": [
+      "nanochat/local_recipe.py",
+      "nanochat/training_routes/exposure.py",
+      "nanochat/training_routes/pipeline_audit.py",
+      "scripts/formal_plan.py",
+      "scripts/launch_text.py",
+      "scripts/mid_train.py",
+      "scripts/sft_cycle.py",
+      "scripts/stage_train.py",
+      "scripts/text_inventory.py",
+      "scripts/training_cycle.py",
+      "runs/base_equal_context.example.json",
+      "tests/test_frontier_mid_sft.py",
+      "scripts/chat_sft.py"
+    ],
+    "显式分布式开发": [
+      "scripts/base_train.py",
+      "scripts/distributed_acceptance.py",
+      "scripts/distributed_train.py",
+      "scripts/distributed_checkpoint.py",
+      "nanochat/distributed/__init__.py",
+      "nanochat/distributed/archive.py",
+      "nanochat/distributed/fsdp.py",
+      "nanochat/distributed/reducer.py",
+      "nanochat/distributed/runtime.py",
+      "nanochat/distributed/topology.py"
+    ],
+    "单卡预检与重放": [
+      "scripts/frontier_capacity.py",
+      "scripts/frontier_acceptance.sh",
+      "tests/test_frontier_capacity.py",
+      "tests/frontier_replay.py",
+      "runs/frontier_single_4.args"
+    ],
+    "未发布候选": [
+      "experiments/frontier_dsa/candidate.patch",
+      "experiments/frontier_dsa/frontier_dsa_layer.py",
+      "experiments/frontier_dsa/probe_dsa.py"
+    ],
+    "reports": [
+      "docs/frontier_llm_upgrade/00_EXECUTIVE_SUMMARY.md",
+      "docs/frontier_llm_upgrade/01_REPOSITORY_BASELINE.md",
+      "docs/frontier_llm_upgrade/02_FRONTIER_MODEL_RESEARCH.md",
+      "docs/frontier_llm_upgrade/03_CAPABILITY_MATRIX.md",
+      "docs/frontier_llm_upgrade/04_TRAINING_GAP_ANALYSIS.md",
+      "docs/frontier_llm_upgrade/05_BUG_AUDIT.md",
+      "docs/frontier_llm_upgrade/06_MODEL_ARCHITECTURE.md",
+      "docs/frontier_llm_upgrade/07_DISTRIBUTED_TRAINING.md",
+      "docs/frontier_llm_upgrade/08_SCALING_LAWS.md",
+      "docs/frontier_llm_upgrade/09_PRETRAINING.md",
+      "docs/frontier_llm_upgrade/10_MID_TRAINING.md",
+      "docs/frontier_llm_upgrade/11_SFT.md",
+      "docs/frontier_llm_upgrade/12_REASONING.md",
+      "docs/frontier_llm_upgrade/13_REWARD_MODEL.md",
+      "docs/frontier_llm_upgrade/14_REINFORCEMENT_LEARNING.md",
+      "docs/frontier_llm_upgrade/15_AGENT_TRAINING.md",
+      "docs/frontier_llm_upgrade/16_LONG_CONTEXT.md",
+      "docs/frontier_llm_upgrade/17_MULTIMODAL.md",
+      "docs/frontier_llm_upgrade/18_ALIGNMENT.md",
+      "docs/frontier_llm_upgrade/19_EVALUATION.md",
+      "docs/frontier_llm_upgrade/20_CHECKPOINT_RECOVERY.md",
+      "docs/frontier_llm_upgrade/21_PERFORMANCE_BENCHMARK.md",
+      "docs/frontier_llm_upgrade/22_IMPLEMENTATION_LOG.md",
+      "docs/frontier_llm_upgrade/23_REGRESSION_RESULTS.md",
+      "docs/frontier_llm_upgrade/24_FINAL_ACCEPTANCE.md",
+      "docs/frontier_llm_upgrade/benchmark_results.json",
+      "docs/frontier_llm_upgrade/capability_matrix.xlsx",
+      "docs/frontier_llm_upgrade/implementation_status.json"
+    ],
+    "artifacts": [
+      "outputs/frontier-1645/before.sha",
+      "outputs/frontier-1645/before.stat",
+      "outputs/frontier-1645/capability_matrix.xlsx.inspect.ndjson",
+      "outputs/frontier-1645/capacity.tgz",
+      "outputs/frontier-1645/cpuoverlay.tgz",
+      "outputs/frontier-1645/dsa.before.txt",
+      "outputs/frontier-1645/dsa1.tgz",
+      "outputs/frontier-1645/eval1.tgz",
+      "outputs/frontier-1645/eval2.tgz",
+      "outputs/frontier-1645/evidence.tgz",
+      "outputs/frontier-1645/facts1.tgz",
+      "outputs/frontier-1645/git-before.log",
+      "outputs/frontier-1645/latestresult.tgz",
+      "outputs/frontier-1645/matrix.json",
+      "outputs/frontier-1645/matrix.mjs",
+      "outputs/frontier-1645/matrix.png",
+      "outputs/frontier-1645/merged_list.py",
+      "outputs/frontier-1645/merged-drift.sha",
+      "outputs/frontier-1645/mid1.tgz",
+      "outputs/frontier-1645/mid2.tgz",
+      "outputs/frontier-1645/mid3.tgz",
+      "outputs/frontier-1645/mid4.tgz",
+      "outputs/frontier-1645/patch.lst",
+      "outputs/frontier-1645/pre.tgz",
+      "outputs/frontier-1645/replay2.tgz",
+      "outputs/frontier-1645/workcpu.sh",
+      "outputs/frontier-1645/workspace-drift.sha",
+      "outputs/frontier-1645/commands/absum.py",
+      "outputs/frontier-1645/commands/cachecheck.sh",
+      "outputs/frontier-1645/commands/capacity.sh",
+      "outputs/frontier-1645/commands/check.py",
+      "outputs/frontier-1645/commands/compare_modes.py",
+      "outputs/frontier-1645/commands/compare_updates.py",
+      "outputs/frontier-1645/commands/compare.sh",
+      "outputs/frontier-1645/commands/dsacpu.sh",
+      "outputs/frontier-1645/commands/endfla.sh",
+      "outputs/frontier-1645/commands/evalpre.sh",
+      "outputs/frontier-1645/commands/finalcpu.sh",
+      "outputs/frontier-1645/commands/finalmid.sh",
+      "outputs/frontier-1645/commands/frontier_acceptance.sh",
+      "outputs/frontier-1645/commands/gpu0.sh",
+      "outputs/frontier-1645/commands/lastkern.sh",
+      "outputs/frontier-1645/commands/longreplay.sh",
+      "outputs/frontier-1645/commands/mid.sh",
+      "outputs/frontier-1645/commands/onefault.sh",
+      "outputs/frontier-1645/commands/other.sh",
+      "outputs/frontier-1645/commands/pre.sh",
+      "outputs/frontier-1645/commands/prod.sh",
+      "outputs/frontier-1645/commands/second.sh",
+      "outputs/frontier-1645/commands/sftrepeat.sh",
+      "outputs/frontier-1645/commands/source_list.py",
+      "outputs/frontier-1645/commands/update_modules.py",
+      "outputs/frontier-1645/dsa4/full-0.log",
+      "outputs/frontier-1645/dsa4/part-0.log",
+      "outputs/frontier-1645/dsa4/part-2.log",
+      "outputs/frontier-1645/latestcpu/full-0.log",
+      "outputs/frontier-1645/latestcpu/part-0.log",
+      "outputs/frontier-1645/latestcpu/part-2.log",
+      "outputs/frontier-1645/prod_base/full-0.log",
+      "outputs/frontier-1645/prod_base/part-0.log",
+      "outputs/frontier-1645/prod_base/part-2.log",
+      "outputs/frontier-1645/prod_std/full-0.log",
+      "outputs/frontier-1645/prod_std/part-0.log",
+      "outputs/frontier-1645/prod_std/part-2.log",
+      "outputs/frontier-1645/raw/absum.log",
+      "outputs/frontier-1645/raw/attention.csv",
+      "outputs/frontier-1645/raw/attention.log",
+      "outputs/frontier-1645/raw/base_dsa.csv",
+      "outputs/frontier-1645/raw/base_dsa.log",
+      "outputs/frontier-1645/raw/base_four.csv",
+      "outputs/frontier-1645/raw/base_four.log",
+      "outputs/frontier-1645/raw/base_unit.csv",
+      "outputs/frontier-1645/raw/base_unit.log",
+      "outputs/frontier-1645/raw/before-check.log",
+      "outputs/frontier-1645/raw/blockunits.csv",
+      "outputs/frontier-1645/raw/blockunits.log",
+      "outputs/frontier-1645/raw/cache_final.csv",
+      "outputs/frontier-1645/raw/cache_final.log",
+      "outputs/frontier-1645/raw/cache.csv",
+      "outputs/frontier-1645/raw/cache.log",
+      "outputs/frontier-1645/raw/cachecheck.log",
+      "outputs/frontier-1645/raw/capacity.log",
+      "outputs/frontier-1645/raw/compare.log",
+      "outputs/frontier-1645/raw/dsa4.csv",
+      "outputs/frontier-1645/raw/dsa4.log",
+      "outputs/frontier-1645/raw/dsacpu-unit.log",
+      "outputs/frontier-1645/raw/dsacpu.log",
+      "outputs/frontier-1645/raw/end.txt",
+      "outputs/frontier-1645/raw/endfla.log",
+      "outputs/frontier-1645/raw/env.txt",
+      "outputs/frontier-1645/raw/eval2.log",
+      "outputs/frontier-1645/raw/eval3.log",
+      "outputs/frontier-1645/raw/evalpre.log",
+      "outputs/frontier-1645/raw/facts1.log",
+      "outputs/frontier-1645/raw/final.sha",
+      "outputs/frontier-1645/raw/finalcpu.log",
+      "outputs/frontier-1645/raw/finalmid.log",
+      "outputs/frontier-1645/raw/fullseq.csv",
+      "outputs/frontier-1645/raw/fullseq.log",
+      "outputs/frontier-1645/raw/fullseq2.csv",
+      "outputs/frontier-1645/raw/fullseq2.log",
+      "outputs/frontier-1645/raw/gpu0.log",
+      "outputs/frontier-1645/raw/kernels.csv",
+      "outputs/frontier-1645/raw/kernels.log",
+      "outputs/frontier-1645/raw/lastkern.log",
+      "outputs/frontier-1645/raw/lf-before.sha",
+      "outputs/frontier-1645/raw/lf-current.sha",
+      "outputs/frontier-1645/raw/lf-final.sha",
+      "outputs/frontier-1645/raw/lf-merged.sha",
+      "outputs/frontier-1645/raw/longreplay.log",
+      "outputs/frontier-1645/raw/mid.log",
+      "outputs/frontier-1645/raw/midcpu.log",
+      "outputs/frontier-1645/raw/midcuda.csv",
+      "outputs/frontier-1645/raw/midcuda.log",
+      "outputs/frontier-1645/raw/midfresh.log",
+      "outputs/frontier-1645/raw/mixcuda.csv",
+      "outputs/frontier-1645/raw/mixcuda.log",
+      "outputs/frontier-1645/raw/modes.log",
+      "outputs/frontier-1645/raw/modules.log",
+      "outputs/frontier-1645/raw/moe.csv",
+      "outputs/frontier-1645/raw/moe.log",
+      "outputs/frontier-1645/raw/offline.log",
+      "outputs/frontier-1645/raw/offline.rc",
+      "outputs/frontier-1645/raw/onefault.log",
+      "outputs/frontier-1645/raw/other.log",
+      "outputs/frontier-1645/raw/packed_final.csv",
+      "outputs/frontier-1645/raw/packed_final.log",
+      "outputs/frontier-1645/raw/packed.csv",
+      "outputs/frontier-1645/raw/packed.log",
+      "outputs/frontier-1645/raw/plan-pre.log",
+      "outputs/frontier-1645/raw/pre-fact.log",
+      "outputs/frontier-1645/raw/pre.log",
+      "outputs/frontier-1645/raw/prod_base.csv",
+      "outputs/frontier-1645/raw/prod_base.log",
+      "outputs/frontier-1645/raw/prod_mid.csv",
+      "outputs/frontier-1645/raw/prod_mid.log",
+      "outputs/frontier-1645/raw/prod_std.csv",
+      "outputs/frontier-1645/raw/prod_std.log",
+      "outputs/frontier-1645/raw/prod.log",
+      "outputs/frontier-1645/raw/realAB.csv",
+      "outputs/frontier-1645/raw/realAB.log",
+      "outputs/frontier-1645/raw/ref4.csv",
+      "outputs/frontier-1645/raw/ref4.log",
+      "outputs/frontier-1645/raw/retention.txt",
+      "outputs/frontier-1645/raw/scale.json",
+      "outputs/frontier-1645/raw/second.log",
+      "outputs/frontier-1645/raw/sftrepeat.log",
+      "outputs/frontier-1645/raw/update_compare.log",
+      "outputs/frontier-1645/raw/w4.csv",
+      "outputs/frontier-1645/raw/w4.log",
+      "outputs/frontier-1645/raw/workcpu.log",
+      "outputs/frontier-1645/ref4/full-0.log",
+      "outputs/frontier-1645/ref4/part-0.log",
+      "outputs/frontier-1645/ref4/part-2.log",
+      "outputs/frontier-1645/w4/full-0.log",
+      "outputs/frontier-1645/w4/part-0.log",
+      "outputs/frontier-1645/w4/part-2.log"
+    ]
+  }
+}

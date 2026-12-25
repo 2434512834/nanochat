@@ -94,6 +94,8 @@ from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 # CLI arguments
 parser = sft_parser()
 args = parser.parse_args()
+from nanochat.training_ops.runtime import Controls, operations, activation_sampling
+ops_config = operations()
 if args.train_profile_steps < 1:
     parser.error("--train-profile-steps must be positive")
 if args.timing_warmup_steps < 0:
@@ -478,8 +480,10 @@ for block in model.transformer.h:
         block.mlp.monitor = True
 from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
 if graph_enabled(args, device, ddp_world_size):
+    if activation_sampling(ops_config):
+        parser.error("Activation sampling requires eager execution with --cuda-graph=off")
     enable_training_graphs(model)
-elif not args.expert_parallel:
+elif not args.expert_parallel and not activation_sampling(ops_config):
     model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
@@ -523,6 +527,11 @@ if base_group_lrs is not None:
 # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
 # A warm start transfers optimizer buffers. A resume retains the committed SFT policy.
 base_dir = get_base_dir()
+if ops_config:
+    from nanochat.training_ops.runtime import install_failure_recorder
+    install_failure_recorder(base_dir, "sft", ddp_rank, micro_batch=args.device_batch_size,
+                             sequence_len=args.max_seq_len, global_batch_tokens=args.total_batch_size,
+                             world_size=ddp_world_size)
 if not resuming and args.load_optimizer and args.init_source == "base":
     saved_ranks = meta.get("optimizer_ranks", [])
     if not saved_ranks:
@@ -815,6 +824,8 @@ resume_config = {
     )
 }
 resume_config["world_size"] = ddp_world_size
+if ops_config:
+    resume_config["training_ops_sha256"] = local_recipe.digest(ops_config)
 control_by_split = {}
 if args.conditional_embedding:
     control_error = None
@@ -903,6 +914,12 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
                 raise OversizedConversationError("SFT conversation exceeds character cap")
         # Keep only complete assistant replies and account for every dropped
         # token after the last complete reply that fits this context.
+        if local_mix and "agent_skip" in conversation:
+            from nanochat.training_ops.recipe_sources import render_agent
+            ids, mask, regions, _ = render_agent(tokenizer, conversation)
+            if len(ids) > capacity or ids[-1] != assistant_end:
+                raise ValueError("Incomplete Agent trajectory in frozen recipe")
+            return ids, mask, regions, 0
         rendered = render_complete_supervised_prefix(tokenizer, conversation, capacity, assistant_end)
         if rendered and rendered[3] and (
             args.reasoning_corpus or conversation.get("generator_version") == CAPABILITY_TASK_VERSION
@@ -1294,6 +1311,8 @@ if master_process:
             checkpoint_dir, "sft", source_root=Path(__file__).resolve().parents[1],
             run_id=prior_run_id,
             effective_config={
+                "fixture": ops_config.get("experiment", {}).get("fixture", False),
+                "sft_shuffle_seed": args.sft_shuffle_seed, "matrix_optimizer": matrix_optimizer,
                 "device_type": device_type, "world_size": ddp_world_size,
                 "device_batch_size": args.device_batch_size,
                 "total_batch_size": args.total_batch_size, "max_seq_len": args.max_seq_len,
@@ -1415,6 +1434,13 @@ def task_for_train_index(index):
 
 stop_signals = StopSignals()
 stop_signals.install()
+controls = Controls(ops_config, "sft", base_dir, ddp_rank, ddp_world_size, device,
+                    launch_started, meta if resuming else None, model=orig_model, optimizer=optimizer, step=step,
+                    checkpoint_dir=checkpoint_dir,
+                    protocol=dict(tokenizer=chat_binding["tokenizer_sha256"], evaluation_data=data_fingerprint,
+                                  mask="valid-targets", loss="target_ce", denominator="valid_targets",
+                                  region="assistant", evaluation_protocol="sft_validation_v1"))
+health = controls.health
 
 
 def stop_reason(expected_seconds=0):
@@ -1422,9 +1448,9 @@ def stop_reason(expected_seconds=0):
         stop_signals.requested, master_process and budget_guard is not None
         and not budget_guard.can_start_step(expected_seconds), device=device, distributed=ddp,
     )
-    if signal_stop:
+    if signal_stop or (health and health.stop_requested):
         return "signal_stopped"
-    if budget_stop:
+    if budget_stop or controls.reason is not None:
         return "budget_stopped"
     return None
 
@@ -1445,6 +1471,7 @@ def validation_label(metrics):
 
 def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
     """Publish a resumable committed window, independently of final evaluation."""
+    ops_save_started = time.monotonic() if controls.timed else None
     if args.train_profile_dir:
         synchronize()
         save_started = time.monotonic()
@@ -1531,7 +1558,13 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         exposure_counts["local_distribution"] = local_recipe.committed_distribution(
             train_dataset, indices, args.max_seq_len+1, ddp_world_size,
             token_summary["input_tokens"]-skipped_input, committed_targets,
-            difficulty=local_recipe.uses_difficulty(recipe["spec"]))
+            difficulty=local_recipe.uses_difficulty(recipe["spec"]), allocation="allocation" in recipe)
+        if "allocation" in recipe:
+            from nanochat.training_ops.allocation import exposure_report
+            exposure_counts["allocation"] = exposure_report(recipe, exposure_counts["local_distribution"])
+        if "source_audit" in recipe and len(indices) == len(train_dataset):
+            from nanochat.training_ops.mixture import compare_committed
+            exposure_counts["realized_shares"] = compare_committed(recipe, exposure_counts["local_distribution"])
     global_task_targets = Counter()
     global_source_targets = Counter()
     for state in rank_states:
@@ -1582,6 +1615,10 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         optimizer.state_dict(),
         {
             **(continual.metadata() if continual else {}),
+            **controls.metadata(),
+            **({"sampling_state": {"recipe_sha256": recipe["recipe_sha256"],
+                                   "adaptation": recipe["spec"].get("adaptation", [])}}
+               if local_mix and "source_audit" in recipe else {}),
             "step": step,
             "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256"),
             "sft_budget": budget_snapshot,
@@ -1656,6 +1693,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         tokenizer_verified=meta["tokenizer_verified"],
     )
     publish_checkpoint_labels(checkpoint_dir, step, best_metric=best_metric)
+    controls.timing("checkpoint", ops_save_started)
     record_run_event(
         "checkpoint", step=step, checkpoint_dir=checkpoint_dir,
         final=False, final_eval_pending=final_eval_pending, committed_examples=committed_examples,
@@ -1803,6 +1841,7 @@ while True:
         not finished_training and args.eval_every > 0 and step % args.eval_every == 0
     )):
         timing_first_validation = not first_validation_reported
+        ops_eval_started = time.monotonic() if controls.timed else None
         if timing_first_validation or args.train_profile_dir:
             synchronize()
             validation_started = time.monotonic()
@@ -1819,6 +1858,7 @@ while True:
             region_weights=region_weights if track_regions else None,
         )
         if val_metrics is not None:
+            controls.timing("validation", ops_eval_started)
             early_stop_state, val_verdict = advance_early_stopping(
                 early_stop_state, step, val_metrics,
                 patience=args.early_stop_patience, min_delta=args.early_stop_min_delta,
@@ -1829,6 +1869,9 @@ while True:
                 final=finished_training or (args.num_iterations == -1 and committed_examples == lr_epoch_examples),
             )
             val_metrics["qualification"] = val_verdict
+            if health:
+                terminal = finished_training or (args.num_iterations == -1 and committed_examples == lr_epoch_examples)
+                record_run_event("health_validation", step=step, **health.validation(step, val_metrics, final=terminal))
             regressions = val_verdict.get("regressions", {})
             for key, values in regressions.items():
                 print0(f"WARNING: validation {key} regressed vs best BPB checkpoint "
@@ -1958,6 +2001,10 @@ while True:
         break
     if stop_reason(max_observed_step_seconds) is not None:
         continue
+    reserved = controls.timed and not (args.num_iterations == -1 and committed_examples == lr_epoch_examples)
+    if reserved and not controls.reserve(args.total_batch_size, args.total_batch_size, num_flops_per_token,
+                                         epoch=train_packer.epoch + 1):
+        continue
 
     if resume_rng_pending:
         # Model/optimizer/data initialization and repeated step evaluation can
@@ -2075,6 +2122,8 @@ while True:
                 f"position={train_packer.epoch_position} rejected={dict(train_packer.rejected)}"
             )
     if not window or not global_targets:
+        if reserved:
+            controls.cancel(time.monotonic() - t0)
         continue
 
     # The custom optimizer averages gradients across ranks. Scaling each local
@@ -2083,6 +2132,8 @@ while True:
     # can be shorter than that length.
     lr_progress = step / args.num_iterations if args.num_iterations > 0 else committed_examples / lr_epoch_examples
     lrm = lr_multiplier(lr_progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
+    if health:
+        lrm *= health.lr_factor
     muon_momentum = get_muon_momentum(step)
     learning_rates = [scaled_lr(peak, lrm) for peak in peak_lrs]
     for group, rate in zip(optimizer.param_groups, learning_rates, strict=True):
@@ -2097,6 +2148,8 @@ while True:
                     if track_regions else None)
 
     for attempt in range(args.max_fp16_retries + 1):
+        if health:
+            health.begin(step + 1)
         model.zero_grad(set_to_none=True)
         local_loss_sum = torch.zeros((), device=device)
         if track_regions:
@@ -2106,7 +2159,7 @@ while True:
         compute_error = None
         for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
             try:
-                with profile_region("nanochat.train.forward"):
+                with profile_region("nanochat.train.forward"), (health.forward() if health else nullcontext()):
                     control = {}
                     if args.conditional_embedding:
                         control["control_level"] = packed_control_levels(control_by_split["train"], exposures, docs)
@@ -2161,6 +2214,8 @@ while True:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("FP16 overflow persisted after whole-window SFT retries")
                 continue
+        if health:
+            health.before_step()
         update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
         with profile_region("nanochat.train.optimizer_and_communication"):
             if continual:
@@ -2237,6 +2292,13 @@ while True:
         max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
 
     window_ce = train_loss.item()
+    if ops_config:
+        controls.complete(dt, actual_input_tokens, global_targets, global_examples, num_flops_per_token)
+    if health:
+        health_report = health.commit(step, window_ce, step_seconds=dt, valid_targets=global_targets,
+                                      region_metrics=region_log if track_regions else None)
+        if health_report is not None:
+            record_run_event("health", step=step, **health_report)
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * window_ce
     ce_ema = smooth_train_loss / (1 - ema_beta**step)
     objective = region_log["weighted_loss"] if args.loss_mode == "token_weighted" else window_ce
@@ -2424,8 +2486,11 @@ if close_status[0] is not None:
 
 
 # cleanup
+controls.close()
 if admission_store is not None:
     admission_store.close()
 stop_signals.restore()
 wandb_run.finish() # wandb run finish
 compute_cleanup()
+if ops_config and stop_status:
+    raise SystemExit(130)

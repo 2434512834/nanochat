@@ -1,0 +1,188 @@
+"""Fetch a bounded ModelScope selection into a new root, or verify it fully offline."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+
+from filelock import FileLock
+import requests
+
+from data.parquet.quality import sha256_file
+
+
+HUB = "https://www.modelscope.cn/api/v1/datasets/"
+MINI = "gongjy/minimind_dataset"
+TINY = "caiwangzsnm/tinybrain-dataset"
+WIKI = "AI-ModelScope/wikipedia-cn-20230720-filtered"
+COIG = "m-a-p/COIG-CQIA"
+KD = "OmniData/KdConv"
+
+# Each remote path has exactly one destination. Do not include both COIG-full and its components.
+FILES = {
+    MINI: {"pretrain_t2t_mini.jsonl": "base/minimind/pretrain_t2t_mini.jsonl",
+           "sft_t2t_mini.jsonl": "sft/minimind/sft_t2t_mini.jsonl",
+           "dpo.jsonl": "dpo/minimind/dpo.jsonl", "agent_rl.jsonl": "agent_rl/minimind/agent_rl.jsonl"},
+    TINY: {"pretrain_nano.parquet": "base/tinybrain/pretrain_nano.parquet"},
+    WIKI: {"wikipedia-cn-20230720-filtered.jsonl": "base/wiki/wikipedia-cn-20230720-filtered.jsonl"},
+    COIG: {"COIG-CQIA-full.jsonl": "sft/coig/COIG-CQIA-full.jsonl"},
+    KD: {f"raw/KdConv/data/{domain}/{name}.json":
+         f"{'knowledge' if name.startswith('kb_') else 'sft'}/kdconv/{domain}/{name}.json"
+         for domain in ("film", "music", "travel") for name in ("train", "dev", "test", f"kb_{domain}")},
+}
+# Lock the four author-published MiniMind files independently of ModelScope metadata.
+PINS = {
+    "agent_rl.jsonl": "cb96bcc8096aecc5eccaab858f75d5ace1dc22da2302c2230457e29744a761ab",
+    "dpo.jsonl": "ee934a8a455ccc99d1334d63e1254dd1d64f497fd067cfcbb71e3043f5b46768",
+    "pretrain_t2t_mini.jsonl": "6dd6716c84ab36897bdbfc7f88e04f4441c48c1ab7ecee88ce0b0e7d4685560c",
+    "sft_t2t_mini.jsonl": "abb1e76b2056e14728beb78db96b7b3c491a0bef1ed3e34a9b381b28f29fa518",
+}
+
+
+def plan():
+    jobs = []
+    for repo, files in FILES.items():
+        response = requests.get(HUB + repo + "/repo/tree", timeout=(12, 45), params={
+            "Revision": "master", "Recursive": "true", "PageNumber": 1, "PageSize": 100, "Root": ""})
+        response.raise_for_status()
+        entries = {row["Path"]: row for row in response.json()["Data"]["Files"] if row["Type"] == "blob"}
+        for name, relative in files.items():
+            entry = entries[name]
+            jobs.append(dict(repo=repo, name=name, relative=relative, revision=entry["Revision"],
+                             size=entry["Size"], sha256=entry["Sha256"]))
+    return jobs
+
+
+def validate(root, jobs):
+    expected = {(repo, name) for repo, files in FILES.items() for name in files}
+    for job in jobs:
+        key = job["repo"], job["name"]
+        if key not in expected or job["relative"] != FILES[key[0]][key[1]]:
+            raise ValueError("unknown or duplicate file")
+        expected.remove(key)
+        if (not re.fullmatch("[a-f0-9]{40}", job["revision"]) or
+                not re.fullmatch("[a-f0-9]{64}", job["sha256"]) or
+                type(job["size"]) is not int or not 0 < job["size"] < 3_000_000_000):
+            raise ValueError(f"invalid source metadata for {key}")
+        if key[0] == MINI and job["sha256"] != PINS[key[1]]:
+            raise ValueError(f"MiniMind author hash differs for {key[1]}")
+        dest = root / job["relative"]
+        part = partial(dest)
+        if dest.resolve() != dest or part.is_symlink():
+            raise ValueError("destination may not follow symlinks")
+        if part.exists() and (not part.is_file() or part.stat().st_nlink != 1):
+            raise ValueError("partial file must be a private regular file")
+    if expected:
+        raise ValueError("incomplete inventory")
+
+
+def partial(path):
+    return path.with_name(path.name + ".part")
+
+
+def verify(path, job):
+    if path.stat().st_size != job["size"] or sha256_file(path) != job["sha256"]:
+        raise ValueError(f"size or SHA256 mismatch for {job['relative']}")
+
+
+def receive(job, part):
+    offset = part.stat().st_size if part.exists() else 0
+    total = job["size"]
+    if offset >= total:
+        return
+    url = HUB + job["repo"] + "/repo"
+    headers = {"Accept-Encoding": "identity"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    with requests.get(url, params={"Revision": job["revision"], "FilePath": job["name"]},
+                      headers=headers, timeout=(15, 90), stream=True) as response:
+        response.raise_for_status()
+        if response.status_code == 206:
+            if response.headers.get("Content-Range") != f"bytes {offset}-{total-1}/{total}":
+                raise ValueError("server returned a different range")
+        elif response.status_code == 200:
+            offset = 0  # A server ignoring Range must never append to the partial file.
+        else:
+            raise ValueError("unexpected HTTP status")
+        length = response.headers.get("Content-Length")
+        if length is not None and int(length) != total - offset:
+            raise ValueError("unexpected response size")
+        with part.open("ab" if offset else "wb") as stream:
+            for block in response.iter_content(1024 * 1024):
+                if stream.tell() + len(block) > total:
+                    raise ValueError("oversized download")
+                stream.write(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if stream.tell() != total:
+                raise IOError("short response")
+
+
+def fetch(root, job, offline=False):
+    target = root / job["relative"]
+    part = partial(target)
+    if offline or target.exists():
+        verify(target, job)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        print(f"DOWNLOADING {job['relative']} {job['size']}", flush=True)
+        for attempt in range(5):
+            try:
+                receive(job, part)
+                verify(part, job)
+                break
+            except (requests.RequestException, OSError, ValueError) as exc:
+                if part.exists() and part.stat().st_size >= job["size"]:
+                    part.rename(part.with_name(part.name + f".bad-{time.time_ns()}"))
+                print(f"RETRY {job['relative']} {type(exc).__name__} {attempt+1}", flush=True)
+                if attempt == 4:
+                    raise
+                time.sleep(2 ** attempt)
+        if target.exists():
+            raise FileExistsError(target)
+        part.rename(target)
+    print(f"VERIFIED {job['relative']} {job['size']} {job['sha256']}", flush=True)
+
+
+def run(root, offline=False, workers=3):
+    root = Path(root).resolve()
+    if not offline:
+        root.mkdir(parents=True, exist_ok=True)
+    path = root / "sources.json"
+    if not 1 <= workers <= 6:
+        raise ValueError("use 1 to 6 workers")
+    with FileLock(str(root) + ".fetch.lock", timeout=0):
+        if path.is_symlink():
+            raise ValueError("unexpected inventory link")
+        if offline or path.exists():
+            jobs = json.loads(path.read_bytes())
+            validate(root, jobs)
+        else:
+            jobs = plan()
+            validate(root, jobs)
+            tmp = root / f".sources-{time.time_ns()}"
+            with tmp.open("x", encoding="utf8") as stream:
+                json.dump(jobs, stream, indent=2)
+            tmp.rename(path)
+        if not offline:
+            needed = sum(j["size"] for j in jobs if not (root / j["relative"]).exists())
+            if shutil.disk_usage(root).free < needed + 2 * 1024**3:
+                raise OSError(f"need {needed} candidate bytes plus 2 GiB reserve")
+        with ThreadPoolExecutor(workers) as pool:
+            futures = [pool.submit(fetch, root, j, offline) for j in jobs]
+            for future in futures:
+                future.result()
+    print("PASS", len(jobs), "files", sum(j["size"] for j in jobs), "bytes", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--workers", type=int, default=3)
+    args = parser.parse_args()
+    run(args.root, args.offline, args.workers)
