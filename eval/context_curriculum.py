@@ -8,6 +8,7 @@ LEVELS = {
     2048: "language",
     4096: "dialogue",
     8192: "narrative",
+    12288: "paragraphs",
     16384: "paragraphs",
     32768: "documents",
     65536: "code",
@@ -15,9 +16,14 @@ LEVELS = {
     1048576: "research",
 }
 POSITIONS = ("head", "middle", "tail")
+EXTRA_TASKS = frozenset((*LEVELS.values(), "multi", "update"))
 
 
 def validate_checks(config):
+    extra = config.get("extra_tasks", [])
+    if (not isinstance(extra, list) or any(k not in EXTRA_TASKS for k in extra)
+            or len(extra) != len(set(extra))):
+        raise ValueError("Unknown or duplicate extra context task")
     for key in ("min_retrieval", "min_understanding", "max_drop"):
         value = config[key]
         if type(value) not in (int, float) or not 0 <= value <= 1 or (key != "max_drop" and not value):
@@ -33,6 +39,15 @@ def validate_checks(config):
 def problem(kind, rng, *, swap=False):
     key = f"K{rng.randrange(100000, 999999)}"
     a, b, c = rng.sample(range(101, 999), 3)
+    if kind == "multi":
+        labels = ("仓库", "货架", "箱子")
+        records = [f"{key} 的{name}编号是 {v}。" for name, v in zip(labels, (a, b, c))]
+        rng.shuffle(records)
+        return records, f"按仓库、货架、箱子的顺序把 {key} 的三个编号连写成九位整数。", int(f"{a}{b}{c}")
+    if kind == "update":
+        records = [f"{key} 账户初始额度为 {a} 元。", f"{key} 额度改为 {b} 元，取代原始值。",
+                   f"{key} 的客户申请了 {c} 元额度，仍未获批。"]
+        return records, f"{key} 的现行有效额度是多少元？", b
     if kind == "binding":
         # Both destinations occur in both variants. Only the order in the
         # middle routing table changes, independently of the final table.
@@ -158,6 +173,7 @@ def measure(engine, tok, length, config):
     budget = config["budget"]
     task = LEVELS.get(length, "paragraphs")
     kinds = [*POSITIONS, task]
+    kinds.extend(k for k in config.get("extra_tasks", []) if k != task)
     if "min_binding" in config:
         kinds.append("binding")
     for kind in kinds:
@@ -226,6 +242,7 @@ def judge(results, baseline, config):
             raise ValueError("Short-context probes differ from the baseline")
         thresholds = {k: config["min_retrieval"] for k in POSITIONS}
         thresholds[report["task"]] = config["min_understanding"]
+        thresholds.update(dict.fromkeys(config.get("extra_tasks", []), config["min_understanding"]))
         if "min_binding" in config:
             thresholds["binding"] = config["min_binding"]
         for kind, threshold in thresholds.items():

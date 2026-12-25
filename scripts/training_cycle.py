@@ -66,6 +66,8 @@ def validate(spec):
         if "local_recipe" in s:
             from scripts import sft_cycle
             sft_cycle.validate(s)
+        elif "--conditional-embedding" in options:
+            raise ValueError("Conditional SFT in a cycle requires --sft-local-recipe")
         elif i and (type(s.get("steps")) is not int or s["steps"] < 1):
             raise ValueError("Expected positive stage steps")
         elif s["mode"] == "sft" and "--sft-sampling-recipe" in options:

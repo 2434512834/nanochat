@@ -109,8 +109,12 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path)
     parser.add_argument("--mid-budget", type=Path)
     parser.add_argument("--sft-local-recipe", type=Path, help="Frozen local-sft-v1 file for exactly one SFT epoch")
+    parser.add_argument("--conditional-embedding", action="store_true",
+                        help="Enable four-level compression embeddings in the local SFT epoch")
     residual_options(parser)
     opts = parser.parse_args()
+    if opts.conditional_embedding and not opts.sft_local_recipe:
+        parser.error("--conditional-embedding requires --sft-local-recipe")
     config, summary = compile_recipe(
         opts.depth, opts.attention, opts.cpt_ep, opts.steps,
         reviewed_mid=opts.reviewed_mid, specialist_mid=opts.specialist_mid,
@@ -128,7 +132,11 @@ if __name__ == "__main__":
         from scripts.sft_cycle import bind
         if isinstance(config["mid_training"], str):
             config["mid_training"] = parse_training_row(Path(config["mid_training"]).read_bytes())
-        bind(next(s for s in config["stages"] if s["mode"] == "sft"), opts.sft_local_recipe)
+        bind(next(s for s in config["stages"] if s["mode"] == "sft"), opts.sft_local_recipe,
+             conditional_embedding=opts.conditional_embedding)
+        if opts.conditional_embedding:
+            config["run_dir"] += "-conditional"
+            summary["conditional_embedding"] = True
         validate(config)
     print(json.dumps(summary, indent=2))
     if opts.output:

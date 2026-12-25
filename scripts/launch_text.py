@@ -95,6 +95,12 @@ def build_plan(options, gpu):
     if architecture != "dsa":
         target += "-" + architecture
     spec["run_dir"] = str(options.run_dir or Path("outputs") / f"text-{target}-p1")
+    conditional = getattr(options, "conditional_embedding", False)
+    if conditional:
+        if not getattr(options, "sft_local_recipe", None):
+            raise ValueError("--conditional-embedding requires --sft-local-recipe")
+        if options.run_dir is None:
+            spec["run_dir"] += "-conditional"
     if options.max_domain_drop is not None:
         for gate in spec["evaluations"]:
             gate["max_domain_drop"] = options.max_domain_drop
@@ -216,7 +222,7 @@ def build_plan(options, gpu):
         from scripts import sft_cycle
         if options.sft_steps is not None:
             raise ValueError("Do not combine --sft-steps with a finite local SFT epoch")
-        sft_cycle.bind(sft, options.sft_local_recipe)
+        sft_cycle.bind(sft, options.sft_local_recipe, conditional_embedding=conditional)
     training_cycle.validate(spec)
     for item, parser in ((base, base_parser()), (sft, sft_parser())):
         args = parser.parse_args([*item["args"], f"--num-iterations={item['steps']}"])
@@ -360,6 +366,8 @@ def main(argv=None):
     parser.add_argument("--base-microbatch", type=int, help="BASE sequences per device at fixed global tokens")
     parser.add_argument("--base-context", type=int, help="BASE training window, requires an exactly divisible batch")
     parser.add_argument("--sft-local-recipe", type=Path, help="Frozen local-sft-v1 file for exactly one SFT epoch")
+    parser.add_argument("--conditional-embedding", action="store_true",
+                        help="Enable four-level compression embeddings in the local SFT epoch")
     parser.add_argument("--sft-microbatch", type=int, help="SFT sequences per device at fixed global tokens")
     parser.add_argument("--response-active-only", action="store_true",
                         help="Project only supervised labels for cold start and text distillation")

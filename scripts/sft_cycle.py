@@ -24,12 +24,16 @@ def _load(path):
     return plan, binding
 
 
-def bind(stage, path):
+def bind(stage, path, *, conditional_embedding=False):
     """Replace only the formal dialogue input, preserving all validation controls."""
     _, binding = _load(path)
     args = [a for a in stage["args"] if not a.startswith("--sft-dataset-path=")]
     if integer(stage, "max-seq-len") is None:
         args.append(f"--max-seq-len={binding['capacity'] - 1}")
+    if conditional_embedding:
+        if integer(stage, "isolate-conversations") is None:
+            args.append("--isolate-conversations=1")
+        args.append("--conditional-embedding")
     args.append(f"--sft-sampling-recipe={binding['path']}")
     stage.update(steps=-1, local_recipe=binding, args=args)
     validate(stage)
@@ -39,6 +43,10 @@ def validate(stage):
     binding = stage["local_recipe"]
     args = stage["args"]
     flags = {a.split("=", 1)[0] for a in args}
+    if "--conditional-embedding" in flags:
+        if ("--no-conditional-embedding" in flags or args.count("--conditional-embedding") != 1
+                or integer(stage, "isolate-conversations") != 1):
+            raise ValueError("Conditional SFT requires one explicit flag and isolated conversations")
     paths = [a for a in args if a.split("=", 1)[0] == "--sft-sampling-recipe"]
     if (stage["mode"] != "sft" or type(stage["steps"]) is not int or stage["steps"] != -1
             or flags & {"--sft-dataset-path", "--verifiable-task-dir", "--reasoning-corpus", "--verify-rl-holdout"}
@@ -68,7 +76,12 @@ def audit_rows(stage):
     train, dev = splits
     if max(plan["indices"]) >= len(train):
         raise ValueError("Frozen SFT recipe index exceeds available source rows")
-    return [train[i] for i in plan["indices"]], dev
+    selected = [train[i] for i in plan["indices"]]
+    if "--conditional-embedding" in stage["args"]:
+        from nanochat.control import control_level_for
+        if not any(control_level_for(row) is not None for row in selected):
+            raise ValueError("Frozen SFT epoch has no first-user 精简等级 0..3 instructions")
+    return selected, dev
 
 
 def complete(stage, meta, step):
@@ -77,6 +90,18 @@ def complete(stage, meta, step):
     saved = meta["sft_resume"]
     coverage = meta["sft_coverage"]
     samples, targets = coverage["committed_examples"], coverage["effective_targets"]
+    enabled = "--conditional-embedding" in stage["args"]
+    if meta.get("model_config", {}).get("conditional_embedding", False) is not enabled:
+        raise ValueError("Local SFT checkpoint conditional embedding differs from the plan")
+    if enabled:
+        from nanochat.control import CONTROL_POLICY
+        counts = meta.get("sft_exposures", {}).get("control_supervised_tokens", {})
+        if (saved["config"].get("control_policy", {}).get("version") != CONTROL_POLICY
+                or set(counts) != {"none", "0", "1", "2", "3"}
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or sum(counts.values()) != targets
+                or (samples == binding["samples"] and counts["none"] == targets)):
+            raise ValueError("Local SFT control policy or supervised-token counts disagree")
     if (step <= 0 or saved["step"] != step or not meta.get("sft_final_eval_required")
             or saved["config"]["num_iterations"] != -1
             or saved["config"]["sampling_recipe_sha256"] != binding["sha256"]

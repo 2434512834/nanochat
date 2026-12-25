@@ -9,6 +9,7 @@ from eval.fixed_scoring import collect_generation
 from eval.zh_scoring import object_answer, score_turn, valid_format
 from nanochat import chat_protocol
 from nanochat.agent.session import Session, validate_interactive
+from nanochat.reasoning.answer_verification import arithmetic_goal, verify_arithmetic_answer
 from nanochat.reasoning.scaling import Policy, search
 from nanochat.rewards import same, schema_validator
 
@@ -58,6 +59,26 @@ def _prompt(engine, messages, history):
         {"messages": [*messages, {"role": "assistant", "content": ""}]}, max_tokens=None)
 
 
+def _trace_issue(user, value):
+    """Check only a proposed derivation against numbered operations in the prompt."""
+    initial = re.search(r"的初始值为(-?[0-9]+)。", user)
+    operations = sorted(re.findall(r"第([1-9])步对当前值执行 ([+×÷-]) ([0-9]+)。", user))
+    if not initial or not operations:
+        return None
+    steps = value["steps"]
+    if len(operations) != len(steps):
+        return "草稿的步骤数与题中指定的运算次数不一致。"
+    previous = initial[1]
+    for (index, op, operand), proposed in zip(operations, steps, strict=True):
+        goal = arithmetic_goal(f"{previous} {op} {operand}")
+        if goal and verify_arithmetic_answer(goal, proposed) != "passed":
+            return f"草稿第{index}步未通过计算检查，请核对当前值和运算符。"
+        previous = proposed
+    if value["answer"].split(",")[-1] != steps[-1]:
+        return "最终结果与最后一步不一致。"
+    return None
+
+
 def _public_check(user):
     """Derive format constraints from the displayed request only, never from the reference."""
     if "json" not in user.lower():
@@ -69,16 +90,24 @@ def _public_check(user):
         elif "confidence" in user:
             kind = "reliability"
 
-    labels = set(re.findall(r"\[([A-Za-z])\]", user))
+    sources = dict(re.findall(r"^\[([A-Za-z])\] (.+)$", user, re.MULTILINE))
 
     def check(text):
         value = object_answer(text)
         if not valid_format(kind, value):
             return "输出的 JSON 对象无效，请逐项核对题目要求的字段、类型和取值范围。"
-        if kind != "json" and labels:
+        if kind != "json" and sources:
             for i, label in enumerate(value["evidence"], 1):
-                if label not in labels:
+                if label not in sources:
                     return f"第{i}条引用的编号未出现在题目中，请核对。"
+            if "升序" in user and value["evidence"] != sorted(set(value["evidence"])):
+                return "引用编号重复或未按要求排序。"
+            if kind == "reliability" and value["answer"].isdigit():
+                if not any(value["answer"] in re.findall(r"[0-9]+", sources[key])
+                           for key in value["evidence"]):
+                    return "给出的数字未在所引资料中出现，请核对依据。"
+            if kind == "reasoning":
+                return _trace_issue(user, value)
         return None
     return check
 
