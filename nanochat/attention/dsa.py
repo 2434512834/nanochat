@@ -23,6 +23,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             super().__init__(config, layer_idx)
         self.latent_projection = config.dsa_mla
         self.score_gap = config.dsa_score_gap
+        self.dsa_backward = config.dsa_backward
         self.top_k = config.dsa_top_k or config.sparse_budget
         self.refresh_threshold = config.index_refresh_threshold
         self.reuse = config.attention_variant == "gated-dsa+indexcache" and layer_idx % 2 == 1
@@ -58,9 +59,17 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def _select(self, iq, ik, weights, visible):
         ids, scores = self._candidates(iq, ik, weights, visible)
+        scores = self.prune(scores)
         if getattr(self, "kl_only_indexer", False):
             scores = scores.detach()
-        return ids, self.prune(scores)
+        elif self.dsa_backward == "visible" and scores.requires_grad:
+            # The selector only permutes a row when every visible key survives.
+            # Keep zero gradients connected for optimizers and rank collectives.
+            count = visible.sum(-1, keepdim=True, dtype=torch.int32)
+            kept = self.top_k if self.score_gap is None else scores.isfinite().sum(
+                -1, keepdim=True, dtype=torch.int32)
+            scores = torch.where(count > kept, scores, scores.detach())
+        return ids, scores
 
     def _candidates(self, iq, ik, weights, visible):
         if (getattr(self, "fast_full", True) and getattr(self, "full_sequence_backend", None)

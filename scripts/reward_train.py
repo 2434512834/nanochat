@@ -100,6 +100,16 @@ def features(model, tok, rows, kind, *, batch_size=1):
     return x, torch.tensor(labels, dtype=torch.float32)
 
 
+def calibration(logits, labels, bins=10):
+    """Equal-width probability bins, evaluated on the validation split."""
+    probabilities = logits.double().sigmoid()
+    indices = (probabilities * bins).long().clamp_max(bins - 1)
+    errors = probabilities - labels.double()
+    residual = errors.new_zeros(bins).scatter_add_(0, indices, errors)
+    return dict(brier=errors.square().mean().item(), ece=residual.abs().sum().item() / len(labels),
+                bins=bins, validation_examples=len(labels))
+
+
 def fit(train, valid, kind, epochs):
     x, y = train
     if epochs < 1 or (kind != "pair" and y.unique().numel() < 2):
@@ -127,9 +137,11 @@ def fit(train, valid, kind, epochs):
             if not torch.isfinite(val):
                 raise ValueError("Nonfinite validation loss")
             if best is None or val.item() < best["loss"]:
+                best_logits = logits.clone()
                 margin = logits * (2 * valid[1] - 1)
                 best = {"epoch": epoch+1, "loss": val.item(), "accuracy": ((margin.sign()+1)/2).mean().item(),
                         "weight": head.weight[0].clone(), "bias": 0. if head.bias is None else head.bias.item()}
+    best["calibration"] = calibration(best_logits, valid[1])
     best["training_examples"] = len(y)
     best["example_visits"] = len(y) * epochs
     best["fit_examples_per_second"] = len(y) * epochs / max(time.monotonic() - started, 1e-9)
@@ -161,7 +173,7 @@ def _save_head(path, result):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--source-dir", type=Path, required=True)
     p.add_argument("--source-step", type=int, required=True)
     p.add_argument("--kind", choices=["pair", "outcome", "process", "quality"], required=True)

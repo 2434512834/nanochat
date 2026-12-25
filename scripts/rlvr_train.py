@@ -11,7 +11,7 @@ from scripts.reward_train import feature
 def learned_score(tok, reference, prefix, text, head, weight):
     # Process labels refer to successive newline-separated answer prefixes.
     lines = text.splitlines() if head["kind"] == "process" else [text]
-    if len(lines) > 32 or any(not line.strip() for line in lines):
+    if not lines or len(lines) > 32 or any(not line.strip() for line in lines):
         return 0.
     scores = []
     for end in range(1, len(lines)+1):

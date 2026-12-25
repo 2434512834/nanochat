@@ -17,6 +17,7 @@ from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 MODEL_CONFIG_SCHEMA_VERSION = 1
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
+_DSA_VARIANTS = ("gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa")
 
 
 @dataclass
@@ -81,6 +82,7 @@ class GPTConfig:
     depth_init: str = "legacy"
     attention_output_gate: bool = False
     qsa_rope_type: str = "rope"
+    dsa_backward: Literal["visible", "legacy"] = "visible"
 
     def __post_init__(self):
         if self.ffn_hidden_dim == "auto":
@@ -164,6 +166,8 @@ def validate_model_config(config):
             raise ValueError("GDN+QSA requires at least four layers and window_pattern='L'")
     if config.use_mla and config.dsa_top_k is not None:
         raise ValueError("MLA and DSA are mutually exclusive")
+    if config.dsa_backward not in ("visible", "legacy"):
+        raise ValueError("dsa_backward must be visible or legacy")
     if config.dsa_top_k is not None and (
             config.n_kv_head != config.n_head or type(config.dsa_top_k) is not int or config.dsa_top_k < 2):
         raise ValueError("DSA requires n_kv_head == n_head and an integer dsa_top_k >= 2")
@@ -197,6 +201,9 @@ def model_config_document(config):
         del values["qsa_budget"]
     if config.dsa_top_k is None:
         del values["dsa_top_k"]
+    # Preserve all historical digests. Only new DSA runs bind the row-wise rule.
+    if config.dsa_backward == "legacy" or (config.dsa_top_k is None and config.attention_variant not in _DSA_VARIANTS):
+        del values["dsa_backward"]
     if not config.use_mla:
         del values["use_mla"]
     for key, default in DEFAULTS.items():
@@ -247,7 +254,7 @@ def parse_model_config(document, *, require_digest=False):
         if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
         missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
-            "use_mla", "dsa_top_k", "qsa_budget", "attention_variant", "sparse_budget"}
+            "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget"}
     else:
         missing = _REQUIRED_LEGACY_FIELDS - values.keys()
         if not missing:
@@ -260,6 +267,8 @@ def parse_model_config(document, *, require_digest=False):
     values.setdefault("expert_hidden_dim", None)
     if any(values.get(k) == "auto" for k in ("ffn_hidden_dim", "expert_hidden_dim")):
         raise ValueError("Stored FFN widths must be concrete or legacy null")
+    if values.get("dsa_top_k") is not None or values.get("attention_variant") in _DSA_VARIANTS:
+        values.setdefault("dsa_backward", "legacy")
     config = GPTConfig(**values)
     # Keep the on-disk identity unchanged. Only restored configurations may
     # request BF16 embeddings with FP32 AdamW moments (historical policy B).

@@ -7,13 +7,14 @@ from pathlib import Path
 from nanochat import chat_protocol
 
 
-def renderer_record(*, plain_renderer=None):
+def renderer_record(*, tokenizer=None, plain_renderer=None):
     if plain_renderer is not None:
         return {"prompt_template": "bos_plus_plain_text",
                 "prompt_renderer_sha256": hashlib.sha256(inspect.getsource(plain_renderer).encode()).hexdigest()}
     return {"prompt_template": "nanochat.render_for_completion",
             "prompt_renderer_sha256": hashlib.sha256(Path(chat_protocol.__file__).read_bytes()).hexdigest(),
-            "chat_protocol": chat_protocol.chat_protocol_record()}
+            "chat_protocol": chat_protocol.chat_protocol_record(
+                getattr(tokenizer, "chat_protocol_version", chat_protocol.CHAT_PROTOCOL_VERSION))}
 
 
 def context_band(policy, request_tokens):

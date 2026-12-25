@@ -1,4 +1,4 @@
-"""The short-input DSA training option must preserve forward and true dense gradients."""
+"""DSA backward contracts for both legacy checkpoints and new training runs."""
 import pytest
 import torch
 
@@ -6,10 +6,101 @@ from nanochat.gpt import GPT, GPTConfig
 from scripts.stage_train import enable_exact_short_backward
 
 
-def model_for_test(top_k=8, **kwargs):
+def test_dsa_backward_checkpoint_contract():
+    from nanochat.model_config import bind_model_config, parse_model_config
+
+    current = bind_model_config(GPTConfig(dsa_top_k=128))
+    assert current["model_config"]["dsa_backward"] == "visible"
+    assert parse_model_config(current, require_digest=True).dsa_backward == "visible"
+    old = bind_model_config(GPTConfig(dsa_top_k=128, dsa_backward="legacy"))
+    assert "dsa_backward" not in old["model_config"]
+    assert "dsa_backward" not in bind_model_config(GPTConfig())["model_config"]
+    assert parse_model_config(old, require_digest=True).dsa_backward == "legacy"
+    with pytest.raises(ValueError, match="SHA-256"):
+        parse_model_config(dict(old, model_config=current["model_config"]), require_digest=True)
+    with pytest.raises(ValueError, match="dsa_backward"):
+        bind_model_config(GPTConfig(dsa_top_k=128, dsa_backward="unknown"))
+
+
+@pytest.mark.parametrize("gap", [None, 4.])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_rowwise_selector_only_passes_gradients_where_keys_were_removed(device, gap):
+    from nanochat.attention.dsa import DeepSeekSparseAttention
+
+    layer = DeepSeekSparseAttention(GPTConfig(n_head=1, n_kv_head=1, n_embd=32, dsa_top_k=128,
+                                              dsa_score_gap=gap), 0)
+    counts = torch.tensor([1, 32, 64, 127, 128, 129, 256, 2048, 12288], device=device)
+    # Same query block, different contiguous documents, including a late short window.
+    col = torch.arange(12288, device=device)
+    visible = torch.stack((col < counts[:, None], col >= 12288 - counts[:, None]))
+    iq = torch.ones(2, len(counts), 1, 32, device=device, requires_grad=True)
+    ik = torch.full((2, 12288, 32), .1, device=device)
+    ik[1, -1] = 2.
+    weights = torch.ones(2, len(counts), 1, device=device, requires_grad=True)
+    ids, scores = layer._select(iq, ik, weights, visible)
+    legacy_ids, raw = layer._candidates(iq, ik, weights, visible)
+    expected = layer.prune(raw)
+    assert torch.equal(ids, legacy_ids) and torch.equal(scores, expected)
+    filtered = (counts > 128).expand(2, -1).clone()
+    if gap is not None:
+        filtered[1] = counts > 1
+    actual_grad = torch.autograd.grad(scores, weights, scores.isfinite().float())[0]
+    original_grad = torch.autograd.grad(expected, weights, expected.isfinite().float())[0]
+    assert (original_grad > 0).all()
+    assert torch.equal(actual_grad, original_grad * filtered[..., None])
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("gap", [None, 1e6])
+def test_long_packed_prefix_matches_dense_and_sparse_tail_matches_legacy(full, gap):
+    models = [model_for_test(dsa_backward=policy, dsa_score_gap=gap) for policy in ("visible", "legacy")]
+    for model in models:
+        for block in model.transformer.h:
+            block.attn.full_sequence_backend = full
+    ids = torch.randint(32, (1, 76))
+    docs = torch.tensor([[0] * 65 + [1] * 11])
+
+    def backward(model, positions):
+        model.zero_grad(set_to_none=True)
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            logits = model(ids, document_ids=docs, reset_document_positions=True)
+            logits[:, positions].square().sum().backward()
+        return logits.detach(), {name: p.grad.clone() for name, p in model.named_parameters()
+                                 if p.grad is not None}
+
+    prefix = [*range(8), *range(65, 73)]
+    new, grad = backward(models[0], prefix)
+    old, legacy = backward(models[1], prefix)
+    assert torch.equal(new, old)
+    assert legacy["transformer.h.0.attn.index_q.weight"].abs().max() > 0
+    assert grad.keys() == legacy.keys()
+    for name in grad:
+        if ".index_" in name:
+            assert grad[name].count_nonzero() == 0
+    for block in models[1].transformer.h:
+        block.attn.dense_warmup = True
+    dense, reference = backward(models[1], prefix)
+    torch.testing.assert_close(new[:, prefix], dense[:, prefix], atol=1e-6, rtol=1e-4)
+    for name in reference:
+        torch.testing.assert_close(grad[name], reference[name], atol=2e-5, rtol=2e-4)
+    for block in models[1].transformer.h:
+        block.attn.dense_warmup = False
+    # The last layer's sparse queries see exactly the old score surrogate.
+    # Earlier layers can also receive gradients through dense-prefix keys.
+    tail = [8, 64, 73, 75]
+    _, actual = backward(models[0], tail)
+    _, original = backward(models[1], tail)
+    for name in ("index_q", "index_k", "index_weight"):
+        key = f"transformer.h.1.attn.{name}.weight"
+        assert actual[key].norm() > 0
+        assert torch.equal(actual[key], original[key])
+
+
+def model_for_test(top_k=8, *, dsa_backward="legacy", **kwargs):
     torch.manual_seed(131)
     config = GPTConfig(sequence_len=80, vocab_size=32, n_layer=2, n_head=4, n_kv_head=4,
-                       n_embd=32, dsa_top_k=top_k, compute_dtype="float32", **kwargs)
+                       n_embd=32, dsa_top_k=top_k, dsa_backward=dsa_backward, compute_dtype="float32", **kwargs)
     model = GPT(config)
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")

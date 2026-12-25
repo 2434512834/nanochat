@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -28,15 +30,24 @@ def capture_update_probe(optimizer, *, values_per_group: int = 1024) -> list[tup
 @torch.no_grad()
 def summarize_update_probe(captured) -> dict:
     """Return sampled ||p_after-p_before||/max(||p_before||, 1e-12) per group."""
-    groups = []
+    # One device-to-host copy per device instead of two blocking .item()
+    # calls per optimizer group. Keep all reductions in their original dtype.
+    batches = {}
     for index, kind, parameter, before in captured:
         after = parameter.detach().reshape(-1)[:before.numel()].float()
-        finite = bool((torch.isfinite(before).all() & torch.isfinite(after).all()).item())
-        ratio = (torch.linalg.vector_norm(after - before) /
-                 torch.linalg.vector_norm(before).clamp_min(1e-12)).item() if finite else None
-        groups.append({"group_index": index, "kind": kind,
-                       "sampled_values": before.numel(), "finite": finite,
-                       "update_ratio": ratio})
+        change = torch.linalg.vector_norm(after - before)
+        norm = torch.linalg.vector_norm(before)
+        row = torch.stack((norm, change, change / norm.clamp_min(1e-12)))
+        batches.setdefault(before.device, []).append((index, kind, before.numel(), row))
+    groups = []
+    for batch in batches.values():
+        values = torch.stack([entry[-1] for entry in batch]).tolist()
+        for (index, kind, size, _), (norm, change, ratio) in zip(batch, values, strict=True):
+            finite = all(map(math.isfinite, (norm, change, ratio)))
+            groups.append(dict(group_index=index, kind=kind, sampled_values=size, finite=finite,
+                               parameter_norm=norm if finite else None, update_norm=change if finite else None,
+                               update_ratio=ratio if finite else None))
+    groups.sort(key=lambda entry: entry["group_index"])
     return {"groups": groups, "all_finite": all(group["finite"] for group in groups)}
 
 

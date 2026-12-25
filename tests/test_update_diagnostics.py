@@ -15,6 +15,8 @@ def test_update_probe_reports_sampled_ratio_and_nonfinite_parameter():
     result = summarize_update_probe(probe)
     assert result["all_finite"]
     assert result["groups"][0]["update_ratio"] == pytest.approx(0.2)
+    assert result["groups"][0]["parameter_norm"] == 5
+    assert result["groups"][0]["update_norm"] == 1
     with torch.no_grad():
         parameter[0] = float("nan")
     result = summarize_update_probe(probe)

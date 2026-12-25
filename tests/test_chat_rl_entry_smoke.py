@@ -90,7 +90,8 @@ def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=Fal
     runpy.run_module("scripts.chat_rl", run_name="__main__")
 
 
-def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dsa_top_k", [None, 128])
+def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypatch, dsa_top_k):
     # TinyTask supplies all examples; don't require an unrelated GSM8K cache.
     monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
     torch.set_num_threads(1)
@@ -119,6 +120,7 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         config = GPTConfig(
             sequence_len=32, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
             n_head=1, n_kv_head=1, n_embd=32, window_pattern="L",
+            dsa_top_k=dsa_top_k,
             embedding_precision="C", compute_dtype="float32",
         )
         model = GPT(config).to(device)
@@ -163,6 +165,8 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         reference_dir, 2, "cpu", load_optimizer=True,
     )
     assert reference_meta["rl_resume"]["attempt_step"] == 2
+    if dsa_top_k:
+        assert reference_meta["model_config"]["dsa_backward"] == "visible"
     assert reference_meta["rl_resume"]["successful_update_step"] == 1
     assert reference_meta["rl_resume"]["format_version"] == 3
     assert len(reference_meta["rl_resume"]["eval_data_fingerprint"]) == 64

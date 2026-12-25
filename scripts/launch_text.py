@@ -115,6 +115,7 @@ def build_plan(options, gpu):
     if experiment:
         # Keep the seven MID contexts and all qualification gates. No DSA indexer on GQA.
         stages[:] = [s for s in stages if s["mode"] != "indexer"]
+        spec["stage_promotion"].pop("indexer", None)
         stages[0]["args"].append("--max-chars=2000000")
         depth = 6 if options.family == "3090" else 2
         base.update(steps=options.base_steps or 20, args=[
@@ -196,6 +197,16 @@ def build_plan(options, gpu):
             if options.response_active_only and stage["mode"] in ("cold_start", "distill"):
                 stage["args"].append("--response-active-only")
             stage["processes"] = 1
+    if getattr(options, "stage_budgets", None):
+        from nanochat.training_routes.budgets import compile_budgets
+        budgets = parse_training_row(options.stage_budgets.read_bytes())
+        if (options.base_steps and "base" in budgets) or (options.sft_steps and "sft" in budgets):
+            raise ValueError("Do not mix step overrides with a budget for that stage")
+        if "distill" in budgets and (options.teacher_steps or options.distill) or "dpo" in budgets and options.dpo:
+            raise ValueError("Do not override explicit teacher or DPO steps twice")
+        spec["stages"] = compile_budgets(stages, budgets)
+        base = spec["stages"][1]
+        sft = next(s for s in spec["stages"] if s["mode"] == "sft")
     training_cycle.validate(spec)
     for item, parser in ((base, base_parser()), (sft, sft_parser())):
         args = parser.parse_args([*item["args"], f"--num-iterations={item['steps']}"])
@@ -251,6 +262,8 @@ def check_inputs(spec, *, check_parquet=True):
                                    args=["--train", s["train"], "--validation", s["validation"]]))
             elif s["mode"] in training_cycle.NATIVE:
                 stages.append(dict(name=s["mode"], mode=training_cycle.NATIVE[s["mode"]], args=s["args"]))
+        from nanochat.training_routes.pipeline_audit import reward_sources
+        stages.extend(reward_sources(spec.get("stages", [])))
         for s in stages:
             for _, p, validation in stage_sources(s):
                 paths.add(Path(p))
@@ -330,6 +343,7 @@ def main(argv=None):
     parser.add_argument("--stage-promotion", type=Path,
                         help="JSON checkpoint thresholds for BASE, indexer, CPT or context")
     parser.add_argument("--mid-budget", type=Path, help="Seven-stage supervised token floors and window estimates")
+    parser.add_argument("--stage-budgets", type=Path, help="Global input, update or trajectory budgets by stage")
     for name in ("base", "mid", "sft"):
         parser.add_argument(f"--{name}-steps", type=int, help="RTX experiment steps per stage")
     parser.add_argument("--prepare", nargs=3, type=Path, metavar=("BASE", "DIALOGUE", "KDCONV"),
@@ -346,6 +360,7 @@ def main(argv=None):
                         help="With --stage-data or --run, deduplicate training rows in a resumable offline view")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--plan", action="store_true", help="Print resolved plan without loading data or using CUDA")
+    action.add_argument("--dry-run", action="store_true", help="Resolve budgets and admission without loading data or training")
     action.add_argument("--check", action="store_true", help="Check plan and local data only (default)")
     action.add_argument("--stage-data", action="store_true",
                         help="Build or verify the disjoint Parquet view without training")
@@ -368,9 +383,16 @@ def main(argv=None):
     try:
         gpu = choose_device(options.family, options.gpu_model, live=options.run)
         spec = build_plan(options, gpu)
+        if options.dry_run:
+            from scripts.mid_train import budget_summary
+            print(json.dumps(budget_summary(spec), indent=2, allow_nan=False))
+            return
         if options.plan:
             print(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False))
             return
+        if options.run and not (Path(spec["run_dir"]) / "plan.json").exists():
+            from scripts.mid_train import require_budget
+            require_budget(spec)
         if options.prepare:
             from scripts.prepare_formal_data import prepare
             prepare(Path("data"), *options.prepare)

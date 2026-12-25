@@ -1251,6 +1251,7 @@ checkpoint_validation_protocol = meta_data.get("validation_protocol") if legacy_
 checkpoint_validation_fingerprint = (meta_data.get("validation_data_fingerprint") if legacy_validation
                                      else validation_data_fingerprint)
 validation_details = meta_data.get("validation_details") if resuming else None
+initial_validation = None if legacy_validation else (validation_details or {}).get("initial_validation")
 if not resuming:
     step = 0
     val_bpb = None # will be set if eval_every > 0
@@ -1543,6 +1544,11 @@ while True:
                         context_bos_id=tokenizer.get_bos_token_id() if monitor_context else None,
                     )
                 val_bpb = validation_details["bpb"]
+                if step == 0:
+                    initial_validation = dict(bpb=val_bpb, scored_bytes=validation_details["scored_bytes"],
+                                              fingerprint=validation_data_fingerprint)
+                if initial_validation is not None:
+                    validation_details["initial_validation"] = initial_validation
                 checkpoint_validation_protocol = validation_protocol
                 checkpoint_validation_fingerprint = validation_data_fingerprint
             finally:
@@ -2222,6 +2228,9 @@ while True:
                 optimizer_stats=optimizer.last_step_stats) if measure_cuda else {}),
         packing_stats=packing_stats,
         loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
+        loss_per_target=train_loss_f,
+        # Auxiliary MTP/router terms are not next-token log probabilities.
+        perplexity=math.exp(train_loss_f) if not mtp_options and train_loss_f < 709 else None,
         lr_multiplier=lrm, learning_rates=learning_rates,
         fp16_overflows=total_overflows,
         gradient_stats=optimizer.last_step_stats if step % 100 == 0 else None,

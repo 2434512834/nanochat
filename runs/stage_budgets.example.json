@@ -1,0 +1,7 @@
+{
+  "base": {"input_tokens": 34359738368, "global_batch_tokens": 262144},
+  "sft": {"input_tokens": 131072000, "global_batch_tokens": 262144},
+  "cold_start": {"updates": 100, "accumulation_steps": 4},
+  "joint": {"initial_trajectories": 16000, "accumulation_steps": 4, "min_active_trajectories": 8000},
+  "agent": {"initial_trajectories": 80, "min_active_trajectories": 80}
+}

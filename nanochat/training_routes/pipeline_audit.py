@@ -6,6 +6,31 @@ from pathlib import Path
 from .admission import SplitGuard, parse_training_row
 
 
+def reward_sources(stages):
+    """Expose automatic reward fitting and model selection to the same split guard.
+
+    Only the prompt is used for isolation, as in reward_train. No preference
+    pairs are synthesized or consumed by this audit.
+    """
+    for index, stage in enumerate(stages):
+        if "reward" not in stage:
+            continue
+        args = stage["reward"]["args"]
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise ValueError("Expected reward arguments")
+        flags = [a.split("=", 1)[0] for a in args]
+        if (any(flags.count(key) != 1 for key in ("--kind", "--train", "--validation"))
+                or set(flags) & {"--output", "--source-dir", "--source-step"}):
+            raise ValueError("Automatic reward training needs unique kind, train and validation options")
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument("--kind", choices=("process", "outcome"), required=True)
+        parser.add_argument("--train", required=True)
+        parser.add_argument("--validation", required=True)
+        opts, _ = parser.parse_known_args(args)
+        yield dict(name=f"reward-{index}", mode="dpo", kind=opts.kind,
+                   args=["--train", opts.train, "--validation", opts.validation])
+
+
 def stage_sources(stage):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--train", required=True)

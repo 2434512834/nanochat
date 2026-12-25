@@ -47,6 +47,14 @@ class FairSampler:
         self.credit[winner] -= 1
         return winner
 
+    def permutation(self, name, size, epoch):
+        rng = random.Random(f"{self.seed}:{name}:{epoch}")
+        start = rng.randrange(size)
+        stride = rng.randrange(1, size + 1)
+        while math.gcd(stride, size) != 1:
+            stride = stride % size + 1
+        return start, stride
+
     def index(self, name, size, rank=0, world_size=1):
         # A coprime stride visits every index once, including for disk-backed datasets.
         if (not all(type(x) is int for x in (size, rank, world_size))
@@ -54,11 +62,7 @@ class FairSampler:
             raise ValueError("Invalid dataset size or sampler rank")
         count = self.counts.get(name, 0)
         epoch, offset = divmod(count * world_size + rank, size)
-        rng = random.Random(f"{self.seed}:{name}:{epoch}")
-        start = rng.randrange(size)
-        stride = rng.randrange(1, size + 1)
-        while math.gcd(stride, size) != 1:
-            stride = stride % size + 1
+        start, stride = self.permutation(name, size, epoch)
         self.counts[name] = count + 1
         self.max_gap[name] = max(self.max_gap.get(name, 0), self.turn - self.last.get(name, 0))
         self.turn += 1

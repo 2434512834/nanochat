@@ -40,7 +40,9 @@ bash runs/ampere.sh a800 ablation runs/gate_ablation.json --output outputs/gates
 
 ## 按阶段选择晋级指标
 
-未设置时沿用固定开发集准确率门槛。若要让预训练阶段使用自身指标，可将下例单独保存为 `promotion.json`，或将这个对象放在 v2 清单顶层的 `stage_promotion` 字段下。数值只演示格式，请先依据相同数据与分词器的基线确定。训练时沿用相同文件，变更门槛须另开目录。
+正式模板默认要求 BASE 的完整终评 BPB 严格低于同次运行第 0 步的 BPB（`val_bpb_change`、`lt`、0）。两次验证的数据指纹和计分字节数必须一致。第 0 步基线保存在 `validation_details.initial_validation`，可随检查点恢复。缺少基线的旧运行和 `--eval-final-only` 不能使用相对门槛。该门槛只能确认相对初始化有改善。索引器最低注意力覆盖率为 0.5，各段 MID 要求验证损失不增加，并保留回放门槛。SFT 起启用聊天门槛。
+
+`--stage-promotion` 会整体替换模板中的规则。未指定规则的阶段沿用固定开发集准确率门槛。若已有相同数据与分词器的独立基线，可将下例保存为 `promotion.json`，或放在 v2 清单顶层的 `stage_promotion` 字段下。绝对 BPB 上限只演示格式。训练时沿用相同文件，变更门槛须另开目录。
 
 ```json
 {
@@ -57,6 +59,12 @@ bash runs/ampere.sh a800 --plan --stage-promotion promotion.json --no-teacher
 上例显式省略可选的教师蒸馏。需要蒸馏时保留默认教师包或指定 `--qwen4-teacher PACK`。只填写计划中实际存在的阶段，RTX 的 GQA 计划应去掉 `indexer`。MID 展开为多段 `cpt`，每段各自检查验证损失的末值减初值。显式 `context` 阶段支持同一指标。
 
 固定评测照常写入 `eval-*.json`，阶段决策写入 `decision-*.json`。采用阶段指标时，`chat_thresholds_passed` 仅用于观察，其分数不进入聊天阶段的历史最高分。缺失终评、空 BPB 分母、无效数值均会中止。原生阶段门槛、上下文检查、能力矩阵、SFT 及之后的准确率约束和独立最终评测仍生效。
+
+## 会话与封闭题评分
+
+正式 SFT 同时启用会话隔离和位置重置，训练与验证共享配置。独立的 `scripts.chat_sft` 保留原有命令行默认值。新对话协议 v3 将每条前置系统消息放在双重 user_start 和双重 user_end 控制标记之间，正文只按普通文本编码，系统段不参与监督。词表保持不变。带 v2 绑定的检查点按原模板推理，续训请用原版本代码。协议变化会影响含系统消息的输入长度和评测可比性。
+
+`reward_conversation_v2` 用于封闭式记忆题，要求与完整参考答案一致，允许首尾空白及末尾单个中英文句号差异，同时检查记忆来源和矛盾项。`reward_fact_v2` 要求答案、来源和引文与审核过的参考 JSON 一致，并在对应原文中逐字核对引文。标注者需确认该引文确实支持答案。其他正确改写或其他引文也可能被拒，开放式任务应另作评估。
 
 ## 阶段约定
 

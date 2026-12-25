@@ -8,12 +8,13 @@ from nanochat.reasoning.protocol import (
     normalize_part_text, structured_answer_mode,
 )
 
-CHAT_PROTOCOL_VERSION = 2
+CHAT_PROTOCOL_VERSION = 3
+_V2_SHA256 = "1fdcb4e6173ef820c8f8dc7cab488d6cba5d46a154fabb983e8945049064d7f3"
 CHAT_ADMISSION_VERSION = 2
 _DESCRIPTOR = {
     "version": CHAT_PROTOCOL_VERSION,
     "roles": ["system", "user", "assistant"],
-    "system": "Join leading system messages and the first user with two newlines; encode once",
+    "system": "Each leading system message uses doubled user_start and doubled user_end, unsupervised",
     "markers": ["bos", "user_start", "user_end", "assistant_start", "assistant_end",
                 "python_start", "python_end", "output_start", "output_end"],
     "text": "Encode ordinary text per existing part boundary without normalization",
@@ -39,12 +40,16 @@ UNSUPPORTED_CONVERSATION_FIELDS = ("reasoning_content", "reasoning", "thinking",
 UNSUPPORTED_CHAT_ROLES = frozenset(("tool", "developer", "function"))
 
 
-def chat_protocol_record():
+def chat_protocol_record(version=CHAT_PROTOCOL_VERSION):
+    if type(version) is not int or version not in (2, CHAT_PROTOCOL_VERSION):
+        raise ValueError("Unsupported chat protocol version")
+    if version == 2:
+        return {"version": 2, "protocol_sha256": _V2_SHA256}
     return {"version": CHAT_PROTOCOL_VERSION, "protocol_sha256": _PROTOCOL_SHA256}
 
 
-def chat_resume_binding(tokenizer_sha256):
-    return {"protocol": chat_protocol_record(), "admission_version": CHAT_ADMISSION_VERSION,
+def chat_resume_binding(tokenizer_sha256, *, version=CHAT_PROTOCOL_VERSION):
+    return {"protocol": chat_protocol_record(version), "admission_version": CHAT_ADMISSION_VERSION,
             "tokenizer_sha256": tokenizer_sha256}
 
 
@@ -53,7 +58,8 @@ def checkpoint_chat_protocol(metadata):
     present = "chat_protocol" in metadata
     record = metadata.get("chat_protocol")
     if present and (not isinstance(record, dict) or type(record.get("version")) is not int
-                    or record != chat_protocol_record()):
+                    or record["version"] not in (2, CHAT_PROTOCOL_VERSION)
+                    or record != chat_protocol_record(record["version"])):
         raise ValueError("Checkpoint chat protocol does not match the active chat protocol")
     for name in ("sft_resume", "rl_resume"):
         state = metadata.get(name)
@@ -68,15 +74,15 @@ def checkpoint_chat_protocol(metadata):
             tokenizer = metadata.get("tokenizer")
             if not isinstance(tokenizer, dict) or not isinstance(tokenizer.get("sha256"), str):
                 raise ValueError(f"Checkpoint {name} has no bound tokenizer for its chat protocol")
-            verify_training_chat_binding(state.get("chat_binding"), tokenizer["sha256"])
+            verify_training_chat_binding(state.get("chat_binding"), tokenizer["sha256"], version=record["version"])
     return record if present else None
 
 
-def verify_training_chat_binding(binding, tokenizer_sha256):
+def verify_training_chat_binding(binding, tokenizer_sha256, *, version=CHAT_PROTOCOL_VERSION):
     nested = binding.get("protocol") if isinstance(binding, dict) else None
     if (not isinstance(nested, dict) or type(nested.get("version")) is not int
             or type(binding.get("admission_version")) is not int
-            or binding != chat_resume_binding(tokenizer_sha256)):
+            or binding != chat_resume_binding(tokenizer_sha256, version=version)):
         raise ValueError("Checkpoint chat encoder, message admission policy or tokenizer differs from this run")
 
 
@@ -192,6 +198,15 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
 
     # now we can tokenize the conversation
     add_tokens(bos)
+    version = getattr(tokenizer, "chat_protocol_version", CHAT_PROTOCOL_VERSION)
+    if version not in (2, CHAT_PROTOCOL_VERSION):
+        raise ValueError("Unsupported chat protocol version")
+    if version == CHAT_PROTOCOL_VERSION:
+        # Ordinary BPE text cannot emit control IDs, even for literal marker strings.
+        for text in system_parts:
+            add_tokens([user_start, user_start])
+            add_tokens(tokenizer.encode(text))
+            add_tokens([user_end, user_end])
     for i, message in enumerate(messages):
 
         # some sanity checking here around assumptions, to prevent footguns
@@ -205,7 +220,7 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
         if message["role"] == "user":
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("User messages must contain nonempty text")
-            if i == 0 and system_parts:
+            if version == 2 and i == 0 and system_parts:
                 content = "\n\n".join([*system_parts, content])
             value_ids = tokenizer.encode(content)
             add_tokens(user_start)

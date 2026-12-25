@@ -54,6 +54,39 @@ def test_dsa_cache_and_documents():
                                model(altered, document_ids=docs)[:, 5:])
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_isolated_sft_matches_standalone_logits_gradients_and_update(device):
+    model = make_model().to(device)
+    model.configure_attention_backend(device, "sdpa")
+    with torch.no_grad():
+        model.smear_lambda.fill_(0.8)
+    initial = {k: v.clone() for k, v in model.state_dict().items()}
+
+    def run(prefix):
+        model.load_state_dict(initial)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        optimizer.zero_grad(set_to_none=True)
+        tokens = torch.tensor([prefix + [0, 6, 7, 8]], device=device)
+        docs = torch.tensor([[0] * len(prefix) + [1] * 4], device=device)
+        targets = torch.tensor([[-1] * len(prefix) + [-1, -1, 8, 9]], device=device)
+        args = dict(document_ids=docs, reset_document_positions=True)
+        logits = model(tokens, **args)[:, -4:].detach()
+        loss = model(tokens, targets, **args)
+        loss.backward()
+        grads = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"), error_if_nonfinite=True)
+        assert norm > 0 and loss.isfinite()
+        optimizer.step()
+        updates = {k: p.detach() - initial[k] for k, p in model.named_parameters()}
+        assert updates["lm_head.weight"].abs().sum() > 0
+        return logits, loss.detach(), grads, updates
+
+    expected = run([])
+    for prefix in ([0, 3, 4, 5], [0, 12, 13, 14]):
+        torch.testing.assert_close(run(prefix), expected, atol=1e-6, rtol=1e-6)
+
+
 @torch.no_grad()
 def test_index_selects_two_highest_visible_keys():
     layer = make_model(2).transformer.h[0].attn

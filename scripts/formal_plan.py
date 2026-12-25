@@ -45,6 +45,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
         if attention == "csa2":
             flags.extend(["--csa-learned-pool","--sparse-budget=128"])
         recipe["stages"] = [s for s in recipe["stages"] if s["mode"] != "indexer"]
+        recipe["stage_promotion"].pop("indexer")
     elif attention != "dsa":
         raise ValueError("Use dsa, gqa-4 or csa2")
     if ep:
@@ -106,6 +107,7 @@ if __name__ == "__main__":
     parser.add_argument("--compute-dtype", choices=("bfloat16", "float32"),
                         help="Set compute precision for every training stage in the generated recipe")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--mid-budget", type=Path)
     residual_options(parser)
     opts = parser.parse_args()
     config, summary = compile_recipe(
@@ -115,6 +117,12 @@ if __name__ == "__main__":
         residual_span=opts.residual_span, gated_residual=opts.gated_residual,
         compute_dtype=opts.compute_dtype,
     )
+    if opts.mid_budget:
+        from scripts.mid_train import apply_budget
+        mid = config["mid_training"]
+        if isinstance(mid, str):
+            mid = parse_training_row(Path(mid).read_bytes())
+        config["mid_training"] = apply_budget(mid, parse_training_row(opts.mid_budget.read_bytes()))
     print(json.dumps(summary, indent=2))
     if opts.output:
         with opts.output.open("x", encoding="utf8") as stream:

@@ -98,8 +98,9 @@ def _assert_identical(actual, reference):
 
 @pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",
                     reason="opt-in process comparison; run with NANOCHAT_RUN_SFT_TRAJECTORY=1")
-@pytest.mark.parametrize("termination", ["crash", "sigterm"])
-def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination):
+@pytest.mark.parametrize("termination,isolate,dsa", [
+    ("crash", False, False), ("sigterm", False, False), ("crash", True, False), ("crash", True, True)])
+def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination, isolate, dsa):
     ranks = {bytes([value]): value for value in range(256)}
     specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
     tokenizer = RustBPETokenizer(tiktoken.Encoding(
@@ -110,6 +111,7 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
         n_head=1, n_kv_head=1, n_embd=64, ffn_hidden_dim=128,
         window_pattern="L", embedding_precision="C", compute_dtype="float32",
+        dsa_top_k=128 if dsa else None, dsa_score_gap=4 if dsa else None,
     )
     torch.manual_seed(142)
     model = GPT(config)
@@ -142,6 +144,8 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         "--min-val-examples=1", "--min-val-targets=1",
         "--min-val-task-examples=1", "--sft-shuffle-seed=23",
     ]
+    if isolate:
+        args.extend(["--isolate-conversations=1", "--reset-conversation-positions=1"])
     profile_args = ([f"--train-profile-dir={tmp_path / 'profile'}", "--train-profile-steps=1",
                      "--profile-compile"] if termination == "sigterm" else [])
     reference = _run([*args, *profile_args], reference_root)
@@ -186,6 +190,8 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     for run_root in (reference_root, resumed_root):
         saved = run_root / checkpoint
         metadata = json.loads((saved / "meta_000002.json").read_text())
+        if dsa:
+            assert metadata["model_config"]["dsa_backward"] == "visible"
         assert metadata["sft_resume"]["total_training_time"] > 0
         report = json.loads((saved / "sft_eval_000002.json").read_text())
         assert metadata["sft_final_eval_pending"] is True

@@ -3,6 +3,7 @@ import hashlib
 import json
 import struct
 
+import pytest
 import torch
 
 import test_base_signal_resume as base
@@ -91,8 +92,13 @@ def _prepare(tmp_path, monkeypatch, hook):
     return full, part, args
 
 
-def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dsa", [False, True])
+def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa):
     full, part, args = _prepare(tmp_path, monkeypatch, _OBSERVE)
+    if dsa:
+        args.remove("--attention=mha")
+        args.remove("--attention-dropout=.2")
+        args.extend(["--attention=dsa", "--dsa-top-k=128", "--dsa-score-gap=4"])
 
     def run(root, extra=()):
         result = base._run_training([*args, *extra], base_dir=root, send_signal=False)
@@ -108,6 +114,8 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch):
     assert checkpoints.find_last_step(directory(part), purpose="resume") == 2
     boundary = json.loads((directory(part) / "meta_000002.json").read_bytes())
     assert boundary["optimization_run"]["status"] == "signal_stopped"
+    if dsa:
+        assert boundary["model_config"]["dsa_backward"] == "visible"
     run(part, ["--resume-from-step=2"])
 
     for step in range(1, 5):
@@ -141,6 +149,11 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch):
     assert left[2]["optimization_run"]["final_evaluation_complete"]
     assert right[2]["optimization_run"]["final_evaluation_complete"]
     _exact(left[2]["val_bpb"], right[2]["val_bpb"])
+    initial = left[2]["validation_details"]["initial_validation"]
+    _exact(initial, right[2]["validation_details"]["initial_validation"])
+    assert initial["fingerprint"] == left[2]["validation_data_fingerprint"]
+    assert initial["scored_bytes"] == left[2]["validation_details"]["scored_bytes"] > 0
+    assert initial["bpb"] > 0
 
 
 _FAULT = r"""

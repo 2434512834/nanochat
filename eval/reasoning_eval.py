@@ -320,7 +320,7 @@ def main(argv=None):
                                         if reserved <= context_policy.runtime_max_len else "over_limit")
         protocol = fingerprint_protocol(
             suite_sha256=suite_sha, tokenizer_sha256=tokenizer_sha256(tokenizer), checkpoint_id=meta["checkpoint_id"],
-            settings={**renderer_record(), "verifier_version": VERIFIER_VERSION,
+            settings={**renderer_record(tokenizer=tokenizer), "verifier_version": VERIFIER_VERSION,
                       "context": {"train_context_len": context_policy.train_context_len,
                                   "validated_context_len": context_policy.validated_context_len,
                                   "runtime_max_len": context_policy.runtime_max_len,

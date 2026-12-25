@@ -251,6 +251,7 @@ model, tokenizer, meta = load_model(
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
 )
+sft_origin = meta.get("sft_parent_id") if resuming else meta.get("checkpoint_id")
 print0(f"[SFT] {'Resume' if resuming else 'Base source'} | step {meta['step']} | "
        f"checkpoint ID {meta.get('checkpoint_id')} | {meta['checkpoint_dir']}")
 print0(f"[SFT] Model config: {asdict(model.config)}")
@@ -1608,6 +1609,9 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "hardware_peaks": gpu_peaks,
             "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
             "source_checkpoint_id": meta.get("checkpoint_id"),
+            # Keep the original stage boundary across process restarts. Older
+            # resumed checkpoints may need a verified local ancestry walk.
+            **({"sft_parent_id": sft_origin} if sft_origin else {}),
             "run_identity": run_identity,
             "context_policy": {
                 "train_context_len": model.config.sequence_len,

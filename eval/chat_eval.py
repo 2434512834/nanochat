@@ -464,7 +464,7 @@ if __name__ == "__main__":
                         if entry.get('path', '').startswith('model_')]
         protocol = {
             'version': 2, 'tasks': task_names, 'tokenizer_sha256': tokenizer_sha256(tokenizer),
-            **renderer_record(), 'answer_projection': 'assistant_text',
+            **renderer_record(tokenizer=tokenizer), 'answer_projection': 'assistant_text',
             'truncation': 'error', 'train_context_len': engine.context_policy.train_context_len,
             'validated_context_len': engine.context_policy.validated_context_len,
             'runtime_max_len': engine.context_policy.runtime_max_len,

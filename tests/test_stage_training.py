@@ -20,6 +20,7 @@ def chat_row(prompt, answer):
     return {"messages": [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]}
 
 
+@pytest.mark.parametrize("dsa", [False, True])
 @pytest.mark.parametrize("entry,train,validation,logits_kd", [
     ("cpt_train", {"text": "中国"}, {"text": "中文"}, False),
     ("distill_train", chat_row("一", "二"), chat_row("三", "四"), False),
@@ -27,10 +28,12 @@ def chat_row(prompt, answer):
     ("chat_dpo", {"prompt": "一", "chosen": "二", "rejected": "三"},
      {"prompt": "四", "chosen": "五", "rejected": "六"}, False),
 ])
-def test_stage_publishes_loadable_checkpoint(tmp_path, monkeypatch, entry, train, validation, logits_kd):
+def test_stage_publishes_loadable_checkpoint(tmp_path, monkeypatch, entry, train, validation, logits_kd, dsa):
     tokenizer = make_tokenizer()
     config = small_config(tokenizer)
     config.sequence_len = 32
+    if dsa:
+        config.dsa_top_k = 128
     config.compute_dtype = "float32"
     model = GPT(config)
     model.init_weights()
@@ -50,6 +53,8 @@ def test_stage_publishes_loadable_checkpoint(tmp_path, monkeypatch, entry, train
     runpy.run_module(f"scripts.{entry}", run_name="__main__")
 
     restored, _, metadata = build_model(output, 1, torch.device("cpu"), "eval")
+    if dsa:
+        assert restored.transformer.h[0].attn.dsa_backward == "visible"
     assert any(not torch.equal(restored.state_dict()[name], value) for name, value in model.state_dict().items())
     training = metadata["stage_training"]
     assert training["source"]["step"] == 0
@@ -84,6 +89,7 @@ def test_curriculum_changes_weights_at_configured_step(tmp_path):
 @pytest.mark.parametrize("storage,sampler,budget", [
     ("memory", "uniform", False), ("disk", "uniform", False), ("disk", "fair", False),
     ("memory", "uniform", True),
+    ("disk", "fair", True),
 ])
 def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage, sampler, budget):
     from scripts import stage_train
@@ -110,6 +116,8 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
             stage_train.main("cpt")
         assert not list(rejected.glob("meta_000003.json"))
         argv.extend(["--min-supervised-tokens", "6", "--audit-domain-supervision"])
+        if sampler == "fair":
+            argv.extend(["--min-train-tokens=6", "--min-train-coverage=1"])
     resumed = tmp_path / "resumed"
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(uninterrupted)])
     monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "0")
@@ -177,6 +185,10 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
         assert counts["successful_updates"] == 3
         assert counts["supervised_tokens"] == restored["stage_training"]["exposure"]["corpus/train/supervised_tokens"]
         assert counts["supervised_tokens"] >= counts["planned_tokens"] == 6
+        if sampler == "fair":
+            assert counts["unique_documents"] == 2 and counts["repeated_documents"] == 4
+            assert counts["dataset_coverage"] == 1 and counts["optimizer_update_tokens"] == 24
+            assert counts["sources"]["train"]["window_epochs"] == 3
     assert all(torch.equal(actual.state_dict()[key], value) for key, value in expected.state_dict().items())
 
 

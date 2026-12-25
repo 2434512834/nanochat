@@ -125,11 +125,28 @@ def test_held_out_includes_repair_teacher_and_mid(tmp_path, monkeypatch):
 
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     spec = json.loads(Path("runs/formal_cycle.json").read_bytes())
+    # The seven-stage schedule ships without the private MID corpus. Keep all
+    # replay/task aliases and exercise the actual split audit with isolated files.
+    mid = json.loads(Path(spec["mid_training"]).read_bytes())
+    def fixture(path):
+        target = tmp_path / Path(path).name
+        target.write_text(json.dumps({"text": f"unique MID document {target.stem}"}) + "\n")
+        return str(target)
+
+    for key in ("replay", "replay_validation"):
+        mid[key] = fixture(mid[key])
+    for stage in mid["stages"]:
+        for key in ("train", "validation"):
+            stage[key] = fixture(stage[key])
+        stage["tasks"] = {name: fixture(path) for name, path in stage["tasks"].items()}
+    spec["mid_training"] = mid
     spec["stages"].append({"mode": "distill", "args": [
         "--train=data/teachers/qwen4_35b_a3b/train.jsonl",
         "--validation=data/teachers/qwen4_35b_a3b/validation.jsonl"]})
     cases = launch_text.check_inputs(spec, check_parquet=False)
     keys = {key for case in cases for key in questions(case["messages"])}
+    for path in [mid["replay_validation"], *(stage["validation"] for stage in mid["stages"])]:
+        assert prompt_key(json.loads(Path(path).read_bytes())["text"]) in keys
     for path in ("data/repair/dev.jsonl", "data/repair/validation.jsonl",
                  "data/formal/index-validation.jsonl", "data/teachers/qwen4_35b_a3b/validation.jsonl"):
         row = json.loads(Path(path).read_text(encoding="utf8").splitlines()[0])

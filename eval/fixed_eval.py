@@ -193,7 +193,7 @@ def main(argv=None):
         local_error = None
         try:
             settings = {
-                **renderer_record(),
+                **renderer_record(tokenizer=tokenizer),
                 "history_encoding": "original_tokens_v1" if args.history == "self" else "reference_text_v1",
                 "scorer_sha256": sha256_file(inspect.getfile(score_case)),
                 "generation": {"temperature": generation_config.temperature, "top_k": generation_config.top_k,

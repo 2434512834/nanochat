@@ -39,7 +39,8 @@ SCORING_RULES = {
     "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2", "json_object_v1",
 }
 _LEGACY_RULES = {"exact": "legacy_exact_v1", "numeric_last": "legacy_numeric_last_v1"}
-_LEGACY_RULES.update({name: f"reward_{name}_v1" for name in VERIFIERS})
+_LEGACY_RULES.update({name: f"reward_{name}_v2" if name in ("conversation", "fact") else f"reward_{name}_v1"
+                      for name in VERIFIERS})
 SCORING_RULES.update(_LEGACY_RULES.values())
 _DECIMAL_LITERAL = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
 _NUMERIC_TRANSLATION = str.maketrans({

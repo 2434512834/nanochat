@@ -777,6 +777,8 @@ def load_checkpoint_with_tokenizer(checkpoint_dir, step, device, load_optimizer=
         logger.warning("Checkpoint %s step %d has no file-content SHA-256 manifest", directory, step)
     meta_data.update(step=step, checkpoint_dir=str(directory), tokenizer_verified=verified,
                      model_config_verified=model_config_verified, checkpoint_file_integrity=integrity)
+    if "chat_protocol" in meta_data:
+        tokenizer.chat_protocol_version = meta_data["chat_protocol"]["version"]
     return model_data, optimizer_data, meta_data, tokenizer
 
 
@@ -809,6 +811,8 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
         allow_unverified_tokenizer=allow_unverified_tokenizer and phase == "eval",
     )
+    if phase == "train" and getattr(tokenizer, "chat_protocol_version", None) == 2:
+        raise CheckpointCompatibilityError("Chat protocol v2 is inference-only. Use the original code for v2 training.")
     model_config = model_config_from_checkpoint(meta_data)
     saved_dtype = model_config.compute_dtype
     saved_policy = meta_data.get("precision_policy")

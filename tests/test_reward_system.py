@@ -22,6 +22,38 @@ def test_all_rewards():
         assert not score_case(case, "invalid")["normalized_correct"], name
 
 
+def test_conversation_requires_the_fact_in_the_correct_role():
+    history = [dict(role="user", content="奶奶最爱吃葡萄。"), dict(role="assistant", content="记住了。"),
+               dict(role="user", content="谁最爱吃葡萄？")]
+    env = {"remember": [[0, "奶奶"]]}
+    gold = "奶奶"
+    assert score("conversation", history, "奶奶。", gold, env) == 1
+    for bad in ("爷爷。", "不是奶奶，最爱吃葡萄的是爷爷。", "奶奶不喜欢。", "奶奶和爷爷。", "奶奶改名了。"):
+        assert score("conversation", history, bad, gold, env) == 0
+    for index in (-2, False, 1, 2):
+        assert score("conversation", history, gold, gold, {"remember": [[index, gold]]}) == 0
+    assert score("conversation", history, gold, gold, dict(env, contradictions=["奶奶"])) == 0
+
+
+def test_fact_requires_the_annotated_source_and_evidence_span():
+    good, bad = "奶奶最爱吃葡萄", "爷爷最爱吃葡萄，奶奶不喜欢。"
+    env = dict(answer="奶奶", sources={"A": good + "。" + bad, "B": good})
+    ref = dict(answer="奶奶", source="A", quote=good)
+    gold = json.dumps(ref)
+    for verifier, reference, environment, prompt in (
+        ("fact", gold, env, "谁喜欢葡萄？"), ("conversation", "绿色", {"remember": [[0, "绿色"]]}, "我喜欢绿色。")
+    ):
+        row = dict(verifier=verifier, answer=reference, environment=environment, prompt=prompt)
+        name, _, history, checked, _ = specification(row, "mixed", reference)
+        assert score_case(dict(metric=name, answer=reference, messages=history, environment=checked),
+                          reference)["normalized_correct"]
+    assert score("fact", [], json.dumps(ref, sort_keys=True, ensure_ascii=False), gold, env) == 1
+    for change in (dict(source="B"), dict(source="C"), dict(quote=bad), dict(quote="奶奶"),
+                   dict(answer="爷爷"), dict(quote=good + "。" + bad), dict(extra=1)):
+        assert score("fact", [], json.dumps(dict(ref, **change)), gold, env) == 0
+    assert score("fact", [], gold, gold, dict(env, sources={"A": bad})) == 0
+
+
 def test_equivalence():
     assert score_completion("math", "(x+1)^2", "x*x+2*x+1")
     assert score_completion("math", "1/2", "50%")
@@ -57,8 +89,8 @@ def test_asymmetric_clip_and_adaptation():
     assert adapt(.1,.5,.05) > .1 > adapt(.1,.001,.05)
 
 
-@pytest.mark.parametrize("adaptive", [True, False])
-def test_dapo_update(tmp_path, monkeypatch, adaptive):
+@pytest.mark.parametrize("adaptive,dsa", [(True, False), (False, False), (True, True)])
+def test_dapo_update(tmp_path, monkeypatch, adaptive, dsa):
     from nanochat.checkpoint_manager import save_checkpoint, load_optimizer_checkpoint, build_model
     from nanochat.model_config import bind_model_config
     from nanochat.gpt import GPT
@@ -68,6 +100,8 @@ def test_dapo_update(tmp_path, monkeypatch, adaptive):
     cfg = small_config(tok)
     cfg.compute_dtype = "float32"
     cfg.sequence_len = 128
+    if dsa:
+        cfg.dsa_top_k = 128
     model = GPT(cfg)
     model.init_weights()
     source, out = tmp_path / "source", tmp_path / "out"
@@ -79,6 +113,8 @@ def test_dapo_update(tmp_path, monkeypatch, adaptive):
             "--steps=2", "--group-size=2", "--device=cpu", "--advantage=dapo", "--policy-epochs=2",
             "--kl-coef=.02", "--kl-target=.01", "--dynamic-retries=1", "--difficulty-start=.25",
             "--normalize-tasks", "--verifier=mixed"]
+    if dsa:
+        args.append("--min-active-trajectories=4")
     if adaptive:
         schedule = tmp_path/"schedule.json"
         schedule.write_text('[{"start_step":1,"weights":{"train":1}}]')
@@ -116,6 +152,13 @@ def test_dapo_update(tmp_path, monkeypatch, adaptive):
         assert restored["adaptive_success"]["train"] == pytest.approx(.455)
     assert 0 < restored["rlvr_kl_coef"] < state["rlvr_kl_coef"]
     trained, _, meta = build_model(out, 2, cpu, "eval")
+    if dsa:
+        assert trained.transformer.h[0].attn.dsa_backward == "visible"
+        budget = meta["stage_training"]["budget"]
+        assert budget["active_trajectories"] == 4
+        assert budget["sampled_trajectories"] == 6
+        assert budget["optimizer_update_tokens"] == 2 * budget["policy_tokens"] > 0
+        assert budget["successful_updates"] == 4
     assert meta["stage_training"]["after"]["validation"]["verified_accuracy"] == 1
     assert meta["stage_training"]["after"]["validation"]["verified_accuracy_math"] == 1
     assert any(not torch.equal(a,b) for a,b in zip(model.parameters(),trained.parameters()))

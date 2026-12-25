@@ -1,6 +1,11 @@
 {
   "version": 2,
   "run_dir": "outputs/formal-d32",
+  "stage_promotion": {
+    "base": {"metric": "val_bpb_change", "op": "lt", "value": 0},
+    "indexer": {"metric": "attention_mass", "op": "min", "value": 0.5},
+    "cpt": {"metric": "validation_loss_change", "op": "max", "value": 0}
+  },
   "evaluations": [
     {
       "suite": "eval/zh_capability_dev_v1.jsonl",
@@ -68,6 +73,8 @@
       "steps": 500,
       "args": [
         "--sft-dataset-path=data/dialogue",
+        "--isolate-conversations=1",
+        "--reset-conversation-positions=1",
         "--mmlu-epochs=0",
         "--gsm8k-epochs=0",
         "--chatcore-every=-1"

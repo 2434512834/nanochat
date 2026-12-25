@@ -1,5 +1,6 @@
 """Explicit CPT context migration. Never alter the source checkpoint."""
 
+from array import array
 from dataclasses import replace
 
 from nanochat.context_policy import resolve_context_policy
@@ -14,6 +15,7 @@ class CorpusWindows:
         self.limit = limit
         self.rules = {}
         self.stats = {}
+        self.documents = {} if hasattr(args, "min_train_coverage") else None
         self.fim = args.fim_rate
         allowed = {"train", "validation", *(name for name, _ in args.task)}
         if args.replay:
@@ -43,14 +45,20 @@ class CorpusWindows:
             f"{size}/{overlap}", {"rows": 0, "chunks": 0, "targets": 0, "full_chunks": 0}
         )
         stats["rows"] += 1
+        chunks = 0
         for example in encode_row(
             row, "cpt", tokenizer, size, overlap=overlap_check, validation=validation, stride_overlap=overlap
         ):
             labels = example[0][1]
             stats["chunks"] += 1
+            chunks += 1
             stats["targets"] += sum(t != -100 for t in labels)
             stats["full_chunks"] += int(len(labels) == size)
             yield example
+        if self.documents is not None and not validation:
+            # Counts span all context buckets in the original file order.
+            ends = self.documents.setdefault(split, array("Q"))
+            ends.append((ends[-1] if ends else 0) + chunks)
 
 
 def extension_config(source, length, method):

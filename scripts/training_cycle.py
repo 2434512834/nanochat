@@ -15,7 +15,7 @@ from eval.promotion import assess, assess_stage, track_domains, validate_stage_p
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.admission import parse_training_row
-from nanochat.training_routes.pipeline_audit import audit_stage_splits
+from nanochat.training_routes.pipeline_audit import audit_stage_splits, reward_sources
 
 ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "cold_start", "distill", "rlvr", "joint", "agent", "dpo")
 NATIVE = {"cold_start": "distill", "agent": "rlvr", "context": "cpt", "joint": "rlvr", "cpt": "cpt", "distill": "distill",
@@ -88,7 +88,7 @@ def validate(spec):
         if "reward" in s:
             if s["mode"] not in ("rlvr", "joint", "agent") or "--online-reward" in options:
                 raise ValueError("Automatic reward heads require RLVR without --online-reward")
-            if not 0 <= s["reward"]["min_accuracy"] <= 1:
+            if type(s["reward"]["min_accuracy"]) not in (int, float) or not 0 <= s["reward"]["min_accuracy"] <= 1:
                 raise ValueError("Invalid reward threshold")
     gates = spec["evaluations"]
     if not gates:
@@ -118,11 +118,34 @@ def sft_evaluation_complete(output, step):
     return True
 
 
+def verify_sft_parent(output, step, expected):
+    """Check the original input even when the latest save followed a restart."""
+    meta = _verify_candidate_checkpoint(output, step, purpose="model")
+    if "sft_parent_id" in meta:
+        parent = meta["sft_parent_id"]
+    else:
+        parent = meta.get("source_checkpoint_id")
+        if parent != expected:
+            for path in sorted(output.glob("meta_*.json"), reverse=True):
+                suffix = path.stem[5:]
+                if not suffix.isdigit() or int(suffix) >= step:
+                    continue
+                prior = _verify_candidate_checkpoint(output, int(suffix), purpose="model")
+                if prior["checkpoint_id"] == parent:
+                    parent = prior.get("sft_parent_id", prior.get("source_checkpoint_id"))
+                    if parent == expected:
+                        break
+    if not expected or parent != expected:
+        raise ValueError("SFT checkpoint does not descend from the promoted input")
+
+
 def train_direct(stage, output, previous):
     mode = stage["mode"]
     args = [*stage.get("args", []), "--num-iterations", str(stage["steps"]), "--model-tag", output.name]
     if any(output.glob("meta_*.json")):
         step = find_last_step(output, purpose="model")
+        if mode == "sft" and "checkpoint_id" in previous:
+            verify_sft_parent(output, step, previous["checkpoint_id"])
         # The last optimizer step may be saved before terminal validation.
         if step == stage["steps"]:
             if mode == "base":
@@ -145,6 +168,8 @@ def train_direct(stage, output, previous):
                         f"--nproc-per-node={workers}", "-m", "scripts."+module, *args], check=True)
     else:
         execute(module, args)
+    if mode == "sft" and "checkpoint_id" in previous:
+        verify_sft_parent(output, stage["steps"], previous["checkpoint_id"])
 
 
 @contextmanager
@@ -187,6 +212,16 @@ def _best_candidate(records):
     return max(ranked, key=lambda record: record["mean"]) if ranked else records[-1]
 
 
+def verify_reward_inputs(metrics, proxy, binding, source_id):
+    inputs = metrics.get("inputs")
+    if (not isinstance(inputs, dict) or len(inputs) != 2
+            or metrics.get("source") != source_id or metrics.get("kind") != proxy["kind"]
+            or type(metrics.get("accuracy")) not in (int, float) or not 0 <= metrics["accuracy"] <= 1
+            or {str(Path(p).resolve()): h for p, h in inputs.items()} != dict(binding.values())
+            or any(sha256_file(p) != digest for p, digest in inputs.items())):
+        raise ValueError("Reward inputs, checkpoint or validation metrics changed")
+
+
 def run_cycle(spec, run_native, evaluate, gate_rejected):
     root = Path(spec["run_dir"]).resolve()
     if isinstance(spec.get("strict_policy"), str):
@@ -209,6 +244,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             raise ValueError("Selection frozen. This run cannot resume training")
         plan = root / "plan.json"
         if not plan.exists():
+            if "strict_policy" in spec and "mid_training" in spec:
+                from scripts.mid_train import require_budget
+                require_budget(spec)
             if any(p.name != ".cycle.lock" for p in root.iterdir()):
                 raise ValueError("New curriculum requires a fresh run_dir")
             publish(plan, spec)
@@ -290,6 +328,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             if stage["mode"] == "indexer":
                 native.append(dict(name=str(i), mode="cpt", args=[
                     "--train", stage["train"], "--validation", stage["validation"]]))
+        rewards = {r["name"]: r for r in reward_sources(stages)}
+        native.extend(rewards.values())
         policies = set()
         for stage in stages:
             args = stage.get("args",[])
@@ -297,9 +337,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                 if arg.split("=",1)[0] == "--continual-config":
                     policies.add(arg.split("=",1)[1] if "=" in arg else args[pos+1])
         if policies:
-            audit_stage_splits(native,cases,continual_paths=policies)
+            bindings = audit_stage_splits(native,cases,continual_paths=policies)
         else:
-            audit_stage_splits(native, cases)
+            bindings = audit_stage_splits(native, cases)
         if "strict_policy" in spec:
             from eval.strict import training_hashes
             probes = training_hashes(native, cases, spec.get("self_improve"), policies)
@@ -458,8 +498,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                         execute("reward_train", [*stage["reward"]["args"], "--source-dir", source["dir"],
                                                 "--source-step", str(source["step"]), "--output", str(head)])
                     metrics = torch.load(head, map_location="cpu", weights_only=True)
-                    if any(sha256_file(p) != digest for p, digest in metrics["inputs"].items()):
-                        raise ValueError("Reward inputs changed")
+                    key = f"reward-{i}"
+                    verify_reward_inputs(metrics, rewards[key], bindings[key], previous["checkpoint_id"])
                     if not metrics["accuracy"] >= stage["reward"]["min_accuracy"]:
                         publish(root / f"decision-{i}.json", dict(passed=False, reason="reward", parent=previous))
                         if stage.get("optional"):

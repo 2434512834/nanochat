@@ -1,0 +1,51 @@
+{
+  "knowledge": {
+    "target": 1048576,
+    "targets_per_window": 128,
+    "global_windows": 32,
+    "train_target": 262144,
+    "min_train_coverage": 0.5
+  },
+  "math": {
+    "target": 1048576,
+    "targets_per_window": 128,
+    "global_windows": 32,
+    "train_target": 262144,
+    "min_train_coverage": 0.5
+  },
+  "code": {
+    "target": 1048576,
+    "targets_per_window": 128,
+    "global_windows": 32,
+    "train_target": 262144,
+    "min_train_coverage": 0.5
+  },
+  "logic": {
+    "target": 1048576,
+    "targets_per_window": 128,
+    "global_windows": 32,
+    "train_target": 262144,
+    "min_train_coverage": 0.5
+  },
+  "instructions": {
+    "target": 1048576,
+    "targets_per_window": 128,
+    "global_windows": 32,
+    "train_target": 262144,
+    "min_train_coverage": 0.5
+  },
+  "long": {
+    "target": 1048576,
+    "targets_per_window": 512,
+    "global_windows": 32,
+    "train_target": 262144,
+    "min_train_coverage": 0.5
+  },
+  "fusion": {
+    "target": 1048576,
+    "targets_per_window": 128,
+    "global_windows": 32,
+    "train_target": 65536,
+    "min_train_coverage": 0.5
+  }
+}

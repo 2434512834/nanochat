@@ -90,7 +90,7 @@ def test_missing_teacher_requires_explicit_choice(tmp_path, monkeypatch, capsys)
     assert not any("qwen4_teacher" in s for s in plan["stages"])
 
 
-def test_stage_promotion_is_opt_in_and_bound_to_plan(tmp_path, capsys):
+def test_stage_promotion_override_is_bound_to_plan(tmp_path, capsys):
     path = tmp_path / "policy.json"
     rules = {"base": dict(metric="val_bpb", op="max", value=1.5)}
     path.write_text(json.dumps(rules))
@@ -123,6 +123,9 @@ def test_shell_plan(tmp_path, entry, gpu):
     assert tuple(s["name"] for s in mid) == ORDER
     assert "--extend-context-to" in mid[-2]["args"]
     modes = [s["mode"] for s in spec["stages"]]
+    assert set(spec["stage_promotion"]) == ({"base", "cpt", "indexer"} if "indexer" in modes else {"base", "cpt"})
+    sft = spec["stages"][modes.index("sft")]["args"]
+    assert sft.count("--isolate-conversations=1") == sft.count("--reset-conversation-positions=1") == 1
     assert modes == ["tokenizer", "base"] + (["indexer"] if gpu.startswith("a") else []) + [
         "sft", "cold_start", "distill", "joint", "agent", "dpo"]
     for s in spec["stages"][1:] + mid:

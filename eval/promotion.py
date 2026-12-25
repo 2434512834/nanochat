@@ -27,12 +27,15 @@ def validate_stage_promotion(rules, modes):
     for mode, rule in rules.items():
         if mode not in modes or mode not in _PRETRAIN_METRICS:
             raise ValueError(f"Unsupported promotion stage: {mode}")
-        if (not isinstance(rule, dict) or set(rule) != {"metric", "op", "value"}
-                or (rule["metric"], rule["op"]) != _PRETRAIN_METRICS[mode]):
+        if not isinstance(rule, dict) or set(rule) != {"metric", "op", "value"}:
+            raise ValueError(f"Invalid promotion metric or direction for {mode}")
+        metric = (rule["metric"], rule["op"])
+        relative = mode == "base" and metric == ("val_bpb_change", "lt")
+        if not relative and metric != _PRETRAIN_METRICS[mode]:
             raise ValueError(f"Invalid promotion metric or direction for {mode}")
         value = rule["value"]
         if (type(value) not in (float, int) or not math.isfinite(value)
-                or (mode == "base" and value <= 0)
+                or (mode == "base" and (value > 0 if relative else value <= 0))
                 or (mode == "indexer" and not 0 < value <= 1)):
             raise ValueError(f"Invalid promotion threshold for {mode}")
 
@@ -53,6 +56,14 @@ def assess_stage(mode, rule, checkpoint):
                 or measured(details.get("bpb")) != observed
                 or measured(details.get("scored_bytes")) == 0):
             raise ValueError("BASE promotion requires a complete final BPB evaluation")
+        if rule["metric"] == "val_bpb_change":
+            initial = details.get("initial_validation")
+            if (not isinstance(initial, dict) or not initial.get("fingerprint")
+                    or initial["fingerprint"] != checkpoint.get("validation_data_fingerprint")
+                    or measured(initial.get("scored_bytes")) != details["scored_bytes"]
+                    or measured(initial.get("bpb")) == 0):
+                raise ValueError("BASE promotion requires a matching step-zero validation baseline")
+            observed -= initial["bpb"]
     elif mode == "indexer":
         observed = measured(checkpoint.get("indexer_quality", {}).get("attention_mass"))
         if observed > 1:
@@ -62,7 +73,10 @@ def assess_stage(mode, rule, checkpoint):
         before, after = [measured(training.get(point, {}).get("validation", {}).get("loss"))
                          for point in ("before", "after")]
         observed = after - before
-    passed = observed <= rule["value"] if rule["op"] == "max" else observed >= rule["value"]
+    if rule["op"] == "lt":
+        passed = observed < rule["value"]
+    else:
+        passed = observed <= rule["value"] if rule["op"] == "max" else observed >= rule["value"]
     return dict(rule, observed=observed, passed=passed)
 
 

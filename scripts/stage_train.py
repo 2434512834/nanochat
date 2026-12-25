@@ -110,6 +110,10 @@ def main(mode):
     parser.add_argument("--accumulation-steps", type=int, default=1)
     if mode == "cpt":
         parser.add_argument("--min-supervised-tokens", type=int, default=argparse.SUPPRESS)
+        parser.add_argument("--min-train-tokens", type=int, default=argparse.SUPPRESS,
+                            help="Minimum supervised tokens from the primary CPT input only")
+        parser.add_argument("--min-train-coverage", type=float, default=argparse.SUPPRESS,
+                            help="Minimum primary document coverage under synchronized fair sampling")
     parser.add_argument("--pipeline-id", help=argparse.SUPPRESS)
     parser.add_argument("--max-seq-len", type=int)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -132,6 +136,8 @@ def main(mode):
         parser.add_argument("--adaptive-tasks", action="store_true")
         parser.add_argument("--require-agent-steps", action="store_true")
         parser.add_argument("--group-size", type=int, default=4)
+        parser.add_argument("--min-active-trajectories", type=int, default=argparse.SUPPRESS,
+                            help="Required trajectories in nonconstant reward groups across all ranks")
         parser.add_argument("--reply-budget", type=int, default=128)
         from nanochat.training_routes.policy import add_options, check_options
         add_options(parser)
@@ -159,6 +165,8 @@ def main(mode):
         parser.error("Adaptive tasks require a sampling schedule")
     if mode == "rlvr":
         check_options(parser, args)
+        if getattr(args, "min_active_trajectories", 1) < 1:
+            parser.error("min-active-trajectories must be positive")
         if args.verified_bonus_only and (not args.online_reward or args.joint_policy):
             parser.error("--verified-bonus-only requires ordinary RLVR with --online-reward")
     args.attention_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
@@ -170,6 +178,15 @@ def main(mode):
     if args.steps < 1 or args.source_step < 0 or not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("steps and lr must be positive and source-step must be nonnegative")
     target = getattr(args, "min_supervised_tokens", None)
+    primary = getattr(args, "min_train_tokens", None)
+    if primary is not None:
+        if not target or not 0 < primary <= target:
+            parser.error("Require 0 < min-train-tokens <= min-supervised-tokens")
+        args.audit_domain_supervision = True
+    if hasattr(args, "min_train_coverage"):
+        if (not primary or not 0 < args.min_train_coverage <= 1 or args.sampler != "fair"
+                or args.data_guard == "dedup"):
+            parser.error("Coverage requires min-train-tokens, fair sampling and stable window indices")
     if target is not None and target < 1:
         parser.error("min-supervised-tokens must be positive")
     if args.save_every < 0 or args.accumulation_steps < 1:
@@ -286,6 +303,8 @@ def train_stage(mode, parser, args, group, resources):
         reference, reference_tokenizer, reference_meta = build_model(
             directory, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision,
         )
+        if getattr(reference_tokenizer, "chat_protocol_version", None) == 2:
+            raise ValueError("Cannot mix a v2 chat teacher with the current training protocol")
         if tokenizer_sha256(reference_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Teacher/reference and policy tokenizer fingerprints differ")
         reference.requires_grad_(False)
@@ -531,7 +550,22 @@ def train_stage(mode, parser, args, group, resources):
     success = {name: 0.5 for name in datasets}
     fair = FairSampler(args.seed) if args.sampler == "fair" else None
     completed = args.resume_step or 0
-    exposure = Exposure(limit, domain_supervision=args.audit_domain_supervision) if mode == "cpt" else None
+    policy_budget = None
+    if hasattr(args, "min_active_trajectories"):
+        policy_budget = dict(planned_active_trajectories=args.min_active_trajectories,
+                             sampled_trajectories=0, active_trajectories=0, policy_tokens=0,
+                             optimizer_update_tokens=0, successful_updates=0, skipped_updates=0)
+        if resume_meta is not None:
+            previous = resume_meta["stage_training"].get("budget", {})
+            if (set(previous) != set(policy_budget)
+                    or previous["successful_updates"] != completed * args.policy_epochs
+                    or previous["planned_active_trajectories"] != args.min_active_trajectories):
+                raise ValueError("Inconsistent RLVR budget on resume")
+            policy_budget.update(previous)
+    exposure = None
+    if mode == "cpt":
+        exposure = Exposure(limit, domain_supervision=args.audit_domain_supervision,
+                            primary=hasattr(args, "min_train_tokens"))
     if resume_meta is not None:
         resume = resume_meta.get("stage_resume", {})
         if resume.get("contract") != contract or resume.get("completed") != completed:
@@ -547,8 +581,12 @@ def train_stage(mode, parser, args, group, resources):
         if beta:
             beta = state.pop("rlvr_kl_coef")
         if exposure is not None:
-            exposure = Exposure(limit, state.pop("cpt_exposure", None),
-                                domain_supervision=args.audit_domain_supervision)
+            counters = state.pop("cpt_exposure", None)
+            if getattr(args, "min_supervised_tokens", None) and (
+                    not counters or counters.get("sequences") != completed * args.accumulation_steps):
+                raise ValueError("CPT budget counters inconsistent with completed updates")
+            exposure = Exposure(limit, counters, domain_supervision=args.audit_domain_supervision,
+                                primary=hasattr(args, "min_train_tokens"))
         optimizer.load_state_dict(state)
         rng.setstate(rng_state["sampler"])
         if fair:
@@ -648,6 +686,10 @@ def train_stage(mode, parser, args, group, resources):
             if provenance:
                 metadata["stage_training"]["rl_provenance"] = provenance
         state = optimizer.state_dict()
+        if policy_budget is not None:
+            if update == args.steps and policy_budget["active_trajectories"] < args.min_active_trajectories:
+                raise ValueError("Active RLVR trajectories below budget")
+            metadata["stage_training"]["budget"] = policy_budget.copy()
         if joint:
             state["joint_control"] = joint.state
             metadata["stage_training"]["joint_control"] = joint.state
@@ -660,17 +702,11 @@ def train_stage(mode, parser, args, group, resources):
             state["rlvr_kl_coef"] = beta
         if exposure is not None:
             summary = exposure.summary(group)
-            target = getattr(args, "min_supervised_tokens", None)
-            if target is not None:
-                actual = summary["supervised_tokens"]
-                if update == args.steps and actual < target:
-                    raise ValueError(f"CPT supervision below budget: {actual} < {target}")
-                metadata["stage_training"]["budget"] = dict(
-                    planned_tokens=target, consumed_tokens=summary["input_tokens"],
-                    supervised_tokens=actual, masked_tokens=summary["input_tokens"] - actual,
-                    successful_updates=update, effective_batch_tokens=actual / update,
-                )
-            if update == args.steps and extend and not summary["full_length_sequences"]:
+            if hasattr(args, "min_supervised_tokens"):
+                from nanochat.training_routes.exposure import supervision_report
+                metadata["stage_training"]["budget"] = supervision_report(summary, windows, fair, args, update)
+            if update == args.steps and extend and not summary.get(
+                    "train_full_length_sequences", summary["full_length_sequences"]):
                 raise ValueError("No full-length sequence trained during context extension")
             metadata["stage_training"]["exposure"] = summary
             metadata["stage_training"]["corpus_windows"] = windows.stats
@@ -737,7 +773,7 @@ def train_stage(mode, parser, args, group, resources):
                     del policy
                     print(json.dumps(dict(update=update, **metrics)), flush=True)
                 elif mode == "rlvr":
-                    active = hits = 0
+                    active = hits = policy_tokens = 0
                     collect = partial(rollout, model, tokenizer, limit=limit, args=args, scorer=scorer)
                     invalid = False
                     try:
@@ -747,6 +783,8 @@ def train_stage(mode, parser, args, group, resources):
                                 observed.append(correct / args.group_size)
                             if any(adv for _, adv in batch):
                                 active += 1
+                                if policy_budget is not None:
+                                    policy_tokens += sum(t != -100 for (_, labels), adv in batch if adv for t in labels)
                                 backward_group(model, batch, device, 1 / (group.size * len(examples)))
                     except InvalidReward:
                         invalid = True
@@ -756,6 +794,9 @@ def train_stage(mode, parser, args, group, resources):
                         raise ValueError("Invalid reward on at least one rank")
                     if not active:
                         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
+                    if policy_budget is not None:
+                        metrics = dict(active_groups=active, sampled_groups=group.size * len(examples),
+                                       policy_tokens=group.total(policy_tokens))
                     if group.size > 1:
                         # Ranks with constant rewards must still join every gradient reduction.
                         for param in model.parameters():
@@ -825,6 +866,14 @@ def train_stage(mode, parser, args, group, resources):
                         print(json.dumps(dict(update=update, routing=routing)))
                 if exposure is not None:
                     exposure.record(examples, fim=fim is not None, splits=sampled_splits)
+                if policy_budget is not None:
+                    # policy_update has already reduced the counters across ranks.
+                    # Reuse of a rollout increases update work, never sample count.
+                    policy_budget["sampled_trajectories"] += metrics["sampled_groups"] * args.group_size
+                    policy_budget["active_trajectories"] += metrics["active_groups"] * args.group_size
+                    policy_budget["policy_tokens"] += metrics["policy_tokens"]
+                    policy_budget["optimizer_update_tokens"] += metrics["policy_tokens"] * args.policy_epochs
+                    policy_budget["successful_updates"] += args.policy_epochs
                 if fair and (update == 1 or update % 100 == 0 or update == args.steps):
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)

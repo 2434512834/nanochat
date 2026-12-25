@@ -112,6 +112,28 @@ def test_stage_metrics_require_valid_measurements_and_direction():
             validate_stage_promotion({mode: mid}, cycle.ORDER)
 
 
+def test_formal_base_requires_improvement_on_same_validation():
+    from eval.promotion import assess_stage, validate_stage_promotion
+
+    rules = json.loads(Path("runs/formal_cycle.json").read_bytes())["stage_promotion"]
+    validate_stage_promotion(rules, cycle.ORDER)
+    rule = rules["base"]
+    initial = dict(fingerprint="a" * 64, bpb=1.5, scored_bytes=256)
+    details = dict(bpb=1.5, scored_bytes=256, initial_validation=initial)
+    checkpoint = dict(val_bpb=1.5, validation_details=details, validation_data_fingerprint="a" * 64,
+                      optimization_run=dict(final_evaluation_complete=True, eligible_for_full_schedule_ranking=True))
+    assert not assess_stage("base", rule, checkpoint)["passed"]
+    initial["bpb"] = 1.6
+    assert assess_stage("base", rule, checkpoint)["passed"]
+    for bad in (None, {}, dict(initial, scored_bytes=0), dict(initial, fingerprint="b" * 64),
+                dict(initial, bpb=float("nan")), dict(initial, bpb=True)):
+        details["initial_validation"] = bad
+        with pytest.raises(ValueError):
+            assess_stage("base", rule, checkpoint)
+    with pytest.raises(ValueError):
+        validate_stage_promotion({"base": dict(rule, value=0.01)}, cycle.ORDER)
+
+
 def test_example_plan(tmp_path):
     from scripts.stage_pipeline import read_manifest
     from scripts.stage_train import sampling_schedule

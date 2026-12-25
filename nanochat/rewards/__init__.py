@@ -142,18 +142,33 @@ class ToolVerifier(RewardVerifier):
 
 class ConversationVerifier(RewardVerifier):
     def verify(self, prompt, response, reference, environment):
+        # Closed questions have a trusted complete answer. A mention alone
+        # cannot establish who did what, even when there is no deny list.
+        def answer(text):
+            text = text.strip()
+            return text[:-1].rstrip() if text.endswith(("。", ".")) else text
+
         history = [m["content"] for m in prompt if m["role"] == "user"]
-        return bool(environment["remember"]) and all(
-            fact in history[index] and fact in response for index,fact in environment["remember"]
-        ) and not any(s in response for s in environment.get("contradictions", []))
+        remembered = environment["remember"]
+        return (isinstance(reference, str) and bool(answer(reference)) and answer(response) == answer(reference)
+                and isinstance(remembered, list) and bool(remembered)
+                and all(type(index) is int and 0 <= index < len(history)
+                        and isinstance(fact, str) and fact.strip()
+                        and fact in history[index] and fact in response for index, fact in remembered)
+                and not any(s in response for s in environment.get("contradictions", [])))
 
 
 class FactVerifier(RewardVerifier):
     def verify(self, prompt, response, reference, environment):
         data = structured(response)
-        return (isinstance(data, dict) and data.keys() == {"answer","source","quote"}
-                and data["answer"] == environment["answer"] and isinstance(data["quote"], str)
-                and data["answer"] in data["quote"] and data["quote"] in environment["sources"][data["source"]])
+        # The annotated reference binds the answer to its supporting span.
+        # Other spans from an allowed source can state the opposite relation.
+        if (not isinstance(data, dict) or data.keys() != {"answer", "source", "quote"}
+                or not all(isinstance(v, str) and v.strip() for v in data.values())
+                or data != structured(reference) or data["answer"] != environment["answer"]):
+            return False
+        source = environment["sources"][data["source"]]
+        return isinstance(source, str) and data["answer"] in data["quote"] and data["quote"] in source
 
 
 class AgentVerifier(RewardVerifier):
