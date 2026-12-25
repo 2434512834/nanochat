@@ -10,6 +10,7 @@ from eval.fixed_scoring import load_suite
 from eval.promotion import evaluate_dev, GateRejected
 from nanochat.gpu_profiles import detect
 from nanochat.training_config import accumulation_plan
+from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
 from scripts import training_cycle
 from scripts.formal_plan import compile_recipe
@@ -100,7 +101,6 @@ def build_plan(options, gpu):
     if options.protect_first_answer:
         spec["self_improve"]["protect_first_answer"] = True
     if options.context_checks:
-        from nanochat.training_routes.admission import parse_training_row
         spec["context_checks"] = parse_training_row(options.context_checks.read_bytes())
     stages = spec["stages"]
     base = stages[1]
@@ -139,7 +139,6 @@ def build_plan(options, gpu):
             base["args"] = [a for a in base["args"] if not a.startswith(flag)]
             base["args"].append(f"{flag}{value}")
     if options.stage_promotion:
-        from nanochat.training_routes.admission import parse_training_row
         spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
     # Independent documents + continual replay cannot capture the BASE graph.
     profile = "auto" if options.shared_ampere_plan else gpu
@@ -160,6 +159,9 @@ def build_plan(options, gpu):
     native = [*common, "--device=cuda"]
     mid.update(processes=1)
     mid["runtime_args"].extend(native)
+    if options.mid_budget:
+        from scripts.mid_train import apply_budget
+        spec["mid_training"] = apply_budget(mid, parse_training_row(options.mid_budget.read_bytes()))
     teacher = None
     if not options.distill and not options.no_teacher:
         root = options.qwen4_teacher or PACK
@@ -209,7 +211,6 @@ def build_plan(options, gpu):
 def check_inputs(spec, *, check_parquet=True):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from nanochat.training_routes.admission import parse_training_row
     from nanochat.training_routes.continual import files
     from nanochat.reasoning.tasks import read_tasks, isolated
 
@@ -328,6 +329,7 @@ def main(argv=None):
     parser.add_argument("--context-checks", type=Path, help="Pinned context curriculum checks as JSON")
     parser.add_argument("--stage-promotion", type=Path,
                         help="JSON checkpoint thresholds for BASE, indexer, CPT or context")
+    parser.add_argument("--mid-budget", type=Path, help="Seven-stage supervised token floors and window estimates")
     for name in ("base", "mid", "sft"):
         parser.add_argument(f"--{name}-steps", type=int, help="RTX experiment steps per stage")
     parser.add_argument("--prepare", nargs=3, type=Path, metavar=("BASE", "DIALOGUE", "KDCONV"),
@@ -349,6 +351,8 @@ def main(argv=None):
                         help="Build or verify the disjoint Parquet view without training")
     action.add_argument("--run", action="store_true", help="Check GPU and inputs, then run the training cycle")
     options = parser.parse_args(argv)
+    if options.mid_budget and options.mid_steps is not None:
+        parser.error("Choose --mid-budget or --mid-steps")
     if options.family in EXPERIMENTS and (options.shared_ampere_plan or options.backbone
             or options.base_microbatch is not None or options.sft_microbatch is not None):
         parser.error("Shared plans, backbone and microbatch overrides require A100 or A800")

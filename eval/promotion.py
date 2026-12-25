@@ -68,17 +68,21 @@ def assess_stage(mode, rule, checkpoint):
 
 def improves(current, baseline, *, protect_first_answer=False):
     """Require a strict aggregate gain without sacrificing any domain."""
-    if current["count"] != baseline["count"] or not baseline["domains"] or (
-            current["domains"].keys() != baseline["domains"].keys()):
-        raise ValueError("Incomparable development sets")
     for row in (current, baseline):
-        if not all(0 <= v <= 1 for v in (row["accuracy"], *row["domains"].values())):
+        if (type(row.get("count")) is not int or row["count"] <= 0
+                or not isinstance(row.get("domains"), dict) or not row["domains"]):
+            raise ValueError("Incomparable development sets")
+        if not all(type(v) in (float, int) and 0 <= v <= 1
+                   for v in (row.get("accuracy"), *row["domains"].values())):
             raise ValueError("Invalid development score")
+    if current["count"] != baseline["count"] or current["domains"].keys() != baseline["domains"].keys():
+        raise ValueError("Incomparable development sets")
     if protect_first_answer:
         for row in (current, baseline):
             first = row.get("first_domains")
             if (not isinstance(first, dict) or first.keys() != row["domains"].keys()
-                    or row.get("correction", {}).get("compared") != row["count"]
+                    or type(row.get("correction", {}).get("compared")) is not int
+                    or row["correction"]["compared"] != row["count"]
                     or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in first.values())):
                 raise ValueError("Missing or invalid first-answer scores")
         if any(current["first_domains"][k] < v for k, v in baseline["first_domains"].items()):

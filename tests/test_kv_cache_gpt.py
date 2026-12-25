@@ -92,6 +92,29 @@ def model(monkeypatch):
     return result
 
 
+@pytest.mark.parametrize("temperature,top_k", [(0., None), (.8, 5)])
+@torch.inference_mode()
+def test_generate_projects_one_state_per_step_at_context_limit(model, temperature, top_k):
+    from nanochat.engine import sample_next_token
+
+    prompt = [3, 7, 2]
+    budget = model.config.sequence_len - len(prompt)
+    rng = torch.Generator().manual_seed(31)
+    expected = []
+    for _ in range(budget):
+        logits = model(torch.tensor([prompt + expected]))[:, -1]
+        expected.append(sample_next_token(logits, rng, temperature, top_k).item())
+
+    lengths = []
+    model.lm_head.register_forward_pre_hook(lambda _, args: lengths.append(args[0].size(1)))
+    assert list(model.generate(prompt, 0)) == []
+    with pytest.raises(ValueError):
+        list(model.generate(prompt, budget + 1))
+    assert lengths == []
+    assert list(model.generate(prompt, budget, temperature, top_k, seed=31)) == expected
+    assert lengths == [1] * budget
+
+
 def make_cache(model, *, seq_len=16, batch_size=1, num_layers=None, num_heads=None, head_dim=None):
     config = model.config
     return KVCache(

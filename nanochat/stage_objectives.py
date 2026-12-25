@@ -3,12 +3,18 @@
 import torch.nn.functional as F
 
 
-def completion_logps(logits, targets):
+def completion_logps(logits, targets, *, flat_ce=False):
     if logits.ndim != 3 or logits.shape[:2] != targets.shape:
         raise ValueError("Expected [batch, time, vocab] logits and matching [batch, time] targets")
     # Ignoring NLL alone leaves 0 * NaN in the log-softmax backward pass.
-    safe = logits.transpose(1, 2).masked_fill(targets.eq(-100).unsqueeze(1), 0)
-    token_nll = F.cross_entropy(safe.float(), targets, reduction="none")
+    mask = targets.eq(-100)
+    if flat_ce:
+        # Keep vocabulary rows contiguous. The 2D kernel can change reduction order.
+        safe = logits.masked_fill(mask.unsqueeze(-1), 0)
+        token_nll = F.cross_entropy(safe.flatten(0, 1).float(), targets.flatten(), reduction="none").view_as(targets)
+    else:
+        safe = logits.transpose(1, 2).masked_fill(mask.unsqueeze(1), 0)
+        token_nll = F.cross_entropy(safe.float(), targets, reduction="none")
     return -token_nll.sum(dim=1)
 
 

@@ -176,8 +176,10 @@ def peak_learning_rates(param_groups):
     rates = tuple(group["initial_lr"] for group in param_groups)
     if any(not math.isfinite(rate) or rate < 0 for rate in rates):
         raise ValueError("SFT peak learning rates must be finite and nonnegative")
-    if max(rates, default=0.) <= 2.0 ** -150:
+    if not any(rates):
         raise ValueError("SFT needs a positive FP32 peak learning rate")
+    from nanochat.training_routes.decay import check_stage_lr
+    check_stage_lr(max(rates), min(rate for rate in rates if rate))
     return rates
 
 

@@ -1,6 +1,8 @@
 """Stage optimizers using the same checkpoint and step interfaces."""
 import torch
 
+from .update_watch import watch_updates
+
 
 class CPUAdamW:
     """Synchronous FP32 host masters and moments, with gradients clipped on the model device."""
@@ -52,4 +54,6 @@ def make_optimizer(model, args):
                 table.float()
     parameters = (p for p in model.parameters() if p.requires_grad)
     cls = {"adamw": torch.optim.AdamW, "cpu-adamw": CPUAdamW}[args.optimizer]
-    return cls(parameters, lr=args.lr)
+    optimizer = cls(parameters, lr=args.lr)
+    watch_updates(optimizer.optimizer if isinstance(optimizer, CPUAdamW) else optimizer)
+    return optimizer

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from scripts.probe_report import write_report as _write_report
 import json
 import os
 import time
@@ -17,13 +18,6 @@ from nanochat.common import (apply_precision_policy, compute_cleanup, compute_in
 from nanochat.context_policy import resolve_context_policy
 from nanochat.gpt import GPT, GPTConfig
 from scripts.optimization_experiments import optimizer_storage_report
-
-
-def _write_report(path: Path, report: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(path.name + ".tmp")
-    staged.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    os.replace(staged, path)
 
 
 def classify_error(error: Exception) -> str:

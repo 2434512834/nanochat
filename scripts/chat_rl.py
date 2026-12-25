@@ -27,6 +27,7 @@ import time
 import re
 import sys
 from pathlib import Path
+from nanochat.training_routes.decay import lr_number, scaled_lr
 if __name__ == "__main__" and "--multi-task" in sys.argv[1:]:
     from scripts.stage_train import main as train_verified
     sys.argv.remove("--multi-task")
@@ -111,13 +112,13 @@ parser.add_argument("--top-k", type=int, default=0, help="top-k sampling (RL tra
 parser.add_argument("--sampling-base-seed", type=int, default=42,
                     help="base seed for versioned deterministic rollout seed derivation")
 # Optimization
-parser.add_argument("--embedding-lr", type=float, default=0.2, help="learning rate for embedding parameters (Adam)")
-parser.add_argument("--unembedding-lr", type=float, default=0.004, help="learning rate for unembedding parameters (Adam)")
-parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+parser.add_argument("--embedding-lr", type=lr_number, default=0.2, help="learning rate for embedding parameters (Adam)")
+parser.add_argument("--unembedding-lr", type=lr_number, default=0.004, help="learning rate for unembedding parameters (Adam)")
+parser.add_argument("--matrix-lr", type=lr_number, default=0.02, help="learning rate for matrix parameters (Muon)")
 parser.add_argument("--weight-decay", type=float, default=0.0, help="weight decay for Muon matrix parameters")
 parser.add_argument("--adamw-weight-decay", type=float, default=None,
                     help="override AdamW weight decay for all groups (default: model group defaults)")
-parser.add_argument("--init-lr-frac", type=float, default=0.05, help="initial LR as fraction of base LR")
+parser.add_argument("--init-lr-frac", type=lr_number, default=0.05, help="initial LR as fraction of base LR")
 # Evaluation / checkpointing
 parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k every N steps")
 parser.add_argument("--eval-samples", type=int, help="fixed pass@k sample count up to device batch size")
@@ -488,11 +489,13 @@ optimizer = model.setup_optimizer(
 )
 
 from nanochat.training_routes.mtp import freeze_auxiliary_decoder
+from nanochat.training_routes.update_watch import watch_updates
 freeze_auxiliary_decoder(model, optimizer)
+watch_updates(optimizer)
 
 # Set the initial learning rate as a fraction of the base learning rate
 for group in optimizer.param_groups:
-    group["lr"] = group["lr"] * args.init_lr_frac
+    group["lr"] = scaled_lr(group["lr"], args.init_lr_frac)
     group["initial_lr"] = group["lr"]
 if resuming:
     optimizer_state = load_optimizer_checkpoint(
@@ -512,11 +515,6 @@ def get_lr_multiplier(it):
 # Calculate the number of examples each rank handles to achieve the desired examples_per_step
 print0(f"Total sequences per step: {args.examples_per_step * args.num_samples}") # total batch size in sequences/step
 print0(f"Calculated examples per rank: {examples_per_rank}")
-
-
-def cached_gsm8k_fingerprint(split):
-    cache_dir = Path(get_base_dir()) / "task_data" / "openai--gsm8k" / "main" / split
-    return fingerprint_manifested_parquet(cache_dir / "manifest.json")
 
 
 local_topology = local_device_topology(ddp_rank, ddp_local_rank, device)
@@ -940,7 +938,7 @@ while attempt_step <= num_steps:
                 parameter.grad.mul_(gradient_scale)
         lrm = get_lr_multiplier(successful_update_step)
         for group in optimizer.param_groups:
-            group["lr"] = group["initial_lr"] * lrm
+            group["lr"] = scaled_lr(group["initial_lr"], lrm)
         probe_before = None
         parameter_before = None
         if probe_due:

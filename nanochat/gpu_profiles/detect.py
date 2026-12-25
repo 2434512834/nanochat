@@ -20,7 +20,8 @@ def lookup(key):
 
 
 def resolve(request, name, capability):
-    key = next((k for k in MODELS if re.match(rf"^{k}(?:\b|ti\b|_)", normalize(name))), None)
+    device_name = normalize(name)
+    key = next((k for k in MODELS if re.match(rf"^{k}(?:\b|ti\b|_)", device_name)), None)
     if request != "auto" and request != key:
         raise ValueError(f"--gpu-model={request} does not match device {name!r}")
     if key is None:

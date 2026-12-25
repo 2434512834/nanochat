@@ -181,7 +181,7 @@ def test_skipped_and_best(tmp_path, monkeypatch):
                            native, evaluate, GateRejected) == best
 
 
-@pytest.mark.parametrize("joint", [False, True, "sharded"])
+@pytest.mark.parametrize("joint", [False, True, "sharded", "bad_loss", "bad_reward", "bad_joint"])
 def test_parallel_rlvr(tmp_path, joint):
     tok = make_tokenizer()
     config = small_config(tok)
@@ -207,17 +207,44 @@ def reply(self, prefix, *a, **kw):
     answer = "2" if os.environ["RANK"] == "0" and kw["seed"] % 2 else "3"
     return iter(tok.encode(answer) + [tok.encode_special("<|assistant_end|>")])
 GPT.generate = reply
-main("rlvr")
+fault = os.environ["TEST_POLICY_FAULT"]
+if fault.startswith("bad_"):
+    from nanochat.training_routes import policy
+    if os.environ["RANK"] == "0":
+        if fault == "bad_loss":
+            original = policy.clipped
+            policy.clipped = lambda *args: original(*args) * float("nan")
+        else:
+            original = policy.sample_group
+            def broken(*args, **kwargs):
+                return [(seq, float("inf"), *rest) for seq, reward, *rest in original(*args, **kwargs)]
+            policy.sample_group = broken
+    try:
+        main("rlvr")
+    except ValueError as exc:
+        assert ("Nonfinite policy loss" if fault == "bad_loss" else "Nonfinite rewards") in str(exc)
+    else:
+        raise AssertionError("Rank accepted invalid policy update")
+else:
+    main("rlvr")
 """)
+    flags = []
+    if joint in (True, "sharded", "bad_joint"):
+        flags.extend(["--joint-policy", "--kl-coef=.01", "--kl-target=.01"])
+    elif joint:
+        flags.append("--policy-epochs=2")
     subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
                     str(worker), "--parallel", "data", "--rollout-workers=2", "--device=cpu", "--steps=1",
                     "--train", str(tmp_path / "train"), "--validation", str(tmp_path / "validation"),
                     "--source-dir", str(src), "--source-step=0", "--output-dir", str(out),
                     *(["--expert-parallel","--policy-epochs=2"] if joint == "sharded" else []),
-                    *(["--joint-policy", "--kl-coef=.01", "--kl-target=.01"] if joint else []),
+                    *flags,
                     "--verifier=mixed", "--group-size=8", "--accumulation-steps=3", "--prefetch-groups=2"],
-                   env={**os.environ, "OMP_NUM_THREADS":"1", "PYTHONPATH":os.pathsep.join(
+                   env={**os.environ, "TEST_POLICY_FAULT": str(joint), "OMP_NUM_THREADS":"1", "PYTHONPATH":os.pathsep.join(
                        [str(Path.cwd()), str(Path.cwd() / "tests")])}, check=True, timeout=180)
+    if joint in ("bad_loss", "bad_reward", "bad_joint"):
+        assert not list(out.glob("meta_*.json"))
+        return
     states = [load_optimizer_checkpoint(out, 1, torch.device("cpu"), rank=r) for r in range(2)]
     if joint:
         assert states[0]["joint_control"] == states[1]["joint_control"]

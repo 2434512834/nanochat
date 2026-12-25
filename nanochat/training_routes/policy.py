@@ -104,7 +104,7 @@ def scales(groups, group, device):
 
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
                   reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None):
-    from .joint import credit
+    from .joint import InvalidReward, credit
     if joint:
         joint.begin()
 
@@ -112,21 +112,33 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         name, example = item
         values = (sampler if sampler is not None else model, tokenizer, example, generator,
                   limit, args, scorer, False, tasks)
-        if joint:
-            return sample_group(*values, audit=True)
-        return sample_group(*values)
+        try:
+            if joint:
+                return sample_group(*values, audit=True)
+            return sample_group(*values)
+        except InvalidReward:
+            # Let every rank reach the existing invalid-reward reduction.
+            return None
 
     pending = list(zip(splits if joint else [None]*len(examples), examples, strict=True))
     groups = []
+    invalid_rewards = False
     attempts = 0
     for attempt in range(args.dynamic_retries+1):
         retry = []
         for item, samples in zip(pending, stream_groups(pending, collect, rng, args.prefetch_groups)):
             attempts += 1
+            if samples is None:
+                invalid_rewards = True
+                continue
             name, ex = item
             task = tasks[prompt(ex)]
             if joint:
-                rewards, verified = joint.shape(name, samples, args.reply_budget, task[4])
+                try:
+                    rewards, verified = joint.shape(name, samples, args.reply_budget, task[4])
+                except InvalidReward:
+                    invalid_rewards = True
+                    continue
                 result = (name, [s[0] for s in samples], rewards, [s[2] for s in samples], verified)
             else:
                 seqs, raw = zip(*samples)
@@ -135,7 +147,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if observed is not None and attempt == 0:
                 observed.append((rewards >= 1).float().mean().item())
             if not torch.isfinite(rewards).all():
-                raise ValueError("Nonfinite rewards")
+                invalid_rewards = True
+                continue
             if rewards.max() == rewards.min():
                 retry.append(item)
             else:
@@ -144,7 +157,9 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         if not pending:
             break
 
-    active, sampled = group.totals((len(groups), attempts))
+    active, sampled, invalid = group.totals((len(groups), attempts, invalid_rewards))
+    if invalid:
+        raise ValueError("Nonfinite rewards or invalid verifier score")
     if not active:
         if joint:
             _, report = joint.finish(group, device)
@@ -197,10 +212,15 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     local_tokens = sum(sum(t != -100 for t in seq[1]) for seq,*_ in records)
     tokens, verified_hits = group.totals((local_tokens, hits))
     mode = "token" if args.advantage == "dapo" else args.length_mode
+    if not tokens:
+        raise ValueError("No supervised policy tokens")
     denominator = tokens if mode == "token" else active*args.group_size
     for epoch in range(args.policy_epochs):
         optimizer.zero_grad(set_to_none=True)
-        kl_sum = torch.zeros((), device=device, dtype=torch.float64)
+        # Ranks may have different trajectory counts. Report faults at the
+        # shared epoch boundary, never inside the variable-length loop.
+        diagnostics = torch.zeros(2, device=device, dtype=torch.float64)
+        kl_sum, invalid_loss = diagnostics.unbind()
         if joint and beta:
             by_task = {n:[torch.zeros_like(kl_sum),0] for n in joint.names}
         from nanochat.stage_prefetch import batches, pair_plan
@@ -221,8 +241,13 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                     by_task[task][1] += kl.numel()
                 objective = objective + (joint.state[task]["beta"] if joint else beta)*kl
             loss = objective.mean() if mode == "mean" else objective.sum()
-            if not torch.isfinite(loss):
-                raise ValueError("Nonfinite policy loss")
+            if group.size == 1:
+                if not objective.numel() or not torch.isfinite(loss):
+                    raise ValueError("Nonfinite policy loss or empty trajectory")
+            else:
+                invalid_loss.add_(~torch.isfinite(loss.detach()))
+                if not objective.numel():
+                    invalid_loss.add_(1)
             (loss / denominator).backward()
         if padding:
             # Do not count placeholder routes in adaptive bias updates.
@@ -231,7 +256,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 for _ in range(padding):
                     (token_logps(model, ([0], [0]), device).sum() * 0.).backward()
         if group.size > 1:
-            dist.all_reduce(kl_sum)
+            dist.all_reduce(diagnostics)
+            if invalid_loss.item():
+                optimizer.zero_grad(set_to_none=True)
+                raise ValueError("Nonfinite policy loss or empty trajectory")
             for p in model.parameters():
                 if p.requires_grad and p.grad is None:
                     p.grad = torch.zeros_like(p)

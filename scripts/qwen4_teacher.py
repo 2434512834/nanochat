@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from nanochat.training_routes.admission import parse_training_row, prompt_key, required_text
+from nanochat.training_routes.admission import parse_training_row, prompt_key, read_jsonl_snapshot, required_text
 
 MODEL = "Qwen/Qwen4-35B-A3B"
 COMPACT = "qwen4-35b-a3b-compact"
@@ -111,7 +111,7 @@ def check_pack(root):
         raw = source.read_bytes()
         if sha256(raw).hexdigest() != meta["prompt_sha256"]:
             raise ValueError("Teacher prompt source changed")
-        originals = [parse_training_row(line) for line in raw.decode("utf-8").splitlines()]
+        originals = list(read_jsonl_snapshot(raw, source))
         validate(originals)
         pending = {row["sample_id"]: row for row in originals}
         for row in rows:
@@ -145,7 +145,7 @@ def produce(prompts, output, *, port=18089, windows=False, server_id=COMPACT, ma
         raise ValueError("Invalid port or generation limit")
     identity = teacher_name(server_id)
     raw = prompts.read_bytes()
-    rows = [parse_training_row(line) for line in raw.decode("utf-8").splitlines()]
+    rows = list(read_jsonl_snapshot(raw, prompts))
     validate(rows)
     for row in rows:
         if set(row) - {"split", "sample_id", "group_id", "parent_id", "prompt", "answer", "match"}:

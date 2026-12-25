@@ -10,9 +10,13 @@ import importlib
 import json
 import sys
 import argparse
-import hashlib
 import re
 from pathlib import Path
+
+if __package__:
+    from .qwen4_parity_fingerprints import sha256_file
+else:
+    from qwen4_parity_fingerprints import sha256_file
 
 REFERENCE = {
     "checkpoint_config": "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json",
@@ -55,14 +59,6 @@ GATE_FILES = {
     "qwen4_qsa_training_gate": "qsa_training_report.json",
 }
 ARTIFACTS = Path(__file__).resolve().parents[1] / "outputs" / "qwen4_official_parity"
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def assess_gate(name, path, *, expected_checkpoint_sha256=""):

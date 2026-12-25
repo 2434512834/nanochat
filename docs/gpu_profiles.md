@@ -38,7 +38,8 @@ H100 的 FA3 还要求 BF16、完整连续序列、非 MLA、头维度 8 对齐�
 
 以下七项只接受 `on` 和 `off`。未指定的开关取对应型号文件的
 `optimizations`，例如 [4060 配置](../nanochat/gpu_profiles/gpu_4060.py)。
-七个型号的单卡 MoE 配置均明确开启七项。稠密模型省略专家相关的三项，
+A100/A800 共用 SM80 策略，融合损失、图捕获、投影和 RMSNorm 局部编译默认关闭。
+显式请求不兼容的开关会报错。BASE 续训优先恢复已保存的有效开关。稠密模型省略专家相关的三项，
 显式要求专家优化会报错。BASE 使用显式命令行开关覆盖型号文件，
 旧的 NANOCHAT_MOE_GROUPED、NANOCHAT_MOE_FUSED、NANOCHAT_FUSED_CE 和
 NANOCHAT_CUDA_GRAPH 环境变量不再控制这个入口。显卡型号识别和训练精度选择保持独立。
@@ -99,3 +100,14 @@ default 是先前基准中的固定 FA2、微批 4、固定分块，profile 是�
 4 专家 Top-2、BF16、独立文档、合成输入、每步 8192 个 token 和 Muon + AdamW。
 每个配置预热一轮，取五轮的中位数，再取三次交替运行的中位数。吞吐不含数据加载、
 首次编译、调优与捕获时间，不能代替真实语料的收敛评估。
+
+## A100 / A800 shared launcher and profile
+
+多卡 BASE 仍使用独立的 MHA/FA2 配方。融合损失默认关闭，显式 FUSED_CE=on 可做试验。
+
+Use `bash runs/ampere.sh a100 --plan --no-teacher` or `bash runs/ampere.sh a800 --plan --no-teacher`
+for the single-card text plan. See the [Ampere commands](A800_OPTIMIZATION.md) and [A800 measurements](A800_VALIDATION_REPORT.md).
+Both card identities use the same SM80 operator policy in `ampere_sm80.py`. Device
+identity is still checked before a live run. Multi-GPU communication tuning is
+separate and must be measured on the target topology. This shared policy has not
+been benchmarked on both cards in this change.

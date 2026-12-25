@@ -1,16 +1,41 @@
 """Compile a seven-stage CPT plan and retain the last accepted checkpoint."""
 import argparse
-import json
 from pathlib import Path
 
 from filelock import FileLock
+from nanochat.training_routes.admission import parse_training_row
 from scripts.training_cycle import publish
 from scripts.stage_pipeline import run_pipeline
 
 ORDER = ("knowledge", "math", "code", "logic", "instructions", "long", "fusion")
 
 
+def apply_budget(spec, budgets):
+    """Resolve global supervision floors using measured targets per sampled window."""
+    if not isinstance(budgets, dict) or set(budgets) != set(ORDER):
+        raise ValueError("Supply a budget for each of the seven MID stages")
+    workers = spec.get("processes", 1)
+    managed = {"--accumulation-steps", "--min-supervised-tokens", "--max-seq-len"}
+    if any(arg.split("=", 1)[0] in managed for arg in spec.get("runtime_args", [])):
+        raise ValueError("MID budget conflicts with runtime overrides")
+    stages = []
+    for stage in spec["stages"]:
+        plan = budgets[stage["name"]]
+        if not isinstance(plan, dict) or set(plan) != {"target", "targets_per_window", "global_windows"}:
+            raise ValueError("Expected target, targets_per_window and global_windows")
+        target, estimate, windows = (plan[k] for k in ("target", "targets_per_window", "global_windows"))
+        if any(type(x) is not int or x <= 0 for x in (target, estimate, windows, workers)):
+            raise ValueError("Budget inputs must be positive integers")
+        if estimate > stage["context"] or windows % workers:
+            raise ValueError("Check context length and divisibility of global windows across workers")
+        batch = estimate * windows
+        stages.append(dict(stage, steps=(target + batch - 1) // batch))
+    return dict(spec, stages=stages, supervision_budget=budgets)
+
+
 def compile_plan(spec, root):
+    if "supervision_budget" in spec:
+        spec = apply_budget(spec, spec["supervision_budget"])
     if [s["name"] for s in spec["stages"]] != list(ORDER):
         raise ValueError(f"Expected stages in order {ORDER}")
     root.mkdir(parents=True, exist_ok=True)
@@ -21,6 +46,10 @@ def compile_plan(spec, root):
                 "--lr", str(stage["lr"]), "--max-seq-len", str(stage["context"]),
                 "--replay", spec["replay"], "--replay-validation", spec["replay_validation"]]
         tasks = stage.get("tasks", {})
+        if "supervision_budget" in spec:
+            plan = spec["supervision_budget"][name]
+            args.extend(["--accumulation-steps", str(plan["global_windows"] // spec.get("processes", 1)),
+                         "--min-supervised-tokens", str(plan["target"]), "--audit-domain-supervision"])
         for key, path in tasks.items():
             args.extend(["--task", key, path])
         weights = stage["weights"]
@@ -54,12 +83,12 @@ def main():
     parser.add_argument("spec", type=Path)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
-    spec = json.loads(args.spec.read_bytes())
+    spec = parse_training_row(args.spec.read_bytes())
     root = Path(spec["run_dir"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root/".mid.lock"), timeout=0):
         plan = root/"plan.json"
-        if plan.exists() and json.loads(plan.read_bytes()) != spec:
+        if plan.exists() and parse_training_row(plan.read_bytes()) != spec:
             raise ValueError("Use a fresh run directory for a changed plan")
         publish(plan, spec)
         path = root/"pipeline.json"

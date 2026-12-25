@@ -420,6 +420,22 @@ class GPT(ModelStats, nn.Module):
         self.cos, self.sin = cos, sin
         self.rotary_seq_len = size
 
+    def _mrope_tables(self, positions, idx, required):
+        """Interleave time, height and width by frequency pair, shared by Q/K and the QSA index."""
+        if self.config.qsa_rope_type != "mrope":
+            raise ValueError("mrope_position_ids requires qsa_rope_type='mrope'")
+        if not isinstance(positions, torch.Tensor) or positions.dtype not in (torch.int32, torch.int64):
+            raise TypeError("mrope_position_ids must be an integer tensor")
+        if positions.shape != (*idx.shape, 3) or positions.device != idx.device or not positions.numel():
+            raise ValueError("mrope_position_ids must have shape (batch, length, 3) on the input device")
+        low, high = torch.aminmax(positions)
+        if low.item() < 0:
+            raise ValueError("mrope_position_ids must be nonnegative")
+        self.grow_rotary_cache(max(required, high.item() + 1))
+        pairs = torch.arange(self.cos.size(-1), device=idx.device)
+        offsets = positions.index_select(-1, pairs % 3)
+        return tuple(table[0, offsets, 0, pairs].unsqueeze(2) for table in (self.cos, self.sin))
+
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None):
         # autodetect the device from model embeddings
         if device is None:
@@ -641,7 +657,8 @@ class GPT(ModelStats, nn.Module):
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
-                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None):
+                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None,
+                mrope_position_ids=None):
         B, T = idx.size()
         if logits_mode not in ('all', 'last', 'none', 'hidden'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
@@ -721,11 +738,16 @@ class GPT(ModelStats, nn.Module):
                 raise ValueError(f"KV cache capacity exceeded: pos={T0}, new={T}, capacity={kv_cache.max_seq_len}")
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
-        if T0 + T > self.cos.size(1):
+        if mrope_position_ids is not None:
+            if reset_document_positions:
+                raise ValueError("Explicit mRoPE positions conflict with reset_document_positions")
+            cos_sin = self._mrope_tables(mrope_position_ids, idx, T0 + T)
+        elif T0 + T > self.cos.size(1):
             if self.config.position is None:
                 raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
             self.grow_rotary_cache(T0 + T)
-        cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        if mrope_position_ids is None:
+            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
         document_masks = {}
         if document_ids is not None:
             positions = torch.arange(T, device=idx.device)
@@ -922,8 +944,8 @@ class GPT(ModelStats, nn.Module):
             rng.manual_seed(seed)
         ids = torch.tensor([tokens], dtype=torch.long, device=device) # add batch dim
         for _ in range(max_tokens):
-            logits = self.forward(ids) # (B, T, vocab_size)
-            logits = logits[:, -1, :] # (B, vocab_size)
+            # Keep the full causal prefix, but project only the next-token state.
+            logits = self.forward(ids, logits_mode="last")[:, -1, :]
             next_ids = _sample_next_token(logits, rng, temperature, top_k)
             ids = torch.cat((ids, next_ids), dim=1)
             token = next_ids.item()

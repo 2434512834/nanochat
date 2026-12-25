@@ -49,6 +49,7 @@ from eval.eval_buckets import (DEFAULT_LENGTH_EDGES_BYTES, evaluate_grouped_bpb,
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.disk_preflight import check_free_space
+from nanochat.training_routes.admission import parse_training_row
 
 # -----------------------------------------------------------------------------
 # CORE evaluation
@@ -126,6 +127,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         reader = csv.DictReader(f)
         for row in reader:
             task_name = row['Eval Task']
+            if task_name in random_baselines:
+                raise ValueError(f"CORE task {task_name!r} has duplicate random baselines")
             random_baseline = row['Random baseline']
             value = float(random_baseline)
             if not math.isfinite(value) or not 0 <= value < 100:
@@ -155,7 +158,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         data = None
         try:
             with open(data_path, 'r', encoding='utf-8') as f:
-                data = [json.loads(line) for line in f if line.strip()]
+                data = [parse_training_row(line) for line in f if line.strip()]
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if dist.is_initialized() and dist.get_world_size() > 1:

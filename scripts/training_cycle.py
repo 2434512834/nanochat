@@ -10,9 +10,11 @@ from contextlib import contextmanager
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, _verify_candidate_checkpoint, find_last_step
+from nanochat.model_eligibility import EXCLUDED_IDS, require_eligible
 from eval.promotion import assess, assess_stage, track_domains, validate_stage_promotion
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
+from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
 
 ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "cold_start", "distill", "rlvr", "joint", "agent", "dpo")
@@ -30,7 +32,7 @@ def validate(spec):
     if "strict_policy" in spec:
         from eval.strict import validate_policy
         policy = spec["strict_policy"]
-        validate_policy(json.loads(Path(policy).read_bytes()) if isinstance(policy, str) else policy)
+        validate_policy(parse_training_row(Path(policy).read_bytes()) if isinstance(policy, str) else policy)
         if "test" in spec.get("self_improve", {}) or "capabilities" in spec or "capabilities_file" in spec:
             raise ValueError("Strict runs separate training probes, development and final reporting")
         if any(g["min_accuracy"] <= 0 or g["max_drop"] > .02 for g in spec["evaluations"]):
@@ -178,6 +180,9 @@ def check_teacher_inputs(stages):
 def _best_candidate(records):
     # Before the first chat-qualified stage the latest accepted parent is the
     # continuation point. Monitoring scores never compete with chat candidates.
+    records = [r for r in records if r.get("checkpoint_id") not in EXCLUDED_IDS]
+    if not records:
+        raise ValueError("No eligible production checkpoint")
     ranked = [record for record in records if "stage_promotion" not in record]
     return max(ranked, key=lambda record: record["mean"]) if ranked else records[-1]
 
@@ -185,12 +190,12 @@ def _best_candidate(records):
 def run_cycle(spec, run_native, evaluate, gate_rejected):
     root = Path(spec["run_dir"]).resolve()
     if isinstance(spec.get("strict_policy"), str):
-        spec = dict(spec, strict_policy=json.loads(Path(spec["strict_policy"]).read_bytes()))
+        spec = dict(spec, strict_policy=parse_training_row(Path(spec["strict_policy"]).read_bytes()))
     if "mid_training" in spec:
         # Bind the complete schedule into the immutable version-2 plan.
         recipe = spec["mid_training"]
         if isinstance(recipe, str):
-            recipe = json.loads(Path(recipe).read_bytes())
+            recipe = parse_training_row(Path(recipe).read_bytes())
         spec = dict(spec, mid_training=recipe)
     validate(spec)
     check_teacher_inputs(spec["stages"])
@@ -207,12 +212,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             if any(p.name != ".cycle.lock" for p in root.iterdir()):
                 raise ValueError("New curriculum requires a fresh run_dir")
             publish(plan, spec)
-        if json.loads(plan.read_bytes()) != spec:
+        if parse_training_row(plan.read_bytes()) != spec:
             raise ValueError("Plan changed. Use a fresh run_dir")
         if "strict_policy" in spec and (root/"training_candidates.json").exists():
             from eval.strict import read, check_inventory
             pool = read(root / "training_candidates.json")
             entries = pool["candidates"]
+            for entry in entries:
+                require_eligible(entry)
             best = read(root / "best.json")
             if (not entries or pool["policy"] != spec["strict_policy"]
                     or best != _best_candidate(entries)
@@ -231,6 +238,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             best = json.loads((root / "best.json").read_bytes())
             latest = json.loads((root / "promoted.json").read_bytes())
             for entry in (best, latest):
+                require_eligible(entry)
                 meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
                 if meta["checkpoint_id"] != entry["checkpoint_id"]:
                     raise ValueError("Completed cycle checkpoint changed")
@@ -317,6 +325,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
             nonlocal previous, anchor
             mode = stage["mode"]
             checked = _verify_candidate_checkpoint(output, step, purpose="model")
+            require_eligible(checked)
             uid = checked["checkpoint_id"]
             if "continual_config" in spec and not checked.get("continual"):
                 raise ValueError(f"{mode} checkpoint missing continual validation")

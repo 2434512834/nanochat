@@ -1,17 +1,10 @@
 """Generation settings owned by training jobs, independent of serving defaults."""
 
-import argparse
+from nanochat.validation import positive_int
 from dataclasses import replace
 
 from nanochat.context_policy import resolve_context_policy
 from nanochat.generation_config import GenerationConfig
-
-
-def positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return number
 
 
 def training_context(config, limit=None):

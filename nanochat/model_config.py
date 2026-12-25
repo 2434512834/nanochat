@@ -80,6 +80,7 @@ class GPTConfig:
     position: RoPEConfig | None = None
     depth_init: str = "legacy"
     attention_output_gate: bool = False
+    qsa_rope_type: str = "rope"
 
     def __post_init__(self):
         if self.ffn_hidden_dim == "auto":

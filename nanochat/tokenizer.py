@@ -468,7 +468,7 @@ class RustBPETokenizer:
         raise ValueError(f"{argument} must be a valid token ID or a registered special token name.")
 
     def encode(self, text, prepend=None, append=None, num_threads=8):
-        """Encode ordinary text, preserving empty strings and empty batches."""
+        """Encode ordinary text in order. num_threads is a batch worker limit."""
         prepend_id = self._boundary_token_id(prepend, "prepend")
         append_id = self._boundary_token_id(append, "append")
 
@@ -484,7 +484,14 @@ class RustBPETokenizer:
                 raise ValueError("num_threads must be a positive integer for batch encoding.")
             for document in text:
                 _validate_text(document)
-            ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
+            # tiktoken creates a fresh executor for each batch. Short documents
+            # cost less to encode directly than to dispatch as individual jobs.
+            # Bound total serial work as well as the mean length per document.
+            if (num_threads == 1 or len(text) <= 1
+                    or sum(map(len, text)) <= min(192 * len(text), 24576)):
+                ids = [self.enc.encode_ordinary(document) for document in text]
+            else:
+                ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
             if prepend is not None:
                 for ids_row in ids:
                     ids_row.insert(0, prepend_id) # TODO: same

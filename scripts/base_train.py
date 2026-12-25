@@ -91,7 +91,8 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
-from nanochat.training_routes.decay import base_lr_multiplier, is_matrix_group, safe_matrix_decay
+from nanochat.training_routes.decay import base_lr_multiplier, is_matrix_group, safe_matrix_decay, scaled_lr
+from nanochat.training_routes.update_watch import watch_updates
 from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
 from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
 from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, validate_mode
@@ -106,6 +107,8 @@ print_banner()
 # CLI arguments
 parser = base_parser()
 args = parser.parse_args()
+if os.getenv("NANOCHAT_STRICT_REPLAY") == "1":
+    torch.use_deterministic_algorithms(True)
 if args.resume_from_step == -1:
     resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"))
 if args.timing_warmup_steps < 0:
@@ -331,6 +334,11 @@ if resuming:
         "sample_seed", "sample_tools",
         "compute_dtype", "strict_fp32",
     )
+    from nanochat.gpu_profiles.policy import restore_switches
+    try:
+        restore_switches(args, saved_user_options, cli_supplied)
+    except ValueError as error:
+        parser.error(str(error))
     if meta_data.get("optimization_run", {}).get("budget") is not None:
         frozen_options += ("budget_reserve_seconds", "budget_expected_step_seconds")
     for option in frozen_options:
@@ -773,11 +781,15 @@ preference = gpu_attention.choose(gpu_profile, explicit_backend or prior_policy.
 requested_backend = training_backend(model.config, device, precision.dtype, preference)
 if args.full_sequence_backend == "standard":
     args.full_sequence_backend = None
-for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend"):
+for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend", "fa2_deterministic"):
     if option in prior_policy:
-        if cli_supplied(option) and prior_policy[option] != getattr(args, option):
+        supplied = cli_supplied(option) or (option == "fa2_deterministic" and args.fa2_deterministic is not None)
+        if supplied and prior_policy[option] != getattr(args, option):
             parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint training policy")
         setattr(args, option, prior_policy[option])
+if args.fa2_deterministic and (requested_backend != "fa2" or not args.independent_documents
+                               or args.fa2_mode != "full"):
+    parser.error("--fa2-deterministic requires packed full FA2 with independent documents")
 if cli_supplied("fa2_chunk_size") and args.fa2_mode == "full":
     parser.error("--fa2-chunk-size requires --fa2-mode chunked or merged-graph")
 if (not resuming and not cli_supplied("full_sequence_backend")
@@ -810,6 +822,7 @@ except (ValueError, ImportError) as error:
     parser.error(str(error))
 for block in model.transformer.h:
     block.attn.fa2_mode = args.fa2_mode
+    block.attn.fa2_deterministic = bool(args.fa2_deterministic)
     block.attn.full_sequence_backend = args.full_sequence_backend
     block.attn.fa2_chunk_size = args.fa2_chunk_size
 attention_report = configure_training_attention(
@@ -868,6 +881,7 @@ validate_runtime_signature({
     "tf32_enabled": precision.tf32_enabled,
     "attention_backend": backend,
     "fa2_mode": args.fa2_mode, "fa2_chunk_size": args.fa2_chunk_size,
+    "fa2_deterministic": bool(args.fa2_deterministic),
     "full_sequence_backend": args.full_sequence_backend,
     "fp8_recipe": args.fp8_recipe if args.fp8 else None,
 }, world_size=ddp_world_size, label="Base runtime")
@@ -997,6 +1011,15 @@ if resuming:
             scaler.load_state_dict(saved_scaler)
 optimizer.muon_update_chunk = args.muon_update_chunk
 optimizer.set_gradient_policy(args.max_grad_norm)
+watch_updates(optimizer)
+print0("Resolved BASE: " + json.dumps(dict(
+    depth=orig_model.config.n_layer, context=args.max_seq_len, dsa_top_k=orig_model.config.dsa_top_k,
+    matrix_optimizer=args.matrix_optimizer, muon_update_chunk=optimizer.muon_update_chunk,
+    embedding_precision=orig_model.config.embedding_precision,
+    parameters=sorted({str(p.dtype) for p in orig_model.parameters()}),
+    embedding=str(orig_model.transformer.wte.weight.dtype), lm_head=str(orig_model.lm_head.weight.dtype),
+    compile_graph_model=args.compile_graph_model, max_grad_norm=args.max_grad_norm, watch_updates=True,
+)))
 matrix_decay_key = f"effective_{args.matrix_optimizer}_decay"
 if resuming and args.matrix_optimizer == "adamw" and matrix_decay_key not in saved_schedule:
     parser.error("Checkpoint is missing the AdamW matrix decay policy")
@@ -1082,6 +1105,13 @@ with measure_phase("data_init"):
         )
 
     train_loader = make_train_loader(dataloader_resume_state_dict, max(0, args.resume_from_step))
+    if use_prefetch:
+        # On an uncaught CUDA error, reap the worker before Python tears down imports.
+        # Retry can replace the loader, so close the current instance at exit.
+        import atexit
+        def close_active_loader():
+            train_loader.close()
+        atexit.register(close_active_loader)
     def next_train_batch():
         with (torch.profiler.record_function("nanochat.data.next_batch")
               if args.train_profile_dir else nullcontext()):
@@ -1439,6 +1469,13 @@ if resuming:
 
 # Grid workers can yield after a fixed number of complete optimizer updates.
 grid_chunk = int(os.getenv("NANOCHAT_GRID_CHUNK", "0")) if os.getenv("NANOCHAT_TRIAL_RESULT") else 0
+measure_cuda = device_type == "cuda" and os.getenv("NANOCHAT_MEASURE_CUDA") == "1"
+audit_tensors = measure_cuda and os.getenv("NANOCHAT_AUDIT_TENSORS") == "1"
+if audit_tensors:
+    from scripts.ampere_verify import tensor_digest
+if measure_cuda:
+    event_start, event_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    fetch_index = DATA_METRIC_NAMES.index("fetch_ns")
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     signal_stopped, budget_stopped = stop_flags(
@@ -1671,6 +1708,7 @@ while True:
                     "fp8_preflight": fp8_preflight_report,
                     "attention_backend": backend,
                     "fa2_mode": args.fa2_mode,
+                    "fa2_deterministic": bool(args.fa2_deterministic),
                     "fa2_chunk_size": args.fa2_chunk_size,
                     "full_sequence_backend": args.full_sequence_backend,
                     "attention_preflight": attention_report,
@@ -1746,6 +1784,8 @@ while True:
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step or grid_pause or budget_stopped or signal_stopped:
         train_loader.close()
+        if use_prefetch:
+            atexit.unregister(close_active_loader)
         break
 
     # Evaluation and periodic checkpointing can consume the reserve. Recheck
@@ -1773,6 +1813,8 @@ while True:
         synchronize()
     compile_before_step = compile_timer.seconds
     t0 = time.perf_counter()
+    if measure_cuda:
+        event_start.record()
     if max_window_retries:
         window_start_state = copy.deepcopy(dataloader_state_dict)
         python_rng_before_window = random.getstate()
@@ -1788,7 +1830,7 @@ while True:
     muon_momentum = get_muon_momentum(step)
     matrix_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * lrm
+        group["lr"] = scaled_lr(group["initial_lr"], lrm)
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
         if is_matrix_group(group):
@@ -1941,7 +1983,10 @@ while True:
                     model.zero_grad(set_to_none=True)
                     raise RuntimeError("Base FP16 overflow persisted after whole-window retries.")
                 continue
-        update_probe = (capture_update_probe(optimizer) if (step + 1) % 100 == 0 else None)
+        sample_update = (step + 1) % 100 == 0 or (measure_cuda and first_step_of_run)
+        if audit_tensors:
+            grad_digest = tensor_digest(p.grad for p in orig_model.parameters() if p.requires_grad)
+        update_probe = capture_update_probe(optimizer) if sample_update else None
         if probe_due:
             gate_updates = (capture_learned_gate_updates(orig_model)
                             if orig_model.config.residual_mode == "learned" else None)
@@ -2001,6 +2046,12 @@ while True:
             if bad_scale.item():
                 raise RuntimeError("Sampled FP8 weight Scale is invalid after update; restart from the previous checkpoint")
         break
+    if step == first_step:
+        print0("First BASE update: " + json.dumps(dict(
+            gradients=sorted({str(p.grad.dtype) for p in orig_model.parameters() if p.grad is not None}),
+            optimizer_tensors=sorted({(k, str(v.dtype)) for state in optimizer.state.values()
+                                      for k, v in state.items() if torch.is_tensor(v)}),
+        )))
     if device_type == "cuda" and memory_components is None:
         memory_components = training_memory_components(orig_model, optimizer, device)
     model.zero_grad(set_to_none=True)
@@ -2034,6 +2085,9 @@ while True:
                 domain_supervised_tokens[domain] = domain_supervised_tokens.get(domain, 0) + value
     # This blocking scalar copy is queued after the optimizer on the current stream.
     train_loss_f = loss_nats_sum / valid_targets
+    if measure_cuda:
+        event_end.record()
+        event_end.synchronize()
     if isolate_step:
         synchronize()
     dt = time.perf_counter() - t0
@@ -2157,6 +2211,15 @@ while True:
     step += 1
     log_run_event(
         "update", step=step, valid_targets=valid_targets,
+        **(dict(grad_sha256=grad_digest, weights_sha256=tensor_digest(orig_model.parameters()))
+           if audit_tensors else {}),
+        **(dict(cuda_ms=event_start.elapsed_time(event_end), compile_s=step_compile_seconds,
+                fetch_ns=reduced_metrics[fetch_index], allocated=torch.cuda.memory_allocated(device),
+                reserved=torch.cuda.memory_reserved(device),
+                graph_replays=graph_step.replays if graph_step else 0,
+                graph_fallbacks=graph_step.fallbacks if graph_step else 0,
+                graph_captures=int(graph_step is not None and graph_step.graph is not None),
+                optimizer_stats=optimizer.last_step_stats) if measure_cuda else {}),
         packing_stats=packing_stats,
         loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
         lr_multiplier=lrm, learning_rates=learning_rates,

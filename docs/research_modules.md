@@ -10,10 +10,10 @@
 
 ```bash
 export NANOCHAT_TRAIN_PYTHON="$PWD/.venv/bin/python"
-bash runs/A800.sh ablation runs/research_modules.json --only ffn --output outputs/research-ffn --estimate
-bash runs/A800.sh ablation runs/research_modules.json --only ffn --output outputs/research-ffn --execute
+bash runs/ampere.sh a800 ablation runs/research_modules.json --only ffn --output outputs/research-ffn --estimate
+bash runs/ampere.sh a800 ablation runs/research_modules.json --only ffn --output outputs/research-ffn --execute
 # 若需中断恢复或重新核验已完成结果，保持配方、过滤条件、路径和卡型不变
-bash runs/A800.sh ablation runs/research_modules.json --only ffn --output outputs/research-ffn --resume-grid
+bash runs/ampere.sh a800 ablation runs/research_modules.json --only ffn --output outputs/research-ffn --resume-grid
 ```
 
 - 不指定执行模式时只打印计划。首次执行用新目录。限制每次训练步数可加 `--chunk-steps 10`，后续用 `--resume-grid` 接续。

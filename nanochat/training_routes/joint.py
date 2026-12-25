@@ -1,11 +1,11 @@
 """Task-local control for joint RLVR. All state is reduced before scheduling."""
-import json
 import math
 
 import torch
 import torch.distributed as dist
 
-from nanochat.rollout import prompt
+from nanochat.rollout import InvalidReward, prompt
+from .admission import parse_training_json
 
 
 def reduce_rows(rows, group, device):
@@ -33,7 +33,7 @@ class JointControl:
         self.bins = {}
         self.state = {}
         self.goals = {}
-        controls = json.loads(args.task_controls)
+        controls = parse_training_json(args.task_controls)
         if not isinstance(controls, dict) or controls.keys() - set(self.names):
             raise ValueError("Unknown training split in --task-controls")
         for name in self.names:
@@ -79,7 +79,7 @@ class JointControl:
         tier = min(2, int(difficulty*3))
         for _, raw, lengths, issue, bonus in samples:
             if not 0 <= raw <= 1 or not 0 <= bonus <= .25:
-                raise ValueError("Invalid verifier or reward-model score")
+                raise InvalidReward("Invalid verifier or reward-model score")
             hit = int(raw == 1 and not issue)
             hits += hit
             disagreement = not hit and bonus >= .2

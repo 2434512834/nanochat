@@ -10,6 +10,10 @@ from nanochat.rewards import score, suspicious, validate
 from nanochat.agent.session import Session, transition, validate_interactive
 
 
+class InvalidReward(ValueError):
+    """Signal a score outside its contract before clipping or normalization."""
+
+
 def specification(row, default, gold):
     verifier = row.get("verifier", default) if default == "mixed" else default
     history = row.get("messages", [{"role":"user", "content":row.get("prompt","")}, {}])[:-1]
@@ -72,7 +76,13 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
         lengths = []
         actions = set()
 
-        def finish(seq, raw, issue="", bonus=0.):
+        def finish(seq, raw, issue="", learned=0.):
+            # Check before multiplying. Tiny negatives can round to -0.0,
+            # and converting a huge integer to float can raise on only one rank.
+            if (type(raw) not in (int, float) or not 0 <= raw <= 1
+                    or type(learned) not in (int, float) or not 0 <= learned <= 1):
+                raise InvalidReward("Invalid verifier or learned reward")
+            bonus = .25 * learned
             if audit:
                 return seq, raw, tuple(lengths), issue, bonus
             # In strict mode only independently verified successes may
@@ -116,8 +126,8 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
                     return finish(seq, float(session.passed))
             elif turn == len(steps):
                 reward = score(verifier, history_messages, text, answer, env) if valid else 0.
-                bonus = .25 * scorer(prefix, text) if scorer and valid else 0.
-                return finish(seq, reward, issue, bonus)
+                learned = scorer(prefix, text) if scorer and valid else 0.
+                return finish(seq, reward, issue, learned)
             elif not valid or text != steps[turn]["action"].strip():
                 return finish(seq, 0., issue)
             # Terminal actions above can succeed on the last allowed token.

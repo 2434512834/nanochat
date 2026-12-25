@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("entry,family", [
-    ("A100", "a100"), ("A800", "a800"), ("3090", "3090"),
+    ("ampere", "a100"), ("ampere", "a800"), ("3090", "3090"),
     ("4060_full", "rtx"), ("4060", "rtx"),
 ])
 def test_shell_ablation_does_not_start_default_training(entry, family, tmp_path):
@@ -25,13 +25,29 @@ def test_shell_ablation_does_not_start_default_training(entry, family, tmp_path)
     env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner), "NANOCHAT_4060_PROFILE": "formal"}
     args = ["ablation", "my grid.json", "--output", "experiment dir", "--estimate"]
     script = str(ROOT / "runs" / (entry + ".sh"))
-    result = subprocess.run(["bash", script, *args], env=env, cwd=tmp_path,
+    card = [family] if entry == "ampere" else []
+    result = subprocess.run(["bash", script, *card, *args], env=env, cwd=tmp_path,
                             capture_output=True, text=True, check=True)
     assert result.stdout.splitlines() == ["-m", "scripts.launch_text", family, *args]
     if entry == "4060":
         typo = subprocess.run(["bash", script, "abltion"], env=env, cwd=tmp_path,
                               capture_output=True, text=True)
         assert typo.returncode == 2 and "Unknown command" in typo.stderr
+
+
+@pytest.mark.parametrize("gpu", ["a100", "a800"])
+def test_shared_ampere_shell_dispatch(gpu, tmp_path):
+    runner = tmp_path / "show-args"
+    runner.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+    runner.chmod(0o755)
+    script = ROOT / "runs" / "ampere.sh"
+    env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner)}
+    result = subprocess.run(["bash", str(script), gpu, "--plan"], env=env,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == ["-m", "scripts.launch_text", gpu, "--plan"]
+    invalid = subprocess.run(["bash", str(script), "h100"], env=env,
+                             capture_output=True, text=True)
+    assert invalid.returncode == 2
 
 
 @pytest.mark.parametrize("family,gpu", [("rtx", "4060"), ("3090", "3090"), ("a100", "a100"), ("a800", "a800")])
@@ -87,12 +103,13 @@ def test_stage_promotion_is_opt_in_and_bound_to_plan(tmp_path, capsys):
 
 @pytest.mark.parametrize("entry,gpu", [
     ("4060_full", "4060"), ("4060_full", "4090"), ("4060_full", "5090"),
-    ("A100", "a100"), ("A800", "a800"),
+    ("ampere", "a100"), ("ampere", "a800"),
 ])
 def test_shell_plan(tmp_path, entry, gpu):
     directory = tmp_path / "a run"
     result = subprocess.run(
-        ["bash", str(ROOT / "runs" / (entry + ".sh")), "--plan", "--run-dir", str(directory),
+        ["bash", str(ROOT / "runs" / (entry + ".sh")), *([gpu] if entry == "ampere" else []),
+         "--plan", "--run-dir", str(directory),
          "--gpu-model", gpu, "--distill", "training file", "val", "8",
          "--dpo", "chosen", "other", "4"],
         cwd=tmp_path, capture_output=True, check=True, text=True, timeout=90,
@@ -159,7 +176,7 @@ def test_gpu_requires_one_card(monkeypatch):
         launch_text.choose_device("a100", "auto", live=True)
 
 
-@pytest.mark.parametrize("entry", ["A100", "A800"])
+@pytest.mark.parametrize("entry", ["a100", "a800"])
 @pytest.mark.parametrize("mask,expected", [(None, "0"), ("3,1", "3"), ("GPU-abc", "GPU-abc"), ("", "")])
 def test_single_gpu_shell_mask(tmp_path, entry, mask, expected):
     runner = tmp_path / "show-device"
@@ -169,7 +186,7 @@ def test_single_gpu_shell_mask(tmp_path, entry, mask, expected):
     env.pop("CUDA_VISIBLE_DEVICES", None)
     if mask is not None:
         env["CUDA_VISIBLE_DEVICES"] = mask
-    result = subprocess.run(["bash", str(ROOT / "runs" / (entry + ".sh"))],
+    result = subprocess.run(["bash", str(ROOT / "runs" / "ampere.sh"), entry],
                             env=env, capture_output=True, text=True, check=True)
     assert result.stdout == expected
 

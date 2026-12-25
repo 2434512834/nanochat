@@ -1,8 +1,3 @@
-from .schema import Optimizations, Profile
+from .ampere_sm80 import profile
 
-PROFILE = Profile("a100", "Ampere", "production", (8, 0), 16, "fa2", False,
-                  optimizations=Optimizations(
-                      grouped_gemm=True, moe_fusion=True, fused_ce=True,
-                      cuda_graph=True, compile_projection=True,
-                      compile_rmsnorm=True, tune_gemm=True,
-                  ))
+PROFILE = profile("a100")

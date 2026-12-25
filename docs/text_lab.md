@@ -11,9 +11,9 @@
 [runs/text_lab.json](../runs/text_lab.json) 是小规模冒烟配方，使用 512 词表、8 层、宽度 256、GQA、SwiGLU、3 步。执行要求 `data/base` 有可用分片，词表与实际分词器匹配。扩大实验时先复制配方，在副本中设置真实词表、训练步数、多种子和评测间隔。
 
 ```bash
-bash runs/A800.sh ablation runs/text_lab.json --output outputs/lab-grid --estimate
-bash runs/A800.sh ablation runs/text_lab.json --output outputs/lab-grid --execute
-bash runs/A800.sh ablation runs/text_lab.json --output outputs/lab-grid --resume-grid
+bash runs/ampere.sh a800 ablation runs/text_lab.json --output outputs/lab-grid --estimate
+bash runs/ampere.sh a800 ablation runs/text_lab.json --output outputs/lab-grid --execute
+bash runs/ampere.sh a800 ablation runs/text_lab.json --output outputs/lab-grid --resume-grid
 ```
 
 可用 `--only initialization` 或 `--only attention_gate` 单独选择。每项相对同一基线只替换一组参数。恢复时保持筛选条件不变。
@@ -31,7 +31,7 @@ FFN 追加投影及循环计算仅保留在下方独立 binding 实验的 Refine
 python -m data.evidence_tasks outputs/zh-data
 for seed in 42 137 2026; do
   for arm in plain target links; do
-    bash runs/A800.sh evidence --data outputs/zh-data --output "outputs/zh-$seed-$arm" \
+    bash runs/ampere.sh a800 evidence --data outputs/zh-data --output "outputs/zh-$seed-$arm" \
       --seed "$seed" --mode "$arm" --steps 480 --eval-every 80
   done
 done
@@ -42,7 +42,7 @@ done
 ```bash
 python -m data.evidence_records outputs/records --seed 91382 --train-groups 16000
 for arm in plain links copy; do
-  bash runs/A800.sh evidence --source-dir "$SOURCE" --source-step "$STEP" \
+  bash runs/ampere.sh a800 evidence --source-dir "$SOURCE" --source-step "$STEP" \
     --data outputs/records --output "outputs/records-$arm" --mode "$arm" \
     --seed 42 --batch-size 16 --lr 0.0001 --max-new-tokens 10 --steps 1200 --eval-every 200
 done

@@ -1,4 +1,6 @@
 """Two fresh plain text completions ranked by a fixed source-model readout."""
+import math
+
 import torch
 
 from scripts.reward_train import feature
@@ -25,6 +27,8 @@ def sample_reply(model, tok, prefix, limit, rng, reference=None, weight=None, *,
                     if reference is None:
                         return (encoded,)
                     score = (feature(reference, seq, len(prefix)) @ weight).item()
+                    if not math.isfinite(score):
+                        raise ValueError("Nonfinite ranking reward")
                     choices[text] = (score, encoded)
                 break
             if token in specials:

@@ -14,6 +14,7 @@ from nanochat.checkpoint_manager import _verify_candidate_checkpoint, find_last_
 from eval.promotion import GateRejected, enforce_gates, evaluate_dev
 from eval import capabilities
 from eval.fixed_scoring import sha256_file, load_suite
+from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
 
 
@@ -23,7 +24,7 @@ MANAGED_OPTIONS = {"--source-dir", "--source-step", "--output-dir", "--steps",
 
 
 def read_manifest(path):
-    manifest = json.loads(path.read_bytes())
+    manifest = parse_training_row(path.read_bytes())
     if manifest.get("version") != 1:
         raise ValueError("Expected a version 1 pipeline manifest")
     source, stages = manifest["source"], manifest["stages"]
@@ -121,7 +122,7 @@ def verify_teachers(record):
     continual = record["settings"].get("continual_contract")
     if continual:
         config = Path(record["settings"]["continual_config"])
-        if json.loads(config.read_bytes()) != continual["config"]:
+        if parse_training_row(config.read_bytes()) != continual["config"]:
             raise ValueError("Continual plan changed")
         for domain in continual["files"].values():
             for item in domain.values():
@@ -146,11 +147,11 @@ def verify_teachers(record):
 
 
 def run_pipeline(path, *, on_promotion=None):
-    spec = json.loads(path.read_bytes())
+    spec = parse_training_row(path.read_bytes())
     if "capabilities_file" in spec:
         if "capabilities" in spec:
             raise ValueError("Choose capabilities or capabilities_file")
-        spec["capabilities"] = json.loads(Path(spec["capabilities_file"]).read_bytes())["capabilities"]
+        spec["capabilities"] = parse_training_row(Path(spec["capabilities_file"]).read_bytes())["capabilities"]
     if spec.get("version") == 2:
         from scripts.training_cycle import run_cycle
         return run_cycle(spec, run_pipeline, evaluate_dev, GateRejected)

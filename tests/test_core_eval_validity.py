@@ -12,6 +12,50 @@ _META = {"task_type": "multiple_choice", "num_fewshot": 0,
          "continuation_delimiter": " "}
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("start", [0, 1, 6])
+def test_core_suffix_matches_full_reference(dtype, start):
+    generator = torch.Generator().manual_seed(32)
+    ids = torch.randint(17, (3, 8), generator=generator)
+    logits = torch.randn(3, 17, 8, generator=generator).to(dtype).transpose(1, 2)
+    logits[:, :start] = float("nan")
+
+    def model(x):
+        assert x is ids
+        return logits
+
+    expected = torch.nn.functional.cross_entropy(
+        logits[:, :-1].float().reshape(-1, 17), ids[:, 1:].reshape(-1), reduction="none"
+    ).view(3, 7)
+    for predict in (False, True):
+        loss, pred = core_eval.forward_model(model, ids, start, predict)
+        torch.testing.assert_close(loss[:, :-1], expected[:, start:], atol=0, rtol=0)
+        assert torch.isnan(loss[:, -1]).all()
+        if predict:
+            assert torch.equal(pred, logits[:, start:].argmax(-1))
+        else:
+            assert pred is None
+
+
+def test_core_cached_templates_preserve_distinct_examples_and_reject_missing_fields():
+    from jinja2 import UndefinedError
+    for query in ("a", "b", "中文"):
+        item = dict(query=query, choices=["A", "B"])
+        assert core_eval.render_prompts_mc(item, " ") == [query + " A", query + " B"]
+    assert core_eval.render_prompts_schema(dict(context_options=["ab", "z"], continuation="c"), "") == ["abc", "zc"]
+    assert core_eval.render_prompts_lm(dict(context=" hi ", continuation="ok"), " ") == ["hi", "hi ok"]
+    with pytest.raises(UndefinedError):
+        core_eval.render_prompts_mc({"choices": ["A", "B"]}, " ")
+
+
+def test_core_invalid_lm_prefix_is_never_silently_scored():
+    class Tokenizer(_Tokenizer):
+        def __call__(self, prompts, *, prepend):
+            return [[prepend, 1], [prepend, 2, 3]]
+    with pytest.raises(ValueError, match="exact token prefix"):
+        core_eval.batch_sequences_lm(Tokenizer(), ["a", "ab"])
+
+
 @pytest.mark.parametrize("size,index,count", [
     (1, 0, 0), (1, -1, 1), (2, 1, 1), (17, 0, 5),
     (17, 8, 5), (17, 16, 5), (100_000, 47_520, 3),

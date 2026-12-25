@@ -1,6 +1,7 @@
 """Verify generated derivations with typed operations on trusted task facts."""
 
 import json
+from nanochat.validation import unique_keys
 import re
 import unicodedata
 
@@ -150,13 +151,7 @@ def _json_record(line):
     if len(line) > 1024:
         raise ValueError("record too long")
 
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate key")
-        return result
-
-    record = json.loads(line, object_pairs_hook=unique)
+    record = json.loads(line, object_pairs_hook=unique_keys)
     if not isinstance(record, dict):
         raise ValueError("JSON record must be an object")
     return record

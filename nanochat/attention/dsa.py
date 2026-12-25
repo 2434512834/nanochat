@@ -151,6 +151,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             if kv_cache is None or not kv_cache.latent:
                 ik = self.index_k(k.mean(dim=2))
             weights = self.index_weight(x)
+            # For complete support the index only permutes keys. Its straight-through
+            # bias would inject an unrelated gradient into both x and projected K.
+            # Decide before chunking so longer sequences retain the original STE.
+            if (getattr(self, "exact_short_backward", False) and self.score_gap is None
+                    and k.size(1) <= self.top_k):
+                iq, ik, weights = iq.detach(), ik.detach(), weights.detach()
             if shared is not None:
                 shared.clear()
                 if self.refresh_threshold is not None:

@@ -14,7 +14,8 @@ def make_objective(mode, model, reference, args, device):
             logits = net._project_logits(states[:, start:])
         else:
             logits = net(x)
-        return completion_logps(logits, y[:, start:]).squeeze(0)
+        flat_ce = getattr(args, "flat_completion_ce", False)
+        return completion_logps(logits, y[:, start:], flat_ce=flat_ce).squeeze(0)
 
     def objective(example, prepared=None):
         if mode == "dpo":

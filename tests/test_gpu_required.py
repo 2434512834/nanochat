@@ -18,7 +18,12 @@ def test_cli_uses_profile_or_explicit_boolean(item):
     for key in detect.MODELS:
         profile = detect.lookup(key)
         _, switches = policy.resolve(parser.parse_args([]), profile, 4)
-        assert switches[item.name] == "on"
+        disabled = key in {"a100", "a800"} and item.name in {
+            "cuda_graph", "compile_projection", "compile_rmsnorm", "fused_ce",
+        }
+        assert switches[item.name] == ("off" if disabled else "on")
+        _, explicit = policy.resolve(parser.parse_args([flag, "on"]), profile, 4)
+        assert explicit[item.name] == "on"
     assert getattr(parser.parse_args([flag, "off"]), item.name) == "off"
 
 
@@ -31,8 +36,11 @@ def test_profile_can_disable_and_cli_can_override():
     assert switches["grouped_gemm"] == switches["moe_fusion"] == switches["tune_gemm"] == "off"
     _, switches = policy.resolve(parser.parse_args(["--compile-rmsnorm=on"]), profile, 4)
     assert switches["compile_rmsnorm"] == "on"
-    with pytest.raises(ValueError, match="requires --grouped-gemm"):
-        policy.resolve(parser.parse_args(["--grouped-gemm=off"]), profile, 4)
+    _, disabled = policy.resolve(parser.parse_args(["--grouped-gemm=off"]), profile, 4)
+    assert disabled["grouped_gemm"] == disabled["moe_fusion"] == disabled["tune_gemm"] == "off"
+    for flag in ("--moe-fusion=on", "--tune-gemm=on"):
+        with pytest.raises(ValueError, match="requires --grouped-gemm"):
+            policy.resolve(parser.parse_args(["--grouped-gemm=off", flag]), profile, 4)
 
 
 def test_required_cpu_loss_rejected():

@@ -10,6 +10,43 @@ def policy():
     return strict.read(Path("eval/strict_policy.json"))
 
 
+def test_training_probes_cover_the_same_fields_as_inventory(tmp_path):
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from nanochat.training_routes.admission import prompt_key
+
+    row = dict(messages=[dict(role="user", content=[dict(text="甲"), dict(text="乙")])],
+               prompt="丙", text="文档", turns=["丁", "答案", "戊"])
+    source, shard = tmp_path / "mixed.jsonl", tmp_path / "mixed.parquet"
+    source.write_text(json.dumps(row), encoding="utf8")
+    pq.write_table(pa.Table.from_pylist([row]), shard)
+    expected = [prompt_key(t).hex() for t in ("甲乙", "丙", "文档", "丁", "戊")]
+    assert list(strict.inventory_keys([source])) == list(strict.inventory_keys([shard])) == expected
+    stages = [dict(mode="dpo", args=["--train", str(source), "--validation", str(source)])]
+    probes = strict.training_hashes(stages, [], None, None)
+    assert probes == sorted(expected)
+    inventory = tmp_path / "training.sha256"
+    inventory.write_text("a" * 64 + "\n", encoding="ascii")
+    with pytest.raises(ValueError, match="overlap training probes"):
+        strict.check_split(tmp_path, dict(training_probes=probes), inventory, {expected[-1]}, final=False)
+
+
+def test_inventory_rejects_unscannable_row_and_can_retry(tmp_path, monkeypatch):
+    import sys
+    source = tmp_path / "training.jsonl"
+    good = '{"text":"document"}\n'
+    source.write_text(good + '\n{"messages":[{"role":"assistant","content":"reply"}]}', encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["eval.strict", str(tmp_path), "inventory", str(source)])
+    with pytest.raises(ValueError, match="training.jsonl:3: No auditable"):
+        strict.main()
+    output = tmp_path / "training.sha256"
+    assert not output.exists()
+    source.write_text(good, encoding="utf8")
+    strict.main()
+    assert output.read_text().splitlines() == list(strict.inventory_keys([source]))
+
+
 def test_strict_configuration():
     spec = strict.read(Path("runs/strict_cycle.json"))
     cycle.validate(spec)

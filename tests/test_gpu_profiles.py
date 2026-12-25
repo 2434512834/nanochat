@@ -80,6 +80,17 @@ def test_selection_guards():
         detect.resolve("auto", "NVIDIA H100", (8, 0))
 
 
+def test_ampere_profiles_share_operator_policy_but_keep_device_identity():
+    a100 = detect.lookup("a100")
+    a800 = detect.lookup("a800")
+    assert a100.name == "a100" and a800.name == "a800"
+    assert a100.optimizations is a800.optimizations
+    assert (a100.sm, a100.microbatch, a100.attention, a100.fp8, a100.tiles) == (
+        a800.sm, a800.microbatch, a800.attention, a800.fp8, a800.tiles)
+    with pytest.raises(ValueError, match="does not match"):
+        detect.resolve("a100", "NVIDIA A800 80GB", (8, 0))
+
+
 def test_no_cuda_and_explicit_options():
     m = GPT(GPTConfig(n_layer=1, n_embd=64, n_head=1, n_kv_head=1, vocab_size=128))
     args = base_parser().parse_args(["--fused-ce=off", "--cuda-graph=off"])

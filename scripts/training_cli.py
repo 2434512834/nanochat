@@ -14,11 +14,12 @@ from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.recompute import memory_options
+from nanochat.training_routes.decay import lr_number
 
 def lr_phases(raw):
     import json
     import math
-    points = json.loads(raw)
+    points = json.loads(raw, parse_float=lr_number)
     if not isinstance(points, list) or len(points) < 2:
         raise ValueError("Expected two or more [progress, multiplier] pairs")
     last = -1
@@ -39,7 +40,10 @@ def phase_multiplier(points, step, steps):
     fraction = min(1., step / max(1, steps-1))
     for (left, a), (right, b) in zip(points, points[1:]):
         if fraction <= right:
-            return a + (b-a) * ((fraction-left)/(right-left))
+            ratio = (fraction-left)/(right-left)
+            value = a + (b-a) * ratio
+            # Preserve historical arithmetic except for cancellation of a positive endpoint.
+            return b if value == 0 and fraction == right and b > 0 else value
     raise ValueError("Invalid schedule")
 
 
@@ -52,16 +56,24 @@ def validate_base_lr(args, steps, rates, *, legacy=False):
         # can maximize it, even when a whole segment is never sampled.
         indices = {index for progress, _ in args.lr_phases
                    for index in (math.floor(progress * (steps - 1)), math.ceil(progress * (steps - 1)))}
-        scale = max(phase_multiplier(args.lr_phases, i, steps) for i in indices)
+        indices.update(i + delta for i in tuple(indices) for delta in (-1, 1)
+                       if 0 <= i + delta < steps)
+        scales = [phase_multiplier(args.lr_phases, i, steps) for i in indices]
     else:
         start = steps - round(args.warmdown_ratio * steps)
         indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
-        scale = max(base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
-                                       args.final_lr_frac, args.lr_decay, legacy=legacy)
-                    for i in indices if 0 <= i < steps)
-    peak = max(rates, default=0.) * scale
-    if not 2.0 ** -150 < peak <= 3.4028234663852886e38:
+        scales = [base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
+                                     args.final_lr_frac, args.lr_decay, legacy=legacy)
+                  for i in indices if 0 <= i < steps]
+    from nanochat.training_routes.decay import check_stage_lr
+    active = [x for x in scales if x != 0]
+    rates = [r for r in rates if r != 0]
+    if not rates or not active or not all(math.isfinite(x) and x > 0 for x in rates + active):
         raise ValueError("BASE needs a positive finite FP32 learning rate on at least one actual update")
+    try:
+        check_stage_lr(max(rates) * max(active), min(rates) * min(active))
+    except ValueError as error:
+        raise ValueError("BASE learning rate is unsafe on an actual update in an active group") from error
 
 
 GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
@@ -106,6 +118,8 @@ def base_parser():
     parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
     add_optimizations(parser)
+    parser.add_argument("--fa2-deterministic", action=argparse.BooleanOptionalAction,
+                        help="Require deterministic backward on packed full FA2")
     parser.add_argument("--fa2-mode", choices=("full", "chunked", "merged-graph"), default="full",
                         help="Default full FA2. For continuous sequences (--no-independent-documents), "
                              "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
@@ -183,22 +197,22 @@ def base_parser():
     # Optimization
     parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
     parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
-    parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
-    parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
+    parser.add_argument("--embedding-lr", type=lr_number, default=0.3, help="learning rate for embedding parameters (Adam)")
+    parser.add_argument("--unembedding-lr", type=lr_number, default=0.008, help="learning rate for unembedding parameters (Adam)")
     parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default="muon",
                         help="Transformer matrix optimizer. Embeddings, LM head and scalars always use AdamW")
     parser.add_argument("--weight-decay", type=float, default=0.28, help="scheduled weight decay for Transformer matrices")
-    parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for Transformer matrices before batch scaling")
+    parser.add_argument("--matrix-lr", type=lr_number, default=0.02, help="learning rate for Transformer matrices before batch scaling")
     parser.add_argument("--muon-ns-steps", type=int, choices=(1, 2, 3, 4, 5, 8), default=5)
     parser.add_argument("--muon-update-chunk", type=int, default=0,
                         help="Preflight only: single-rank Muon group chunk, 0 (default) or >=2")
     parser.add_argument("--gdn-qkv-split", choices=("whole", "projection", "head"), default="whole",
                         help="GDN QKV Muon orthogonalization boundary")
-    parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars and smear/backout parameters")
+    parser.add_argument("--scalar-lr", type=lr_number, default=0.5, help="learning rate for scalars and smear/backout parameters")
     parser.add_argument("--lr-phases", type=lr_phases, help="Override LR curve with JSON [progress, multiplier] points")
     parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
-    parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
+    parser.add_argument("--final-lr-frac", type=lr_number, default=0.05, help="final LR as fraction of initial LR")
     parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
@@ -277,11 +291,11 @@ def sft_parser():
     parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
     parser.add_argument("--total-batch-size", type=int, default=None, help="total batch size in tokens (default: inherit from pretrain)")
     # Optimization (default: inherit from pretrained checkpoint)
-    parser.add_argument("--embedding-lr", type=float, default=None,
+    parser.add_argument("--embedding-lr", type=lr_number, default=None,
                         help="embedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
-    parser.add_argument("--unembedding-lr", type=float, default=None,
+    parser.add_argument("--unembedding-lr", type=lr_number, default=None,
                         help="unembedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
-    parser.add_argument("--matrix-lr", type=float, default=None,
+    parser.add_argument("--matrix-lr", type=lr_number, default=None,
                         help="matrix LR bypassing Base batch scaling (default: inherit Base group LR)")
     parser.add_argument("--adamw-weight-decay", type=float, default=None,
                         help="AdamW weight decay for fresh SFT (default: 0)")
@@ -292,10 +306,10 @@ def sft_parser():
     parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
     parser.add_argument("--region-loss-weight", action="append", default=[], metavar="REGION=WEIGHT",
                         help="override one supervised region in token_weighted mode; may be repeated")
-    parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
+    parser.add_argument("--init-lr-frac", type=lr_number, default=0.8, help="initial LR as fraction of base LR")
     parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
-    parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
+    parser.add_argument("--final-lr-frac", type=lr_number, default=0.0, help="final LR as fraction of initial LR")
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
     parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")

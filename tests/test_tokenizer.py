@@ -151,6 +151,29 @@ def test_batch_empty_inputs_and_thread_counts(tokenizer):
             tokenizer.encode([], num_threads=wrong)
 
 
+@pytest.mark.parametrize("size,count,threads,parallel", [
+    (192, 4, 4, False), (193, 4, 4, True), (4096, 1, 4, False),
+    (193, 4, 1, False), (192, 129, 4, True),
+])
+def test_batch_dispatch_preserves_ids_and_boundaries(tokenizer, monkeypatch, size, count, threads, parallel):
+    texts = [(str(i) + "甲e\u0301🙂" * size)[:size] for i in range(count)]
+    kwargs = dict(prepend="<|bos|>", append="<|user_end|>")
+    expected = [tokenizer.encode(text, **kwargs) for text in texts]
+    calls = []
+    original = tokenizer.enc.encode_ordinary_batch
+
+    def batch(text, *, num_threads):
+        calls.append(num_threads)
+        return original(text, num_threads=num_threads)
+
+    monkeypatch.setattr(tokenizer.enc, "encode_ordinary_batch", batch)
+    assert tokenizer.encode(texts, num_threads=threads, **kwargs) == expected
+    assert calls == ([threads] if parallel else [])
+    with pytest.raises(ValueError, match="surrogate"):
+        tokenizer.encode([*texts, chr(0xd800)], num_threads=threads)
+    assert calls == ([threads] if parallel else [])
+
+
 def test_regex_boundaries_survive_saving_for_inference(tmp_path):
     pieces = ["DIDN", "'T", " ", "１", "２", " cafe\u0301", "\r\n\n", "!?\r\n"]
     text = "".join(pieces)

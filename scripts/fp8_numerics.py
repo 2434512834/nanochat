@@ -14,10 +14,10 @@ The script does not replace a paired, multi-rank training quality comparison.
 from __future__ import annotations
 
 import argparse
+from scripts.probe_report import write_report as _write_report
 import hashlib
 import json
 import math
-import os
 import platform
 from dataclasses import asdict
 from pathlib import Path
@@ -237,14 +237,6 @@ def judge_case(case: dict, thresholds: dict | None) -> list[str]:
                 thresholds["max_nonzero_underflow_fraction"]):
             failures.append(f"{name}: underflow fraction exceeded threshold")
     return failures
-
-
-def _write_report(path: Path, report: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(path.name + ".tmp")
-    staged.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
-                      encoding="utf-8")
-    os.replace(staged, path)
 
 
 def measure(args: argparse.Namespace) -> dict:

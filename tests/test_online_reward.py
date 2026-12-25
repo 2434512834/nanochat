@@ -12,6 +12,40 @@ from scripts.reward_train import features, fit, load_head, main
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
+def test_reward_auc_uses_raw_scores_and_handles_ties_and_extreme_loss():
+    from eval.reward_eval import metrics
+    logits = torch.tensor([18., 24., 24., -9., -9., 42.])
+    labels = torch.tensor([0., 1., 0., 0., 1., 1.])
+    pairs = [(a, b) for a in logits[labels == 1].tolist() for b in logits[labels == 0].tolist()]
+    expected = sum((a > b) + .5 * (a == b) for a, b in pairs) / len(pairs)
+    assert metrics(logits, labels)["roc_auc"] == pytest.approx(expected)
+    extreme = metrics(torch.full((4,), 3e38), torch.zeros(4))
+    assert extreme["loss"] == pytest.approx(3e38) and extreme["roc_auc"] is None
+    for bad in (float("nan"), float("inf"), 2., -1., .5):
+        with pytest.raises(ValueError, match="Invalid reward"):
+            metrics(torch.ones(1), torch.tensor([bad]))
+
+
+def test_rank_documents_orders_saturated_scores_and_publishes_only_complete_file(tmp_path):
+    from eval.reward_eval import _rank_documents
+    rows = [dict(text=t) for t in ("a", "b", "c", "d")]
+    path = tmp_path / "ranked"
+    for bad in (float("inf"), -float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="quality"):
+            _rank_documents(path, rows, torch.tensor([bad, 0., 1., 2.]), "sha")
+        assert not path.exists()
+    logits = torch.tensor([18., 24., 24., -1.])
+    with pytest.raises(UnicodeEncodeError):
+        _rank_documents(path, [*rows[:3], dict(text=chr(0xd800))], logits, "sha")
+    assert not list(tmp_path.iterdir())
+    _rank_documents(path, rows, logits, "sha")
+    saved = path.read_bytes()
+    assert [json.loads(s)["text"] for s in saved.splitlines()] == ["b", "c", "a", "d"]
+    with pytest.raises(FileExistsError):
+        _rank_documents(path, rows, -logits, "sha")
+    assert path.read_bytes() == saved
+
+
 @pytest.fixture
 def tiny():
     torch.manual_seed(37)

@@ -1,7 +1,7 @@
 """On-policy group updates on verified single- and multi-turn tasks."""
 import torch
 
-from nanochat.rollout import sample_group
+from nanochat.rollout import InvalidReward, sample_group
 from nanochat.stage_objectives import completion_logps
 from nanochat.training_routes.advantages import group_advantages
 from scripts.reward_train import feature
@@ -20,7 +20,13 @@ def learned_score(tok, reference, prefix, text, head, weight):
         if not body or len(ids) > reference.config.sequence_len:
             return 0.
         scores.append(feature(reference, ids, len(prefix)) @ weight + head["bias"])
-    return torch.stack(scores).min().sigmoid().item()
+    # A minimum can hide +inf in an intermediate process score. Mark bad
+    # logits before reduction and reuse the existing single device readback.
+    logits = torch.stack(scores)
+    score = logits.masked_fill(~torch.isfinite(logits), torch.nan).min().sigmoid().item()
+    if not 0 <= score <= 1:
+        raise InvalidReward("Nonfinite learned reward")
+    return score
 
 
 @torch.no_grad()
@@ -31,7 +37,7 @@ def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=Fals
         return int(rewards[0] >= 1)
     adv = group_advantages(torch.tensor(rewards), args.advantage)
     if not torch.isfinite(adv).all():
-        raise ValueError("Nonfinite group advantage")
+        raise InvalidReward("Nonfinite group advantage")
     return list(zip(seqs, adv.tolist())), sum(r >= 1 for r in rewards)
 
 

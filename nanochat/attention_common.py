@@ -43,7 +43,8 @@ class AttentionBase(nn.Module):
             _observe_qk(q, k)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
         if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
-            y = packed_fa2(q, k, v, document_mask, window_size, dropout_p)
+            y = packed_fa2(q, k, v, document_mask, window_size, dropout_p,
+                           deterministic=getattr(self, "fa2_deterministic", False))
         elif kv_cache is None and self.training and self.fa2_mode != "full":
             if document_mask is not None or attention_backend.name != "fa2":
                 raise ValueError("Segmented FA2 needs continuous FA2 input")

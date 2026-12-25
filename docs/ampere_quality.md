@@ -6,7 +6,7 @@
 
 已确认正式入口硬编码 DSA、微批 1 和具体卡名。两卡已有相同的 SM80 配置。文本教师训练使用 response_ce，原来的 kd_active_only 仅支持 logits 教师。长文课程中单个正确答案可能只依赖最后一段。写作盲评未核对生成终止状态。增大微批、GQA 和稀疏投影能否改善端到端效率仍需实测。
 
-1. runs/A100.sh、A800.sh → scripts/launch_text.py → scripts/formal_plan.py → training_cycle → base_train、chat_sft、stage_train。新增显式共用计划、GQA 对照与微批选项，保留卡型预检、全局批次、数据和恢复约束。风险包括显存不足、跨卡非确定性、错误加载异构权重和阶段关联错误。
+1. runs/ampere.sh a100 或 a800 → scripts/launch_text.py → scripts/formal_plan.py → training_cycle → base_train、chat_sft、stage_train。新增显式共用计划、GQA 对照与微批选项，保留卡型预检、全局批次、数据和恢复约束。风险包括显存不足、跨卡非确定性、错误加载异构权重和阶段关联错误。
 2. scripts/stage_train → nanochat/training_routes/stage_options.py、objectives.py → GPT 原生稀疏监督头。文本蒸馏与冷启动可选，保持掩码、损失分母、验证和配置绑定。检查空标签、预取路径、梯度、更新和恢复，避免捕获动态形状。
 3. eval/context_curriculum.py → scripts/training_cycle.py 的长文保持检查。新增中文配对证据测试，防止仅靠末段猜中及训练暴露缺失。复用分领域回退门槛。scripts/reasoning_search.py → eval/promotion.py → scripts/self_improve.py，保护首答正确率。experiments/text_skills/writing/review.py 检查中断作答。检查题目隔离、终止状态、配对计分和错误晋级。
 4. 在 tests/ 增加定向测试。云端对照固定模型、数据、预算和随机种子，分别验证两卡上的真实入口、BF16 与 FP32 数值、检查点与恢复、有效吞吐、显存、CPU 和 GPU 利用率。GQA 属于不同架构，另以等 token 和等算力比较质量。未验证的优化不改默认训练路径。
@@ -35,12 +35,12 @@
 在仓库根目录生成计划。两个入口使用同一组参数，实际运行仍会检查当前显卡。共享计划不保证更换硬件后能逐位恢复。
 
 ```bash
-bash runs/A100.sh --plan --shared-ampere-plan --backbone=gqa-4 \
+bash runs/ampere.sh a100 --plan --shared-ampere-plan --backbone=gqa-4 \
   --base-microbatch=4 --sft-microbatch=2 --response-active-only \
   --protect-first-answer --max-domain-drop=0.02 \
   --qwen4-teacher outputs/qwen4-a800/qwen4_35b_a3b
 
-bash runs/A800.sh --plan --shared-ampere-plan --backbone=plain --no-teacher
+bash runs/ampere.sh a800 --plan --shared-ampere-plan --backbone=plain --no-teacher
 ```
 
 - gqa-4 表示四个 KV 头，保留 native 混合。plain 使用相同的 GQA 和 SwiGLU，去掉四项混合。正式 BASE 和 SFT 全局批次维持 262144 token。示例微批只用于检查参数传递，D32 的实际微批要根据上下文、显存和有效吞吐另测。

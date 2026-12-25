@@ -13,7 +13,9 @@ import torch
 from nanochat.stage_prefetch import batches, pair_plan
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
-from nanochat.training_routes.admission import parse_training_row
+from nanochat.training_routes.admission import read_jsonl_snapshot
+from nanochat.training_routes.decay import check_stage_lr
+from nanochat.training_routes.update_watch import watch_updates
 from nanochat.stage_objectives import dpo_margin_loss
 from nanochat.common import resolve_precision_policy
 from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
@@ -26,7 +28,7 @@ def digest(value):
 def read_rows(path, hashes):
     raw = Path(path).read_bytes()
     hashes[path] = hashlib.sha256(raw).hexdigest()
-    rows = [parse_training_row(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+    rows = list(read_jsonl_snapshot(raw, path, skip_blank=True))
     if not rows:
         raise ValueError(f"{path}: expected nonempty JSONL objects")
     return rows
@@ -110,6 +112,12 @@ def run(kind, argv=None, *, check_budget=lambda: None):
             not 0 <= a.replay_ratio < 1 or bool(a.replay) != bool(a.replay_ratio) or
             (a.resume is not None and not 0 < a.resume < a.steps)):
         parser.error("Invalid training, replay or resume parameters")
+
+    def step_lr(step):
+        return a.lr * (1 + math.cos(math.pi * (step-1)/a.steps)) / 2
+
+    minimum_lr = step_lr(a.steps)
+    check_stage_lr(a.lr, minimum_lr)
     output = Path(a.output).resolve()
     if output == Path(a.source).resolve() or (output.exists() and any(output.iterdir())):
         parser.error("Use a new output directory")
@@ -190,10 +198,13 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     if graph_enabled(a, device):
         enable_training_graphs(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, foreach=False)
+    watch_updates(optimizer)
     if a.resume:
         optimizer.load_state_dict(load_optimizer_checkpoint(work, a.resume, device))
     from nanochat.training_routes.continual import create
     continual = create(a.continual_config, model, tok, kind, meta, saved if a.resume else None)
+    if continual:
+        check_stage_lr(a.lr, minimum_lr * continual.decay**continual.retries)
     metadata = dict(model_config=asdict(model.config), provenance=provenance, baseline=baseline,
                     precision_policy=meta["effective_precision_policy"])
     from nanochat.training_routes.fairness import FairSampler
@@ -215,7 +226,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     started = time.monotonic()
     for (step, ref, length, fair_state), tensors in batches(train_batches(), device):
         check_budget()
-        optimizer.param_groups[0]["lr"] = a.lr * (1 + math.cos(math.pi * (step-1)/a.steps)) / 2
+        optimizer.param_groups[0]["lr"] = step_lr(step)
         optimizer.zero_grad(set_to_none=True)
         loss = (objective(model, (tensors, ref), a.beta) if ref is not None
                 else nll(model, tensors[0]) / length)

@@ -42,11 +42,12 @@ def packed_offsets(starts):
 
 
 @torch.compiler.disable
-def packed_fa2(q, k, v, offsets, window_size, dropout_p=0.0):
+def packed_fa2(q, k, v, offsets, window_size, dropout_p=0.0, *, deterministic=False):
     from flash_attn import flash_attn_varlen_func
     t = q.size(1)
     out = flash_attn_varlen_func(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1),
-                                 offsets, offsets, t, t, dropout_p=dropout_p, causal=True, window_size=window_size)
+                                 offsets, offsets, t, t, dropout_p=dropout_p, causal=True, window_size=window_size,
+                                 **({"deterministic": True} if deterministic else {}))
     return out.view_as(q)
 
 

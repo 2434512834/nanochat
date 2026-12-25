@@ -1266,6 +1266,9 @@ def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=F
                     directory, step, purpose="resume" if require_optimizer else "model",
                 )
                 metadata = _read_metadata(directory, step)
+                if best_metric is not None:
+                    from nanochat.model_eligibility import require_eligible
+                    require_eligible(metadata)
                 reference = {"step": step, "checkpoint_id": metadata["checkpoint_id"]}
                 path = directory / "labels.json"
                 if path.is_symlink():
@@ -1347,7 +1350,12 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
     rejected = []
     for step in steps:
         try:
-            _verify_candidate_checkpoint(directory, step, purpose=purpose)
+            metadata = _verify_candidate_checkpoint(directory, step, purpose=purpose)
+            if purpose == "model":
+                from nanochat.model_eligibility import EXCLUDED_IDS
+                if metadata.get("checkpoint_id") in EXCLUDED_IDS:
+                    rejected.append({"step": step, "reason": "diagnostic-only D4"})
+                    continue
         except CheckpointCompatibilityError:
             raise
         except CheckpointError as error:

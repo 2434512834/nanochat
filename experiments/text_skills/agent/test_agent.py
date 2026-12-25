@@ -3,7 +3,7 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from requirements_agent import CASES, Env, demonstrations, encode, export, run, training_row
+from requirements_agent import CASES, Env, demonstrations, encode, export, run
 
 
 def read_pair(env):

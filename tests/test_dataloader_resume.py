@@ -35,6 +35,27 @@ def read_batches(loader, count):
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_reused_rows_clear_padding_after_full_batch(tmp_path, separate):
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": ["3", "3", "1"]}), split / "short.parquet")
+    loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        SyntheticTokenizer(), 2, 4, "val", device="cpu", data_dir=tmp_path,
+        buffer_size=1, tokenizer_batch_size=1, independent_documents=separate)
+    assert next(loader)[1].tolist() == [[3] * 4, [3] * 4]
+    x, y, state, *extra = next(loader)
+    assert x.tolist() == [[0, 1, 1, 0], [0] * 4]
+    assert y.tolist() == [[1, 1, -1, -1], [-1] * 4]
+    if separate:
+        assert extra[0].tolist() == [[0, 0, 0, -1], [-1] * 4]
+    metrics = state["batch_metrics"]
+    assert metrics["padding_tokens"] == 5
+    assert metrics["synthetic_targets_masked"] == 6
+    assert metrics["supervised_tokens"] == 2
+    assert next(loader, None) is None
+
+
 def test_round_robin_preserves_tails_and_waits(tmp_path):
     class Tokens(SyntheticTokenizer):
         def encode(self, documents, *, prepend, num_threads):

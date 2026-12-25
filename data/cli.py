@@ -1,6 +1,7 @@
 """Inspect, validate, and convert local datasets."""
 
 import argparse
+from nanochat.validation import positive_int as _positive_int
 from collections.abc import Mapping
 from contextlib import closing
 from itertools import islice
@@ -24,13 +25,6 @@ DEFAULT_DATASET_PATH = Path("/mnt/d/LLM数据集")
 DEFAULT_OUTPUT_DIR = Path("/mnt/d/data/nanochat")
 MAX_REPORTED_ERRORS = 10
 MAX_PREVIEW_CHARS = 200
-
-
-def _positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return number
 
 
 def _load_config(path):

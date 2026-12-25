@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from nanochat.validation import unique_keys
 import math
 import random
 import re
@@ -452,14 +453,8 @@ def _decimal_literal_value(value: str) -> Decimal | None:
 
 
 def _canonical_object(text):
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate key")
-        return result
-
     try:
-        value = json.loads(text, object_pairs_hook=unique)
+        value = json.loads(text, object_pairs_hook=unique_keys)
         if isinstance(value, dict):
             return json.dumps(value, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):

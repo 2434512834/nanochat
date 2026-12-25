@@ -1,5 +1,6 @@
 """Shared prompt identity and input contracts for training and provenance checks."""
 import hashlib
+import io
 import json
 import math
 import unicodedata
@@ -19,10 +20,32 @@ def _finite_float(value):
     return number
 
 
+def read_jsonl_snapshot(raw, path, *, skip_blank=False):
+    """Parse the bytes used for provenance, splitting only at physical newlines."""
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            if skip_blank and not line.strip():
+                continue
+            try:
+                yield parse_training_row(line)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{number} {exc}") from exc
+
+
+_ROW_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object, parse_float=_finite_float,
+                                parse_constant=_finite_float)
+
+
+def parse_training_json(raw):
+    """Reject duplicate keys and nonfinite values before validating the schema."""
+    if isinstance(raw, str):
+        return _ROW_DECODER.decode(raw)
+    return json.loads(raw, object_pairs_hook=_unique_object,
+                      parse_float=_finite_float, parse_constant=_finite_float)
+
+
 def parse_training_row(line):
-    """Use identical JSON semantics at admission and training, including nested objects."""
-    row = json.loads(line, object_pairs_hook=_unique_object,
-                     parse_float=_finite_float, parse_constant=_finite_float)
+    row = parse_training_json(line)
     if not isinstance(row, dict):
         raise ValueError("Expected a JSON object")
     return row

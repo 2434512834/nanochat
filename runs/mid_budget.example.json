@@ -1,0 +1,37 @@
+{
+  "knowledge": {
+    "target": 262144,
+    "targets_per_window": 128,
+    "global_windows": 8
+  },
+  "math": {
+    "target": 131072,
+    "targets_per_window": 64,
+    "global_windows": 8
+  },
+  "code": {
+    "target": 131072,
+    "targets_per_window": 64,
+    "global_windows": 8
+  },
+  "logic": {
+    "target": 131072,
+    "targets_per_window": 64,
+    "global_windows": 8
+  },
+  "instructions": {
+    "target": 131072,
+    "targets_per_window": 64,
+    "global_windows": 8
+  },
+  "long": {
+    "target": 262144,
+    "targets_per_window": 1024,
+    "global_windows": 8
+  },
+  "fusion": {
+    "target": 262144,
+    "targets_per_window": 128,
+    "global_windows": 8
+  }
+}

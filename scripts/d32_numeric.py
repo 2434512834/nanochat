@@ -27,8 +27,15 @@ def updates(root):
     before, after = (weights(root, i) for i in (1, 2))
     if before.keys() != after.keys():
         raise ValueError("Changed state dict")
-    norms = {name: float((p-before[name]).norm()) for name, p in after.items() if p.ndim == 2}
-    print(json.dumps(dict(update_l2=norms), allow_nan=False))
+    norms, other = {}, {}
+    for name, param in after.items():
+        old = before[name]
+        if old.shape != param.shape or old.dtype != param.dtype:
+            raise ValueError(f"Changed tensor contract for {name}")
+        if param.is_floating_point():
+            bucket = norms if param.ndim == 2 else other
+            bucket[name] = float((param - old).norm())
+    print(json.dumps(dict(update_l2=norms, non_matrix_update_l2=other), allow_nan=False))
 
 
 def probe(root, data, plan):

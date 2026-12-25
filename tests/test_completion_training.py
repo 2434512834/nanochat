@@ -21,11 +21,12 @@ from test_checkpoint_manager import make_tokenizer, small_config
 DEVICE = os.getenv("NANOCHAT_STAGE_TEST_DEVICE", "cpu")
 
 
-def test_completion_rejects_broadcast_and_handles_empty_time():
+@pytest.mark.parametrize("flat_ce", [False, True])
+def test_completion_rejects_broadcast_and_handles_empty_time(flat_ce):
     with pytest.raises(ValueError, match="matching"):
-        completion_logps(torch.zeros(1, 2, 3), torch.zeros(2, 2, dtype=torch.long))
+        completion_logps(torch.zeros(1, 2, 3), torch.zeros(2, 2, dtype=torch.long), flat_ce=flat_ce)
     x = torch.empty(2, 0, 3, requires_grad=True)
-    scores = completion_logps(x, torch.empty(2, 0, dtype=torch.long))
+    scores = completion_logps(x, torch.empty(2, 0, dtype=torch.long), flat_ce=flat_ce)
     assert scores.tolist() == [0., 0.]
     scores.sum().backward()
     assert x.grad.shape == x.shape
@@ -44,13 +45,14 @@ def test_preference_diagnostics():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_completion_mask_before_normalization(dtype):
+@pytest.mark.parametrize("flat_ce", [False, True])
+def test_completion_mask_before_normalization(dtype, flat_ce):
     x = torch.randn(2, 5, 3, device=DEVICE, dtype=dtype).transpose(1, 2)
     x[:, 0] = float("nan")
     x[:, 2] = float("inf")
     x.requires_grad_()
     labels = torch.tensor([[-100, 2, -100], [-100] * 3], device=DEVICE)
-    scores = completion_logps(x, labels)
+    scores = completion_logps(x, labels, flat_ce=flat_ce)
     scores.sum().backward()
     ref = x[0, 1].detach().float().requires_grad_()
     expected = ref.log_softmax(0)[2]
@@ -59,7 +61,25 @@ def test_completion_mask_before_normalization(dtype):
     assert scores[1] == 0 and not x.grad[labels == -100].any()
     torch.testing.assert_close(x.grad[0, 1], ref.grad.to(dtype))
     labels[0, 0] = 1
-    assert not completion_logps(x, labels)[0].isfinite()
+    assert not completion_logps(x, labels, flat_ce=flat_ce)[0].isfinite()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_completion_preserves_example_boundaries_and_gradients(dtype):
+    # Both tensors are strided. The two sequences have different supervised spans.
+    x = torch.linspace(-4, 4, 2 * 4 * 17, dtype=dtype, device=DEVICE).view(2, 4, 17)
+    x = x[:, :, ::2].requires_grad_()
+    labels = torch.tensor([[1, -100], [-100, 8], [0, 4], [-100, 2]], device=DEVICE).T
+    actual = completion_logps(x, labels, flat_ce=True)
+    ref = x.detach().float().requires_grad_()
+    logp = ref.log_softmax(-1)
+    expected = torch.stack([logp[0, 0, 1] + logp[0, 2, 0],
+                            logp[1, 1, 8] + logp[1, 2, 4] + logp[1, 3, 2]])
+    weights = actual.new_tensor([.5, -2.])
+    actual.backward(weights)
+    expected.backward(weights)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(x.grad, ref.grad.to(dtype))
 
 
 def make_model():
@@ -71,6 +91,27 @@ def make_model():
     model.init_weights()
     model.configure_attention_backend(DEVICE, "sdpa")
     return model.to(DEVICE), tok
+
+
+@pytest.mark.parametrize("preference", ["dpo", "ipo", "simpo"])
+def test_flat_ce_scores_policy_and_reference(monkeypatch, preference):
+    model, _ = make_model()
+    teacher = None if preference == "simpo" else make_model()[0]
+    pair = (([1, 2, 3], [-100, 3, 4]), ([1, 2], [-100, 5]))
+    args = SimpleNamespace(preference=preference, beta=.2, simpo_margin=.5, flat_completion_ce=True)
+    calls = []
+    cross_entropy = torch.nn.functional.cross_entropy
+
+    def record(logits, targets, **kwargs):
+        calls.append((logits.shape, targets.shape, torch.is_grad_enabled()))
+        return cross_entropy(logits, targets, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "cross_entropy", record)
+    loss, _ = make_objective("dpo", model, teacher, args, DEVICE)(pair)
+    loss.backward()
+    assert calls == [((t, model.config.vocab_size), (t,), grad)
+                     for t in (3, 2) for grad in ([True] if teacher is None else [False, True])]
+    assert torch.isfinite(loss) and model.lm_head.weight.grad.norm() > 0
 
 
 @pytest.mark.parametrize("route", ["dpo", "ipo", "simpo", "forward", "reverse", "topk"])
@@ -117,8 +158,10 @@ def test_suffix_loss_gradients_and_projection_lengths(route):
         make_objective(mode, model, reference, args, DEVICE)((([1], [-100]),))
 
 
-@pytest.mark.parametrize("entry", ["chat_dpo", "distill_train", "cpt_train"])
-def test_stage_entry_and_resume(tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize("entry,flat_ce", [
+    ("chat_dpo", False), ("chat_dpo", True), ("distill_train", False), ("cpt_train", False),
+])
+def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce):
     from scripts import stage_train
 
     model, tok = make_model()
@@ -153,7 +196,8 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry):
     args.append("--retention-every=1")
     flag = "--skip-prompt-logits" if entry == "chat_dpo" else "--kd-active-only"
     full = tmp_path / "full"
-    execute(full, flag)
+    flags = [flag, "--flat-completion-ce"] if flat_ce else [flag]
+    execute(full, *flags)
     with monkeypatch.context() as stop:
         polls = iter([False, True])
 
@@ -168,11 +212,15 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry):
 
         stop.setattr(stage_train, "StopSignals", Stop)
         with pytest.raises(SystemExit) as error:
-            execute(out, flag)
+            execute(out, *flags)
         assert error.value.code == 130
     with pytest.raises(ValueError, match="Resume contract"):
         execute(out, "--resume-step=1")
-    execute(out, flag, "--resume-step=1")
+    if entry == "chat_dpo":
+        alternate = [flag] if flat_ce else [flag, "--flat-completion-ce"]
+        with pytest.raises(ValueError, match="Resume contract"):
+            execute(out, *alternate, "--resume-step=1")
+    execute(out, *flags, "--resume-step=1")
     cpu = torch.device("cpu")
     restored, _, meta = build_model(out, 2, cpu, "eval")
     expected, _, _ = build_model(full, 2, cpu, "eval")
@@ -183,6 +231,7 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry):
     training = meta["stage_training"]
     assert training["settings"][flag[2:].replace("-", "_")]
     if entry == "chat_dpo":
+        assert ("flat_completion_ce" in training["settings"]) == flat_ce
         before = training["before"]["validation"]
         assert before["preference_margin"] == 0 and before["preference_tie_rate"] == 1
         assert training["after"]["validation"]["preference_margin"] > 0

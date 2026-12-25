@@ -13,12 +13,17 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from .admission import SplitGuard, parse_training_row
+from .decay import scaled_lr
 from .encoding import encode_row
 
 
 def files(path):
     path = Path(path).resolve()
-    cfg = json.loads(path.read_bytes())
+    cfg = parse_training_row(path.read_bytes())
+    yield from _domain_files(path, cfg)
+
+
+def _domain_files(path, cfg):
     domains = cfg["domains"]
     if not isinstance(domains,dict) or not domains:
         raise ValueError("Expected nonempty continual domains")
@@ -80,7 +85,7 @@ class Continual:
     def __init__(self, path, model, tokenizer, stage, parent, resume, held_out):
         from nanochat.checkpoint_manager import build_model, tokenizer_sha256
         self.model, self.stage = model, stage
-        cfg = json.loads(Path(path).read_bytes())
+        cfg = parse_training_row(Path(path).read_bytes())
         self.domains = cfg["domains"]
         self.coverage = cfg.get("coverage_window", 0)
         if type(self.coverage) is not int or (self.coverage and self.coverage < len(self.domains)):
@@ -108,7 +113,7 @@ class Continual:
         if previous and previous["contract"]["tokenizer"] != self.contract["tokenizer"]:
             raise ValueError("Cannot compare continual metrics across different tokenizers")
         bindings = self.contract["files"]
-        for name, split, file in sorted(files(path),key=lambda item:item[1]!="validation"):
+        for name, split, file in sorted(_domain_files(Path(path).resolve(), cfg),key=lambda item:item[1]!="validation"):
             raw = file.read_bytes()
             bindings.setdefault(name,{})[split] = dict(path=str(file),sha256=digest(raw))
             pairs = []
@@ -266,6 +271,10 @@ class Continual:
         layers = [m for m in self.model.modules() if isinstance(m,SparseExperts)]
         params = list(self.model.parameters())
         rates = [g["lr"] for g in optimizer.param_groups]
+        for rate in rates:
+            if rate and self.decay**self.retries == 0:
+                raise ValueError("Retry learning rate underflows to zero")
+            scaled_lr(rate, self.decay**self.retries)
         # Serialize independent copies, including optimizer moments and local pre-reduction gradients.
         backup = io.BytesIO()
         torch.save((self.model.state_dict(),optimizer.state_dict(),[p.grad for p in params],

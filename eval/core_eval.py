@@ -5,9 +5,11 @@ https://arxiv.org/abs/2406.11794
 TODOs:
 - All tasks ~match except for squad. We get 31% reference is 37%. Figure out why.
 """
+import math
 import random
+from functools import lru_cache
 
-from jinja2 import Template
+from jinja2 import StrictUndefined, Template
 import torch
 import torch.distributed as dist
 
@@ -15,6 +17,12 @@ from nanochat.context_policy import resolve_context_policy
 
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
+
+@lru_cache(maxsize=3)
+def _template(source):
+    # Only cache the three constant templates, never examples or rendered text.
+    return Template(source, undefined=StrictUndefined)
+
 
 def _prompt_context(item, continuation_delimiter, fewshot_examples):
     return {
@@ -32,7 +40,7 @@ def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
 
 {% endfor -%}
 {{ item.query }}{{ continuation_delimiter }}{{ choice }}""".strip()
-    template = Template(template_str)
+    template = _template(template_str)
     context = _prompt_context(item, continuation_delimiter, fewshot_examples)
     prompts = [template.render(choice=choice, **context) for choice in item['choices']]
     return prompts
@@ -46,7 +54,7 @@ def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
 
 {% endfor -%}
 {{ context }}{{ continuation_delimiter }}{{ item.continuation }}""".strip()
-    template = Template(template_str)
+    template = _template(template_str)
     context = _prompt_context(item, continuation_delimiter, fewshot_examples)
     prompts = [template.render(context=context_option, **context)
                for context_option in item['context_options']]
@@ -65,7 +73,7 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
 
 {% endfor -%}
 {{ item.context | trim }}{{ continuation_delimiter }}{% if include_continuation %}{{ item.continuation }}{% endif %}""".strip()
-    template = Template(template_str)
+    template = _template(template_str)
     context = _prompt_context(item, continuation_delimiter, fewshot_examples)
     # Return two prompts: without and with the continuation
     prompt_without = template.render(include_continuation=False, **context)
@@ -141,20 +149,22 @@ def batch_sequences_lm(tokenizer, prompts):
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     tokens_without, tokens_with = tokens
     start_idx, end_idx = len(tokens_without), len(tokens_with)
-    assert start_idx < end_idx, "prompt without is supposed to be a prefix of prompt with"
-    assert tokens_without == tokens_with[:start_idx], "prompt without is supposed to be a prefix of prompt with"
+    if start_idx >= end_idx or tokens_without != tokens_with[:start_idx]:
+        raise ValueError("CORE language modeling requires an exact token prefix and a nonempty continuation")
     # we only need the with continuation prompt in the LM task, i.e. batch size of 1
     return [tokens_with], [start_idx], [end_idx]
 
 
 @torch.no_grad()
-def forward_model(model, input_ids):
+def forward_model(model, input_ids, score_from=0, predict=True):
     """
-    Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
+    Forward the full context, but compute metrics only from score_from onward.
+    Return B x (T - score_from) losses and optional predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
     """
+    outputs = model(input_ids)[:, score_from:]
+    input_ids = input_ids[:, score_from:]
     batch_size, seq_len = input_ids.size()
-    outputs = model(input_ids)
     if outputs.dtype in (torch.float16, torch.bfloat16):
         outputs = outputs.float()
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
@@ -168,7 +178,7 @@ def forward_model(model, input_ids):
     # Set the last column to be nan because there is no autoregressive loss there
     losses[:, -1] = float('nan')
     # Get the argmax predictions at each position
-    predictions = outputs.argmax(dim=-1)
+    predictions = outputs.argmax(dim=-1) if predict else None
     return losses, predictions
 
 
@@ -238,12 +248,12 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     input_ids = stack_sequences(tokens, pad_token_id)
     input_ids = input_ids.to(device)
 
-    # Forward the model, get the autoregressive loss and argmax prediction at each token
-    losses, predictions = forward_model(model, input_ids)
-    scored_losses = [losses[i, start-1:end-1]
+    # Keep the original projection shape and its rounding. Skip the common
+    # unscored prefix before FP32 conversion and vocabulary-wide reductions.
+    offset = min(start_idxs) - 1
+    losses, predictions = forward_model(model, input_ids, offset, task_type == 'language_modeling')
+    scored_losses = [losses[i, start-1-offset:end-1-offset]
                      for i, (start, end) in enumerate(zip(start_idxs, end_idxs))]
-    if any(not torch.isfinite(scored).all().item() for scored in scored_losses):
-        raise ValueError(f"CORE example {idx} has NaN or Inf at a scored position")
 
     # See if the losses/predictions come out correctly
     if task_type == 'language_modeling':
@@ -251,12 +261,19 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         si = start_idxs[0]
         ei = end_idxs[0]
         # predictions[i] predict input_ids[i+1] autoregressively
-        predicted_tokens = predictions[0, si-1:ei-1]
+        if not torch.isfinite(scored_losses[0]).all().item():
+            raise ValueError(f"CORE example {idx} has NaN or Inf at a scored position")
+        predicted_tokens = predictions[0, si-1-offset:ei-1-offset]
         actual_tokens = input_ids[0, si:ei]
         is_correct = torch.all(predicted_tokens == actual_tokens).item()
     elif task_type in ['multiple_choice', 'schema']:
         # For MC/schema: find the option with lowest average loss
-        mean_losses = [scored.mean().item() for scored in scored_losses]
+        # Nonfinite losses propagate to the mean. Check all options in one host read.
+        mean_losses = torch.stack([scored.mean() for scored in scored_losses]).tolist()
+        if not all(map(math.isfinite, mean_losses)):
+            raise ValueError(f"CORE example {idx} has NaN or Inf at a scored position or in its mean")
+        if type(item['gold']) is not int or not 0 <= item['gold'] < len(mean_losses):
+            raise ValueError(f"CORE example {idx} has an invalid gold index")
         pred_idx = mean_losses.index(min(mean_losses))
         is_correct = pred_idx == item['gold']
     else:

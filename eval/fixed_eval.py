@@ -90,6 +90,8 @@ def main(argv=None):
                         help="Optional training JSONL for character-shingle overlap with evaluation prompts")
     parser.add_argument("--near-overlap-threshold", type=float, default=.8)
     parser.add_argument("--near-overlap-width", type=int, default=4)
+    parser.add_argument("--near-overlap-min-contained-chars", type=int,
+                        help="Also match complete prompts embedded in longer texts, at this normalized length or above")
     parser.add_argument("--near-overlap-action", choices=("report", "error"), default="report")
     parser.add_argument("--model-tag")
     parser.add_argument("--step", type=int)
@@ -106,6 +108,8 @@ def main(argv=None):
     parser.add_argument("--max-domain-drop", type=float,
                         help="Maximum accuracy drop per domain under --compare-with, as a fraction")
     args = parser.parse_args(argv)
+    if args.near_overlap_min_contained_chars is not None and not args.near_overlap_jsonl:
+        parser.error("--near-overlap-min-contained-chars requires --near-overlap-jsonl")
     if args.checkpoint_dir and (args.model_tag or args.step is None):
         parser.error("--checkpoint-dir requires --step and excludes --model-tag")
     try:
@@ -153,7 +157,8 @@ def main(argv=None):
                 from eval.near_overlap import scan_near_overlap
                 near_overlap = scan_near_overlap(cases, args.near_overlap_jsonl,
                                                  threshold=args.near_overlap_threshold,
-                                                 width=args.near_overlap_width)
+                                                 width=args.near_overlap_width,
+                                                 min_contained_chars=args.near_overlap_min_contained_chars)
                 if args.near_overlap_action == "error" and near_overlap["matches"]:
                     raise ValueError(f"Near-overlap audit matched {len(near_overlap['matches'])} cases")
             if rank == 0:
@@ -222,7 +227,8 @@ def main(argv=None):
                 "train_hash_stream_sha256": overlap.get("train_hash_stream_sha256"),
             }
             if near_overlap is not None:
-                settings["near_overlap"] = {key: near_overlap[key] for key in ("method", "width", "threshold")}
+                settings["near_overlap"] = {key: near_overlap[key] for key in
+                                            ("method", "width", "threshold", "min_contained_chars")}
                 settings["near_overlap"]["source_sha256"] = [item["sha256"] for item in near_overlap["sources"]]
             protocol = fingerprint_protocol(
                 suite_sha256=suite_hash, tokenizer_sha256=tokenizer_sha256(tokenizer),

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from nanochat.training_routes.architecture import DEFAULTS, residual_options
+from nanochat.training_routes.admission import parse_training_row
 from scripts.model_scale import estimate
 from scripts.training_cli import base_parser
 from scripts.training_cycle import NATIVE, validate
@@ -14,18 +15,21 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
                    residual_span=0, gated_residual=False, compute_dtype=None):
     if depth not in (16,24,32,40) or ep not in (0,2,4,8,16,32,64):
         raise ValueError("Expected supported depth and equal expert partitions")
-    recipe = json.loads(Path("runs/formal_cycle.json").read_bytes())
+    recipe = parse_training_row(Path("runs/formal_cycle.json").read_bytes())
+    # Pass the exact policy we validate to run_cycle, even if the file is replaced.
+    if isinstance(recipe.get("strict_policy"), str):
+        recipe["strict_policy"] = parse_training_row(Path(recipe["strict_policy"]).read_bytes())
     if reviewed_mid and specialist_mid:
         raise ValueError("Choose one mid-training corpus")
     if compute_dtype not in (None, "bfloat16", "float32"):
         raise ValueError("Formal stages support bfloat16 or float32")
     if reviewed_mid or specialist_mid or ep or compute_dtype:
-        data = Path(recipe["mid_training"]).read_text()
+        data = Path(recipe["mid_training"]).read_text(encoding="utf-8")
         if reviewed_mid:
             data = data.replace("data/mid/", "data/mid_reviewed/")
         if specialist_mid:
             data = data.replace("data/mid/", "data/mid_specialist/")
-        recipe["mid_training"] = json.loads(data)
+        recipe["mid_training"] = parse_training_row(data)
     base = recipe["stages"][1]
     flags = [a for a in base["args"] if not a.startswith(("--depth=", "--model-type="))]
     flags.append(f"--depth={depth}")

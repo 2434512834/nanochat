@@ -52,9 +52,16 @@ def rotary_limits(config):
 def validate_rotary(c):
     width = c.n_embd // c.n_head
     p = c.position
+    multi_axis = c.qsa_rope_type == "mrope"
+    if c.qsa_rope_type not in ("rope", "mrope"):
+        raise ValueError("Unknown qsa_rope_type")
+    if multi_axis and (c.qsa_budget is None or c.text_profile != "native"
+                       or c.rope_mode != "native" or c.mtp_attention
+                       or min(width, c.qsa_index_dim or width) < 6):
+        raise ValueError("mrope requires native QSA and at least three rotary pairs per head and index")
     if p is not None or c.rope_mode == "yarn":
         if (c.text_profile not in ("native", "plain") or c.use_mla or c.attention_variant is not None
-                or c.dsa_top_k is not None or c.qsa_budget is not None or c.mtp_attention):
+                or c.dsa_top_k is not None or (c.qsa_budget is not None and not multi_axis) or c.mtp_attention):
             raise ValueError("Custom RoPE geometry and YaRN work only with existing MHA/GQA attention")
     if p is not None:
         if not isinstance(p, RoPEConfig) or p.mode not in ("native", "hprope"):
@@ -64,6 +71,8 @@ def validate_rotary(c):
         if p.mode == "hprope" and p.base <= ROPE_BASE:
             raise ValueError("High-base partial RoPE requires base > 100000")
         fraction = p.partial_rotary_factor
+        if multi_axis and fraction != 1:
+            raise ValueError("mrope requires full-width native QSA rotation")
         if (type(fraction) not in (float, int) or not 0 < fraction <= 1
                 or width * fraction % 2 or (p.mode == "hprope" and fraction == 1)):
             raise ValueError("Partial rotary width must be positive and even and fit the head")

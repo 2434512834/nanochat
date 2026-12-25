@@ -78,7 +78,8 @@ if __name__ == "__main__":
     p.add_argument("--flops", type=float)
     p.add_argument("--patience", type=int, default=3)
     args = p.parse_args()
-    rows = json.loads(args.data.read_bytes())
+    from nanochat.training_routes.admission import parse_training_json
+    rows = parse_training_json(args.data.read_bytes())
     if args.mode == "scaling":
         if not args.flops:
             p.error("Need --flops")

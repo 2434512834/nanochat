@@ -45,7 +45,8 @@ def canonical_sha256(value):
 def quota_budgets(quotas_path, max_chars):
     if quotas_path is None:
         return None
-    raw = json.loads(quotas_path.read_text(encoding="utf-8"))
+    from nanochat.training_routes.admission import parse_training_row
+    raw = parse_training_row(quotas_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not raw:
         raise ValueError("quota JSON must be a nonempty label-to-fraction map")
     shares = {}

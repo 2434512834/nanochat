@@ -4,7 +4,7 @@
 
 基线为 main 和 origin/main 的 ce79ee0。已包括 SwiGLU、架构隔离和原生消融，保留现有未跟踪实验、备份、云端权重。已阅读 regression-audit-policy、调用链、DSA、LCCC、优化及 SwiGLU 审计资料。云端 sw-src 的前轮变更清单与当前基线相符。使用 A100 40 GiB、Python 3.11.10 既有环境。限时 30 分钟预检，禁止长训。
 
-1. 目标是复现 A100.sh → launch_text → formal_cycle → training_cli → model_scale → GPT → DSA → MuonAdamW → BASE 评估、存档和恢复。Native 32 层，宽 2048，Q/KV 均 16，SwiGLU 5504，BF16，2048 上下文，每步 262144 输入。仅诊断执行差异，不改默认架构和训练目标。
+1. 目标是复现 ampere.sh a100 → launch_text → formal_cycle → training_cli → model_scale → GPT → DSA → MuonAdamW → BASE 评估、存档和恢复。Native 32 层，宽 2048，Q/KV 均 16，SwiGLU 5504，BF16，2048 上下文，每步 262144 输入。仅诊断执行差异，不改默认架构和训练目标。
 2. 已核实默认独立文档、DSA Top-128 和分块重算。默认微批 1 每层 128 个查询块，单次更新约 52 万个前向块，另有反向重算。整段 torch 路径是否更快、选键是否一致，以及 Muon 堆叠是否超显存待验证。风险包括掩码梯度、跨文档可见性、非有限值、Muon 分组与缓存、数据顺序、异步生命周期和归约次序。
 3. 预计增补 scripts/d32_*、tests/test_d32_*、runs 预检配置及 docs 验收数据。必要时只在确认根因后为优化器增加可选分片执行，不动历史状态布局。核对数据字节、归一化去重、实际词表、参数和计算量，按完整预算区分单层核对、微批诊断与完整更新。对比 FP32、BF16、梯度、更新和中断恢复，禁止把不支持的内核算作成功。
 4. 预算先验按约 12 GFLOPs/token、312 TFLOPs/s 峰值计，每步理论下界约 10 秒。假设端到端 MFU 为 8% 至 28%，12 组筛选加最终配对至少 790 步，约 8 至 28 小时，未计启动、评估与存档。分块瓶颈可能进一步延长时间。完整矩阵与长训放行独立判断。
@@ -16,7 +16,7 @@
 ### 实际配置和数据
 
 - 云端 Linux，NVIDIA A100-SXM4-40GB，40960 MiB，SM80，支持 BF16。驱动 535.216.03，PyTorch 2.9.1+cu128（构建 CUDA 12.8），Python 3.11.10。空闲时无其他计算进程，GPU 35–36°C、约 25.8 W、SM 210 MHz、显存 1215 MHz。Xeon Silver 4210，可见 40 逻辑 CPU，配额约 5 核，内存约 62.44 GiB。/hy-tmp 128 MiB 直接顺序读写约 1.6 / 2.2 GB/s，不能外推至大检查点。
-- 从 `bash runs/A100.sh --plan --no-teacher` 解析正式 BASE。Native，32×2048，Q/KV 16/16，每头 128，DSA top-128、gap 4，Dense SwiGLU 5504，RoPE，Muon + AdamW，独立文档，位置不重置，FIM 0.1。词表 32768，参数 1,762,000,986，估算 11,779,965,072 FLOPs/token。MFU 按模型估算与 312 TFLOP/s 计算，未精算 DSA 选键与访存。没有将 Plain、GQA-4 或小模型用于性能替代。
+- 从 `bash runs/ampere.sh a100 --plan --no-teacher` 解析正式 BASE。Native，32×2048，Q/KV 16/16，每头 128，DSA top-128、gap 4，Dense SwiGLU 5504，RoPE，Muon + AdamW，独立文档，位置不重置，FIM 0.1。词表 32768，参数 1,762,000,986，估算 11,779,965,072 FLOPs/token。MFU 按模型估算与 312 TFLOP/s 计算，未精算 DSA 选键与访存。没有将 Plain、GQA-4 或小模型用于性能替代。
 - 云上下载[魔搭 OmniData/LCCC](https://modelscope.cn/datasets/OmniData/LCCC) 的 `raw/LCCC-base-split.zip`。按官方拆分，逐对话换行拼接，以 val、test、train 优先级做归一化精确去重。训练 6,820,506 → 6,819,450，验证 20,000 → 19,996，测试 10,000 → 9,997。训练分片单独训练 BPE，seed 42。压缩包、分片和词表摘要见 [lccc.json](d32_metrics/lccc.json) 和 [checks.json](d32_metrics/checks.json)。这是中文对话预检快照，未完成近重复、正式多阶段数据治理或通用能力评估。云端数据在 `/hy-tmp/nanochat-check.98DGH8EX/d32-ce79/base`，词表在同级 `run/tokenizer`。
 - **仅供复现的候选**见 [d32_preflight.json](../runs/d32_preflight.json)。SDPA Auto，整段 torch DSA，micro 1 × 2048 × 累积 128，BF16，分块 4，Compile 和 CUDA Graph 关闭，保留预取。沿用正式 131072 步学习率计划，网格暂停只跑 1 或 2 步，验证间隔由 500 改成 1。原始基线使用 standard 和未分块 Muon。两项同时变更的整机预演只查容量。没有将二者合并计算提速。
 
@@ -103,7 +103,7 @@ export NANOCHAT_TRAIN_PYTHON="$(command -v python)"
 export TORCH_COMPILE_DISABLE=1 NANOCHAT_DTYPE=bfloat16
 D="$(mktemp -d)"
 export NANOCHAT_BASE_DIR="$D/run"
-bash runs/A100.sh --plan --no-teacher > "$D/plan.json"
+bash runs/ampere.sh a100 --plan --no-teacher > "$D/plan.json"
 python -m scripts.d32_lccc "$ARCHIVE" "$D/base"
 python -m scripts.tok_train --dataset-path="$D/base" --vocab-size=32768 --seed=42
 python -m scripts.d32_sdpa

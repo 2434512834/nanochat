@@ -1,8 +1,7 @@
-import sys,unittest,json,tempfile,copy
+import sys,unittest,tempfile,copy
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).parent))
 import text_control as c
-from types import SimpleNamespace
 import torch
 from nanochat.gpt import GPT,GPTConfig
 

@@ -46,7 +46,8 @@ from nanochat.supervised_loss import (
 )
 from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_flags
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology
-from nanochat.training_routes.decay import is_matrix_group
+from nanochat.training_routes.decay import is_matrix_group, scaled_lr
+from nanochat.training_routes.update_watch import watch_updates
 from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
@@ -557,6 +558,7 @@ if not resuming and args.load_optimizer and args.init_source == "base":
 from nanochat.training_routes.mtp import freeze_auxiliary_decoder
 freeze_auxiliary_decoder(orig_model, optimizer)
 optimizer.set_gradient_policy(args.max_grad_norm)
+watch_updates(optimizer)
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
 scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
@@ -566,7 +568,7 @@ if scaler is not None:
 # Override the initial learning rate as a fraction of the base learning rate
 if not resuming:
     for group in optimizer.param_groups:
-        group["lr"] = group["lr"] * args.init_lr_frac
+        group["lr"] = scaled_lr(group["lr"], args.init_lr_frac)
         group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
@@ -2040,7 +2042,7 @@ while True:
     lr_progress = step / args.num_iterations if args.num_iterations > 0 else committed_examples / lr_epoch_examples
     lrm = lr_multiplier(lr_progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
     muon_momentum = get_muon_momentum(step)
-    learning_rates = [peak * lrm for peak in peak_lrs]
+    learning_rates = [scaled_lr(peak, lrm) for peak in peak_lrs]
     for group, rate in zip(optimizer.param_groups, learning_rates, strict=True):
         group["lr"] = rate
         if group["kind"] == "muon":

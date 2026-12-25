@@ -3,13 +3,16 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import build_model
+from nanochat.readout import pooled_features
 from nanochat.training_routes.admission import SplitGuard, prompt_key, required_text
 from scripts.post_train import read_rows
 
@@ -43,39 +46,58 @@ def examples(row, kind):
 
 
 def _feature_inputs(tok, rows, kind, length):
-    from nanochat.stage_prefetch import Matrix
     for row in rows:
         if kind == "quality":
             tokens = tok.encode(required_text(row["text"], "text"))
             if not tokens or len(tokens) > length or type(row["label"]) not in (int, bool) or row["label"] not in (0, 1):
                 raise ValueError("Need a nonempty in-context document and binary quality label")
-            yield (row["label"], None), [Matrix([tokens])]
+            yield tokens, 0, len(tokens), row["label"]
             continue
         user = {"role": "user", "content": required_text(row["prompt"], "prompt")}
         for replies, label in examples(row, kind):
             if type(label) not in (bool, int) or label not in (0, 1):
                 raise ValueError("Expected binary reward")
-            starts, inputs = [], []
             for reply in replies:
                 ids, mask = tok.render_conversation({"messages": [user, {"role": "assistant", "content": reply}]})
-                starts.append(mask.index(1))
-                inputs.append(Matrix([ids]))
-            yield (label, starts), inputs
+                start = mask.index(1)
+                if len(ids) > length:
+                    raise ValueError("Reward context too long")
+                if not 0 < start < len(ids) - 1:
+                    raise ValueError("Empty reward response")
+                yield ids, start, len(ids) - 1, label
+
+
+def _serial_pairs(model, source):
+    from nanochat.stage_prefetch import Matrix, batches
+
+    # Keep both responses in one prefetch slot even with one sequence per
+    # forward. Only copy the pooled vectors back after both forwards.
+    plans = (((a[1], b[1]), (Matrix([a[0]]), Matrix([b[0]])))
+             for a, b in zip(source, source, strict=True))
+    differences = []
+    for (start_a, start_b), (a, b) in batches(plans, next(model.parameters()).device):
+        left, right = feature(model, a, start_a), feature(model, b, start_b)
+        differences.append((left - right).cpu())
+    if not differences:
+        raise ValueError("Expected at least one preference pair")
+    return torch.stack(differences), [1] * len(differences)
 
 
 @torch.no_grad()
-def features(model, tok, rows, kind):
-    from nanochat.stage_prefetch import batches
-    xs, ys = [], []
+def features(model, tok, rows, kind, *, batch_size=1):
     source = _feature_inputs(tok, rows, kind, model.config.sequence_len)
-    for (label, starts), inputs in batches(source, next(model.parameters()).device):
-        if starts is None:
-            xs.append(model(inputs[0], logits_mode="hidden")[0].float().mean(0).cpu())
-        else:
-            vectors = [feature(model, x, start).cpu() for x, start in zip(inputs, starts, strict=True)]
-            xs.append(vectors[0] - vectors[1] if kind == "pair" else vectors[0])
-        ys.append(label)
-    return torch.stack(xs), torch.tensor(ys, dtype=torch.float32)
+    serial_pair = kind == "pair" and type(batch_size) is int and batch_size == 1
+    if serial_pair:
+        x, labels = _serial_pairs(model, source)
+    else:
+        x, labels = pooled_features(model, source, batch_size=batch_size)
+    if kind == "pair" and not serial_pair:
+        # Pair only after concatenation. Odd batch sizes may split a pair.
+        x = x[::2] - x[1::2]
+        labels = labels[::2]
+    if kind == "pair" and not torch.isfinite(x).all():
+        raise ValueError("Nonfinite preference difference")
+    return x, torch.tensor(labels, dtype=torch.float32)
 
 
 def fit(train, valid, kind, epochs):
@@ -94,6 +116,8 @@ def fit(train, valid, kind, epochs):
     for epoch in range(epochs):
         opt.zero_grad()
         loss = F.binary_cross_entropy_with_logits(head(x).flatten(), y)
+        if not torch.isfinite(loss):
+            raise ValueError("Nonfinite reward training loss")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(head.parameters(), 1., error_if_nonfinite=True)
         opt.step()
@@ -104,20 +128,36 @@ def fit(train, valid, kind, epochs):
                 raise ValueError("Nonfinite validation loss")
             if best is None or val.item() < best["loss"]:
                 margin = logits * (2 * valid[1] - 1)
-                best = dict(epoch=epoch+1, loss=val.item(), accuracy=((margin.sign()+1)/2).mean().item(),
-                            weight=head.weight[0].clone(), bias=0. if head.bias is None else head.bias.item())
+                best = {"epoch": epoch+1, "loss": val.item(), "accuracy": ((margin.sign()+1)/2).mean().item(),
+                        "weight": head.weight[0].clone(), "bias": 0. if head.bias is None else head.bias.item()}
     best["training_examples"] = len(y)
     best["example_visits"] = len(y) * epochs
     best["fit_examples_per_second"] = len(y) * epochs / max(time.monotonic() - started, 1e-9)
     return best
 
 
-def load_head(path, source_id, device, kinds=("pair", "outcome")):
+def load_head(path, source_id, device, kinds=("pair", "outcome"), *, width=None):
     raw = Path(path).read_bytes()
     state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
-    if not source_id or state["source"] != source_id or state["kind"] not in kinds:
+    if (not source_id or not isinstance(state, dict) or state.get("source") != source_id
+            or state.get("kind") not in kinds):
         raise ValueError("Expected matching reward head and checkpoint")
-    return state, hashlib.sha256(raw).hexdigest(), state["weight"].to(device)
+    weight, bias = state.get("weight"), state.get("bias")
+    if (not isinstance(weight, torch.Tensor) or weight.layout != torch.strided
+            or weight.ndim != 1 or not weight.numel() or (width is not None and weight.numel() != width)
+            or weight.dtype != torch.float32 or not torch.isfinite(weight).all()
+            or type(bias) not in (float, int) or not abs(bias) <= torch.finfo(torch.float32).max):
+        raise ValueError("Invalid reward readout")
+    return state, hashlib.sha256(raw).hexdigest(), weight.to(device)
+
+
+def _save_head(path, result):
+    # A failed serialization must not occupy the final name or block a retry.
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / "head.pt"
+        with staged.open("xb") as f:
+            torch.save(result, f)
+        os.link(staged, path)
 
 
 def main():
@@ -128,6 +168,8 @@ def main():
     for key in ("train", "validation", "output"):
         p.add_argument("--" + key, required=True)
     p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--feature-batch-size", type=int, default=1,
+                   help="Maximum number of independent sequences per frozen model forward")
     p.add_argument("--device", default="cpu")
     a = p.parse_args()
     hashes = {}
@@ -140,12 +182,13 @@ def main():
     model, tok, meta = build_model(a.source_dir, a.source_step, torch.device(a.device), "eval")
     if not meta.get("checkpoint_id"):
         raise ValueError("Expected versioned source")
-    result = fit(features(model, tok, train, a.kind), features(model, tok, validation, a.kind), a.kind, a.epochs)
+    result = fit(features(model, tok, train, a.kind, batch_size=a.feature_batch_size),
+                 features(model, tok, validation, a.kind, batch_size=a.feature_batch_size), a.kind, a.epochs)
+    result["feature_batch_size"] = a.feature_batch_size
     print(json.dumps({k: v for k, v in result.items() if k != "weight"}))
     result.update(source=meta["checkpoint_id"], inputs=hashes, kind=a.kind,
                   prompts=[prompt_key(r["text" if a.kind == "quality" else "prompt"]).hex() for r in train+validation])
-    with open(a.output, "xb") as f:
-        torch.save(result, f)
+    _save_head(Path(a.output), result)
 
 
 if __name__ == "__main__":

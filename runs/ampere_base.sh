@@ -142,7 +142,7 @@ PY
         --full-sequence-backend=standard --window-pattern=L \
         --independent-documents --no-reset-document-positions \
         --model-type=dense --ngram-buckets=0 --no-mtp \
-        --fused-ce=on --loss-chunk-size="${LOSS_CHUNK_SIZE:-0}" --recompute=off \
+        --fused-ce="${FUSED_CE:-off}" --loss-chunk-size="${LOSS_CHUNK_SIZE:-0}" --recompute=off \
         --cuda-graph="$CUDA_GRAPH" --compile-projection=off --compile-rmsnorm=off \
         --grouped-gemm=off --moe-fusion=off --tune-gemm=off \
         --depth="$DEPTH" --max-seq-len="$MAX_SEQ_LEN" \

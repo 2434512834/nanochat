@@ -20,7 +20,7 @@ from nanochat.training_routes.context_extension import extension_config, apply_e
 from nanochat.training_routes.fim import FillMiddle, MARKERS
 from nanochat.training_routes.overlap import ValidationOverlap
 from nanochat.training_routes.exposure import Exposure
-from nanochat.training_routes.admission import SplitGuard, parse_training_row, rlvr_messages, questions
+from nanochat.training_routes.admission import SplitGuard, parse_training_json, parse_training_row, rlvr_messages, questions
 from nanochat.training_routes.disk_examples import DiskExamples
 from nanochat.training_routes.teachers import load_mixture
 
@@ -32,7 +32,7 @@ from nanochat.model_config import bind_model_config
 from nanochat.training_routes.stage_options import parse_routes, stage_settings
 from nanochat.training_routes.objectives import make_objective
 from nanochat.training_routes.sampling import prepare_datasets, draw
-from nanochat.training_routes.decay import decay_fraction
+from nanochat.training_routes.decay import check_stage_lr, decay_fraction
 from nanochat.training_routes.fairness import FairSampler, checked_weight_total
 from nanochat.training_routes.recompute import configure_memory
 
@@ -63,12 +63,14 @@ def load_examples(path, encode, *, storage=None):
 
 def sampling_schedule(path, names, steps):
     raw = path.read_bytes()
-    phases = json.loads(raw)
+    phases = parse_training_json(raw)
     if not isinstance(phases, list) or not phases:
         raise ValueError("Sampling schedule must contain at least one phase")
     result = {}
     previous = 0
     for phase in phases:
+        if not isinstance(phase, dict) or "start_step" not in phase or "weights" not in phase:
+            raise ValueError("Each sampling phase requires start_step and weights")
         start, weights = phase["start_step"], phase["weights"]
         if type(start) is not int or not previous < start <= steps or (not result and start != 1):
             raise ValueError("Sampling phases must start at step 1 and increase within the training run")
@@ -79,6 +81,17 @@ def sampling_schedule(path, names, steps):
         result[start] = (tuple(weights), values)
         previous = start
     return result, {"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def enable_exact_short_backward(model):
+    """Drop only a redundant STE when the whole input fits the DSA budget."""
+    from nanochat.attention.dsa import DeepSeekSparseAttention
+    layers = [block.attn for block in model.transformer.h]
+    if not layers or any(not isinstance(a, DeepSeekSparseAttention) or a.reuse
+                         or a.score_gap is not None or a.latent_projection for a in layers):
+        raise ValueError("Exact short backward requires independent DSA layers without score pruning or MLA")
+    for layer in layers:
+        layer.exact_short_backward = True
 
 
 def main(mode):
@@ -95,6 +108,8 @@ def main(mode):
                         help="publish at an update boundary after this many wall seconds (0 disables)")
     parser.add_argument("--resume-step", type=int, help="resume a committed update in output-dir")
     parser.add_argument("--accumulation-steps", type=int, default=1)
+    if mode == "cpt":
+        parser.add_argument("--min-supervised-tokens", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--pipeline-id", help=argparse.SUPPRESS)
     parser.add_argument("--max-seq-len", type=int)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -128,7 +143,15 @@ def main(mode):
     add_attention_backend_argument(parser, training=True)
     from nanochat.gpu_profiles import cli
     cli.add_gpu_model(parser)
+    if mode == "distill":
+        parser.add_argument("--dsa-exact-short-backward", action="store_true", default=argparse.SUPPRESS,
+                            help="Omit the DSA index surrogate when all keys fit top-k (single-device response CE)")
     args = parse_routes(parser, mode)
+    if getattr(args, "dsa_exact_short_backward", False) and (
+            args.parallel != "single" or args.teacher_dir or args.cuda_graph != "off"
+            or args.optimizer != "adamw" or args.continual_config):
+        parser.error("--dsa-exact-short-backward requires single-device AdamW response CE, "
+                     "--cuda-graph off and no continual objective")
     if mode == "distill" and (not 1 <= args.student_candidates <= 16 or
             (args.student_candidates > 1 and not args.on_policy_fraction)):
         parser.error("Use 1..16 student candidates, multiple candidates require on-policy distillation")
@@ -146,6 +169,9 @@ def main(mode):
         parser.error("This entry point requires a single process unless --parallel data is used")
     if args.steps < 1 or args.source_step < 0 or not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("steps and lr must be positive and source-step must be nonnegative")
+    target = getattr(args, "min_supervised_tokens", None)
+    if target is not None and target < 1:
+        parser.error("min-supervised-tokens must be positive")
     if args.save_every < 0 or args.accumulation_steps < 1:
         parser.error("save-every must be nonnegative and accumulation-steps must be positive")
     if not math.isfinite(args.save_every_seconds) or args.save_every_seconds < 0:
@@ -185,6 +211,17 @@ def main(mode):
 
 def train_stage(mode, parser, args, group, resources):
     from scripts.optimization_profile import stage_budget
+    warmup = max(1, math.ceil(args.steps * 0.05))
+
+    def step_lr(update):
+        factor = min(update / warmup, 1 - 0.9 * max(update - warmup, 0) / max(args.steps - warmup, 1))
+        if update > warmup and args.lr_decay != "linear":
+            factor = 0.1 + 0.9 * decay_fraction(args.lr_decay, (args.steps - update) / (args.steps - warmup))
+        return args.lr * factor
+
+    # The warmup increases monotonically, then all supported schedules decrease.
+    minimum_lr = min(step_lr(1), step_lr(args.steps))
+    check_stage_lr(args.lr, minimum_lr)
     budget_guard = stage_budget(args, group.size)
     load_split = partial(load_examples, storage=resources if args.example_storage == "disk" else None)
     torch.manual_seed(args.seed)
@@ -236,6 +273,8 @@ def train_stage(mode, parser, args, group, resources):
     reference, reference_meta = None, None
     extra_records = []
     capacity = model.config.sequence_len
+    if getattr(args, "dsa_exact_short_backward", False):
+        enable_exact_short_backward(model)
     configure_memory(model, args)
     if mode in ("distill", "cpt") and args.kd_loss == "topk" and not 1 <= args.teacher_top_k <= model.config.vocab_size:
         parser.error("teacher-top-k outside vocabulary")
@@ -276,7 +315,7 @@ def train_stage(mode, parser, args, group, resources):
     scorer = None
     if mode == "rlvr":
         from scripts.rlvr_train import rollout, backward_group, learned_score
-        from nanochat.rollout import specification, prompt, stream_groups
+        from nanochat.rollout import InvalidReward, specification, prompt, stream_groups
         from nanochat.training_routes.policy import choose_difficulty, policy_update
         advanced = (ep or args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
                     or args.normalize_tasks or args.length_mode != "sequence")
@@ -290,10 +329,21 @@ def train_stage(mode, parser, args, group, resources):
         from scripts.reward_train import load_head
 
         kinds = ("outcome", "process") if mode == "rlvr" else ("pair", "outcome")
-        head, head_hash, ranking_weight = load_head(reward_path, source["checkpoint_id"], device, kinds)
+        load_error = None
+        try:
+            head, head_hash, ranking_weight = load_head(
+                reward_path, source["checkpoint_id"], device, kinds, width=reference.config.n_embd)
+            reward_prompts = set(head["prompts"])
+        except Exception as exc:
+            # A rank-local deserialization error must reach the same collective as a bad score.
+            if group.size == 1:
+                raise
+            load_error = f"{type(exc).__name__}: {exc}"
+        if group.size > 1:
+            from nanochat.dataloader import raise_if_distributed_loader_error
+            raise_if_distributed_loader_error(load_error, "Invalid reward head")
         if mode == "rlvr":
             scorer = partial(learned_score, tokenizer, reference, head=head, weight=ranking_weight)
-        reward_prompts = set(head["prompts"])
 
     if mode == "cpt":
         from nanochat.training_routes.context_extension import CorpusWindows
@@ -353,6 +403,8 @@ def train_stage(mode, parser, args, group, resources):
     from nanochat.training_routes.continual import create
     continual = create(args.continual_config, model, tokenizer, mode, source, resume_meta,
                        guard.held_out if guard else None)
+    if continual:
+        check_stage_lr(args.lr, minimum_lr * continual.decay**continual.retries)
     train, train_identity = load_split(args.train, encode)
     inputs = {"train": train_identity, "validation": val_identity}
     datasets = {"train": train}
@@ -608,6 +660,16 @@ def train_stage(mode, parser, args, group, resources):
             state["rlvr_kl_coef"] = beta
         if exposure is not None:
             summary = exposure.summary(group)
+            target = getattr(args, "min_supervised_tokens", None)
+            if target is not None:
+                actual = summary["supervised_tokens"]
+                if update == args.steps and actual < target:
+                    raise ValueError(f"CPT supervision below budget: {actual} < {target}")
+                metadata["stage_training"]["budget"] = dict(
+                    planned_tokens=target, consumed_tokens=summary["input_tokens"],
+                    supervised_tokens=actual, masked_tokens=summary["input_tokens"] - actual,
+                    successful_updates=update, effective_batch_tokens=actual / update,
+                )
             if update == args.steps and extend and not summary["full_length_sequences"]:
                 raise ValueError("No full-length sequence trained during context extension")
             metadata["stage_training"]["exposure"] = summary
@@ -633,7 +695,6 @@ def train_stage(mode, parser, args, group, resources):
             model.train()
             last_saved_step = completed
             last_saved_at = time.monotonic()
-            warmup = max(1, math.ceil(args.steps * 0.05))
             for update in range(completed + 1, args.steps + 1):
                 step = update - 1
                 stopping, budget_stopped = stop_flags(
@@ -646,10 +707,7 @@ def train_stage(mode, parser, args, group, resources):
                         publish(step, None)
                     print(json.dumps({"interrupted_at" if stopping else "budget_stopped_at": step}), flush=True)
                     raise SystemExit(130)
-                factor = min(update / warmup, 1 - 0.9 * max(update - warmup, 0) / max(args.steps - warmup, 1))
-                if update > warmup and args.lr_decay != "linear":
-                    factor = 0.1 + 0.9 * decay_fraction(args.lr_decay, (args.steps - update) / (args.steps - warmup))
-                optimizer.param_groups[0]["lr"] = args.lr * factor
+                optimizer.param_groups[0]["lr"] = step_lr(update)
                 optimizer.zero_grad(set_to_none=True)
                 sampled_splits.clear()
                 if fair:
@@ -681,14 +739,21 @@ def train_stage(mode, parser, args, group, resources):
                 elif mode == "rlvr":
                     active = hits = 0
                     collect = partial(rollout, model, tokenizer, limit=limit, args=args, scorer=scorer)
-                    for batch, correct in stream_groups(examples, collect, rng, args.prefetch_groups):
-                        hits += correct
-                        if adaptive:
-                            observed.append(correct / args.group_size)
-                        if any(adv for _, adv in batch):
-                            active += 1
-                            backward_group(model, batch, device, 1 / (group.size * len(examples)))
-                    active, hits = group.totals((active, hits))
+                    invalid = False
+                    try:
+                        for batch, correct in stream_groups(examples, collect, rng, args.prefetch_groups):
+                            hits += correct
+                            if adaptive:
+                                observed.append(correct / args.group_size)
+                            if any(adv for _, adv in batch):
+                                active += 1
+                                backward_group(model, batch, device, 1 / (group.size * len(examples)))
+                    except InvalidReward:
+                        invalid = True
+                    active, hits, invalid = group.totals((active, hits, invalid))
+                    if invalid:
+                        optimizer.zero_grad(set_to_none=True)
+                        raise ValueError("Invalid reward on at least one rank")
                     if not active:
                         raise ValueError("No reward variation, refusing a zero-signal RLVR update")
                     if group.size > 1:

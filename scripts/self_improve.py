@@ -15,6 +15,8 @@ from scripts.training_cycle import publish
 
 def source_id(source):
     info = _verify_candidate_checkpoint(Path(source["dir"]), source["step"], purpose="model")
+    from nanochat.model_eligibility import require_eligible
+    require_eligible(info)
     return dict(source, checkpoint_id=info["checkpoint_id"])
 
 

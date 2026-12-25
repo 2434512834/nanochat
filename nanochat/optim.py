@@ -168,6 +168,16 @@ def muon_step_fused(
 
     if error := _ns_steps_error(ns_steps):
         raise ValueError(error)
+    X = _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows)
+    X = _polar_iterations(X, ns_steps)
+    # Cast back to the param dtype (MPS errors on the mixed-dtype ops below when X is bf16)
+    g = X.reshape_as(stacked_params).to(stacked_params.dtype)
+
+    g = _scale_muon(g, second_momentum_buffer, beta2_t, red_dim)
+    _apply_muon(g, stacked_params, lr_t, wd_t)
+
+
+def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows, *, reuse_work=False):
     # Nesterov momentum
     momentum = momentum_t.to(stacked_grads.dtype)
     momentum_buffer.lerp_(stacked_grads, _lerp_weight(momentum_buffer, 1 - momentum))
@@ -177,32 +187,48 @@ def muon_step_fused(
     X = g.bfloat16() if use_bf16 else g
 
     # MuonEq row equilibration: rescale each row to the mean row norm so the spectrum entering orthogonalization is better conditioned
-    target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
-    row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    X = X * (target / row_norm).to(X.dtype)
+    if reuse_work:
+        # X has already rounded to BF16. The private FP32 stack can hold
+        # exactly that rounded input for both norms, without another cast buffer.
+        g.copy_(X)
+        target = g.norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
+        row_norm = g.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        X.mul_((target / row_norm).to(X.dtype))
+    else:
+        target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
+        row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        X = X * (target / row_norm).to(X.dtype)
 
     # Polar Express orthogonalization: replace each update with the nearest orthogonal matrix
     if block_rows:
         X = X.reshape(-1, block_rows, X.size(-1))
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
+    denominator = X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6
+    return X.div_(denominator) if reuse_work else X / denominator
+
+
+def _polar_iterations(X, ns_steps, *, fused=False):
     coeffs = polar_express_coeffs_8 if ns_steps == 8 else polar_express_coeffs[:ns_steps]
     if X.size(-2) > X.size(-1): # Tall matrix
         for a, b, c in coeffs:
             A = X.mT @ X
             B = b * A + c * (A @ A)
-            X = a * X + X @ B
+            X = torch.baddbmm(X, X, B, beta=a) if fused else a * X + X @ B
     else: # Wide matrix (original math)
         for a, b, c in coeffs:
             A = X @ X.mT
             B = b * A + c * (A @ A)
-            X = a * X + B @ X
-    # Cast back to the param dtype (MPS errors on the mixed-dtype ops below when X is bf16)
-    g = X.reshape_as(stacked_params).to(stacked_params.dtype)
+            X = torch.baddbmm(X, B, X, beta=a) if fused else a * X + B @ X
+    return X
 
+
+def _scale_muon(g, second_momentum_buffer, beta2_t, red_dim, *, reuse_work=False):
     # Muon+ renormalization: snap Frobenius norm to sqrt(min(m, n))
     target_norm = min(g.size(-2), g.size(-1)) ** 0.5
     current_norm = g.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
-    g = g * (target_norm / current_norm).to(g.dtype)
+    factor = (target_norm / current_norm).to(g.dtype)
+    # Only the staged update owns a disposable stack. Its original polar
+    # output is dead after normalization. Keep all reduction shapes unchanged.
+    g = g.mul_(factor) if reuse_work else g * factor
 
     # Variance reduction
     beta2 = beta2_t.to(g.dtype)
@@ -216,13 +242,77 @@ def muon_step_fused(
     scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
     v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt()
     final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
-    g = g * final_scale.to(g.dtype)
+    return g * final_scale.to(g.dtype)
 
+
+def _apply_muon(g, stacked_params, lr_t, wd_t):
     # Cautious weight decay + parameter update
     lr = lr_t.to(g.dtype)
     wd = wd_t.to(g.dtype)
     mask = (g * stacked_params) >= 0
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+
+
+@torch.compile(dynamic=None)
+def _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16, chunked=False):
+    reuse = not torch.compiler.is_compiling() and chunked and use_bf16
+    work.copy_(_prepare_muon(work, momentum, momentum_t, use_bf16, block_rows, reuse_work=reuse).view_as(work))
+
+
+@torch.compile(dynamic=None)
+def _scale_fp32(work, variance, beta2_t, red_dim, chunked=False):
+    reuse = not torch.compiler.is_compiling() and chunked
+    work.copy_(_scale_muon(work, variance, beta2_t, red_dim, reuse_work=reuse))
+
+
+# Specializing on each tail length can exhaust the compilation cache and
+# mix eager and compiled arithmetic within one step. Only GEMMs and the
+# pointwise parameter update see a variable batch dimension.
+@torch.compile(dynamic=True)
+def _polar_batched(x, ns_steps):
+    # Fuse the residual addition into GEMM to avoid a rounded a*x temporary.
+    return _polar_iterations(x, ns_steps, fused=x.dtype == torch.float32)
+
+
+_apply_fp32 = torch.compile(_apply_muon, dynamic=True)
+
+
+def _staged_fp32_update(work, params, momentum, variance, momentum_t, lr_t, wd_t, beta2_t,
+                         ns_steps, red_dim, block_rows, limit, use_bf16):
+    """Keep CUDA reduction shapes identical to the full FP32 reference.
+
+    work is the private, clipped gradient stack. Reuse it between passes so
+    neither the polar iterates nor the parameter stack need full-group storage.
+    """
+    if error := _ns_steps_error(ns_steps):
+        raise ValueError(error)
+    _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16, limit < len(params))
+    # Highly rectangular projections can switch CUDA batched GEMM algorithms
+    # with batch size, even when the input norms are identical. Preserve the
+    # reference batch for their polar iteration. Parameter stacking stays
+    # bounded by limit, including for these groups.
+    rows, cols = block_rows or work.size(-2), work.size(-1)
+    polar_limit = len(work) if max(rows, cols) >= 8 * min(rows, cols) else limit
+    for part in work.split(polar_limit):
+        x = part.view(-1, block_rows, work.size(-1)) if block_rows else part
+        # Preserve batched GEMM for a singleton tail, without duplicating state.
+        padded = x.size(0) == 1 and work.size(0) > 1
+        # BF16 normalization results are exactly representable in FP32 work.
+        # A view carries guards on the full gradient stack (_base), while a
+        # padded tail has no base. Detach the no-grad operand without copying
+        # so the compiled polynomial specializes only on its actual input.
+        operand = x.bfloat16() if use_bf16 else x.detach()
+        result = _polar_batched(torch.cat((operand, operand)) if padded else operand, ns_steps)
+        x.copy_(result[:len(x)])
+        del result, operand
+
+    _scale_fp32(work, variance, beta2_t, red_dim, limit < len(params))
+    for start in range(0, len(params), limit):
+        part = slice(start, start + limit)
+        stacked = torch.stack(params[part])
+        _apply_fp32(work[part].detach(), stacked, lr_t, wd_t)
+        work[part].copy_(stacked)
+        del stacked
 
 # -----------------------------------------------------------------------------
 
@@ -412,12 +502,13 @@ class MuonAdamW(torch.optim.Optimizer):
                 if kind == "muon":
                     lr = self._muon_effective_lr(lr, first.shape)
                 limit = min(torch.finfo(torch.float32).max, torch.finfo(dtype).max)
-                if not (0 <= lr <= limit and 0 <= decay <= limit and lr * decay < 1):
+                if not ((lr == 0 or torch.finfo(dtype).tiny <= lr <= limit)
+                        and 0 <= decay <= limit and lr * decay < 1):
                     raise ValueError
             except (KeyError, TypeError, ValueError, OverflowError):
                 local_error = local_error or (
                     f"Optimizer group {index} ({kind}) has an invalid learning rate or weight decay "
-                    f"for {dtype}; both must be finite and nonnegative, with effective lr * decay < 1"
+                    f"for {dtype}; use zero or a normal positive learning rate and effective lr * decay < 1"
                 )
             local_error = local_error or _coefficient_error(group)
             for p in params:
@@ -787,6 +878,20 @@ class MuonAdamW(torch.optim.Optimizer):
             self._muon_beta2_t.fill_(group["beta2"])
             self._muon_lr_t.fill_(self._muon_effective_lr(group["lr"], shape))
             self._muon_wd_t.fill_(group["weight_decay"])
+            use_bf16 = group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16)
+            # Full and chunked FP32 must use identical reduction and fusion
+            # boundaries. Distributed and expert-local updates retain the fused path.
+            fp32_cuda = (device.type == "cuda" and dtype == torch.float32
+                         and info["stacked_grads"] is None
+                         and not group.get("expert_local"))
+            if fp32_cuda:
+                _staged_fp32_update(
+                    grad_chunk, params, state["momentum_buffer"], state["second_momentum_buffer"],
+                    self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
+                    group["ns_steps"], red_dim, group.get("block_rows", 0), self.muon_update_chunk or num_owned, use_bf16,
+                )
+                gather_list.append(dict(future=None, stacked_params=grad_chunk, params=params))
+                return
             muon_step = muon_step_fused
             if device.type == "cpu":
                 muon_step = getattr(muon_step, "__wrapped__", muon_step)
@@ -812,7 +917,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     work_grad, stacked_owned, momentum, variance,
                     self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
                     group["ns_steps"], red_dim,
-                    group.get("use_bf16", COMPUTE_DTYPE == torch.bfloat16),
+                    use_bf16,
                     group.get("block_rows", 0),
                 )
                 if pad:

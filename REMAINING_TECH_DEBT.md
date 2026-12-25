@@ -5,13 +5,13 @@
 | 编号 | 位置与现象 | 分级 | 保留理由与下一项验证 |
 |---|---|---|---|
 | T1 | `nanochat/rollout/__init__.py` 的 episode 首轮预算分支读 seq | P2 | 合法 CLI 的预算由 `training_routes/policy.py` 限制，耗尽时通常已有上一轮结果。直接传入负预算或无效上限仍需独立定义契约。增加无效首轮输入和合法末轮耗尽测试后再决定如何拒绝。 |
-| T2 | `scripts/base_train.py` 直接导入 3 个 FLA 运算，`muon_gdn_ab.py` 动态执行更新函数源码 | P2 | 前者检查可执行符号，后者用 exec 生成带探针的函数。find_spec 或删除 Tensor 名称都不能替代原行为。需独立隔离实验入口，并验证找不到内核时明确报错。 |
+| T2 | scripts/base_train.py 的三个 FLA 导入 | P2 | 保留可执行符号检查。失效的源码插桩已移除，见 [清理记录](docs/final_cleanup/deleted_code.md)。 |
 | T3 | `scripts/bench_attention_ab.py`、`bench_attention_optimized.py`、`bench_budget_graph_live.py`、`probe_mqa_layout.py` | P2 | 闭包引用随后被释放的图、优化器、输出和静态张量。需先测回放顺序、峰值显存和释放后生命周期，再重写闭包。默认参数捕获可能延长张量寿命。 |
 | T4 | `nanochat/gpt.py` 的注意力类、`stage_prefetch.Supervised`、`tokenizer.TOKENIZER_BYTES_FILENAME` | P2 | 仍有测试、SFT 和迁移入口经旧路径取符号。可为旧路径增加显式兼容性测试，再单独讨论公开接口。 |
 | T5 | `data/data_auditor/audit.py` 的 RULES、`nanochat/rollout/__init__.py` 的 transition | P3 | 模块级导出可能服务外部使用者。先界定公开调用面。历史 `docs/audit_20261215/probe.py` 中的 os 属于存档，保留原证据。 |
 | T6 | `scripts/fp8_numerics.py` 和 `optimization_preflight_worker.py` 的报告写入 | P3 | 两段写入相同，但其他报告的覆盖权限、fsync、编码、唯一临时文件要求不同。独立工作进程不应因共用几行代码而加载另一条 CLI。后续先建立并发发布和异常清理测试。 |
 | T7 | 多个 `scripts/qwen4_*.py` 文件摘要、`scripts/sft_admission.py` 和数据质量工具 | P2 | 独立解释器、块大小、缺失文件语义和校验范围不同。合并前用空文件、跨块、文件变化和缺失输入验证字节身份。 |
-| T8 | `muon_local_ab.py`、`muon_gdn_ab.py` 数据准备和性能实验的 step | P3 | 历史实验有固定路径、源码插桩与不同评价指标。先明确独立复现实验所需的版本，再抽取数据读取。 |
+| T8 | 历史 Muon 脚本 | 已处理 | 保留原始数据。新验证使用 scripts.muon_pair 和 scripts.muon_d32_audit。 |
 | T9 | 停止信号、模拟 tokenizer、Engine 采样与缓存测试替身 | P3 | 有重复的最小夹具。共享状态可能导致测试顺序依赖，保留独立夹具。 `test_eval_buckets.py` 异常后的 yield 使函数具有生成器语义，删除会改变故障发生时机。 |
 | T10 | `data/data_auditor/tests/test_audit.py` 与 `docs/audit_20261215/test_audit.py` | P3 | 默认导入模式同名冲突，分别执行。全局切换 pytest 导入模式会影响从其他测试文件导入的夹具。 |
 | T11 | 数据 requirements 与主项目可选组、psutil、PyYAML、Jinja2 | P3 | 见 [依赖核查](DEPENDENCY_AUDIT.md)。按安装配置逐一验证最小环境，避免把传递依赖误判为稳定的直接依赖。 |

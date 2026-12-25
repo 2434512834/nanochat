@@ -9,6 +9,7 @@ from pathlib import Path
 from filelock import FileLock
 
 from .capabilities import CATALOG, LOWER, decide, digest, number
+from .training_text import training_texts
 
 REQUIRED = {name for group in CATALOG.values() for name in group} - {"agent"} | {"terminal_bench"}
 
@@ -42,9 +43,26 @@ def hashes(values):
     return set(values)
 
 
+def _row_keys(row):
+    from nanochat.training_routes.admission import prompt_key
+    for text in training_texts(row):
+        yield prompt_key(text).hex()
+
+
+def _jsonl_keys(path):
+    from nanochat.training_routes.admission import parse_training_row
+    with path.open("rb") as stream:
+        for number, raw in enumerate(stream, 1):
+            if raw.strip():
+                try:
+                    yield from _row_keys(parse_training_row(raw.decode("utf8")))
+                except ValueError as exc:
+                    raise ValueError(f"{path}:{number}: {exc}") from exc
+
+
 def training_hashes(stages, cases, repair, continual):
     """Include validation, replay and repair, since all can affect model selection."""
-    from nanochat.training_routes.admission import parse_training_row, questions
+    from nanochat.training_routes.admission import questions
     from nanochat.training_routes.pipeline_audit import stage_sources
     paths = {Path(path) for stage in stages for _, path, _ in stage_sources(stage)}
     if repair:
@@ -54,47 +72,33 @@ def training_hashes(stages, cases, repair, continual):
         paths.update(path for cfg in continual for _, _, path in files(cfg))
     used = {key.hex() for case in cases for key in questions(case["messages"])}
     for path in paths:
-        with path.open(encoding="utf8") as stream:
-            for line in stream:
-                if line.strip():
-                    row = parse_training_row(line)
-                    value = row.get("messages") or row.get("prompt") or row.get("text")
-                    used.update(k.hex() for k in questions(value))
+        used.update(_jsonl_keys(path))
     return sorted(used)
 
 
 def inventory_keys(paths):
-    from nanochat.training_routes.admission import parse_training_row, questions
     import pyarrow.parquet as pq
-
-    def records(path):
-        if path.suffix == ".jsonl":
-            with path.open(encoding="utf8") as stream:
-                for line in stream:
-                    if line.strip():
-                        yield parse_training_row(line)
-        else:
-            with pq.ParquetFile(path) as file:
-                cols = [k for k in ("text", "messages", "prompt", "turns") if k in file.schema_arrow.names]
-                if not cols:
-                    raise ValueError(f"No text or prompt columns in {path}")
-                for batch in file.iter_batches(batch_size=256, columns=cols):
-                    yield from batch.to_pylist()
 
     for source in paths:
         files = sorted(source.rglob("*.parquet")) if source.is_dir() else [source]
         if not files:
             raise ValueError(f"No Parquet shards in {source}")
         for path in files:
-            for row in records(path):
-                values = [row[k] for k in ("messages","prompt","text") if row.get(k)]
-                if row.get("turns"):
-                    values.extend(row["turns"][::2])
-                if not values:
-                    raise ValueError(f"Empty training sample in {path}")
-                for value in values:
-                    for key in questions(value):
-                        yield key.hex()
+            if path.suffix == ".jsonl":
+                yield from _jsonl_keys(path)
+                continue
+            with pq.ParquetFile(path) as file:
+                cols = [k for k in ("text", "messages", "prompt", "turns") if k in file.schema_arrow.names]
+                if not cols:
+                    raise ValueError(f"No text or prompt columns in {path}")
+                number = 0
+                for batch in file.iter_batches(batch_size=256, columns=cols):
+                    for row in batch.to_pylist():
+                        number += 1
+                        try:
+                            yield from _row_keys(row)
+                        except ValueError as exc:
+                            raise ValueError(f"{path}:{number}: {exc}") from exc
 
 
 def check_inventory(path, *, samples=()):

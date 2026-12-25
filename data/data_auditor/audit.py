@@ -25,7 +25,7 @@ from .data_reader.loader import SUPPORTED_FORMATS, SourcePathConflict, iter_reco
 from .data_reader.normalizer import normalize_record, validate_normalizer_config
 from .data_reader.schemas import NormalizedSample, RuleFinding
 from .rules import Rule
-from .rules.registry import RULES, RULE_IDS, rules_for_source
+from .rules.registry import RULE_IDS, rules_for_source
 
 
 AUDITOR_DIR = Path(__file__).resolve().parent

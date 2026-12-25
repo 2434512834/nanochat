@@ -40,10 +40,30 @@ def test_bad_last_chunk_prevents_all_updates():
     not torch.cuda.is_available(), reason="needs CUDA"))])
 @pytest.mark.parametrize("matched", [False, True], ids=["trajectory", "matched"])
 def test_chunked_fp32_update_and_reload(device, matched):
+    if device != "cpu":
+        return _compare_trajectories(device, matched, "float32", 2)
+    # Even two unchunked CPU runs can drift with parallel reductions. Isolate
+    # chunking from thread scheduling without changing the FP32 tolerances.
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        _compare_trajectories(device, matched, "float32", 2)
+    finally:
+        torch.set_num_threads(threads)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
+                    reason="requires CUDA BF16")
+@pytest.mark.parametrize("matched", [False, True], ids=["trajectory", "matched"])
+def test_chunked_bf16_update_and_reload(matched):
+    _compare_trajectories("cuda", matched, "bfloat16", 4)
+
+
+def _compare_trajectories(device, matched, dtype, chunk_size):
     torch.manual_seed(42)
     model = GPT(GPTConfig(n_layer=3, n_embd=64, n_head=4, n_kv_head=4, sequence_len=32,
                           dsa_top_k=8, ffn_activation="swiglu", vocab_size=128,
-                          compute_dtype="float32")).to(device)
+                          compute_dtype=dtype)).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
     models = [model, copy.deepcopy(model)]
@@ -60,7 +80,7 @@ def test_chunked_fp32_update_and_reload(device, matched):
         y[:, 15] = -1
         docs = torch.arange(32, device=device).expand_as(x) // 16
         runs = []
-        for chunk, m, opt in zip((0, 2), models, optimizers):
+        for chunk, m, opt in zip((0, chunk_size), models, optimizers):
             opt.muon_update_chunk = chunk
             opt.set_gradient_policy(.1)
             opt.zero_grad(set_to_none=True)
@@ -88,3 +108,19 @@ def test_chunked_fp32_update_and_reload(device, matched):
             saved = copy.deepcopy(optimizers[1].state_dict())
             optimizers[1] = models[1].setup_optimizer()
             optimizers[1].load_state_dict(saved, require_initialized=True)
+
+
+def test_update_report_includes_backout_and_rejects_broadcast(monkeypatch, capsys):
+    import json
+    from scripts import d32_numeric
+
+    states = {i: {"backout_lambda": torch.tensor([0.25 * i]), "matrix": torch.eye(2) * i,
+                  "counter": torch.tensor(i)} for i in (1, 2)}
+    monkeypatch.setattr(d32_numeric, "weights", lambda root, step: states[step])
+    d32_numeric.updates(None)
+    report = json.loads(capsys.readouterr().out)
+    assert report["non_matrix_update_l2"] == {"backout_lambda": 0.25}
+    assert report["update_l2"]["matrix"] == pytest.approx(2 ** 0.5)
+    states[2]["backout_lambda"] = torch.zeros(2)
+    with pytest.raises(ValueError, match="backout_lambda"):
+        d32_numeric.updates(None)

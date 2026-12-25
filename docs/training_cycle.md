@@ -26,10 +26,10 @@ MTP 复用最后一个 FFN、词嵌入和输出投影，训练时使用前一位
 
 ## 对照残差门和前馈层
 
-`A800.sh`、`A100.sh`、`3090.sh`、`4060_full.sh` 共用单卡入口。`4060.sh ablation` 也转发到该入口。旧版 `4060.sh` 无参数时仍运行 LCCC 流程。各入口都保留原有训练规模。建议先查看参数量和预算。
+`ampere.sh a800`、`ampere.sh a100`、`3090.sh`、`4060_full.sh` 共用单卡入口。`4060.sh ablation` 也转发到该入口。旧版 `4060.sh` 无参数时仍运行 LCCC 流程。各入口都保留原有训练规模。建议先查看参数量和预算。
 
 ```bash
-bash runs/A800.sh ablation runs/gate_ablation.json --output outputs/gates --estimate
+bash runs/ampere.sh a800 ablation runs/gate_ablation.json --output outputs/gates --estimate
 ```
 
 执行前准备 `data/base/{train,val}` 和 `NANOCHAT_BASE_DIR` 下的分词器。预估默认按 32768 词表计算，可在配方顶层填入实际 `vocab_size`。用 `--execute` 代替 `--estimate` 才会创建实验目录。中断后用相同配置和目录执行 `--resume-grid`。可以附加 `--chunk-steps N` 在未完成的试验内分段运行。
@@ -51,7 +51,7 @@ bash runs/A800.sh ablation runs/gate_ablation.json --output outputs/gates --esti
 ```
 
 ```bash
-bash runs/A800.sh --plan --stage-promotion promotion.json --no-teacher
+bash runs/ampere.sh a800 --plan --stage-promotion promotion.json --no-teacher
 ```
 
 上例显式省略可选的教师蒸馏。需要蒸馏时保留默认教师包或指定 `--qwen4-teacher PACK`。只填写计划中实际存在的阶段，RTX 的 GQA 计划应去掉 `indexer`。MID 展开为多段 `cpt`，每段各自检查验证损失的末值减初值。显式 `context` 阶段支持同一指标。

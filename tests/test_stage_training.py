@@ -81,8 +81,11 @@ def test_curriculum_changes_weights_at_configured_step(tmp_path):
         sampling_schedule(path, {"train", "hard"}, 3)
 
 
-@pytest.mark.parametrize("storage,sampler", [("memory", "uniform"), ("disk", "uniform"), ("disk", "fair")])
-def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage, sampler):
+@pytest.mark.parametrize("storage,sampler,budget", [
+    ("memory", "uniform", False), ("disk", "uniform", False), ("disk", "fair", False),
+    ("memory", "uniform", True),
+])
+def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage, sampler, budget):
     from scripts import stage_train
     from nanochat.checkpoint_manager import find_last_step
 
@@ -100,6 +103,13 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
             "--train", str(train), "--validation", str(val), "--steps", "3",
             "--accumulation-steps", "2", "--device", "cpu", "--example-storage", storage, "--sampler", sampler]
     uninterrupted = tmp_path / "uninterrupted"
+    if budget:
+        rejected = tmp_path / "rejected"
+        monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(rejected), "--min-supervised-tokens", "100"])
+        with pytest.raises(ValueError, match="below budget"):
+            stage_train.main("cpt")
+        assert not list(rejected.glob("meta_000003.json"))
+        argv.extend(["--min-supervised-tokens", "6", "--audit-domain-supervision"])
     resumed = tmp_path / "resumed"
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(uninterrupted)])
     monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "0")
@@ -159,8 +169,14 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     train.write_bytes(original)
     stage_train.main("cpt")
 
-    expected, _, _ = build_model(uninterrupted, 3, torch.device("cpu"), "eval")
-    actual, _, _ = build_model(resumed, 3, torch.device("cpu"), "eval")
+    expected, _, reference = build_model(uninterrupted, 3, torch.device("cpu"), "eval")
+    actual, _, restored = build_model(resumed, 3, torch.device("cpu"), "eval")
+    if budget:
+        counts = restored["stage_training"]["budget"]
+        assert counts == reference["stage_training"]["budget"]
+        assert counts["successful_updates"] == 3
+        assert counts["supervised_tokens"] == restored["stage_training"]["exposure"]["corpus/train/supervised_tokens"]
+        assert counts["supervised_tokens"] >= counts["planned_tokens"] == 6
     assert all(torch.equal(actual.state_dict()[key], value) for key, value in expected.state_dict().items())
 
 

@@ -1044,7 +1044,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             reject_sample(ref, "overlong_tokens", f"{len(tokens)} > {max_document_tokens}")
             return False
         for token in tokens:
-            if (not isinstance(token, numbers.Integral) or isinstance(token, bool)
+            # Native tokenizer IDs are plain ints. Retain the full integral
+            # contract for external tokenizers, including rejection of bool.
+            if ((type(token) is not int and (isinstance(token, bool) or not isinstance(token, numbers.Integral)))
                     or token < 0 or (vocab_size is not None and token >= vocab_size)):
                 reject_sample(ref, "invalid_token_sequence", "Token ID is outside the tokenizer vocabulary")
                 return False
@@ -1178,12 +1180,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
     use_cuda = torch.device(device).type == "cuda"
-    row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
+    row_buffer = torch.empty((B, row_capacity), dtype=torch.long)
     real_token_buffer = torch.empty((B, row_capacity), dtype=torch.bool)
     document_buffer = (
         torch.empty((B, row_capacity), dtype=torch.int32, pin_memory=use_cuda)
         if independent_documents else None
     )
+    # CPU-only views share the preallocated storage. Write token lists directly
+    # instead of allocating and copying a temporary tensor for every document.
+    token_rows = row_buffer.numpy()
+    document_rows = document_buffer.numpy() if independent_documents else None
     cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda) # staging area (CPU)
     gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device) # on-device buffer
     cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
@@ -1247,7 +1253,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         batch_read_refs = [] if track_packed_refs and _track_state else None
         overlap_spans = []
         batch_metrics.update(long_body_tokens=0, overlap_tokens=0)
-        real_token_buffer.zero_()
         for row_idx in range(B):
             pos = 0
             document_index = 0
@@ -1255,9 +1260,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 remaining = row_capacity - pos
                 if (empty_rank or (source_exhausted and not doc_buffer)
                         or (lossless and remaining < 2)):
-                    row_buffer[row_idx, pos:] = bos_token
-                    if document_buffer is not None:
-                        document_buffer[row_idx, pos:] = -1
                     break
                 # Ensure buffer has documents
                 while len(doc_buffer) < buffer_size and not source_exhausted:
@@ -1287,15 +1289,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         if doc_len <= remaining and doc_len > best_len:
                             best_idx = i
                             best_len = doc_len
-                            if fair:
-                                break  # oldest fitting document
+                            if fair or doc_len == remaining:
+                                break  # oldest fit, or first maximal fit
                     if best_idx < 0 and not lossless:
                         best_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                 if best_idx < 0:
                     # No complete document fits. Keep the buffer for the next row.
-                    row_buffer[row_idx, pos:] = bos_token
-                    if document_buffer is not None:
-                        document_buffer[row_idx, pos:] = -1
                     break
                 doc = doc_buffer[best_idx]
                 ref = doc_refs[best_idx] if _track_state else None
@@ -1385,12 +1384,18 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     if overlap:
                         packed_entry.update(overlap_tokens=overlap, document_offset=offset - overlap)
                     packed_refs.append(packed_entry)
-                row_buffer[row_idx, pos:end] = torch.tensor(doc, dtype=torch.long)
-                real_token_buffer[row_idx, pos:end] = True
+                token_rows[row_idx, pos:end] = doc
                 if independent_documents:
-                    document_buffer[row_idx, pos:end] = document_index
+                    document_rows[row_idx, pos:end] = document_index
                     document_index += 1
                 pos = end
+            # Real tokens always form a contiguous prefix, even on an empty rank.
+            real_token_buffer[row_idx, :pos] = True
+            if pos < row_capacity:
+                real_token_buffer[row_idx, pos:] = False
+                token_rows[row_idx, pos:] = bos_token
+                if independent_documents:
+                    document_rows[row_idx, pos:] = -1
 
         if source_exhausted and not batch_metrics["documents_packed"] and not empty_rank:
             return
@@ -1402,17 +1407,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         cpu_targets.copy_(row_buffer[:, 1:])
         for row, start, stop in overlap_spans:
             cpu_targets[row, start:stop] = -1
-        cpu_targets.masked_fill_(
-            ~(real_token_buffer[:, :-1] & real_token_buffer[:, 1:]), -1,
-        )
+        real_targets = real_token_buffer[:, 1:]
+        synthetic_targets = ~real_targets
+        cpu_targets.masked_fill_(synthetic_targets, -1)
         boundary_count = 0
         if independent_documents:
             # A target at a boundary predicts the next document's BOS from
             # the previous document. It is not a valid independent-doc target.
             boundary_targets = document_buffer[:, :-1] != document_buffer[:, 1:]
-            boundary_count = int((
-                boundary_targets & real_token_buffer[:, :-1] & real_token_buffer[:, 1:]
-            ).sum().item())
+            boundary_count = int((boundary_targets & real_targets).sum().item())
             cpu_targets.masked_fill_(boundary_targets, -1)
 
         pending_tail += batch_metrics["pending_tail_delta"]
@@ -1427,9 +1430,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "input_bos_tokens": int((cpu_inputs == bos_token).sum().item()),
             "target_bos_tokens": int((cpu_targets == bos_token).sum().item()),
             "padding_tokens": int((~real_token_buffer[:, :-1]).sum().item()),
-            "synthetic_targets_masked": int((~(
-                real_token_buffer[:, :-1] & real_token_buffer[:, 1:]
-            )).sum().item()),
+            "synthetic_targets_masked": int(synthetic_targets.sum().item()),
             "rejected_rows_during_batch": bad_sample_stats["rejected_rows"] - rejected_before,
         })
 

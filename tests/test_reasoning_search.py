@@ -161,3 +161,20 @@ def test_cli_dev_projects_out_gold_and_environment(tmp_path, monkeypatch, capsys
     monkeypatch.setattr(reasoning_search, "generate_batch", generate)
     reasoning_search.main(["--source-dir", "unused", "--source-step", "0", "--dev", str(dev)])
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["accuracy"] == 0
+
+
+def test_candidate_scores_separate_oracle_majority_and_first():
+    from scripts.reasoning_search import evaluate
+    row = dict(prompt="copy", verifier="exact", answer="yes")
+    def prediction(texts, answer, attempts):
+        return dict(first=texts[0], answer=answer, samples=[dict(text=t) for t in texts],
+                    attempts=attempts, tokens=8)
+    results = [prediction(["no", "yes", "yes"], "yes", 3),
+               prediction(["no", "yes"], "no", 2),
+               prediction(["no", "yes", "yes"], "yes", 4)]
+    scores = evaluate([row] * 3, results, candidate_metrics=True)
+    assert scores["candidate_metrics"] == dict(first_accuracy=0, any_retained_correct=1,
+        exact_majority_accuracy=1/3, majority_decisions=1, selected_accuracy=2/3)
+    for value in [-0.1, True, 1.1, float("nan")]:
+        with pytest.raises(ValueError, match="Agreement"):
+            evaluate([row], [dict(results[0], agreement=value)])

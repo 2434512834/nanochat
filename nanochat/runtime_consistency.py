@@ -22,6 +22,10 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
     missing = set(_FIELDS) - set(signature)
     fields = _FIELDS
     execution = ("fa2_mode", "fa2_chunk_size", "full_sequence_backend")
+    if "fa2_deterministic" in signature:
+        if type(signature["fa2_deterministic"]) is not bool:
+            return None, "fa2_deterministic must be a bool"
+        execution += ("fa2_deterministic",)
     if set(execution).intersection(signature):
         fields += execution
         missing.update(set(execution) - set(signature))

@@ -1,6 +1,37 @@
 import math
 
 
+def lr_number(text):
+    """Preserve explicit zero, reject nonzero CLI/JSON values lost before scheduling."""
+    from decimal import Decimal, InvalidOperation
+
+    value = float(text)
+    if value == 0:
+        try:
+            if Decimal(text).is_zero():
+                return value
+        except InvalidOperation as error:
+            raise ValueError("Invalid learning rate") from error
+        raise ValueError("Positive or negative learning rate rounded to zero")
+    if abs(value) < 2.0**-126:
+        raise ValueError("Subnormal learning rate is unsafe in FP32")
+    return value
+
+
+def check_stage_lr(peak, minimum):
+    """Reject subnormals too. Device kernels may flush these coefficients to zero."""
+    if not 2.0**-126 <= minimum <= peak <= float.fromhex("0x1.fffffep127"):
+        raise ValueError("Stage learning rate must stay finite, positive and normal in FP32")
+
+
+def scaled_lr(rate, multiplier):
+    """Allow explicit freezes, but never turn a positive schedule into an implicit freeze."""
+    value = rate * multiplier
+    if rate != 0 and multiplier != 0:
+        check_stage_lr(value, value)
+    return value
+
+
 def base_optimizer_lineage(source):
     """Carry original Base peaks through indexer/CPT without transferring Adam states."""
     if "base_optimizer" in source:
