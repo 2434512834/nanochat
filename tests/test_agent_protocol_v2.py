@@ -179,6 +179,38 @@ def test_retry_and_correction_paths():
     assert not verify_actions([query, query, finish()], dict(env, max_retries=0))
 
 
+def test_offline_errors_do_not_invent_evidence():
+    env = task(["document", "list"], faults={"list": ["TOOL_UNAVAILABLE"]},
+               documents={"长文": "甲" * 5000})
+    episode = Session(env)
+    assert call(episode, "list")["error_type"] == "TOOL_UNAVAILABLE"
+    assert call(episode, "document", id="长文")["error_type"] == "RESULT_TOO_LARGE"
+    assert not episode.evidence and not episode.used
+    assert call(episode, "document", id="长文", start=0)["error_type"] == "DUPLICATE_CALL"
+    assert episode.diagnostics()["loop_detected"]
+
+
+def test_revoked_permission_and_rejected_write_rollback():
+    env = task(["create_draft", "submit"], permissions=["write", "read"],
+               permission_changes={"2": ["read"]}, confirmed=True)
+    session = Session(env)
+    assert call(session, "create_draft", id="新", fields={"数量": 2})["ok"]
+    assert call(session, "submit", id="新")["error_type"] == "PERMISSION_DENIED"
+    assert session.state["新"]["status"] == "draft"
+    oversized = Session(env)
+    assert call(oversized, "create_draft", id="新", fields={"注": "甲" * 5000})["error_type"] == "RESULT_TOO_LARGE"
+    assert not oversized.state
+
+
+def test_expected_result_and_no_hidden_state_mutation():
+    step = {"tool": "query_inventory", "result": {"quantity": 3}}
+    env = task(["query_inventory"], [step], inventory={"杭州仓": {"苹果": 3}})
+    action = {"tool": "query_inventory", "warehouse": "杭州仓", "product": "苹果"}
+    assert verify_actions([action, finish()], env)
+    env["inventory"]["杭州仓"]["苹果"] = 7
+    assert not verify_actions([action, finish()], env)
+
+
 def test_limits_and_batch_order():
     env = task(["batch", "calendar", "list", "write"], files={"甲": "1"}, max_steps=2, max_tool_calls=2)
     session = Session(env)

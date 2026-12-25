@@ -200,4 +200,25 @@ def test_kd_accepts_only_real_replay(tmp_path):
 
     good = distill(root, tmp_path / "good", Scripted(), role="student")
     assert good["ready"] and good["counts"]["kd/train.jsonl"] == 2
-    assert not (tmp_p
+    assert not (tmp_path / "good/kd/test.jsonl").exists()
+    for row in _read(tmp_path / "good/kd/train.jsonl"):
+        assert row["agent_metadata"]["student_version"] == Scripted.checkpoint_id
+
+    class Guesser(Scripted):
+        def __call__(self, messages, turn):
+            return json.dumps(dict(tool="finish", answer=1))
+
+    failed = distill(root, tmp_path / "bad", Guesser(), role="teacher")
+    assert not failed["ready"] and failed["counts"]["failures.jsonl"] == 4
+    assert (tmp_path / "bad/kd/train.jsonl").read_bytes() == b""
+
+
+@pytest.mark.parametrize("config", [
+    dict(sample_count=1), dict(seed=True), dict(max_steps=0), dict(difficulty=7),
+    dict(task_family="workflow", max_steps=3), dict(task_family="unknown"),
+    dict(sample_count=7, counterfactual_rate=1), dict(error_rate=float("nan")),
+    dict(environment_version="future"), dict(unsupported=True),
+])
+def test_bad_options_fail_closed(config):
+    with pytest.raises(ValueError):
+        next(generate(config))

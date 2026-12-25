@@ -27,7 +27,8 @@ def test_real_update_evidence_scored_separately_from_successful_assertions(tmp_p
                 loss=3., supervised_tokens=5)
     (tmp_path / "evidence_sft.jsonl").write_text(json.dumps(step))
     (tmp_path / "evidence_free.jsonl").write_text(json.dumps(
-        dict(mode="rlvr", update=1, optimizer_steps=0, reason="constant rewards")))
+        dict(mode="rlvr", update=1, optimizer_steps=0, reason="constant_rewards",
+             nonconstant_reward_groups=0, rollouts=[{"raw_reward": 0.}, {"raw_reward": 0.}])))
     (tmp_path / "evidence_dpo.jsonl").write_text(json.dumps(dict(step, mode="dpo", gradient_norm=0.)))
     assert {key: value["status"] for key, value in _evidence(tmp_path).items()} == {
         "evidence_sft.jsonl": "PASS", "evidence_free.jsonl": "SKIPPED",

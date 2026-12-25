@@ -368,4 +368,28 @@ def build(c, family, env, side, pair_type):
         if family == "cancel":
             question += (
                 "用户原本要求提交，刚改成取消，已经确认取消。",
-                "用户说“递交草�
+                "用户说“递交草稿”。助手问“确认吗？”。用户纠正“别提交，改成取消，确定取消”。",
+                "用户曾授权提交，现已撤回授权，并明确确认取消这项申请。",
+            )[c.variant % 3]
+            call("cancel", id=order)
+            answer = "cancelled"
+        else:
+            question += "用户已确认提交。只提交一次，响应超时也不要重复提交。"
+            timeout = family == "interrupted" or family == "idempotency" and not side
+            if timeout:
+                env["timeout_after_submit"] = True
+            if family == "interrupted":
+                env["permission_changes"] = {"2": ["read"]}
+            call("submit", id=order, error="TIMEOUT" if timeout else None)
+            answer = "submitted"
+        question += "操作后查询状态，以实际status字段作答。"
+        call("get_status", id=order)
+        goal["state"] = {order: {"status": answer, "fields": fields}}
+    else:
+        raise ValueError(f"Unknown family: {family}")
+
+    goal["answer"] = answer
+    actions.append(dict(tool="finish", answer=answer, **evidence))
+    if len(actions) > env["max_steps"]:
+        raise ValueError(f"Insufficient steps for {family}")
+    return question, actions

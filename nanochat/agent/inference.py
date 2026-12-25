@@ -4,11 +4,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+
+from nanochat.generation_config import validate_sampling_config
 
 
 class GenerationLimit(ValueError):
@@ -33,9 +34,9 @@ class ModelResponder:
 
     def __init__(self, model, tokenizer, checkpoint_id, *, temperature=0., reply_budget=256,
                  episode_budget=1024, seed=42, constrained=False):
-        if (type(temperature) not in (int, float) or not math.isfinite(temperature)
-                or temperature < 0 or type(seed) is not int):
-            raise ValueError("Expected finite nonnegative temperature and integer seed")
+        temperature, _ = validate_sampling_config(temperature, None)
+        if type(seed) is not int:
+            raise ValueError("Expected integer seed")
         if any(type(n) is not int or n < 1 for n in (reply_budget, episode_budget)):
             raise ValueError("Generation budgets must be positive integers")
         if not hasattr(tokenizer, "render_for_completion") or not checkpoint_id:
@@ -149,4 +150,6 @@ def report_file(path: Path | None):
             def save(row):
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             yield save
+            stream.flush()
+            os.fsync(stream.fileno())
         os.link(staged, path)

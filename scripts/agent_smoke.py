@@ -116,7 +116,10 @@ def _evidence(directory):
                 raise ValueError("Unexpected training stage")
             if report["passed"] == report["total"]:
                 status, reason = "PASS", ""
-            elif key == "free" and all(c["record"]["optimizer_steps"] == 0 for c in report["cases"]):
+            elif key == "free" and all(
+                    record["optimizer_steps"] == 0 and record.get("reason") == "constant_rewards"
+                    and record.get("nonconstant_reward_groups") == 0 and record.get("rollouts")
+                    for record in (case["record"] for case in report["cases"])):
                 status, reason = "SKIPPED", "未发生策略更新，生成结果与原因见记录"
             else:
                 status, reason = "FAIL", "存在无效更新记录"

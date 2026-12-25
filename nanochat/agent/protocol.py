@@ -35,6 +35,14 @@ def parse_json(text: str):
         raise ActionError("INVALID_JSON", "Expected at most 16384 characters")
     try:
         data = structured(text)
+        pending = [(data, 0)]
+        while pending:
+            value, depth = pending.pop()
+            if depth > 32:
+                raise ValueError("Action nesting exceeds 32 levels")
+            if isinstance(value, (list, dict)):
+                children = value.values() if isinstance(value, dict) else value
+                pending.extend((child, depth + 1) for child in children)
         serialize(data)  # also reject isolated surrogates, including escaped JSON keys
         return data
     except (ValueError, OverflowError, RecursionError) as exc:

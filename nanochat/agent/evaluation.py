@@ -107,9 +107,11 @@ def _pair_item(row, result):
     env = row["environment"]
     calls = [x["event"] for x in result["trace"] if x["event"] and x["event"]["tool_name"] != "finish"]
     return dict(sample_id=row["agent_metadata"]["sample_id"], passed=result["passed"],
+                intervention=row["agent_metadata"].get("intervention"),
                 visible=fingerprint([row["prompt"], tool_definitions(env), result["initial_prompt_sha256"]]),
                 environment=fingerprint({k: v for k, v in env.items() if k != "goal"}),
                 actual_calls=fingerprint([(e["tool_name"], e["arguments"]) for e in calls]),
+                next_arguments=fingerprint([e["arguments"] for e in calls[1:]]),
                 observations=fingerprint([e["observation"] for e in calls]),
                 answer=fingerprint(result["answer"]), reference=fingerprint(env["goal"].get("answer")),
                 used_tools=bool(calls))
@@ -121,10 +123,13 @@ def _pair_result(group, sides):
     a, b = sides
     if a["visible"] != b["visible"] or a["environment"] == b["environment"]:
         raise ValueError(f"Counterfactual group {group} needs identical inputs and distinct environments")
-    return dict(group=group, sample_ids=[a["sample_id"], b["sample_id"]],
+    if a["intervention"] != b["intervention"]:
+        raise ValueError(f"Counterfactual group {group} has conflicting intervention labels")
+    return dict(group=group, sample_ids=[a["sample_id"], b["sample_id"]], intervention=a["intervention"],
                 passed=a["passed"] and b["passed"], both_called=a["used_tools"] and b["used_tools"],
                 observations_changed=a["observations"] != b["observations"],
                 calls_changed=a["actual_calls"] != b["actual_calls"],
+                next_arguments_changed=a["next_arguments"] != b["next_arguments"],
                 answer_changed=a["answer"] != b["answer"],
                 answer_change_expected=a["reference"] != b["reference"])
 
@@ -221,8 +226,8 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
     for row in rows:
         meta, env = row["agent_metadata"], row["environment"]
         sample = required_text(meta["sample_id"], "sample_id")
-        if sample in seen:
-            raise ValueError(f"Duplicate sample_id {sample}")
+        if sample in seen or sample != row.get("sample_id", sample):
+            raise ValueError(f"Duplicate or inconsistent sample_id {sample}")
         seen.add(sample)
         current = row.get("split", meta.get("split"))
         if (current not in ("train", "dev", "test") or current != meta.get("split", current)
