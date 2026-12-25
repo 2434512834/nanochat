@@ -2,6 +2,7 @@
 import math
 import statistics
 from contextlib import contextmanager
+from itertools import islice
 
 import torch
 
@@ -26,6 +27,19 @@ def observe(history, values, window=20, alpha=.2, threshold=6.):
                 warnings.append(name + "/growth")
         state.update(ema=alpha*value+(1-alpha)*state["ema"], recent=(recent+[value])[-window:])
     return warnings
+
+
+def loss_spike_context(recent, loss, *, attention, gradient_norm, learning_rates, packed_refs):
+    """Describe a sampled spike using the pre-update history and bounded row references."""
+    baseline = statistics.median(recent)
+    ratio = loss / baseline if baseline > 0 else None
+    refs = [{"microbatch": micro, "source": ref.get("source_id") or ref["file"],
+             "ref": ref["ref"], "document_offset": ref["document_offset"]}
+            for micro, ref in islice(((i, ref) for i, rows in enumerate(packed_refs) for ref in rows), 8)]
+    return dict(loss=loss, baseline_median=baseline, history_size=len(recent),
+                ratio=ratio if ratio is not None and math.isfinite(ratio) else None,
+                attention=attention, global_grad_norm=gradient_norm, learning_rates=learning_rates,
+                packed_refs=refs, packed_ref_count=sum(map(len, packed_refs)))
 
 
 class LayerMonitor:

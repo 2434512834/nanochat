@@ -394,7 +394,8 @@ def _distributed_sparse_sft_worker(rank, directory, store_uri):
             empty = (x, torch.full_like(x, -1), (), None,
                      torch.zeros_like(x, dtype=torch.bool))
             batches = [no_stop, empty, stop_batch]
-        result = evaluate_sft_metrics(Model(), batches, 10, torch.tensor([0, 1, 0]), 2)
+        result = evaluate_sft_metrics(Model(), batches, 10, torch.tensor([0, 1, 0]), 2,
+                                      content_accuracy=True)
         (Path(directory) / f"sparse_sft_rank_{rank}.json").write_text(json.dumps(result), encoding="utf-8")
     finally:
         dist.destroy_process_group()
@@ -410,11 +411,33 @@ def test_two_rank_sft_stop_counts_include_sparse_and_empty_local_batches(tmp_pat
         result = json.loads((tmp_path / f"sparse_sft_rank_{rank}.json").read_text(encoding="utf-8"))
         assert result["assistant_end_count"] == 2
         assert result["assistant_end_accuracy"] == 0.5
+        assert result["content_token_count"] == 4
+        assert result["content_span_count"] == 3
+        assert result["content_token_accuracy"] == result["content_first_token_accuracy"] == 1.0
         assert result["valid_targets"] == 6
         assert result["valid_bytes"] == 4
         assert result["evaluated_examples"] == 3
         assert result["bpb"] == pytest.approx(expected_text_ce / math.log(2), abs=1e-6)
         assert result["target_ce"] == pytest.approx(expected_text_ce + 4 / 6, abs=1e-6)
+
+def test_content_counts_exclude_padding_and_control_tokens_even_with_perfect_eos():
+    class Model(_FixedLogitsModel):
+        def __call__(self, x, **kwargs):
+            predictions = torch.tensor([[2, 1, 2, 3, 1, 0, 2, 3, 3]])
+            return torch.nn.functional.one_hot(predictions, 4).float()
+
+    y = torch.tensor([[1, 1, -1, 3, 2, 0, 1, 2, 3]])
+    docs = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 2, 2]])
+    args = (Model(), [(torch.zeros_like(y), y, docs)], 1, torch.tensor([0, 1, 2, 0]), 3)
+    default = evaluate_sft_metrics(*args)
+    result = evaluate_sft_metrics(*args, content_accuracy=True)
+    assert {k: result[k] for k in default} == default
+    assert result["assistant_end_accuracy"] == 1.
+    assert result["content_token_count"] == 5
+    assert result["content_token_accuracy"] == 1 / 5
+    assert result["content_span_count"] == 4
+    assert result["content_first_token_accuracy"] == 0.
+
 
 def test_bpb_prefix_buckets_reset_and_ignore_masked_targets():
     x = torch.ones((1, 800), dtype=torch.long)

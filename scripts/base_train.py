@@ -106,7 +106,19 @@ print_banner()
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = base_parser()
+parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
 args = parser.parse_args()
+parallel_path = vars(args).pop("parallel_config")
+parallel_config = None
+if parallel_path is not None:
+    from nanochat.distributed import runtime as parallel_runtime
+    from nanochat.distributed.topology import ParallelConfig
+    try:
+        parallel_config = ParallelConfig.read(parallel_path)
+        parallel_config.prepare(args, cli_supplied, get_base_dir())
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+cpu_distributed = args.expert_parallel or parallel_config is not None
 strict_replay = os.getenv("NANOCHAT_STRICT_REPLAY") == "1"
 if strict_replay:
     torch.use_deterministic_algorithms(True)
@@ -202,7 +214,7 @@ if requested_backend not in ATTENTION_BACKENDS:
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 try:
-    launch_world_size = validate_distributed_launch(os.environ, device_type, cpu_distributed=args.expert_parallel)
+    launch_world_size = validate_distributed_launch(os.environ, device_type, cpu_distributed=cpu_distributed)
 except ValueError as error:
     parser.error(str(error))
 def check_offline_resources():
@@ -238,7 +250,7 @@ def check_offline_resources():
 
 if args.resume_from_step < 0:
     check_offline_resources()
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=args.expert_parallel)
+ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=cpu_distributed)
 gpu_profile = detect.select(args, device, parser)
 if args.expert_parallel:
     # Rank-varying routes cannot use the static single-device graph or grouped kernels.
@@ -308,12 +320,18 @@ on_compile_end(compile_timer.stop)
 base_dir = get_base_dir()
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+if parallel_config is not None:
+    parallel_runtime.admit_workers(parallel_config, args, device, checkpoint_dir)
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     with measure_phase("checkpoint_load"):
         model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
-            checkpoint_dir, args.resume_from_step, device,
+            checkpoint_dir, args.resume_from_step, device if parallel_config is None else torch.device("cpu"),
         )
+    if meta_data.get("parallel") != (parallel_config.contract() if parallel_config is not None else None):
+        parser.error("checkpoint requires its original parallel contract and world size")
+    if parallel_config is not None:
+        parallel_config.check_restart(meta_data)
     tokenizer_verified = meta_data["tokenizer_verified"]
     saved_user_options = meta_data.get("user_config")
     if not isinstance(saved_user_options, dict):
@@ -700,7 +718,13 @@ if resuming:
             args.attention = model_config.attention_variant
     with measure_phase("model_init"), torch.device("meta"):
         model = GPT(model_config)
+    if parallel_config is not None:
+        parallel_memory = parallel_runtime.preflight(
+            parallel_config, args, model, precision.dtype, device, meta_data.get("checkpoint_id"))
+        print0(f"Parallel preflight: {parallel_memory}")
     with measure_phase("checkpoint_load"):
+        if parallel_config is not None and device.type == "cuda":
+            model_data = {name: tensor.to(device) for name, tensor in model_data.items()}
         model.load_state_dict(model_data, strict=True, assign=True)
         del model_data
     with measure_phase("model_init"):
@@ -737,6 +761,9 @@ else:
         torch.cuda.manual_seed_all(args.model_seed)
     with measure_phase("model_init"):
         model = build_model_meta(args.depth, args.attention)
+    if parallel_config is not None:
+        parallel_memory = parallel_runtime.preflight(parallel_config, args, model, precision.dtype, device)
+        print0(f"Parallel preflight: {parallel_memory}")
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
@@ -863,6 +890,8 @@ if model.mtp_layer is not None and not args.mtp:
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
+if parallel_config is not None:
+    user_config["parallel"] = parallel_config.contract()
 user_config["ffn_width_version"] = 2
 if args.native_ablation is None:
     user_config.pop("native_ablation")
@@ -928,7 +957,7 @@ if args.length_warmup:
         parser.error("Invalid sequence length schedule state")
     print0(f"Planned BASE input tokens by length: {length_plan.state(num_iterations)}")
 if args.gap_every:
-    from nanochat.layer_monitor import LayerMonitor
+    from nanochat.layer_monitor import LayerMonitor, loss_spike_context
     if args.gap_every < 0 or distributed or args.continual_config:
         parser.error("GAP sampling requires positive frequency and single-device BASE training")
     layer_monitor = LayerMonitor(orig_model, meta_data["loop_state"]["gap_history"] if resuming else None)
@@ -941,6 +970,8 @@ except ValueError as error:
 user_config["gpu_optimization"] = gpu_report
 print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
 graph_reason = gpu_report["graph_blocker"]
+if parallel_config is not None and not graph_reason:
+    parser.error("parallel-config requires CUDA Graph to remain disabled")
 print0(f"CUDA Graph: {graph_reason or 'required forward/backward replay after 3 warmups'}")
 if not graph_reason and (layer_monitor or (length_plan and any(
         args.max_seq_len % length for _, length in length_plan.stages))):
@@ -952,7 +983,7 @@ if args.compile_graph_model:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
     model = torch.compile(model, dynamic=False, options={"triton.cudagraphs": False})
-elif not layer_monitor and graph_reason and not args.expert_parallel and not orig_model.config.mx_qat:
+elif parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel and not orig_model.config.mx_qat:
     model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
@@ -992,6 +1023,11 @@ if weight_decay_scaled != args.weight_decay:
 
 # -----------------------------------------------------------------------------
 # The shared optimizer implements both the mixed and all-AdamW schedules.
+block_fsdp = parallel_config is not None and parallel_config.fsdp
+if block_fsdp:
+    from nanochat.distributed import fsdp as fsdp_runtime
+    fsdp_runtime.shard_blocks(model)
+    checkpoint_weights = fsdp_runtime.checkpoint_weights
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
@@ -1005,6 +1041,10 @@ optimizer = model.setup_optimizer(
     weight_decay=weight_decay_scaled,
 )
 
+train_model = model
+if parallel_config is not None:
+    train_model, optimizer = parallel_runtime.prepare_optimizer(parallel_config, model, optimizer, device)
+ddp_reducer = train_model is not model
 scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 if resuming:
     with measure_phase("optimizer_restore"), optimizer_restore_guard("Base"):
@@ -1020,7 +1060,8 @@ if resuming:
             scaler.load_state_dict(saved_scaler)
 optimizer.muon_update_chunk = args.muon_update_chunk
 optimizer.set_gradient_policy(args.max_grad_norm)
-watch_updates(optimizer)
+diagnostic_optimizer = fsdp_runtime.LocalDiagnostics(orig_model, optimizer) if block_fsdp else optimizer
+watch_updates(diagnostic_optimizer)
 print0("Resolved BASE: " + json.dumps(dict(
     depth=orig_model.config.n_layer, context=args.max_seq_len, dsa_top_k=orig_model.config.dsa_top_k,
     matrix_optimizer=args.matrix_optimizer, muon_update_chunk=optimizer.muon_update_chunk,
@@ -1350,6 +1391,7 @@ if master_process:
             checkpoint_dir, "base", source_root=Path(__file__).resolve().parents[1],
             run_id=prior_run_id,
             effective_config={
+                **({"parallel": parallel_config.contract()} if parallel_config is not None else {}),
                 "device_type": device_type, "world_size": ddp_world_size,
                 "device_batch_size": args.device_batch_size,
                 "total_batch_size": total_batch_size, "max_seq_len": args.max_seq_len,
@@ -1385,6 +1427,15 @@ if run_identity_error:
 def log_run_event(event, *, step, **fields):
     record_run_event(run_recorder, event, "Base run record write failed",
                      step=step, master_process=master_process, ddp=distributed, **fields)
+
+
+if parallel_config is not None:
+    current_memory = parallel_runtime.snapshot(device)
+    log_run_event("parallel_admission", step=step, contract=parallel_config.contract(),
+                  preflight=parallel_memory, ranks=current_memory,
+                  restart_count=int(os.getenv("TORCHELASTIC_RESTART_COUNT", 0)))
+    if device.type == "cuda" and min(rank["free_bytes"] for rank in current_memory) < parallel_config.reserve_mib << 20:
+        raise MemoryError("parallel workers have insufficient device reserve after initialization or restore")
 
 
 def gather_checkpoint_rng():
@@ -1472,6 +1523,9 @@ measure_cuda = device_type == "cuda" and os.getenv("NANOCHAT_MEASURE_CUDA") == "
 audit_tensors = measure_cuda and os.getenv("NANOCHAT_AUDIT_TENSORS") == "1"
 if audit_tensors:
     from scripts.ampere_verify import tensor_digest
+    if block_fsdp:
+        digest_full_tensors = tensor_digest
+        tensor_digest = lambda values: digest_full_tensors(fsdp_runtime.full_tensors(values))
 if measure_cuda:
     event_start, event_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     fetch_index = DATA_METRIC_NAMES.index("fetch_ns")
@@ -1650,6 +1704,8 @@ while True:
         if args.train_profile_dir:
             synchronize()
             checkpoint_save_started = time.perf_counter()
+        if parallel_config is not None:
+            log_run_event("parallel_memory", step=step, ranks=parallel_runtime.snapshot(device))
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -1657,6 +1713,8 @@ while True:
             optimizer.state_dict(), # optimizer state
             { # metadata saved as json
                 **(continual.metadata() if continual else {}),
+                **({"parallel": parallel_config.contract(), "parallel_run_id": os.getenv("TORCHELASTIC_RUN_ID")}
+                   if parallel_config is not None else {}),
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
                 "validation_data_fingerprint": validation_data_fingerprint,
@@ -1887,8 +1945,9 @@ while True:
                     window_data_metrics[name] = window_data_metrics.get(name, 0) + value
             if args.track_packed_refs:
                 packed_refs = dataloader_state_dict.get("packed_refs", ())
-                if exposure_audit is not None:
+                if exposure_audit is not None or sample_layers:
                     window_packed_refs_by_micro.append(packed_refs)
+                if exposure_audit is not None:
                     window_read_refs_by_micro.append(dataloader_state_dict.get("read_refs", ()))
                 for packed_ref in packed_refs:
                     source = packed_ref.get("source_id") or packed_ref["file"]
@@ -1902,6 +1961,15 @@ while True:
             try:
                 parts = length_plan.split(step, x, y, document_ids) if length_plan else ((x, y, document_ids),)
                 for part, (bx, by, docs) in enumerate(parts):
+                    if ddp_reducer:
+                        loss_sum = parallel_runtime.ddp_microbatch(
+                            train_model, bx, by, docs, mtp_options, nominal_local_targets,
+                            sync=micro_step + 1 == grad_accum_steps,
+                            reset_positions=args.reset_document_positions, profile=args.train_profile_dir,
+                        )
+                        window_nats += loss_sum.to(torch.float64)
+                        window_targets += (by != -1).sum()
+                        continue
                     sample = sample_layers and not micro_step and not part
                     with (torch.profiler.record_function("nanochat.train.forward")
                           if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()):
@@ -1926,6 +1994,10 @@ while True:
                             else:
                                 loss.backward()
             except Exception as error:
+                if ddp_reducer or block_fsdp:
+                    # Peers may already be in a gradient bucket collective.
+                    # Let torchrun terminate the group instead of entering a different collective.
+                    raise
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
             try:
@@ -1935,6 +2007,8 @@ while True:
                     window_data_metrics.get("fetch_ns", 0) + (time.perf_counter_ns() - fetch_start)
                 )
             except Exception as error:
+                if ddp_reducer or block_fsdp:
+                    raise
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
         raise_if_distributed_loader_error(
@@ -1998,7 +2072,7 @@ while True:
         sample_update = (step + 1) % 100 == 0 or (measure_cuda and first_step_of_run)
         if audit_tensors:
             grad_digest = tensor_digest(p.grad for p in orig_model.parameters() if p.requires_grad)
-        update_probe = capture_update_probe(optimizer) if sample_update else None
+        update_probe = capture_update_probe(diagnostic_optimizer) if sample_update else None
         if sample_layers:
             layer_monitor.before_step()
         if probe_due:
@@ -2071,7 +2145,8 @@ while True:
                                       for k, v in state.items() if torch.is_tensor(v)}),
         )))
     if device_type == "cuda" and memory_components is None:
-        memory_components = training_memory_components(orig_model, optimizer, device)
+        memory_components = training_memory_components(
+            diagnostic_optimizer if block_fsdp else orig_model, optimizer, device)
     model.zero_grad(set_to_none=True)
     if exposure_audit is not None:
         audit_step_error = None
@@ -2107,7 +2182,15 @@ while True:
         prefixes = (validation_details or {}).get("prefix_loss", {}).values()
         val_tokens = sum(r["targets"] for r in prefixes)
         val_ce = sum(r["loss"]*r["targets"] for r in prefixes)/val_tokens if val_tokens else None
+        recent = tuple(layer_monitor.history.get("loss", {}).get("recent", ()))
         diagnostic = layer_monitor.finish(train_loss_f, optimizer.last_step_stats["clip_coefficient"], val_ce)
+        if "loss/spike" in diagnostic["alerts"]:
+            diagnostic["loss_spike"] = loss_spike_context(
+                recent, train_loss_f, attention=args.attention,
+                gradient_norm=optimizer.last_step_stats["global_grad_norm"],
+                learning_rates=[group["lr"] for group in optimizer.param_groups],
+                packed_refs=window_packed_refs_by_micro,
+            )
         log_run_event("gap", step=step+1, **diagnostic)
         if diagnostic["alerts"]:
             print0(f"GAP warnings at {step+1}: {diagnostic['alerts']}")

@@ -68,6 +68,7 @@ def document_coverage(ends, sampler, name, draws):
             seen[bisect_right(ends, (start + i * stride) % size)] = 1
         unique = sum(seen)
     return dict(documents=len(ends), unique_documents=unique, repeated_documents=draws - unique,
+                repeat_ratio=(draws - unique) / draws if draws else 0.,
                 dataset_coverage=unique / len(ends), windows=size, unique_windows=min(draws, size),
                 repeated_windows=max(0, draws-size), window_epochs=draws / size)
 
@@ -82,6 +83,11 @@ def supervision_report(summary, windows, sampler, args, update):
                   supervised_tokens=actual, masked_tokens=summary["input_tokens"] - actual,
                   optimizer_update_tokens=actual, skipped_updates=0,
                   successful_updates=update, effective_batch_tokens=actual / update)
+    if hasattr(args, "accumulation_steps"):
+        windows_per_update, remainder = divmod(summary["sequences"], update)
+        if remainder or not windows_per_update or windows_per_update % args.accumulation_steps:
+            raise ValueError("Inconsistent committed CPT windows and gradient accumulation")
+        report.update(global_windows=windows_per_update, accumulation_steps=args.accumulation_steps)
     if hasattr(args, "min_train_tokens"):
         main = summary["corpus/train/supervised_tokens"]
         report.update(primary_tokens=main, planned_primary_tokens=args.min_train_tokens)
@@ -95,8 +101,12 @@ def supervision_report(summary, windows, sampler, args, update):
             sources[name] = dict(document_coverage(ends, sampler, name, draws),
                                  consumed_tokens=summary[prefix + "tokens"],
                                  supervised_tokens=summary[prefix + "supervised_tokens"])
-        for key in ("unique_documents", "repeated_documents", "dataset_coverage"):
+        for key in ("unique_documents", "repeated_documents", "dataset_coverage", "repeat_ratio"):
             report[key] = sources["train"][key]
         if final and report["dataset_coverage"] < args.min_train_coverage:
             raise ValueError("Primary CPT document coverage below budget")
+        if hasattr(args, "max_train_repeat_ratio"):
+            report["max_train_repeat_ratio"] = args.max_train_repeat_ratio
+            if final and report["repeat_ratio"] > args.max_train_repeat_ratio:
+                raise ValueError("Primary CPT document repeat ratio exceeds budget")
     return report

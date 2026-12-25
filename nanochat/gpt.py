@@ -36,6 +36,7 @@ from nanochat.attention import RECURRENT, SHARED, attention_class
 from nanochat.attention.fa2_train import packed_offsets
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
+from nanochat.control import inject_control, validate_request_level
 from nanochat.ffn import get_ffn_activation
 from nanochat.model_config import (
     FFN_ACTIVATIONS as FFN_ACTIVATIONS, GPTConfig as GPTConfig, ROPE_BASE, attention_window_lengths, ffn_width,
@@ -186,6 +187,9 @@ class GPT(ModelStats, nn.Module):
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([self.block_type(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
+        self.control_embedding = None
+        if config.conditional_embedding:
+            self.enable_conditional_embedding()
         self.stream_readout = StreamGate(config.n_embd, read_only=True) if config.qwen_gated_streams else None
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
         self.vision = VisionEncoder(config) if config.vision_image_size else None
@@ -200,6 +204,18 @@ class GPT(ModelStats, nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
+
+    def enable_conditional_embedding(self):
+        """Attach once before optimizer construction, including a fresh SFT from BASE."""
+        if self.control_embedding is not None:
+            return
+        from dataclasses import replace
+        # Shard the width dimension, not four rows, for distributed AdamW.
+        self.control_embedding = nn.Parameter(torch.zeros(
+            self.config.n_embd, 4, device=self.get_device(), dtype=torch.float32,
+        ))
+        if not self.config.conditional_embedding:
+            self.config = replace(self.config, conditional_embedding=True)
 
     def _build_native_mixing(self, config):
         # Per-layer learnable scalars (inspired by modded-nanogpt)
@@ -267,6 +283,8 @@ class GPT(ModelStats, nn.Module):
 
         if self.ngram is not None:
             torch.nn.init.zeros_(self.ngram.weight)
+        if self.control_embedding is not None:
+            torch.nn.init.zeros_(self.control_embedding)
         # Embedding and unembedding
         if self.config.text_profile == "qwen4":
             torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.02)
@@ -510,6 +528,8 @@ class GPT(ModelStats, nn.Module):
         if self.mtp_layer is not None:
             matrix_params.extend(self.mtp_layer.parameters())
         embedding_params = list(self.transformer.wte.parameters()) + layer_tables
+        if self.control_embedding is not None:
+            embedding_params.append(self.control_embedding)
         if self.vision is not None:
             matrix_params.extend(self.vision.projection_parameters())
             embedding_params.append(self.vision.positions.weight)
@@ -657,8 +677,10 @@ class GPT(ModelStats, nn.Module):
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
                 router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None,
-                mrope_position_ids=None):
+                mrope_position_ids=None, control_level=None):
         B, T = idx.size()
+        if self.control_embedding is None and control_level is not None:
+            raise ValueError("control_level requires a conditional embedding checkpoint")
         if logits_mode not in ('all', 'last', 'none', 'hidden'):
             raise ValueError(f"Unknown logits_mode: {logits_mode!r}")
         if logits_mode != 'all' and targets is not None:
@@ -710,6 +732,9 @@ class GPT(ModelStats, nn.Module):
         T0 = 0
         if kv_cache is not None:
             T0 = kv_cache.validate_layout()
+            validate_request_level(control_level, self.control_embedding is not None)
+            if T0 and getattr(kv_cache, "control_level", None) != control_level:
+                raise ValueError("control_level cannot change within a KV cache")
             if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT or (kv_cache.latent and self.config.dsa_mla):
                 kv_cache.pending_hybrid.clear()
                 if T0 and any(i not in kv_cache.hybrid for i, block in enumerate(self.transformer.h)
@@ -778,6 +803,8 @@ class GPT(ModelStats, nn.Module):
                 raise ValueError("Missing or stale bigram cache state")
             x = x + self.ngram(idx, starts if document_ids is not None else None, previous)
         x = x.to(self.compute_dtype) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
+        if self.control_embedding is not None:
+            x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
         if images is not None:
             if (self.vision is None or T0 or document_ids is not None
                     or images.ndim not in (4, 5) or images.size(0) != B):
@@ -869,6 +896,8 @@ class GPT(ModelStats, nn.Module):
             if kv_cache is not None:
                 # Only publish a successful chunk. Retries overwrite any uncommitted suffix.
                 kv_cache.advance(T, _validated_pos=T0)
+                if self.control_embedding is not None:
+                    kv_cache.control_level = control_level
                 if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT or (kv_cache.latent and self.config.dsa_mla):
                     kv_cache.hybrid, kv_cache.pending_hybrid = kv_cache.pending_hybrid, {}
                 kv_cache.prev_embedding = next_embedding
@@ -913,7 +942,7 @@ class GPT(ModelStats, nn.Module):
         return _supervised_cross_entropy(self._project_logits(x), targets, loss_reduction)
 
     @torch.inference_mode()
-    def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):
+    def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42, *, control_level=None):
         """
         Naive autoregressive streaming inference.
         To make it super simple, let's assume:
@@ -924,6 +953,8 @@ class GPT(ModelStats, nn.Module):
         if not isinstance(tokens, list):
             raise ValueError("tokens must be a list")
         validate_prompt_tokens(tokens, self.config.vocab_size)
+        if control_level is not None:
+            validate_request_level(control_level, self.control_embedding is not None)
         if type(max_tokens) is not int or max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
         # Keep the reference generator's candidate set and numerical policy in
@@ -942,9 +973,10 @@ class GPT(ModelStats, nn.Module):
             rng = torch.Generator(device=device)
             rng.manual_seed(seed)
         ids = torch.tensor([tokens], dtype=torch.long, device=device) # add batch dim
+        options = {} if control_level is None else {"control_level": control_level}
         for _ in range(max_tokens):
             # Keep the full causal prefix, but project only the next-token state.
-            logits = self.forward(ids, logits_mode="last")[:, -1, :]
+            logits = self.forward(ids, logits_mode="last", **options)[:, -1, :]
             next_ids = _sample_next_token(logits, rng, temperature, top_k)
             ids = torch.cat((ids, next_ids), dim=1)
             token = next_ids.item()

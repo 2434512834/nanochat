@@ -175,12 +175,14 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
                          reset_document_positions=False, task_for_index=None, should_stop=None,
-                         region_weights=None):
+                         region_weights=None, content_accuracy=False, control_codes=None):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
     A local rank may have no examples. Input and scoring failures are shared
     after each batch; only valid batches contribute to global reductions.
     A rank-synchronized should_stop callback can cancel evaluation without publishing partial metrics.
+    Optional teacher-forced content accuracy uses supervised, byte-bearing tokens
+    excluding EOS. A span begins after a gap, at a row start or on a new document.
     """
     setup_error = None
     try:
@@ -192,7 +194,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
         setup_error = error
     _synchronize_eval_error(setup_error, "SFT evaluation setup failed", steps=steps)
     nats = torch.zeros(3, dtype=torch.float64, device=device)
-    counts = torch.zeros(5, dtype=torch.int64, device=device)
+    counts = torch.zeros(9 if content_accuracy else 5, dtype=torch.int64, device=device)
     if region_weights is not None:
         region_sums = torch.zeros(len(REGION_NAMES), dtype=torch.float64, device=device)
         region_counts = torch.zeros(len(REGION_NAMES), dtype=torch.int64, device=device)
@@ -271,6 +273,9 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                     kwargs["document_ids"] = document_ids
                 if reset_document_positions:
                     kwargs["reset_document_positions"] = True
+                if control_codes is not None:
+                    from nanochat.control import packed_control_levels
+                    kwargs["control_level"] = packed_control_levels(control_codes, exposures, document_ids)
                 logits = model(x, **kwargs)
                 if logits.dtype in (torch.float16, torch.bfloat16):
                     logits = logits.float()
@@ -290,9 +295,21 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 counts[0] += byte_lengths.sum()
                 counts[1] += valid.sum()
                 counts[2] += stop_targets.sum()
-                # Only EOS targets contribute to this metric. Reducing the
-                # entire BxTxV tensor discards predictions at all other rows.
-                counts[3] += (logits[stop_targets].argmax(dim=-1) == assistant_end_id).sum()
+                if content_accuracy:
+                    # Reuse the same predictions for EOS without copying selected vocabulary rows.
+                    correct = logits.argmax(dim=-1).eq(y)
+                    content = text_targets & ~stop_targets
+                    first = content.clone()
+                    first[:, 1:] &= ~content[:, :-1]
+                    if document_ids is not None:
+                        first[:, 1:] |= content[:, 1:] & document_ids[:, 1:].ne(document_ids[:, :-1])
+                    counts[3] += (correct & stop_targets).sum()
+                    counts[5] += content.sum()
+                    counts[6] += (correct & content).sum()
+                    counts[7] += first.sum()
+                    counts[8] += (correct & first).sum()
+                else:
+                    counts[3] += (logits[stop_targets].argmax(dim=-1) == assistant_end_id).sum()
                 if answer_mask is not None:
                     counts[4] += answer_mask.sum(dtype=torch.int64)
                 if region_weights is not None:
@@ -320,7 +337,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     if task_for_index is not None and coverage_verified:
         from collections import Counter
         task_counts = dict(sorted(Counter(task_for_index(index) for index in example_ids).items()))
-    bytes_total, targets_total, stop_total, stop_correct, answer_total = (
+    bytes_total, targets_total, stop_total, stop_correct, answer_total, *extra = (
         int(value) for value in counts.tolist())
     if bytes_total <= 0 or targets_total <= 0:
         raise ValueError("SFT evaluation has zero valid target bytes or supervised targets across all ranks.")
@@ -342,6 +359,10 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             if answer_mask_verified and answer_total else None
         ),
     }
+    if content_accuracy:
+        tokens, hits, starts, first_hits = extra
+        metrics.update(content_token_count=tokens, content_token_accuracy=hits / tokens if tokens else None,
+                       content_span_count=starts, content_first_token_accuracy=first_hits / starts if starts else None)
     if region_weights is not None:
         metrics.update(regional_metrics(region_counts.tolist(), region_sums.tolist(), region_weights))
     return metrics

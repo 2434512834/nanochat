@@ -128,6 +128,8 @@ def prepare_view(source, cache, cases):
 
 def bind_view(spec, root, manifest):
     for stage in spec["stages"]:
+        if stage["mode"] == "sft" and "local_recipe" in stage:
+            continue
         if stage["mode"] in ("tokenizer", "base", "sft"):
             name, option = ("dialogue", "--sft-dataset-path") if stage["mode"] == "sft" else ("base", "--dataset-path")
             args = stage["args"]

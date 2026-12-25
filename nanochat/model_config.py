@@ -83,6 +83,7 @@ class GPTConfig:
     attention_output_gate: bool = False
     qsa_rope_type: str = "rope"
     dsa_backward: Literal["visible", "legacy"] = "visible"
+    conditional_embedding: bool = False
 
     def __post_init__(self):
         if self.ffn_hidden_dim == "auto":
@@ -133,6 +134,8 @@ def validate_model_config(config):
         raise ValueError("query heads must be divisible by KV heads")
     if type(config.use_mla) is not bool:
         raise ValueError("use_mla must be a boolean")
+    if type(config.conditional_embedding) is not bool:
+        raise ValueError("conditional_embedding must be a boolean")
     variant = config.attention_variant
     if variant is not None:
         if variant not in VARIANTS or config.use_mla or config.qsa_budget is not None or config.dsa_top_k is not None:
@@ -193,6 +196,8 @@ def model_config_document(config):
         del values["dsa_backward"]
     if not config.use_mla:
         del values["use_mla"]
+    if not config.conditional_embedding:
+        del values["conditional_embedding"]
     for key, default in DEFAULTS.items():
         if values[key] == default:
             del values[key]
@@ -232,7 +237,8 @@ def parse_model_config(document, *, require_digest=False):
         if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
     missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
-        "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget"}
+        "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget",
+        "conditional_embedding"}
     if values.get("dsa_top_k") is not None or values.get("attention_variant") in _DSA_VARIANTS:
         if "dsa_backward" not in values:
             missing.add("dsa_backward")

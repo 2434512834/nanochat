@@ -132,6 +132,9 @@ def build_plan(options, gpu):
     elif options.base_microbatch is not None:
         base["args"] = [f"--device-batch-size={options.base_microbatch}"
                         if arg.startswith("--device-batch-size=") else arg for arg in base["args"]]
+    if getattr(options, "base_context", None) is not None:
+        base["args"] = [f"--max-seq-len={options.base_context}"
+                        if arg.startswith("--max-seq-len=") else arg for arg in base["args"]]
     # Keep the card's recipe unless the caller explicitly overrides a field.
     for key in ("ffn_activation", "ffn_expansion", "ffn_hidden_dim", "ffn_align"):
         value = getattr(options, key)
@@ -202,11 +205,18 @@ def build_plan(options, gpu):
         budgets = parse_training_row(options.stage_budgets.read_bytes())
         if (options.base_steps and "base" in budgets) or (options.sft_steps and "sft" in budgets):
             raise ValueError("Do not mix step overrides with a budget for that stage")
+        if getattr(options, "sft_local_recipe", None) and "sft" in budgets:
+            raise ValueError("A finite local SFT epoch cannot use a fixed SFT budget")
         if "distill" in budgets and (options.teacher_steps or options.distill) or "dpo" in budgets and options.dpo:
             raise ValueError("Do not override explicit teacher or DPO steps twice")
         spec["stages"] = compile_budgets(stages, budgets)
         base = spec["stages"][1]
         sft = next(s for s in spec["stages"] if s["mode"] == "sft")
+    if getattr(options, "sft_local_recipe", None):
+        from scripts import sft_cycle
+        if options.sft_steps is not None:
+            raise ValueError("Do not combine --sft-steps with a finite local SFT epoch")
+        sft_cycle.bind(sft, options.sft_local_recipe)
     training_cycle.validate(spec)
     for item, parser in ((base, base_parser()), (sft, sft_parser())):
         args = parser.parse_args([*item["args"], f"--num-iterations={item['steps']}"])
@@ -255,7 +265,11 @@ def check_inputs(spec, *, check_parquet=True):
         mid = spec.get("mid_training")
         if isinstance(mid, str):
             mid = parse_training_row(Path(mid).read_bytes())
-        stages = compile_plan(mid, Path(directory))["stages"] if mid is not None else []
+        from nanochat.training_routes.budgets import integer
+        base = next((s for s in spec.get("stages", []) if s["mode"] == "base"), {})
+        stages = []
+        if mid is not None:
+            stages = compile_plan(mid, Path(directory), source_context=integer(base, "max-seq-len"))["stages"]
         for s in spec.get("stages", []):
             if s["mode"] == "indexer":
                 stages.append(dict(name="indexer", mode="cpt",
@@ -310,7 +324,14 @@ def check_inputs(spec, *, check_parquet=True):
             for row in tasks.get(split, []):
                 cases.append(dict(messages=row["prompt"], family_id=row.get("group_id", row.get("family_id")),
                                   sample_id=row.get("sample_id"), parent_id=row.get("parent_id")))
-        audit_stage_splits(stages, cases, continual_paths=policies, reward_prompts=reward_prompts)
+        local = next((s for s in spec.get("stages", []) if "local_recipe" in s), None)
+        sft_rows = None
+        if local:
+            from scripts import sft_cycle
+            sft_rows = sft_cycle.audit_rows(local)
+            validation_cases.extend(dict(messages=row["messages"]) for row in sft_rows[1])
+        audit_stage_splits(stages, cases, continual_paths=policies, reward_prompts=reward_prompts,
+                           sft_rows=sft_rows)
     return cases + validation_cases
 
 
@@ -337,6 +358,8 @@ def main(argv=None):
     parser.add_argument("--backbone", choices=("dsa", "gqa-4", "plain"),
                         help="A100/A800 architecture. plain uses GQA-4, SwiGLU and standard residuals")
     parser.add_argument("--base-microbatch", type=int, help="BASE sequences per device at fixed global tokens")
+    parser.add_argument("--base-context", type=int, help="BASE training window, requires an exactly divisible batch")
+    parser.add_argument("--sft-local-recipe", type=Path, help="Frozen local-sft-v1 file for exactly one SFT epoch")
     parser.add_argument("--sft-microbatch", type=int, help="SFT sequences per device at fixed global tokens")
     parser.add_argument("--response-active-only", action="store_true",
                         help="Project only supervised labels for cold start and text distillation")

@@ -139,6 +139,8 @@ def main(argv=None):
     add_generation_arguments(parser, short_flags=True)
     parser.add_argument("--top-p", type=float, default=1., help="Nucleus probability after top-k, in (0, 1]")
     parser.add_argument("--prefill-chunk-size", type=int, help="Prompt tokens per forward (default: whole prompt)")
+    parser.add_argument("--control-level", type=int, choices=range(4),
+                        help="Optional compression level for a conditional SFT checkpoint (default: no injection)")
     parser.add_argument("-i", "--source", default="sft", help="Model source: base, cpt, sft, distill, dpo, rl or rlvr")
     parser.add_argument("-g", "--model-tag", help="Model tag to load")
     parser.add_argument("--qwen", help="Local Qwen checkpoint or training run directory")
@@ -168,6 +170,8 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.control_level is not None and (args.qwen or args.speculative or args.verify_arithmetic):
+        parser.error("--control-level requires native, non-speculative text generation without arithmetic retries")
     if not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
     if args.mtp_draft_cache and not args.speculative:
@@ -240,6 +244,11 @@ def main(argv=None):
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()
+    if args.control_level is not None:
+        if not getattr(model.config, "conditional_embedding", False):
+            parser.error("--control-level requires a conditional embedding checkpoint")
+        generation_kwargs["control_level"] = args.control_level
+        print(f"Compression embedding level {args.control_level}", file=sys.stderr)
     if args.top_p < 1:
         generation_kwargs["top_p"] = args.top_p
         print(f"Top-p sampling threshold {args.top_p}", file=sys.stderr)

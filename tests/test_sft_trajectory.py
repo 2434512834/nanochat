@@ -96,11 +96,7 @@ def _assert_identical(actual, reference):
         assert actual == reference
 
 
-@pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",
-                    reason="opt-in process comparison; run with NANOCHAT_RUN_SFT_TRAJECTORY=1")
-@pytest.mark.parametrize("termination,isolate,dsa", [
-    ("crash", False, False), ("sigterm", False, False), ("crash", True, False), ("crash", True, True)])
-def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination, isolate, dsa):
+def _prepare_run(tmp_path, dsa, splits=("train", "val")):
     ranks = {bytes([value]): value for value in range(256)}
     specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
     tokenizer = RustBPETokenizer(tiktoken.Encoding(
@@ -126,11 +122,12 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     )
     shutil.copytree(base_dir, resumed_root / "base_checkpoints" / "trajectory")
     dataset = tmp_path / "data"
-    for split in ("train", "val"):
+    for split in splits:
         folder = dataset / split
         folder.mkdir(parents=True)
+        prefix = "held out " if split == "test" else ""
         rows = [{"text": f"{split} text {index}",
-                 "turns": [f"question {index}", f"answer {index} and enough words"]}
+                 "turns": [f"{prefix}question {index}", f"{prefix}answer {index} and enough words"]}
                 for index in range(16)]
         pq.write_table(pa.Table.from_pylist(rows), folder / "tiny.parquet", row_group_size=4)
 
@@ -144,6 +141,47 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         "--min-val-examples=1", "--min-val-targets=1",
         "--min-val-task-examples=1", "--sft-shuffle-seed=23",
     ]
+    return args, reference_root, resumed_root
+
+
+def test_token_weighted_final_test_scores_region_batches(tmp_path):
+    args, root, diagnostic = _prepare_run(tmp_path, False, ("train", "val", "test"))
+    result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
+                          "--sft-test-tokens=64"], root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    saved = root / "chatsft_checkpoints" / "trajectory"
+    report = json.loads((saved / "sft_eval_000002.json").read_text())
+    assert report["test"]["valid_targets"] != report["validation"]["valid_targets"]
+    for split in ("validation", "test"):
+        assert report[split]["valid_targets"] > 0
+        assert report[split]["weighted_loss"] > 0
+        assert report[split]["assistant_end_count"] > 0
+        assert "content_token_accuracy" not in report[split]
+
+    result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
+                          "--sft-test-tokens=64", "--sft-content-accuracy"], diagnostic)
+    assert result.returncode == 0, result.stdout + result.stderr
+    other = diagnostic / "chatsft_checkpoints" / "trajectory"
+    scored = json.loads((other / "sft_eval_000002.json").read_text())
+    for split in ("validation", "test"):
+        assert scored[split]["content_token_count"] > 0
+        assert scored[split]["content_span_count"] > 0
+        assert {k: v for k, v in scored[split].items() if not k.startswith("content_")} == report[split]
+    assert _updates(root) == _updates(diagnostic)
+    states = [load_checkpoint_with_tokenizer(path, 2, torch.device("cpu"), load_optimizer=True)
+              for path in (saved, other)]
+    for index in (0, 1):
+        _assert_identical(states[0][index], states[1][index])
+
+
+@pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",
+                    reason="opt-in process comparison; run with NANOCHAT_RUN_SFT_TRAJECTORY=1")
+@pytest.mark.parametrize("termination,isolate,dsa", [
+    ("crash", False, False), ("sigterm", False, False), ("crash", True, False), ("crash", True, True)])
+def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination, isolate, dsa):
+    args, reference_root, resumed_root = _prepare_run(tmp_path, dsa)
+    base_dir = reference_root / "base_checkpoints" / "trajectory"
+    dataset = tmp_path / "data"
     if isolate:
         args.extend(["--isolate-conversations=1", "--reset-conversation-positions=1"])
     profile_args = ([f"--train-profile-dir={tmp_path / 'profile'}", "--train-profile-steps=1",

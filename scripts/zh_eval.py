@@ -1,0 +1,162 @@
+"""Evaluate one checkpoint, split, decoding mode and history policy per immutable report."""
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from eval.eval_protocol import renderer_record
+from eval.fixed_scoring import fingerprint_protocol
+from eval.zh_generation import TextOnlyModel, evaluate_episode, validate_demonstration
+from eval.zh_scoring import compare_reports, load_rows, summarize
+from nanochat.training_routes.admission import parse_training_row, required_text
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def options(argv):
+    from nanochat.flash_attention import add_attention_backend_argument
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_attention_backend_argument(p)
+    p.add_argument("--suite", type=Path, required=True)
+    p.add_argument("--suite-sha256", help="Default: files[basename] in adjacent manifest.json")
+    p.add_argument("--tasks", nargs="+", help="Optional list of whole task families")
+    p.add_argument("--checkpoint-dir", type=Path, required=True)
+    p.add_argument("--step", type=int, required=True)
+    p.add_argument("--device-type", choices=("cpu", "cuda"), default="cpu")
+    p.add_argument("--mode", choices=("free", "constrained", "rerank", "verified", "tool"), default="free")
+    p.add_argument("--history", choices=("self", "gold"), default="self")
+    p.add_argument("--control", choices=("off", "auto"), default="off")
+    p.add_argument("--sandbox-code", action="store_true", help="Run tagged functions in the Linux sandbox")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--max-new-tokens", type=int, default=256, help="Per model call including EOS")
+    p.add_argument("--max-tool-calls", type=int, default=8, help="Includes invalid actions and finish")
+    p.add_argument("--candidates", type=int, default=3)
+    p.add_argument("--refinements", type=int, default=1)
+    p.add_argument("--compare-with", type=Path)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args(argv)
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        p.error("Run one process per report")
+    if args.output.exists():
+        p.error(f"Output already exists: {args.output}")
+    if args.step < 0 or args.max_new_tokens < 2 or not 0 <= args.seed < 2**63:
+        p.error("Invalid checkpoint step, generation limit or seed")
+    if not 1 <= args.candidates <= 64 or not 0 <= args.refinements <= 64 or not 1 <= args.max_tool_calls <= 256:
+        p.error("Use 1..64 candidates, 0..64 refinements and 1..256 tool calls")
+    if args.mode == "tool" and (args.history != "self" or args.control != "off" or args.sandbox_code):
+        p.error("Tool sessions require self history with control and code execution off")
+    return args
+
+
+def suite_for(args):
+    digest = args.suite_sha256
+    if digest is None:
+        manifest = parse_training_row(args.suite.with_name("manifest.json").read_bytes())
+        digest = manifest["files"][args.suite.name]
+    suite = load_rows(args.suite, digest)
+    split = suite[0]["split"]
+    if args.suite_sha256 is None and args.suite.name != f"{split}.jsonl":
+        raise ValueError("Split does not match the manifested filename")
+    selected = [r for r in suite if args.tasks is None or r["task"] in args.tasks]
+    rows = [r for r in selected if (r["scoring"] == "tool") == (args.mode == "tool")]
+    if not rows or (args.tasks and {r["task"] for r in rows} != set(args.tasks)):
+        raise ValueError("Missing task or incompatible mode. Use tool mode for interactive rows only")
+    for row in rows:
+        if row["scoring"] == "tool":
+            validate_demonstration(row)
+    if args.sandbox_code:
+        from nanochat.agent.sandbox import check_runtime, passes
+        check_runtime()
+        for row in rows:
+            if "code_suite" in row and not passes(row["messages"][-1]["content"], row["code_suite"]):
+                raise ValueError(f"Invalid reference code or tests in {row['id']}")
+    return rows, dict(split=split, suite_rows=len(suite), selected_rows=len(rows),
+                      excluded_by_mode=len(selected)-len(rows), sha256=digest)
+
+
+def publish(path, report):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf8", dir=path.parent) as stage:
+        json.dump(report, stage, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        stage.write("\n")
+        stage.flush()
+        os.fsync(stage.fileno())
+        path.hardlink_to(stage.name)
+
+
+@dataclass(frozen=True)
+class Runtime:
+    model: object
+    tokenizer: object
+    checkpoint: str
+    tokenizer_digest: str
+    source: str
+
+
+def load_runtime(args):
+    import torch
+    from nanochat.checkpoint_manager import build_model, tokenizer_sha256
+    from nanochat.run_identity import source_fingerprint
+
+    source = source_fingerprint(ROOT)["sha256"]
+    model, tok, meta = build_model(args.checkpoint_dir, args.step, torch.device(args.device_type),
+                                    "eval", attention_backend=args.attention_backend)
+    checkpoint = required_text(meta.get("checkpoint_id"), "checkpoint ID")
+    return Runtime(model, tok, checkpoint, tokenizer_sha256(tok), source)
+
+
+def run_job(args, runtime, rows, suite):
+    from nanochat.engine import Engine
+    from nanochat.run_identity import source_fingerprint
+
+    model, tok, checkpoint = runtime.model, runtime.tokenizer, runtime.checkpoint
+    if args.control == "auto" and not getattr(model.config, "conditional_embedding", False):
+        raise ValueError("Conditional embedding requires a checkpoint trained with it enabled")
+    settings = dict(**renderer_record(tokenizer=tok), source_sha256=runtime.source, mode=args.mode,
+                    history=args.history, control=args.control, seed=args.seed,
+                    tasks=sorted({r["task"] for r in rows}), split=suite["split"],
+                    max_new_tokens=args.max_new_tokens, sandbox_code=args.sandbox_code,
+                    device=args.device_type, compute_dtype=str(model.compute_dtype),
+                    attention_backend=model.attention_backend,
+                    runtime_max_len=model.context_policy.runtime_max_len)
+    if args.mode in ("verified", "rerank"):
+        settings.update(candidates=args.candidates, refinements=args.refinements)
+    if args.mode == "tool":
+        settings["max_tool_calls"] = args.max_tool_calls
+    protocol = fingerprint_protocol(suite_sha256=suite["sha256"], tokenizer_sha256=runtime.tokenizer_digest,
+                                    checkpoint_id=checkpoint, settings=settings)
+    baseline = None
+    if args.compare_with:
+        snapshot = args.compare_with.read_bytes()
+        baseline = parse_training_row(snapshot)
+        if baseline["protocol"]["protocol_sha256"] != protocol["protocol_sha256"]:
+            raise ValueError("Cannot compare reports under different protocols")
+    engine = Engine(TextOnlyModel(model, tok) if args.mode == "constrained" else model, tok)
+    items = [item for row in rows for item in evaluate_episode(row, engine, args)]
+    report = dict(model=dict(checkpoint_id=checkpoint, step=args.step), protocol=protocol,
+                  suite=suite, summary=summarize(items), items=items)
+    if baseline is not None:
+        report["comparison"] = compare_reports(baseline, report)
+        report["comparison"]["baseline_sha256"] = hashlib.sha256(snapshot).hexdigest()
+    if (source_fingerprint(ROOT)["sha256"] != runtime.source
+            or hashlib.sha256(args.suite.read_bytes()).hexdigest() != suite["sha256"]):
+        raise ValueError("Evaluation source or input changed during generation")
+    publish(args.output, report)
+    print(json.dumps(dict(output=str(args.output), protocol=protocol["protocol_sha256"],
+                          suite=suite, summary=report["summary"]), ensure_ascii=False, allow_nan=False))
+    return dict(file=args.output.name, protocol_sha256=protocol["protocol_sha256"],
+                sha256=hashlib.sha256(args.output.read_bytes()).hexdigest())
+
+
+def main(argv=None):
+    args = options(argv)
+    rows, suite = suite_for(args)
+    run_job(args, load_runtime(args), rows, suite)
+
+
+if __name__ == "__main__":
+    main()

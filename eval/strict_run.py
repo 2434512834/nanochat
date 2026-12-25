@@ -3,13 +3,14 @@ import argparse
 import json
 import math
 import re
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from filelock import FileLock
 
-from nanochat.training_routes.admission import prompt_key
-from . import strict
+from nanochat.training_routes.admission import parse_training_row, prompt_key
+from . import strict, strict_evidence
 from .capabilities import language, number
 from .fixed_scoring import load_suite, sha256_file
 from .prepare import CHOICE, convert
@@ -60,7 +61,7 @@ def dataset(folder, name, expected, minimum):
     ids, cases = [], []
     with path.open(encoding="utf8") as stream:
         for line in stream:
-            row = json.loads(line)
+            row = parse_training_row(line)
             text = question(name, row)
             ids.append(prompt_key(text).hex())
             if name in LOCAL:
@@ -119,24 +120,31 @@ def table(report):
     for name, row in report["results"].items():
         score = format(row["score"], ".5f" if name in strict.LOWER else ".2%")
         source = "外部逐题评分" if name in EXTERNAL else "本机推理"
+        if row.get("scoring") == "local_regrade":
+            source = "原始输出本机复评"
         lines.append(f"| {name} | {LABELS[name]} | {score} | {row['total']} | {source} |")
     return "\n".join(lines) + "\n"
 
 
-def run(root, folder, output, split, device, check=False):
+def run(root, folder, output, split, device, check=False, receipts=False):
     final = split == "final"
     if (root/"final.json").exists() or (not final and (root/"selection.json").exists()):
         raise ValueError("Evaluation phase closed")
+    if not check and (output.exists() or output.is_symlink()):
+        raise FileExistsError(output)
     pool = strict.read(root / ("selection.json" if final else "training_candidates.json"))
     rules = strict.validate_policy(pool["policy"])
     defaults = strict.read(Path(__file__).with_name("strict_policy.json"))["metrics"]
     if any(r["protocol"] != defaults[k]["protocol"] for k, r in rules.items()):
         raise ValueError("Unsupported benchmark protocol")
     if final:
+        if receipts != ("receipt_protocols" in pool):
+            raise ValueError("External evaluation mode differs from development")
         decisions = strict.read(root/"development.json")
         winner = max((d for d in decisions if d["passed"]), key=lambda d: d["composite"])
         if (strict.digest(decisions) != pool["development_digest"]
-                or winner["checkpoint_id"] != pool["selected"]["checkpoint_id"]):
+                or winner["checkpoint_id"] != pool["selected"]["checkpoint_id"]
+                or winner.get("receipt_protocols") != pool.get("receipt_protocols")):
             raise ValueError("Development selection changed")
     entries = [pool["selected"]] if final else pool["candidates"]
     manifest = strict.read(folder/"manifest.json")
@@ -159,48 +167,77 @@ def run(root, folder, output, split, device, check=False):
         uid = entry["checkpoint_id"]
         if not re.fullmatch("[a-zA-Z0-9_-]+", uid):
             raise ValueError("Invalid checkpoint ID")
-        strict.verify(entry)
+        tokenizer = strict.verify(entry)
         binding = dict(split=split, checkpoint_id=uid)
         if final:
             binding["selection_id"] = pool["selection_id"]
-        evidence[uid] = binding, {}
+        scores, records = {}, {}
+        evidence[uid] = binding, scores, records, tokenizer
         for name in sorted(EXTERNAL):
-            path = folder/uid/(name+".json")
-            evidence[uid][1][name] = external(path, binding, name, rules[name],
-                                              manifest["sha256"][name], samples[name][1])
+            sha = manifest["sha256"][name]
+            dataset_path, ids, _ = samples[name]
+            if (folder/uid/(name + (".json" if receipts else ".receipts.json"))).exists():
+                raise ValueError("Mixed legacy and raw evidence modes")
+            if receipts:
+                record = strict_evidence.collect(folder/uid/(name+".receipts.json"), dataset_path,
+                                                 binding, name, rules[name]["protocol"], sha, ids, tokenizer,
+                                                 validate_only=check)
+                if final and strict_evidence.protocol_id(record) != pool["receipt_protocols"][name]:
+                    raise ValueError("External evaluation protocol changed after selection")
+                if check:
+                    continue
+                scores[name], records[name] = record["score"], record
+            else:
+                scores[name] = external(folder/uid/(name+".json"), binding, name, rules[name], sha, ids)
     if check:
         return
     output.mkdir(parents=True, exist_ok=False)
     for entry in entries:
         uid = entry["checkpoint_id"]
-        binding, scores = evidence[uid]
+        binding, scores, records, tokenizer = evidence[uid]
         detail = output/uid
         detail.mkdir()
-        rows = {}
+        rows, durations = {}, {}
         for name, rule in rules.items():
             path, ids, cases = samples[name]
             sha = manifest["sha256"][name]
+            started = time.perf_counter()
             if name in strict.LOWER and name not in scores:
                 measured = language(entry["dir"], entry["step"], uid,
                                     dict(device=device, window=2048, corpus=path, sha256=sha))
                 if measured["total"] != len(ids):
                     raise ValueError("Incomplete language evaluation")
                 scores.update({k: measured[k] for k in strict.LOWER})
+                durations["language"] = time.perf_counter() - started
                 strict.publish(detail/"language.json", measured)
             elif name in LOCAL:
                 scores[name] = fixed(name, cases, entry, device, None if final else detail/(name+".json"))
+                durations[name] = time.perf_counter() - started
             rows[name] = dict(protocol=rule["protocol"], sample_hashes=ids, total=len(ids),
                               score=scores[name], dataset_sha256=sha)
+            if name not in strict.LOWER:
+                rows[name]["interval"] = strict_evidence.interval(scores[name], len(ids),
+                                                                  fractional=name == "longbench")
+            if name in records:
+                rows[name].update(scoring=records[name]["scoring"], receipt_sha256=records[name]["receipt_sha256"])
+                rows[name]["receipt_protocol"] = strict_evidence.protocol_id(records[name])
+                if not final:
+                    rows[name]["archive_digest"] = strict.digest(records[name])
+                    strict.publish(detail/(name+".receipts.json"), records[name])
         report = dict(binding, results=rows)
-        strict.verify(entry)
+        if receipts:
+            report["receipt_schema"] = strict_evidence.SCHEMA
+        if strict.verify(entry) != tokenizer:
+            raise ValueError("Tokenizer changed during evaluation")
         strict.inspect_report(report, rules, uid, split)
         target = output/(uid+".json")
         if final:
             with TemporaryDirectory() as tmp:
                 target = Path(tmp)/"holdout.json"
                 strict.publish(target, report)
-                strict.final(root, target)
+                strict.final(root, target, receipts=records)
         else:
+            report.update(tokenizer_sha256=tokenizer, local_elapsed_seconds=durations)
             strict.publish(target, report)
         (detail/"scores.md").write_text(table(report), encoding="utf8")
         print(detail/"scores.md")
@@ -215,6 +252,8 @@ def main():
         cmd.add_argument("folder", type=Path)
         if action != "pin":
             cmd.add_argument("root", type=Path)
+            cmd.add_argument("--receipts", action="store_true",
+                             help="Require raw, bound receipts for all nine external protocols")
         if action == "run":
             cmd.add_argument("output", type=Path)
             cmd.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
@@ -226,7 +265,7 @@ def main():
         parser.error(f"Missing strict cycle directory: {args.root}")
     with FileLock(str(args.root/".cycle.lock"), timeout=0):
         run(args.root, args.folder, getattr(args, "output", None), args.split,
-            getattr(args, "device", "cpu"), check=args.action == "check")
+            getattr(args, "device", "cpu"), check=args.action == "check", receipts=args.receipts)
     if args.action == "check":
         print("22 inputs validated. No inference or score publication.")
 

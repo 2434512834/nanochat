@@ -12,6 +12,11 @@ from nanochat.checkpoint_manager import tokenizer_sha256
 from nanochat.mix_calibration import normalized_content_hash
 
 FORMAT = "local-sft-v1"
+FIELDS = ("source_id", "domain", "task", "difficulty")
+
+
+def uses_difficulty(spec):
+    return "phases" in spec or spec["field"] == "difficulty" or "difficulty" in spec.get("repeat_limits", {})
 
 
 def digest(value):
@@ -26,6 +31,9 @@ def read_recipe(path):
 def _source(source, split):
     root = Path(source["path"]).resolve()
     kind = source["kind"]
+    if kind == "zh":
+        from data.zh_skills.publish import training_rows
+        return training_rows(source, split)
     if kind == "lccc":
         from tasks.lccc import LCCC
         return LCCC(root, "val" if split == "dev" else split)
@@ -70,6 +78,11 @@ def _records(spec, split, tok, capacity, rendered, aliases):
             identity = [src["id"], str(row.get("sample_id", i))]
             if not all(isinstance(x, str) and x for x in (label, domain)):
                 raise ValueError("empty or invalid local mixture label")
+            if uses_difficulty(spec):
+                level = row.get("difficulty", src.get("difficulty"))
+                if type(level) not in (str, int) or not str(level).strip():
+                    raise ValueError(f"missing difficulty for {src['id']}:{i}")
+                row = dict(row, difficulty=str(level))
             records.append(dict(row, task=label, domain=domain, source_id=src["id"], source_index=i,
                                 sample_id=json.dumps(identity, ensure_ascii=False), content=canonical,
                                 inputs=len(ids)-1, supervised=sum(mask)))
@@ -79,8 +92,8 @@ def _records(spec, split, tok, capacity, rendered, aliases):
 def _quotas(rows, spec):
     field = spec["field"]
     total = spec["samples"]
-    if field not in ("source_id", "domain", "task") or type(total) is not int or total <= 0:
-        raise ValueError("need a positive sample budget and source_id, domain or task")
+    if field not in FIELDS or type(total) is not int or total <= 0:
+        raise ValueError("need a positive sample budget and source_id, domain, task or difficulty")
     weights = {k: Fraction(str(v)) for k, v in spec["weights"].items()}
     if set(weights) != {r[field] for r in rows} or min(weights.values()) < 0 or not sum(weights.values()):
         raise ValueError("weights must cover training labels and have positive mass")
@@ -100,8 +113,8 @@ def _plan(rows, spec):
         raise ValueError("invalid exposure caps")
     repeats = spec.get("repeat_limits", {})
     for key, limits in repeats.items():
-        if key not in ("source_id", "task") or not set(limits) <= {r[key] for r in rows} or any(
-                not 0 <= v <= 1 for v in limits.values()):
+        if key not in FIELDS or not set(limits) <= {r[key] for r in rows} or any(
+                type(v) not in (int, float) or not 0 <= v <= 1 for v in limits.values()):
             raise ValueError("invalid repeat limits")
     rng = random.Random(spec["seed"])
     pools = defaultdict(list)
@@ -136,9 +149,9 @@ def _plan(rows, spec):
     return order
 
 
-def distribution(rows, limits=None):
+def distribution(rows, limits=None, *, difficulty=False):
     result = {}
-    for field in ("source_id", "domain", "task"):
+    for field in (FIELDS if difficulty else FIELDS[:-1]):
         stats, seen = defaultdict(Counter), set()
         for row in rows:
             group = row[field]
@@ -158,7 +171,7 @@ def distribution(rows, limits=None):
     return result
 
 
-def committed_distribution(train, indices, capacity, world_size, expected_inputs, expected_targets):
+def committed_distribution(train, indices, capacity, world_size, expected_inputs, expected_targets, *, difficulty=False):
     """Count actual inputs, including EOS used as input before padding or a new BOS.
 
     A local plan has one lookahead item, no reshuffling and no rejection.
@@ -178,14 +191,15 @@ def committed_distribution(train, indices, capacity, world_size, expected_inputs
     if (sum(r["inputs"] for r in committed) != expected_inputs or
             sum(r["supervised"] for r in committed) != expected_targets):
         raise ValueError("local mixture disagrees with committed SFT tokens")
-    return distribution(committed)
+    return distribution(committed, difficulty=difficulty)
 
 
 def check_coverage(pool, selected, spec):
     """Check realized integer quotas, not continuous calibration estimates."""
     limits = spec["coverage"]
     if not isinstance(limits, dict) or not limits or set(limits) - {
-            "min_sample_fraction", "min_document_fraction", "supervised_shares", "max_share_error"}:
+            "min_sample_fraction", "min_document_fraction", "supervised_shares", "max_share_error",
+            "min_supervised_tokens"}:
         raise ValueError("invalid coverage constraints")
 
     def fraction(value):
@@ -194,6 +208,12 @@ def check_coverage(pool, selected, spec):
         return Fraction(str(value))
 
     report = {}
+    if "min_supervised_tokens" in limits:
+        floor = limits["min_supervised_tokens"]
+        total = sum(row["supervised"] for row in selected)
+        if type(floor) is not int or not 0 < floor <= total:
+            raise ValueError(f"invalid or insufficient supervision budget: {total} targets for {floor}")
+        report["supervised_tokens"] = total
     for field in ("sample", "document"):
         option = f"min_{field}_fraction"
         if option not in limits:
@@ -253,11 +273,21 @@ def build(spec, tokenizer, capacity):
     for key in ("content", "cluster"):
         if {r[key] for r in train}.intersection(r[key] for r in dev):
             raise ValueError(f"train/dev {key} overlap")
-    order = _plan(train, spec)
+    phase_stats = None
+    if "phases" in spec:
+        from nanochat.training_routes.zh_curriculum import group_order
+        order, phase_stats = group_order(train, spec)
+        if "samples" in spec and spec["samples"] != len(order):
+            raise ValueError("Grouped curriculum sample count changed")
+        spec = dict(spec, samples=len(order))
+    else:
+        order = _plan(train, spec)
     selected = [train[i] for i in order]
     plan = dict(format=FORMAT, spec=spec, capacity=capacity, tokenizer=tokenizer_sha256(tokenizer),
                 data_sha256=digest([train, dev]), indices=order,
-                distribution=distribution(selected, spec.get("repeat_limits")))
+                distribution=distribution(selected, spec.get("repeat_limits"), difficulty=uses_difficulty(spec)))
+    if phase_stats is not None:
+        plan["phase_stats"] = phase_stats
     if "coverage" in spec:
         plan["coverage"] = check_coverage(train, selected, spec)
     plan["recipe_sha256"] = digest(plan)

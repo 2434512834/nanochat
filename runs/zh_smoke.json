@@ -1,0 +1,19 @@
+{
+  "context": 1024,
+  "data": {
+    "seed": 42,
+    "groups": {"train": 8, "dev": 4, "test": 4, "ood": 4},
+    "generator": {"templates": 2, "min_length": 5, "max_length": 12, "min_value": 1, "max_value": 99}
+  },
+  "mixture": {
+    "weights": {
+      "text": 1, "instruction": 0, "binding": 1, "style": 1, "concept": 0, "memory": 1,
+      "reasoning": 1, "reliability": 0, "language": 0, "tool": 0, "code": 0
+    },
+    "max_exposures": 2,
+    "phases": [
+      {"levels": [1, 2], "groups": 5},
+      {"levels": [3, 4], "groups": 2, "weights": {"binding": 1, "reasoning": 1}, "replay": 1}
+    ]
+  }
+}

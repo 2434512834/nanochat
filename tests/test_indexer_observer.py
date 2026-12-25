@@ -89,3 +89,53 @@ def test_distance_observer_reports_sparse_teacher_support():
     assert report["sparse_queries"] == 4
     assert sum(band["keys"] for band in report["sparse_teacher_distance"]) == 8
     assert sum(band["matched"] for band in report["sparse_teacher_distance"]) / 8 == report["sparse_recall"]
+
+
+def test_indexer_lm_recompute(tmp_path, monkeypatch):
+    """Eval-mode LM must release gathered K/V without changing the update."""
+    import nanochat.attention.dsa as dsa
+
+    tok = make_tokenizer()
+    cfg = replace(small_config(tok), dsa_top_k=2, compute_dtype="float32")
+    model = GPT(cfg)
+    model.init_weights()
+    src = tmp_path / "base"
+    save_checkpoint(src, 1, model.state_dict(), None, bind_model_config(cfg), tokenizer=tok)
+    data = tmp_path / "train.jsonl"
+    data.write_text('{"text":"abcdefgh"}\n')
+    recompute = dsa.recompute
+    step = torch.optim.AdamW.step
+    calls = []
+    snapshots = []
+    rng = torch.get_rng_state()
+
+    def capture(optimizer, *args, **kwargs):
+        result = step(optimizer, *args, **kwargs)
+        tensors = []
+        for p, state in optimizer.state.items():
+            tensors.extend([p.detach().clone(), p.grad.detach().clone(), state["exp_avg"].clone(),
+                            state["exp_avg_sq"].clone(), state["step"].clone()])
+        snapshots.append(tensors)
+        return result
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", capture)
+    for enabled in (False, True):
+        def observe(fn, *args):
+            layer = fn.__self__
+            assert not layer.training and layer.observer is None
+            calls.append(enabled)
+            return recompute(fn, *args) if enabled else fn(*args)
+
+        monkeypatch.setattr(dsa, "recompute", observe)
+        monkeypatch.setattr(sys, "argv", ["indexer", "--source-dir", str(src), "--source-step", "1",
+                            "--device", "cpu", "--data", str(data), "--lm-weight", "0.2",
+                            "--output-dir", str(tmp_path / str(enabled))])
+        torch.set_rng_state(rng)
+        run()
+        snapshots[-1].append(torch.get_rng_state())
+
+    assert calls.count(False) == calls.count(True) > 0
+    before, after = snapshots
+    assert before and len(before) == len(after)
+    assert all(torch.isfinite(x).all() and torch.equal(x, y) for x, y in zip(before, after))
+    assert any(torch.count_nonzero(g) for g in before[1:-1:5])

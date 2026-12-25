@@ -286,6 +286,9 @@ def sft_parser():
                         help="maximum consecutive globally empty candidate windows")
     parser.add_argument("--isolate-conversations", type=int, choices=(0, 1), default=0,
                         help="isolate packed conversations in attention and smear (1=yes)")
+    parser.add_argument("--conditional-embedding", action=argparse.BooleanOptionalAction, default=None,
+                        help="Opt into compression embeddings for explicit first-turn instructions. "
+                             "Requires isolated documents and a fresh optimizer when adding the table.")
     parser.add_argument("--reset-conversation-positions", type=int, choices=(0, 1), default=0,
                         help="reset packed conversation RoPE positions (requires --isolate-conversations=1)")
     # Batch sizes (default: inherit from pretrained checkpoint)
@@ -326,6 +329,8 @@ def sft_parser():
     parser.add_argument("--min-val-task-examples", type=int, default=None,
                         help="minimum distinct examples of each validation task")
     parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
+    parser.add_argument("--sft-content-accuracy", action="store_true",
+                        help="Report teacher-forced text token and span-initial accuracy on validation and test")
     parser.add_argument("--chatcore-every", type=int, default=-1,
                         help="optional public-test ChatCORE diagnostic every N steps (-1 = disable)")
     parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max problems per categorical task for ChatCORE")

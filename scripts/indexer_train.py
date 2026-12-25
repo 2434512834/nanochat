@@ -105,6 +105,8 @@ def _execute(a, p, group, evaluate):
     params = []
     for layer in layers:
         layer.dense_warmup = dense_warmup
+        # Keep eval semantics for the teacher, but release gathered K/V during the LM forward.
+        layer.recompute_in_eval = not evaluate and bool(a.lm_weight)
         layer.kl_only_indexer = getattr(a, "selected_only", False)
         if not layer.reuse:
             layer.observer = observer

@@ -1,0 +1,6 @@
+{
+  "base": {
+    "global_batch_tokens": 245760,
+    "input_tokens": 737280
+  }
+}

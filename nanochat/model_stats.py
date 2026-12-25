@@ -125,6 +125,8 @@ class ModelStats:
         """
         # Count each group separately (mirrors the grouping in setup_optimizers)
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
+        if self.control_embedding is not None:
+            wte += self.control_embedding.numel()
         if self.ngram is not None:
             wte += self.ngram.weight.numel()
         lm_head = sum(p.numel() for p in self.lm_head.parameters())

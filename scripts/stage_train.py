@@ -114,6 +114,10 @@ def main(mode):
                             help="Minimum supervised tokens from the primary CPT input only")
         parser.add_argument("--min-train-coverage", type=float, default=argparse.SUPPRESS,
                             help="Minimum primary document coverage under synchronized fair sampling")
+        parser.add_argument("--max-train-repeat-ratio", type=float, default=argparse.SUPPRESS,
+                            help="Maximum repeated primary document draws divided by primary draws")
+        parser.add_argument("--require-full-length", action="store_true", default=argparse.SUPPRESS,
+                            help="Require a full-length CPT example even when no extension is needed")
     parser.add_argument("--pipeline-id", help=argparse.SUPPRESS)
     parser.add_argument("--max-seq-len", type=int)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -187,6 +191,9 @@ def main(mode):
         if (not primary or not 0 < args.min_train_coverage <= 1 or args.sampler != "fair"
                 or args.data_guard == "dedup"):
             parser.error("Coverage requires min-train-tokens, fair sampling and stable window indices")
+    if hasattr(args, "max_train_repeat_ratio") and (
+            not hasattr(args, "min_train_coverage") or not 0 <= args.max_train_repeat_ratio <= 1):
+        parser.error("max-train-repeat-ratio requires document coverage and a cap in [0, 1]")
     if target is not None and target < 1:
         parser.error("min-supervised-tokens must be positive")
     if args.save_every < 0 or args.accumulation_steps < 1:
@@ -444,7 +451,7 @@ def train_stage(mode, parser, args, group, resources):
         raise ValueError("A validation file is identical to a training file")
 
     prepare_datasets(datasets, (val, replay_val), args)
-    if extend:
+    if extend or getattr(args, "require_full_length", False):
         check_extension_data(datasets, val, original_length, limit)
     if fim and not any(len(e[0][1]) >= 3 for dataset in datasets.values() for e in dataset):
         parser.error("FIM requires samples with at least three tokens")
@@ -702,7 +709,7 @@ def train_stage(mode, parser, args, group, resources):
             if hasattr(args, "min_supervised_tokens"):
                 from nanochat.training_routes.exposure import supervision_report
                 metadata["stage_training"]["budget"] = supervision_report(summary, windows, fair, args, update)
-            if update == args.steps and extend and not summary.get(
+            if update == args.steps and (extend or getattr(args, "require_full_length", False)) and not summary.get(
                     "train_full_length_sequences", summary["full_length_sequences"]):
                 raise ValueError("No full-length sequence trained during context extension")
             metadata["stage_training"]["exposure"] = summary

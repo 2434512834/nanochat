@@ -1,5 +1,7 @@
 # D32 A800 验收 · BLOCKED
 
+**扩容后续验**见 [微批 2 的逐位恢复、25 步测速、Indexer 修复及数据重叠](d32_a800_disk_rehearsal.md)。以下为首轮历史记录。新一轮确认同实例磁盘能够保留多代，仍需解决验证集污染、Indexer 质量和正式阶段环境问题。
+
 四步工程重放通过，正式训练与额外试训暂不放行。[基线与容量](d32_a800_preflight.md) · [逐步数值](../outputs/d32_a800/r1358/numerics.md) · [性能与预算](d32_a800_benchmark.md) · [后续质量方案](../outputs/d32_a800/r1358/quality.md) · [实验目录](../outputs/d32_a800/r1358)
 
 ## 变更、范围与调用链

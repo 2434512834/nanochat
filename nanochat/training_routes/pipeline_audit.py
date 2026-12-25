@@ -68,7 +68,7 @@ def stage_sources(stage):
         yield "replay_validation", args.replay_validation, True
 
 
-def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=()):
+def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=(), sft_rows=None):
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
     check_rewards = any(stage.get("kind") in ("outcome", "process") for stage, *_ in sources)
     held_out = set()
@@ -87,6 +87,13 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
         if cfg:
             plans.add(cfg)
     for validation in (True, False):
+        if sft_rows is not None:
+            # Every user turn can condition a supervised answer. Never
+            # admit a training turn shared with any native or local held-out set.
+            local = SplitGuard("distill", held_out=held_out, reward=check_rewards)
+            for row in sft_rows[int(validation)]:
+                local.check({k: row[k] for k in ("messages", "group_id", "parent_id",
+                                                 "sample_id", "semantic_cluster") if k in row}, validation)
         if not validation and any(("prompt", bytes.fromhex(k)) in held_out for k in reward_prompts):
             raise ValueError("Imported reward head overlaps held-out prompts")
         for cfg in plans:

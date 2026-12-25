@@ -63,8 +63,31 @@ def validate(spec):
         if options & {"--model-tag", "--num-iterations", "--model-step", "--init-source", "--output-dir",
                       "--resume-step", "--resume-from-step", "--load-optimizer"}:
             raise ValueError("The cycle manages checkpoint selection and steps")
-        if i and (type(s.get("steps")) is not int or s["steps"] < 1):
+        if "local_recipe" in s:
+            from scripts import sft_cycle
+            sft_cycle.validate(s)
+        elif i and (type(s.get("steps")) is not int or s["steps"] < 1):
             raise ValueError("Expected positive stage steps")
+        elif s["mode"] == "sft" and "--sft-sampling-recipe" in options:
+            from scripts.training_cli import sft_parser
+            from nanochat import local_recipe
+            path = sft_parser().parse_args(args).sft_sampling_recipe
+            if local_recipe.read_recipe(path).get("format") == local_recipe.FORMAT:
+                raise ValueError("Use --sft-local-recipe for a finite local SFT epoch")
+        if s["mode"] == "base":
+            from nanochat.training_config import accumulation_plan
+            from nanochat.training_routes.budgets import integer
+            batch = integer(s, "total-batch-size")
+            context = integer(s, "max-seq-len")
+            micro = integer(s, "device-batch-size")
+            if batch not in (None, -1) and context is not None and micro is not None:
+                accumulation_plan(batch, micro, context, s.get("processes", 1))
+            if context and isinstance(spec.get("mid_training"), dict):
+                from scripts.mid_train import check_context
+                capacity = check_context(spec["mid_training"], context)
+                for item in stages:
+                    if "local_recipe" in item and item["local_recipe"]["capacity"] - 1 > capacity:
+                        raise ValueError("Local SFT window exceeds model capacity after MID")
         if s["mode"] == "cold_start" and not s.get("gates"):
             raise ValueError("Cold start requires a validation gate")
         if s["mode"] == "indexer":
@@ -143,13 +166,25 @@ def verify_sft_parent(output, step, expected):
 
 def train_direct(stage, output, previous):
     mode = stage["mode"]
+    local = "local_recipe" in stage
+    if local:
+        from scripts import sft_cycle
+        sft_cycle.validate(stage)
+
+    def epoch_complete(step):
+        meta = _verify_candidate_checkpoint(output, step, purpose="model")
+        return sft_cycle.complete(stage, meta, step) and sft_evaluation_complete(output, step)
+
     args = [*stage.get("args", []), "--num-iterations", str(stage["steps"]), "--model-tag", output.name]
     if any(output.glob("meta_*.json")):
         step = find_last_step(output, purpose="model")
         if mode == "sft" and "checkpoint_id" in previous:
             verify_sft_parent(output, step, previous["checkpoint_id"])
         # The last optimizer step may be saved before terminal validation.
-        if step == stage["steps"]:
+        if local:
+            if epoch_complete(step):
+                return step
+        elif step == stage["steps"]:
             if mode == "base":
                 meta = _verify_candidate_checkpoint(output, step, purpose="model")
                 run = meta.get("optimization_run", {})
@@ -157,7 +192,7 @@ def train_direct(stage, output, previous):
                     return
             elif sft_evaluation_complete(output, step):
                 return
-        if step > stage["steps"]:
+        if not local and step > stage["steps"]:
             raise ValueError("Unexpected checkpoint past planned step")
         args.extend(["--resume-from-step" if mode == "base" else "--resume-step", str(step)])
     elif mode == "sft":
@@ -170,8 +205,13 @@ def train_direct(stage, output, previous):
                         f"--nproc-per-node={workers}", "-m", "scripts."+module, *args], check=True)
     else:
         execute(module, args)
+    step = find_last_step(output, purpose="model") if local else stage["steps"]
     if mode == "sft" and "checkpoint_id" in previous:
-        verify_sft_parent(output, stage["steps"], previous["checkpoint_id"])
+        verify_sft_parent(output, step, previous["checkpoint_id"])
+    if local:
+        if not epoch_complete(step):
+            raise ValueError("Local SFT needs a fully committed epoch and final evaluation before promotion")
+        return step
 
 
 @contextmanager
@@ -286,10 +326,11 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         expanded = list(spec["stages"])
         if "mid_training" in spec:
             from scripts.mid_train import compile_plan
+            from nanochat.training_routes.budgets import integer
             recipe = spec["mid_training"]
             if any(s["mode"] in ("context", "cpt") for s in expanded):
                 raise ValueError("Do not combine mid_training with explicit CPT stages")
-            mid = compile_plan(recipe, root)["stages"]
+            mid = compile_plan(recipe, root, source_context=integer(expanded[1], "max-seq-len"))["stages"]
             insertion = 3 if len(expanded) > 2 and expanded[2]["mode"] == "indexer" else 2
             expanded[insertion:insertion] = mid
         stages = validate(dict(spec, stages=expanded))
@@ -342,12 +383,21 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         extra = {"continual_paths": policies} if policies else {}
         if imported:
             extra["reward_prompts"] = set().union(*(head[1] for head in imported.values()))
+        local = next((s for s in stages if "local_recipe" in s), None)
+        if local:
+            from scripts import sft_cycle
+            extra["sft_rows"] = sft_cycle.audit_rows(local)
         bindings = audit_stage_splits(native, cases, **extra)
         if "strict_policy" in spec:
             from eval.strict import training_hashes
             probes = training_hashes(native, cases, spec.get("self_improve"), policies)
             if imported:
                 probes = set(probes).union(extra["reward_prompts"])
+            if local:
+                from nanochat.training_routes.admission import questions
+                probes = set(probes).union(key.hex() for split in extra["sft_rows"]
+                                           for row in split for key in questions(row["messages"]))
+        extra.pop("sft_rows", None)
         if not (root / "tokenizer").exists():
             execute("tok_train", stages[0].get("args", []))
         from nanochat.tokenizer import get_tokenizer
@@ -355,6 +405,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
         sample = "中文 test 123\n"
         if tok.decode(tok.encode(sample)) != sample:
             raise ValueError("Tokenizer roundtrip failed")
+        if local:
+            from nanochat.local_recipe import replay
+            replay(sft_cycle.validate(local), tok, local["local_recipe"]["capacity"])
         for stage in stages:
             if "qwen4_teacher" in stage:
                 from scripts.qwen4_teacher import check_student_inputs
@@ -530,7 +583,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                         continue
                     raise
             else:
-                train_direct(stage, output, previous)
+                actual_step = train_direct(stage, output, previous)
+                if "local_recipe" in stage:
+                    step = actual_step
             promote(i, stage, output, step, family)
 
         if "self_improve" in spec:
@@ -548,7 +603,10 @@ def run_cycle(spec, run_native, evaluate, gate_rejected):
                                candidate["checkpoint_id"])
 
             def audit(repair):
-                audit_stage_splits([*native, repair], cases, continual_paths=policies)
+                if local:
+                    extra["sft_rows"] = sft_cycle.audit_rows(local)
+                audit_stage_splits([*native, repair], cases, **extra)
+                extra.pop("sft_rows", None)
 
             publish(root / "improvement.json", run(config, promotion_check=check, audit_stage=audit))
         best = _best_candidate(accepted)

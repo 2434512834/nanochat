@@ -22,6 +22,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         else:
             super().__init__(config, layer_idx)
         self.latent_projection = config.dsa_mla
+        self.recompute_in_eval = False
         self.score_gap = config.dsa_score_gap
         self.dsa_backward = config.dsa_backward
         self.top_k = config.dsa_top_k or config.sparse_budget
@@ -183,7 +184,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         if full:
             chunk = t
         attend = self._attend
-        if self.training and torch.is_grad_enabled() and kv_cache is None:
+        if (self.training or self.recompute_in_eval) and torch.is_grad_enabled() and kv_cache is None:
             attend = partial(recompute, self._attend)
         for start in range(0, t, chunk):
             stop = min(start + chunk, t)

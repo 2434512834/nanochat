@@ -253,7 +253,7 @@ def _apply_muon(g, stacked_params, lr_t, wd_t):
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
 
 
-@torch.compile(dynamic=None)
+@torch.compile(dynamic=True)
 def _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16, chunked=False):
     reuse = not torch.compiler.is_compiling() and chunked and use_bf16
     work.copy_(_prepare_muon(work, momentum, momentum_t, use_bf16, block_rows, reuse_work=reuse).view_as(work))

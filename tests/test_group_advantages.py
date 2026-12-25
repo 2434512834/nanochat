@@ -102,8 +102,9 @@ def test_wrong_or_false_refusal_cannot_activate_online_reward(reply, size, bonus
     assert [adv for _, adv in sampled] == [0.0] * size
 
 
+@pytest.mark.parametrize("method", ["grpo", "center", "rloo"])
 def test_stage_rejects_flat_reward_before_optimizer_or_publication(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, method
 ):
     from scripts.stage_train import main
 
@@ -151,7 +152,7 @@ def test_stage_rejects_flat_reward_before_optimizer_or_publication(
         "--verifier",
         "numeric_last",
         "--advantage",
-        "grpo",
+        method,
     ]
     for key, prompt in [("train", "一加一"), ("validation", "二乘一")]:
         path = tmp_path / key
@@ -165,6 +166,10 @@ def test_stage_rejects_flat_reward_before_optimizer_or_publication(
     monkeypatch.setattr(
         GPT, "generate", lambda *a, **kw: iter(tok.encode("3") + [stop])
     )
+    def forbidden_step(*args, **kwargs):
+        pytest.fail("AdamW must not advance moments or apply decay for a flat reward group")
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", forbidden_step)
     with pytest.raises(ValueError, match="No reward variation"):
         main("rlvr")
     assert not list(output.rglob("*.pt"))

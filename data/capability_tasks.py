@@ -11,6 +11,7 @@ import tempfile
 
 
 VERSION = "capability-tasks-v2"
+FACT_PROTOCOL = "diverse-facts-v1"
 # Keep unrelated composition and binding inputs paired with the v1 baseline.
 _INPUT_STREAM = "capability-tasks-v1"
 SPLITS = ("train", "dev", "test")
@@ -185,11 +186,80 @@ def binding_groups(split, rng, *, varied_queries):
     return groups
 
 
-def generate_split(split, count, seed, *, everyday=False, binding=False, varied_queries=False):
+def _diverse_groups(split, rng):
+    """Create independent memory and grounding families with 0/1/2-hop queries."""
+    def entities():
+        names = set()
+        while len(names) < 4:
+            names.add("".join(rng.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ", k=8)))
+        return rng.sample(sorted(names), 4)
+
+    def references():
+        names = entities()
+        used = set(names)
+        aliases, links = names, []
+        for _ in range(SPLITS.index(split)):
+            layer = entities()
+            while used.intersection(layer):
+                layer = entities()
+            used.update(layer)
+            links.extend(f"{a}指向{b}" for a, b in zip(layer, aliases, strict=True))
+            aliases = layer
+        rng.shuffle(links)
+        mapping = "按下列映射逐级查找，" + "；".join(links) + "。" if links else ""
+        return names, aliases, mapping
+
+    # Equal-width identifiers, no split prefix or index in a target. Give every
+    # subject the same two events and sample a chronology independent of role.
+    codes = [f"{n:010d}" for n in rng.sample(range(10**10), 9)]
+    names, aliases, mapping = references()
+    target, other = rng.sample(range(3), 2)
+    events = [0, 1, 2] * 2
+    rng.shuffle(events)
+    seen, turns, order = set(), [], []
+    for i in events:
+        update = i in seen
+        verb = "更新" if update else "登记"
+        code = codes[i + 3] if update else codes[i]
+        turns.append((f"{verb} {names[i]} 的代号为 {code}。只回复已{verb}。", f"已{verb}"))
+        order.append("update" if update else "register")
+        seen.add(i)
+    questions = [("current", target, "当前", codes[target + 3]),
+                 ("previous", target, "更新前", codes[target]),
+                 ("other", other, "当前", codes[other + 3])]
+    rng.shuffle(questions)
+    for role, i, when, answer in questions:
+        turns.append((f"{mapping}{aliases[i]} {when}的代号是什么？只写代号。", answer))
+        order.append(role)
+
+    names, aliases, mapping = references()
+    target, swap = rng.sample(range(3), 2)
+    query = f"{mapping}{aliases[target]} 当前使用什么代号？有记录只写代号，无记录只写{UNKNOWN}。"
+    facts = codes[6:]
+    swapped = facts.copy()
+    swapped[target], swapped[swap] = facts[swap], facts[target]
+    missing = names.copy()
+    missing[target] = names[3]
+    rows = []
+    for task, subjects, values, answer in (
+        ("grounding_original", names, facts, facts[target]),
+        ("grounding_revised", names, swapped, swapped[target]),
+        ("grounding_missing", missing, facts, UNKNOWN),
+    ):
+        record = "；".join(f"{subjects[i]} 的代号为 {values[i]}" for i in range(3))
+        rows.append((task, [(f"依据本题记录回答。记录：{record}。{query}", answer)]))
+    rng.shuffle(rows)
+    return [("memory", turns)], order, rows
+
+
+def generate_split(split, count, seed, *, everyday=False, binding=False, varied_queries=False,
+                   diverse_facts=False):
     if split not in SPLITS or type(count) is not int or count < 1 or type(seed) is not int:
         raise ValueError("Expected a valid split, positive count and integer seed")
     if type(binding) is not bool or type(varied_queries) is not bool or (varied_queries and not binding):
         raise ValueError("Expected boolean flags; varied queries require --binding")
+    if type(diverse_facts) is not bool:
+        raise ValueError("Expected boolean diverse_facts")
     rng = random.Random(digest([_INPUT_STREAM, split, seed]))
     prefix = {"train": "A", "dev": "G", "test": "N"}[split]
     rows, cases = [], []
@@ -211,13 +281,19 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
             "memory": memory,
             "grounding": grounding_group(split, *names, *codes, facts),
         }
+        if diverse_facts:
+            stream = random.Random(digest([VERSION, FACT_PROTOCOL, split, seed, index]))
+            groups["memory"], turn_names, groups["grounding"] = _diverse_groups(split, stream)
         if everyday:
             groups.update(everyday_groups(split, index, random.Random(digest([seed, split, index]))))
         if binding:
             binding_rng = random.Random(digest([_INPUT_STREAM, "binding", seed, split, index]))
             groups.update(binding_groups(split, binding_rng, varied_queries=varied_queries))
         for task_family, transcripts in groups.items():
-            group_id = digest([VERSION, split, seed, task_family, index])
+            identity = [VERSION, split, seed, task_family, index]
+            if diverse_facts and task_family in ("memory", "grounding"):
+                identity.append(FACT_PROTOCOL)
+            group_id = digest(identity)
             for transcript_index, (task, turns) in enumerate(transcripts):
                 messages = []
                 for turn_index, (prompt, answer) in enumerate(turns):
@@ -251,7 +327,7 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
 
 
 def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, seed=42,
-                  everyday=False, binding=False, varied_queries=False):
+                  everyday=False, binding=False, varied_queries=False, diverse_facts=False):
     if type(train_count) is not int or train_count < len(ATOMICS):
         raise ValueError("train-count must cover every atomic operation and training order")
     target = Path(output_dir).resolve()
@@ -268,13 +344,15 @@ def write_dataset(output_dir, *, train_count=300, dev_count=30, test_count=60, s
         manifest["binding"] = True
     if varied_queries:
         manifest["varied_queries"] = True
+    if diverse_facts:
+        manifest["fact_protocol"] = FACT_PROTOCOL
     with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as temporary:
         stage = Path(temporary) / "dataset"
         stage.mkdir()
         previous_hashes = set()
         for split, count in counts.items():
             rows, cases = generate_split(split, count, seed, everyday=everyday, binding=binding,
-                                         varied_queries=varied_queries)
+                                         varied_queries=varied_queries, diverse_facts=diverse_facts)
             hashes = {case["source_hashes"][0] for case in cases}
             if len(hashes) != len(cases) or hashes & previous_hashes:
                 raise ValueError(f"Duplicate prompt within or across splits: {split}")
@@ -303,9 +381,12 @@ def load_rows(payload, split, manifest):
     from nanochat.training_routes.admission import parse_training_row
     rows = [parse_training_row(line) for line in payload.decode("utf-8").splitlines()]
     count = manifest["groups_per_family"][split]
+    if "fact_protocol" in manifest and manifest["fact_protocol"] != FACT_PROTOCOL:
+        raise ValueError("Unsupported fact_protocol")
     expected, _ = generate_split(split, count, manifest["seed"], everyday=manifest.get("everyday", False),
                                  binding=manifest.get("binding", False),
-                                 varied_queries=manifest.get("varied_queries", False))
+                                 varied_queries=manifest.get("varied_queries", False),
+                                 diverse_facts="fact_protocol" in manifest)
     if rows != expected:
         raise ValueError(f"{split} rows do not match the recorded capability generator and seed")
     return rows
@@ -320,6 +401,8 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--everyday", action="store_true", help="Include Chinese everyday tasks")
     parser.add_argument("--binding", action="store_true", help="Include paired direct and two-hop entity lookup")
+    parser.add_argument("--diverse-facts", action="store_true",
+                        help="Enable counterfactual swaps, balanced roles and held-out alias chains")
     parser.add_argument("--varied-queries", action="store_true",
                         help="Vary training paraphrases of --binding questions at fixed example count")
     args = parser.parse_args(argv)

@@ -108,6 +108,7 @@ if __name__ == "__main__":
                         help="Set compute precision for every training stage in the generated recipe")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--mid-budget", type=Path)
+    parser.add_argument("--sft-local-recipe", type=Path, help="Frozen local-sft-v1 file for exactly one SFT epoch")
     residual_options(parser)
     opts = parser.parse_args()
     config, summary = compile_recipe(
@@ -123,6 +124,12 @@ if __name__ == "__main__":
         if isinstance(mid, str):
             mid = parse_training_row(Path(mid).read_bytes())
         config["mid_training"] = apply_budget(mid, parse_training_row(opts.mid_budget.read_bytes()))
+    if opts.sft_local_recipe:
+        from scripts.sft_cycle import bind
+        if isinstance(config["mid_training"], str):
+            config["mid_training"] = parse_training_row(Path(config["mid_training"]).read_bytes())
+        bind(next(s for s in config["stages"] if s["mode"] == "sft"), opts.sft_local_recipe)
+        validate(config)
     print(json.dumps(summary, indent=2))
     if opts.output:
         with opts.output.open("x", encoding="utf8") as stream:

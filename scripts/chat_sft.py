@@ -51,6 +51,7 @@ from nanochat.training_routes.update_watch import watch_updates
 from nanochat.training_routes.metric_reduction import max_across_ranks as rank_max
 from nanochat.update_diagnostics import capture_update_probe, summarize_update_probe
 from nanochat.runtime_consistency import validate_runtime_signature
+from nanochat.control import CONTROL_POLICY, control_codes, packed_control_levels
 import torch.distributed as dist
 from nanochat.training_routes.recompute import configure_memory
 from scripts.training_cli import cli_supplied, sft_parser
@@ -150,6 +151,10 @@ if args.reject_cross_split_duplicates and not args.sft_dataset_path:
     parser.error("--reject-cross-split-duplicates requires --sft-dataset-path")
 if args.reset_conversation_positions and not args.isolate_conversations:
     parser.error("--reset-conversation-positions=1 requires --isolate-conversations=1")
+if args.conditional_embedding and args.resume_step is None and args.init_source == "base":
+    if args.load_optimizer and cli_supplied("load_optimizer"):
+        parser.error("Adding conditional embeddings changes the BASE optimizer layout. Use --load-optimizer=0")
+    args.load_optimizer = 0
 if args.model_step is not None and args.model_step < 0:
     parser.error("--model-step must be nonnegative")
 for option in ("max_seq_len", "device_batch_size", "total_batch_size"):
@@ -254,6 +259,17 @@ model, tokenizer, meta = load_model(
     allow_precision_change=not resuming,
 )
 sft_origin = meta["sft_parent_id"] if resuming else meta["checkpoint_id"]
+if args.conditional_embedding is None:
+    args.conditional_embedding = model.config.conditional_embedding
+if args.conditional_embedding != model.config.conditional_embedding:
+    if resuming or not args.conditional_embedding:
+        parser.error("--conditional-embedding conflicts with the checkpoint architecture")
+    model.enable_conditional_embedding()
+if args.conditional_embedding:
+    if not args.isolate_conversations:
+        parser.error("Conditional SFT requires --isolate-conversations=1")
+    if model.control_embedding.numel() >= 1024 and model.config.n_embd % ddp_world_size:
+        parser.error("Conditional AdamW sharding requires model width divisible by world size")
 print0(f"[SFT] {'Resume' if resuming else 'Base source'} | step {meta['step']} | "
        f"checkpoint ID {meta.get('checkpoint_id')} | {meta['checkpoint_dir']}")
 print0(f"[SFT] Model config: {asdict(model.config)}")
@@ -270,6 +286,7 @@ lr_source = meta if resuming else meta.get("base_optimizer", meta)
 pretrain_user_config = lr_source.get("user_config", {})
 matrix_optimizer = pretrain_user_config.get("matrix_optimizer", "muon")
 validate_runtime_signature({
+    "conditional_embedding": args.conditional_embedding,
     "matrix_optimizer": matrix_optimizer,
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
@@ -798,6 +815,27 @@ resume_config = {
     )
 }
 resume_config["world_size"] = ddp_world_size
+control_by_split = {}
+if args.conditional_embedding:
+    control_error = None
+    try:
+        control_by_split = {split: control_codes(dataset) for split, dataset in datasets.items()}
+        if not any(control_by_split["train"]):
+            raise ValueError("Training has no first-user 精简等级 0..3 instructions")
+        resume_config["control_policy"] = {
+            "version": CONTROL_POLICY,
+            "codes_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in control_by_split.items()},
+        }
+    except Exception as error:
+        control_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    local_control = (resume_config.get("control_policy"), control_error)
+    control_states = [local_control]
+    if ddp:
+        control_states = [None] * ddp_world_size
+        dist.all_gather_object(control_states, local_control)
+    if any(error or policy != local_control[0] for policy, error in control_states):
+        raise ValueError(f"Conditional SFT data or rank mismatch: {control_states}")
+    print0("SFT control examples (0..3): " + str([control_by_split["train"].count(i) for i in range(1, 5)]))
 resume_config["matrix_optimizer"] = matrix_optimizer
 resume_config["loss_policy"] = loss_policy
 resume_config["sampling_recipe_sha256"] = sampling_recipe_sha256
@@ -1476,6 +1514,15 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         "backward_attempts": exposure_summary("backward_counts"),
         "committed_updates": exposure_summary("committed_counts"),
     }
+    if args.conditional_embedding:
+        by_level = {key: 0 for key in ("none", "0", "1", "2", "3")}
+        for state in rank_states:
+            for index, count in state["committed_item_targets"].items():
+                code = control_by_split["train"][int(index)]
+                by_level[str(code - 1) if code else "none"] += count
+        if sum(by_level.values()) != committed_targets:
+            raise RuntimeError("SFT compression levels disagree with committed targets")
+        exposure_counts["control_supervised_tokens"] = by_level
     if local_mix:
         indices = [int(i) for state in rank_states for i, n in state["committed_counts"].items()
                    for _ in range(n)]
@@ -1483,7 +1530,8 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             raise RuntimeError("frozen recipe index committed twice")
         exposure_counts["local_distribution"] = local_recipe.committed_distribution(
             train_dataset, indices, args.max_seq_len+1, ddp_world_size,
-            token_summary["input_tokens"]-skipped_input, committed_targets)
+            token_summary["input_tokens"]-skipped_input, committed_targets,
+            difficulty=local_recipe.uses_difficulty(recipe["spec"]))
     global_task_targets = Counter()
     global_source_targets = Counter()
     for state in rank_states:
@@ -1676,6 +1724,9 @@ def run_final_test():
     test_loader = build_test_loader()
     test_sft_metrics = evaluate_sft_metrics(
         model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
+        control_codes=control_by_split.get("test"),
+        region_weights=region_weights if track_regions else None,
+        content_accuracy=args.sft_content_accuracy,
         reset_document_positions=bool(args.reset_conversation_positions),
         should_stop=lambda: stop_reason() is not None,
     )
@@ -1690,6 +1741,7 @@ def run_final_test():
         "test/target_ce": test_sft_metrics["target_ce"],
         "test/assistant_end_accuracy": test_sft_metrics["assistant_end_accuracy"],
         "test/assistant_end_count": test_sft_metrics["assistant_end_count"],
+        **{f"test/{k}": v for k, v in test_sft_metrics.items() if k.startswith("content_")},
     })
     return test_sft_metrics
 
@@ -1759,6 +1811,8 @@ while True:
         val_loader = build_val_loader()
         val_metrics = evaluate_sft_metrics(
             model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
+            control_codes=control_by_split.get("val"),
+            content_accuracy=args.sft_content_accuracy,
             reset_document_positions=bool(args.reset_conversation_positions),
             task_for_index=val_task_for_index,
             should_stop=lambda: stop_reason() is not None,
@@ -1808,6 +1862,7 @@ while True:
                 "val/target_ce": val_metrics["target_ce"],
                 "val/assistant_end_accuracy": stop_accuracy,
                 "val/assistant_end_count": val_metrics["assistant_end_count"],
+                **{f"val/{k}": v for k, v in val_metrics.items() if k.startswith("content_")},
                 "val/answer_target_ce": answer_ce,
                 "val/answer_target_count": val_metrics["answer_target_count"],
             })
@@ -2052,11 +2107,15 @@ while True:
         for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
             try:
                 with profile_region("nanochat.train.forward"):
+                    control = {}
+                    if args.conditional_embedding:
+                        control["control_level"] = packed_control_levels(control_by_split["train"], exposures, docs)
                     loss_sum = model(
                         x, y, loss_reduction="none" if track_regions else "sum", document_ids=docs,
                         reset_document_positions=bool(args.reset_conversation_positions),
                         sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
                         sparse_lm_head_targets_verified=use_sparse,
+                        **control,
                     )
                 if track_regions:
                     per_token = loss_sum.view_as(y)

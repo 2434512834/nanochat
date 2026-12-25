@@ -20,6 +20,7 @@ from nanochat.assistant_response import ToolEvent
 from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.context_policy import resolve_context_policy
+from nanochat.control import validate_request_level
 from nanochat.generation_config import validate_prompt_tokens
 from nanochat.generation_config import validate_sampling_config
 
@@ -55,6 +56,7 @@ class KVCache:
         self.prev_embedding = None
         self.prev_token = None
         self.state_owner = None
+        self.control_level = None
         self.hybrid = {}
         self.pending_hybrid = {}
 
@@ -64,6 +66,7 @@ class KVCache:
         self.prev_embedding = None
         self.prev_token = None
         self.state_owner = None
+        self.control_level = None
         self.hybrid.clear()
         self.pending_hybrid.clear()
 
@@ -150,6 +153,7 @@ class KVCache:
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
         self.state_owner = other.state_owner
+        self.control_level = other.control_level
         self.hybrid = {
             layer: tuple(item.expand(self.batch_size, *item.shape[1:]).clone() for item in state)
             for layer, state in other.hybrid.items()
@@ -386,7 +390,7 @@ class Engine:
                        top_k=None, seed=42, *, top_p=1.0, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
                        action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
-                       images=None, mtp_draft_cache=False):
+                       images=None, mtp_draft_cache=False, control_level=None):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -401,6 +405,10 @@ class Engine:
         validate_prompt_tokens(tokens, getattr(self.model.config, "vocab_size", getattr(self.model, "vocab_size", None)))
         if cache_scope is not None and (type(cache_scope) is not str or not cache_scope.strip()):
             raise ValueError("cache_scope must be a non-empty string")
+        validate_request_level(control_level, getattr(self.model.config, "conditional_embedding", False))
+        if control_level is not None and (speculative or images is not None):
+            raise ValueError("control_level supports standard text decoding only")
+        control = {} if control_level is None else {"control_level": control_level}
         if prefix_length is not None and (type(prefix_length) is not int or not 0 < prefix_length < len(tokens)):
             raise ValueError("prefix_length must leave at least one prompt token")
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
@@ -507,20 +515,21 @@ class Engine:
             prefill_calls += 1
             size = prefill_chunk_size or len(tokens)
             start = 0
-            restored = cache.restore(self.model, cache_scope, prefix, kv_cache_prefill) if prefix else None
+            scope = cache_scope if control_level is None else (cache_scope, control_level)
+            restored = cache.restore(self.model, scope, prefix, kv_cache_prefill) if prefix else None
             if restored is not None:
                 revision, namespace, start = restored
                 if start < len(prefix):
                     while start < len(prefix):
                         end = min(start + size, len(prefix))
-                        self.model.forward(ids[:, start:end], kv_cache=kv_cache_prefill, logits_mode="none")
+                        self.model.forward(ids[:, start:end], kv_cache=kv_cache_prefill, logits_mode="none", **control)
                         start = end
                     cache.save(revision, namespace, prefix, kv_cache_prefill)
             while start + size < len(tokens):
-                self.model.forward(ids[:, start:start + size], kv_cache=kv_cache_prefill, logits_mode="none")
+                self.model.forward(ids[:, start:start + size], kv_cache=kv_cache_prefill, logits_mode="none", **control)
                 start += size
             extra = {} if images is None else {"images": images}
-            return self.model.forward(ids[:, start:], kv_cache=kv_cache_prefill, logits_mode="last", **extra)
+            return self.model.forward(ids[:, start:], kv_cache=kv_cache_prefill, logits_mode="last", **extra, **control)
 
         def observe_phase(name, run):
             return run() if phase_observer is None else phase_observer(name, run)
@@ -616,7 +625,7 @@ class Engine:
             # token tensor on-device instead of uploading its Python copy.
             ids = (samples if len(sample_rows) == num_samples else
                    torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1))
-            logits = self.model.forward(ids, kv_cache=kv_cache_decode, logits_mode="last")[:, -1, :]
+            logits = self.model.forward(ids, kv_cache=kv_cache_decode, logits_mode="last", **control)[:, -1, :]
 
     def generate_batch(self, tokens, num_samples=1, *, return_metadata=False, **kwargs):
         """

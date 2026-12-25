@@ -21,6 +21,10 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
         return None, "signature must be a dict"
     missing = set(_FIELDS) - set(signature)
     fields = _FIELDS
+    if "conditional_embedding" in signature:
+        if type(signature["conditional_embedding"]) is not bool:
+            return None, "conditional_embedding must be a bool"
+        fields += ("conditional_embedding",)
     execution = ("fa2_mode", "fa2_chunk_size", "full_sequence_backend")
     if "fa2_deterministic" in signature:
         if type(signature["fa2_deterministic"]) is not bool:

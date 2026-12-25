@@ -176,6 +176,7 @@ def verify(entry):
     meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
     if meta["checkpoint_id"] != entry["checkpoint_id"]:
         raise ValueError("Checkpoint changed since training")
+    return meta.get("tokenizer", {}).get("sha256")
 
 
 def publish(path, value):
@@ -185,6 +186,7 @@ def publish(path, value):
 
 
 def select(root, reports, inventory):
+    from . import strict_evidence
     if (root/"selection.json").exists() or (root/"final.json").exists():
         raise ValueError("Selection already frozen")
     pool = read(root/"training_candidates.json")
@@ -192,14 +194,27 @@ def select(root, reports, inventory):
     previous, best, best_score = None, None, -1
     decisions = []
     protocol = None
+    receipt_protocols = None
     samples = set()
     for entry in pool["candidates"]:
         uid = entry["checkpoint_id"]
         if not re.fullmatch("[a-zA-Z0-9_-]+", uid):
             raise ValueError("Invalid checkpoint ID")
-        verify(entry)
+        tokenizer = verify(entry)
         report = read(reports/(uid+".json"))
         result = inspect_report(report, metrics, uid, "dev", previous)
+        raw = report.get("receipt_schema") == strict_evidence.SCHEMA
+        archives = list((reports/uid).glob("*.receipts.json"))
+        if (raw != bool(archives) or ("receipt_schema" in report and not raw)
+                or raw != any("receipt_protocol" in row for row in report["results"].values())):
+            raise ValueError("Missing raw evidence or inconsistent development mode")
+        current = strict_evidence.verify_archives(reports/uid, report, tokenizer) if raw else {}
+        if receipt_protocols is not None and current != receipt_protocols:
+            raise ValueError("External evaluation mode or sampling changed across candidates")
+        receipt_protocols = current
+        if raw:
+            result["raw_evidence_digest"] = digest(report)
+            result["receipt_protocols"] = current
         samples.update(report_samples(report))
         binding = {k:v["protocol"] for k,v in result["results"].items()}
         if protocol is not None and binding != protocol:
@@ -220,11 +235,14 @@ def select(root, reports, inventory):
                   exclusions_digest=digest(excluded),
                   inventory=str(inventory.resolve()), inventory_digest=inventory_digest,
                   development_digest=digest(decisions))
+    if receipt_protocols:
+        frozen["receipt_protocols"] = receipt_protocols
     publish(root/"selection.json", frozen)
     return dict(selected=best, selection_id=frozen["selection_id"])
 
 
-def final(root, path):
+def final(root, path, *, receipts=None):
+    from . import strict_evidence
     # No candidate list, baseline, gate callback or training entry point here.
     if (root/"final.json").exists():
         raise ValueError("Final report already recorded")
@@ -234,10 +252,22 @@ def final(root, path):
         raise ValueError("Development decisions changed after selection")
     entry = frozen["selected"]
     winner = max((d for d in decisions if d["passed"]), key=lambda d:d["composite"])
-    if winner["checkpoint_id"] != entry["checkpoint_id"]:
+    if (winner["checkpoint_id"] != entry["checkpoint_id"]
+            or winner.get("receipt_protocols") != frozen.get("receipt_protocols")):
         raise ValueError("Frozen selection differs from development winner")
     verify(entry)
     report = read(path)
+    raw = "receipt_protocols" in frozen
+    if raw != ("receipt_schema" in report) or (raw and (
+            report.get("receipt_schema") != strict_evidence.SCHEMA or
+            not receipts or set(receipts) != set(frozen["receipt_protocols"]))):
+        raise ValueError("Final evidence differs from the frozen evaluation protocol")
+    if raw:
+        for name, protocol in frozen["receipt_protocols"].items():
+            row, record = report["results"][name], receipts[name]
+            if (row["receipt_protocol"] != protocol or strict_evidence.protocol_id(record) != protocol
+                    or row["receipt_sha256"] != record["receipt_sha256"] or row["score"] != record["score"]):
+                raise ValueError("Final result differs from verified receipts")
     if report["selection_id"] != frozen["selection_id"]:
         raise ValueError("Final evaluation must reference the frozen selection")
     metrics = validate_policy(frozen["policy"])

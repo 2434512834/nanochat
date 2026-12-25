@@ -11,6 +11,16 @@ from scripts.stage_pipeline import run_pipeline
 ORDER = ("knowledge", "math", "code", "logic", "instructions", "long", "fusion")
 
 
+def check_context(mid, capacity):
+    """The training window may shrink. The model capacity must not."""
+    for stage in mid["stages"]:
+        if stage["context"] > capacity:
+            if not stage.get("extend"):
+                raise ValueError(f"{stage['name']} window exceeds parent context without an extension")
+            capacity = stage["context"]
+    return capacity
+
+
 def require_budget(spec):
     """New formal cycles only. Frozen plans are checked separately on resume."""
     base, = [stage for stage in spec["stages"] if stage["mode"] == "base"]
@@ -31,20 +41,23 @@ def budget_summary(spec):
     if budgets:
         mid = apply_budget(mid, budgets)
     rows = []
+    anchor = "indexer" if any(s["mode"] == "indexer" for s in spec["stages"]) else "base"
     for stage in spec["stages"]:
         mode = stage["mode"]
-        if mode == "sft":
-            for item in mid["stages"]:
-                plan = budgets.get(item["name"], {})
-                windows = plan.get("global_windows", mid.get("processes", 1))
-                rows.append(dict(mode="cpt", name=item["name"], updates=item["steps"],
-                                 global_windows=windows, planned_tokens=plan.get("target"),
-                                 primary_tokens=plan.get("train_target"), coverage=plan.get("min_train_coverage"),
-                                 input_ceiling=windows * item["steps"] * item["context"]))
         row = dict(mode=mode, steps=stage.get("steps"))
         if mode in ("base", "sft"):
             batch = _integer(stage, "total-batch-size")
-            if batch:
+            micro = _integer(stage, "device-batch-size")
+            context = _integer(stage, "max-seq-len")
+            if batch and micro and context:
+                from nanochat.training_config import accumulation_plan
+                _, _, accumulation = accumulation_plan(batch, micro, context, stage.get("processes", 1))
+                row.update(context=context, accumulation_steps=accumulation)
+            if "local_recipe" in stage:
+                row.update(steps=None, epochs=1, global_batch_tokens=batch,
+                           samples=stage["local_recipe"]["samples"],
+                           supervised_tokens=stage["local_recipe"]["supervised_tokens"])
+            elif batch:
                 row.update(global_batch_tokens=batch, planned_input_tokens=batch * stage["steps"])
         elif mode in ("agent", "joint", "rlvr"):
             groups = stage["steps"] * stage.get("processes", 1) * _integer(stage, "accumulation-steps", 1)
@@ -53,6 +66,17 @@ def budget_summary(spec):
                        policy_epochs=_integer(stage, "policy-epochs", 1),
                        reply_budget=_integer(stage, "reply-budget"))
         rows.append(row)
+        if mode == anchor:
+            for item in mid["stages"]:
+                plan = budgets.get(item["name"], {})
+                windows = plan.get("global_windows", mid.get("processes", 1))
+                rows.append(dict(mode="cpt", name=item["name"], updates=item["steps"],
+                                 global_windows=windows, planned_tokens=plan.get("target"),
+                                 accumulation_steps=windows // mid.get("processes", 1),
+                                 input_tokens_per_update_ceiling=windows * item["context"],
+                                 max_train_repeat_ratio=plan.get("max_train_repeat_ratio"),
+                                 primary_tokens=plan.get("train_target"), coverage=plan.get("min_train_coverage"),
+                                 input_ceiling=windows * item["steps"] * item["context"]))
     error = None
     try:
         require_budget(spec)
@@ -70,7 +94,7 @@ def apply_budget(spec, budgets):
         raise ValueError("Supply a budget for each of the seven MID stages")
     workers = spec.get("processes", 1)
     managed = {"--accumulation-steps", "--min-supervised-tokens", "--max-seq-len",
-               "--min-train-tokens", "--min-train-coverage"}
+               "--min-train-tokens", "--min-train-coverage", "--max-train-repeat-ratio"}
     if any(isinstance(b, dict) and "min_train_coverage" in b for b in budgets.values()):
         managed.add("--sampler")
     if any(arg.split("=", 1)[0] in managed for arg in spec.get("runtime_args", [])):
@@ -78,7 +102,7 @@ def apply_budget(spec, budgets):
     stages = []
     for stage in spec["stages"]:
         plan = budgets[stage["name"]]
-        if not isinstance(plan, dict) or set(plan) - {"train_target", "min_train_coverage"} != {
+        if not isinstance(plan, dict) or set(plan) - {"train_target", "min_train_coverage", "max_train_repeat_ratio"} != {
                 "target", "targets_per_window", "global_windows"}:
             raise ValueError("Expected target, targets_per_window and global_windows")
         target, estimate, windows = (plan[k] for k in ("target", "targets_per_window", "global_windows"))
@@ -93,15 +117,21 @@ def apply_budget(spec, budgets):
             coverage = plan["min_train_coverage"]
             if "train_target" not in plan or type(coverage) not in (float, int) or not 0 < coverage <= 1:
                 raise ValueError("Coverage requires a primary target and a fraction in (0, 1]")
+        if "max_train_repeat_ratio" in plan:
+            cap = plan["max_train_repeat_ratio"]
+            if "min_train_coverage" not in plan or type(cap) not in (float, int) or not 0 <= cap <= 1:
+                raise ValueError("Primary repeat ratio requires document coverage and a cap in [0, 1]")
         stages.append(dict(stage, steps=(target + batch - 1) // batch))
     return dict(spec, stages=stages, supervision_budget=budgets)
 
 
-def compile_plan(spec, root):
+def compile_plan(spec, root, *, source_context=None):
     if "supervision_budget" in spec:
         spec = apply_budget(spec, spec["supervision_budget"])
     if [s["name"] for s in spec["stages"]] != list(ORDER):
         raise ValueError(f"Expected stages in order {ORDER}")
+    if source_context is not None:
+        check_context(spec, source_context)
     root.mkdir(parents=True, exist_ok=True)
     stages = []
     for stage in spec["stages"]:
@@ -118,6 +148,8 @@ def compile_plan(spec, root):
                 args.extend(["--min-train-tokens", str(plan["train_target"])])
             if "min_train_coverage" in plan:
                 args.extend(["--sampler=fair", "--min-train-coverage", str(plan["min_train_coverage"])])
+            if "max_train_repeat_ratio" in plan:
+                args.extend(["--max-train-repeat-ratio", str(plan["max_train_repeat_ratio"])])
         for key, path in tasks.items():
             args.extend(["--task", key, path])
         weights = stage["weights"]
@@ -135,7 +167,12 @@ def compile_plan(spec, root):
         elif objective != "ce":
             raise ValueError("Choose ce, fim or kd")
         if stage.get("extend"):
-            args.extend(["--extend-context-to", str(stage["context"])])
+            if source_context is None or source_context < stage["context"]:
+                args.extend(["--extend-context-to", str(stage["context"])])
+                source_context = stage["context"]
+            else:
+                # Train the shorter window without reducing the parent's inference capacity.
+                args.append("--require-full-length")
         gates = [dict(split=split, metric="loss", op="max_increase", value=limit)
                  for split, limit in [("validation", stage.get("max_increase", 0)),
                                       ("replay_validation", spec["max_replay_increase"])]]
@@ -160,12 +197,16 @@ def main():
             raise ValueError("Use a fresh run directory for a changed plan")
         publish(plan, spec)
         path = root/"pipeline.json"
-        publish(path, compile_plan(spec, root))
-        print(path)
+        context = None
         if args.execute:
             from nanochat.checkpoint_manager import _verify_candidate_checkpoint
             source = spec["source"]
-            uid = _verify_candidate_checkpoint(Path(source["dir"]), source["step"], purpose="model")["checkpoint_id"]
+            meta = _verify_candidate_checkpoint(Path(source["dir"]), source["step"], purpose="model")
+            context = meta["model_config"]["sequence_len"]
+        publish(path, compile_plan(spec, root, source_context=context))
+        print(path)
+        if args.execute:
+            uid = meta["checkpoint_id"]
             pointer = root/"promoted.json"
             if not pointer.exists():
                 publish(pointer, dict(source, checkpoint_id=uid))
