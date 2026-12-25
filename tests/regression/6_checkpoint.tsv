@@ -1,0 +1,15 @@
+id	risk	related_tests
+4.6.1	首次验证前 Checkpoint 发布失败。	-
+4.6.2	并发产物发布覆盖竞态。	checkpoint_faults.test_concurrent_saves_publish_only_one_verified_step
+4.6.3	Checkpoint 部分写入残留阻塞重试。	checkpoint_faults.test_enospc_after_preflight_preserves_previous_step_and_allows_retry checkpoint_manager.test_incomplete_save_keeps_previous_step_discoverable_and_can_retry
+4.6.4	DCP Checkpoint 中断后无法重试。	-
+4.6.5	Tokenizer 发布中断导致加载失败。	-
+4.6.6	Checkpoint 单 Rank 预检失败导致其他 Rank 超时。	checkpoint_faults.test_rank_preflight_and_abrupt_exit_do_not_publish
+4.6.7	旧版 SFT Checkpoint 加载兼容性失败。	checkpoint_manager.test_v1_with_matching_weight_and_optimizer_versions_is_rejected
+4.6.8	源文件变更后仍发布旧指纹报告。	-
+4.6.9	不完整报告冒充完整报告。	-
+4.6.10	非法 JSON 被计为完整输入。	-
+4.6.11	SQLite 逻辑损坏后仍继续发布。	-
+4.6.12	训练 RNG 状态无法精确恢复。	checkpoint_faults.test_base_rng_corruption_is_rejected_before_optimizer_restore
+4.6.13	Checkpoint 优化器状态与模型权重不匹配。	checkpoint_manager.test_model_and_optimizer_reject_files_from_another_step
+4.6.14	历史训练配置与当前恢复配置契约不一致。	checkpoint_manager.test_automatic_selection_does_not_hide_configuration_incompatibility checkpoint_faults.test_base_target_weighting_contract_is_required_for_exact_resume

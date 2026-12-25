@@ -1,0 +1,13 @@
+id	risk	related_tests
+4.9.1	训练性能退化。	-
+4.9.2	BF16 权重转换重复开销。	-
+4.9.3	代码冗余与实现质量问题。	-
+4.9.4	性能基准假设错误。	kv_cache_gpt.test_prefill_flops_account_for_last_position_projection
+4.9.5	性能实验条件不一致。	-
+4.9.6	性能条件不足仍判定实验完成。	-
+4.9.7	CUDA 同步破坏异步重叠。	-
+4.9.8	不必要的 GPU 内存分配。	-
+4.9.9	重复计算。	-
+4.9.10	不必要的 CPU-GPU 数据传输。	-
+4.9.11	无效缓存。	document_boundaries.test_row_group_cache_first_pass_has_no_hit_and_rejects_changed_file
+4.9.12	过度抽象和重复实现。	-

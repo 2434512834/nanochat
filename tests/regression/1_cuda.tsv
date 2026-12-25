@@ -1,0 +1,11 @@
+id	risk	related_tests
+4.1.1	CUDA 异步数据读取竞争。	document_boundaries.test_cuda_packed_batches_match_cpu_with_reused_buffers
+4.1.2	CUDA 跨 Stream 张量生命周期错误。	-
+4.1.3	CUDA Graph 输出缓冲区覆盖。	-
+4.1.4	专用预取流造成无关 GPU 同步等待。	-
+4.1.5	H2D 数据传输尚未完成时 CPU 覆盖 pinned memory。	document_boundaries.test_cuda_packed_batches_match_cpu_with_reused_buffers
+4.1.6	CUDA Tensor 在其他 Stream 消费完成前释放或复用。	-
+4.1.7	CUDA Graph 捕获与缓冲区复用之间的生命周期冲突。	-
+4.1.8	多微批、异步复制与反向传播之间的数据竞争。	document_boundaries.test_cuda_packed_batches_match_cpu_with_reused_buffers
+4.1.9	CUDA Event 和 Stream 依赖关系错误。	-
+4.1.10	GPU 异步执行造成的错误测试结论。	-

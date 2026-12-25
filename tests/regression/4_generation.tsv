@@ -1,0 +1,13 @@
+id	risk	related_tests
+4.4.1	BASE 诊断生成超出上下文。	-
+4.4.2	对话评测上下文边界漏计。	tokenizer.test_completion_preflight_preserves_latest_turn_and_reserves_the_output_budget
+4.4.3	Top-K 并列值超过 K。	engine.test_top_k_keeps_all_cutoff_ties
+4.4.4	Top-P 阈值边界错误。	-
+4.4.5	极低温度产生 NaN。	engine.test_low_and_high_temperature_keeps_ties_and_masked_probabilities_valid
+4.4.6	模型 Forward 输入超过上下文长度未拦截。	kv_cache_gpt.test_rope_overflow_keeps_cache_unchanged kv_cache_gpt.test_cached_forward_capacity_overflow_keeps_state_unchanged
+4.4.7	KV Cache 未写入位置的 NaN/Inf 污染注意力。	attention_fallback.test_cached_attention_read_only_uses_valid_prefix_and_left_window
+4.4.8	INT8 极短上下文部署探针误报。	-
+4.4.9	滑窗 KV Cache 无效读取历史数据。	attention_fallback.test_gpu_cached_read_only_sliding_window kv_cache_gpt.test_chunked_cache_state_matches_each_full_prefix_across_short_window
+4.4.10	Chunked Prefill 边界错误。	kv_cache_gpt.test_chunked_and_single_token_cached_logits_match_full_sequence kv_cache_gpt.test_failed_chunk_can_be_retried
+4.4.11	Smear 跨 Chunk 状态丢失。	kv_cache_gpt.test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear kv_cache_gpt.test_none_updates_cache_and_smear_before_following_decode
+4.4.12	GQA/QKV 投影尺寸假设错误。	attention_fallback.test_gqa attention_fallback.test_gqa_kvcache_chunk

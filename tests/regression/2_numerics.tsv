@@ -1,0 +1,23 @@
+id	risk	related_tests
+4.2.1	梯度范数溢出导致空更新。	-
+4.2.2	累计 Loss 数值溢出。	-
+4.2.3	BPB 计分传播 NaN。	loss_eval.test_bpb_ignores_nonfinite_unscored_loss_but_rejects_scored_loss loss_eval.test_bpb_fails_all_ranks_for_remote_nonfinite_loss
+4.2.4	BPB Loss 累加溢出。	-
+4.2.5	加权 Z-Loss 中间值溢出。	-
+4.2.6	SFT 混合采样总权重溢出。	-
+4.2.7	极端采样权重造成采样区间丢失。	-
+4.2.8	Top-K 并列值筛选错误。	engine.test_top_k_keeps_all_cutoff_ties
+4.2.9	Top-P 阈值边界错误。	-
+4.2.10	极低温度采样数值异常。	engine.test_low_and_high_temperature_keeps_ties_and_masked_probabilities_valid
+4.2.11	FP16/BF16 梯度归约溢出。	-
+4.2.12	LM Head 梯度 NaN。	-
+4.2.13	RLVR 掩码位置 NaN/Inf 污染。	-
+4.2.14	RLVR 非有限目标绕过梯度检查。	-
+4.2.15	FP16 Loss 缩放顺序导致溢出。	-
+4.2.16	加权 Loss 极端权重造成零损失和全零梯度。	-
+4.2.17	BASE BF16 训练静默零更新。	optimization_audit_regressions.test_fresh_stage_preserves_small_updates_to_bf16_source_table
+4.2.18	AdamW 二阶矩计算溢出。	optim.test_adamw_matches_torch_reference
+4.2.19	Muon 动量插值溢出。	-
+4.2.20	跨 Rank FP32 梯度平均溢出。	-
+4.2.21	Embedding 梯度计算不确定。	-
+4.2.22	FlashAttention 反向传播不确定。	-
