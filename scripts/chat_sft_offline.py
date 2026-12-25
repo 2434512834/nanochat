@@ -17,7 +17,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        world_size, dataset_path, need_test_split, mmlu_epochs,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
                        inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None,
-                       verify_rl_holdout=False):
+                       verify_rl_holdout=False, sampling_recipe=None):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -56,6 +56,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                 if source == "sft":
                     state = metadata.get("sft_resume") or {}
                     reasoning_corpus = reasoning_corpus or state.get("config", {}).get("reasoning_corpus")
+                    sampling_recipe = sampling_recipe or state.get("config", {}).get("sft_sampling_recipe")
                     # An explicit SFT resume needs every rank's optimizer and
                     # data state, even though the initial model load is model-only.
                     try:
@@ -89,7 +90,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                     load_split(verifiable_task_dir, split, for_training=split == "train")
             except (OSError, ValueError, KeyError) as error:
                 issues.append(f"verifiable task corpus: {error}")
-        else:
+        elif not _local_recipe(sampling_recipe, issues):
             task_caches.update({
                 ("HuggingFaceTB/smol-smoltalk", "default", "train"),
                 ("cais/mmlu", "all", "validation"),
@@ -115,6 +116,17 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
         base_dir=base,
     ))
     return issues
+
+
+def _local_recipe(path, issues):
+    if not path:
+        return False
+    from nanochat.local_recipe import FORMAT, read_recipe
+    try:
+        return read_recipe(path).get("format") == FORMAT
+    except (OSError, ValueError) as error:
+        issues.append(f"SFT recipe: {error}")
+        return False
 
 
 def require_sft_offline_resources(*, rank, world_size, ddp, **kwargs):

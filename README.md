@@ -197,7 +197,7 @@ Use `--attention-backend` for the current command. Training reads `NANOCHAT_TRAI
 
 | Value | Backend selection |
 |-------|-------------------|
-| `auto` | Try FA3, then FA2, then PyTorch SDPA. |
+| `auto` | Select once from device, dtype and head dimension. A failed probe stops the launch. |
 | `fa2` | Require FlashAttention 2. |
 | `fa2-torch` | Require PyTorch's CUDA FlashAttention implementation; full attention only for multi-token queries. |
 | `fa3` | Require FlashAttention 3. |
@@ -205,7 +205,15 @@ Use `--attention-backend` for the current command. Training reads `NANOCHAT_TRAI
 
 When you require FA2 or FA3, nanochat reports an error if the backend is unavailable or incompatible. In pretraining, `--attention` sets the model's head configuration with `mha`, `gqa-2`, or `gqa-4`. `--attention-backend` selects the implementation at runtime. Existing compatible checkpoints can be used directly after switching backends.
 
-For FA2 on an RTX 4060 Ti, start in the WSL GPU environment and install a compatible optional `flash-attn` wheel. Verify it with this project's PyTorch `2.9.1+cu128` on the actual device. Install the wheel and its runtime dependencies after `uv sync --extra gpu`, since another exact sync can remove packages installed outside the project lockfile. [FlashAttention installation](https://github.com/Dao-AILab/flash-attention#installation-and-features)
+For external FA2 on Linux x86-64 (including WSL), enable both extras on every sync. Source builds need a CUDA toolkit with nvcc and a C++ compiler. The example targets an A800 (SM80) with PyTorch 2.9.1+cu128. Omit `FLASH_ATTN_CUDA_ARCHS=80` for a build targeting other supported GPUs. Lower `MAX_JOBS` on hosts with limited memory.
+
+```bash
+FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_CUDA_ARCHS=80 MAX_JOBS=4 NVCC_THREADS=1 \
+  uv sync --locked --extra gpu --extra fa2 --group dev
+.venv/bin/python -m scripts.verify_flash --backend fa2 --output fa2-check.json
+```
+
+Use a fresh output filename for each probe. The [upstream FA3 release](https://github.com/Dao-AILab/flash-attention#flashattention-3-beta-release) targets Hopper. On A800 the project uses a separate [community FA3 build](https://huggingface.co/kernels-community/flash-attn3) via `kernels`. Verify that build with `--backend fa3` and a separate output file before selecting it. The FA2 extra does not install the FA3 kernel. See the [A800 workload comparison](docs/flash_validation.md) for differences between continuous training, prefill and decoding.
 
 With a tokenizer prepared and `NANOCHAT_DATASET_DIR` set, the following example uses FA2 for a single-GPU GQA run. SFT loads that base checkpoint, and the chat CLI loads the resulting SFT checkpoint.
 
@@ -218,7 +226,7 @@ python -m scripts.chat_cli --attention-backend=fa2 --model-tag=d8-fa2
 
 The standalone inference commands still accept `NANOCHAT_ATTENTION_BACKEND` and `NANOCHAT_DTYPE` as legacy fallbacks. Migrate training launches to the training variables or set the corresponding CLI flags explicitly.
 
-Attention `auto` selects one backend before loading. On CUDA it selects FA3 for BF16 with a head dimension divisible by eight and FA2 otherwise. Non-CUDA devices use SDPA. A failed load or probe stops the launch. To use SDPA on CUDA, pass `--attention-backend=sdpa`. Independent-document training uses segmented SDPA for packed batches and records the separately selected cache backend. Base training saves per-rank reports under `base_checkpoints/<model-tag>/attention_preflight/` and embeds the rank-zero report in the run manifest and checkpoint training policy.
+GPU profiles can select a backend based on the stage, attention variant, document isolation and installed packages. Without a profile or checkpoint override, dense CUDA FP16/BF16 base training defaults to FA2. The generic CUDA `auto` resolver selects FA3 for BF16 with a head dimension divisible by eight and FA2 otherwise. Non-CUDA devices use SDPA. A failed load or probe stops the launch. To use SDPA on CUDA, pass `--attention-backend=sdpa`. Independent-document training can use variable-length FA2 or segmented SDPA for packed batches. Base training saves per-rank reports under `base_checkpoints/<model-tag>/attention_preflight/` and embeds the rank-zero report in the run manifest and checkpoint training policy.
 
 ## Precision / dtype
 

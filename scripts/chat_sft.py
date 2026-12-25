@@ -81,6 +81,7 @@ from scripts.chat_sft_core import (
     validate_sft_final_eval_report, validation_capacity,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
+from nanochat import local_recipe
 from scripts.sft_admission import (
     ADMITTED_LR_POLICY, STEP_LR_POLICY,
     combine_admission_plans, prepare_examples,
@@ -103,7 +104,7 @@ def validate_data_policy():
     if sum(bool(path) for path in local_sources) > 1:
         parser.error("--sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive")
     if args.sft_sampling_recipe and any(local_sources):
-        parser.error("--sft-sampling-recipe requires the built-in TaskMixture")
+        parser.error("--sft-sampling-recipe is a standalone input and cannot be combined with source paths")
     if args.sft_test_tokens < 0 or (args.sft_test_tokens and not any(local_sources[:2])):
         parser.error("--sft-test-tokens requires legacy LCCC or verifiable data; sealed reasoning test is separate")
     if args.verifiable_task_dir or args.reasoning_corpus:
@@ -206,6 +207,7 @@ require_sft_offline_resources(
     dataset_path=args.sft_dataset_path,
     verifiable_task_dir=args.verifiable_task_dir,
     reasoning_corpus=args.reasoning_corpus,
+    sampling_recipe=args.sft_sampling_recipe,
     need_test_split=bool(args.sft_test_tokens),
     mmlu_epochs=args.mmlu_epochs,
     gsm8k_epochs=args.gsm8k_epochs,
@@ -378,9 +380,13 @@ loss_policy = {
 }
 if resuming and loss_policy != saved_loss_policy:
     parser.error("The effective SFT loss policy differs from the checkpoint")
-if args.loss_mode == "token_weighted" and not args.reasoning_corpus:
-    parser.error("--loss-mode token_weighted requires --reasoning-corpus with explicit supervision regions")
-track_regions = bool(args.reasoning_corpus)
+recipe = local_recipe.read_recipe(args.sft_sampling_recipe)
+local_mix = recipe.get("format") == local_recipe.FORMAT
+if local_mix:
+    if args.num_iterations != -1 or args.chatcore_every > 0 or args.verify_rl_holdout:
+        parser.error("Local recipes require a single epoch, --chatcore-every=-1 and separate RL validation")
+    args.mmlu_epochs = args.gsm8k_epochs = 0
+track_regions = bool(args.reasoning_corpus or local_mix or args.loss_mode == "token_weighted")
 user_config["loss_policy"] = loss_policy
 if ddp:
     loss_policies = [None] * ddp_world_size
@@ -548,7 +554,9 @@ if not resuming:
 
 # SFT data mixture and DataLoader
 validation_partition = None
-if args.reasoning_corpus:
+if local_mix:
+    train_dataset, val_dataset = local_recipe.replay(recipe, tokenizer, args.max_seq_len + 1)
+elif args.reasoning_corpus:
     from data.reasoning_corpus import load_split as load_reasoning_split
     train_dataset = load_reasoning_split(args.reasoning_corpus, "train")
     val_dataset = load_reasoning_split(args.reasoning_corpus, "dev")
@@ -621,9 +629,9 @@ if isinstance(val_dataset, TaskMixture):
         return type(val_dataset.tasks[val_dataset.index_map[index][0]]).__name__
 else:
     val_task_names = ({row["task"] for row in val_dataset}
-                      if args.verifiable_task_dir or args.reasoning_corpus else {type(val_dataset).__name__})
+                      if local_mix or args.verifiable_task_dir or args.reasoning_corpus else {type(val_dataset).__name__})
     def val_task_for_index(index):
-        return (val_dataset[index]["task"] if args.verifiable_task_dir or args.reasoning_corpus
+        return (val_dataset[index]["task"] if local_mix or args.verifiable_task_dir or args.reasoning_corpus
                 else type(val_dataset).__name__)
 if test_eval_steps:
     datasets["test"] = (load_verifiable_split(args.verifiable_task_dir, "test")
@@ -655,6 +663,8 @@ if not use_dummy_wandb:
 
 def training_data_fingerprint():
     """Hash train and active evaluation shards plus their manifests."""
+    if local_mix:
+        return recipe["recipe_sha256"]
     if args.reasoning_corpus:
         root = Path(args.reasoning_corpus).resolve()
         paths = [root / name for name in ("manifest.json", "train.jsonl", "dev.jsonl")]
@@ -747,9 +757,10 @@ if args.verify_rl_holdout:
 
 sampling_recipe_sha256 = None
 content_cluster_map_sha256 = None
-if args.sft_sampling_recipe:
-    import json
-    recipe = json.loads(Path(args.sft_sampling_recipe).read_text(encoding="utf-8"))
+if local_mix:
+    sampling_recipe_sha256 = recipe["recipe_sha256"]
+    content_cluster_map_sha256 = local_recipe.digest(recipe["spec"].get("clusters", {}))
+elif args.sft_sampling_recipe:
     labels = [type(task).__name__ for task in train_dataset.tasks]
     cluster_ids = [
         [normalized_content_hash(task[index]) for index in range(len(task))]
@@ -861,6 +872,10 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
             return None  # Keep the full problem or memory episode.
         return rendered
     def source_info(index):
+        if local_mix:
+            row = dataset[index]
+            return {"task": row["task"], "task_instance": row["source_id"],
+                    "sample_id": row["sample_id"], "source_index": row["source_index"]}
         if args.verifiable_task_dir or args.reasoning_corpus:
             row = dataset[index]
             return {"task": row["task"], "task_instance": row["task"],
@@ -885,7 +900,7 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
     return ConversationPacker(
         dataset, render, tokenizer.get_bos_token_id(), capacity,
         args.device_batch_size, rank=ddp_rank, world_size=ddp_world_size,
-        buffer_size=buffer_size,
+        buffer_size=1 if local_mix and split == "train" else buffer_size,
         repeat=(split == "train" and args.num_iterations > 0) if repeat is None else repeat,
         seed=args.sft_shuffle_seed,
         source_info=source_info,
@@ -1006,6 +1021,8 @@ if lr_progress_policy == ADMITTED_LR_POLICY or args.reasoning_corpus:
         if train_packer.repeat and any(plan != plans[0] for plan in plans[1:]):
             raise ValueError("SFT ranks disagree on full-corpus admission")
         admission_plan = combine_admission_plans(plans[:1] if train_packer.repeat else plans, len(train_dataset))
+        if local_mix and admission_plan["accepted_examples"] != len(train_dataset):
+            raise ValueError("frozen local mixture lost examples during admission")
         if resuming and resume_meta.get("admission_plan") != admission_plan:
             raise ValueError("SFT effective admission budget or rendered data differs from the checkpoint")
     except Exception as error:
@@ -1353,7 +1370,7 @@ def content_audit_for_index(index):
 def task_for_train_index(index):
     if isinstance(train_dataset, TaskMixture):
         return type(train_dataset.tasks[train_dataset.index_map[index][0]]).__name__
-    if args.verifiable_task_dir or args.reasoning_corpus:
+    if local_mix or args.verifiable_task_dir or args.reasoning_corpus:
         return train_dataset[index]["task"]
     return "LCCC"
 
@@ -1459,6 +1476,14 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         "backward_attempts": exposure_summary("backward_counts"),
         "committed_updates": exposure_summary("committed_counts"),
     }
+    if local_mix:
+        indices = [int(i) for state in rank_states for i, n in state["committed_counts"].items()
+                   for _ in range(n)]
+        if len(set(indices)) != len(indices):
+            raise RuntimeError("frozen recipe index committed twice")
+        exposure_counts["local_distribution"] = local_recipe.committed_distribution(
+            train_dataset, indices, args.max_seq_len+1, ddp_world_size,
+            token_summary["input_tokens"]-skipped_input, committed_targets)
     global_task_targets = Counter()
     global_source_targets = Counter()
     for state in rank_states:

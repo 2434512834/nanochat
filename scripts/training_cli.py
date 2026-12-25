@@ -184,6 +184,8 @@ def base_parser():
     parser.add_argument("--qsa-budget", type=int, help="GDN+QSA completed-block token budget (multiple of 4, default 128)")
     parser.add_argument("--dsa-top-k", type=int, help="Keys per query for DSA (default 128, minimum 2)")
     parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
+    parser.add_argument("--length-warmup", help="steps:0=2048,40=4096,... or aligned tokens:0=2048,...")
+    parser.add_argument("--gap-every", type=int, default=0, help="Sample BASE layer and spike metrics every N updates")
     parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSL')")
     parser.add_argument("--long-window", type=int, default=None, help="optional full attention window; must cover training sequence length")
     parser.add_argument("--short-window", type=int, default=None, help="optional short attention window; defaults to a tiled quarter of the long window")
@@ -334,7 +336,7 @@ def sft_parser():
     parser.add_argument("--verifiable-task-dir", help="Use a generated, split-isolated JSONL task corpus")
     parser.add_argument("--reasoning-corpus", type=lambda path: str(Path(path).resolve()),
                         help="Use a compiled reasoning train/dev bundle; SFT never reads sealed test data")
-    parser.add_argument("--sft-sampling-recipe", help="Frozen next-run task sampling recipe JSON")
+    parser.add_argument("--sft-sampling-recipe", help="Frozen TaskMixture or standalone local-sft-v1 JSON")
     parser.add_argument("--reject-cross-split-duplicates", action="store_true",
                         help="require a local converted manifest and reject normalized exact duplicates across splits")
     parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")

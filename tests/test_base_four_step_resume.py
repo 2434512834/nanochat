@@ -105,9 +105,11 @@ def _prepare(tmp_path, monkeypatch, hook):
     return full, part, args
 
 
-@pytest.mark.parametrize("dsa", [False, True])
-def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa):
+@pytest.mark.parametrize("dsa,warmup", [(False, False), (True, False), (False, True)])
+def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa, warmup):
     full, part, args = _prepare(tmp_path, monkeypatch, _OBSERVE)
+    if warmup:
+        args.extend(["--length-warmup=steps:0=4,2=8", "--gap-every=1"])
     if dsa:
         args.remove("--attention=mha")
         args.remove("--attention-dropout=.2")
@@ -134,6 +136,8 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa):
     for step in range(1, 5):
         a, b = [json.loads((root / f"observed-{step}.json").read_bytes()) for root in (full, part)]
         assert a["step"] == step and len(a["consumed"]) == 2 and a["valid_targets"] > 0
+        if warmup:
+            assert len(a["consumed"][0][0][0]) == (4 if step <= 2 else 8)
         print("trajectory", step, a["loss_nats_sum"] / a["valid_targets"], a["valid_targets"],
               a["lr_multiplier"], a["learning_rates"], a["rng"], b["rng"])
         _exact(a, b)
@@ -145,6 +149,10 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa):
         _exact(left[:2], right[:2])
         for record in (left[2], right[2]):
             rng = record["loop_state"]
+            if warmup:
+                assert sum(rng["length_state"]["input_tokens"].values()) == 16*step
+                assert len(rng["gap_history"]["loss"]["recent"]) == step
+                _exact(left[2]["loop_state"]["gap_history"], right[2]["loop_state"]["gap_history"])
             assert rng["rng_version"] == 2
             assert rng["torch_rng_states"][0]["rank"] == 0
             assert rng["torch_rng_states"][0]["cuda"] is None

@@ -167,6 +167,11 @@ class ExposureAudit:
                     FOREIGN KEY (step) REFERENCES committed_steps(step) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS stage_by_physical_ref ON stage_events(physical_ref);
+                CREATE TABLE IF NOT EXISTS fragment_counts (
+                    step INTEGER PRIMARY KEY REFERENCES committed_steps(step) ON DELETE CASCADE,
+                    continuations INTEGER NOT NULL, overlaps INTEGER NOT NULL,
+                    overlap_tokens INTEGER NOT NULL, retries INTEGER NOT NULL
+                );
             """)
 
     def rewind(self, checkpoint_step: int) -> None:
@@ -188,9 +193,13 @@ class ExposureAudit:
         """
         _nonnegative_int(step, "step")
         rows = []
+        fragments = []
         for micro_step, packed_refs in enumerate(packed_refs_by_microbatch):
             for document_index, packed in enumerate(packed_refs):
                 rows.append((step, micro_step, document_index, *_normalize_packed_ref(packed)))
+                offset = _nonnegative_int(packed.get("document_offset", 1), "document_offset")
+                overlap = _nonnegative_int(packed.get("overlap_tokens", 0), "overlap_tokens")
+                fragments.append((offset, overlap))
         if attempts is None:
             attempts = [{
                 "read_refs_by_microbatch": [[] for _ in packed_refs_by_microbatch],
@@ -227,6 +236,8 @@ class ExposureAudit:
         if final_rows != rows:
             raise ValueError("final attempt does not match successful packed documents")
         digest_payload = {"exposures": rows, "stages": stage_rows}
+        if any(offset != 1 or overlap for offset, overlap in fragments):
+            digest_payload["fragments"] = fragments
         digest = hashlib.sha256(json.dumps(
             digest_payload, ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")).hexdigest()
@@ -245,6 +256,11 @@ class ExposureAudit:
                 "INSERT INTO committed_steps(step, digest, documents) VALUES (?, ?, ?)",
                 (step, digest, len(rows)),
             )
+            connection.execute("INSERT INTO fragment_counts VALUES (?, ?, ?, ?, ?)", (
+                step, sum(start + overlap > 1 for start, overlap in fragments),
+                sum(overlap > 0 for _, overlap in fragments),
+                sum(overlap for _, overlap in fragments), len(attempts)-1,
+            ))
             connection.executemany("""
                 INSERT INTO exposures(
                     step, micro_step, document_index, sample_id, source_id, domain,
@@ -275,6 +291,17 @@ class ExposureAudit:
         """).fetchone()
         return dict(zip(("successful_steps", "exposures", "unique_samples", "input_tokens",
                          "supervised_tokens", "cropped_tokens"), (step_count, *values)))
+
+    def fragment_summary(self):
+        """Only committed windows. Incomplete coverage is explicitly reported."""
+        row = self._connection.execute("""
+            SELECT COUNT(f.step), COUNT(*), COALESCE(SUM(s.documents-f.continuations),0),
+                   COALESCE(SUM(f.continuations),0), COALESCE(SUM(f.overlaps),0),
+                   COALESCE(SUM(f.overlap_tokens),0), COALESCE(SUM(f.retries),0)
+            FROM committed_steps s LEFT JOIN fragment_counts f ON s.step=f.step
+        """).fetchone()
+        return dict(complete=row[0] == row[1], document_starts=row[2], continuation_chunks=row[3],
+                    overlap_chunks=row[4], overlap_tokens=row[5], retries=row[6])
 
     def grouped_report(self, field: str) -> list[dict]:
         """Aggregate by physical_ref, sample_id, source_id, or domain."""

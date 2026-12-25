@@ -107,7 +107,8 @@ print_banner()
 # CLI arguments
 parser = base_parser()
 args = parser.parse_args()
-if os.getenv("NANOCHAT_STRICT_REPLAY") == "1":
+strict_replay = os.getenv("NANOCHAT_STRICT_REPLAY") == "1"
+if strict_replay:
     torch.use_deterministic_algorithms(True)
 if args.resume_from_step == -1:
     resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"))
@@ -336,6 +337,11 @@ if resuming:
         restore_switches(args, saved_user_options, cli_supplied)
     except ValueError as error:
         parser.error(str(error))
+    for option in ("length_warmup", "gap_every"):
+        if option in saved_user_options:
+            frozen_options += (option,)
+        elif getattr(args, option):
+            parser.error(f"Cannot add {option} to a fixed training trajectory")
     if meta_data.get("optimization_run", {}).get("budget") is not None:
         frozen_options += ("budget_reserve_seconds", "budget_expected_step_seconds")
     for option in frozen_options:
@@ -364,6 +370,8 @@ if resuming:
     if (not isinstance(saved_schedule, dict) or saved_schedule.get("lr_update_endpoint") is not True
             or saved_schedule.get("weight_decay_scaled") is None):
         parser.error("BASE resume requires the current learning rate and weight decay schedule")
+    if bool(saved_schedule.get("strict_replay", False)) != strict_replay:
+        parser.error("NANOCHAT_STRICT_REPLAY must match the checkpoint optimizer execution policy")
     if saved_schedule.get("matrix_optimizer") != args.matrix_optimizer:
         parser.error("Checkpoint matrix optimizer differs from the training schedule")
     for option in ("num_iterations", "total_batch_size"):
@@ -910,6 +918,20 @@ if args.router_balance or args.router_z_loss:
     if not args.experts or any(not math.isfinite(w) or w < 0 for w in (args.router_balance, args.router_z_loss)):
         parser.error("Router penalties require experts and finite nonnegative weights")
     mtp_options.update(router_balance=args.router_balance, router_z_loss=args.router_z_loss)
+length_plan = layer_monitor = None
+if args.length_warmup:
+    from nanochat.length_warmup import LengthPlan
+    if args.mtp_depth or args.experts or args.fa2_mode != "full" or args.context_overlap:
+        parser.error("Length warmup requires full attention mode without MTP, experts or overlap")
+    length_plan = LengthPlan.parse(args.length_warmup, args.max_seq_len, num_iterations, total_batch_size)
+    if resuming and meta_data["loop_state"].get("length_state") != length_plan.state(meta_data["step"]):
+        parser.error("Invalid sequence length schedule state")
+    print0(f"Planned BASE input tokens by length: {length_plan.state(num_iterations)}")
+if args.gap_every:
+    from nanochat.layer_monitor import LayerMonitor
+    if args.gap_every < 0 or distributed or args.continual_config:
+        parser.error("GAP sampling requires positive frequency and single-device BASE training")
+    layer_monitor = LayerMonitor(orig_model, meta_data["loop_state"]["gap_history"] if resuming else None)
 remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
 try:
     gpu_report = runtime.configure(model, args, device, distributed, gpu_profile,
@@ -920,6 +942,9 @@ user_config["gpu_optimization"] = gpu_report
 print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
 graph_reason = gpu_report["graph_blocker"]
 print0(f"CUDA Graph: {graph_reason or 'required forward/backward replay after 3 warmups'}")
+if not graph_reason and (layer_monitor or (length_plan and any(
+        args.max_seq_len % length for _, length in length_plan.stages))):
+    parser.error("GAP or non-divisor length warmup requires --cuda-graph=off")
 if args.expert_parallel and not graph_reason:
     parser.error("Expert parallelism requires --cuda-graph=off")
 if args.compile_graph_model:
@@ -927,7 +952,7 @@ if args.compile_graph_model:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
     model = torch.compile(model, dynamic=False, options={"triton.cudagraphs": False})
-elif graph_reason and not args.expert_parallel and not orig_model.config.mx_qat:
+elif not layer_monitor and graph_reason and not args.expert_parallel and not orig_model.config.mx_qat:
     model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
@@ -1514,7 +1539,7 @@ while True:
                     validation_details = evaluate_bpb(
                         model, val_loader, eval_steps, token_bytes,
                         reset_document_positions=args.reset_document_positions, return_details=True,
-                        context_bos_id=tokenizer.get_bos_token_id() if monitor_context else None,
+                        context_bos_id=tokenizer.get_bos_token_id() if monitor_context or layer_monitor else None,
                     )
                 val_bpb = validation_details["bpb"]
                 if step == 0:
@@ -1651,6 +1676,7 @@ while True:
                     "validated_context_len": None,
                 },
                 "training_schedule": {
+                    **({"strict_replay": True} if strict_replay else {}),
                     "num_iterations": num_iterations,
                     "total_batch_size": total_batch_size,
                     "grad_accum_steps": grad_accum_steps,
@@ -1701,6 +1727,8 @@ while True:
                 },
                 "loop_state": { # all loop state (other than step) so that we can resume training
                     "min_val_bpb": min_val_bpb,
+                    **({"length_state": length_plan.state(step)} if length_plan else {}),
+                    **({"gap_history": layer_monitor.history} if layer_monitor else {}),
                     "smooth_train_loss": smooth_train_loss,
                     "total_training_time": total_training_time,
                     "total_overflows": total_overflows,
@@ -1812,6 +1840,11 @@ while True:
         if is_matrix_group(group):
             group["weight_decay"] = matrix_weight_decay
     window_audit_attempts = []
+    sample_layers = layer_monitor is not None and (step + 1) % args.gap_every == 0
+    if (length_plan and graph_step is not None and step > first_step
+            and length_plan.active(step) != length_plan.active(step-1)):
+        torch.cuda.synchronize(device)
+        graph_step = GraphedTrainStep(model, mtp_options, scaler)
     probe_due = args.residual_gate_probe_every and (step + 1) % args.residual_gate_probe_every == 0
     gate_stats = None
     for attempt in range(max_window_retries + 1):
@@ -1867,28 +1900,31 @@ while True:
                         window_domain_tokens.get(domain, 0) + packed_ref["supervised_tokens"]
                     )
             try:
-                with (torch.profiler.record_function("nanochat.train.forward")
-                      if args.train_profile_dir else nullcontext()):
-                    if graph_step is not None:
-                        loss_sum = graph_step(x, y, nominal_local_targets, document_ids,
-                                              args.reset_document_positions)
-                        if graph_step.replays == 1:
-                            print0("CUDA Graph: first forward/backward replay completed")
-                    elif document_ids is None:
-                        loss_sum = model(x, y, loss_reduction="sum", **mtp_options)
-                    else:
-                        loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
-                                         reset_document_positions=args.reset_document_positions, **mtp_options)
-                window_nats += loss_sum.detach().to(torch.float64)
-                window_targets += (y != -1).sum()
-                if graph_step is None:
-                    loss = loss_sum / nominal_local_targets
-                    with (torch.profiler.record_function("nanochat.train.backward")
-                          if args.train_profile_dir else nullcontext()):
-                        if scaler is not None:
-                            scaler.scale(loss).backward()
+                parts = length_plan.split(step, x, y, document_ids) if length_plan else ((x, y, document_ids),)
+                for part, (bx, by, docs) in enumerate(parts):
+                    sample = sample_layers and not micro_step and not part
+                    with (torch.profiler.record_function("nanochat.train.forward")
+                          if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()):
+                        if graph_step is not None:
+                            loss_sum = graph_step(bx, by, nominal_local_targets, docs,
+                                                  args.reset_document_positions)
+                            if graph_step.replays == 1:
+                                print0("CUDA Graph: first forward/backward replay completed")
+                        elif docs is None:
+                            loss_sum = model(bx, by, loss_reduction="sum", **mtp_options)
                         else:
-                            loss.backward()
+                            loss_sum = model(bx, by, loss_reduction="sum", document_ids=docs,
+                                             reset_document_positions=args.reset_document_positions, **mtp_options)
+                    window_nats += loss_sum.detach().to(torch.float64)
+                    window_targets += (by != -1).sum()
+                    if graph_step is None:
+                        loss = loss_sum / nominal_local_targets
+                        with (torch.profiler.record_function("nanochat.train.backward")
+                              if args.train_profile_dir else nullcontext()):
+                            if scaler is not None:
+                                scaler.scale(loss).backward()
+                            else:
+                                loss.backward()
             except Exception as error:
                 window_loader_error = f"{type(error).__name__}: {error}"
                 break
@@ -1963,11 +1999,17 @@ while True:
         if audit_tensors:
             grad_digest = tensor_digest(p.grad for p in orig_model.parameters() if p.requires_grad)
         update_probe = capture_update_probe(optimizer) if sample_update else None
+        if sample_layers:
+            layer_monitor.before_step()
         if probe_due:
             gate_updates = (capture_learned_gate_updates(orig_model)
                             if orig_model.config.residual_mode == "learned" else None)
+        # A cold compiler on restore can specialize the same Muon group
+        # differently from a warm process even with identical gradients.
+        # Keep strict replay arithmetic independent of that cache history.
         with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
-              if args.train_profile_dir else nullcontext()):
+              if args.train_profile_dir else nullcontext()), (
+                  torch.compiler.set_stance("force_eager") if strict_replay else nullcontext()):
             if continual:
                 continual.step(optimizer, scaler)
             elif scaler is not None:
@@ -2061,6 +2103,14 @@ while True:
                 domain_supervised_tokens[domain] = domain_supervised_tokens.get(domain, 0) + value
     # This blocking scalar copy is queued after the optimizer on the current stream.
     train_loss_f = loss_nats_sum / valid_targets
+    if sample_layers:
+        prefixes = (validation_details or {}).get("prefix_loss", {}).values()
+        val_tokens = sum(r["targets"] for r in prefixes)
+        val_ce = sum(r["loss"]*r["targets"] for r in prefixes)/val_tokens if val_tokens else None
+        diagnostic = layer_monitor.finish(train_loss_f, optimizer.last_step_stats["clip_coefficient"], val_ce)
+        log_run_event("gap", step=step+1, **diagnostic)
+        if diagnostic["alerts"]:
+            print0(f"GAP warnings at {step+1}: {diagnostic['alerts']}")
     if measure_cuda:
         event_end.record()
         event_end.synchronize()
@@ -2197,6 +2247,7 @@ while True:
                 graph_captures=int(graph_step is not None and graph_step.graph is not None),
                 optimizer_stats=optimizer.last_step_stats) if measure_cuda else {}),
         packing_stats=packing_stats,
+        **({"length_state": length_plan.state(step)} if length_plan else {}),
         loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
         loss_per_target=train_loss_f,
         # Auxiliary MTP/router terms are not next-token log probabilities.
@@ -2269,6 +2320,7 @@ if device_type == "cuda":
 print0(f"Cumulative measured training time: {total_training_time/60:.2f}m")
 if exposure_audit is not None:
     summary["data/exposure_audit"] = exposure_audit.summary()
+    summary["data/exposure_fragments"] = exposure_audit.fragment_summary()
     exposure_audit.close()
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
