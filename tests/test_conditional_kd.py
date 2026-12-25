@@ -114,6 +114,8 @@ def test_self_distill_entry_with_disk_storage(tmp_path, method, monkeypatch):
     config.compute_dtype = "float32"
     model = GPT(config)
     model.init_weights()
+    # The default zero attention projection would ignore the entire teacher prompt.
+    torch.nn.init.normal_(model.transformer.h[0].attn.c_proj.weight, std=.1)
     source, output = tmp_path / "source", tmp_path / "trained"
     save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tok)
     argv = ["distill", "--device", "cpu", "--source-dir", str(source), "--source-step", "0",

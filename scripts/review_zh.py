@@ -83,15 +83,15 @@ def main(argv=None):
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--source-dir", type=Path)
     p.add_argument("--source-step", type=int)
-    p.add_argument("--attempts", type=int, default=4)
-    p.add_argument("--device", default="cpu")
+    p.add_argument("--attempts", type=int)
+    p.add_argument("--device")
     p.add_argument("--candidates")
     p.add_argument("--reviews")
     p.add_argument("--revision-data", type=Path,
                    help="Published Chinese curriculum. Review train rewrites, with optional --candidates drafts.")
     a = p.parse_args(argv)
     if a.revision_data:
-        if a.reviews or a.source_dir or a.source_step is not None:
+        if any(x is not None for x in (a.reviews, a.source_dir, a.source_step, a.attempts, a.device)):
             p.error("--revision-data accepts only an output and optional candidate file")
         from data.zh_skills.revision import publish_revisions
         report = publish_revisions(a.revision_data, a.output, a.candidates)
@@ -99,7 +99,8 @@ def main(argv=None):
     elif a.reviews and a.candidates and not a.source_dir:
         admit(read_rows(a.candidates, {}), read_rows(a.reviews, {}), a.output)
     elif a.source_dir and a.source_step is not None and not (a.reviews or a.candidates):
-        rows = list(candidates(a.source_dir, a.source_step, a.device, a.attempts))
+        rows = list(candidates(a.source_dir, a.source_step, a.device if a.device is not None else "cpu",
+                               a.attempts if a.attempts is not None else 4))
         if not rows:
             p.error("No complete candidate responses")
         dump(a.output, rows)

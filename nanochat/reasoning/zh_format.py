@@ -3,6 +3,11 @@ import json
 
 from nanochat.training_routes.admission import parse_training_row
 
+REASONING_FIELDS = {
+    "answer_first": ("answer", "steps", "evidence"),
+    "evidence_first": ("evidence", "steps", "answer"),
+}
+
 
 def strings(values):
     return isinstance(values, list) and all(isinstance(x, str) and x.strip() for x in values)

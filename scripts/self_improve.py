@@ -86,7 +86,12 @@ def prompts(rows):
     return [{k:row[k] for k in ("prompt", "difficulty") if k in row} for row in rows]
 
 
-def run(spec, *, promotion_check=None, audit_stage=None):
+def run(spec, *, promotion_check=None, audit_stage=None, expected=None):
+    if spec.get("strategy") == "general":
+        from scripts.general_improve import run as general_run
+        return general_run(spec, promotion_check=promotion_check, audit_stage=audit_stage, expected=expected)
+    if spec.get("strategy", "verified") != "verified":
+        raise ValueError("Expected general or verified improvement strategy")
     protect_first = spec.get("protect_first_answer", False)
     if type(protect_first) is not bool:
         raise ValueError("protect_first_answer must be boolean")
@@ -220,4 +225,5 @@ def run(spec, *, promotion_check=None, audit_stage=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path)
-    print(json.dumps(run(json.loads(parser.parse_args().spec.read_bytes()))))
+    from nanochat.training_routes.admission import parse_training_row
+    print(json.dumps(run(parse_training_row(parser.parse_args().spec.read_bytes()))))

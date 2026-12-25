@@ -49,7 +49,7 @@ def reward_sources(stages):
                 or set(flags) & {"--output", "--source-dir", "--source-step"}):
             raise ValueError("Automatic reward training needs unique kind, train and validation options")
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        kinds = ("pair", "outcome") if stage["mode"] == "dpo" else ("process", "outcome")
+        kinds = ("pair", "outcome") if stage.get("mode") == "dpo" else ("process", "outcome")
         parser.add_argument("--kind", choices=kinds, required=True)
         parser.add_argument("--train", required=True)
         parser.add_argument("--validation", required=True)

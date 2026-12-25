@@ -17,7 +17,7 @@ from nanochat.disk_preflight import checkpoint_policy, require_persistent_storag
 from nanochat.training_ops import resource_budget, resources
 from nanochat.training_ops.resources import TrainingBudget, read_budget, resource_preflight
 from scripts.training_resources import main
-from test_checkpoint_manager import make_tokenizer, small_config
+from test_checkpoint_manager import base_resume_metadata, make_tokenizer, optimizer_fixture, small_config
 
 
 def test_reservation_is_not_an_update_and_retries_consume_work(tmp_path):
@@ -188,9 +188,10 @@ def test_microbatch_incompatibility_keeps_existing_batch_target(tmp_path):
 def _save(path, step, *, kind="latest", bad=None):
     tok = make_tokenizer()
     metadata = {"checkpoint_policy": {"kind": kind, "persistent": False},
-                "dataloader": {"states": [{"rank": 0}]}, "model_config": asdict(small_config(tok))}
+                **base_resume_metadata(), "model_config": asdict(small_config(tok))}
     weights = {"weight": torch.tensor(float("nan") if bad == "model" else 1.)}
-    state = {"state": {0: {"exp_avg": torch.tensor(float("inf") if bad == "optimizer" else 1.)}}}
+    state = optimizer_fixture()
+    state["state"][0]["exp_avg"] = torch.tensor(float("inf") if bad == "optimizer" else 1.)
     save_checkpoint(path, step, weights, state, metadata, tokenizer=tok)
 
 

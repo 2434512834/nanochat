@@ -39,6 +39,7 @@ class TinyTask(Task):
 
 class TinyEngine:
     fail_second_attempt = False
+    signal_first = False
 
     def __init__(self, model, tokenizer, context_policy):
         self.context_policy = context_policy
@@ -57,7 +58,7 @@ class TinyEngine:
         masks = [[1] for _ in ids]
         if not return_metadata:
             return sequences, masks
-        sampled = 0 if seed < 1_000_000 else 1
+        sampled = int((seed < 1_000_000) == self.signal_first)
         if sampled and action_logp_observer:
             action_logp_observer(tuple(range(num_samples)), torch.full((num_samples,), -5.))
         metadata = [{
@@ -90,8 +91,7 @@ def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=Fal
     runpy.run_module("scripts.chat_rl", run_name="__main__")
 
 
-@pytest.mark.parametrize("dsa_top_k", [None, 128])
-def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypatch, dsa_top_k):
+def _configure_tiny_rl(monkeypatch, dsa_top_k=None):
     # TinyTask supplies all examples; don't require an unrelated GSM8K cache.
     monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
     torch.set_num_threads(1)
@@ -128,7 +128,8 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         model.configure_attention_backend(device, "sdpa")
         tokenizer_sha = checkpoint_manager.tokenizer_sha256(tokenizer)
         return model, tokenizer, {
-            "step": 0, "checkpoint_id": "sft-fixture", "tokenizer_verified": True,
+            "step": 0, "checkpoint_id": "a" * 32, "source_checkpoint_id": "b" * 32,
+            "tokenizer_verified": True,
             "model_init_seed": 1234,
             "model_config": asdict(config),
             "effective_precision_policy": precision_policy.as_dict(),
@@ -155,7 +156,12 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     def fingerprint(path):
         return source_fingerprint["value"]
     monkeypatch.setattr("nanochat.run_identity.fingerprint_manifested_parquet", fingerprint)
+    return source_fingerprint, policy_forward_calls
 
+
+@pytest.mark.parametrize("dsa_top_k", [None, 128])
+def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypatch, dsa_top_k):
+    source_fingerprint, policy_forward_calls = _configure_tiny_rl(monkeypatch, dsa_top_k)
     reference = tmp_path / "reference"
     TinyEngine.fail_second_attempt = False
     _run_rl(monkeypatch, reference)
@@ -165,6 +171,7 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         reference_dir, 2, "cpu", load_optimizer=True,
     )
     assert reference_meta["rl_resume"]["attempt_step"] == 2
+    assert reference_meta["source_checkpoint_id"] == reference_meta["parent_checkpoint_id"] == "a" * 32
     if dsa_top_k:
         assert reference_meta["model_config"]["dsa_backward"] == "visible"
     assert reference_meta["rl_resume"]["successful_update_step"] == 1
@@ -188,9 +195,10 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
 
     TinyEngine.fail_second_attempt = False
     assert step_one_meta["rl_resume"]["config"]["tools"] == "off"
+    configured_load_model = checkpoint_manager.load_model
 
     def load_without_tools(*args, **kwargs):
-        model, tokenizer, meta = fake_source_model(*args, **kwargs)
+        model, tokenizer, meta = configured_load_model(*args, **kwargs)
         del meta["rl_resume"]["config"]["tools"]
         return model, tokenizer, meta
 
@@ -208,6 +216,8 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         interrupted_dir, 2, "cpu", load_optimizer=True,
     )
     assert resumed_meta["rl_resume"]["successful_update_step"] == 1
+    assert resumed_meta["source_checkpoint_id"] == step_one_meta["source_checkpoint_id"] == "a" * 32
+    assert resumed_meta["parent_checkpoint_id"] == step_one_meta["checkpoint_id"]
     assert resumed_meta["rl_resume"]["rank_states"][0]["local_example_cursor"] == 2
     assert reference_weights.keys() == resumed_weights.keys()
     for key in reference_weights:
@@ -305,3 +315,68 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
         with pytest.raises(RuntimeError, match=rf"prompt_preflight failed: .*RL {view} example"):
             _run_rl(monkeypatch, rejected_run)
         assert not list(rejected_run.rglob("meta_*.json"))
+
+
+def test_rl_no_signal_limit_on_last_attempt_cannot_be_promoted(tmp_path, monkeypatch):
+    from scripts.rl_audit import verify_resume
+
+    _configure_tiny_rl(monkeypatch)
+    monkeypatch.setattr("nanochat.cooperative_stop.StopSignals.install", lambda self: None)
+    monkeypatch.setattr(TinyEngine, "signal_first", True)
+    directory = tmp_path / "chatrl_checkpoints" / "tiny"
+    for step in (-1, 2):
+        with pytest.raises(RuntimeError, match="no learning signal"):
+            _run_rl(monkeypatch, tmp_path, resume_step=step, signal_limit=1)
+        labels = json.loads((directory / "labels.json").read_text(encoding="utf-8"))
+        assert labels["latest"]["step"] == 2
+        assert "final" not in labels
+        result = verify_resume(directory, 2)
+        assert result["successful_updates"] == 1
+        assert not result["complete"]
+
+
+@pytest.mark.parametrize("interruption", ["evaluation_error", "stop_signal", "shutdown_error"])
+def test_rl_final_label_waits_for_successful_terminal_evaluation(tmp_path, monkeypatch, interruption):
+    from eval.gsm8k import run_gsm8k_eval
+    from nanochat.cooperative_stop import StopSignals
+    from scripts.rl_audit import verify_resume
+
+    _configure_tiny_rl(monkeypatch)
+    signals = StopSignals()
+    evaluations = 0
+
+    def interrupt_final_eval(*args, **kwargs):
+        nonlocal evaluations
+        evaluations += 1
+        if evaluations == 2:
+            if interruption == "evaluation_error":
+                raise RuntimeError("synthetic terminal evaluation failure")
+            if interruption == "stop_signal":
+                signals.requested = True
+        return run_gsm8k_eval(*args, **kwargs)
+
+    def fail_shutdown(self):
+        raise RuntimeError("synthetic shutdown failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("eval.gsm8k.run_gsm8k_eval", interrupt_final_eval)
+        patch.setattr("nanochat.cooperative_stop.StopSignals", lambda: signals)
+        patch.setattr(signals, "install", lambda: None)
+        if interruption == "evaluation_error":
+            with pytest.raises(RuntimeError, match="synthetic terminal evaluation failure"):
+                _run_rl(patch, tmp_path)
+        elif interruption == "shutdown_error":
+            patch.setattr("nanochat.common.DummyWandb.finish", fail_shutdown)
+            with pytest.raises(RuntimeError, match="synthetic shutdown failure"):
+                _run_rl(patch, tmp_path)
+        else:
+            _run_rl(patch, tmp_path)
+
+    directory = tmp_path / "chatrl_checkpoints" / "tiny"
+    labels_path = directory / "labels.json"
+    labels = json.loads(labels_path.read_text(encoding="utf-8"))
+    assert labels["latest"]["step"] == 2 and "final" not in labels
+    assert not verify_resume(directory, 2)["complete"]
+    _run_rl(monkeypatch, tmp_path, resume_step=2)
+    assert json.loads(labels_path.read_text(encoding="utf-8"))["final"] == labels["latest"]
+    assert verify_resume(directory, 2)["complete"]

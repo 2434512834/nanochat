@@ -86,7 +86,7 @@ def generate(config):
 
 
 def _views(rows):
-    """Never derive optimizer inputs from test/OOD or open-ended preference labels."""
+    """Keep held-out tasks out of training and open-ended judgements out of RLVR."""
     for r in rows:
         split, task = r["split"], r["task"]
         yield split + ".jsonl", r
@@ -115,7 +115,9 @@ def _views(rows):
                                                      rejected=r["rejected"], **provenance)
             if not r["review_required"]:
                 reward = dict(verifier="zh_rubric", environment=dict(task=task, rubric=r["rubric"]))
-        elif r["scoring"] == "exact":
+        elif r["scoring"] == "exact" and ("skills" not in r or answer == answer.strip()):
+            # Native rollouts strip outer whitespace. Literal catalog answers that
+            # require it remain in SFT and independent character-level evaluation.
             reward = dict(verifier="exact")
         elif r["scoring"] == "json" and task.startswith("specialist."):
             reward = dict(verifier="json")

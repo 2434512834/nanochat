@@ -1,5 +1,6 @@
 """Private, dataset-supplied Chinese rubrics. No model or tool execution."""
 
+
 def components(task, rubric, text):
     if task in ("requirements", "writing"):
         from data.zh_skills.professional import score

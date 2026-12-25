@@ -20,6 +20,7 @@ import torch.multiprocessing as mp
 from nanochat import checkpoint_manager
 from nanochat.gpt import GPTConfig
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from test_checkpoint_manager import base_resume_metadata, optimizer_fixture
 
 
 def _tokenizer():
@@ -38,16 +39,13 @@ def _metadata(tokenizer, world_size):
                        window_pattern="L")
     return {
         "model_config": asdict(config),
-        "dataloader": {"states": [
-            {"config": {"rank": rank, "world_size": world_size}, "cursor": rank}
-            for rank in range(world_size)
-        ]},
+        **base_resume_metadata(world_size),
     }
 
 
 def _save(directory, step, tokenizer, *, rank=0, world_size=1):
     checkpoint_manager.save_checkpoint(
-        directory, step, {"weight": torch.tensor(step)}, {"rank": rank, "step": step},
+        directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(rank=rank, step=step),
         _metadata(tokenizer, world_size), rank=rank, tokenizer=tokenizer,
     )
 
@@ -91,7 +89,7 @@ def test_enospc_after_preflight_preserves_previous_step_and_allows_retry(
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
     after = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
     assert after[0]["weight"].item() == before[0]["weight"].item() == 1
-    assert after[1] == before[1] == {"rank": 0, "step": 1}
+    assert after[1] == before[1] == optimizer_fixture(rank=0, step=1)
     with pytest.raises(checkpoint_manager.CheckpointError, match="cannot read checkpoint metadata"):
         checkpoint_manager.load_checkpoint(tmp_path, 2, "cpu", load_optimizer=True)
     _save(tmp_path, 2, tokenizer)
@@ -113,7 +111,7 @@ def test_concurrent_saves_publish_only_one_verified_step(tmp_path):
         assert sorted(pool.map(lambda _: save(), range(2))) == [False, True]
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
     model, optimizer, _ = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
-    assert model["weight"].item() == 1 and optimizer == {"rank": 0, "step": 1}
+    assert model["weight"].item() == 1 and optimizer == optimizer_fixture(rank=0, step=1)
 
 
 def test_missing_rank_shard_falls_back_only_for_automatic_resume(tmp_path):
@@ -298,8 +296,8 @@ def test_base_rng_corruption_is_rejected_before_optimizer_restore(tmp_path, dama
     tok = _tokenizer()
     _save(tmp_path, 1, tok)
     metadata = _metadata(tok, 1)
-    metadata["loop_state"] = dict(rng_version=2, torch_rng_states=[capture_base_rng("cpu", 0)])
-    checkpoint_manager.save_checkpoint(tmp_path, 2, {"weight": torch.ones(1)}, {}, metadata, tokenizer=tok)
+    metadata["loop_state"].update(rng_version=2, torch_rng_states=[capture_base_rng("cpu", 0)])
+    checkpoint_manager.save_checkpoint(tmp_path, 2, {"weight": torch.ones(1)}, optimizer_fixture(), metadata, tokenizer=tok)
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
     path = tmp_path / "meta_000002.json"
     data = json.loads(path.read_bytes())

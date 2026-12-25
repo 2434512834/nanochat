@@ -34,7 +34,7 @@ def corpus(path=SOURCE):
     return splits
 
 
-def export(root, source, step, steps):
+def export(root, source, step, steps, *, device="cpu"):
     if steps < 2 or step < 0:
         raise ValueError("Need at least two updates and a nonnegative source step")
     splits = corpus()
@@ -80,6 +80,18 @@ def export(root, source, step, steps):
                               sha256="a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
                               min_accuracy=0, max_drop=0.02, max_domain_drop=0.05))
     (root / "pipeline.json").write_text(json.dumps(plan, indent=2), encoding="utf8")
+    # Separate loss/pair validation from greedy promotion. Leave sealed test untouched.
+    development = splits["dev"]
+    if len(development) < 4:
+        raise ValueError("Need at least three validation pairs and an independent promotion prompt")
+    dump(root / "rft.validation.jsonl", development[:3])
+    dump(root / "rft.dev.jsonl", development[3:])
+    for name, actions in (("rft", ["rft"]), ("iterative", ["rft", "dpo"])):
+        config = dict(strategy="general", source=plan["source"], run_dir=str(root / f"{name}-run"),
+                      train=str(root / "train.dpo"), validation=str(root / "rft.validation.jsonl"),
+                      dev=str(root / "rft.dev.jsonl"), actions=actions, steps=steps, rounds=3, patience=2,
+                      device=device, mine=dict(candidates=6, max_tokens=128))
+        (root / f"{name}.json").write_text(json.dumps(config, indent=2), encoding="utf8")
 
 
 from eval.chinese import evaluate_dialogue_zh as evaluate
@@ -97,4 +109,4 @@ if __name__ == "__main__":
     if args.evaluate:
         evaluate(args.source_dir, args.source_step, args.evaluate, args.output, args.device)
     else:
-        export(args.output, args.source_dir, args.source_step, args.steps)
+        export(args.output, args.source_dir, args.source_step, args.steps, device=args.device)

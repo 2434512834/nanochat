@@ -1,6 +1,6 @@
 """Common CPT, distillation and preference examples."""
 
-from .admission import distill_messages, rlvr_messages
+from .admission import distill_messages, preference_trajectories, rlvr_messages
 
 
 def hf_completion_prefix(tokenizer, history):
@@ -57,22 +57,29 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
             start += limit - stride_overlap
         return
 
+    trajectory = mode == "dpo" and isinstance(row.get("chosen"), list)
     if mode == "dpo":
         prompt = row["prompt"]
         if isinstance(prompt, str):
             prompt = [{"role": "user", "content": prompt}]
         if not isinstance(prompt, list) or not prompt or not isinstance(prompt[-1], dict) or prompt[-1].get("role") != "user":
             raise ValueError("prompt must be user text or messages ending with a user turn")
-        chosen, rejected = row["chosen"], row["rejected"]
-        if any(not isinstance(reply, str) or not reply.strip() for reply in (chosen, rejected)) or chosen == rejected:
-            raise ValueError("chosen and rejected must be distinct nonempty strings")
-        conversations = [{"messages": prompt + [{"role": "assistant", "content": reply}]}
-                         for reply in (chosen, rejected)]
+        if trajectory:
+            if not hasattr(tokenizer, "render_conversation"):
+                raise ValueError("Trajectory preferences require the native nanochat chat protocol")
+            conversations = [{"messages": prompt + branch} for branch in preference_trajectories(row)]
+        else:
+            chosen, rejected = row["chosen"], row["rejected"]
+            if any(not isinstance(reply, str) or not reply.strip() for reply in (chosen, rejected)) or chosen == rejected:
+                raise ValueError("chosen and rejected must be distinct nonempty strings")
+            conversations = [{"messages": prompt + [{"role": "assistant", "content": reply}]}
+                             for reply in (chosen, rejected)]
     else:
         conversations = [{"messages": rlvr_messages(row) if mode == "rlvr" else distill_messages(row)}]
 
     example = []
     agent = "agent_metadata" in row
+    stats = {}
     for conversation in conversations:
         native = hasattr(tokenizer, "render_conversation")
         if agent:
@@ -87,12 +94,18 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
             ids, mask = _hf_reply(tokenizer, conversation["messages"])
         if len(ids) - 1 > limit:
             raise ValueError(f"conversation exceeds {limit} input tokens")
-        if native and mode in ("dpo", "rlvr"):
-            # Score the final reply only, even when the prompt includes assistant history.
-            begin = len(tokenizer.render_for_completion(conversation))
+        final_only = row.get("supervise_final_only", False)
+        if type(final_only) is not bool or (final_only and (mode != "distill" or agent)):
+            raise ValueError("supervise_final_only requires a plain distillation conversation")
+        if native and (mode in ("dpo", "rlvr") or final_only):
+            # The common prefix is never a target. For trajectories retain all
+            # assistant actions after it, leaving observation labels masked.
+            first = {"messages": conversation["messages"][:len(prompt)+1]} if trajectory else conversation
+            begin = len(tokenizer.render_for_completion(first))
             mask = [0] * begin + mask[begin:]
         if agent:
-            stats = agent_mask(tokenizer, messages, ids, mask, skip, mode)
+            for key, value in agent_mask(tokenizer, messages, ids, mask, skip, mode).items():
+                stats[key] = stats.get(key, 0) + value
         targets = [token if active else -100 for token, active in zip(ids[1:], mask[1:])]
         if not any(token != -100 for token in targets):
             raise ValueError("conversation has no supervised tokens")

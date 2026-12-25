@@ -10,6 +10,7 @@ Further contributions from @karpathy and @chrisjmccormick.
 """
 
 import math
+from collections import defaultdict
 from ctypes import c_float
 
 import torch
@@ -585,33 +586,42 @@ class MuonAdamW(torch.optim.Optimizer):
     ) -> dict:
         """Check all update inputs, then measure and optionally clip the true global norm."""
         device = self.param_groups[0]["params"][0].device
-        update_grads = []
+        by_device = defaultdict(list)
         replicas = []
         for group, info in zip(self.param_groups, reduce_infos):
             if group["kind"] == "adamw":
                 for p in group["params"]:
                     pinfo = info["param_infos"][p]
                     # Count replicated AdamW gradients only on rank zero.
-                    target = replicas if rank != 0 and pinfo["is_small"] else update_grads
-                    target.append(pinfo["grad_slice"])
+                    grad = pinfo["grad_slice"]
+                    target = replicas if rank != 0 and pinfo["is_small"] else by_device[grad.device]
+                    target.append(grad)
             else:
                 chunk_size = info["chunk_size"]
                 start = 0 if group.get("expert_local") else rank * chunk_size
                 num_owned = min(chunk_size, max(0, len(group["params"]) - start))
                 # Padded Muon rows are communication-only and never updated.
                 if num_owned:
-                    update_grads.append(info["grad_chunk"][:num_owned])
+                    grad = info["grad_chunk"][:num_owned]
+                    by_device[grad.device].append(grad)
 
-        num_counted = len(update_grads)
-        update_grads.extend(replicas)
-        if update_grads:
-            norms = torch.stack(torch._foreach_norm(update_grads, 2, dtype=torch.float32))
-            local_norm_sq = norms[:num_counted].square().sum()
-            if replicas:
+        # Each foreach/stack must stay on one device. Counted gradients come
+        # first in each bucket, followed by replicas that only vote on finiteness.
+        counted = {key: len(grads) for key, grads in by_device.items()}
+        for grad in replicas:
+            by_device[grad.device].append(grad)
+        local_norm_sq = None
+        for key, grads in by_device.items():
+            num_counted = counted.get(key, 0)
+            norms = torch.stack(torch._foreach_norm(grads, 2, dtype=torch.float32))
+            partial = norms[:num_counted].square().sum()
+            if num_counted < len(grads):
                 # Propagate bad replicas through the same SUM as the norm.
                 # Finite replicas still participate in clipping below.
-                local_norm_sq.masked_fill_(~norms[num_counted:].isfinite().all(), float("inf"))
-        else:
+                partial.masked_fill_(~norms[num_counted:].isfinite().all(), float("inf"))
+            partial = partial.to(device)
+            local_norm_sq = partial if local_norm_sq is None else local_norm_sq + partial
+        if local_norm_sq is None:
             # A rank with only padding must still participate in the collective.
             local_norm_sq = torch.zeros((), device=device, dtype=torch.float32)
         if world_size > 1:
@@ -626,8 +636,9 @@ class MuonAdamW(torch.optim.Optimizer):
             # (including flush-to-zero kernels). Fail before touching any slice.
             if coefficient < torch.finfo(torch.float32).tiny:
                 raise ValueError("Gradient clip coefficient underflows normal FP32; increase max_grad_norm")
-            for grad in update_grads:
-                grad.mul_(coefficient)
+            for grads in by_device.values():
+                for grad in grads:
+                    grad.mul_(coefficient)
         return {
             "global_grad_norm": global_norm,
             "clip_coefficient": coefficient,

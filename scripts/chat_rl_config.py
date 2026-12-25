@@ -57,11 +57,11 @@ def validate_optimizer_lrs(groups, expected_initial_lrs):
     active = False
     for index, (group, expected) in enumerate(zip(groups, expected_initial_lrs, strict=True)):
         initial, current = group.get("initial_lr"), group.get("lr")
-        if initial != expected:
+        if type(initial) not in (int, float) or initial != expected:
             raise ValueError(f"RL optimizer group {index} initial_lr differs from the frozen configuration")
         # A scheduled step or a continual-learning retry may reduce a rate, but
         # the linear ramp never reaches zero within the RL update budget.
-        if (not isinstance(current, (int, float)) or not math.isfinite(current)
+        if (type(current) not in (int, float) or not math.isfinite(current)
                 or current < 0 or (current == 0) != (initial == 0)):
             raise ValueError(f"Invalid RL optimizer group {index} learning rate")
         if current > 0 and any(p.requires_grad and p.numel() for p in group["params"]):

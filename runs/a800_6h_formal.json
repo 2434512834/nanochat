@@ -16,7 +16,7 @@
   },
   "mid_budget": "artifacts/mid-budget.json",
   "candidate_selection": "best",
-  "enabled": ["tokenizer", "base", "mid", "sft", "candidate"],
+  "enabled": ["tokenizer", "base", "mid", "sft", "dpo", "rlvr", "evaluate", "infer", "candidate"],
   "actions": {
     "register": {"args": ["--config", "runs/corpus_registry.json", "--output", "{output}"]},
     "audit": {"args": ["--config", "runs/training_quality.json", "--output", "{output}"]},

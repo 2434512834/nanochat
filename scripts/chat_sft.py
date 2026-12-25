@@ -74,7 +74,7 @@ from data.verifiable_tasks import load_split as load_verifiable_split
 from nanochat.mix_calibration import frozen_task_map, normalized_content_hash, summarize_content_exposures
 from scripts.chat_sft_core import (
     ConversationPacker, OversizedConversationError, advance_early_stopping,
-    capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
+    base_optimizer_layout, capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
     update_objective_ema,
     effective_token_scale, lr_multiplier, peak_learning_rates,
     record_sft_event, resolve_sft_value, restore_training_rng,
@@ -217,7 +217,7 @@ require_sft_offline_resources(
     model_tag=input_tag,
     fresh_sft=args.resume_step is None,
     step=args.resume_step if args.resume_step is not None else args.model_step,
-    load_optimizer=bool(args.load_optimizer),
+    load_optimizer=bool(args.load_optimizer), expert_parallel=args.expert_parallel,
     dataset_path=args.sft_dataset_path,
     verifiable_task_dir=args.verifiable_task_dir,
     reasoning_corpus=args.reasoning_corpus,
@@ -268,6 +268,10 @@ model, tokenizer, meta = load_model(
     allow_precision_change=not resuming,
 )
 sft_origin = meta["sft_parent_id"] if resuming else meta["checkpoint_id"]
+# Preserve an automatically selected tag, including nonstandard names such as
+# d12-experiment. An explicit output tag can still differ from the parent tag.
+if args.model_tag is None:
+    args.model_tag = Path(meta["checkpoint_dir"]).name
 if args.conditional_embedding is None:
     args.conditional_embedding = model.config.conditional_embedding
 if args.conditional_embedding != model.config.conditional_embedding:
@@ -492,7 +496,6 @@ if graph_enabled(args, device, ddp_world_size):
     enable_training_graphs(model)
 elif not args.expert_parallel and not activation_sampling(ops_config):
     model = torch.compile(model, dynamic=False)
-depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
@@ -515,17 +518,16 @@ optimizer = model.setup_optimizer(
     scalar_lr=(0.5 if resuming else pretrain_user_config.get("scalar_lr", 0.5)) * base_lr_scale,
     weight_decay=0.0, adamw_weight_decay=args.adamw_weight_decay,
 )
-base_group_lrs = lr_source.get("optimizer_group_initial_lrs") if not resuming else None
+base_group_lrs, expert_layout_changed = (None, False) if resuming else base_optimizer_layout(
+    lr_source, optimizer.param_groups, expert_parallel=args.expert_parallel,
+)
 if base_group_lrs is not None:
-    if (not isinstance(base_group_lrs, list) or len(base_group_lrs) != len(optimizer.param_groups)
-            or any(type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0 for lr in base_group_lrs)):
-        raise ValueError("Base checkpoint has invalid optimizer-group peak learning rates")
     explicit_params = set()
     if cli_supplied("unembedding_lr"):
         explicit_params.add(id(orig_model.lm_head.weight))
     if cli_supplied("embedding_lr"):
         explicit_params.add(id(orig_model.transformer.wte.weight))
-    for group, peak_lr in zip(optimizer.param_groups, base_group_lrs):
+    for group, peak_lr in zip(optimizer.param_groups, base_group_lrs, strict=True):
         if (is_matrix_group(group) and cli_supplied("matrix_lr")
                 or any(id(param) in explicit_params for param in group["params"])):
             continue
@@ -546,6 +548,11 @@ if not resuming and args.load_optimizer and args.init_source == "base":
     elif len(saved_ranks) != ddp_world_size:
         print0(f"WARNING: Base optimizer has {len(saved_ranks)} rank shards for SFT world size "
                f"{ddp_world_size}, starting with fresh optimizer")
+    elif expert_layout_changed:
+        if cli_supplied("load_optimizer"):
+            parser.error("Changing expert ownership prevents BASE optimizer state transfer. Use --load-optimizer=0")
+        print0("WARNING: Expert ownership changed. Keeping SFT learning rates and starting with fresh optimizer state")
+        args.load_optimizer = user_config["load_optimizer"] = 0
     else:
         sft_group_settings = [{key: value for key, value in group.items() if key != "params"}
                               for group in optimizer.param_groups]
@@ -897,8 +904,6 @@ if resuming:
     if any(not isinstance(item["packer"], dict) or item["packer"].get("data_binding") != expected
            for item in rank_states):
         raise ValueError("SFT checkpoint contains an unbound or mismatched packed buffer")
-resume_rng_pending = resuming
-fresh_rng_pending = not resuming
 
 # A logical SFT epoch is the task mixture's index range [0, len(dataset)).
 # Full-epoch mode uses r, r+world_size, ...; repeating mode shuffles each
@@ -1303,8 +1308,8 @@ if args.gpu_budget_hours is not None:
         gpu_count=ddp_world_size, reserve_seconds=args.budget_reserve_seconds,
     )
 
-output_dirname = args.model_tag if args.model_tag else f"d{depth}"
-checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
+checkpoint_dir = (meta["checkpoint_dir"] if resuming
+                  else os.path.join(base_dir, "chatsft_checkpoints", args.model_tag))
 try:
     local_topology_status = (local_device_topology(ddp_rank, ddp_local_rank, device), None)
 except Exception as error:
@@ -1339,7 +1344,7 @@ if master_process:
                 "compute_dtype": str(precision.dtype),
                 "attention_backend": orig_model.attention_backend,
                 "num_iterations": args.num_iterations, "train_context_len": args.max_seq_len,
-                "model_tag": output_dirname,
+                "model_tag": args.model_tag,
             },
             data_fingerprints={"sft_source": data_fingerprint,
                                "campaign_dataset_sha256": os.environ.get("NANOCHAT_DATASET_SHA256")},
@@ -1489,6 +1494,18 @@ def validation_label(metrics):
     }
 
 
+# Step-zero validation or a stop request can publish a checkpoint before the
+# first training window. Bind both paths to the same per-rank training stream.
+if resuming:
+    first_window_rng = rank_states[ddp_rank]["rng"]
+else:
+    rank_seed = (args.sft_shuffle_seed + ddp_rank) % (2**32)
+    random.seed(rank_seed)
+    np.random.seed(rank_seed)
+    torch.manual_seed(rank_seed)
+    first_window_rng = capture_training_rng(device)
+
+
 def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
     """Publish a resumable committed window, independently of final evaluation."""
     ops_save_started = time.monotonic() if controls.timed else None
@@ -1499,7 +1516,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
     local_state = {
         "rank": ddp_rank,
         "packer": train_packer.state_dict(),
-        "rng": capture_training_rng(device),
+        "rng": first_window_rng if first_window_rng is not None else capture_training_rng(device),
         "backward_counts": dict(backward_counts),
         "committed_counts": dict(committed_counts),
         "committed_item_targets": dict(committed_item_targets),
@@ -2033,20 +2050,10 @@ while True:
                                          epoch=train_packer.epoch + 1):
         continue
 
-    if resume_rng_pending:
-        # Model/optimizer/data initialization and repeated step evaluation can
-        # consume RNG. Restore only now, before the first real resumed window.
-        restore_training_rng(rank_states[ddp_rank]["rng"], device)
-        resume_rng_pending = False
-    elif fresh_rng_pending:
-        # Initialize every training RNG at the first real window, after model,
-        # optimizer, data and optional step-zero evaluation have been prepared.
-        # Distinct rank streams remain reproducible across fresh processes.
-        rank_seed = (args.sft_shuffle_seed + ddp_rank) % (2**32)
-        random.seed(rank_seed)
-        np.random.seed(rank_seed)
-        torch.manual_seed(rank_seed)
-        fresh_rng_pending = False
+    if first_window_rng is not None:
+        # Evaluation and startup may have consumed random numbers since capture.
+        restore_training_rng(first_window_rng, device)
+        first_window_rng = None
 
     # -------------------------------------------------------------------------
     # One update consumes one globally agreed accumulation window. In full-epoch

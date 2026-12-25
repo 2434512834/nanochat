@@ -15,6 +15,15 @@ _SITE = r"[\u4e00-\u9fff]{1,8}"
 _NUMBER = r"(?:0|-?[1-9][0-9]{0,17})"
 _DRAFT_NUMBER = r"(?:0|-?[1-9][0-9]{0,36})"
 _DISTRACTOR = re.compile(rf"{_PERSON}上周在{_SITE}借了[0-9]{{1,10}}本书。")
+_DAY = r"周[一二三四五六日]"
+_SCOPE = rf"【{_DAY}·{_SITE}】"
+_ACTION = r"借了|归还了|购买了|捐出了"
+_BOOK = r"画册|字典|小说|杂志"
+_RECORD_QUERY = re.compile(
+    rf"({_PERSON})在({_SITE})于({_DAY})和({_DAY})共({_ACTION})多少本({_BOOK})？"
+    r"写总数，任一天没有相应记录就写资料不足。steps按题中日期顺序写两次数量，资料不足时steps和evidence都填空数组。"
+)
+_RECORD = re.compile(rf"({_PERSON})({_DAY})在({_SITE})({_ACTION})([1-9][0-9]{{0,9}})本({_BOOK})。")
 _OPERATIONS = {symbol: name for name, symbol in OPERATIONS.items()}
 _CALCULATION = re.compile(
     rf"求({_PERSON})的最终值。steps依次填每步完成后的整数值，不含初始值。"
@@ -163,9 +172,48 @@ def _reason(question, facts, value):
     return _UNCLEAR
 
 
+def _records(query, sources, value):
+    who, place, first, second, action, item = query.groups()
+    if first == second or not sources:
+        return _UNCLEAR
+    found = {}
+    for label, text in sources.items():
+        record = _RECORD.fullmatch(text)
+        if not record:
+            return _UNCLEAR  # Unknown wording cannot prove a missing record.
+        person, day, site, verb, count, book = record.groups()
+        if (person, site, verb, book) != (who, place, action, item) or day not in (first, second):
+            continue
+        if day in found:
+            return _UNCLEAR
+        found[day] = (label, int(count))
+    if len(found) < 2:
+        if value["steps"] or value["evidence"]:
+            return Verdict("failed", "请核对两天的记录是否完整以及缺失时的输出要求。")
+        return _final(value, "资料不足")
+    (a, x), (b, y) = found[first], found[second]
+    if value["evidence"] != sorted((a, b)):
+        return Verdict("failed", "请核对引用的主体、日期、地点、动作和物品。")
+    return _pair(value, x, y, x + y)
+
+
 def check_steps(question: str, sources: dict[str, str], value: dict) -> Verdict:
     """Check a format-validated candidate. Examine *all* facts before its citations."""
-    facts = {label: text for label, text in sources.items() if not _DISTRACTOR.fullmatch(text)}
+    if query := _RECORD_QUERY.fullmatch(question):
+        return _records(query, sources, value)
+    if query := re.fullmatch(rf"仅看({_SCOPE})的记录。(.+)", question):
+        question = query[2]
+        facts = {}
+        for label, text in sources.items():
+            entry = re.fullmatch(rf"({_SCOPE})([^【】]+)", text)
+            if not entry:
+                return _UNCLEAR
+            if entry[1] == query[1]:
+                facts[label] = entry[2]
+        if not facts:
+            return _UNCLEAR
+    else:
+        facts = {label: text for label, text in sources.items() if not _DISTRACTOR.fullmatch(text)}
     verdict = _reason(question, facts.values(), value)
     if verdict.status == "passed" and value["evidence"] != sorted(facts):
         return Verdict("failed", "所引资料未完整且准确地支持各步推导，请核对引用。")

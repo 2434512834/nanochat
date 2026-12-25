@@ -17,7 +17,8 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        world_size, dataset_path, need_test_split, mmlu_epochs,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
                        inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None,
-                       verify_rl_holdout=False, sampling_recipe=None, fresh_sft=False):
+                       verify_rl_holdout=False, sampling_recipe=None, fresh_sft=False,
+                       expert_parallel=False):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -69,8 +70,9 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                     ranks = metadata.get("optimizer_ranks")
                     if isinstance(ranks, list) and len(ranks) != world_size:
                         issues.append(f"SFT resume optimizer rank count {len(ranks)} differs from world size {world_size}")
-                elif load_optimizer and metadata.get("optimizer_ranks") == list(range(world_size)):
-                    # Fresh SFT only loads optimizer shards at a matching world size.
+                elif (load_optimizer and metadata.get("optimizer_ranks") == list(range(world_size))
+                      and metadata.get("user_config", {}).get("expert_parallel", expert_parallel) == expert_parallel):
+                    # BASE optimizer shards require matching world size and expert ownership.
                     model_paths.extend(checkpoint_dir / f"optim_{chosen_step:06d}_rank{rank}.pt"
                                        for rank in range(world_size))
 

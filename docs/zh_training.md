@@ -1,6 +1,8 @@
 # 中文文字能力训练与使用
 
-[能力清单和验收记录](zh_development.md) · [数据契约](zh_tasks.md) · [条件注入](zh_control.md) · [评测与盲评](zh_eval.md)
+按模块配比、专项后训练和独立评测见 [26–37 中文专项训练](zh_tracks.md)。
+
+[能力清单和验收记录](zh_development.md) · [数据契约](zh_tasks.md) · [条件注入](zh_control.md) · [评测与盲评](zh_eval.md) · [中文泛化课程与过程监督](zh_generalization.md)
 
 所有命令均留待后续授权运行。当前只交付代码和配置。使用 WSL Linux，在仓库根目录运行并激活项目虚拟环境。确保输出目录是新路径，正式训练与评测分开启动。下面的环境变量代表本地已有资源，不应改指别人的实验目录。
 

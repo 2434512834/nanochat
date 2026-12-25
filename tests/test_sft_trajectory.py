@@ -96,7 +96,7 @@ def _assert_identical(actual, reference):
         assert actual == reference
 
 
-def _prepare_run(tmp_path, dsa, splits=("train", "val")):
+def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0):
     ranks = {bytes([value]): value for value in range(256)}
     specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
     tokenizer = RustBPETokenizer(tiktoken.Encoding(
@@ -107,6 +107,7 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val")):
         sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
         n_head=1, n_kv_head=1, n_embd=64, ffn_hidden_dim=128,
         window_pattern="L", embedding_precision="C", compute_dtype="float32",
+        attention_dropout=attention_dropout,
         dsa_top_k=128 if dsa else None, dsa_score_gap=4 if dsa else None,
     )
     torch.manual_seed(142)
@@ -142,6 +143,42 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val")):
         "--min-val-task-examples=1", "--sft-shuffle-seed=23",
     ]
     return args, reference_root, resumed_root
+
+
+def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_path):
+    args, continuous, resumed = _prepare_run(tmp_path, False, attention_dropout=0.2)
+    args = [arg for arg in args if not arg.startswith(("--model-tag=", "--eval-every="))]
+    args.append("--eval-every=1")  # First eligible validation publishes step zero.
+    result = _run(args, continuous)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    checkpoint = Path("chatsft_checkpoints") / "trajectory"
+    source, target = continuous / checkpoint, resumed / checkpoint
+    boundary = json.loads((source / "meta_000000.json").read_text())
+    assert boundary["user_config"]["model_tag"] == "trajectory"
+    rng = boundary["sft_resume"]["rank_states"][0]["rng"]
+    seed = boundary["sft_resume"]["config"]["sft_shuffle_seed"]
+    assert rng["torch_cpu"] == torch.Generator().manual_seed(seed).get_state().tolist()
+
+    # Replay exactly the published boundary in a separate process and directory.
+    shutil.copytree(source / "tokenizers", target / "tokenizers")
+    for path in source.glob("*_000000*"):
+        shutil.copy2(path, target / path.name)
+    resume_args = [arg for arg in args if not arg.startswith("--model-step=")]
+    result = _run([*resume_args, "--resume-step=0"], resumed)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (resumed / "chatsft_checkpoints" / "d1").exists()
+    assert (target / "sft_eval_000002.json").is_file()
+    assert len(_updates(continuous)) == 2
+    assert _updates(resumed) == _updates(continuous)
+    for step in (1, 2):
+        reference, actual = [
+            load_checkpoint_with_tokenizer(path, step, torch.device("cpu"), load_optimizer=True)
+            for path in (source, target)
+        ]
+        _assert_identical(actual[0], reference[0])
+        _assert_identical(actual[1], reference[1])
+        _assert_identical(actual[2]["sft_resume"]["rank_states"], reference[2]["sft_resume"]["rank_states"])
 
 
 def test_token_weighted_final_test_scores_region_batches(tmp_path):

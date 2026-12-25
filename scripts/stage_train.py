@@ -141,7 +141,7 @@ def main(mode):
         parser.add_argument("--require-agent-steps", action="store_true")
         parser.add_argument("--group-size", type=int, default=4)
         parser.add_argument("--min-active-trajectories", type=int, default=argparse.SUPPRESS,
-                            help="Required trajectories in nonconstant reward groups across all ranks")
+                            help="Required trajectories in active groups across ranks (all PPO trajectories)")
         parser.add_argument("--reply-budget", type=int, default=128)
         from nanochat.training_routes.policy import add_options, check_options
         add_options(parser)
@@ -177,9 +177,10 @@ def main(mode):
             parser.error("--verified-bonus-only requires ordinary RLVR with --online-reward")
     args.attention_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
     agent_audit.configure(args, mode, parser)
-    if mode == "rlvr" and (args.group_size < 2 or args.reply_budget < 2 or args.rollout_workers < 1 or
+    if mode == "rlvr" and (args.group_size < (1 if args.advantage == "ppo" else 2)
+                           or args.reply_budget < 2 or args.rollout_workers < 1 or
                            args.prefetch_groups < 0 or args.sampler == "hard"):
-        parser.error("RLVR needs positive workers, nonnegative prefetch, group and budget >= 2, uniform or length sampling")
+        parser.error("RLVR needs positive workers, nonnegative prefetch, group >= 2 (PPO >= 1), budget >= 2, no hard sampling")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 and args.parallel == "single":
         parser.error("This entry point requires a single process unless --parallel data is used")
     if args.steps < 1 or args.source_step < 0 or not math.isfinite(args.lr) or args.lr <= 0:
@@ -371,7 +372,8 @@ def train_stage(mode, parser, args, group, resources):
         from scripts.rlvr_train import rollout, backward_group, learned_score
         from nanochat.rollout import InvalidReward, specification, stream_groups
         from nanochat.training_routes.policy import choose_difficulty, policy_update
-        advanced = (evidence is not None or ep or args.joint_policy or args.advantage == "dapo" or args.policy_epochs > 1 or beta or args.dynamic_retries
+        advanced = (evidence is not None or ep or args.joint_policy or args.advantage in ("dapo", "gspo", "ppo")
+                    or args.policy_epochs > 1 or beta or args.dynamic_retries
                     or args.normalize_tasks or args.length_mode != "sequence")
         tasks = {}
         domains = {}
@@ -537,6 +539,10 @@ def train_stage(mode, parser, args, group, resources):
         return identity
 
     settings = stage_settings(args)
+    if mode == "rlvr" and (args.advantage in ("gspo", "ppo") or args.overlong_buffer
+                           or args.advantage == "dapo" and getattr(args, "temperature", 1.) != 1.):
+        # Older DAPO checkpoints used temperature only for sampling.
+        settings["policy_objective_version"] = 2
     if conditioned or cross_tokenizer:
         settings["distillation_format_version"] = 1
         settings["teacher_tokenizer_sha256"] = tokenizer_sha256(reference_tokenizer)
@@ -599,7 +605,12 @@ def train_stage(mode, parser, args, group, resources):
     if getattr(model, "control_embedding", None) is not None:
         # These objectives have no per-document compression controls.
         model.control_embedding.requires_grad_(False)
-    optimizer = make_optimizer(model, args)
+    trainable = model
+    actor_critic = None
+    if mode == "rlvr" and args.advantage == "ppo":
+        from nanochat.training_routes.actor_critic import ActorCritic
+        trainable = actor_critic = ActorCritic(model, device)
+    optimizer = make_optimizer(trainable, args)
     for block in model.transformer.h:
         if hasattr(block.mlp, 'monitor'):
             block.mlp.monitor = True
@@ -654,6 +665,8 @@ def train_stage(mode, parser, args, group, resources):
             success = state.pop("adaptive_success")
         if beta:
             beta = state.pop("rlvr_kl_coef")
+        if actor_critic is not None:
+            actor_critic.restore_critic(state, group)
         if exposure is not None:
             counters = state.pop("cpt_exposure", None)
             if getattr(args, "min_supervised_tokens", None) and (
@@ -784,6 +797,10 @@ def train_stage(mode, parser, args, group, resources):
             state["adaptive_success"] = success.copy()
         if beta:
             state["rlvr_kl_coef"] = beta
+        if actor_critic is not None:
+            # Keep inference checkpoints compatible with GPT. The stage shard binds
+            # the value network to its optimizer moments and sampler state.
+            state["rlvr_critic"] = actor_critic.critic.state_dict()
         if exposure is not None:
             summary = exposure.summary(group)
             if hasattr(args, "min_supervised_tokens"):
@@ -859,7 +876,7 @@ def train_stage(mode, parser, args, group, resources):
                             model, tokenizer, examples, rng, limit, args, scorer, tasks,
                             group, device, reference, beta, optimizer, observed if adaptive else None,
                             joint=joint, splits=sampled_splits, sampler=sampler if sampler is not None else (policy if ep else None),
-                            continual=continual, evidence=evidence)
+                            continual=continual, evidence=evidence, actor_critic=actor_critic)
                         if args.joint_rollout_audit:
                             metrics["policy_version"] = getattr(sampler, "version", f"{source['checkpoint_id']}:before-{update}")
                             metrics["rollout_rank"] = group.rank
@@ -933,14 +950,19 @@ def train_stage(mode, parser, args, group, resources):
                         for param in block.mlp.experts.parameters():
                             if param.grad is None:
                                 param.grad = torch.zeros_like(param)
-                group.sync_gradients(model)
+                group.sync_gradients(trainable)
                 if ep:
                     from nanochat.training_routes.parallel import clip_expert_gradients
-                    clip_expert_gradients(model, 1.)
+                    gradient_norm = clip_expert_gradients(model, 1.)
                 else:
-                    gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                    gradient_norm = torch.nn.utils.clip_grad_norm_(trainable.parameters(), 1.0, error_if_nonfinite=True)
                     if evidence:
                         evidence.before_step(model, gradient_norm, step_lr(update), examples, sampled_splits)
+                if (mode == "rlvr" and (args.advantage in ("ppo", "gspo") or args.overlong_buffer)
+                        and gradient_norm == 0):
+                    raise ValueError("No policy gradient, refusing a zero-signal update")
+                if (conditioned or cross_tokenizer) and gradient_norm == 0:
+                    raise ValueError("No distillation gradient; refusing a zero-signal update")
                 candidate = {}
                 if continual:
                     def additional_gate():

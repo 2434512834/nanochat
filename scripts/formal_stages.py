@@ -44,6 +44,13 @@ def configuration(args):
     if config.get("format") != "formal-window-v1" or config.keys() - expected:
         raise ValueError("Unsupported training window format or fields")
     selected = select(config["enabled"], start=args.start, end=args.end, only=args.only, skip=args.skip)
+    if "evaluate" in selected:
+        job = config["actions"]["evaluate"]
+        # Pin the local suite before opening the window. The full plan is immutable on resume.
+        digest = sha256_file(job["cases"])
+        if job.get("cases_sha256") not in (None, digest):
+            raise ValueError("Independent evaluation suite differs from the configured SHA256")
+        job["cases_sha256"] = digest
     template = read(config["template"])
     if template.get("format") != "d32-window-v1" or type(template["indexer"]) is not bool:
         raise ValueError("Expected d32-window-v1 template with explicit indexer selection")

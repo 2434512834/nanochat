@@ -85,7 +85,9 @@ def read_manifest(path):
                 stage["gates"] = gates = preference_gates(gates)
         for gate in gates:
             metric = gate["metric"]
-            domain = isinstance(metric,str) and metric.startswith("domain_accuracy_")
+            if not isinstance(metric, str):
+                raise ValueError(f"{name} has an invalid evaluation gate")
+            domain = metric.startswith("domain_accuracy_")
             if domain and (stage["mode"] != "rlvr" or "--joint-policy" not in args
                            or not metric.removeprefix("domain_accuracy_").strip()
                            or gate["split"] != "validation" or gate["op"] != "min"
@@ -93,7 +95,7 @@ def read_manifest(path):
                 raise ValueError(f"{name} requires a positive joint validation domain floor")
             if metric in PREFERENCE_RULES:
                 value = gate["value"]
-                valid = type(value) is int and value >= 1 if metric.endswith("_count") else 0 <= value <= 1
+                valid = (type(value) is int and value >= 1) if metric.endswith("_count") else 0 <= value <= 1
                 if (stage["mode"] != "dpo" or gate["split"] != "validation"
                         or gate["op"] != PREFERENCE_RULES[metric] or not valid):
                     raise ValueError(f"{name} has an invalid preference gate")

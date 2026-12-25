@@ -46,6 +46,67 @@ def small_config(tokenizer):
                      n_kv_head=1, n_embd=32, window_pattern="L")
 
 
+def base_resume_metadata(world_size=1, *, total=8):
+    """Small but resumable boundaries for storage and fault-injection tests."""
+    return {
+        "precision_policy": {"device": "cpu", "compute_dtype": "float32"},
+        "user_config": {"matrix_optimizer": "muon"},
+        "optimizer_lr_policy": {"matrix_optimizer": "muon"},
+        "training_schedule": {
+            "num_iterations": total, "total_batch_size": 8 * world_size, "grad_accum_steps": 1,
+            "warmup_steps": 0, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "matrix_optimizer": "muon", "lr_update_endpoint": True, "weight_decay_scaled": 0.0,
+            "effective_muon_decay": 0.0, "data_shuffle_seed": 42,
+        },
+        "validation_data_fingerprint": "a" * 64,
+        "validation_protocol": BASE_VALIDATION_PROTOCOL,
+        "val_bpb": None,
+        "loop_state": {
+            "rng_version": 2, "torch_rng_states": [capture_base_rng("cpu", r) for r in range(world_size)],
+            "min_val_bpb": None, "smooth_train_loss": 0.0, "total_training_time": 0.0,
+        },
+        "dataloader": {"states": [
+            {"version": 2, "config": {"rank": r, "world_size": world_size, "shuffle_seed": 42,
+                                      "split": "train", "dataset_signature": "a" * 64},
+             "cursor": {"epoch": 1, "group_pos": r, "row_pos": 0},
+             "epoch": 1, "pq_idx": 0, "rg_idx": r, "buffer": [], "buffer_offsets": [],
+             "empty_rank": False, "bad_sample_stats": {},
+             "read_epoch_progress": {"epoch": None, "accepted": 0, "complete_from_start": True}}
+            for r in range(world_size)
+        ]},
+    }
+
+
+def sft_resume_metadata(tokenizer, step, parent_id):
+    from scripts.chat_sft_core import ConversationPacker, capture_training_rng
+
+    chat = chat_resume_binding(checkpoint_manager.tokenizer_sha256(tokenizer))
+    binding = {"chat": chat, "data_fingerprint": "a" * 64, "split": "train"}
+    packer = ConversationPacker([0], None, tokenizer.get_bos_token_id(), 9, 1, data_binding=binding)
+    return {
+        "chat_protocol": chat_protocol_record(), "sft_parent_id": parent_id,
+        "precision_policy": {"device": "cpu", "compute_dtype": "float32"},
+        "sft_resume": {
+            "format_version": 3, "step": step, "chat_binding": chat,
+            "data_fingerprint": binding["data_fingerprint"], "rng_lineage_verified": True,
+            "config": {"world_size": 1, "device_type": "cpu", "compute_dtype": "torch.float32",
+                       "lr_progress_policy": "steps"},
+            "optimizer_groups": [{"kind": "adamw", "initial_lr": 0.01}],
+            "committed_examples": step, "committed_targets": step, "processed_input_tokens": 8 * step,
+            "skipped_empty_windows": 0, "epoch_exhausted": False, "smooth_train_loss": 1.0,
+            "total_training_time": 0.0, "min_val_bpb": None, "last_val_bpb": None,
+            "rank_states": [{"rank": 0, "rng": capture_training_rng("cpu"), "packer": packer.state_dict(),
+                             "backward_counts": {}, "committed_counts": {},
+                             "task_target_counts": {}, "source_target_counts": {}}],
+        },
+    }
+
+
+def optimizer_fixture(**markers):
+    return {"state": {0: {"step": 1, "exp_avg": torch.zeros(1), "exp_avg_sq": torch.ones(1)}},
+            "param_groups": [{"kind": "adamw", "params": [0], "initial_lr": 0.01, "lr": 0.01}], **markers}
+
+
 def save(directory, step, tokenizer, *, optimizer=None, weights=None):
     metadata = {"model_config": asdict(small_config(tokenizer))}
     if weights is None:
@@ -128,15 +189,14 @@ def test_base_best_label_rejects_validation_protocol_migration(tmp_path):
         })
 
 
-def _interrupted_terminal_checkpoint(directory, *, terminal_step=2, status="signal_stopped"):
+def _interrupted_terminal_checkpoint(directory, *, terminal_step=2, status="signal_stopped", **extra):
     tokenizer = make_tokenizer()
-    rng = [capture_base_rng("cpu", 0)]
+    resume = base_resume_metadata(total=terminal_step)
+    rng = resume["loop_state"]["torch_rng_states"]
     checkpoint_manager.save_checkpoint(
-        directory, 2, {"weight": torch.ones(1)}, {},
-        {"model_config": asdict(small_config(tokenizer)), "step": 2,
-         "training_schedule": {"num_iterations": terminal_step},
-         "dataloader": {"states": [{"rank": 0, "cursor": "keep"}]},
-         "loop_state": {"rng_version": 2, "min_val_bpb": 2.0, "torch_rng_states": rng, "smooth_train_loss": 3.0},
+        directory, 2, {"weight": torch.ones(1)}, optimizer_fixture(),
+        {**resume, **extra, "model_config": asdict(small_config(tokenizer)), "step": 2, "val_bpb": 2.0,
+         "loop_state": {**resume["loop_state"], "min_val_bpb": 2.0, "smooth_train_loss": 3.0},
          "optimization_run": {"status": status, "final_evaluation_complete": False}},
         tokenizer=tokenizer,
     )
@@ -463,8 +523,8 @@ def test_v2_selector_distinguishes_model_use_and_exact_resume(tmp_path):
     tokenizer = make_tokenizer()
     for step in (1, 2):
         checkpoint_manager.save_checkpoint(
-            tmp_path, step, {"test_weight": torch.tensor(step)}, {"step": step},
-            {"model_config": asdict(small_config(tokenizer)), "dataloader": {"states": [{"next": step}]}},
+            tmp_path, step, {"test_weight": torch.tensor(step)}, optimizer_fixture(step=step),
+            {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
             tokenizer=tokenizer,
         )
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
@@ -578,9 +638,8 @@ def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_pat
     tokenizer = make_tokenizer()
     for step in (1, 2, 3, 4):
         checkpoint_manager.save_checkpoint(
-            directory, step, {"weight": torch.tensor(step)}, {"step": step},
-            {"model_config": asdict(small_config(tokenizer)),
-             "dataloader": {"states": [{"config": {"rank": 0, "world_size": 1}}]}},
+            directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(step=step),
+            {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
             tokenizer=tokenizer,
         )
     metric = {"name": "val_bpb", "value": 1.0, "direction": "min",
@@ -624,7 +683,7 @@ def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
 
         def save_step(directory, step, metadata):
             checkpoint_manager.save_checkpoint(
-                directory, step, {"weight": torch.tensor(step)}, {"step": step},
+                directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(step=step),
                 {**common, **metadata}, tokenizer=tokenizer,
             )
             return json.loads((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))["checkpoint_id"]
@@ -632,15 +691,13 @@ def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
         base_dir = campaign.root / "base_checkpoints" / "small"
         sft_dir = campaign.root / "chatsft_checkpoints" / "small"
         base_id = save_step(base_dir, 1, {
-            "dataloader": {"states": [{"rank": 0}]},
+            **base_resume_metadata(),
             "optimization_run": {"status": "complete"},
         })
         source_id = base_id
         for step in (1, 2, 3, 4):
             sft_id = save_step(sft_dir, step, {
-                "chat_protocol": chat_protocol_record(),
-                "sft_resume": {"format_version": 3, "step": step, "rank_states": [{"rank": 0}],
-                               "chat_binding": chat_resume_binding(checkpoint_manager.tokenizer_sha256(tokenizer))},
+                **sft_resume_metadata(tokenizer, step, base_id),
                 "source_checkpoint_id": source_id,
             })
             if step == 1:
@@ -663,9 +720,8 @@ def test_misassigned_rank_data_state_is_not_selected_for_resume(tmp_path):
     tokenizer = make_tokenizer()
     for step in (1, 2):
         checkpoint_manager.save_checkpoint(
-            tmp_path, step, {"weight": torch.tensor(step)}, {"step": step},
-            {"model_config": asdict(small_config(tokenizer)),
-             "dataloader": {"states": [{"config": {"rank": 0, "world_size": 1}}]}},
+            tmp_path, step, {"weight": torch.tensor(step)}, optimizer_fixture(step=step),
+            {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
             tokenizer=tokenizer,
         )
     meta_path = tmp_path / "meta_000002.json"
@@ -695,3 +751,90 @@ def test_budget_resume_can_recover_periodic_best_after_label_failure(tmp_path):
         tmp_path, 2, best_metric=restored["best_validation_metric"])
     assert labels["best"]["checkpoint_id"] == original["checkpoint_id"]
     assert "final" not in labels
+
+
+def test_replayed_validation_commits_monitor_and_rng_together(tmp_path):
+    from nanochat.training_ops.health import TrainingHealth
+
+    model = GPT(small_config(make_tokenizer()))
+    policy = dict(enabled=True, auto_lr=True, plateau_patience=1, plateau_decay=0.5)
+    health = TrainingHealth(model, None, policy)
+    health.validation(0, {"bpb": 2.0})
+    for step in (1, 2):
+        health.begin(step)
+        health.commit(step, 1.0, step_seconds=1, valid_targets=8)
+    original, args = _interrupted_terminal_checkpoint(tmp_path, terminal_step=4, monitor_state=health.state_dict())
+    args.update(terminal=False, final_evaluation_complete=False)
+    args["evaluation"].update(val_bpb=3.0, validation_details={"bpb": 3.0})
+    args["loop_updates"]["min_val_bpb"] = 2.0
+    health.validation(2, {"bpb": 3.0})
+    path = tmp_path / "meta_000002.json"
+    before = path.read_bytes()
+    for invalid in (None, {**health.state_dict(), "lr_factor": 1.0}):
+        with pytest.raises(checkpoint_manager.CheckpointError, match="monitor_state"):
+            checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, monitor_state=invalid, **args)
+        assert path.read_bytes() == before
+    checkpoint_manager.finalize_base_checkpoint(tmp_path, 2, monitor_state=health.state_dict(), **args)
+    saved = json.loads(path.read_text())
+    assert saved["checkpoint_id"] == original["checkpoint_id"]
+    assert saved["monitor_state"]["reductions"] == 1
+    assert saved["monitor_state"]["last_validation"] == 2
+    assert TrainingHealth(model, None, policy, step=2, state=saved["monitor_state"]).lr_factor == 0.5
+
+
+def test_unvalidated_base_is_strict_json_and_legacy_minimum_remains_read_only(tmp_path):
+    tokenizer = make_tokenizer()
+    base = tmp_path / "base_checkpoints" / "small"
+    other = tmp_path / "base_checkpoints" / "other"
+    for directory in (base, other):
+        checkpoint_manager.save_checkpoint(
+            directory, 1, {"weight": torch.ones(1)}, optimizer_fixture(),
+            {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()}, tokenizer=tokenizer,
+        )
+    path = base / "meta_000001.json"
+    metadata = json.loads(path.read_text(), parse_constant=pytest.fail)
+    assert metadata["loop_state"]["min_val_bpb"] is None
+    metadata["loop_state"]["min_val_bpb"] = float("inf")
+    path.write_text(json.dumps(metadata))
+    legacy = path.read_bytes()
+    assert checkpoint_manager.load_checkpoint(base, 1, "cpu")[2]["loop_state"]["min_val_bpb"] is None
+    assert plan_checkpoint_retention(other, run_root=tmp_path)["last_healthy_step"] == 1
+    assert path.read_bytes() == legacy
+    metadata["loop_state"]["smooth_train_loss"] = float("inf")
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(checkpoint_manager.CheckpointError, match="retention reference"):
+        plan_checkpoint_retention(other, run_root=tmp_path)
+
+
+@pytest.mark.parametrize("stage,damage", [
+    ("base", "loop_state"), ("base", "training_schedule"), ("base", "cursor"),
+    ("base", "scaler"), ("base", "optimizer"), ("sft", "scaler"), ("sft", "rng"),
+    ("sft", "packer"), ("sft", "rng_lineage_verified"), ("sft", "optimizer_groups"),
+])
+def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_path, stage, damage):
+    tokenizer = make_tokenizer()
+    for step in (1, 2):
+        state = base_resume_metadata() if stage == "base" else sft_resume_metadata(tokenizer, step, "b" * 32)
+        optimizer = optimizer_fixture()
+        if damage == "optimizer" and step == 2:
+            del optimizer["state"]
+        checkpoint_manager.save_checkpoint(
+            tmp_path, step, {"weight": torch.ones(1)}, optimizer,
+            {"model_config": asdict(small_config(tokenizer)), **state}, tokenizer=tokenizer,
+        )
+    path = tmp_path / "meta_000002.json"
+    saved = json.loads(path.read_text())
+    if damage == "scaler":
+        saved["precision_policy"]["compute_dtype"] = "float16"
+        if stage == "sft":
+            saved["sft_resume"]["config"]["compute_dtype"] = "torch.float16"
+    elif damage == "cursor":
+        del saved["dataloader"]["states"][0]["cursor"]
+    elif damage in ("rng", "packer"):
+        saved["sft_resume"]["rank_states"][0][damage] = {}
+    elif damage != "optimizer":
+        del (saved if stage == "base" else saved["sft_resume"])[damage]
+    path.write_text(json.dumps(saved))
+    step, rejected = checkpoint_manager.find_last_step(tmp_path, purpose="resume", return_details=True)
+    assert step == 1 and [row["step"] for row in rejected] == [2]
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == 2

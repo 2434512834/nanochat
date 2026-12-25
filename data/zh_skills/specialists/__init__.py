@@ -30,7 +30,7 @@ TASKS = tuple(GENERATORS)
 __all__ = ["generate_specialists", "solve_logic", "style_metrics", "TASKS"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class SpecialistScene(Scenario):
     entity_pool: tuple
     focus: str | None = None
@@ -107,7 +107,7 @@ def generate_specialists(*, seed, sample_count, task_family, split, difficulty=N
         if focus is not None:
             key.append(focus)
         c = SpecialistScene(split, i, random.Random(digest(key)), level, 4, *bounds, *numbers,
-                            tuple(entity_pool), focus)
+                            entity_pool=tuple(entity_pool), focus=focus)
         options = {}
         if task_family == "math":
             options = {"output_format": output_format}

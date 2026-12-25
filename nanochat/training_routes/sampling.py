@@ -14,6 +14,8 @@ def prepare_datasets(datasets, validation, args):
             return hashlib.sha256(json.dumps([identity, example], separators=(",", ":")).encode()).digest()
 
         held_out = {key(e) for group in validation if group for e in group}
+        if getattr(args, "preference", None) and len(held_out) != sum(len(group) for group in validation if group):
+            raise ValueError("Duplicate preference pairs cannot count toward validation gates")
         seen = set()
         for name, dataset in datasets.items():
             kept = array("Q")

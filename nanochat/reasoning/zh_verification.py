@@ -6,11 +6,11 @@ source cannot establish that the requested information is absent.
 import re
 
 from .scaling import Verdict
-from .zh_format import object_answer, valid_format
+from .zh_format import REASONING_FIELDS, object_answer, valid_format
 from .zh_steps import check_steps
 
 
-VERSION = "zh-public-v1"
+VERSION = "zh-public-v2"
 _UNCLEAR = Verdict("uncertain", "无法按支持的题型完整核对问题与资料，请检查题意和依据。")
 _BAD_SUPPORT = Verdict("failed", "引文与问题所需的依据不一致，请核对主体、字段和全部相关记录。")
 _WRONG = Verdict("failed", "答案与相关资料或题设不一致，请检查数值、前提和应否拒答。")
@@ -206,6 +206,9 @@ def public_check(prompt):
                     or ("升序" in prompt and labels != sorted(labels))):
                 return Verdict("failed", "请检查引用标记是否存在、重复或顺序有误。")
             if kind == "reasoning":
+                if (("按以下顺序输出：evidence" in prompt and tuple(value) != REASONING_FIELDS["evidence_first"])
+                        or ("请按上述字段顺序输出。" in prompt and tuple(value) != REASONING_FIELDS["answer_first"])):
+                    return Verdict("failed", "请核对题目指定的字段顺序。")
                 return check_steps(question, sources, value)
         if "登记" in question:
             return _registration(question, sources, value)

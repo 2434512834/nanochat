@@ -19,6 +19,7 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl -- --run=default
 """
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 import os
@@ -591,7 +592,7 @@ def log_run_event(event, *, step, **fields):
                      step=step, master_process=master_process, ddp=ddp, **fields)
 
 
-def raise_if_rank_failed(stage, local_error, *, attempt_step):
+def raise_if_rank_failed(stage, local_error, *, attempt_step, record_failure=True):
     errors = [local_error] if not ddp else [None] * ddp_world_size
     if ddp:
         dist.all_gather_object(errors, local_error)
@@ -610,9 +611,10 @@ def raise_if_rank_failed(stage, local_error, *, attempt_step):
                 categories[rank] = "invalid_trajectory"
             else:
                 categories[rank] = "rollout_error"
-        log_run_event("technical_failure", step=attempt_step,
-                      successful_update_step=successful_update_step,
-                      stage=stage, failed_rank_count=len(failures), errors=failures, categories=categories)
+        if record_failure:
+            log_run_event("technical_failure", step=attempt_step,
+                          successful_update_step=successful_update_step,
+                          stage=stage, failed_rank_count=len(failures), errors=failures, categories=categories)
         raise RuntimeError(
             f"RL {stage} failed: " +
             "; ".join(f"rank {rank}: {error}" for rank, error in failures.items())
@@ -1015,17 +1017,26 @@ if budget_stopped:
     run_status = "budget_stopped"
 if not stopped and successful_update_step == 0:
     run_status = "no_learning_signal"
-log_run_event("finished", step=attempt_step, status=run_status,
-              successful_update_step=successful_update_step)
-if run_status == "complete":
-    # Includes retrying just the final evaluation from an immutable boundary.
-    publish_checkpoint_labels(checkpoint_dir, attempt_step, final=True, require_optimizer=True)
-if run_recorder is not None:
-    run_recorder.close()
-wandb_run.finish() # wandb run finish
-stop_signals.restore()
-batch_iterator.close()
-compute_cleanup()
+try:
+    shutdown_error = None
+    try:
+        with ExitStack() as shutdown:
+            shutdown.callback(stop_signals.restore)
+            if run_recorder is not None:
+                shutdown.callback(run_recorder.close)
+            shutdown.callback(wandb_run.finish)
+            shutdown.callback(batch_iterator.close)
+            log_run_event("finished", step=attempt_step, status=run_status,
+                          successful_update_step=successful_update_step)
+    except Exception as error:
+        shutdown_error = f"{type(error).__name__}: {error}"
+    # The recorder is closed. Agree on shutdown before the label broadcast.
+    raise_if_rank_failed("shutdown", shutdown_error, attempt_step=attempt_step, record_failure=False)
+    if run_status == "complete":
+        # Includes retrying just the final evaluation from an immutable boundary.
+        publish_checkpoint_labels(checkpoint_dir, attempt_step, final=True, require_optimizer=True)
+finally:
+    compute_cleanup()
 if budget_stopped:
     raise SystemExit(130)
 if run_status == "no_learning_signal":

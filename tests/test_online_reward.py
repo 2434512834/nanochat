@@ -71,13 +71,17 @@ def test_rewards(tiny, kind):
     assert all(p.grad is None for p in model.parameters())
 
 
-def test_online(tiny, tmp_path, monkeypatch):
+@pytest.mark.parametrize("multi_turn", [False, True])
+def test_online(tiny, tmp_path, monkeypatch, multi_turn):
     model, tok = tiny
     src, head, out = [tmp_path / n for n in ("source", "head.pt", "out")]
     save_checkpoint(src, 0, model.state_dict(), None, bind_model_config(model.config), tokenizer=tok)
 
     def data(name, prompt):
         path = tmp_path / name
+        if multi_turn:
+            prompt = [dict(role="user", content=name), dict(role="assistant", content="好"),
+                      dict(role="user", content=prompt)]
         path.write_text(json.dumps(dict(prompt=prompt, chosen="可以", rejected="不行")) + "\n")
         return str(path)
 
@@ -89,6 +93,10 @@ def test_online(tiny, tmp_path, monkeypatch):
         load_head(head, "wrong", "cpu")
 
     args = base + ["--online-reward", str(head), "--steps", "1", "--output-dir", str(out), "--validation"]
+    if multi_turn:
+        from nanochat.training_routes.admission import prompt_key
+        known = torch.load(head, map_location="cpu", weights_only=True)["prompts"]
+        assert set(known) == {prompt_key(s).hex() for s in ("train", "dev", "借我一支笔好吗", "请帮忙")}
     monkeypatch.setattr(sys, "argv", args + [dev])
     with pytest.raises(ValueError, match="unseen"):
         runpy.run_module("scripts.chat_dpo", run_name="__main__")
@@ -98,7 +106,12 @@ def test_online(tiny, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="distinct"):
         runpy.run_module("scripts.chat_dpo", run_name="__main__")
     replies = iter(["不行", "可以"])
-    monkeypatch.setattr(GPT, "generate", lambda *a, **k: iter(tok.encode(next(replies)) + [stop]))
+    def generate(self, prefix, *a, **k):
+        if multi_turn:
+            history = json.loads((tmp_path / "train").read_text())["prompt"]
+            assert prefix == tok.render_for_completion({"messages": history + [dict(role="assistant", content="")]})
+        return iter(tok.encode(next(replies)) + [stop])
+    monkeypatch.setattr(GPT, "generate", generate)
     runpy.run_module("scripts.chat_dpo", run_name="__main__")
     updated, _, meta = build_model(out, 1, torch.device("cpu"), "eval")
     assert meta["stage_training"]["settings"]["reward_sha256"]
@@ -115,6 +128,14 @@ def test_dialogue_stages(tiny, tmp_path, monkeypatch):
     root = tmp_path / "recipe"
     save_checkpoint(src, 0, model.state_dict(), None, bind_model_config(model.config), tokenizer=tok)
     export(root, src, 0, 2)
+    def groups(name):
+        return {row["group_id"]: row["prompt"] for row in
+                map(json.loads, (root / name).read_text(encoding="utf8").splitlines())}
+    online = groups("online.jsonl")
+    assert online == groups("reward.train")
+    assert len(online["t17"]) == len(groups("online.dev")["d07"]) == 3
+    assert not online.keys() & groups("reward.dev").keys()
+    assert online.keys() | groups("reward.dev").keys() == groups("train.dpo").keys()
     _, stages = read_manifest(root / "pipeline.json")
     assert set(audit_stage_splits(stages)) == {"distill", "dpo", "cpt"}
     step = 0
@@ -130,6 +151,26 @@ def test_dialogue_stages(tiny, tmp_path, monkeypatch):
     reports = [json.loads(line) for line in (tmp_path / "results").read_text().splitlines()]
     assert len(reports) == len(corpus()["dev"])
     assert all(r["response"] == "好" and r["review"] == "pending" for r in reports)
+
+
+def test_multiturn_reward_pooling_excludes_history(tiny):
+    from scripts.reward_train import _feature_inputs
+    from nanochat.training_routes.admission import SplitGuard, preference_prompt
+    _, tok = tiny
+    history = [dict(role="system", content="简短"), dict(role="user", content="记下红色"),
+               dict(role="assistant", content="好的"), dict(role="user", content="什么颜色？")]
+    row = dict(prompt=history, chosen="红", rejected="绿")
+    inputs = list(_feature_inputs(tok, [row], "pair", 192))
+    assert len(inputs) == 2
+    for (ids, start, end, label), text in zip(inputs, ["红", "绿"], strict=True):
+        assert ids[start:end] == tok.encode(text) and label == 1
+        assert tok.encode_special("<|assistant_end|>") in ids[:start]
+    with pytest.raises(ValueError, match="user"):
+        preference_prompt(history[:-1])
+    guard = SplitGuard("dpo", reward=True)
+    guard.check(row, True)
+    with pytest.raises(ValueError, match="leakage"):
+        guard.check(dict(prompt="记下红色"), False)
 
 
 def test_student_trajectory(tiny, tmp_path, monkeypatch):

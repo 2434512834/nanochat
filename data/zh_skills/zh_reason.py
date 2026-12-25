@@ -1,7 +1,6 @@
 """Grounded concepts, checkable intermediate answers and calibrated abstentions."""
 
 import operator
-import re
 from string import ascii_uppercase
 
 from .language import LESSONS
@@ -90,7 +89,9 @@ def concept(c):
     if c.generalization:
         other = decoy[3 + c.partition]
         choices = "、".join(c.rng.sample([item, other], 2))
-        rows.append(c.row("inverse_use", header + f"{item}属于{category}，{other}属于{decoy[0]}。"
+        bindings = [f"{item}属于{category}", f"{other}属于{decoy[0]}"]
+        c.rng.shuffle(bindings)
+        rows.append(c.row("inverse_use", header + "，".join(bindings) + "。"
                           + "，".join(rules) + f"。从{choices}中选出对应“{use}”的一项，只写名称。",
                           item, holdout=["entity", "composition"], concept_axis="inverse"))
     return rows
@@ -124,7 +125,7 @@ def _render(c, skill, header, context, question, direct, steps, answer, evidence
     return c.row(skill, prompt, reference, "reasoning", holdout=holdout, evidence=evidence, **metadata)
 
 
-def _parallel_case(c, facts):
+def _parallel_case(c, facts, alternative):
     """Two equally sized records. Neither the action nor its frequency selects the target."""
     day, other_day = c.rng.sample(("周一", "周二", "周三", "周四", "周五", "周六", "周日"), 2)
     site = c.site()
@@ -135,25 +136,13 @@ def _parallel_case(c, facts):
     scope = f"{day}·{site}"
     other = f"{day if axis == 0 else other_day}·{site if axis == 1 else other_site}"
     prefix = f"仅看【{scope}】的记录。"
-    # Preserve the relation and change its participants, measurements or
-    # observed conditions. The other record is never a premise of the query.
-    def alternate(fact):
-        if edge := re.fullmatch(r"(.+?)(推荐了|比)(.+?)(早到。|。)", fact):
-            return f"{edge[3]}{edge[2]}{edge[1]}{edge[4]}"
-        for left, right in (("供电正常", "停电"), ("晴朗", "正在下雨")):
-            if left in fact or right in fact:
-                return fact.replace(left, right) if left in fact else fact.replace(right, left)
-        if "组仅有" in fact:
-            return fact.replace("甲组", "丙组").replace("乙组", "甲组").replace("丙组", "乙组")
-        return re.sub(r"\d+(?=。$)", lambda m: str(int(m[0]) + 1), fact)
-
-    return ([f"【{scope}】{f}" for f in facts] + [f"【{other}】{alternate(f)}" for f in facts], prefix)
+    return ([f"【{scope}】{f}" for f in facts] + [f"【{other}】{f}" for f in alternative], prefix)
 
 
-def _reason(c, skill, facts, question, steps, answer, direct, *, unseen=False):
+def _reason(c, skill, facts, question, steps, answer, direct, alternative, *, unseen=False):
     size = len(facts)
     if c.generalization:
-        facts, prefix = _parallel_case(c, facts)
+        facts, prefix = _parallel_case(c, facts, alternative)
         question, direct = prefix + question, prefix + direct
     elif c.level >= 4:
         distractor, = c.names(1)
@@ -173,10 +162,15 @@ def _arithmetic(c, depth):
     sequence = ("÷-×+" if ood else sequences[(c.index // 4) % len(sequences)])[:depth]
     value = a * b if sequence.startswith("÷") else a
     facts = [f"{who}的初始值为{value}。"]
+    # Both records must be integer problems, even when the first operation is division.
+    second_start = next(x for x in c.values() if x != a) if c.generalization else b
+    other = second_start * b if sequence.startswith("÷") else second_start
+    alternative = [f"{who}的初始值为{other}。"]
     steps = []
     for i, op in enumerate(sequence):
         operand = b if not i else c.values()[0]
         facts.append(f"第{i+1}步对当前值执行 {op} {operand}。")
+        alternative.append(facts[-1])
         value = operators[op](value, operand)
         steps.append(value)
     direct = f"求{who}的最终值。"
@@ -190,25 +184,77 @@ def _arithmetic(c, depth):
                      "answer改为首个错误步号和正确最终值，中间用英文逗号连接，步号从1开始。")
         skill, answer = "find_error", f"{bad+1},{value}"
         direct += f"草稿的各步结果为{draft}。写首个错误步号和正确最终值，中间用英文逗号连接，步号从1开始。"
-    return _reason(c, skill, facts, question, steps, answer, direct, unseen=ood)
+    return _reason(c, skill, facts, question, steps, answer, direct, alternative, unseen=ood)
+
+
+def _record_contrasts(c):
+    """Change a single premise at a time while keeping the question and labels fixed."""
+    who, peer = c.names(2, similar=True)
+    place = c.site()
+    other = c.site()
+    if other == place:
+        other = "北山会场"
+    first, second, third, fourth = c.rng.sample(("周一", "周二", "周三", "周四", "周五", "周六", "周日"), 4)
+    action = c.variant(("借了", "归还了", "购买了", "捐出了"))
+    book, another = c.rng.sample(("画册", "字典", "小说", "杂志"), 2)
+    a, b = c.values()
+    n, _ = c.values()
+    base, changed = c.values()
+    attr_count, peer_count = c.values()
+    pivot = c.rng.randrange(2)
+    absent = c.rng.randrange(2)
+    header = c.phrasing("请依据资料作答。", "利用给定条件推理。", "先选出有用信息再处理。")
+    direct = (f"{who}在{place}于{first}和{second}共{action}多少本{book}？"
+              "写总数，任一天没有相应记录就写资料不足。")
+    question = direct + "steps按题中日期顺序写两次数量，资料不足时steps和evidence都填空数组。"
+    labels = c.rng.sample(ascii_uppercase, 6)
+    order = c.rng.sample(range(6), 6)
+    evidence = sorted(labels[:2])
+    rows = []
+    for variant in ("original", "swapped", "irrelevant", "missing"):
+        x, y = (b, a) if variant == "swapped" else (a, b)
+        missing = variant == "missing"
+        counts = [n, n]
+        counts[pivot] = x
+        entries = (
+            (who, fourth if missing and absent == 0 else first, place, counts[0], book),
+            (who, fourth if missing and absent == 1 else second, place, counts[1], book),
+            (who, third, place, y, book),
+            (who, first, other, changed if variant == "irrelevant" else base, book),
+            (who, second, place, attr_count, another),
+            (peer, first, place, peer_count, book),
+        )
+        facts = [f"{person}{day}在{site}{action}{count}本{item}。"
+                 for person, day, site, count, item in entries]
+        context = "\n".join(f"[{labels[i]}] {facts[i]}" for i in order)
+        rows.append(_render(c, "record_" + variant, header, context, question, direct,
+                            [] if missing else counts, "资料不足" if missing else x + n,
+                            [] if missing else evidence))
+    return rows
 
 
 def reasoning(c):
     depth = (1, 2, 3, 3, 4)[c.level - 1]
     rows = [_arithmetic(c, depth)]
     people = c.names(depth + 1, similar=c.level >= 4)
+    parallel = people.copy()
+    if c.generalization:
+        replacements = c.names(depth + 2)
+        parallel[-1] = next(p for p in replacements if p not in people)
     if c.rng.randrange(2):
         facts = [f"{x}比{y}早到。" for x, y in zip(people, people[1:])]
         question = (f"从{people[0]}开始还原到达次序。steps从第二位起依次填姓名。"
                     "answer填最后到的人名。")
         direct = f"从{people[0]}开始还原到达次序。最后到的人是谁？"
-        rows.append(_reason(c, "ordering", facts, question, people[1:], people[-1], direct))
+        alternative = [f"{x}比{y}早到。" for x, y in zip(parallel, parallel[1:])]
+        rows.append(_reason(c, "ordering", facts, question, people[1:], people[-1], direct, alternative))
     else:
         facts = [f"{x}推荐了{y}。" for x, y in zip(people, people[1:])]
         question = (f"从{people[0]}起沿推荐关系走{depth}步到谁？"
                     "steps依次写出每一步到达的人名，answer写终点姓名。")
         direct = f"从{people[0]}起沿推荐关系走{depth}步到谁？"
-        rows.append(_reason(c, "multi_hop", facts, question, people[1:], people[-1], direct))
+        alternative = [f"{x}推荐了{y}。" for x, y in zip(parallel, parallel[1:])]
+        rows.append(_reason(c, "multi_hop", facts, question, people[1:], people[-1], direct, alternative))
 
     a, b = c.values()
     who = people[0]
@@ -216,28 +262,36 @@ def reasoning(c):
     if variant == 0:
         facts = [f"{who}的两个测量值依次是{a}和{b}。"]
         question = "比较两个数。steps先写较小值再写较大值，answer写二者的非负差值。"
-        extra = ("compare", facts, question, sorted((a, b)), abs(a-b), "两个测量值的非负差值是多少？")
+        x, y = c.values() if c.generalization else (a, b)
+        if abs(x-y) == abs(a-b):
+            y = x
+        alternative = [f"{who}的两个测量值依次是{x}和{y}。"]
+        extra = ("compare", facts, question, sorted((a, b)), abs(a-b), "两个测量值的非负差值是多少？", alternative)
     elif variant == 1:
         x, y = people[0], people[1]
         both = bool(c.rng.randrange(2))
         facts = [f"甲组仅有{x}。", f"乙组仅有{x if both else y}。"]
         question = "求交集。steps依次写甲乙两组的唯一成员名。answer写共同成员姓名，若没有写空集。"
         extra = ("intersection", facts, question, [x, x if both else y], x if both else "空集",
-                 "求甲乙两组的交集。写共同成员姓名，若没有写空集。")
+                 "求甲乙两组的交集。写共同成员姓名，若没有写空集。", [facts[0], f"乙组仅有{y if both else x}。"])
     elif variant == 2:
         slope, intercept = c.rng.randint(2, 8), a
         facts = [f"{who}对1的输出为{slope+intercept}。", f"{who}对2的输出为{2*slope+intercept}。"]
         x = b + 2
         question = f"规则为一次函数。steps填斜率、截距，answer写输入{x}的输出。"
         extra = ("induction", facts, question, [slope, intercept], slope*x + intercept,
-                 f"规则为一次函数。输入{x}的输出是多少？")
+                 f"规则为一次函数。输入{x}的输出是多少？",
+                 [f"{who}对1的输出为{slope+b}。", f"{who}对2的输出为{2*slope+b}。"])
     else:
         place = c.site()
         counterfactual = variant == 4
         power = c.rng.choice((True, True, False))
         dry = c.rng.choice((True, False))
-        facts = [f"{place}电力正常且无雨就开场，否则延期。",
+        venue = "现场" if c.generalization else place
+        facts = [f"{venue}电力正常且无雨就开场，否则延期。",
                  f"{who}确认现场{'供电正常' if power else '停电'}。", "现场晴朗。" if dry else "现场正在下雨。"]
+        alternative = [facts[0], f"{who}确认现场{'停电' if power else '供电正常'}。",
+                       "现场正在下雨。" if dry else "现场晴朗。"]
         question = "依照实际情况，"
         if counterfactual:
             dry = not dry
@@ -247,7 +301,8 @@ def reasoning(c):
         direct = question + "活动怎样安排？写开场或延期。"
         question += "活动怎样安排？steps依次回答供电正常、无雨是否成立（是或否），answer写开场或延期。"
         extra = ("counterfactual" if counterfactual else "conditions", facts, question,
-                 ["是" if power else "否", "是" if dry else "否"], "开场" if power and dry else "延期", direct)
+                 ["是" if power else "否", "是" if dry else "否"], "开场" if power and dry else "延期",
+                 direct, alternative)
     rows.append(_reason(c, *extra))
     if c.generalization:
         rows.extend(_record_contrasts(c))

@@ -201,7 +201,11 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if observed is not None and attempt == 0:
                 observed.append((rewards >= 1).float().mean().item())
             # Preserve the verification and scheduling counters before shaping.
+            flat_scores = False
             if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
+                # Unequal lengths alone must not turn a group of equally wrong
+                # completions into a positive reinforcement signal.
+                flat_scores = rewards.max() == rewards.min()
                 rewards = rewards - rewards.new_tensor([
                     overlong_penalty(labels, args.reply_budget, args.overlong_buffer, args.overlong_penalty)
                     for _, labels in seqs
@@ -212,7 +216,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if evidence is not None:
                 tokens = sum(t != -100 for _, labels in seqs for t in labels)
                 evidence.group(rewards, verified, tokens, slots[id(item)])
-            if not ppo and rewards.max() == rewards.min():
+            if not ppo and (flat_scores or rewards.max() == rewards.min()):
                 retry.append(item)
             else:
                 groups.append((domain, seqs, rewards, lengths, verified))
@@ -300,8 +304,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         optimizer.zero_grad(set_to_none=True)
         # Ranks may have different trajectory counts. Report faults at the
         # shared epoch boundary, never inside the variable-length loop.
-        diagnostics = torch.zeros(2, device=device, dtype=torch.float64)
-        kl_sum, invalid_loss = diagnostics.unbind()
+        diagnostics = torch.zeros(3 if ppo else 2, device=device, dtype=torch.float64)
+        kl_sum, invalid_loss = diagnostics[:2].unbind()
         if evidence is not None:
             policy_sum = torch.zeros_like(kl_sum)
             loss_sum = torch.zeros_like(kl_sum)
@@ -321,7 +325,9 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             objective = clipped(logps, old if old is not None else logps.detach(), adv,
                                 args.clip_low, args.clip_high, sequence=gspo)
             if ppo:
-                objective = objective + args.value_coef * value_loss(prediction, *targets, args.value_clip)
+                error = value_loss(prediction, *targets, args.value_clip)
+                diagnostics[2] += error.detach().double().sum()
+                objective = objective + args.value_coef * error
             if evidence is not None:
                 policy_sum += objective.detach().double().mean() if mode == "mean" else objective.detach().double().sum()
             if ref is not None:
@@ -372,9 +378,11 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             group.sync_gradients(trainable)
             if ep:
                 from .parallel import clip_expert_gradients
-                clip_expert_gradients(model, 1.)
+                norm = clip_expert_gradients(model, 1.)
             else:
-                torch.nn.utils.clip_grad_norm_(trainable.parameters(), 1., error_if_nonfinite=True)
+                norm = torch.nn.utils.clip_grad_norm_(trainable.parameters(), 1., error_if_nonfinite=True)
+            if (ppo or gspo or getattr(args, "overlong_buffer", 0)) and norm == 0:
+                raise ValueError("No policy gradient, refusing a zero-signal update")
             if continual:
                 continual.step(optimizer)
             else:
@@ -382,4 +390,5 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     return beta, dict(active_groups=active, sampled_groups=sampled,
                       active_verified_fraction=verified_hits/(active*args.group_size),
                       kl=observed, policy_tokens=tokens,
+                      **({"value_loss": diagnostics[2].item()/tokens} if ppo else {}),
                     **({"tasks":summary, "policy_lag":args.policy_epochs-1, "sampler":"queue" if getattr(args,"rollout_queue","") else "local"} if joint else {"kl_coef":beta}))

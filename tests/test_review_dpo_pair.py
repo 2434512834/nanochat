@@ -131,8 +131,58 @@ def test_stage_half_credit_and_post_strict_win_rate(tied):
     assert tie_rate == float(tied)
     assert stage["preference_accuracy"] == 0.5
     extra = {k: v for k, v in stage.items() if k not in ("loss", "preference_accuracy")}
-    assert extra == {"preference_margin": sum(margins) / 2, "preference_tie_rate": tie_rate}
+    assert extra == {"preference_margin": sum(margins) / 2, "preference_tie_rate": tie_rate,
+                     "preference_count": 2, "preference_decisive_count": 2 - margins.count(0.0),
+                     "preference_win_rate": sum(m > 0 for m in margins) / len(margins)}
     assert post["reward_accuracy"] == (0 if tied else 0.5)
     assert post["chosen_win_rate"] == 0.5
     assert post["reward_accuracy"] == sum(m > 0 for m in margins) / len(margins)
     assert post["reward_accuracy"] == stage["preference_accuracy"] - 0.5 * tie_rate
+
+
+def test_trajectory_dpo_scores_actions_but_not_observations():
+    tok = make_tokenizer()
+    def branch(action, observation, answer):
+        return [dict(role="assistant", content=action), dict(role="tool", content=observation),
+                dict(role="assistant", content=answer)]
+    row = dict(prompt=HISTORY, chosen=branch("a", "42", "b"), rejected=branch("c", "0", "d"))
+    pair, = encode_row(row, "dpo", tok, 64)
+    end = tok.encode_special("<|assistant_end|>")
+    for (_, labels), (action, answer) in zip(pair, [("a", "b"), ("c", "d")], strict=True):
+        assert [v for v in labels if v != -100] == tok.encode(action) + [end] + tok.encode(answer) + [end]
+    model, ref = _model(tok, 53), _model(tok, 47).eval()
+    loss, margin = _objective(model, ref)(pair)
+    assert torch.isfinite(loss) and torch.isfinite(margin)
+    loss.backward()
+    assert model.lm_head.weight.grad.norm() > 0 and all(p.grad is None for p in ref.parameters())
+    with pytest.raises(ValueError, match="trajectories"):
+        next(encode_row(dict(row, rejected=row["rejected"][:-1]), "dpo", tok, 64))
+    with pytest.raises(ValueError, match="actions"):
+        next(encode_row(dict(row, rejected=branch("a", "0", "b")), "dpo", tok, 64))
+
+
+@pytest.mark.parametrize("wins,ties,total,passed", [(0, 5, 5, False), (2, 0, 2, False),
+                                                  (3, 2, 5, False), (3, 1, 5, True)])
+def test_legacy_accuracy_gate_requires_strict_preferences(wins, ties, total, passed):
+    from eval.promotion import GateRejected, enforce_gates
+    metrics = dict(preference_accuracy=(wins + ties / 2) / total, preference_win_rate=wins / total,
+                   preference_tie_rate=ties / total, preference_count=total,
+                   preference_decisive_count=total - ties)
+    gates = [dict(split="validation", metric="preference_accuracy", op="min", value=.1)]
+    training = dict(after=dict(validation=metrics))
+    if passed:
+        enforce_gates("dpo", training, gates)
+    else:
+        with pytest.raises(GateRejected):
+            enforce_gates("dpo", training, gates)
+    del metrics["preference_count"]
+    with pytest.raises(GateRejected, match="missing"):
+        enforce_gates("dpo", training, gates)
+
+
+def test_duplicating_validation_pairs_cannot_reach_sample_floor():
+    from nanochat.training_routes.sampling import prepare_datasets
+    args = SimpleNamespace(data_guard="reject", preference="dpo", sampler="uniform")
+    pair, = encode_row(dict(prompt=HISTORY, chosen="yes", rejected="no"), "dpo", make_tokenizer(), 64)
+    with pytest.raises(ValueError, match="Duplicate preference"):
+        prepare_datasets({}, ([pair] * 3, None), args)

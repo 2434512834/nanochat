@@ -185,8 +185,11 @@ def compile_window(window):
                 raise ValueError("Use the distill slot for teacher objectives")
             if key == "agent_sft" and "--agent-audit" not in flags:
                 stage["args"].append("--agent-audit")
-            if key == "preference" and not any(a in ("--preference=ipo", "--preference=simpo") for a in stage["args"]):
-                raise ValueError("Preference requires --preference=ipo or --preference=simpo")
+            if key == "preference":
+                choices = [arg for arg in stage["args"] if arg.partition("=")[0] == "--preference"]
+                if len(choices) != 1 or choices[0] not in {
+                        "--preference=ipo", "--preference=simpo", "--preference=kto", "--preference=orpo"}:
+                    raise ValueError("Preference requires an explicit IPO, SimPO, KTO or ORPO objective")
             if key == "dpo" and "--preference" in flags:
                 raise ValueError("The DPO slot uses the native DPO objective")
             if "--extend-context-to" in flags:

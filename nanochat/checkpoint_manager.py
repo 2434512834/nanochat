@@ -242,7 +242,7 @@ def _bind_training_state(metadata):
     metadata.setdefault("parent_checkpoint_id", metadata.get("source_checkpoint_id")
                         or (stage.get("source") or {}).get("checkpoint_id"))
     metadata.setdefault("global_step", step)
-    metadata.setdefault("optimizer_step", step if ranks else None)
+    metadata.setdefault("optimizer_step", rl.get("successful_update_step", step) if ranks else None)
     metadata["tokenizer_hash"] = metadata["tokenizer"]["sha256"]
     identity = sft.get("data_fingerprint") or rl.get("data_fingerprint")
     if not identity and stage.get("inputs"):
@@ -257,6 +257,9 @@ def _bind_training_state(metadata):
     if "sft_resume" in metadata:
         fields.update(scheduler_state="sft_resume.config", rng_state="sft_resume.rank_states[].rng",
                       data_cursor="sft_resume.rank_states[].packer", scaler_state="sft_resume.scaler_state")
+    elif "rl_resume" in metadata:
+        fields.update(scheduler_state="rl_resume.config", rng_state="rl_resume.rank_states[].rng",
+                      data_cursor="rl_resume.rank_states[].local_example_cursor")
     elif "stage_resume" in metadata:
         fields.update(scheduler_state="stage_resume.contract", rng_state="optimizer_state[].stage_rng",
                       data_cursor="stage_resume.completed", sampling_state="optimizer_state[].stage_rng.sampler")
@@ -611,7 +614,8 @@ def _load_optimizer_checkpoint(directory, step, device, rank, required, meta_dat
     data = _read_torch(optimizer_path, device, directory, step, mmap=mmap)
     if (not isinstance(data, dict) or type(data.get("checkpoint_format_version")) is not int
             or data["checkpoint_format_version"] != CHECKPOINT_FORMAT_VERSION
-            or data.get("checkpoint_id") != meta_data["checkpoint_id"] or data.get("rank") != rank
+            or data.get("checkpoint_id") != meta_data["checkpoint_id"]
+            or type(data.get("rank")) is not int or data["rank"] != rank
             or not isinstance(data.get("optimizer_state_dict"), dict)):
         raise _checkpoint_error(directory, step, f"optimizer shard for rank {rank} does not match the checkpoint")
     optimizer_data = data["optimizer_state_dict"]
@@ -782,22 +786,12 @@ def _verify_resume_metadata(directory, step, metadata):
     ranks = metadata["optimizer_ranks"]
     if not ranks:
         raise _checkpoint_error(directory, step, "checkpoint has no optimizer shards for exact resume")
-    data_states = metadata.get("dataloader", {}).get("states") if isinstance(metadata.get("dataloader"), dict) else None
-    sft_resume = metadata.get("sft_resume")
-    rank_states = sft_resume.get("rank_states") if isinstance(sft_resume, dict) else None
-    rl_resume = metadata.get("rl_resume")
-    rl_rank_states = rl_resume.get("rank_states") if isinstance(rl_resume, dict) else None
-    stage_resume = metadata.get("stage_resume")
-    stage_rank_states = stage_resume.get("rank_states") if isinstance(stage_resume, dict) else None
-    if not any(isinstance(states, list) and len(states) == len(ranks)
-               and all(isinstance(state, dict) for state in states)
-               for states in (data_states, rank_states, rl_rank_states, stage_rank_states)):
-        raise _checkpoint_error(directory, step, "resume data state does not cover every optimizer rank")
-    if isinstance(sft_resume, dict) and sft_resume.get("step") != step:
-        raise _checkpoint_error(directory, step, "SFT resume state belongs to a different step")
-    if isinstance(rl_resume, dict) and rl_resume.get("step") != step:
-        raise _checkpoint_error(directory, step, "RL resume state belongs to a different step")
     _check_state_rank_alignment(directory, step, metadata, ranks)
+    from nanochat.checkpoint_resume import validate_resume_state
+    try:
+        validate_resume_state(metadata, step, len(ranks))
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError, RuntimeError, OverflowError) as error:
+        raise _checkpoint_error(directory, step, f"invalid resume state: {error}") from error
     return ranks
 
 
@@ -863,6 +857,14 @@ def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=
     _verify_manifest_files(directory, step, metadata, optimizer_ranks=ranks)
     _read_model_state(directory, step, metadata)
     _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
+    if resume:
+        from nanochat.checkpoint_resume import validate_optimizer_shard
+        for rank in ranks:
+            shard = _load_optimizer_checkpoint(directory, step, "cpu", rank, True, metadata, mmap=True)
+            try:
+                validate_optimizer_shard(metadata, shard)
+            except (KeyError, IndexError, AttributeError, TypeError, ValueError, RuntimeError, OverflowError) as error:
+                raise _checkpoint_error(directory, step, f"invalid optimizer shard for rank {rank}: {error}") from error
     return metadata
 
 

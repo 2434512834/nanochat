@@ -126,9 +126,11 @@ def validate(spec):
         if "generate" in s and ("--train" in options or s["mode"] != "distill"):
             raise ValueError("generate supplies --train for distill only")
         if "mine" in s:
-            from scripts.general_improve import mining_options
+            from nanochat.training_routes.mining import mining_options
             if (s["mode"] not in ("distill", "dpo") or "generate" in s or "training_ops" in spec
                     or options & {"--task", "--online-reward", "--teacher-dir", "--self-distill"}
+                    or "--preference=kto" in args or any(a == "--preference" and args[j+1:j+2] == ["kto"]
+                                                         for j, a in enumerate(args))
                     or "reward" in s or not {"--train", "--validation"} <= options):
                 raise ValueError("Mining requires separate train/validation prompts for response CE or offline DPO")
             mining_options(s["mine"])
@@ -227,7 +229,7 @@ def train_direct(stage, output, previous):
     elif mode == "sft":
         args.extend(["--init-source", previous["family"], "--model-step", str(previous["step"]),
                      "--load-optimizer", "0"])
-        if Path(previous["dir"]).name != output.name:
+        if "dir" in previous and Path(previous["dir"]).name != output.name:
             args.extend(["--init-model-tag", Path(previous["dir"]).name])
     module = "base_train" if mode == "base" else "chat_sft"
     workers = stage.get("processes", 1)
@@ -403,7 +405,16 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         if "capabilities" in spec:
             cases.extend(capabilities.validate(matrix))
         repair_train = ()
-        if "self_improve" in spec:
+        repair_options = {}
+        if spec.get("self_improve", {}).get("strategy") == "general":
+            from scripts.general_improve import inputs
+            sets, repair_options["expected"] = inputs(spec["self_improve"])
+            repair_train = sets["train"]
+            for split, rows in sets.items():
+                if split != "train":
+                    cases.extend(dict(row, messages=row["prompt"], family_id=row.get("group_id", row.get("family_id")))
+                                 for row in rows)
+        elif "self_improve" in spec:
             from nanochat.reasoning.tasks import read_tasks
             repair = spec["self_improve"]
             if "train" in repair:
@@ -448,6 +459,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         extra = {"continual_paths": policies} if policies else {}
         if sessions:
             extra.update(session_isolation=True, parquet_view=view, repair_train=repair_train)
+        elif repair_options:
+            extra["repair_train"] = repair_train
         if imported:
             extra["reward_prompts"] = set().union(*(head[1] for head in imported.values()))
         local_stages = [s for s in stages if "local_recipe" in s]
@@ -674,10 +687,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     args[:0] = ["--require-agent-steps", "--verifier=mixed"]
                 elif mode == "joint":
                     args.insert(0, "--verifier=mixed")
-                source = {"dir": previous["dir"], "step": previous["step"]}
+                source = {"dir": previous["dir"], "step": previous["step"], "checkpoint_id": previous["checkpoint_id"]}
                 if "mine" in stage:
                     from scripts.general_improve import prepare_stage
-                    source["checkpoint_id"] = previous["checkpoint_id"]
                     args = prepare_stage(stage, source, bindings[str(i)], root / f"mined-{i}", i)
                     if not args:
                         publish(root / f"decision-{i}.json", dict(passed=False, reason="empty_mining", parent=previous))
@@ -733,6 +745,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             attempt = "repair-" + uuid4().hex
             config = dict(spec["self_improve"], run_dir=str(root / attempt),
                           source=dict(dir=previous["dir"], step=previous["step"]))
+            if repair_options:
+                config["source"]["checkpoint_id"] = previous["checkpoint_id"]
             if "continual_config" in spec:
                 config["continual_config"] = spec["continual_config"]
 
@@ -747,7 +761,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 audit_stage_splits([*native, repair], cases, **extra)
                 extra.pop("sft_rows", None)
 
-            publish(root / "improvement.json", run(config, promotion_check=check, audit_stage=audit))
+            publish(root / "improvement.json", run(config, promotion_check=check, audit_stage=audit, **repair_options))
         best = _best_candidate(accepted)
         publish(root / "best.json", best)
         if "strict_policy" in spec:

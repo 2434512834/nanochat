@@ -37,14 +37,15 @@ class TextOnlyModel:
 def _generate(engine, prompt, *, cap, seed, temperature=0., level=None, direct_limit=None, calculator=False):
     runner = engine
     if level is not None:
-        runner = SimpleNamespace(generate_steps=partial(engine.generate_steps, control_level=level))
+        runner = SimpleNamespace(tokenizer=engine.tokenizer,
+                                 generate_steps=partial(engine.generate_steps, control_level=level))
     if direct_limit is not None:
         from eval.zh_budget import budgeted_steps
         runner = SimpleNamespace(generate_steps=partial(budgeted_steps, runner, direct_limit))
     r = collect_generation(runner, prompt, engine.tokenizer, max_tokens=cap,
                            enable_tools=calculator, temperature=temperature, seed=seed)
     # Retain original nonterminal IDs for history, but do not duplicate the token-level
-    # provenance array in the report. The parser forbids any tool provenance here.
+    # provenance array in the report. Only calculator episodes enable tools.
     r["prompt_tokens"] = len(prompt)
     r["prompt_sha256"] = hashlib.sha256(json.dumps(prompt, separators=(",", ":")).encode()).hexdigest()
     return r
@@ -115,7 +116,7 @@ def _item(row, turn, messages, answer, generation):
     fields = {k: row[k] for k in ("group_id", "skill", "task", "level", "scoring")}
     if "skills" in row:
         fields["skills"] = row["skills"]
-    if row["task"] == "instruction" and row["skill"] == "rephrase":
+    if row["task"] in ("instruction", "specialist.instruction") and row["skill"] == "rephrase":
         fields["paired_skill"] = row["paired_skill"]
     return dict(**fields, id=f"{row['id']}#{turn}", turn=turn, prompt_messages=messages,
                 answer=answer, generalization=row.get("generalization", []), **_diagnostics(generation))
@@ -148,11 +149,15 @@ def evaluate_episode(row, engine, args):
     if args.mode == "tool":
         raise ValueError("Tool mode requires an interactive environment")
     history, transcript, items = None, [], []
+    context_tokens = 0
     multi = len(row["messages"]) > 2
     for i in range(0, len(row["messages"]), 2):
         user, reference = row["messages"][i:i+2]
         # A final-turn rubric never judges the context that precedes the actual question.
         context_only = i + 2 < len(row["messages"]) and (row["scoring"] == "rubric" or "skills" in row)
+        if context_only and args.history == "gold":
+            transcript.extend((user, reference))
+            continue
         messages = [*transcript, user]
         prompt = _prompt(engine, messages, history)
         reserve = chat_protocol.request_budget(args.max_new_tokens, multi_turn=multi)
@@ -170,19 +175,23 @@ def evaluate_episode(row, engine, args):
         else:
             g = _generate(engine, prompt, cap=args.max_new_tokens, seed=args.seed, level=level,
                           direct_limit=getattr(args, "direct_limit", None))
-        item = _item(row, i//2 + 1, messages, reference["content"], g)
-        if not context_only:
+        if context_only:
+            context_tokens += g["generated_tokens"] + extra.get("extra_generated_tokens", 0)
+        else:
+            item = _item(row, i//2 + 1, messages, reference["content"], g)
+            if context_tokens:
+                item["context_generated_tokens"] = context_tokens
             item.update(score_turn(row, item["answer"], g, sandbox=args.sandbox_code),
                         control_level=level, **extra)
+            if multi:
+                item["episode_id"] = row["id"]
+            items.append(item)
         if multi:
-            item["episode_id"] = row["id"]
             if args.history == "self":
                 history = chat_protocol.append_assistant_turn(engine.tokenizer, prompt, g["history_token_ids"])
                 transcript = [*messages, {"role": "assistant", "content": g["completion"]}]
             else:
                 transcript = [*messages, reference]
-        if not context_only:
-            items.append(item)
     return items
 
 

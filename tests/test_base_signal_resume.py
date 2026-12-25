@@ -48,6 +48,13 @@ if os.environ.get('NANOCHAT_TEST_SIGNAL_AFTER_UPDATE') == '1':
             sent = True
             os.kill(os.getpid(), signal.SIGTERM)
     RunRecorder.log = log_then_signal
+if os.environ.get("NANOCHAT_TEST_EXIT_AFTER_FINALIZE") == "1":
+    import nanochat.checkpoint_manager as manager
+    finalize = manager.finalize_base_checkpoint
+    def exit_after_finalize(*args, **kwargs):
+        finalize(*args, **kwargs)
+        os._exit(75)
+    manager.finalize_base_checkpoint = exit_after_finalize
 sys.argv = ['scripts.base_train', *sys.argv[1:]]
 runpy.run_module('scripts.base_train', run_name='__main__')
 """
@@ -395,24 +402,78 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
     assert repaired_labels["best"]["step"] == repaired_labels["final"]["step"] == 1
     assert repaired_labels["best"]["value"] == completed_meta["val_bpb"]
 
-@pytest.mark.parametrize("validate", [True, False])
-def test_periodic_resume_best_and_budget(tmp_path, monkeypatch, validate):
-    base = tmp_path / "base"
-    data = tmp_path / "data"
-    _make_tokenizer(base / "tokenizer")
+
+def _periodic_args(data, *, validate, steps, save_every):
     _write_shard(data / "train" / "tiny.parquet", offset=0)
     _write_shard(data / "val" / "tiny.parquet", offset=100)
-    args = [
+    return [
         "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
         "--embedding-precision=C", "--device-batch-size=1",
-        "--total-batch-size=8", "--num-iterations=2", "--packing-buffer-size=4",
+        "--total-batch-size=8", f"--num-iterations={steps}", "--packing-buffer-size=4",
         "--eval-every=1" if validate else "--eval-every=-1", "--eval-tokens=8",
-        "--core-metric-every=-1", "--sample-every=-1", "--save-every=-1",
+        "--core-metric-every=-1", "--sample-every=-1", f"--save-every={save_every}",
         "--model-tag=periodic", f"--dataset-path={data}",
-        "--gpu-budget-hours=1", "--budget-expected-step-seconds=1",
     ]
+
+
+def test_base_auto_lr_survives_exit_immediately_after_replayed_validation(tmp_path, monkeypatch):
+    full, split = tmp_path / "full", tmp_path / "split"
+    for root in (full, split):
+        _make_tokenizer(root / "tokenizer")
+    args = _periodic_args(tmp_path / "data", validate=True, steps=4, save_every=1)
+    args.append("--warmup-steps=1")
+    config = tmp_path / "ops.json"
+    config.write_text(json.dumps({"monitor": {
+        "enabled": True, "auto_lr": True, "plateau_patience": 1, "plateau_decay": 0.5,
+    }}))
+    monkeypatch.delenv("NANOCHAT_OPS_PLAN", raising=False)
+    monkeypatch.setenv("NANOCHAT_TRAINING_OPS", str(config))
+
+    def run(root, scores, *, resume=False, signal=False, crash=False):
+        monkeypatch.setenv("NANOCHAT_TEST_BPB", scores)
+        monkeypatch.setenv("NANOCHAT_TEST_EXIT_AFTER_FINALIZE", "1" if crash else "0")
+        flags = [*args, "--resume-from-step=1"] if resume else args
+        result = _run_training(flags, base_dir=root, send_signal=signal)
+        expected = 75 if crash else 130 if signal else 0
+        assert result.returncode == expected, result.stdout + result.stderr
+
+    def load(root, step):
+        return load_checkpoint_with_tokenizer(
+            root / "base_checkpoints" / "periodic", step, torch.device("cpu"), load_optimizer=True,
+        )
+
+    # Worsening BPB halves the LR at each periodic evaluation, never at the final one.
+    run(full, "1,2,3,4,5")
+    run(split, "1", signal=True)
+    before = load(split, 1)[2]
+    assert before["optimization_run"]["status"] == "signal_stopped"
+    assert before["monitor_state"]["reductions"] == 0
+    run(split, "2", resume=True, crash=True)
+    after = load(split, 1)[2]
+    assert after["checkpoint_id"] == before["checkpoint_id"]
+    assert after["optimization_run"]["quality_work_complete"]
+    assert after["monitor_state"]["lr_factor"] == 0.5
+    run(split, "3,4,5", resume=True)
+    for step in range(1, 5):
+        weights, optimizer, meta, _ = load(split, step)
+        ref_weights, ref_optimizer, ref_meta, _ = load(full, step)
+        _assert_same_state(weights, ref_weights)
+        _assert_same_state(optimizer, ref_optimizer)
+        _assert_trajectory_state(meta, ref_meta)
+        monitor, reference = meta["monitor_state"], ref_meta["monitor_state"]
+        assert monitor["last_validation"] == reference["last_validation"] == step
+        assert monitor["reductions"] == reference["reductions"] == min(step, 3)
+        assert monitor["lr_factor"] == reference["lr_factor"] == 0.5 ** min(step, 3)
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_periodic_resume_best_and_budget(tmp_path, monkeypatch, validate):
+    base = tmp_path / "base"
+    _make_tokenizer(base / "tokenizer")
+    args = _periodic_args(tmp_path / "data", validate=validate, steps=2, save_every=-1)
+    args.extend(["--gpu-budget-hours=1", "--budget-expected-step-seconds=1"])
     monkeypatch.setenv("NANOCHAT_TEST_BPB", "3")
     stopped = _run_training(args, base_dir=base, send_signal=True)
     assert stopped.returncode == 0, stopped.stdout + stopped.stderr

@@ -46,8 +46,8 @@ def options(argv):
         p.error(f"Output already exists: {args.output}")
     if args.step < 0 or args.max_new_tokens < 2 or not 0 <= args.seed < 2**63:
         p.error("Invalid checkpoint step, generation limit or seed")
-    if args.direct_limit is not None and (args.mode != "free" or not 2 <= args.direct_limit < args.max_new_tokens):
-        p.error("--direct-limit needs free mode and a smaller positive budget of at least 2 tokens")
+    if args.direct_limit is not None and (args.mode != "free" or not 17 <= args.direct_limit < args.max_new_tokens):
+        p.error("--direct-limit needs free mode and a smaller budget of at least 17 tokens")
     if not 1 <= args.candidates <= 64 or not 0 <= args.refinements <= 64 or not 1 <= args.max_tool_calls <= 256:
         p.error("Use 1..64 candidates, 0..64 refinements and 1..256 tool calls")
     if args.mode == "tool" and (args.history != "self" or args.control != "off" or args.sandbox_code):

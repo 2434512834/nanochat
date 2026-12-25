@@ -5,7 +5,7 @@ import math
 import torch
 import torch.distributed as dist
 
-from scripts.chat_sft_core import capture_training_rng, restore_training_rng
+from scripts.chat_rl_state import policy_probe_mode
 from tasks.gsm8k import extract_answer
 
 
@@ -15,7 +15,8 @@ def validate_rank_settings(args):
             "device_batch_size", "num_samples", "num_epochs", "max_new_tokens", "tools",
             "advantage", "sampling_base_seed", "eval_every", "eval_samples", "eval_examples",
             "eval_max_new_tokens", "eval_temperature", "eval_top_k", "eval_tools", "eval_seed",
-            "eval_context_len", "rollout_context_len", "save_every", "max_no_signal_windows", "resume_from_step")
+            "eval_context_len", "rollout_context_len", "save_every", "max_no_signal_windows", "resume_from_step",
+            "embedding_lr", "unembedding_lr", "matrix_lr", "init_lr_frac", "weight_decay", "adamw_weight_decay")
     local = {key: getattr(args, key) for key in keys}
     settings = [None] * dist.get_world_size()
     dist.all_gather_object(settings, local)
@@ -187,11 +188,29 @@ class PolicyAudit:
         taken = train_logp.detach()[targets >= 0].float()
         if len(behavior) != taken.numel():
             raise ValueError("rollout and training action counts differ")
-        gap = (taken - taken.new_tensor(behavior)).double()
+        sampled = taken.new_tensor(behavior)
+        gap = (taken - sampled).double()
         if not torch.isfinite(gap).all():
             raise FloatingPointError("non-finite action log-probability gap")
         summary = torch.stack([gap.new_tensor(gap.numel()), gap.abs().sum(), gap.sum(), gap.abs().max()])
-        self.batch = (summary, inputs.clone(), targets.clone(), taken) if self.replay else (summary,)
+        self.batch = (summary, inputs.clone(), targets.clone()) if self.replay else (summary,)
+        # Standalone callers have the eval-mode rollout as their reference.
+        # Training captures a matched full-sequence eval replay before stepping.
+        if self.replay:
+            self.before = sampled
+
+    def _replay_logp(self, model, device):
+        _, inputs, targets = self.batch
+        with policy_probe_mode(model, device):
+            logp = -model(inputs, targets, loss_reduction="none").view_as(inputs)
+            return logp[targets >= 0].float()
+
+    def capture_before(self, model, device):
+        """After backward, compare eval to eval independently of training dropout."""
+        if self.replay and self.batch is not None:
+            self.before = self._replay_logp(model, device)
+            if not torch.isfinite(self.before).all():
+                raise FloatingPointError("non-finite pre-update action log-probability probe")
 
     def measure(self, model, device):
         # Local work only. Caller synchronizes failures before reducing.
@@ -199,22 +218,12 @@ class PolicyAudit:
             return torch.zeros(7 if self.replay else 4, dtype=torch.float64, device=device)
         if not self.replay:
             return self.batch[0]
-        summary, inputs, targets, before = self.batch
-        mode = model.training
-        rng = capture_training_rng(device)
-        try:
-            model.eval()
-            with torch.inference_mode():
-                logp = -model(inputs, targets, loss_reduction="none").view_as(inputs)
-                after = logp[targets >= 0].float()
-                update = (after - before).double()
-                result = torch.stack([*summary[:3], update.abs().sum(), update.sum(), summary[3], update.abs().max()])
-                if not torch.isfinite(result).all():
-                    raise FloatingPointError("non-finite action log-probability probe")
-                return result.clone()
-        finally:
-            model.train(mode)
-            restore_training_rng(rng, device)
+        summary = self.batch[0]
+        update = (self._replay_logp(model, device) - self.before).double()
+        result = torch.stack([*summary[:3], update.abs().sum(), update.sum(), summary[3], update.abs().max()])
+        if not torch.isfinite(result).all():
+            raise FloatingPointError("non-finite action log-probability probe")
+        return result
 
 
 def reduce_action_stats(values, distributed):

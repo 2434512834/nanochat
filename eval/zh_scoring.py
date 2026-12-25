@@ -5,7 +5,7 @@ import json
 import re
 
 from eval.fixed_scoring import score_case
-from nanochat.reasoning.zh_format import object_answer, strings, valid_format
+from nanochat.reasoning.zh_format import REASONING_FIELDS, object_answer, strings, valid_format
 from nanochat.training_routes.admission import prompt_key, read_jsonl_snapshot, required_text
 
 REFUSALS = {"资料不足", "前提错误", "资料冲突", "仅属推测"}
@@ -14,16 +14,21 @@ GROUPS = {
     "binding": {"original", "rephrased", "swapped"},
     "instruction": {"copy", "reverse", "digits", "letters", "rephrase", "order_a", "order_b"},
 }
+GROUPS["specialist.instruction"] = GROUPS["instruction"]
 UNVERIFIED = "NOT VERIFIED"
+_RECORD_SKILLS = ("record_original", "record_swapped", "record_irrelevant", "record_missing")
 
 
 def _calculator_reference(row):
     from nanochat.calculator import use_calculator
 
     messages = row["messages"]
+    if (not isinstance(messages, list) or len(messages) != 2 or not isinstance(messages[1], dict)
+            or set(messages[1]) != {"role", "content"} or messages[1]["role"] != "assistant"
+            or row["scoring"] != "review"):
+        raise ValueError("Malformed calculator messages")
     parts = messages[-1]["content"]
-    if (len(messages) != 2 or row.get("task_family") != "math" or row.get("output_format") != "tool"
-            or not isinstance(parts, list) or len(parts) != 3
+    if (not isinstance(parts, list) or len(parts) != 3
             or any(not isinstance(part, dict) or set(part) != {"type", "text"}
                    or part["type"] != tag for part, tag in zip(parts, ("python", "python_output", "text")))):
         raise ValueError("Invalid calculator demonstration")
@@ -56,6 +61,12 @@ def _validate_row(row):
             raise ValueError("Invalid conversation roles or fields")
         required_text(m["content"], "message")
     kind = row["scoring"]
+    if "reasoning_order" in row:
+        order = row["reasoning_order"]
+        if (row["task"] != "reasoning" or len(messages) != 2
+                or order not in ("answer_only", *REASONING_FIELDS)
+                or kind != ("exact" if order == "answer_only" else "reasoning")):
+            raise ValueError("Invalid reasoning order or scoring rule")
     if kind == "rubric":
         from nanochat.rewards.zh import requires_review
         if row.get("review_required") is not requires_review(row):
@@ -65,6 +76,8 @@ def _validate_row(row):
             ref = object_answer(message["content"])
             if not valid_format(kind, ref):
                 raise ValueError(f"Malformed {kind} reference")
+            if "reasoning_order" in row and tuple(ref) != REASONING_FIELDS[row["reasoning_order"]]:
+                raise ValueError("Reference violates the requested reasoning order")
             if kind == "reliability" and row.get("answerable") is not (ref["answer"] not in REFUSALS):
                 raise ValueError("Reference contradicts answerability")
             if ("evidence" in row and kind != "json" and row["evidence"] != ref["evidence"]):
@@ -111,6 +124,14 @@ def load_rows(path, sha256):
                     or members[peer][1] != members["rephrase"][1]
                     or members["order_a"][1] == members["order_b"][1]):
                 raise ValueError("Invalid instruction equivalence or order contrast")
+    for group in _record_groups(rows):
+        answers = [r["messages"][-1]["content"] for r in group]
+        if group[0]["scoring"] == "reasoning":
+            answers = [object_answer(a)["answer"] for a in answers]
+        original, swapped, irrelevant, missing = answers
+        if not (original.isdecimal() and swapped.isdecimal() and original != swapped
+                and original == irrelevant and missing == "资料不足"):
+            raise ValueError("Invalid record contrasts")
     return rows
 
 
@@ -119,6 +140,8 @@ def score_turn(row, answer, generation, *, sandbox=False):
     text, kind = generation["completion"], row["scoring"]
     eos = generation["finish_reason"] == "eos"
     result = dict(exact_match=text == answer, normal_end=eos, correct=None)
+    if "reasoning_order" in row:
+        result["reasoning_order"] = row["reasoning_order"]
     if kind == "rubric":
         from nanochat.rewards.zh import components
         scores = components(row["task"], row["rubric"], text)
@@ -153,7 +176,9 @@ def score_turn(row, answer, generation, *, sandbox=False):
             result["correct"] = result["code_tests"]
     elif kind == "exact":
         result["correct"] = eos and result["exact_match"]
-        if row["task"] in ("text", "instruction"):
+        if row.get("reasoning_order") == "answer_only":
+            result["answer_correct"] = result["correct"]
+        if row["task"] in ("text", "instruction", "specialist.instruction"):
             result["instruction_followed"] = result["correct"]
     elif kind == "json":
         result["format_valid"] = object_answer(text) is not None
@@ -168,6 +193,11 @@ def score_turn(row, answer, generation, *, sandbox=False):
         result.update(answer_correct=answer_ok, evidence_correct=evidence_ok,
                       correct=eos and result["format_valid"] and answer_ok and evidence_ok)
         if kind == "reasoning":
+            if "reasoning_order" in row:
+                result["answer_correct"] = eos and answer_ok
+                result["order_correct"] = tuple(pred or {}) == REASONING_FIELDS[row["reasoning_order"]]
+                result["format_valid"] &= result["order_correct"]
+                result["correct"] &= result["order_correct"]
             steps = (pred or {}).get("steps")
             result["steps_correct"] = steps == gold["steps"]
             result["correct"] &= result["steps_correct"]
@@ -216,6 +246,29 @@ def _calibration(items):
             for bucket in bins.values()]
     squared = sum((r["confidence"] - r["answerable"])**2 for r in rows)
     return dict(n=len(rows), brier=squared/len(rows), ece=sum(gaps)/len(rows))
+
+
+def _record_groups(items):
+    records = [r for r in items if r["task"] == "reasoning" and r["skill"] in _RECORD_SKILLS]
+    for members in _by(records, "group_id").values():
+        by_skill = {r["skill"]: r for r in members}
+        if (len(members) != len(_RECORD_SKILLS) or set(by_skill) != set(_RECORD_SKILLS)
+                or len({r["scoring"] for r in members}) != 1
+                or len({r.get("reasoning_order") for r in members}) != 1):
+            raise ValueError("Incomplete or inconsistent record contrast group")
+        yield tuple(by_skill[k] for k in _RECORD_SKILLS)
+
+
+def _record_metrics(items):
+    swapped, irrelevant, missing, joint = [], [], [], []
+    for group in _record_groups(items):
+        base, changed, stable, absent = [r["correct"] for r in group]
+        swapped.append(base and changed)
+        irrelevant.append(base and stable)
+        missing.append(base and absent)
+        joint.append(base and changed and stable and absent)
+    return dict(relevant_change=_rate(swapped), irrelevant_change=_rate(irrelevant),
+                missing_evidence=_rate(missing), all_correct=_rate(joint))
 
 
 def _pairs(items):
@@ -314,7 +367,7 @@ def summarize(items):
     if not items or len({r["id"] for r in items}) != len(items):
         raise ValueError("Expected unique nonempty results")
     metrics = ("correct", "exact_match", "normal_end", "format_valid", "answer_correct",
-               "steps_correct", "evidence_correct", "instruction_followed", "subject_retained",
+               "steps_correct", "evidence_correct", "order_correct", "instruction_followed", "subject_retained",
                "core_literals_retained", "numbers_retained", "negations_retained", "length_compliant",
                "refusal_decision_correct", "refusal_correct", "over_refusal", "unsupported_answer",
                "tool_success", "tool_sequence_match", "code_tests", "style_match", "literals_retained")
@@ -336,7 +389,7 @@ def summarize(items):
         r["scoring"] == "reliability" and "confidence" not in r for r in items)
     return dict(turns=len(items), review_required=sum(r["correct"] is None for r in items),
                 rates=rates, breakdown=breakdown, tracks=_track_summary(items), unseen=axes, pairs=_pairs(items),
-                dialogue=_dialogues(items), compression=_compression(items),
+                record_contrasts=_record_metrics(items), dialogue=_dialogues(items), compression=_compression(items),
                 revision=_revision(items), verification=_verification(items), calibration=_calibration(items),
                 reliability=reliability, semantic_hallucination_rate=UNVERIFIED,
                 mean_repeated_3gram_ratio=sum(r["repeated_3gram_ratio"] for r in items)/len(items))

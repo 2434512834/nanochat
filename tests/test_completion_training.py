@@ -40,7 +40,8 @@ def test_preference_diagnostics():
                              validation_objective=lambda m: (torch.tensor(.75), torch.tensor(m)),
                              example_weight=lambda _: 1, tokenizer=None, limit=None,
                              args=None, rollout=None, tasks=None)
-    assert metrics == dict(loss=.75, preference_accuracy=.5, preference_tie_rate=.5, preference_margin=-.25)
+    assert metrics == dict(loss=.75, preference_accuracy=.5, preference_tie_rate=.5, preference_margin=-.25,
+                           preference_count=4, preference_decisive_count=2, preference_win_rate=.25)
     assert model.training
 
 

@@ -138,6 +138,39 @@ def inherited_base_lr_scale(metadata):
     return scale
 
 
+def base_optimizer_layout(source, groups, *, expert_parallel):
+    """Return SFT-aligned BASE peaks and whether expert ownership changed."""
+    rates = source.get("optimizer_group_initial_lrs")
+    base_ep = source.get("user_config", {}).get("expert_parallel")
+    if base_ep is not None and type(base_ep) is not bool:
+        raise ValueError("Base checkpoint has invalid expert_parallel setting")
+    if rates is None:
+        return None, base_ep is not None and base_ep != expert_parallel
+    if (not isinstance(rates, list)
+            or any(type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0 for lr in rates)):
+        raise ValueError("Base checkpoint has invalid optimizer-group peak learning rates")
+
+    # Legacy CPT metadata omitted the BASE ownership flag. Keep exact positional
+    # rates when counts agree, otherwise require the exact unsplit bucket count.
+    if base_ep is None:
+        base_ep = expert_parallel and len(rates) == len(groups)
+    if expert_parallel and not base_ep:
+        # GPT.setup_optimizer splits a single Muon (shape, block_rows) bucket
+        # into shared and rank-local groups. AdamW roles always stay distinct.
+        buckets = {}
+        slots = []
+        for index, group in enumerate(groups):
+            key = ((group["params"][0].shape, group.get("block_rows", 0))
+                   if group["kind"] == "muon" else index)
+            slots.append(buckets.setdefault(key, len(buckets)))
+        if len(rates) != len(buckets):
+            raise ValueError("Base checkpoint peaks do not match the unpartitioned optimizer groups")
+        rates = [rates[slot] for slot in slots]
+    if len(rates) != len(groups):
+        raise ValueError("Base checkpoint peaks do not match the optimizer groups")
+    return rates, base_ep != expert_parallel
+
+
 def validation_capacity(batch_rows, context, dataset_examples):
     """Upper bounds from the smallest complete, supervised conversation."""
     # BOS, user start/text/end, assistant start/text/end occupy seven slots.

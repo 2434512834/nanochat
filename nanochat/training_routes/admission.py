@@ -82,6 +82,26 @@ def preference_prompt(prompt):
     return prompt
 
 
+def preference_trajectories(row):
+    """Convert two assistant-led continuations into native action/observation turns."""
+    branches = []
+    for field in ("chosen", "rejected"):
+        turns = row.get(field)
+        if not isinstance(turns, list) or len(turns) % 2 != 1:
+            raise ValueError("Expected two trajectories starting and ending with assistant actions")
+        branch = []
+        for index, turn in enumerate(turns):
+            roles = ("user", "tool") if index % 2 else ("assistant",)
+            if (not isinstance(turn, dict) or set(turn) != {"role", "content"}
+                    or turn["role"] not in roles):
+                raise ValueError("Expected alternating assistant actions and tool observations")
+            branch.append(dict(role=roles[0], content=required_text(turn["content"], field)))
+        branches.append(branch)
+    if branches[0][::2] == branches[1][::2]:
+        raise ValueError("Preference trajectories must differ in assistant actions")
+    return branches
+
+
 def distill_messages(row):
     if "messages" in row:
         if "response" in row or "prompt" in row:
@@ -237,6 +257,10 @@ class SplitGuard:
                   "semantic_cluster": "semantic_cluster"}
         if self.session_isolation:
             keys.update(_session_keys(row, messages))
+            if self.mode == "dpo" and isinstance(row.get("chosen"), list):
+                context = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
+                for branch in preference_trajectories(row):
+                    keys.update(_session_keys(row, context + branch))
             fields.update(dict.fromkeys(SESSION_FIELDS, "conversation"))
             fields.update(family_id="group", counterfactual_group="group", counterfactual_group_id="group",
                           document_id="document", source_document_id="document", source_document="document",
