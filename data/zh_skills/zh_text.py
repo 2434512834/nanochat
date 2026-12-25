@@ -157,6 +157,19 @@ def text(c):
     return [_literal(c, s, op, *operations[op], scoring="json" if op == "json" else "exact")]
 
 
+# Keep the comparison, cause and polarity meaningful across domains.
+_ACTIVITIES = (
+    ("发放", "份", "传单", "事先印好"),
+    ("整理", "本", "相册", "刚刚收到"),
+    ("清点", "箱", "物资", "上午送来"),
+    ("搬运", "张", "桌子", "临时借来"),
+    ("展示", "件", "作品", "精心挑选"),
+    ("收集", "份", "问卷", "现场填写"),
+    ("检查", "台", "设备", "新购入"),
+    ("分装", "袋", "种子", "提前备好"),
+)
+
+
 def style(c):
     person, = c.names(1)
     site = c.site()
@@ -166,13 +179,28 @@ def style(c):
     item = c.rng.choice(("海报", "画册", "传单", "卡片"))
     negative = c.rng.choice(("", "没"))
     action = "没能" if negative else "改为"
-    main = f"{person}{time}因{cause}{action}在{site}发放{n}份{item}"
     comparison = c.rng.choice(("多", "少")) if n > m else "少"
-    tail = f"比上批{comparison}{m}份"
+    verb, unit, modifier = "发放", "份", "事先印好"
+    if c.generalization:
+        verb, unit, item, modifier = c.variant(_ACTIVITIES)
+    quantity = f"{n}{unit}{item}"
+    tail = f"比上批{comparison}{m}{unit}"
+    main = f"{person}{time}因{cause}{action}在{site}{verb}{quantity}"
     details = f"{person}{time}因为{cause}的缘故，{action}在{site}"
+    if c.generalization:
+        details, main = c.phrasing(
+            (details, main),
+            (f"{time}，由于{cause}的影响，{person}{action}在{site}",
+             f"{time}因{cause}，{person}{action}在{site}{verb}{quantity}"),
+            (f"受到{cause}的影响，{person}{time}{action}在{site}",
+             f"因{cause}，{person}{time}{action}在{site}{verb}{quantity}"),
+            (f"{person}受到{cause}的影响，{time}{action}在{site}",
+             f"{person}因{cause}，{time}{action}在{site}{verb}{quantity}"),
+        )
+    full = f"{details}{verb}{modifier}的{quantity}，这批{item}{tail}。"
     targets = (
-        f"据现场工作人员介绍，{details}发放事先印好的{n}份{item}，这批{item}{tail}。",
-        f"{details}发放事先印好的{n}份{item}，这批{item}{tail}。",
+        f"据现场工作人员介绍，{full}",
+        full,
         f"{main}，这批{item}{tail}。",
         f"{main}，该批{tail}。",
     )
@@ -185,18 +213,78 @@ def style(c):
         rows.append(c.row(skill, prompt, targets[i], "review", holdout=["entity"], subject=person,
                           control_level=i, numbers=[str(n), str(m)],
                           negations=[negative] if negative else [],
-                          protected=[person, time, cause, site, "发放", f"{n}份{item}", tail]))
+                          protected=[person, time, cause, site, verb, quantity, tail]))
     time = c.rng.choice(("周四", "周六", "明天", "下周三"))
     tone, reply = c.rng.choice((
-        ("正式、克制的通知", f"请{person}于{time}前往{site}领取{n}份{item}。"),
-        ("热情、口语化的提醒", f"{person}，{time}记得来{site}领{n}份{item}呀！"),
-        ("关心对方、礼貌询问的短信", f"{person}，{time}方便来{site}领{n}份{item}吗？辛苦了。"),
-        ("轻快、押节奏的短句", f"{person}，{time}见！{site}领{item}，{n}份别忘啦！"),
+        ("正式、克制的通知", f"请{person}于{time}前往{site}领取{quantity}。"),
+        ("热情、口语化的提醒", f"{person}，{time}记得来{site}领{quantity}呀！"),
+        ("关心对方、礼貌询问的短信", f"{person}，{time}方便来{site}领{quantity}吗？辛苦了。"),
+        ("轻快、押节奏的短句", f"{person}，{time}见！{site}领{item}，{n}{unit}别忘啦！"),
     ))
     bound = c.rng.choice((40, 45, 50))
-    prompt = f"写一条{tone}，含标点不超过{bound}字。{person}要在{time}到{site}领取{n}份{item}。"
+    prompt = f"写一条{tone}，含标点不超过{bound}字。{person}要在{time}到{site}领取{quantity}。"
     rows.append(c.row("tone", prompt, reply, "review", holdout=["entity"], subject=person,
                       max_chars=bound, numbers=[str(n)], protected=[person, time, site, item], style=tone))
+    return rows
+
+
+# Both nouns can be the observed one. The other noun is unknown, not false.
+_PREFERENCES = (
+    ("吃", "自家院子里种的", ("甜", "葡萄"), ("脆", "苹果")),
+    ("喝", "家人亲手泡的", ("热", "花茶"), ("冰", "红茶")),
+    ("读", "在书店买的", ("短篇", "小说"), ("科普", "读物")),
+    ("听", "朋友推荐的", ("经典", "民歌"), ("轻快的", "舞曲")),
+    ("穿", "亲戚送的", ("蓝色", "外套"), ("白色", "衬衫")),
+    ("拍", "公园里盛开的", ("红色", "月季"), ("黄色", "菊花")),
+    ("画", "窗外看到的", ("高高的", "白塔"), ("弯弯的", "小桥")),
+    ("收藏", "旅行途中买的", ("手绘", "明信片"), ("彩色", "邮票")),
+)
+_DEGREES = ("最爱", "特别喜欢", "不太喜欢", "很喜欢")
+
+
+def _preference_tasks(c, name):
+    relatives = (("奶奶", "哥哥"), ("外婆", "叔叔"), ("爷爷", "姐姐"), ("姑姑", "弟弟"))
+    subject = c.rng.choice(relatives[c.partition]) if c.index % 3 == 0 else name
+    degree = c.rng.choice(_DEGREES)
+    verb, origin, *choices = c.variant(_PREFERENCES)
+    (attribute, noun), (_, other) = c.rng.sample(choices, 2)
+    stem = f"{subject}{degree}{verb}"
+    source = f"{stem}{origin}{attribute}{noun}。"
+    fields = {"主语": subject, "动作": verb, "宾语": noun}
+    slots = dict(subject=subject, degree=degree, action=verb, origin=origin,
+                 attribute=attribute, object=noun)
+
+    def task(skill, command, answer, *, holdout=("entity",)):
+        return c.row(skill, f"{command}\n原文：{source}", answer, source=source, slots=slots,
+                     holdout=holdout)
+
+    rows = []
+    for key, label in zip(("subject", "action", "object"), fields, strict=True):
+        command = c.phrasing(f"提取{label}的中心词。", f"只给{label}中心词。", f"找出{label}的核心词。",
+                             f"摘出{label}的中心词。")
+        if key == "action":
+            command += "只写具体动作，去掉喜好表达。"
+        rows.append(task(f"fact_{key}", command + "不加标点。", fields[label]))
+
+    rows.append(task("fact_concise", f"简洁改写，只删除“{origin}”，其他字和标点照抄。",
+                     f"{stem}{attribute}{noun}。"))
+    rows.append(task("fact_refined", f"精炼改写，只删除“{origin}{attribute}”，其他字和标点照抄。",
+                     f"{stem}{noun}。"))
+    rows.append(task("fact_who", f"按原文，谁{degree}{verb}{noun}？只写人物称呼或姓名。", subject))
+    for skill, candidate, answer in (("known", noun, "是"), ("unknown", other, "原文没有说明。")):
+        question = f"{stem}的是{candidate}吗？只据原文回答“是”或“原文没有说明。”"
+        rows.append(task(f"fact_{skill}", question, answer))
+
+    # Learn the individual fields and ordered pairs. Reverse the pairs outside
+    # training and reserve three-way composition for OOD.
+    keys = c.rng.sample(list(fields), 3) if c.split == "ood" else c.rng.choice(
+        (("主语", "动作"), ("动作", "宾语"), ("宾语", "主语")))
+    if c.split in ("dev", "test"):
+        keys = keys[::-1]
+    order = "、".join(keys)
+    command = f"按{order}的顺序提取中心词，去掉喜好表达和修饰语，直接用斜杠连接，不加其他标点。"
+    rows.append(task("fact_compose", command, "/".join(fields[key] for key in keys),
+                     holdout=("entity", "composition")))
     return rows
 
 
@@ -233,4 +321,7 @@ def language(c):
     )
     skill, question, reply = c.variant(tasks)
     closed = skill in {"typo", "semantics", "emotion", "intent", "qa"}
-    return [c.row(skill, question, reply, "exact" if closed else "review", holdout=["entity"])]
+    rows = [c.row(skill, question, reply, "exact" if closed else "review", holdout=["entity"])]
+    if c.generalization:
+        rows.extend(_preference_tasks(c, a))
+    return rows

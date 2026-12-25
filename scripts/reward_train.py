@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import build_model
 from nanochat.readout import pooled_features
-from nanochat.training_routes.admission import SplitGuard, prompt_key, required_text
+from nanochat.training_routes.admission import SplitGuard, preference_prompt, prompt_key, questions, required_text
 from scripts.post_train import read_rows
 
 
@@ -53,13 +53,16 @@ def _feature_inputs(tok, rows, kind, length):
                 raise ValueError("Need a nonempty in-context document and binary quality label")
             yield tokens, 0, len(tokens), row["label"]
             continue
-        user = {"role": "user", "content": required_text(row["prompt"], "prompt")}
+        prompt = preference_prompt(row["prompt"])
+        prefix = tok.render_for_completion({"messages": prompt + [{"role": "assistant", "content": ""}]})
+        start = len(prefix)
         for replies, label in examples(row, kind):
             if type(label) not in (bool, int) or label not in (0, 1):
                 raise ValueError("Expected binary reward")
             for reply in replies:
-                ids, mask = tok.render_conversation({"messages": [user, {"role": "assistant", "content": reply}]})
-                start = mask.index(1)
+                ids, mask = tok.render_conversation({"messages": prompt + [{"role": "assistant", "content": reply}]})
+                if ids[:start] != prefix or not all(mask[start:]):
+                    raise ValueError("Reward prefix differs from online completion context")
                 if len(ids) > length:
                     raise ValueError("Reward context too long")
                 if not 0 < start < len(ids) - 1:
@@ -199,7 +202,8 @@ def main():
     result["feature_batch_size"] = a.feature_batch_size
     print(json.dumps({k: v for k, v in result.items() if k != "weight"}))
     from data.session_identity import SESSION_VERSION, compact_hash
-    prompts = [r["text" if a.kind == "quality" else "prompt"] for r in train + validation]
+    prompts = [text for r in train + validation
+               for text in questions(r["text" if a.kind == "quality" else "prompt"], key=lambda value: value)]
     result.update(source=meta["checkpoint_id"], inputs=hashes, kind=a.kind,
                   prompts=[prompt_key(text).hex() for text in prompts],
                   session_isolation=SESSION_VERSION, compact_prompts=[compact_hash(text) for text in prompts])

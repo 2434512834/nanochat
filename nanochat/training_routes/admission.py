@@ -60,6 +60,28 @@ def required_text(value, name):
     return value
 
 
+def preference_prompt(prompt):
+    """Normalize text or a complete textual conversation ending at the next request."""
+    if isinstance(prompt, str):
+        return [{"role": "user", "content": required_text(prompt, "prompt")}]
+    if not isinstance(prompt, list) or not prompt:
+        raise ValueError("Expected a nonempty preference prompt")
+    expected, started = "user", False
+    for message in prompt:
+        if not isinstance(message, dict) or set(message) != {"role", "content"}:
+            raise ValueError("Expected role and content in each preference turn")
+        required_text(message["content"], "preference turn")
+        if not started and message["role"] == "system":
+            continue
+        if message["role"] != expected:
+            raise ValueError(f"Expected {expected} in preference prompt")
+        started = True
+        expected = "assistant" if expected == "user" else "user"
+    if expected != "assistant":
+        raise ValueError("Preference prompt must end with a user turn")
+    return prompt
+
+
 def distill_messages(row):
     if "messages" in row:
         if "response" in row or "prompt" in row:
@@ -204,13 +226,13 @@ class SplitGuard:
                 # Only the initial request identifies the task. Later user turns
                 # carry observations, including generic timeouts shared by many tasks.
                 users = users[:1]
-            # DPO scores only the last answer. KD supervises all assistant turns.
-            keys.update(("prompt", item) for item in (users[-1:] if self.mode == "dpo" else users))
+            # Every turn can condition the ranked reply, even if its label is masked.
+            keys.update(("prompt", item) for item in users)
             if self.reward:
                 variants = list(questions(messages, key=reward_question_key))
                 if agent is not None:
                     variants = variants[:1]
-                keys.update(("reward_question", item) for item in (variants[-1:] if self.mode == "dpo" else variants))
+                keys.update(("reward_question", item) for item in variants)
         fields = {"group_id": "group", "parent_id": "sample", "sample_id": "sample",
                   "semantic_cluster": "semantic_cluster"}
         if self.session_isolation:

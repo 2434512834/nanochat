@@ -123,6 +123,37 @@ def test_search_budget_rejection_and_reference_isolation():
     assert not rejected["correct"]
 
 
+def test_verified_search_does_not_accept_a_distractor_or_consult_the_reference():
+    row, = generate_group("reliability", "dev", 0)
+    row["messages"][0]["content"] = (
+        "[A] 甲今天登记了3本书。\n[B] 乙今天登记了7本书。\n问甲登记了多少本？\n"
+        "只给JSON对象。answer 是数字字符串，evidence 是依据数组，confidence 是把握度。")
+    wrong = '{"answer":"7","evidence":["B"],"confidence":1}'
+    right = '{"answer":"3","evidence":["A"],"confidence":1}'
+    row["messages"][1]["content"] = right
+    engine = _Engine(wrong, right)
+    item, = evaluate_episode(row, engine, _args(mode="verified"))
+    assert item["completion"] == right and item["correct"] and not item["first_correct"]
+    assert "检查反馈" in engine.prompts[1] and right not in engine.prompts[1]
+    assert item["search"]["verified"] and item["search"]["stop"] == "verified"
+    assert summarize([item])["verification"] == dict(
+        turns=1, accepted=1, rejected=0, attempts=dict(failed=1, passed=1),
+        coverage=dict(n=1, rate=1), accepted_accuracy=dict(n=1, rate=1),
+        accepted_errors=0, rejected_correct_first=0)
+    # A deliberately inconsistent scoring fixture must change only post-generation metrics.
+    row["messages"][1]["content"] = wrong
+    other = _Engine(wrong, right)
+    mismatched, = evaluate_episode(row, other, _args(mode="verified"))
+    assert other.prompts == engine.prompts and item["search"] == mismatched["search"]
+    assert summarize([mismatched])["verification"]["accepted_errors"] == 1
+    rejected, = evaluate_episode(row, _Engine(wrong, wrong), _args(mode="verified"))
+    metrics = summarize([rejected])["verification"]
+    assert rejected["finish_reason"] == "rejected" and not rejected["search"]["verified"]
+    assert metrics["rejected_correct_first"] == 1 and metrics["accepted_accuracy"]["rate"] == UNVERIFIED
+    unchecked, = evaluate_episode(row, _Engine(wrong), _args(mode="rerank", refinements=0))
+    assert unchecked["completion"] == wrong and summarize([unchecked])["verification"]["turns"] == 0
+
+
 def test_reasoning_scores_answer_steps_and_support_independently():
     row = generate_group("reasoning", "dev", 2)[0]
     answer = row["messages"][-1]["content"]

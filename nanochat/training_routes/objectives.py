@@ -2,6 +2,7 @@ import torch
 
 from nanochat.stage_objectives import completion_logps
 from .distillation import kd_loss
+from .byte_distillation import ByteTeacher
 from .preference import preference_loss
 from .teachers import TeacherMixture, project_positions
 
@@ -19,6 +20,24 @@ def make_objective(mode, model, reference, args, device):
 
     def objective(example, prepared=None):
         if mode == "dpo":
+            if args.preference == "kto":
+                from .preference import kto_feedback
+                # Training is unary. Held-out pairs use both utilities to measure strict wins.
+                signs = (example.info["desirable"],) if len(example) == 1 else (True, False)
+                results = []
+                for i, ((ids, targets), positive) in enumerate(zip(example, signs, strict=True)):
+                    x, y = (prepared[i] if prepared is not None else
+                            (torch.tensor([ids], device=device), torch.tensor([targets], device=device)))
+                    start = next(j for j, label in enumerate(targets) if label != -100) if args.skip_prompt_logits else 0
+                    def project(net):
+                        return net._project_logits(net(x, logits_mode="hidden")[:, start:]) if start else net(x)
+                    with torch.no_grad():
+                        fixed = project(reference)
+                    results.append(kto_feedback(project(model), fixed, y[:, start:], positive, args.beta))
+                if len(results) == 1:
+                    return results[0]
+                good, bad = results
+                return (good[0] + bad[0]) * .5, good[1] - bad[1]
             scores, baseline = [], []
             for i, (ids, targets) in enumerate(example):
                 if prepared is None:
@@ -56,11 +75,20 @@ def make_objective(mode, model, reference, args, device):
                     raise ValueError("KD example has no supervised targets")
                 positions = torch.tensor(active, dtype=torch.long, device=x.device)
                 y = y.flatten().index_select(0, positions)
+            if isinstance(reference, ByteTeacher):
+                return reference.loss(model, x, positions, example.info, args), None
             teacher_logits = None
             if args.soft_weight:
                 with torch.no_grad():
-                    if isinstance(reference, TeacherMixture):
-                        teacher_logits = reference(x, positions=positions)
+                    if getattr(args, "self_distill", None):
+                        prefix = example.info["teacher_prefix"]
+                        reply = ids[example.info["student_prefix_len"]:]
+                        teacher_x = torch.tensor([prefix + reply], device=x.device)
+                        teacher_pos = positions + (len(prefix) - example.info["student_prefix_len"])
+                        teacher_logits = project_positions(reference, teacher_x, teacher_pos)
+                    elif isinstance(reference, TeacherMixture):
+                        task = getattr(example, "info", {}).get("teacher_task")
+                        teacher_logits = reference(x, positions=positions, task=task)
                     else:
                         teacher_logits = project_positions(reference, x, positions)
             logits = project_positions(model, x, positions)

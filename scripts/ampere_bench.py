@@ -16,6 +16,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, DSA_BACKENDS, SM80_DEVICES
+
 ROOT = Path("outputs/a800_optimization")
 MODES = (
     "check-gpu",
@@ -26,7 +28,7 @@ MODES = (
     "profile",
     "stability-test",
 )
-CASES = ("baseline", "compile", "ce", "graph", "projection", "norm", "whole")
+CASES = ("baseline", "compile", "ce", "graph", "projection", "norm", "whole", "dsa-full")
 
 
 def write(path, obj):
@@ -53,6 +55,22 @@ def switches(case, backbone):
         "compile_projection": case == "projection",
         "compile_rmsnorm": case == "norm",
     }
+
+
+def dsa_backend(a, case):
+    requested = getattr(a, "full_sequence_backend", None)
+    paired = getattr(a, "case", None) == "dsa-full" or case == "dsa-full"
+    if a.backbone != "dsa":
+        if requested or paired:
+            raise ValueError("DSA execution options require --backbone=dsa")
+        return None
+    if a.backend != "sdpa":
+        raise ValueError("DSA requires --backend=sdpa")
+    if paired:
+        if requested:
+            raise ValueError("--case=dsa-full owns both DSA backend settings")
+        return "standard" if case == "baseline" else "torch"
+    return requested or DEFAULT_DSA_BACKEND
 
 
 def command(a, d, length, batch, case, steps, resume=None):
@@ -98,9 +116,10 @@ def command(a, d, length, batch, case, steps, resume=None):
         f"--timing-warmup-steps={a.warmup}",
         "--prefetch" if a.prefetch else "--no-prefetch",
     ]
-    if a.backbone == "dsa":
+    backend = dsa_backend(a, case)
+    if backend:
         cmd.extend(
-            ["--dsa-top-k=128", "--dsa-score-gap=4", "--full-sequence-backend=torch"]
+            ["--dsa-top-k=128", "--dsa-score-gap=4", f"--full-sequence-backend={backend}"]
         )
     if a.muon_chunk:
         cmd.append(f"--muon-update-chunk={a.muon_chunk}")
@@ -119,13 +138,18 @@ def cv(values):
     return 100 * stats.pstdev(values) / stats.mean(values)
 
 
-def check_execution(report, case, backbone, backend, events):
+def check_execution(report, case, backbone, backend, events, *, expected_dsa=None):
     for key, expected in switches(case, backbone).items():
         actual = report["graph" if key == "cuda_graph" else key]
         if actual != expected:
             raise RuntimeError(f"{key} requested={expected}, runtime={actual}")
     if report["attention"] != backend:
         raise RuntimeError(f"Attention backend changed to {report['attention']}")
+    if backbone == "dsa":
+        if report.get("full_sequence_backend") != (expected_dsa or DEFAULT_DSA_BACKEND):
+            raise RuntimeError("DSA execution policy changed")
+        if case == "dsa-full" and report.get("dsa_full_at_max_len") is not True:
+            raise RuntimeError("DSA shape exceeds the full-sequence limits")
     if report["graph"] and not events[-1]["graph_replays"]:
         raise RuntimeError("No graph replay")
     if case in ("compile", "whole") and not any(e["compile_s"] for e in events):
@@ -201,7 +225,7 @@ def trial(
             f"--train-profile-dir={output.resolve()}/profile",
             "--train-profile-steps=3",
         ]
-    disable = case in ("baseline", "ce", "graph")
+    disable = case in ("baseline", "ce", "graph", "dsa-full")
     row = {
         "name": output.name,
         "case": case,
@@ -297,7 +321,10 @@ def trial(
         write(output / "runtime.json", report)
         for path in root.rglob("attention_preflight/*.json"):
             write(output / path.name, json.loads(path.read_bytes()))
-        check_execution(report, case, a.backbone, a.backend, events)
+        check_execution(report, case, a.backbone, a.backend, events, expected_dsa=dsa_backend(a, case))
+        if a.backbone == "dsa":
+            row["full_sequence_backend"] = report["full_sequence_backend"]
+            row["dsa_full_at_max_len"] = report["dsa_full_at_max_len"]
         if not any(
             g["update_ratio"] > 0 for g in events[0]["parameter_update_probe"]["groups"]
         ):
@@ -330,7 +357,7 @@ def trial(
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("gpu", choices=("a100", "a800"))
+    p.add_argument("gpu", choices=SM80_DEVICES)
     modes = p.add_mutually_exclusive_group(required=True)
     for name in MODES:
         modes.add_argument("--" + name, dest="mode", action="store_const", const=name)
@@ -358,6 +385,8 @@ def main():
     p.add_argument("--prefetch", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--backbone", choices=("dsa", "gqa-4"))
     p.add_argument("--backend", choices=("sdpa", "fa2"), default="sdpa")
+    p.add_argument("--full-sequence-backend", choices=DSA_BACKENDS,
+                   help="DSA policy, or use --case=dsa-full to compare standard with torch")
     p.add_argument("--case", choices=CASES)
     p.add_argument(
         "--muon-chunk", type=int, default=0, help="Preflight only, at most two updates"
@@ -377,9 +406,15 @@ def main():
         a.backbone = "gqa-4" if verifying else "dsa"
     if a.case is None:
         a.case = "ce" if bench or verifying else "baseline"
+    try:
+        dsa_backend(a, a.case)
+    except ValueError as error:
+        p.error(str(error))
+    if a.case == "dsa-full" and not (bench or verifying):
+        p.error("--case=dsa-full requires --benchmark or --verify")
     if a.deterministic:
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
-    if verifying and a.case in ("baseline", "ce", "graph"):
+    if verifying and a.case in ("baseline", "ce", "graph", "dsa-full"):
         os.environ["TORCH_COMPILE_DISABLE"] = "1"
     if a.warmup is None:
         a.warmup = 100 if bench else 0 if a.mode in ("capacity", "verify") else 4

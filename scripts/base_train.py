@@ -974,6 +974,11 @@ try:
                                    remaining_microsteps=remaining_microsteps)
 except ValueError as error:
     parser.error(str(error))
+if args.attention == "dsa" and not model.config.dsa_index_pattern:
+    # Shape policy for plain DSA. Length warmup can use shorter sequences.
+    dsa = model.transformer.h[0].attn
+    gpu_report["full_sequence_backend"] = dsa.full_sequence_backend or "standard"
+    gpu_report["dsa_full_at_max_len"] = dsa.use_full_sequence(args.device_batch_size, args.max_seq_len)
 user_config["gpu_optimization"] = gpu_report
 print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
 graph_reason = gpu_report["graph_blocker"]

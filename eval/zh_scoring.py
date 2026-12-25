@@ -5,10 +5,11 @@ import json
 import re
 
 from eval.fixed_scoring import score_case
-from nanochat.training_routes.admission import parse_training_row, prompt_key, read_jsonl_snapshot, required_text
+from nanochat.reasoning.zh_format import object_answer, strings, valid_format
+from nanochat.training_routes.admission import prompt_key, read_jsonl_snapshot, required_text
 
 REFUSALS = {"资料不足", "前提错误", "资料冲突", "仅属推测"}
-SCORING = {"exact", "json", "review", "reasoning", "reliability", "tool"}
+SCORING = {"exact", "json", "review", "reasoning", "reliability", "tool", "rubric", "calculator"}
 GROUPS = {
     "binding": {"original", "rephrased", "swapped"},
     "instruction": {"copy", "reverse", "digits", "letters", "rephrase", "order_a", "order_b"},
@@ -16,33 +17,22 @@ GROUPS = {
 UNVERIFIED = "NOT VERIFIED"
 
 
-def _strings(values):
-    return isinstance(values, list) and all(isinstance(x, str) and x.strip() for x in values)
+def _calculator_reference(row):
+    from nanochat.calculator import use_calculator
 
-
-def object_answer(text):
-    """Reject duplicate keys, nonfinite numbers and escaped lone surrogates."""
-    try:
-        value = parse_training_row(text)
-        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf8")
-        return value
-    except (ValueError, RecursionError):
-        return None
-
-
-def valid_format(kind, value):
-    if not isinstance(value, dict):
-        return False
-    if kind == "json":
-        return True
-    answer = value.get("answer")
-    if not isinstance(answer, str) or not answer.strip() or not _strings(value.get("evidence")):
-        return False
-    if kind == "reasoning":
-        return set(value) == {"answer", "steps", "evidence"} and _strings(value["steps"])
-    confidence = value.get("confidence")
-    return (kind == "reliability" and set(value) == {"answer", "confidence", "evidence"}
-            and type(confidence) in (int, float) and 0 <= confidence <= 1)
+    messages = row["messages"]
+    parts = messages[-1]["content"]
+    if (len(messages) != 2 or row.get("task_family") != "math" or row.get("output_format") != "tool"
+            or not isinstance(parts, list) or len(parts) != 3
+            or any(not isinstance(part, dict) or set(part) != {"type", "text"}
+                   or part["type"] != tag for part, tag in zip(parts, ("python", "python_output", "text")))):
+        raise ValueError("Invalid calculator demonstration")
+    expression, observation, answer = (required_text(p["text"], p["type"]) for p in parts)
+    value = use_calculator(expression)
+    if type(value) is not int or not str(value) == observation == answer == row["answer"]:
+        raise ValueError("Inconsistent calculator reference")
+    # Never feed a reference expression or an observation to the Engine.
+    return dict(row, scoring="calculator", messages=[messages[0], dict(role="assistant", content=answer)])
 
 
 def _validate_row(row):
@@ -53,7 +43,7 @@ def _validate_row(row):
     if type(row.get("level")) is not int or not 1 <= row["level"] <= 5:
         raise ValueError("Expected a curriculum level in 1..5")
     for key in ("generalization", "protected", "numbers", "negations"):
-        if key in row and not _strings(row[key]):
+        if key in row and not strings(row[key]):
             raise ValueError(f"Invalid {key} labels")
     if "max_chars" in row and (type(row["max_chars"]) is not int or row["max_chars"] < 1):
         raise ValueError("Invalid length limit")
@@ -66,6 +56,10 @@ def _validate_row(row):
             raise ValueError("Invalid conversation roles or fields")
         required_text(m["content"], "message")
     kind = row["scoring"]
+    if kind == "rubric":
+        from nanochat.rewards.zh import requires_review
+        if row.get("review_required") is not requires_review(row):
+            raise ValueError("Inconsistent rubric review flag")
     if kind in ("reasoning", "reliability", "json"):
         for message in messages[1::2]:
             ref = object_answer(message["content"])
@@ -88,8 +82,12 @@ def load_rows(path, sha256):
         raise ValueError("Empty evaluation split")
     groups = defaultdict(list)
     seen, prompts = set(), set()
-    for row in rows:
+    for i, row in enumerate(rows):
         json.dumps(row, ensure_ascii=False).encode("utf8")
+        if row.get("scoring") == "calculator":
+            raise ValueError("Expected the original multipart calculator demonstration")
+        if row.get("task_family") == "math" and row.get("output_format") == "tool":
+            rows[i] = row = _calculator_reference(row)
         _validate_row(row)
         prompt = tuple(prompt_key(m["content"]) for m in row["messages"][::2])
         if row["split"] != rows[0]["split"] or row["id"] in seen or prompt in prompts:
@@ -121,8 +119,24 @@ def score_turn(row, answer, generation, *, sandbox=False):
     text, kind = generation["completion"], row["scoring"]
     eos = generation["finish_reason"] == "eos"
     result = dict(exact_match=text == answer, normal_end=eos, correct=None)
-    if kind == "review":
+    if kind == "rubric":
+        from nanochat.rewards.zh import components
+        scores = components(row["task"], row["rubric"], text)
+        if not eos or not text.strip() or "\ufffd" in text:
+            scores["reward"] = 0.
+        result["components"] = scores
+        if not row["review_required"]:
+            result["correct"] = scores["reward"] == 1
+    elif kind == "review":
         # Observable surface constraints are diagnostics, never a semantic pass.
+        if row.get("task_family") == "style":
+            from data.zh_skills.specialists import style_metrics
+            metrics = style_metrics(row, text)
+            result.update(style_match=eos and metrics["style_match"],
+                          literals_retained=metrics["literals_retained"],
+                          fact_consistency=metrics["fact_consistency"])
+        if row.get("task_family") == "math" and row.get("output_format") == "steps":
+            result["answer_correct"] = eos and text.splitlines()[-1:] == ["答案：" + row["answer"]]
         if row.get("subject"):
             result["subject_retained"] = row["subject"] in text
         if row.get("protected"):
@@ -266,6 +280,36 @@ def _revision(items):
                 extra_calls=sum(r.get("extra_calls", 0) for r in items))
 
 
+def _verification(items):
+    """Measure accepted errors after selection. A rejected turn is never a verification hit."""
+    rows = [r for r in items if r.get("search", {}).get("verifier")]
+    accepted = [r for r in rows if r["search"]["verified"]]
+    statuses = Counter(step.get("verification_status", "unchecked")
+                       for row in rows for step in row["search"]["trace"])
+    return dict(turns=len(rows), accepted=len(accepted), rejected=len(rows) - len(accepted),
+                attempts=dict(statuses), coverage=_rate(r["search"]["verified"] for r in rows),
+                accepted_accuracy=_rate(r["correct"] for r in accepted),
+                accepted_errors=sum(r["correct"] is False for r in accepted),
+                rejected_correct_first=sum(r["first_correct"] is True and not r["search"]["verified"]
+                                           for r in rows))
+
+
+def _track_summary(items):
+    summary = {}
+    for task, group in _by(items, "task").items():
+        scored = [r for r in group if "components" in r]
+        names = sorted({k for r in scored for k in r["components"]} - {"review_required"})
+        metrics = {k: _rate(r["components"].get(k) for r in scored) for k in names}
+        tags = sorted({tag for r in group for tag in r.get("skills", [])})
+        if metrics or tags:
+            summary[task] = dict(components=metrics,
+                                 skills={str(tag): _rate(r["correct"] for r in group
+                                                         if tag in r.get("skills", [])) for tag in tags},
+                                 generated_tokens=sum(r.get("generated_tokens", 0) for r in group),
+                                 review_required=sum(r["correct"] is None for r in group))
+    return summary
+
+
 def summarize(items):
     if not items or len({r["id"] for r in items}) != len(items):
         raise ValueError("Expected unique nonempty results")
@@ -273,7 +317,7 @@ def summarize(items):
                "steps_correct", "evidence_correct", "instruction_followed", "subject_retained",
                "core_literals_retained", "numbers_retained", "negations_retained", "length_compliant",
                "refusal_decision_correct", "refusal_correct", "over_refusal", "unsupported_answer",
-               "tool_success", "tool_sequence_match", "code_tests")
+               "tool_success", "tool_sequence_match", "code_tests", "style_match", "literals_retained")
     rates = {name: _rate(r.get(name) for r in items) for name in metrics}
     rates["accuracy"] = rates.pop("correct")
     breakdown = {key: {str(k): _rate(r["correct"] for r in group)
@@ -291,9 +335,9 @@ def summarize(items):
     reliability["unparsed_or_unfinished"] = sum(
         r["scoring"] == "reliability" and "confidence" not in r for r in items)
     return dict(turns=len(items), review_required=sum(r["correct"] is None for r in items),
-                rates=rates, breakdown=breakdown, unseen=axes, pairs=_pairs(items),
+                rates=rates, breakdown=breakdown, tracks=_track_summary(items), unseen=axes, pairs=_pairs(items),
                 dialogue=_dialogues(items), compression=_compression(items),
-                revision=_revision(items), calibration=_calibration(items),
+                revision=_revision(items), verification=_verification(items), calibration=_calibration(items),
                 reliability=reliability, semantic_hallucination_rate=UNVERIFIED,
                 mean_repeated_3gram_ratio=sum(r["repeated_3gram_ratio"] for r in items)/len(items))
 
@@ -310,6 +354,11 @@ def compare_reports(old, new):
                    (before[k] is not None and type(before[k]) is not bool) for k, v in after.items())):
         raise ValueError("Different, missing or duplicate baseline decisions")
     lost = [k for k, v in before.items() if v and not after[k]]
+    prior = {r["id"]: r["components"]["reward"] for r in old["items"] if "components" in r}
+    current = {r["id"]: r["components"]["reward"] for r in new["items"] if "components" in r}
+    if current.keys() != prior.keys():
+        raise ValueError("Different rubric coverage")
     return dict(checkpoint_id=old["model"]["checkpoint_id"], regressed_ids=lost,
+                rubric_drops={k: prior[k] - current[k] for k in prior if current[k] < prior[k]},
                 regression_rate=_rate(not after[k] for k, v in before.items() if v),
                 recovered_ids=[k for k, v in before.items() if v is False and after[k]])

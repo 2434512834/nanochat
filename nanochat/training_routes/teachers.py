@@ -15,10 +15,12 @@ def project_positions(model, inputs, positions):
 
 
 class TeacherMixture:
-    def __init__(self, teachers, temperature):
+    def __init__(self, teachers, temperature, routes=None):
         self.teachers = teachers
         self.temperature = temperature
         self.capacity = min(model.config.sequence_len for model, _ in teachers)
+        self.routes = {task: TeacherMixture([teachers[i] for i in indices], temperature)
+                       for task, indices in (routes or {}).items()}
         try:
             self.log_total = math.log(math.fsum(weight for _, weight in teachers))
         except OverflowError:
@@ -26,7 +28,11 @@ class TeacherMixture:
             self.log_total = math.log(scale) + math.log(math.fsum(weight / scale for _, weight in teachers))
 
     @torch.no_grad()
-    def __call__(self, inputs, *, positions=None):
+    def __call__(self, inputs, *, positions=None, task=None):
+        if self.routes:
+            if task not in self.routes:
+                raise ValueError(f"No teacher route for task {task!r}")
+            return self.routes[task](inputs, positions=positions)
         mixture = None
         for teacher, weight in self.teachers:
             logits = project_positions(teacher, inputs, positions).float()
@@ -54,4 +60,4 @@ def load_mixture(args, primary, tokenizer, device, precision):
         model.requires_grad_(False)
         teachers.append((model, weight))
         records.append((meta, weight))
-    return TeacherMixture(teachers, args.temperature), records
+    return TeacherMixture(teachers, args.temperature, getattr(args, "teacher_route", None)), records

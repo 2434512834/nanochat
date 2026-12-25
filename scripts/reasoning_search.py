@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from nanochat.reasoning.scaling import RANKINGS, Policy, decoder, search
+from nanochat.reasoning.scaling import RANKINGS, VERIFICATIONS, Policy, decoder, search
 from nanochat.reasoning.tasks import accepted, read_tasks
 
 
@@ -175,7 +175,8 @@ def main(argv=None):
     parser.add_argument("--routing", choices=("adaptive", "fixed"), default=defaults["routing"],
                         help="Fixed routing uses the requested attempt counts even on easy prompts")
     parser.add_argument("--ranking", choices=RANKINGS, default=defaults["ranking"])
-    parser.add_argument("--verification", choices=("arithmetic", "off"), default=defaults["verification"])
+    parser.add_argument("--verification", choices=VERIFICATIONS, default=defaults["verification"],
+                        help="public requires positive support from the prompt, including Chinese evidence and steps")
     parser.add_argument("--refinement-source", choices=("best", "latest"), default=defaults["refinement_source"])
     parser.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=defaults["early_stop"])
     parser.add_argument("--verifier-head", help="Frozen pair/outcome head from scripts.reward_train")

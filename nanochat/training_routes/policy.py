@@ -1,4 +1,4 @@
-"""Optional on-policy group training with bounded retries and clipped token updates."""
+"""Bounded on-policy rollouts with token, sequence and actor-critic updates."""
 import math
 from bisect import bisect_right
 import torch
@@ -14,12 +14,14 @@ DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.
                 dynamic_retries=0, length_mode="sequence", normalize_tasks=False,
                 difficulty_start=1., max_repeat=0, joint_policy=False, task_controls="{}",
                 turn_discount=1., rollout_queue="", rollout_timeout=300., max_policy_lag=1,
-                joint_rollout_audit=False, verified_bonus_only=False)
+                joint_rollout_audit=False, verified_bonus_only=False,
+                overlong_buffer=0, overlong_penalty=1., gamma=1., gae_lambda=.95,
+                value_clip=.2, value_coef=.5)
 
 
 def add_options(parser):
     parser.add_argument("--verifier", choices=(*NAMES, "mixed"), default="exact")
-    parser.add_argument("--advantage", choices=("center", "grpo", "rloo", "dapo"), default="grpo")
+    parser.add_argument("--advantage", choices=("center", "grpo", "rloo", "dapo", "gspo", "ppo"), default="grpo")
     for key, value in DEFAULTS.items():
         options = {"action":"store_true"} if type(value) is bool else {"type":type(value)}
         if key == "length_mode":
@@ -34,7 +36,7 @@ def check_options(parser, args):
     if args.episode_budget < 0:
         parser.error("Episode budget must be nonnegative")
     if args.policy_epochs is None:
-        args.policy_epochs = 2 if args.advantage == "dapo" else 1
+        args.policy_epochs = 2 if args.advantage in ("dapo", "gspo", "ppo") else 1
     if args.joint_policy and args.policy_epochs - 1 > args.max_policy_lag:
         parser.error("Policy epochs exceed --max-policy-lag. Reduce reuse or raise the lag limit")
     if args.joint_policy and (args.sampler != "uniform" or args.adaptive_tasks):
@@ -48,6 +50,22 @@ def check_options(parser, args):
         parser.error("Worker snapshots require unsharded model weights")
     if args.dynamic_retries is None:
         args.dynamic_retries = 1 if args.advantage == "dapo" else 0
+    if args.overlong_buffer or args.overlong_penalty != 1.:
+        if (args.advantage != "dapo" or not 1 <= args.overlong_buffer <= args.reply_budget
+                or not 0 < args.overlong_penalty <= 1):
+            parser.error("DAPO needs --overlong-buffer in [1, reply-budget] and --overlong-penalty in (0, 1]")
+    if args.advantage == "gspo" and (args.length_mode != "sequence" or args.turn_discount != 1.):
+        parser.error("GSPO requires one undiscounted advantage and one ratio per sequence")
+    if args.advantage == "ppo":
+        if (args.joint_policy or args.normalize_tasks or args.dynamic_retries or args.expert_parallel
+                or args.continual_config or args.optimizer != "adamw" or getattr(args, "agent_audit", False)):
+            parser.error("PPO requires AdamW and ordinary RLVR without group filtering, joint, EP, continual or agent audit")
+        if (not 0 <= args.gamma <= 1 or not 0 <= args.gae_lambda <= 1
+                or not 0 < args.value_clip < math.inf or not 0 < args.value_coef < math.inf
+                or args.length_mode == "mean"):
+            parser.error("Invalid PPO discounts, value clipping, value coefficient or token reduction")
+    elif any(getattr(args, k) != DEFAULTS[k] for k in ("gamma", "gae_lambda", "value_clip", "value_coef")):
+        parser.error("GAE and value head options require --advantage ppo")
     if args.difficulty_start < 1 and args.sampler != "uniform":
         parser.error("Difficulty scheduling requires uniform sampling within the eligible pool")
     if (args.policy_epochs < 1 or args.dynamic_retries < 0 or args.max_repeat < 0
@@ -69,20 +87,41 @@ def choose_difficulty(dataset, rng, tasks, update, args, cache):
     return dataset[ordered[rng.randrange(count)][1]]
 
 
-def token_logps(model, example, device):
+def token_logps(model, example, device, *, actor_critic=None, temperature=1.):
     ids, labels = example
     if torch.is_tensor(ids):
         inputs, targets = ids, labels.squeeze(0)
     else:
         inputs, targets = torch.tensor([ids], device=device), torch.tensor(labels, device=device)
+    if actor_critic is not None:
+        return actor_critic(inputs, targets, temperature)
     mask = targets != -100
     logits = model(inputs)[0][mask].float()
+    if temperature != 1.:
+        logits = logits / temperature
     return -F.cross_entropy(logits, targets[mask], reduction="none")
 
 
-def clipped(logps, old, advantage, low, high):
-    ratio = (logps-old).clamp(-20,20).exp()
+def bounded_delta(delta):
+    # Clamping +/-Inf directly could turn a broken trajectory into a finite update.
+    return torch.where(torch.isfinite(delta), delta.clamp(-20, 20), torch.nan)
+
+
+def clipped(logps, old, advantage, low, high, *, sequence=False):
+    delta = logps - old
+    if sequence:
+        delta = delta.mean()
+    ratio = bounded_delta(delta).exp()
     return -torch.minimum(ratio*advantage, ratio.clamp(1-low,1+high)*advantage)
+
+
+def overlong_penalty(labels, budget, buffer, penalty):
+    """Penalize the longest single reply. Prompt and observation spans reset the count."""
+    longest = length = 0
+    for token in labels:
+        length = 0 if token == -100 else length + 1
+        longest = max(longest, length)
+    return penalty * min(1., max(0., (longest - (budget - buffer)) / buffer))
 
 
 def adapt(beta, observed, target):

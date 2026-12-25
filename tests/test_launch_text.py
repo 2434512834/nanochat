@@ -90,6 +90,22 @@ def test_missing_teacher_requires_explicit_choice(tmp_path, monkeypatch, capsys)
     assert not any("qwen4_teacher" in s for s in plan["stages"])
 
 
+@pytest.mark.parametrize("backend", [None, "standard", "torch"])
+def test_dsa_frozen_plan_preserves_even_an_omitted_backend(tmp_path, capsys, backend):
+    argv = ["a800", "--plan", "--no-teacher", "--run-dir", str(tmp_path)]
+    launch_text.main(argv)
+    frozen = json.loads(capsys.readouterr().out)
+    flags = frozen["stages"][1]["args"]
+    index = flags.index("--full-sequence-backend=torch")
+    if backend is None:
+        flags.pop(index)
+    else:
+        flags[index] = f"--full-sequence-backend={backend}"
+    (tmp_path / "plan.json").write_text(json.dumps(frozen))
+    launch_text.main(argv)
+    assert json.loads(capsys.readouterr().out) == frozen
+
+
 def test_stage_promotion_override_is_bound_to_plan(tmp_path, capsys):
     path = tmp_path / "policy.json"
     rules = {"base": dict(metric="val_bpb", op="max", value=1.5)}
@@ -155,6 +171,9 @@ def test_shell_plan(tmp_path, entry, gpu):
     ["a100", "--gpu-model", "a800"], ["rtx", "--gpu-model", "3090"],
     ["rtx", "--processes", "2"], ["a800", "--processes", "8"], ["a100", "--processes", "2"],
     ["a100", "--dpo", "train", "val", "0"], ["rtx", "--run", "--plan"],
+    ["a100", "--backbone=gqa-4", "--full-sequence-backend=torch"],
+    ["a800", "--backbone=plain", "--full-sequence-backend=torch"],
+    ["3090", "--full-sequence-backend=standard"], ["rtx", "--full-sequence-backend=torch"],
 ])
 def test_reject_invalid_plan(args, monkeypatch):
     monkeypatch.setattr(launch_text.training_cycle, "run_cycle", lambda *x: pytest.fail("started training"))

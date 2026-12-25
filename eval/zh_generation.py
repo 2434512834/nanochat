@@ -2,15 +2,15 @@
 from functools import partial
 import hashlib
 import json
-import re
 from types import SimpleNamespace
 
 from eval.fixed_scoring import collect_generation
-from eval.zh_scoring import object_answer, score_turn, valid_format
+from eval.zh_scoring import score_turn
 from nanochat import chat_protocol
 from nanochat.agent.session import Session, validate_interactive
-from nanochat.reasoning.answer_verification import arithmetic_goal, verify_arithmetic_answer
 from nanochat.reasoning.scaling import Policy, search
+from nanochat.reasoning.zh_format import object_answer
+from nanochat.reasoning.zh_verification import VERSION as VERIFIER_VERSION, public_check
 from nanochat.rewards import same, schema_validator
 
 
@@ -34,12 +34,15 @@ class TextOnlyModel:
         return logits.index_fill(-1, self.blocked, -float("inf"))
 
 
-def _generate(engine, prompt, *, cap, seed, temperature=0., level=None):
+def _generate(engine, prompt, *, cap, seed, temperature=0., level=None, direct_limit=None, calculator=False):
     runner = engine
     if level is not None:
         runner = SimpleNamespace(generate_steps=partial(engine.generate_steps, control_level=level))
+    if direct_limit is not None:
+        from eval.zh_budget import budgeted_steps
+        runner = SimpleNamespace(generate_steps=partial(budgeted_steps, runner, direct_limit))
     r = collect_generation(runner, prompt, engine.tokenizer, max_tokens=cap,
-                           enable_tools=False, temperature=temperature, seed=seed)
+                           enable_tools=calculator, temperature=temperature, seed=seed)
     # Retain original nonterminal IDs for history, but do not duplicate the token-level
     # provenance array in the report. The parser forbids any tool provenance here.
     r["prompt_tokens"] = len(prompt)
@@ -59,68 +62,21 @@ def _prompt(engine, messages, history):
         {"messages": [*messages, {"role": "assistant", "content": ""}]}, max_tokens=None)
 
 
-def _trace_issue(user, value):
-    """Check only a proposed derivation against numbered operations in the prompt."""
-    initial = re.search(r"的初始值为(-?[0-9]+)。", user)
-    operations = sorted(re.findall(r"第([1-9])步对当前值执行 ([+×÷-]) ([0-9]+)。", user))
-    if not initial or not operations:
-        return None
-    steps = value["steps"]
-    if len(operations) != len(steps):
-        return "草稿的步骤数与题中指定的运算次数不一致。"
-    previous = initial[1]
-    for (index, op, operand), proposed in zip(operations, steps, strict=True):
-        goal = arithmetic_goal(f"{previous} {op} {operand}")
-        if goal and verify_arithmetic_answer(goal, proposed) != "passed":
-            return f"草稿第{index}步未通过计算检查，请核对当前值和运算符。"
-        previous = proposed
-    if value["answer"].split(",")[-1] != steps[-1]:
-        return "最终结果与最后一步不一致。"
-    return None
-
-
 def _public_check(user):
-    """Derive format constraints from the displayed request only, never from the reference."""
+    """Compatibility adapter for callers of the original JSON diagnostic callback."""
     if "json" not in user.lower():
         return None
-    kind = "json"
-    if "answer" in user and "evidence" in user:
-        if "steps" in user:
-            kind = "reasoning"
-        elif "confidence" in user:
-            kind = "reliability"
-
-    sources = dict(re.findall(r"^\[([A-Za-z])\] (.+)$", user, re.MULTILINE))
-
-    def check(text):
-        value = object_answer(text)
-        if not valid_format(kind, value):
-            return "输出的 JSON 对象无效，请逐项核对题目要求的字段、类型和取值范围。"
-        if kind != "json" and sources:
-            for i, label in enumerate(value["evidence"], 1):
-                if label not in sources:
-                    return f"第{i}条引用的编号未出现在题目中，请核对。"
-            if "升序" in user and value["evidence"] != sorted(set(value["evidence"])):
-                return "引用编号重复或未按要求排序。"
-            if kind == "reliability" and value["answer"].isdigit():
-                if not any(value["answer"] in re.findall(r"[0-9]+", sources[key])
-                           for key in value["evidence"]):
-                    return "给出的数字未在所引资料中出现，请核对依据。"
-            if kind == "reasoning":
-                return _trace_issue(user, value)
-        return None
-    return check
+    check = public_check(user)
+    return lambda text: check(text).issue
 
 
 def _search(engine, messages, history, prefix, args, level, reserve):
-    # The callback closes over visible context only. References and score functions
-    # do not participate in selection or feedback.
+    # The verifier receives only this turn's public question and model drafts.
     question = messages[-1]["content"]
     verified = args.mode == "verified"
-    check = _public_check(question) if verified else None
     policy = Policy(candidates=args.candidates, refinements=args.refinements, routing="fixed",
                     budget=(args.candidates + args.refinements) * args.max_new_tokens,
-                    verification="arithmetic" if verified and check is None else "off")
+                    verification="public" if verified else "off")
     attempts = []
 
     def draw(request, cap, seed, temperature):
@@ -135,9 +91,9 @@ def _search(engine, messages, history, prefix, args, level, reserve):
         text = g["completion"] if g["finish_reason"] == "eos" and not g["replacement_character_count"] else None
         return text, g["generated_tokens"]
 
-    choice = search(question, draw, policy, seed=args.seed, check=check)
+    choice = search(question, draw, policy, seed=args.seed)
     first = attempts[0]  # The original request was checked before starting search.
-    selected = next((g for g in attempts if g["finish_reason"] == "eos"
+    selected = next((g for g in attempts if g["finish_reason"] == "eos" and not g["replacement_character_count"]
                      and g["completion"] == choice["answer"]), None)
     if selected is None:
         # Do not silently promote a truncated or rejected draft to the final answer.
@@ -145,6 +101,8 @@ def _search(engine, messages, history, prefix, args, level, reserve):
                         generated_tokens=0, repeated_3gram_ratio=0.)
     details = dict(search=dict(stop=choice["stop_reason"], attempts=[_diagnostics(g) for g in attempts],
                                trace=choice["trace"], selected=choice["answer"],
+                               verifier=VERIFIER_VERSION if verified else None,
+                               verified=choice["verified"],
                                checked=any("issue" in s for s in choice["samples"]),
                                issues=[s.get("issue") for s in choice["samples"]]),
                    extra_calls=len(attempts)-1,
@@ -155,13 +113,34 @@ def _search(engine, messages, history, prefix, args, level, reserve):
 
 def _item(row, turn, messages, answer, generation):
     fields = {k: row[k] for k in ("group_id", "skill", "task", "level", "scoring")}
+    if "skills" in row:
+        fields["skills"] = row["skills"]
     if row["task"] == "instruction" and row["skill"] == "rephrase":
         fields["paired_skill"] = row["paired_skill"]
     return dict(**fields, id=f"{row['id']}#{turn}", turn=turn, prompt_messages=messages,
                 answer=answer, generalization=row.get("generalization", []), **_diagnostics(generation))
 
 
+def _calculator_episode(row, engine, args):
+    if args.mode != "tool" or args.history != "self":
+        raise ValueError("Calculator tasks require self-history tool mode")
+    messages = row["messages"][:-1]
+    prefix = _prompt(engine, messages, None)
+    engine.context_policy.check_request(len(prefix), args.max_new_tokens, model=engine.model)
+    g = _generate(engine, prefix, cap=args.max_new_tokens, seed=args.seed, calculator=True)
+    item = _item(row, 1, messages, row["answer"], g)
+    events = g["tool_events"]
+    success = (len(events) == 1 and events[0]["status"] == "success"
+               and engine.tokenizer.decode(list(events[0]["result_token_ids"])) == row["answer"])
+    matched = g["completion"] == row["answer"]
+    eos = g["finish_reason"] == "eos"
+    return dict(item, correct=eos and success and matched, tool_events=events, tool_success=success,
+                exact_match=matched, normal_end=eos)
+
+
 def evaluate_episode(row, engine, args):
+    if row["scoring"] == "calculator":
+        return [_calculator_episode(row, engine, args)]
     if row["scoring"] == "tool":
         if args.mode != "tool" or args.history != "self":
             raise ValueError("Interactive cases require self-history tool mode")
@@ -172,6 +151,8 @@ def evaluate_episode(row, engine, args):
     multi = len(row["messages"]) > 2
     for i in range(0, len(row["messages"]), 2):
         user, reference = row["messages"][i:i+2]
+        # A final-turn rubric never judges the context that precedes the actual question.
+        context_only = i + 2 < len(row["messages"]) and (row["scoring"] == "rubric" or "skills" in row)
         messages = [*transcript, user]
         prompt = _prompt(engine, messages, history)
         reserve = chat_protocol.request_budget(args.max_new_tokens, multi_turn=multi)
@@ -183,13 +164,16 @@ def evaluate_episode(row, engine, args):
         extra = {}
         if args.mode in ("rerank", "verified"):
             g, first, extra = _search(engine, messages, history, prompt, args, level, int(multi))
-            extra["first_correct"] = score_turn(row, reference["content"], first,
-                                                sandbox=args.sandbox_code)["correct"]
+            if not context_only:
+                extra["first_correct"] = score_turn(row, reference["content"], first,
+                                                    sandbox=args.sandbox_code)["correct"]
         else:
-            g = _generate(engine, prompt, cap=args.max_new_tokens, seed=args.seed, level=level)
+            g = _generate(engine, prompt, cap=args.max_new_tokens, seed=args.seed, level=level,
+                          direct_limit=getattr(args, "direct_limit", None))
         item = _item(row, i//2 + 1, messages, reference["content"], g)
-        item.update(score_turn(row, item["answer"], g, sandbox=args.sandbox_code),
-                    control_level=level, **extra)
+        if not context_only:
+            item.update(score_turn(row, item["answer"], g, sandbox=args.sandbox_code),
+                        control_level=level, **extra)
         if multi:
             item["episode_id"] = row["id"]
             if args.history == "self":
@@ -197,7 +181,8 @@ def evaluate_episode(row, engine, args):
                 transcript = [*messages, {"role": "assistant", "content": g["completion"]}]
             else:
                 transcript = [*messages, reference]
-        items.append(item)
+        if not context_only:
+            items.append(item)
     return items
 
 

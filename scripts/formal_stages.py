@@ -11,14 +11,17 @@ import sys
 import time
 
 from eval.fixed_scoring import sha256_file
+from nanochat.gpu_profiles.ampere_sm80 import DSA_BACKENDS, SM80_DEVICES
 from nanochat.training_ops import admission
-from nanochat.training_ops.formal_recipe import admit, compile_window, slots
+from nanochat.training_ops.formal_recipe import admit, compile_window, configure_base, slots
 from nanochat.training_ops.formal_window import (
     STAGES, TRAIN, Window, approved_source, candidate, export_candidate, read, select,
 )
 from nanochat.training_ops.runtime import read_config, validate_config
 from nanochat.training_ops.window_budget import policy
 from nanochat.training_routes.budgets import positive
+
+DEVICES = ("cpu", "4060_ti", "3090", *SM80_DEVICES)
 
 # Fixed local entry points only. No shell commands, network acquisition, or generated code.
 ACTIONS = {
@@ -48,8 +51,13 @@ def configuration(args):
     if isinstance(cycle["strict_policy"], str):
         cycle["strict_policy"] = read(cycle["strict_policy"])
     device = args.device or config["device"]
-    if device not in template["devices"] or device not in {"cpu", "4060_ti", "3090", "a800"}:
+    if device not in template["devices"] or device not in DEVICES:
         raise ValueError(f"Unknown hardware template: {device}")
+    previous = read(Path(config["run_dir"]) / "window-plan.json") if args.resume else None
+    # Window.locked hashes the entire template, including unused devices. Preserve
+    # the original shape for older windows without copying any saved settings.
+    if previous is not None and device != "a100" and "a100" not in previous["template"]["devices"]:
+        template["devices"].pop("a100", None)
     source = args.checkpoint or args.rollback
     if "base" in selected and source:
         raise ValueError("Fresh BASE cannot take another model. Use --resume or CPT.")
@@ -70,6 +78,7 @@ def configuration(args):
                   operations=read_config(operations) if isinstance(operations, str) else validate_config(operations),
                   budget=policy(read(config["budget"])),
                   source=approved_source(source) if source else None, rollback=bool(args.rollback))
+    configure_base(config, args.base_microbatch, args.full_sequence_backend, previous)
     return config
 
 
@@ -272,7 +281,10 @@ def main(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--run", required=True, action="store_true", help="Explicitly execute the selected workflow")
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--device", choices=("cpu", "4060_ti", "3090", "a800"))
+    parser.add_argument("--device", choices=DEVICES)
+    parser.add_argument("--base-microbatch", type=int, help="A100/A800 BASE sequences per update microbatch")
+    parser.add_argument("--full-sequence-backend", choices=DSA_BACKENDS,
+                        help="A100/A800 DSA BASE only. New SDPA windows default to torch")
     parser.add_argument("--start", choices=STAGES)
     parser.add_argument("--end", choices=STAGES)
     parser.add_argument("--skip", choices=STAGES, action="append", default=[])

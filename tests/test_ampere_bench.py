@@ -1,5 +1,6 @@
 """Offline contracts for isolated Ampere trials and packed attention."""
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from nanochat.runtime_consistency import (
     validate_runtime_signature,
 )
 from scripts.ampere_bench import check_execution, command, rank_candidates, summarize
+from scripts.launch_text import main as launch
 from scripts.training_cli import base_parser
 
 
@@ -70,7 +72,46 @@ def test_budget_and_architecture():
         assert args.independent_documents and args.fim_rate == 0.1
         assert args.total_batch_size == 8192 and args.device_batch_size == batch
         assert args.attention == "dsa" and args.dsa_top_k == 128
+        assert args.full_sequence_backend == "torch"
         assert args.fused_ce == "on" and args.cuda_graph == "off"
+
+
+@pytest.mark.parametrize("gpu", ["a100", "a800"])
+@pytest.mark.parametrize("backend", [None, "standard"])
+def test_dsa_plan_matches_ampere_command(tmp_path, capsys, gpu, backend):
+    flags = [] if backend is None else [f"--full-sequence-backend={backend}"]
+    launch([gpu, "--plan", "--no-teacher", "--run-dir", str(tmp_path), "--base-microbatch=2", *flags])
+    stages = json.loads(capsys.readouterr().out)["stages"]
+    base = next(s for s in stages if s["mode"] == "base")
+    assert base["args"].count(f"--full-sequence-backend={backend or 'torch'}") == 1
+    assert not any(arg.startswith("--full-sequence-backend") for s in stages if s != base
+                   for arg in s.get("args", []))
+    options = SimpleNamespace(tokens=262144, gpu=gpu, backbone="dsa", backend="sdpa", prefetch=True,
+                              muon_chunk=0, data="data", warmup=5, full_sequence_backend=backend)
+    plan = base_parser().parse_args(base["args"])
+    bench = base_parser().parse_args(command(options, 32, 2048, 2, "baseline", 20)[4:])
+    for key in ("attention", "attention_backend", "full_sequence_backend", "dsa_top_k", "dsa_score_gap",
+                "max_seq_len", "device_batch_size", "total_batch_size", "compute_dtype", "embedding_precision",
+                "independent_documents", "fim_rate", "ffn_activation", "matrix_optimizer", "cuda_graph", "fused_ce"):
+        assert getattr(plan, key) == getattr(bench, key), key
+
+
+def test_dsa_pair_changes_only_the_execution_policy():
+    opts = SimpleNamespace(tokens=262144, gpu="a100", backbone="dsa", backend="sdpa", prefetch=True,
+                           muon_chunk=0, data="data", warmup=5, case="dsa-full")
+    baseline, full = [command(opts, 32, 2048, 2, case, 20) for case in ("baseline", "dsa-full")]
+    assert "--full-sequence-backend=standard" in baseline
+    baseline[baseline.index("--full-sequence-backend=standard")] = "--full-sequence-backend=torch"
+    assert baseline == full
+    report = dict(graph=False, fused_ce=False, compile_projection=False, compile_rmsnorm=False,
+                  attention="sdpa", full_sequence_backend="torch", dsa_full_at_max_len=False)
+    with pytest.raises(RuntimeError, match="limits"):
+        check_execution(report, "dsa-full", "dsa", "sdpa", [])
+    with pytest.raises(RuntimeError, match="policy"):
+        check_execution(report, "baseline", "dsa", "sdpa", [], expected_dsa="standard")
+    opts.full_sequence_backend = "standard"
+    with pytest.raises(ValueError, match="owns both"):
+        command(opts, 32, 2048, 2, "dsa-full", 20)
 
 
 def test_effective_throughput_does_not_average_rates():

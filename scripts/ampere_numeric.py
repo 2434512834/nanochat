@@ -50,6 +50,14 @@ def measure(a, folder):
         flags = command(a, a.depth, a.length, a.batch, case, 100)[4:]
         args = base_parser().parse_args(flags)
         model = preview_model(args, token.get_vocab_size(), dtype)
+        if args.attention == "dsa":
+            # Match BASE's normalized layer setting before forward and backward.
+            for block in model.transformer.h:
+                block.attn.full_sequence_backend = (
+                    None if args.full_sequence_backend == "standard" else args.full_sequence_backend
+                )
+            if case == "dsa-full" and not model.transformer.h[0].attn.use_full_sequence(a.batch, a.length):
+                raise ValueError("DSA shape exceeds the full-sequence limits")
         model.to_empty(device=device)
         model.init_weights()
         # Exercise Q/K and MLP gradients even on this first diagnostic step.

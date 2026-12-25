@@ -8,6 +8,40 @@ from .answer_verification import arithmetic_goal, verify_arithmetic_answer
 
 
 RANKINGS = ("vote", "first", "latest", "verifier")
+VERIFICATIONS = ("arithmetic", "public", "off")
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """An explicit proof, contradiction, or lack of a supported public check."""
+    status: str
+    issue: str | None = None
+
+    def __post_init__(self):
+        if self.status not in ("passed", "failed", "uncertain"):
+            raise ValueError("Unknown verification status")
+        if self.status == "passed":
+            if self.issue is not None:
+                raise ValueError("A passed verdict cannot contain an issue")
+        elif not isinstance(self.issue, str) or not self.issue.strip() or len(self.issue) > 256:
+            raise ValueError("Expected a short diagnostic for an unsuccessful check")
+
+
+def _verdict(goal, check, text, *, require_explicit):
+    if goal:
+        status = verify_arithmetic_answer(goal, text)
+        if status == "uncertain":
+            return Verdict(status, "格式不符，只返回一个整数，不要附加解释或单位。")
+        if status == "failed":
+            return Verdict(status, "计算结果不符，请核对运算符和正负号，重新计算并只返回一个整数。")
+        return Verdict(status)
+    result = check(text)
+    if isinstance(result, Verdict):
+        return result
+    if require_explicit:
+        raise ValueError("Public verification requires an explicit verdict")
+    # Existing deterministic plan checkers use None for success and a string for failure.
+    return Verdict("passed") if result is None else Verdict("failed", result)
 
 
 def normalize(text):
@@ -56,7 +90,7 @@ class Policy:
             raise ValueError("Allow at least a response token and an end token")
         if self.routing not in ("adaptive", "fixed") or self.ranking not in RANKINGS:
             raise ValueError("Unknown routing or ranking policy")
-        if self.verification not in ("arithmetic", "off") or self.refinement_source not in ("best", "latest"):
+        if self.verification not in VERIFICATIONS or self.refinement_source not in ("best", "latest"):
             raise ValueError("Unknown verification or refinement policy")
         if self.patience > self.refinements:
             raise ValueError("Patience cannot exceed the refinement count")
@@ -75,7 +109,7 @@ class Policy:
 
 
 def _best_sample(samples, ranking, votes):
-    # A verified arithmetic answer always outranks unverified drafts.
+    # Only a verified draft can win a constrained search, regardless of ranker.
     if ranking in ("first", "latest"):
         ordered = samples if ranking == "first" else reversed(samples)
         return max(ordered, key=lambda sample: sample["verified"])
@@ -99,8 +133,9 @@ def search(prompt, draw, policy, *, difficulty=None, seed=42, explore=False, sco
 
     (None, 0) denotes a candidate that cannot fit the verifier budget or context.
     Only completed, scored candidates participate in verifier ranking.
-    Optional check(text) returns None for success or an issue based only on
-    public constraints. An unsuccessful draft can be revised but never returned.
+    Optional check(text) returns a Verdict based only on public constraints.
+    Legacy deterministic checks may return None or a short failure message.
+    Failed and uncertain drafts can be revised but never returned.
     """
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Expected a nonempty prompt")
@@ -109,9 +144,12 @@ def search(prompt, draw, policy, *, difficulty=None, seed=42, explore=False, sco
     d = level(prompt) if difficulty is None else difficulty
     if type(d) not in (int, float) or not 0 <= d <= 1:
         raise ValueError("Expected difficulty in [0,1]")
-    goal = arithmetic_goal(prompt) if policy.verification == "arithmetic" else None
-    if check is not None and (not callable(check) or goal):
+    goal = arithmetic_goal(prompt) if policy.verification != "off" else None
+    if check is not None and (not callable(check) or goal or policy.verification == "public"):
         raise ValueError("Use a single verification method per task")
+    if policy.verification == "public" and not goal:
+        from .zh_verification import public_check
+        check = public_check(prompt)
     constrained = bool(goal) or check is not None
     full = policy.routing == "fixed" or d >= .67
     n = policy.candidates if explore or full else 1
@@ -165,21 +203,13 @@ def search(prompt, draw, policy, *, difficulty=None, seed=42, explore=False, sco
         if i == 0:
             first = text
         key = normalize(text.strip() if policy.consensus or check is not None else text.strip().splitlines()[-1])
-        issue = None
-        if goal:
-            verdict = verify_arithmetic_answer(goal, text)
-            if verdict == "uncertain":
-                issue = "格式不符，只返回一个整数，不要附加解释或单位。"
-            elif verdict == "failed":
-                issue = "计算结果不符，请核对运算符和正负号，重新计算并只返回一个整数。"
-        if check is not None:
-            issue = check(text)
-            if issue is not None and (not isinstance(issue, str) or not issue.strip() or len(issue) > 256):
-                raise ValueError("Expected None or a short diagnostic")
-        passed = constrained and issue is None
+        verdict = (_verdict(goal, check, text, require_explicit=policy.verification == "public")
+                   if constrained else None)
+        passed = verdict is not None and verdict.status == "passed"
         sample = dict(text=text, key=key, verified=passed, tokens=used, refinement=refining)
-        if constrained:
-            sample["issue"] = issue
+        if verdict is not None:
+            sample.update(issue=verdict.issue, verification_status=verdict.status)
+            attempt["verification_status"] = verdict.status
         if scorer is not None:
             if text not in scores:
                 allowance = policy.verifier_budget - verifier_tokens
@@ -194,7 +224,7 @@ def search(prompt, draw, policy, *, difficulty=None, seed=42, explore=False, sco
                 attempt["verifier_tokens"] = cost
                 scores[text] = score
             sample["score"] = scores[text]
-        attempt["accepted"] = True
+        attempt["accepted"] = not constrained or passed
         samples.append(sample)
         votes[key] += 1
         if not policy.early_stop or explore:
@@ -213,8 +243,10 @@ def search(prompt, draw, policy, *, difficulty=None, seed=42, explore=False, sco
                 break
     best = _best_sample(samples, policy.ranking, votes) if samples else None
     # A vote share is a proxy, not a calibrated probability.
-    confidence = votes[best["key"]] / len(trace) if best else 0.
-    return dict(first=first, agreement=confidence, answer=best["text"] if best and (not constrained or best["verified"]) else None,
+    selected = best if best and (not constrained or best["verified"]) else None
+    confidence = votes[selected["key"]] / len(trace) if selected else 0.
+    return dict(first=first, agreement=confidence, answer=selected["text"] if selected else None,
+                verified=bool(selected and selected["verified"]),
                 difficulty=d, attempts=len(trace), tokens=policy.budget-remaining, samples=samples,
                 verifier_tokens=verifier_tokens, stop_reason=reason, trace=trace)
 

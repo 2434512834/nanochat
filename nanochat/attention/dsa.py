@@ -10,6 +10,8 @@ from nanochat.attention_common import CausalSelfAttention, Linear
 from nanochat.mla import MultiHeadLatentAttention
 from nanochat.training_routes.recompute import recompute
 
+_MAX_QUERY_CHUNK = 64
+
 
 class DeepSeekSparseAttention(CausalSelfAttention):
     """Select keys after projection, including during cached decoding."""
@@ -83,6 +85,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         scores = self._scores(iq, ik, weights, visible)
         # Stable ties ensure future padding cannot change earlier selections.
         ids = stable_indices(scores, self.top_k)
+        # Gather and scatter save their indices for backward. A sliced argsort
+        # would keep the entire B x T x T permutation alive at every layer.
+        # Leave small, recomputed query chunks alone, including the square first chunk.
+        if (self.training and scores.requires_grad and getattr(self, "full_sequence_backend", None)
+                and _MAX_QUERY_CHUNK < iq.size(1) == ik.size(1)):
+            ids = ids.contiguous()
         selected = scores.gather(-1, ids)
         return ids, selected
 
@@ -108,6 +116,11 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def _attend(self, q, k, v, iq, ik, weights, visible):
         return self._gather(q, k, v, *self._select(iq, ik, weights, visible))
+
+    def use_full_sequence(self, batch, length):
+        """Bound score/mask allocations for uncached DSA, including wider index layouts."""
+        return (bool(getattr(self, "full_sequence_backend", None)) and length <= 4096
+                and batch * length * length * self.selector_heads <= 64 * 1024 * 1024)
 
     def _gather(self, q, k, v, ids, selected):
         batch = torch.arange(q.size(0), device=q.device)[:, None, None]
@@ -174,11 +187,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         cols = torch.arange(k.size(1), device=x.device)
         outputs = []
         # Bound gathered K/V temporaries and recompute them during backward.
-        chunk = max(1, min(64, 4194304 // (b * width * min(self.top_k, k.size(1)))))
-        # Bound the full-sequence score/mask allocation, including wider vendor layouts.
-        index_heads = self.selector_heads
-        full = (kv_cache is None and getattr(self, "full_sequence_backend", None)
-                and t <= 4096 and b * t * t * index_heads <= 64 * 1024 * 1024)
+        chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * width * min(self.top_k, k.size(1)))))
+        full = kv_cache is None and self.use_full_sequence(b, t)
         if shared is not None and self.latent_projection:
             full = False
         if full:

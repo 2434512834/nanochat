@@ -1,0 +1,55 @@
+{
+  "context": 2048,
+  "data": {
+    "specialist_course": "zh-specialist-course-v1",
+    "seed": 42,
+    "groups_per_skill": {"train": 16, "dev": 2, "test": 3, "ood": 2},
+    "ood": {"number_range": [10000, 99999], "length_range": [49, 64]},
+    "lessons": [
+      {
+        "level": 1, "number_range": [1, 99], "length_range": [4, 10],
+        "math": ["add", "subtract", "multiply", "divide", "negative", "unit", "price"],
+        "train_math_views": ["direct", "tool"],
+        "logic": ["truth", "size", "time", "entity"],
+        "text_ops": ["copy.chinese", "copy.english", "copy.digits", "copy.mixed",
+                     "edit.reverse", "edit.count", "edit.upper", "edit.lower"]
+      },
+      {
+        "level": 2, "number_range": [1, 499], "length_range": [8, 16],
+        "math": ["mixed", "parentheses", "sequence", "profit", "stock", "word"],
+        "train_math_views": ["direct", "steps", "tool"],
+        "logic": ["space", "containment", "transitive", "set", "exclusion"],
+        "text_ops": ["copy.field", "copy.lines", "edit.sort", "edit.unique", "edit.replace",
+                     "edit.delete", "edit.insert", "edit.join", "edit.find"]
+      },
+      {
+        "level": 3, "number_range": [1, 999], "length_range": [12, 24],
+        "math": ["decimal", "fraction", "percent", "compare", "time", "date", "discount"],
+        "train_math_views": ["direct", "steps", "json"],
+        "logic": ["necessary", "sufficient", "conditions", "insufficient", "conflict"],
+        "text_ops": ["extract.姓名", "extract.日期", "extract.金额", "extract.编号",
+                     "format.text_json", "format.json_csv", "format.table_json", "format.fixed"]
+      },
+      {
+        "level": 4, "number_range": [1, 9999], "length_range": [16, 48],
+        "math": ["equation", "multi_step", "mean", "maximum", "minimum", "median"],
+        "train_math_views": ["direct", "steps", "json"],
+        "logic": ["constraints", "filter", "multi_hop"],
+        "text_ops": ["constraints.condition", "constraints.negative", "constraints.constraints",
+                     "constraints.length", "compose.extract_reverse", "compose.extract_sort",
+                     "compose.filter", "compose.sum", "compose.sum_json", "instruction"]
+      }
+    ]
+  },
+  "mixture": {
+    "weights": {"math": 26, "logic": 17, "text_ops": 35},
+    "max_exposures": 2,
+    "coverage": {"min_sample_fraction": 1},
+    "phases": [
+      {"levels": [1], "groups": 304, "weights": {"math": 7, "logic": 4, "text_ops": 8}},
+      {"levels": [2], "groups": 320, "weights": {"math": 6, "logic": 5, "text_ops": 9}, "replay": 8},
+      {"levels": [3], "groups": 320, "weights": {"math": 7, "logic": 5, "text_ops": 8}, "replay": 8},
+      {"levels": [4], "groups": 304, "weights": {"math": 6, "logic": 3, "text_ops": 10}, "replay": 8}
+    ]
+  }
+}

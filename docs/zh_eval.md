@@ -63,7 +63,7 @@ python -m scripts.zh_matrix --data-dir "$DATA" --checkpoint-dir "$NEXT_CKPT" \
 | free | 当前用户请求、按策略保留的历史 | 贪心，禁用计算器和工具 |
 | constrained | 同 free | 屏蔽除助手结束外的协议 token，不强制 JSON 语法 |
 | rerank | 同 free 和候选草稿 | 复用 scaling.search 投票和有限修订 |
-| verified | 同 rerank 和公开条件的短反馈 | 检查支持的整数算式、显式 JSON 要求、引文编号、特定数字引用和编号运算步骤。没有可用规则时记录 checked=false |
+| verified | 同 rerank 和公开条件的短反馈 | 使用 [公开证据验证器](#公开证据验证器)，只有能明确复核的候选可被选中。无法判断的题型也会拒绝。 |
 | tool | 首个用户请求和模型实际调用得到的观察 | 仅处理 scoring=tool 的交互行，不读取参考动作作提示 |
 
 普通模式处理非交互行，包括参数缺失和权限判断。报告记录排除的行数。
@@ -91,6 +91,50 @@ JSON Schema 和当前环境白名单。错误调用也占用轮次。上限为�
 style 同题开关两份报告，普通 checkpoint 不接受这一选项。四档平均字数和
 同组严格逐级变短比例只描述长度变化。主体、核心字面量、数字和否定词留存均
 为表面约束，语义保真度需另评。
+
+## 公开证据验证器
+
+第 11 项使用 `zh-public-v1`。只向验证器提供当前用户题面和候选，
+不传入参考答案、私有标注、环境或评分结果。只从模型已经生成且正常结束的回复中选择。
+验证器仅给出短诊断，不向修订提示添加正确数值或参考引用。
+
+- 支持既有的独立整数算式和中文课程的九类步骤题，包括逐步运算、找首个错步、
+  排序、多跳、比较、交集、一次函数、条件与反事实。检查每步、结论和完整引用。
+- 登记题按主体、时间、对象匹配所有记录。冲突需同时引用相关来源，缺资料用空数组。
+  支持猜测、前提错误和草稿纠错。甲登记 3 本、乙登记 7 本时，引用乙回答 7 会被拒绝。
+  即使甲乙数字相同，也须引用正确的主体。支持无编号的简单登记问答和带编号的 JSON 题。
+- 专项档案引用支持年龄、地点、日期、负责人、关系及通过登记号连接的双段证据。
+  一条编号资料占一行，标签采用方括号包围的单个英文字母，JSON 题需说明
+  `answer` 和 `evidence` 字段。格式要求置于末行、紧随问题或独占首行。
+- `passed` 才能触发验证早停。`failed` 表示格式、引用、步骤或结论有错。
+  `uncertain` 表示无法可靠判断，可能是题型未覆盖、来源有歧义或资料格式无法解析。
+  后两者都可进入修订，预算耗尽仍没有通过的候选时返回空答案并记 `rejected`。
+  一般 JSON、自由文本、多轮省略指代等场景缺少相应规则时，请使用 `free` 或 `rerank`。
+  该功能不能证明开放世界事实的真实性。
+
+以下命令供后续 WSL Linux 使用。先设置本地课程目录、检查点、步骤和全新的报告目录。
+
+```bash
+python -m scripts.zh_matrix --config runs/zh_verification.json --data-dir "$DATA" \
+  --checkpoint-dir "$CKPT" --step "$STEP" --device-type cpu --output-dir "$REPORTS"
+python -m scripts.reasoning_search --source-dir "$CKPT" --source-step "$STEP" \
+  --verification public --routing fixed --candidates 3 --refinements 1 \
+  --prompt '甲今天登记了3本书。乙今天登记了7本书。问甲登记了多少本？'
+```
+
+配置 [zh_verification.json](../runs/zh_verification.json) 在同一 dev 套件上分别运行
+rerank 和 verified，逐份查看，各自绑定协议。单题搜索默认保留 arithmetic，
+可用 off 关闭。中文课程单项评测用 `--mode verified` 启用，默认 free 不使用搜索。
+新报告把验证器版本纳入协议摘要，旧版 verified 报告应单列。
+
+逐次判定见 `search.trace[].verification_status`，诊断见 `search.issues`。
+`checked` 只表示执行过检查，`verified` 表示最终选中了通过的候选。
+`summary.verification` 单列通过与拒绝轮次、各状态尝试数、覆盖率、通过项中可计分的
+正确率、通过却答错的数量，以及首答原本正确但最终拒绝的数量。`unchecked` 统计未形成
+可检查候选的尝试，包括上下文不足。最终答案正确性仍由独立评分器判定。
+
+第 11 项用例在 [公开证据](../tests/test_zh_verification.py)、[步骤](../tests/test_zh_steps.py)
+和 [评测入口](../tests/test_zh_eval.py)。本轮未执行，验收状态为 BLOCKED。
 
 ## 如何解读
 

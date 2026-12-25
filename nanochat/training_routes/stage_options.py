@@ -26,7 +26,8 @@ def parse_routes(parser, mode):
     if mode in ("distill", "cpt"):
         parser.add_argument("--extra-teacher", nargs=3, action="append", default=[],
                             metavar=("DIR", "STEP", "WEIGHT"))
-        parser.add_argument("--kd-loss", choices=("forward", "reverse", "topk"), default="forward")
+        parser.add_argument("--kd-loss", choices=("forward", "reverse", "topk"),
+                            default="forward" if mode == "cpt" else None)
         parser.add_argument("--teacher-top-k", type=int, default=32)
         parser.add_argument("--kd-active-only", action="store_true",
                             help="Project teacher and student vocabulary only on supervised positions")
@@ -39,14 +40,20 @@ def parse_routes(parser, mode):
         parser.add_argument("--response-active-only", action="store_true",
                             help="Use the sparse supervised head for text teacher responses")
         parser.add_argument("--student-candidates", type=int, default=1)
-        parser.add_argument("--on-policy-fraction", type=float, default=0.)
+        parser.add_argument("--on-policy-fraction", type=float)
+        parser.add_argument("--self-distill", choices=("sdpo", "sdft"),
+                            help="Condition a frozen source copy on feedback or a demonstration")
+        parser.add_argument("--teacher-route", nargs=2, action="append", metavar=("TASK", "INDEX"),
+                            help="Select teachers by row task; 0 is primary, 1..N are --extra-teacher entries")
+        parser.add_argument("--cross-tokenizer", action="store_true",
+                            help="Offline KL on the next byte at shared response boundaries")
     if mode == "dpo":
         parser.add_argument("--flat-completion-ce", action="store_true",
                             help="Score preference tokens with 2D cross entropy (changes floating-point reduction order)")
         parser.add_argument("--skip-prompt-logits", action="store_true",
                             help="Project the vocabulary only from the first supervised position")
         parser.add_argument("--online-reward", type=Path)
-        parser.add_argument("--preference", choices=("dpo", "ipo", "simpo"), default="dpo")
+        parser.add_argument("--preference", choices=("dpo", "ipo", "simpo", "kto", "orpo"), default="dpo")
         parser.add_argument("--simpo-margin", type=float, default=0.5)
     parser.add_argument("--retention-every", type=int, default=0)
     parser.add_argument("--max-retention-drop", type=float, default=.05)
@@ -63,6 +70,9 @@ def parse_routes(parser, mode):
     parser.add_argument("--hard-candidates", type=int, default=4)
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
     args = parser.parse_args()
+    if mode == "distill":
+        from .conditional_kd import configure
+        configure(args, parser)
     if mode in ("distill", "dpo"):
         enabled = args.on_policy_fraction if mode == "distill" else args.online_reward
         if not enabled and (args.online_max_tokens != 256 or args.online_attempts != 4):
@@ -111,6 +121,9 @@ def stage_settings(args):
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.
     settings.pop("extra_teacher", None)
+    for key in ("self_distill", "teacher_route", "cross_tokenizer"):
+        if not settings.get(key):
+            settings.pop(key, None)
     if not settings.get("kd_active_only"):
         settings.pop("kd_active_only", None)
     if not settings.get("response_active_only"):

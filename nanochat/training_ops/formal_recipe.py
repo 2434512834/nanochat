@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
+from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, SM80_DEVICES
 from nanochat.local_recipe import digest
 from nanochat.training_ops import admission
 from nanochat.training_ops.formal_window import STAGES, TRAIN, candidate, read
@@ -61,6 +62,34 @@ def _parent_inputs(record, spec):
     return dict(path=str(inventory), sha256=pool["inventory_digest"], probes=pool["training_probes"])
 
 
+def _base_stage(config):
+    base = deepcopy(next(s for s in config["cycle"]["stages"] if s["mode"] == "base"))
+    for flag, value in config["template"]["base_options"].items():
+        _replace(base, flag, value)
+    return base
+
+
+def configure_base(config, microbatch, backend, previous):
+    """Freeze BASE-only choices before the window identity is computed."""
+    from scripts.training_cli import base_parser
+    if config["device"] not in SM80_DEVICES or "base" not in config["selected"]:
+        if microbatch is not None or backend is not None:
+            raise ValueError("BASE overrides require an A100/A800 window including BASE")
+        return
+    if microbatch is not None:
+        config["base_microbatch"] = positive(microbatch, "base_microbatch")
+    profile = config["template"]["devices"][config["device"]]
+    args = base_parser().parse_args(_base_stage(config)["args"])
+    if args.attention != "dsa" or profile["attention_backend"] != "sdpa":
+        if backend is not None:
+            raise ValueError("--full-sequence-backend requires DSA with SDPA")
+        return
+    if backend is not None:
+        config["full_sequence_backend"] = backend
+    elif args.full_sequence_backend is None and (previous is None or "full_sequence_backend" in previous):
+        config["full_sequence_backend"] = DEFAULT_DSA_BACKEND
+
+
 def compile_window(window):
     from scripts import mid_train, sft_cycle, training_cycle
     from nanochat.training_config import accumulation_plan
@@ -72,18 +101,22 @@ def compile_window(window):
     selected = config["selected"]
     if cycle["version"] != 2 or cycle["stages"][0]["mode"] != "tokenizer":
         raise ValueError("Expected a V2 recipe")
-    defaults = {s["mode"]: deepcopy(s) for s in cycle["stages"]}
+    defaults = {s["mode"]: deepcopy(s) for s in cycle["stages"] if s["mode"] != "base"}
     tokenizer = defaults["tokenizer"]
     _replace(tokenizer, "vocab-size", template["vocab_size"])
-    base = defaults["base"]
-    for flag, value in template["base_options"].items():
-        _replace(base, flag, value)
-    _replace(base, "device-batch-size", profile["micro_batch"])
+    base = _base_stage(config)
+    micro = config.get("base_microbatch", profile["micro_batch"])
+    _replace(base, "device-batch-size", micro)
+    if "full_sequence_backend" in config:
+        _replace(base, "full-sequence-backend", config["full_sequence_backend"])
     base, = compile_budgets([base], {"base": {"input_tokens": template["base_input_tokens"]}})
     context = integer(base, "max-seq-len")
-    _, _, accum = accumulation_plan(integer(base, "total-batch-size"), profile["micro_batch"], context, 1)
+    batch = integer(base, "total-batch-size")
+    _, _, accum = accumulation_plan(batch, profile["micro_batch"], context, 1)
     if accum != positive(profile["gradient_accumulation"], "gradient_accumulation"):
         raise ValueError("Global batch disagrees with micro batch, sequence length or accumulation")
+    if micro != profile["micro_batch"]:
+        accumulation_plan(batch, micro, context, 1)
     common = {"compute-dtype": dtype, "attention-backend": profile["attention_backend"], "cuda-graph": "off"}
     for key, value in {**common, "device-type": device}.items():
         _replace(base, key, value)

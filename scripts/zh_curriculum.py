@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from data.zh_skills.publish import FORMAT, SPLITS, VERSION, encode, publish, source, training_rows
+from data.zh_skills.publish import SPLITS, encode, manifest_kind, publish, source, training_rows
 from nanochat.training_routes.admission import parse_training_row, SplitGuard
 
 
@@ -52,11 +52,15 @@ def near_overlap(root, paths=()):
 
     raw = (root / "manifest.json").read_bytes()
     manifest = parse_training_row(raw)
-    if manifest["format"] != FORMAT or manifest["version"] != VERSION:
-        raise ValueError("Unknown Chinese data version")
+    kind = manifest_kind(manifest)
+    splits = SPLITS[1:]
+    if kind == "tracks":
+        from data.zh_skills.tracks import MODULES
+        if set(manifest["config"]["tracks"]) <= set(MODULES):
+            splits = ("dev", "test")
     reports = {}
     earlier = [root / "train.jsonl"]
-    for split in SPLITS[1:]:
+    for split in splits:
         path = root / f"{split}.jsonl"
         cases = load_rows(path, manifest["files"][path.name])
         report = scan_near_overlap(cases, [*earlier, *paths], min_contained_chars=32)
@@ -71,10 +75,30 @@ def near_overlap(root, paths=()):
                 review_required=any(x["matches"] for x in reports.values()))
 
 
+def select_tracks(config, selection):
+    """Select complete tracks and an explicit one-phase quota of groups per track."""
+    from data.zh_skills.tracks import plan
+    available = plan(config["data"])
+    weights = {}
+    for token in selection:
+        task, _, count = token.partition("=")
+        if (task not in available or task in weights or not count.isascii()
+                or not count.isdecimal() or int(count) < 1):
+            raise ValueError(f"Expected unique track=positive_group_count, got {token!r}")
+        weights[task] = int(count)
+    if not weights:
+        raise ValueError("No tracks selected")
+    data = dict(config["data"], tracks={k: available[k] for k in weights})
+    phase = dict(levels=[1, 2, 3, 4, 5], groups=sum(weights.values()))
+    return dict(config, data=data, mixture=dict(weights=weights, phases=[phase]))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("data", "freeze", "near"))
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--select", nargs="+", metavar="TRACK=GROUPS",
+                        help="Replace a tracks schedule with one explicit phase for data and freeze")
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--recipe", type=Path)
     parser.add_argument("--tokenizer-dir", type=Path)
@@ -82,7 +106,7 @@ def main(argv=None):
     parser.add_argument("--other-train", type=Path, action="append", default=[])
     a = parser.parse_args(argv)
     if a.action == "near":
-        if not a.report or a.recipe or a.config or a.tokenizer_dir:
+        if not a.report or a.recipe or a.config or a.tokenizer_dir or a.select:
             parser.error("near requires --data and --report, with optional --other-train JSONL")
         audit = near_overlap(a.data, a.other_train)
         publish_file(a.report, audit)
@@ -92,6 +116,8 @@ def main(argv=None):
     if not a.config or a.report or a.other_train:
         parser.error("data and freeze require --config and do not accept audit flags")
     cfg = parse_training_row(a.config.read_bytes())
+    if a.select:
+        cfg = select_tracks(cfg, a.select)
     if a.action == "data":
         if a.recipe or a.tokenizer_dir:
             parser.error("Only freeze accepts --recipe or --tokenizer-dir")

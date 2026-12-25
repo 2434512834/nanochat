@@ -106,6 +106,20 @@ def _rules(c, kind):
     return env, f"{prompt}。命题为“{query}”。{OPTIONS}"
 
 
+def _relation_prompt(env):
+    kind = env["kind"]
+
+    def phrase(x, y):
+        if kind == "space":
+            return f"{x}的位置在{y}的正东边"
+        if kind == "containment":
+            return x + RELATIONS[kind] + y + "所在区域"
+        return x + RELATIONS[kind] + y
+
+    text = "。".join(phrase(x, y) for x, y in env["edges"])
+    return f'以下关系均为严格且可传递的关系。{text}。命题为“{phrase(*env["query"])}”。{OPTIONS}'
+
+
 def world(c, kind):
     rng = c.rng
     if kind in PREDICATES:
@@ -116,22 +130,12 @@ def world(c, kind):
     if c.level >= 3:
         edges.append((names[-2], other))
     if kind in RELATIONS:
-        relation = RELATIONS[kind]
-        if kind == "space":
-            relation = "的位置在{}的正东边"
         query = rng.choice(((a, b), (b, a), (a, other)))
         if c.level >= 4 and rng.randrange(2):
             edges.append((a, names[2]))
         rng.shuffle(edges)
-        def phrase(x, y):
-            if kind == "space":
-                return x + relation.format(y)
-            if kind == "containment":
-                return x + relation + y + "所在区域"
-            return x + relation + y
-        text = "。".join(phrase(x, y) for x, y in edges)
         env = {"kind": kind, "nodes": names, "edges": edges, "query": query}
-        return env, f"以下关系均为严格且可传递的关系。{text}。命题为“{phrase(*query)}”。{OPTIONS}"
+        return env, _relation_prompt(env)
     if kind == "set":
         n = len(names) // 2
         left, right = rng.sample(names, n), rng.sample(names, n)
@@ -167,7 +171,16 @@ def world(c, kind):
     return dict(kind=kind, edges=edges, start=a, depth=depth), f"{links}。从{a}开始沿转交关系走{depth}步，收到信的人是谁？只写姓名。"
 
 
-def logic(c):
+def logic(c, *, contrast=False):
     skill = c.variant(SKILLS)
     env, question = world(c, skill)
+    if contrast and skill in RELATIONS:
+        # Same premises, opposite direction, disconnected node. Derive each
+        # answer from the world, never from the position of the question.
+        names = env["nodes"]
+        first, last, other = names[0], names[-3], names[-1]
+        worlds = [dict(env, query=q) for q in ((first, last), (last, first), (first, other))]
+        c.rng.shuffle(worlds)
+        return [c.row(skill, _relation_prompt(w), solve_logic(w), logic_world=w, holdout=["entity"])
+                for w in worlds]
     return [c.row(skill, question, solve_logic(env), logic_world=env, holdout=["entity"])]

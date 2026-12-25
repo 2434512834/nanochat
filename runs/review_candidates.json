@@ -1,0 +1,16 @@
+{
+  "source_sha256": "abb1e76b2056e14728beb78db96b7b3c491a0bef1ed3e34a9b381b28f29fa518",
+  "index_sha256": "673aeaf870891564748db7a111e63b0b0b89032c688c53ab502b75c4c5dcea6c",
+  "kinds": ["reasoning", "tools"],
+  "max_seq_len": 2048,
+  "min_reasoning_chars": 8,
+  "seed": 42,
+  "dev_permyriad": 500,
+  "quality": {
+    "reject": ["max_chars", "max_control_ratio", "max_replacement_ratio", "mojibake", "advertising", "possible_sensitive", "repeated_chars", "language_ratio"],
+    "min_han_ratio": 0,
+    "near_method": "prefix",
+    "near_threshold": 0.9,
+    "max_candidates": 10000000
+  }
+}

@@ -133,7 +133,7 @@ def main(mode):
         parser.add_argument("--teacher-dir", type=Path)
         parser.add_argument("--teacher-step", type=int)
         parser.add_argument("--temperature", type=float, default=2.0)
-        parser.add_argument("--soft-weight", type=float, default=0.5)
+        parser.add_argument("--soft-weight", type=float, default=0.5 if mode == "cpt" else None)
     if mode == "dpo":
         parser.add_argument("--beta", type=float, default=0.1)
     if mode == "rlvr":
@@ -304,6 +304,8 @@ def train_stage(mode, parser, args, group, resources):
         raise ValueError("Resume checkpoint does not use MX quantization")
     reference, reference_meta = None, None
     extra_records = []
+    cross_tokenizer = getattr(args, "cross_tokenizer", False)
+    conditioned = mode == "distill" and (args.self_distill or args.teacher_route)
     capacity = model.config.sequence_len
     if getattr(args, "dsa_exact_short_backward", False):
         enable_exact_short_backward(model)
@@ -312,18 +314,24 @@ def train_stage(mode, parser, args, group, resources):
         parser.error("teacher-top-k outside vocabulary")
     reward_path = getattr(args, "online_reward", None)
     beta = getattr(args, "kl_coef", 0.)
-    if (mode == "dpo" and args.preference != "simpo") or reward_path or getattr(args, "teacher_dir", None) or beta:
+    if (mode == "dpo" and args.preference not in ("simpo", "orpo")) or reward_path or getattr(args, "teacher_dir", None) or beta:
         directory, step = ((args.source_dir, args.source_step) if mode in ("dpo", "rlvr")
                            else (args.teacher_dir, args.teacher_step))
         reference, reference_tokenizer, reference_meta = build_model(
             directory, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision,
         )
-        if tokenizer_sha256(reference_tokenizer) != tokenizer_sha256(tokenizer):
+        same_tokenizer = tokenizer_sha256(reference_tokenizer) == tokenizer_sha256(tokenizer)
+        if not same_tokenizer and not cross_tokenizer:
             raise ValueError("Teacher/reference and policy tokenizer fingerprints differ")
         reference.requires_grad_(False)
-        if reference.config.vocab_size != model.config.vocab_size:
+        if not cross_tokenizer and reference.config.vocab_size != model.config.vocab_size:
             raise ValueError("Reference model vocabulary size differs")
-        if getattr(args, "extra_teacher", None):
+        if cross_tokenizer:
+            from nanochat.training_routes.byte_distillation import ByteTeacher
+            if same_tokenizer:
+                parser.error("--cross-tokenizer requires two different tokenizer snapshots")
+            reference = ByteTeacher(reference, reference_tokenizer, tokenizer, device)
+        elif getattr(args, "extra_teacher", None):
             reference, extra_records = load_mixture(args, reference, tokenizer, device, precision)
             capacity = min(capacity, reference.capacity)
         else:
@@ -341,7 +349,8 @@ def train_stage(mode, parser, args, group, resources):
 
     student_fraction = getattr(args, "on_policy_fraction", 0.)
     guard = (SplitGuard(mode, include_documents=True)
-             if args.continual_config or args.data_guard != "off" or reward_path or student_fraction or mode == "rlvr" else None)
+             if args.continual_config or args.data_guard != "off" or reward_path or student_fraction
+             or conditioned or cross_tokenizer or mode == "rlvr" else None)
     from nanochat.training_routes.agent_audit import AgentAudit, rollout_limits
     from nanochat.training_routes.agent_examples import bind_task
     evidence = AgentAudit(args, mode, device) if getattr(args, "agent_audit", False) else None
@@ -369,8 +378,10 @@ def train_stage(mode, parser, args, group, resources):
         declared_tasks = {}
         difficulty_cache = {}
         rollout = partial(rollout, tasks=tasks)
-    if online or student_fraction:
+    if online:
         from scripts.online_pair import sample_reply
+    if student_fraction:
+        from nanochat.training_routes.conditional_kd import sample_candidates
     if reward_path:
         from scripts.reward_train import load_head
 
@@ -396,6 +407,14 @@ def train_stage(mode, parser, args, group, resources):
         windows = CorpusWindows(args, limit)
         guard = guard or SplitGuard("cpt")
 
+    def encode_text(row, split, validation=False):
+        if cross_tokenizer:
+            return reference.encode(row, limit)
+        if conditioned:
+            from nanochat.training_routes.conditional_kd import encode_conditional
+            return encode_conditional(row, tokenizer, limit, args, split)
+        return encode_row(row, mode, tokenizer, limit, overlap=overlap, validation=validation)
+
     def encode(row, split="train"):
         if guard:
             guard.check(row, False)
@@ -404,14 +423,17 @@ def train_stage(mode, parser, args, group, resources):
             return windows.encode(row, split, tokenizer, overlap, False)
         if mode == "rlvr":
             return encode_verified(row)
+        if mode == "dpo" and args.preference == "kto":
+            from nanochat.training_routes.preference import encode_feedback
+            return [encode_feedback(row, tokenizer, limit)]
         if online:
-            if not isinstance(row["prompt"], str) or not row["prompt"].strip():
-                raise ValueError("Expected a plain-text online prompt")
-            prefix = tokenizer.render_for_completion({"messages": [
-                {"role": "user", "content": row["prompt"]}, {"role": "assistant", "content": ""}]},
+            from nanochat.training_routes.admission import preference_prompt
+            prompt = preference_prompt(row["prompt"])
+            prefix = tokenizer.render_for_completion(
+                {"messages": prompt + [{"role": "assistant", "content": ""}]},
                 max_tokens=limit-2)
             return [((prefix, []),)]
-        return encode_row(row, mode, tokenizer, limit, overlap=overlap)
+        return encode_text(row, split)
 
     def encode_verified(row):
         row = rollout_limits(row, args)
@@ -434,7 +456,7 @@ def train_stage(mode, parser, args, group, resources):
             return windows.encode(row, split, tokenizer, overlap, True)
         if mode == "rlvr":
             return encode_verified(row)
-        return encode_row(row, mode, tokenizer, limit, overlap=overlap, validation=True)
+        return encode_text(row, split, validation=True)
 
     val, val_identity = load_split(args.validation, encode_validation)
     replay, replay_val = None, None
@@ -515,6 +537,9 @@ def train_stage(mode, parser, args, group, resources):
         return identity
 
     settings = stage_settings(args)
+    if conditioned or cross_tokenizer:
+        settings["distillation_format_version"] = 1
+        settings["teacher_tokenizer_sha256"] = tokenizer_sha256(reference_tokenizer)
     if agent_versions or evidence:
         settings["agent_versions"] = dict(data=[list(v) for v in sorted(agent_versions)],
                                           identity=1, tools=2, reward=2, sampler=1)
@@ -697,17 +722,7 @@ def train_stage(mode, parser, args, group, resources):
             return sample_reply(model, tokenizer, list(example[0][0]), limit, rng, reference, ranking_weight,
                                 max_tokens=args.online_max_tokens, attempts=args.online_attempts)
         if student_fraction and rng.random() < student_fraction:
-            ids, _ = example[0]
-            marker = tokenizer.encode_special("<|assistant_start|>")
-            start = max(i for i, token in enumerate(ids) if token == marker)
-            candidates = [sample_reply(model, tokenizer, list(ids[:start+1]), limit, rng,
-                                       max_tokens=args.online_max_tokens, attempts=args.online_attempts)
-                          for _ in range(args.student_candidates)]
-            if len(candidates) == 1:
-                return candidates[0]
-            # Hard-example mining: prioritize the largest teacher/student disagreement.
-            with torch.no_grad():
-                return max(candidates, key=lambda ex: objective(ex)[0].item())
+            return sample_candidates(model, tokenizer, example, limit, rng, args, objective)
         return fim.transform(example, rng) if fim else example
 
     from nanochat.stage_prefetch import batches, pair_plan

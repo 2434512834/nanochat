@@ -112,12 +112,17 @@ def problem(c, skill):
 
 
 def arithmetic(c, output_format):
-    skill = c.variant(TOOL_SKILLS if output_format == "tool" else SKILLS)
+    views = output_format if isinstance(output_format, tuple) else (output_format,)
+    skill = c.variant(TOOL_SKILLS if "tool" in views else SKILLS)
     with localcontext() as ctx:
         ctx.prec = 48
         p = problem(c, skill)
     if output_format == "mixed":
-        output_format = c.rng.choice(VIEWS if p.expression else VIEWS[:-1])
+        views = (c.rng.choice(VIEWS if p.expression else VIEWS[:-1]),)
+    return [_render(c, skill, p, view) for view in views]
+
+
+def _render(c, skill, p, output_format):
     result = str(p.result)
     question = p.question + "答案不加单位。"
     if output_format == "tool":
@@ -140,4 +145,4 @@ def arithmetic(c, output_format):
     else:
         row = c.row(skill, question + "不用工具，只写答案。", result)
     row.update(answer=result, question=p.question, steps=[p.trace], output_format=output_format)
-    return [row]
+    return row

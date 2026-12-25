@@ -36,6 +36,7 @@
     "cpu": {"device": "cpu", "precision": "float32", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
     "4060_ti": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
     "3090": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
+    "a100": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128},
     "a800": {"device": "cuda", "precision": "bfloat16", "attention_backend": "sdpa", "micro_batch": 1, "gradient_accumulation": 128}
   }
 }

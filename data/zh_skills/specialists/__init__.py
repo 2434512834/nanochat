@@ -33,6 +33,14 @@ __all__ = ["generate_specialists", "solve_logic", "style_metrics", "TASKS"]
 @dataclass(frozen=True)
 class SpecialistScene(Scenario):
     entity_pool: tuple
+    focus: str | None = None
+
+    def variant(self, choices):
+        if self.focus is None:
+            return super().variant(choices)
+        if self.focus not in choices:
+            raise ValueError(f"Unknown specialist skill {self.focus!r} for {tuple(choices)}")
+        return self.focus
 
     def names(self, count, *, similar=False):
         if not self.entity_pool:
@@ -53,7 +61,7 @@ def _range(value, lo, hi, distinct=False):
 def generate_specialists(*, seed, sample_count, task_family, split, difficulty=None,
                          template_family=None, entity_pool=None, length_range=(5, 32),
                          number_range=(1, 999), language="zh", output_format="native",
-                         language_control=None, _seen=None):
+                         language_control=None, _seen=None, focus=None):
     """Yield sample_count complete groups. No partial group is admitted on a collision."""
     if (type(seed) is not int or type(sample_count) is not int or sample_count < 1
             or task_family not in TASKS or split not in SPLITS or language not in ("zh", "zh-CN")):
@@ -72,10 +80,18 @@ def generate_specialists(*, seed, sample_count, task_family, split, difficulty=N
         raise ValueError("Expected distinct Chinese entity names")
     if language_control is not None and (task_family != "style" or not isinstance(language_control, dict)):
         raise ValueError("Only style accepts language_control")
+    if focus is not None:
+        if (not isinstance(focus, str) or not focus or task_family in ("style", "code", "evidence")
+                or (task_family == "instruction" and focus != "instruction")):
+            raise ValueError("Expected a named math, logic or text skill")
     if task_family == "math":
         if output_format == "native":
             output_format = "direct"
-        if output_format not in (*VIEWS, "mixed"):
+        if isinstance(output_format, tuple):
+            if (not output_format or any(v not in VIEWS for v in output_format)
+                    or len(output_format) != len(set(output_format))):
+                raise ValueError("Expected distinct math views")
+        elif output_format not in (*VIEWS, "mixed"):
             raise ValueError("Expected direct, steps, json, tool or mixed")
     elif output_format != "native":
         raise ValueError("Non-math tasks require native output format")
@@ -88,10 +104,15 @@ def generate_specialists(*, seed, sample_count, task_family, split, difficulty=N
         level = difficulty or (5 if split == "ood" else i % 4 + 1)
         # Deliberately share underlying math instances between the direct/steps/JSON views.
         key = [VERSION, seed, task_family, split, i, level, bounds, numbers, entity_pool]
-        c = SpecialistScene(split, i, random.Random(digest(key)), level, 4, *bounds, *numbers, tuple(entity_pool))
+        if focus is not None:
+            key.append(focus)
+        c = SpecialistScene(split, i, random.Random(digest(key)), level, 4, *bounds, *numbers,
+                            tuple(entity_pool), focus)
         options = {}
         if task_family == "math":
             options = {"output_format": output_format}
+        elif task_family == "logic" and focus is not None:
+            options = {"contrast": True}
         elif task_family == "style":
             options = language_control or {}
         rows = GENERATORS[task_family](c, **options)
@@ -108,6 +129,11 @@ def generate_specialists(*, seed, sample_count, task_family, split, difficulty=N
                 message["content"] = FRAMES[template_family].format(prompt)
             questions.add(reward_question_key(message["content"]))
             identities.add(reward_question_key(row["question"] if task_family == "math" else prompt))
+            if focus is not None:
+                row.update(focus=focus, candidate_index=i)
+                # Keep the same raw text out of differently phrased tasks and splits.
+                if "source" in row:
+                    identities.add(("source", digest(row["source"])))
             row.update(id=digest([group, row["messages"]]), group_id=group, task=task_family,
                        task_family=task_family, level=level, difficulty=level, split=split,
                        template_family=template_family, language=language)

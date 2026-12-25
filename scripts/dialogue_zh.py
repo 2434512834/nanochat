@@ -4,6 +4,7 @@ import csv
 import json
 from pathlib import Path
 
+from eval.promotion import preference_gates
 from nanochat.training_routes.admission import prompt_key, required_text
 from scripts.daily_zh import dump
 
@@ -48,13 +49,17 @@ def export(root, source, step, steps):
         dump(root / f"{split}.cpt", (dict(group_id=r["group_id"], text=r["prompt"][-1]["content"]) for r in rows))
         if split == "train":
             dump(root / "answers.cpt", (dict(group_id=r["group_id"], text=r["chosen"]) for r in rows))
-            single = [dict(r, prompt=r["prompt"][0]["content"]) for r in rows if len(r["prompt"]) == 1]
-            dump(root / "reward.train", single[:-3])
-            dump(root / "reward.dev", single[-3:])
-            dump(root / "online.jsonl", (dict(group_id=r["group_id"], prompt=r["prompt"]) for r in single[:-3]))
+            # Retain the historical single-turn reward holdout. The multi-turn
+            # training case was appended after it and must reach both learners.
+            held = [r for r in rows if len(r["prompt"]) == 1][-3:]
+            training = [r for r in rows if r not in held]
+            if not training or len(held) != 3:
+                raise ValueError("Insufficient dialogue data for an independent reward split")
+            dump(root / "reward.train", training)
+            dump(root / "reward.dev", held)
+            dump(root / "online.jsonl", (dict(group_id=r["group_id"], prompt=r["prompt"]) for r in training))
         else:
-            dump(root / "online.dev", (dict(r, prompt=r["prompt"][0]["content"]) for r in rows
-                                       if len(r["prompt"]) == 1))
+            dump(root / "online.dev", rows)
     schedule = root / "schedule.json"
     schedule.write_text(json.dumps([
         dict(start_step=1, weights=dict(train=3, answers=1)),
@@ -67,10 +72,13 @@ def export(root, source, step, steps):
                      str(schedule), "--lr-decay", "cosine"]
         gates = [dict(split="validation", metric="loss", op="max_increase", value=0)]
         if mode == "dpo":
-            gates.append(dict(split="validation", metric="preference_accuracy", op="min", value=0.5))
+            gates.extend(preference_gates())
         stages.append(dict(name=mode, mode=mode, args=args, steps=steps, gates=gates,
                            output_dir=str(root / mode)))
-    plan = dict(version=1, profile="formal", source=dict(dir=str(source.resolve()), step=step), stages=stages)
+    plan = dict(version=1, profile="formal", source=dict(dir=str(source.resolve()), step=step), stages=stages,
+                dev_gate=dict(suite=str(SOURCE.parents[1] / "eval/zh_capability_dev_v1.jsonl"),
+                              sha256="a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb",
+                              min_accuracy=0, max_drop=0.02, max_domain_drop=0.05))
     (root / "pipeline.json").write_text(json.dumps(plan, indent=2), encoding="utf8")
 
 

@@ -42,6 +42,50 @@ def test_previously_rejected_block_backend_stays_out_of_production(capsys):
     assert "dsa-block" in capsys.readouterr().err
 
 
+def test_full_dsa_compacts_saved_indices_preserving_ties_masks_and_gradients():
+    layer = _model().transformer.h[0].attn
+    layer.full_sequence_backend = "torch"
+    t, heads, dim = 96, layer.index_heads, layer.index_dim
+    # Identical keys tie across the top-k boundary. Batch 1 starts a new document halfway.
+    inputs = (torch.rand(2, t, heads, dim, requires_grad=True),
+              torch.ones(2, t, dim, requires_grad=True),
+              torch.rand(2, t, heads, requires_grad=True))
+    visible = torch.ones(2, t, t, dtype=torch.bool).tril()
+    visible[1, t // 2:, :t // 2] = False
+    scores = layer._scores(*inputs, visible)
+    expected_ids = scores.argsort(dim=-1, descending=True, stable=True)[..., :layer.top_k]
+    expected = scores.gather(-1, expected_ids)
+
+    ids, selected = layer._candidates(*inputs, visible)
+    assert ids.untyped_storage().nbytes() == ids.numel() * ids.element_size()
+    assert torch.equal(ids, expected_ids) and torch.equal(selected, expected)
+    assert torch.equal(ids[1, -1], torch.arange(layer.top_k) + t // 2)
+    assert selected[1, t // 2].isfinite().sum() == 1
+    upstream = torch.randn_like(expected).masked_fill(~expected.isfinite(), 0)
+    reference = torch.autograd.grad(expected, inputs, upstream)
+    actual = torch.autograd.grad(selected, inputs, upstream)
+    for grad, ref in zip(actual, reference, strict=True):
+        assert torch.isfinite(grad).all() and grad.count_nonzero()
+        assert torch.equal(grad, ref)
+
+
+@pytest.mark.parametrize("training,grad_enabled,rows,keys", [
+    (False, True, 96, 96), (True, False, 96, 96), (True, True, 64, 64), (True, True, 64, 128),
+])
+def test_dsa_avoids_extra_index_copy_for_eval_and_chunks(training, grad_enabled, rows, keys):
+    layer = _model().transformer.h[0].attn.train(training)
+    layer.full_sequence_backend = "torch"
+    # Supply a sliced permutation and check that the original view is passed through.
+    indices = torch.arange(keys).expand(1, rows, keys)[..., :layer.top_k]
+    iq = torch.rand(1, rows, layer.index_heads, layer.index_dim, requires_grad=True)
+    ik = torch.rand(1, keys, layer.index_dim)
+    weights = torch.rand(1, rows, layer.index_heads)
+    visible = torch.ones(rows, keys, dtype=torch.bool)
+    with torch.set_grad_enabled(grad_enabled), patch("nanochat.attention.dsa.stable_indices", return_value=indices):
+        ids, _ = layer._candidates(iq, ik, weights, visible)
+    assert ids is indices
+
+
 @pytest.mark.parametrize("batch,heads,t,full", [
     (1, 1, 4096, True), (1, 1, 4097, False),  # length only
     (1, 4, 4096, True),                       # exactly 2**26 score elements

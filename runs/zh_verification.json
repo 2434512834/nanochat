@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "splits": ["dev"],
+  "seeds": [42],
+  "max_new_tokens": 256,
+  "max_tool_calls": 8,
+  "candidates": 3,
+  "refinements": 1,
+  "jobs": [
+    {"mode": "rerank", "history": "self", "tasks": ["reasoning", "reliability"]},
+    {"mode": "verified", "history": "self", "tasks": ["reasoning", "reliability"]}
+  ]
+}

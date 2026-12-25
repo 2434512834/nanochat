@@ -4,7 +4,7 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 
-from data.zh_skills.publish import FORMAT, VERSION
+from data.zh_skills.publish import manifest_kind
 from nanochat.training_routes.admission import parse_training_row
 from scripts.zh_curriculum import publish_file
 
@@ -14,9 +14,10 @@ MODES = {"reasoning": "distill", "preference": "dpo", "rlvr": "rlvr", "agent": "
 def compile_post(cfg, root, source, output, selected):
     # Native distill without a teacher is the hard-label response CE used
     # for cold-start demonstrations. This is not a teacher-model KD result.
-    manifest = parse_training_row((root / "manifest.json").read_bytes())
-    if manifest["format"] != FORMAT or manifest["version"] != VERSION:
-        raise ValueError("Unknown task manifest")
+    path = root / "manifest.json"
+    snapshot = path.read_bytes()
+    manifest = parse_training_row(snapshot)
+    kind = manifest_kind(manifest)
     if not selected or len(set(selected)) != len(selected) or set(selected) - MODES.keys():
         raise ValueError("Select distinct post-training stages")
     stages = []
@@ -35,12 +36,19 @@ def compile_post(cfg, root, source, output, selected):
         if name == "reasoning":
             args.extend(["--lr=0.000005", "--response-active-only"])
         if name in ("rlvr", "agent"):
-            args.extend(["--group-size=4", "--reply-budget=256"])
+            budget = cfg.get("reply_budget", 256)
+            if type(budget) is not int or budget < 2:
+                raise ValueError("Invalid post-training reply budget")
+            args.extend(["--group-size=4", f"--reply-budget={budget}"])
+        if name == "rlvr" and kind == "tracks":
+            args.append("--verifier=mixed")
         if name == "agent":
             args.append("--episode-budget=1536")
         stages.append(dict(name=name, mode=MODES[name], steps=cfg["steps"][name], args=args,
                            gates=cfg["gates"][name], expected_data_sha256=expected,
                            output_dir=str(output / name)))
+    if path.is_symlink() or path.read_bytes() != snapshot:
+        raise ValueError("Changed post-training manifest")
     return dict(version=1, profile="formal", source=source, stages=stages)
 
 

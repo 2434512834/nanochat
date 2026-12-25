@@ -35,7 +35,7 @@ def plan(args, config):
                 or job.get("mode") not in ("free", "constrained", "rerank", "verified", "tool")
                 or job.get("history") not in ("self", "gold")
                 or ("tasks" in job and not _distinct(job["tasks"], lambda t:
-                    isinstance(t, str) and re.fullmatch("[a-z_]+", t)))):
+                    isinstance(t, str) and re.fullmatch(r"(?:specialist\.)?[a-z_]+|D(?:0[1-9]|1[0-9]|2[0-3])", t)))):
             raise ValueError("Invalid mode, history or task selection in matrix")
         specs.append((job["mode"], job["history"], sorted(job.get("tasks", [])), "off"))
     if args.control_ablation:
@@ -65,7 +65,7 @@ def plan(args, config):
                     if not baseline.is_file():
                         raise FileNotFoundError(baseline)
                     command.extend(["--compare-with", str(baseline)])
-                if args.sandbox_code and mode != "tool" and (not tasks or "code" in tasks):
+                if args.sandbox_code and mode != "tool" and (not tasks or {"code", "specialist.code"}.intersection(tasks)):
                     command.append("--sandbox-code")
                 jobs.append(zh_eval.options(command))
     return jobs

@@ -4,8 +4,8 @@ Create one database per training rank. ``record_step`` is called only after a
 successful optimizer update. The call can include all FP16 attempts, so failed
 attempts contribute read/packed/backprop counts but no successful exposure.
 The checkpoint step is the number of updates already committed. On resume,
-rows with ``step >= checkpoint_step`` are removed before replay so an update
-that finished after the checkpoint cannot be counted twice.
+only that prefix is visible. Matching replays reveal the existing rows one
+step at a time, without deleting evidence needed by later checkpoints.
 """
 
 from __future__ import annotations
@@ -95,25 +95,28 @@ class ExposureAudit:
             _nonnegative_int(resume_step, "resume_step")
         self.path = Path(path)
         self.rank = rank
+        self._visible_through = 2**63 - 1  # No replay limit on a fresh SQLite ledger.
         existed = self.path.exists()
+        if resume_step and not existed:
+            raise ValueError("missing exposure audit database for resumed updates")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(self.path, timeout=30)
         try:
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._connection.execute("PRAGMA synchronous = FULL")
-            self._initialize_schema()
             identity = {
                 "schema_version": _SCHEMA_VERSION,
                 "rank": str(rank),
                 "run_fingerprint": run_fingerprint,
             }
-            stored = dict(self._connection.execute("SELECT key, value FROM metadata"))
-            if stored:
+            if existed:
+                stored = dict(self._connection.execute("SELECT key, value FROM metadata"))
                 if stored != identity:
                     raise ValueError("exposure audit database identity differs from rank or run fingerprint")
-                if resume_step is None and existed:
+                if resume_step is None:
                     raise ValueError("existing exposure audit database requires resume_step")
-            else:
+            self._initialize_schema()
+            if not existed:
                 with self._connection:
                     self._connection.executemany(
                         "INSERT INTO metadata(key, value) VALUES (?, ?)", identity.items(),
@@ -175,14 +178,18 @@ class ExposureAudit:
             """)
 
     def rewind(self, checkpoint_step: int) -> None:
-        """Discard observations after a checkpoint before replaying that step."""
+        """Select a contiguous prefix locally, leaving the durable ledger intact."""
         _nonnegative_int(checkpoint_step, "checkpoint_step")
-        with self._connection:
-            self._connection.execute("DELETE FROM committed_steps WHERE step >= ?", (checkpoint_step,))
+        count, first, last = self._connection.execute(
+            "SELECT COUNT(*), MIN(step), MAX(step) FROM committed_steps"
+        ).fetchone()
+        if count < checkpoint_step or (count and (first != 0 or last != count - 1)):
+            raise ValueError("exposure audit does not contain contiguous steps from zero through the checkpoint")
+        self._visible_through = checkpoint_step - 1
 
     def record_step(self, step: int, packed_refs_by_microbatch: Sequence[Sequence[Mapping]], *,
                     attempts: Sequence[Mapping] | None = None) -> bool:
-        """Atomically record one successful update; return False on exact replay.
+        """Record one successful update, returning False if it was already visible.
 
         ``step`` is zero-based, so checkpoint ``step=S`` has committed updates
         numbered ``0..S-1``. The nested sequence preserves both microbatch and
@@ -192,6 +199,8 @@ class ExposureAudit:
         become durable only when this successful update is recorded.
         """
         _nonnegative_int(step, "step")
+        if step > self._visible_through + 1:
+            raise ValueError("exposure audit replay cannot skip successful steps")
         rows = []
         fragments = []
         for micro_step, packed_refs in enumerate(packed_refs_by_microbatch):
@@ -251,6 +260,9 @@ class ExposureAudit:
                 if existing != (digest, len(rows)):
                     raise ValueError("successful step was already audited with different documents")
                 connection.commit()
+                if step > self._visible_through:
+                    self._visible_through = step
+                    return True
                 return False
             connection.execute(
                 "INSERT INTO committed_steps(step, digest, documents) VALUES (?, ?, ?)",
@@ -274,6 +286,7 @@ class ExposureAudit:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, stage_rows)
             connection.commit()
+            self._visible_through = max(self._visible_through, step)
             return True
         except BaseException:
             connection.rollback()
@@ -281,14 +294,19 @@ class ExposureAudit:
 
     def summary(self) -> dict:
         """Return global totals for this rank's committed exposure records."""
-        step_count = self._connection.execute("SELECT COUNT(*) FROM committed_steps").fetchone()[0]
+        step_count, documents = self._connection.execute(
+            "SELECT COUNT(*), COALESCE(SUM(documents), 0) FROM committed_steps WHERE step <= ?",
+            (self._visible_through,),
+        ).fetchone()
         values = self._connection.execute("""
             SELECT COUNT(*), COUNT(DISTINCT sample_id),
                    COALESCE(SUM(input_tokens), 0),
                    COALESCE(SUM(supervised_tokens), 0),
                    COALESCE(SUM(cropped_tokens), 0)
-            FROM exposures
-        """).fetchone()
+            FROM exposures WHERE step <= ?
+        """, (self._visible_through,)).fetchone()
+        if documents != values[0]:
+            raise ValueError("exposure audit document count differs from committed steps")
         return dict(zip(("successful_steps", "exposures", "unique_samples", "input_tokens",
                          "supervised_tokens", "cropped_tokens"), (step_count, *values)))
 
@@ -299,7 +317,8 @@ class ExposureAudit:
                    COALESCE(SUM(f.continuations),0), COALESCE(SUM(f.overlaps),0),
                    COALESCE(SUM(f.overlap_tokens),0), COALESCE(SUM(f.retries),0)
             FROM committed_steps s LEFT JOIN fragment_counts f ON s.step=f.step
-        """).fetchone()
+            WHERE s.step <= ?
+        """, (self._visible_through,)).fetchone()
         return dict(complete=row[0] == row[1], document_starts=row[2], continuation_chunks=row[3],
                     overlap_chunks=row[4], overlap_tokens=row[5], retries=row[6])
 
@@ -312,12 +331,12 @@ class ExposureAudit:
         query = f"""
             SELECT {field}, COUNT(*), COUNT(DISTINCT step),
                    SUM(input_tokens), SUM(supervised_tokens), SUM(cropped_tokens)
-            FROM exposures GROUP BY {field} ORDER BY {field}
+            FROM exposures WHERE step <= ? GROUP BY {field} ORDER BY {field}
         """
         return [
             dict(zip((field, "exposures", "successful_updates", "input_tokens",
                       "supervised_tokens", "cropped_tokens"), row))
-            for row in self._connection.execute(query)
+            for row in self._connection.execute(query, (self._visible_through,))
         ]
 
     def _physical_rows(self) -> list[dict]:
@@ -336,14 +355,14 @@ class ExposureAudit:
                    SUM(CASE WHEN stage = 'updated' THEN 1 ELSE 0 END),
                    COUNT(DISTINCT CASE WHEN stage = 'updated' AND supervised_tokens > 0 THEN step END),
                    SUM(CASE WHEN stage = 'updated' THEN supervised_tokens ELSE 0 END)
-            FROM stage_events GROUP BY physical_ref ORDER BY physical_ref
+            FROM stage_events WHERE step <= ? GROUP BY physical_ref ORDER BY physical_ref
         """
         fields = (
             "physical_ref", "sample_id", "source_id", "domain", "reads", "packed",
             "backprop_attempts", "successful_update_exposures", "effective_updates",
             "successful_supervised_tokens",
         )
-        return [dict(zip(fields, row)) for row in self._connection.execute(query)]
+        return [dict(zip(fields, row)) for row in self._connection.execute(query, (self._visible_through,))]
 
     def close(self) -> None:
         self._connection.close()

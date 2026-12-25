@@ -3,7 +3,10 @@
   "data": {
     "seed": 42,
     "groups": {"train": 512, "dev": 48, "test": 64, "ood": 64},
-    "generator": {"templates": 4, "min_length": 5, "max_length": 64, "min_value": 1, "max_value": 9999}
+    "generator": {
+      "templates": 4, "min_length": 5, "max_length": 64, "min_value": 1, "max_value": 9999,
+      "generalization": true, "reasoning_order": "evidence_first"
+    }
   },
   "mixture": {
     "weights": {

@@ -88,7 +88,8 @@ def main():
                NANOCHAT_TRIAL_RESULT=str(root / f"{tag}.trial"),
                NANOCHAT_DTYPE="bfloat16", TORCH_COMPILE_DISABLE="1", WANDB_MODE="disabled")
     flags = [s for s in stage["args"] if not s.startswith(("--dataset-path=", "--device-batch-size=",
-                                                         "--eval-every=", "--compute-dtype="))]
+                                                         "--eval-every=", "--compute-dtype=",
+                                                         "--full-sequence-backend="))]
     backend = "standard" if opts.standard else SPEC["probe"]["full_sequence_backend"]
     flags += [f"--num-iterations={stage['steps']}", f"--dataset-path={opts.data.resolve()}",
               f"--model-tag={tag}", f"--device-batch-size={opts.micro}", "--compute-dtype=bfloat16",

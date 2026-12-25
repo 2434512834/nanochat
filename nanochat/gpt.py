@@ -528,7 +528,7 @@ class GPT(ModelStats, nn.Module):
         if self.mtp_layer is not None:
             matrix_params.extend(self.mtp_layer.parameters())
         embedding_params = list(self.transformer.wte.parameters()) + layer_tables
-        if self.control_embedding is not None and self.control_embedding.requires_grad:
+        if self.control_embedding is not None:
             embedding_params.append(self.control_embedding)
         if self.vision is not None:
             matrix_params.extend(self.vision.projection_parameters())
@@ -538,12 +538,19 @@ class GPT(ModelStats, nn.Module):
         lm_head_params = list(self.lm_head.parameters())
         resid_params, x0_params, smear_params = [], [], []
         if self.config.text_profile != "plain":
-            resid_params = [self.resid_lambdas] if self.resid_lambdas.requires_grad else []
-            x0_params = [self.x0_lambdas] if self.x0_lambdas.requires_grad else []
-            smear_params = [p for p in (self.smear_gate.weight, self.smear_lambda) if p.requires_grad]
-            if self.backout_lambda.requires_grad:
-                smear_params.append(self.backout_lambda)
-        assert sum(p.requires_grad for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(resid_params) + len(x0_params) + len(smear_params)
+            resid_params = [self.resid_lambdas]
+            x0_params = [self.x0_lambdas]
+            smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
+
+        # Preserve the order within each bucket, including the trailing MTP rows.
+        families = (matrix_params, embedding_params, lm_head_params, resid_params, x0_params, smear_params)
+        for params in families:
+            params[:] = [p for p in params if p.requires_grad]
+        trainable = {p for p in self.parameters() if p.requires_grad}
+        if not trainable:
+            raise ValueError("Cannot build an optimizer without trainable parameters")
+        if sum(map(len, families)) != len(trainable) or set().union(*families) != trainable:
+            raise ValueError("Optimizer groups must cover every trainable parameter exactly once")
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5

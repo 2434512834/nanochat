@@ -240,7 +240,16 @@ class StrictDecimalVerifier(RewardVerifier):
                    for s in pair) and Decimal(pair[0]) == Decimal(pair[1])
 
 
-VERIFIERS = dict(calculation=CalculationVerifier(), evidence=EvidenceVerifier(), numeric_strict=StrictDecimalVerifier(), math=MathVerifier(), code=CodeVerifier(), logic=LogicVerifier(),
+class ChineseVerifier(RewardVerifier):
+    def progress(self, response, environment):
+        from .zh import closed_reward
+        return closed_reward(response, environment)
+
+    def verify(self, prompt, response, reference, environment):
+        return self.progress(response, environment) == 1
+
+
+VERIFIERS = dict(zh_rubric=ChineseVerifier(), calculation=CalculationVerifier(), evidence=EvidenceVerifier(), numeric_strict=StrictDecimalVerifier(), math=MathVerifier(), code=CodeVerifier(), logic=LogicVerifier(),
                  instruction=InstructionVerifier(), json=JsonVerifier(), tool=ToolVerifier(),
                  conversation=ConversationVerifier(), fact=FactVerifier(), agent=AgentVerifier(),
                  process=ProcessVerifier(), algebra_process=AlgebraProcessVerifier(), preference=PreferenceVerifier())
@@ -255,7 +264,7 @@ def score(name, prompt, response, reference, environment):
     if not response.strip() or len(response) > 32768:
         return 0.
     try:
-        if name in ("process", "algebra_process"):
+        if name in ("process", "algebra_process", "zh_rubric"):
             return verifier.progress(response, environment)
         return float(verifier.verify(prompt, response, reference, environment))
     except (ArithmeticError, ValueError, TypeError, LookupError, SyntaxError, RecursionError, subprocess.TimeoutExpired):

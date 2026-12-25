@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 
 from eval.eval_protocol import renderer_record
 from eval.fixed_scoring import fingerprint_protocol
-from eval.zh_generation import TextOnlyModel, evaluate_episode, validate_demonstration
+from eval.zh_generation import VERIFIER_VERSION, TextOnlyModel, evaluate_episode, validate_demonstration
 from eval.zh_scoring import compare_reports, load_rows, summarize
 from nanochat.training_routes.admission import parse_training_row, required_text
 
@@ -33,6 +33,7 @@ def options(argv):
     p.add_argument("--sandbox-code", action="store_true", help="Run tagged functions in the Linux sandbox")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-new-tokens", type=int, default=256, help="Per model call including EOS")
+    p.add_argument("--direct-limit", type=int, help="Optional shorter budget for model-selected direct answers")
     p.add_argument("--max-tool-calls", type=int, default=8, help="Includes invalid actions and finish")
     p.add_argument("--candidates", type=int, default=3)
     p.add_argument("--refinements", type=int, default=1)
@@ -45,6 +46,8 @@ def options(argv):
         p.error(f"Output already exists: {args.output}")
     if args.step < 0 or args.max_new_tokens < 2 or not 0 <= args.seed < 2**63:
         p.error("Invalid checkpoint step, generation limit or seed")
+    if args.direct_limit is not None and (args.mode != "free" or not 2 <= args.direct_limit < args.max_new_tokens):
+        p.error("--direct-limit needs free mode and a smaller positive budget of at least 2 tokens")
     if not 1 <= args.candidates <= 64 or not 0 <= args.refinements <= 64 or not 1 <= args.max_tool_calls <= 256:
         p.error("Use 1..64 candidates, 0..64 refinements and 1..256 tool calls")
     if args.mode == "tool" and (args.history != "self" or args.control != "off" or args.sandbox_code):
@@ -56,14 +59,13 @@ def suite_for(args):
     digest = args.suite_sha256
     manifest_sha256 = None
     if digest is None:
-        from data.zh_skills.publish import FORMAT, VERSION
+        from data.zh_skills.publish import manifest_kind
         path = args.suite.with_name("manifest.json")
         if args.suite.is_symlink() or path.is_symlink():
             raise ValueError("Expected regular suite and manifest files")
         raw = path.read_bytes()
         manifest = parse_training_row(raw)
-        if manifest["format"] != FORMAT or manifest["version"] != VERSION:
-            raise ValueError("Incompatible evaluation data version")
+        manifest_kind(manifest)
         manifest_sha256 = hashlib.sha256(raw).hexdigest()
         digest = manifest["files"][args.suite.name]
     suite = load_rows(args.suite, digest)
@@ -72,9 +74,11 @@ def suite_for(args):
                                      manifest["counts"][args.suite.name] != len(suite)):
         raise ValueError("Split or size does not match the manifest")
     selected = [r for r in suite if args.tasks is None or r["task"] in args.tasks]
-    rows = [r for r in selected if (r["scoring"] == "tool") == (args.mode == "tool")]
+    rows = [r for r in selected if (r["scoring"] in ("tool", "calculator")) == (args.mode == "tool")]
     if not rows or (args.tasks and {r["task"] for r in rows} != set(args.tasks)):
         raise ValueError("Missing task or incompatible mode. Use tool mode for interactive rows only")
+    if getattr(args, "direct_limit", None) is not None and any(r["task"] != "adaptive" for r in rows):
+        raise ValueError("Use --tasks adaptive with --direct-limit")
     for row in rows:
         if row["scoring"] == "tool":
             validate_demonstration(row)
@@ -135,8 +139,12 @@ def run_job(args, runtime, rows, suite):
                     runtime_max_len=model.context_policy.runtime_max_len)
     if args.mode in ("verified", "rerank"):
         settings.update(candidates=args.candidates, refinements=args.refinements)
+    if args.mode == "verified":
+        settings["public_verifier"] = VERIFIER_VERSION
     if args.mode == "tool":
         settings["max_tool_calls"] = args.max_tool_calls
+    if getattr(args, "direct_limit", None) is not None:
+        settings["direct_limit"] = args.direct_limit
     protocol = fingerprint_protocol(suite_sha256=suite["sha256"], tokenizer_sha256=runtime.tokenizer_digest,
                                     checkpoint_id=checkpoint, settings=settings)
     baseline = None

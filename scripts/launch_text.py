@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from eval.fixed_scoring import load_suite
 from eval.promotion import evaluate_dev, GateRejected
 from nanochat.gpu_profiles import detect
+from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, DSA_BACKENDS, SM80_DEVICES
 from nanochat.training_config import accumulation_plan
 from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
@@ -85,6 +86,21 @@ def probe_gqa(device):
             raise ValueError("Invalid BF16 GQA output or gradients")
 
 
+def _dsa_backend(run_dir, requested):
+    if requested is not None:
+        return requested
+    # Older frozen BASE plans have no flag. Preserve its absence too, since
+    # the cycle compares the entire argument list before resuming.
+    path = Path(run_dir) / "plan.json"
+    if path.is_file():
+        stages = parse_training_row(path.read_bytes())["stages"]
+        base = next((stage for stage in stages if stage["mode"] == "base"), None)
+        if base is None:
+            raise ValueError("Frozen curriculum has no BASE stage")
+        return base_parser().parse_args(base["args"]).full_sequence_backend
+    return DEFAULT_DSA_BACKEND
+
+
 def build_plan(options, gpu):
     experiment = options.family in EXPERIMENTS
     architecture = options.backbone or "dsa"
@@ -154,6 +170,10 @@ def build_plan(options, gpu):
     # Independent documents + continual replay cannot capture the BASE graph.
     profile = "auto" if options.shared_ampere_plan else gpu
     common = [f"--gpu-model={profile}", "--cuda-graph=off", "--attention-backend=sdpa"]
+    if options.family in SM80_DEVICES and attention == "dsa":
+        backend = _dsa_backend(spec["run_dir"], options.full_sequence_backend)
+        if backend is not None:
+            base["args"].append(f"--full-sequence-backend={backend}")
     for stage in (base, sft):
         stage["processes"] = 1
         stage["args"].extend([*common, "--device-type=cuda"])
@@ -348,7 +368,7 @@ def check_inputs(spec, *, check_parquet=True):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    families = (*EXPERIMENTS, "a800", "a100")
+    families = (*EXPERIMENTS, *SM80_DEVICES)
     if len(argv) >= 2 and argv[0] in families and argv[1] == "evidence":
         from scripts.evidence_train import main as run_evidence
         return run_evidence(argv[2:], gpu_family=argv[0])
@@ -369,6 +389,8 @@ def main(argv=None):
     parser.add_argument("--backbone", choices=("dsa", "gqa-4", "plain"),
                         help="A100/A800 architecture. plain uses GQA-4, SwiGLU and standard residuals")
     parser.add_argument("--base-microbatch", type=int, help="BASE sequences per device at fixed global tokens")
+    parser.add_argument("--full-sequence-backend", choices=DSA_BACKENDS,
+                        help="A100/A800 DSA BASE only. New plans use torch within DSA shape limits")
     parser.add_argument("--base-context", type=int, help="BASE training window, requires an exactly divisible batch")
     parser.add_argument("--sft-local-recipe", "--sft-sampling-recipe", type=Path,
                         help="Frozen local-sft-v1 file for exactly one SFT epoch")
@@ -412,6 +434,8 @@ def main(argv=None):
                         help="Build or verify the disjoint Parquet view without training")
     action.add_argument("--run", action="store_true", help="Check GPU and inputs, then run the training cycle")
     options = parser.parse_args(argv)
+    if options.full_sequence_backend and (options.family not in SM80_DEVICES or options.backbone not in (None, "dsa")):
+        parser.error("--full-sequence-backend requires an A100/A800 DSA plan")
     if options.mid_budget and options.mid_steps is not None:
         parser.error("Choose --mid-budget or --mid-steps")
     if options.family in EXPERIMENTS and (options.shared_ampere_plan or options.backbone
